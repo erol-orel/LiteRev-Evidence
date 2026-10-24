@@ -377,6 +377,25 @@ def stored_llm_brief(scenario_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _confirm_brief_is_current(scenario_id: str) -> bool:
+    """Date le rapport d'aujourd'hui sans le réécrire : son corpus n'a pas bougé.
+
+    `brief_generated_at` est la date à laquelle ce rapport a été établi comme étant celui
+    de ce corpus. La date d'écriture du texte vit dans `_meta.generated_at`, qui n'est
+    jamais touchée ici. Ne lève pas : une date qui ne s'écrit pas ne doit pas faire échouer
+    la réponse qu'elle accompagne."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE scenario_settings SET brief_generated_at = NOW(), updated_at = NOW()
+                WHERE scenario_id = :sid
+            """), {"sid": scenario_id})
+        return True
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"Rapport de preuves {scenario_id}: date non confirmée ({_e})")
+        return False
+
+
 def store_evidence_brief(scenario_id: str, brief: dict[str, Any]) -> bool:
     """Garde ce portrait jusqu'au prochain changement de corpus. Ne lève pas : un cache
     qui n'arrive pas à s'écrire ne doit pas faire échouer la réponse qu'il accompagne."""
@@ -835,6 +854,22 @@ def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: st
     if not force:
         _cached = stored_llm_brief(scenario_id)
         if _cached and _cached.get("_corpus_fingerprint") == _brief_fp:
+            # Confirmé : ce rapport est bien celui que ce corpus produit, et on vient de le
+            # vérifier. La date le dit, sans appel de modèle.
+            #
+            # Deux règles de péremption se contredisaient. Celle-ci est la précise : le
+            # sous-ensemble pertinent, le seuil et la langue sont inchangés, donc le
+            # modèle réécrirait mot pour mot. Le panneau de complétude, lui, compare des
+            # DATES, et une passe de scoring qui écrit un score datait le corpus sans rien
+            # changer au sous-ensemble : deux des quatre revues des partenaires lisaient
+            # « rapport plus vieux que le corpus », le bouton répondait « fait », et la
+            # date ne bougeait pas. Un bouton qui dit avoir travaillé sans rien changer est
+            # pire qu'un bouton absent.
+            #
+            # `_meta.generated_at`, DANS le rapport, reste la date d'ÉCRITURE : c'est elle
+            # que la page montre (« écrit le … sur n articles »), et seulement quand le
+            # corpus a bougé, c'est-à-dire quand aucune confirmation n'a eu lieu.
+            _confirm_brief_is_current(scenario_id)
             return _cached
 
     scenario_name = _get_scenario_name(scenario_id)

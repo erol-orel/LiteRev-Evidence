@@ -232,6 +232,55 @@ def test_a_report_whose_corpus_moved_is_served_dated_not_dropped(seeded):
     assert body["_corpus_now"] == 0
 
 
+def test_a_report_whose_corpus_has_not_moved_is_confirmed_not_rewritten(seeded, monkeypatch):
+    """Two rules of staleness contradicted each other, and the imprecise one was winning.
+
+    The report's own rule is the exact one: unchanged relevant subset, threshold and
+    language mean the model would write the same text word for word, so it is not
+    regenerated. The completeness panel compares DATES, and a scoring pass that writes a
+    score dates the corpus without moving the subset at all. So two of the four partner
+    reviews read "report older than the corpus", the rebuild answered `done`, and the date
+    stayed on 16 and 19 October. A button that claims to have worked and changes nothing is
+    worse than no button.
+
+    A confirmed report is now dated, with no model call, and the writing date stays inside
+    the report where the page reads it."""
+    import llm_usage
+    from conftest import patch_app
+
+    def _explode(*a, **kw):                                  # noqa: ANN002, ANN003
+        raise AssertionError("the model was called for a report that is already current")
+
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _explode)
+    relevant = [{"id": 9901}, {"id": 9902}]
+    patch_app(monkeypatch, "_get_above_threshold_articles",
+              lambda sid, thr, **kw: list(relevant))
+    fp = main._evidence_fingerprint([9901, 9902], 0.45, "fr", main.BRIEF_CONTEXT_VERSION)
+    written = "2026-10-16T11:40:26.185643+00:00"
+    with seeded.cursor() as cur:
+        _write_report(cur, {**REPORT, "_corpus_fingerprint": fp,
+                            "_meta": {"generated_at": written}})
+        # Written two days ago; the corpus was dated since, by a scoring pass that changed
+        # no membership. This is the state both reviews were in.
+        cur.execute("UPDATE scenario_settings SET brief_generated_at = NOW() - INTERVAL '2 days', "
+                    "corpus_moved_at = NOW() - INTERVAL '1 hour' WHERE scenario_id = %s", (SID,))
+        o = {x["key"]: x for x in main.scenario_outputs(SID, lang="en")["outputs"]}
+        assert o["brief_report"]["state"] == "stale", "the panel's reading before the fix"
+
+    out = main._generate_evidence_brief_llm(SID, lang="fr")
+    assert out.get("executive_summary"), "the cached report came back"
+    assert out["_corpus_fingerprint"] == fp, "and it was not rewritten"
+    assert out["_meta"]["generated_at"] == written, "the writing date never moves"
+
+    with seeded.cursor() as cur:
+        cur.execute("SELECT brief_generated_at > NOW() - INTERVAL '1 minute' "
+                    "FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        assert cur.fetchone()[0] is True, "confirmed just now"
+    o = {x["key"]: x for x in main.scenario_outputs(SID, lang="en")["outputs"]}
+    assert o["brief_report"]["state"] == "ready", (
+        "and the two rules now agree: nothing a rebuild could change")
+
+
 def test_a_report_written_in_the_other_language_is_served_and_says_so(seeded):
     """The trap that made the panel permanently empty for English readers: the language is
     part of the cache key, the pipeline writes one language, and the tab asks in the
