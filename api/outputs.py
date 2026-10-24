@@ -42,6 +42,7 @@ from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, require_api_key
 from .digest import _rows
+from .relevance import rerank_scorable_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
                              capabilities_for, normalise_kind, relevant_gate_sql)
@@ -172,10 +173,19 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # est exactement ce que le commentaire du clustering ci-dessus condamne, « le genre de
     # bouton qui dépense sans prévenir », et c'est la même erreur que le clustering portait
     # avant #394. ONE_PASS parce que le coût suit le nombre d'articles : il les lit tous.
+    #
+    # Et de ces 9 772, 9 301 ne peuvent PAS être notés : un cross-encoder compare une
+    # requête à un TEXTE, et ces notices n'ont pas de résumé (ou moins de 30 caractères),
+    # d'où la sélection du balayage. `GET /rerank/status` le disait déjà, et pas le
+    # panneau : « scorable 106 011, missing 357, unscorable 6 171 » sur la revue COVID.
+    # Il reste 471 scores à poser sur les quatre revues, soit cinq lots, et non une
+    # centaine. La règle recopie celle du balayage, parce que c'est son travail à lui qui
+    # est possible ou non.
     _coverage("rerank", "ars.rerank_score IS NOT NULL", OF_CORPUS,
               "cross_encoder", ONE_PASS,
               "Cross-encoder scores", "Scores du cross-encoder",
-              "POST /scenarios/{id}/rerank?missing_only=true", "review"),
+              "POST /scenarios/{id}/rerank?missing_only=true", "review",
+              done=f"ars.rerank_score IS NOT NULL OR NOT ({rerank_scorable_sql('d')})"),
     _coverage("fulltext", "d.has_fulltext IS TRUE", OF_RELEVANT,
               "fulltext", FREE,
               "Full texts", "Textes intégraux",

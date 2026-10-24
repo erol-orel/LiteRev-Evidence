@@ -329,6 +329,12 @@ def test_a_bounded_coverage_declares_how_the_work_is_proven():
     assert "extraction_json" in by_key["place"]["done"], (
         "a study whose extraction has run and that names no place will not name one on a "
         "re-read: the work here is the extraction")
+    # And the cross-encoder, which compares the question to a TEXT: a record with no
+    # abstract has nothing to give it and will never carry a score. The rule is the
+    # scan's own, read from one place, so the selection, the count it announces and this
+    # panel cannot contradict each other.
+    assert by_key["rerank"]["done"] == (
+        f"ars.rerank_score IS NOT NULL OR NOT ({main.rerank_scorable_sql('d')})")
     # And every other coverage proves itself by carrying its fact, which is the default.
     for o in OUTPUTS:
         if o["shape"] != COVERAGE:
@@ -336,7 +342,7 @@ def test_a_bounded_coverage_declares_how_the_work_is_proven():
         assert o["done"] is None or "d." in o["done"], (
             f"{o['key']} proves its work with something that reads no column of the "
             f"article: {o['done']!r}")
-        if o["key"] in ("pico", "extraction", "concepts", "rerank", "scores", "fulltext"):
+        if o["key"] in ("pico", "extraction", "concepts", "scores", "fulltext"):
             assert o["done"] is None, (
                 f"{o['key']} writes a row for every paper it reads, so carrying the fact "
                 f"already proves the work")
@@ -371,6 +377,30 @@ def test_a_paper_the_pass_never_reached_is_still_missing(seeded):
     assert (o["epi_params"]["n"], o["epi_params"]["n_done"]) == (1, 1)
     assert o["epi_params"]["state"] == PARTIAL
     assert "epi_params" in scenario_outputs(SID, lang="en")["todo"]
+
+
+def test_a_record_with_no_abstract_is_not_a_missing_cross_encoder_score(seeded):
+    """The largest phantom gap of the four reviews: 9,772 cross-encoder scores reported
+    missing, of which 9,301 cannot exist. A cross-encoder compares the question to a text,
+    and a record with no abstract has none to give it, so the scan does not select it.
+    `GET /rerank/status` said so already ("scorable 106,011, missing 357, unscorable
+    6,171"); the panel asked for a per-article pass over all of them."""
+    with seeded.cursor() as cur:
+        # 9951 is scored. 9953 keeps no usable abstract: nothing to score, ever.
+        cur.execute("UPDATE literature_document SET abstract = 'too short' WHERE id = 9953")
+    out = scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert (o["rerank"]["n"], o["rerank"]["of"]) == (1, 3), "the scores, as before"
+    assert o["rerank"]["n_done"] == 2, "the scored one, and the one that cannot be"
+    assert o["rerank"]["state"] == PARTIAL, "9952 can be scored and is not: a real gap"
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET rerank_score = 0.4 "
+                    "WHERE scenario_id = %s AND document_id = 9952", (SID,))
+    out = scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert (o["rerank"]["n"], o["rerank"]["n_done"]) == (2, 3)
+    assert o["rerank"]["state"] == READY and "rerank" not in out["todo"], (
+        "every record that can carry a score has one: nothing left to spend")
 
 
 def test_a_study_that_names_no_place_is_read_not_missing(seeded):

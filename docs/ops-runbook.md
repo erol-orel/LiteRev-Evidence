@@ -490,9 +490,19 @@ figure and a state that do not move together:
 - **Place of each study**: "630 of 819" is what the map places. The work behind it is the
   extraction, so the state follows the extraction: a study that was read and names no place
   is a fact about the paper, not a gap.
+- **Cross-encoder scores**: a cross-encoder compares the question to a text, so a record
+  with no abstract (or fewer than 30 characters of it) has nothing to give it and will
+  never carry a score. The scan does not select it, `GET /scenarios/{id}/rerank/status`
+  counts it as `unscorable`, and the panel now agrees: of the 9,772 scores reported
+  missing across the four partner reviews, 471 can be posted and 9,301 cannot.
 
 What this means in practice: the per-article price the panel announces counts the articles
-the WORK has not reached, never the articles that carry no fact. Before this rule the two
+the WORK has not reached, never the articles that carry no fact. Before this rule those
 lines read "partial, one model call per article" for ever on all four partner reviews, and
 pressing the button did nothing because every candidate was already extracted. If a line
 looks stuck at partial, read the tooltip on its figure: it says how many papers were read.
+
+The same panel can no longer lose a half it could measure: the two reads, the coverages
+and the artefacts, each take their own connection. They shared one, so a single column the
+panel reads and the database does not have left the transaction in error and turned every
+line into "nobody knows", including those sitting there readable.
