@@ -357,7 +357,11 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
     english = _norm_lang(lang).startswith("en")
 
     # Chaque lecture peut échouer sans emporter les autres : un panneau de complétude qui
-    # tombe est précisément le silence qu'il doit supprimer.
+    # tombe est précisément le silence qu'il doit supprimer. D'où UNE CONNEXION PAR
+    # LECTURE : les deux partageaient la même, donc la première qui échouait laissait sa
+    # transaction en erreur et la seconde ne pouvait plus rien lire (« current transaction
+    # is aborted »). La garantie était écrite ici et le code la défaisait : une colonne
+    # manquante côté couverture rendait aussi tous les artefacts « non mesurés ».
     counts: dict[str, Any] = {}
     settings: dict[str, Any] = {}
     errors: dict[str, str] = {}
@@ -373,9 +377,9 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
             errors["threshold"] = str(e)[:300]
             thr = DEFAULT_SIMILARITY_THRESHOLD
 
-    with engine.connect() as conn:
-        for shape, name, read in ((COVERAGE, "coverage", _counts),
-                                  (ARTEFACT, "artefact", _settings)):
+    for shape, name, read in ((COVERAGE, "coverage", _counts),
+                              (ARTEFACT, "artefact", _settings)):
+        with engine.connect() as conn:
             try:
                 got = read(conn, scenario_id, thr) if read is _counts else read(conn, scenario_id)
             except Exception as e:                           # noqa: BLE001

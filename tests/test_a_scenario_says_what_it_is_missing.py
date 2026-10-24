@@ -424,6 +424,33 @@ def test_a_measurement_that_fails_reads_unknown_and_never_missing(seeded, monkey
     assert "extraction" not in out["todo"], "unknown is not work: we do not know yet"
 
 
+def test_a_coverage_that_breaks_in_the_database_leaves_the_artefacts_readable(seeded, monkeypatch):
+    """The same guarantee, against the failure that really happens: a column the panel
+    reads and the database does not have.
+
+    A Python-level failure never reached the database, so the test above passed while the
+    real case did not. The two reads shared ONE connection: a genuine SQL error left its
+    transaction in error and the artefact read that followed could do nothing but fail
+    too (`current transaction is aborted`), so a single missing column turned every line
+    of the panel into "nobody knows". One connection per read, and the half that can be
+    measured still is."""
+    import api.outputs as outputs
+    from sqlalchemy import text as _text
+
+    def _broken(conn, scenario_id, thr):                      # noqa: ANN001
+        conn.execute(_text("SELECT the_column_the_pipeline_forgot FROM scenario_settings"))
+        return {}
+
+    monkeypatch.setattr(outputs, "_counts", _broken)
+    out = outputs.scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert o["extraction"]["state"] == UNKNOWN, "the half that broke says so"
+    assert "coverage" in out["errors"] and "artefact" not in out["errors"]
+    assert o["brief_report"]["state"] == MISSING, "the half that can be read, is"
+    assert o["clustering"]["state"] == MISSING
+    assert out["complete"] is False
+
+
 def test_two_dates_that_disagree_about_the_timezone_do_not_fell_the_panel(seeded):
     """The eight dates this module compares were added by eight migrations over four
     years, and one of them carrying a timezone is enough for Python to refuse the

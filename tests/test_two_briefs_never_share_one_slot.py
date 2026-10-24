@@ -192,8 +192,12 @@ def seeded(scenario):
         for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
                          ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
             cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS "
-                    "similarity_score DOUBLE PRECISION")
+        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
+                         # Les deux dates que lit le contrat de complétude : sans elles sa
+                         # moitié « couverture » ne se mesure pas, et ce fichier compare
+                         # justement ce qu'il annonce à ce que le rapport sait de lui-même.
+                         ("assigned_at", "TIMESTAMP"), ("screened_at", "TIMESTAMP")):
+            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
         cur.execute("""
             INSERT INTO literature_document (id, title, abstract, source, is_duplicate,
