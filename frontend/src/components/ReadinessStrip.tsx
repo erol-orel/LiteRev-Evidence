@@ -96,9 +96,13 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
   // déjà lu ne l'est pas deux fois. Dire « lit chaque article » d'une carte des concepts
   // à laquelle il manque neuf articles sur 881 dissuade de presser un bouton qui coûte
   // neuf appels, ce qui laisse la carte absente pour rien.
+  // Et le manque, c'est celui du TRAVAIL (`n_done`), pas celui du fait : un article qui ne
+  // mesure aucun paramètre et une étude qui ne nomme aucun lieu ont été lus, et aucune
+  // dépense n'y changera rien. Les compter ici annonçait 598 appels sur une revue dont les
+  // 221 articles candidats sont tous extraits.
   const perPaperCalls = data.outputs
     .filter((o) => data.todo.includes(o.key) && o.cost === "one_pass" && o.shape === "coverage")
-    .reduce((n, o) => n + Math.max((o.of ?? 0) - (o.n ?? 0), 0), 0);
+    .reduce((n, o) => n + Math.max((o.of ?? 0) - (o.n_done ?? o.n ?? 0), 0), 0);
   // Une lecture qui échoue se dit : le panneau existe pour supprimer un silence, il ne
   // peut pas en créer un. Le message brut du serveur reste dans l'infobulle, où il sert
   // à qui diagnostique sans encombrer qui relit.
@@ -160,7 +164,14 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
                         </button>
                       ) : o.name}
                     </td>
-                    <td className="px-1.5 py-1 font-mono text-white/55">
+                    {/* Le chiffre affiché reste le FAIT : « 630 sur 819 » est ce que la
+                        carte place. Ce qui a été lu se dit dans l'infobulle, là où on le
+                        cherche quand l'état et le chiffre ne disent pas la même chose. */}
+                    <td className="px-1.5 py-1 font-mono text-white/55"
+                      title={o.shape === "coverage" && o.n_done != null && o.n_done !== o.n
+                        ? T("read").replace("{n}", o.n_done.toLocaleString())
+                            .replace("{of}", (o.of ?? 0).toLocaleString())
+                        : undefined}>
                       {o.shape === "coverage" && o.of != null
                         ? `${(o.n ?? 0).toLocaleString()} / ${o.of.toLocaleString()}`
                         : o.generated_at
@@ -222,7 +233,9 @@ function Dot({ o }: { o: ScenarioOutput }) {
   const { t } = useI18n();
   const T = (k: string) => t(`scenarioDetail.readiness.${k}`);
   const label = `${o.name}: ${T(`state.${o.state}`)}`
-    + (o.shape === "coverage" && o.of != null ? ` (${o.n ?? 0}/${o.of})` : "");
+    + (o.shape === "coverage" && o.of != null ? ` (${o.n ?? 0}/${o.of})` : "")
+    + (o.shape === "coverage" && o.n_done != null && o.n_done !== o.n
+      ? ` ${T("read").replace("{n}", String(o.n_done)).replace("{of}", String(o.of ?? 0))}` : "");
   if (o.state === "ready") {
     return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-brand-500/15 text-brand-300"><Check size={9} /></span>;
   }
@@ -230,7 +243,9 @@ function Dot({ o }: { o: ScenarioOutput }) {
     return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-gold-500/15 text-gold-300"><Clock size={9} /></span>;
   }
   if (o.state === "partial") {
-    return <span title={label} className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-gold-500/10 px-1 font-mono text-[8px] text-gold-200/90">{Math.round(((o.n ?? 0) / Math.max(o.of ?? 1, 1)) * 100)}</span>;
+    // La pastille dit l'AVANCEMENT, donc le travail fait : une ligne dont l'extraction est
+    // faite à 100 % et qui nomme un lieu dans 77 % des cas affichait 77.
+    return <span title={label} className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-gold-500/10 px-1 font-mono text-[8px] text-gold-200/90">{Math.round(((o.n_done ?? o.n ?? 0) / Math.max(o.of ?? 1, 1)) * 100)}</span>;
   }
   if (o.state === "missing") {
     return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-rose-500/15 text-rose-300"><AlertTriangle size={9} /></span>;

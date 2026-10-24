@@ -101,6 +101,18 @@ def _scorable_text_sql(doc: str = "ld") -> str:
     return f"length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30"
 
 
+def rerank_scorable_sql(doc: str = "ld") -> str:
+    """Cet article peut-il porter un score de cross-encoder ?
+
+    Un cross-encoder compare une requête à un TEXTE : sans résumé exploitable, il n'y a
+    rien à lui donner, et l'article n'aura jamais de score, quoi qu'on dépense. La règle
+    vivait écrite trois fois, dont deux ici, et le contrat de complétude l'ignorait : il
+    comptait 9 772 scores manquants sur les quatre revues des partenaires là où 471
+    seulement peuvent être posés. Une seule écriture, pour que la sélection du balayage,
+    le compte qu'il annonce et le panneau ne puissent plus se contredire."""
+    return f"{doc}.abstract IS NOT NULL AND length({doc}.abstract) > 30"
+
+
 def _fallback_text(row: dict) -> str:
     """Le texte que le repli plonge pour un article : EXACTEMENT celui que le worker plonge
     pour son chunk `title_abstract` (documents._embed_one_call : le contenu du chunk, coupé
@@ -792,7 +804,7 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
                 FROM literature_document ld
                 JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
                 WHERE ld.is_duplicate IS NOT TRUE
-                  AND ld.abstract IS NOT NULL AND length(ld.abstract) > 30
+                  AND {rerank_scorable_sql("ld")}
                   {"AND asn.rerank_score IS NULL" if only_missing else ""}
                 ORDER BY asn.similarity_score DESC NULLS LAST, ld.id
                 {"LIMIT :k" if cap > 0 else ""}
@@ -1326,14 +1338,12 @@ def _rerank_coverage(scenario_id: str, conn=None) -> dict[str, int]:
     """Combien d'articles du corpus peuvent porter un score de rerank (`scorable`),
     combien n'en ont pas encore (`missing`), et combien n'en auront jamais faute de
     résumé exploitable (`unscorable`). Une instruction, lue en base."""
-    sql = text("""
-        SELECT COUNT(*) FILTER (WHERE ld.abstract IS NOT NULL
-                                  AND length(ld.abstract) > 30)            AS scorable,
-               COUNT(*) FILTER (WHERE ld.abstract IS NOT NULL
-                                  AND length(ld.abstract) > 30
+    _scorable = rerank_scorable_sql("ld")
+    sql = text(f"""
+        SELECT COUNT(*) FILTER (WHERE {_scorable})                         AS scorable,
+               COUNT(*) FILTER (WHERE ({_scorable})
                                   AND asn.rerank_score IS NULL)            AS missing,
-               COUNT(*) FILTER (WHERE ld.abstract IS NULL
-                                   OR length(ld.abstract) <= 30)           AS unscorable
+               COUNT(*) FILTER (WHERE NOT ({_scorable}))                   AS unscorable
         FROM article_scenarios asn
         JOIN literature_document ld ON ld.id = asn.document_id
         WHERE asn.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE

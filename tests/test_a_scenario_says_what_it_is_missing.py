@@ -309,6 +309,116 @@ def test_what_is_missing_is_priced_by_class(seeded):
     assert out["cost_of_todo"][ONE_PASS] >= 2, "pico and the others read every paper"
 
 
+# ── A gap that no spending can close is not a gap ────────────────────────────
+# Two coverages are bounded by what the papers themselves can carry, and both read as a
+# permanent, priced gap until this was separated: `epi_params` reported "221 of 819,
+# partial, one model call per paper" on the persistence review whose 221 candidate papers
+# are ALL extracted, and `place` reported 189 missing places on a review whose 819
+# extractions are done. An article that measures no parameter and a study that names no
+# place have been read; no money changes that. So the figure shown stays the FACT, and the
+# state follows the WORK.
+
+def test_a_bounded_coverage_declares_how_the_work_is_proven():
+    """The contract, not the answer: a coverage whose fact an article may be unable to
+    carry says in SQL what proves the work instead, or the panel sends a reviewer to buy a
+    pass over papers that were already read."""
+    by_key = {o["key"]: o for o in OUTPUTS}
+    assert by_key["epi_params"]["done"] == "d.epi_params_at IS NOT NULL", (
+        "the pass dates every relevant paper it considered, the one that measures nothing "
+        "included, and that date is what says the work happened")
+    assert "extraction_json" in by_key["place"]["done"], (
+        "a study whose extraction has run and that names no place will not name one on a "
+        "re-read: the work here is the extraction")
+    # And the cross-encoder, which compares the question to a TEXT: a record with no
+    # abstract has nothing to give it and will never carry a score. The rule is the
+    # scan's own, read from one place, so the selection, the count it announces and this
+    # panel cannot contradict each other.
+    assert by_key["rerank"]["done"] == (
+        f"ars.rerank_score IS NOT NULL OR NOT ({main.rerank_scorable_sql('d')})")
+    # And every other coverage proves itself by carrying its fact, which is the default.
+    for o in OUTPUTS:
+        if o["shape"] != COVERAGE:
+            continue
+        assert o["done"] is None or "d." in o["done"], (
+            f"{o['key']} proves its work with something that reads no column of the "
+            f"article: {o['done']!r}")
+        if o["key"] in ("pico", "extraction", "concepts", "scores", "fulltext"):
+            assert o["done"] is None, (
+                f"{o['key']} writes a row for every paper it reads, so carrying the fact "
+                f"already proves the work")
+
+
+def test_a_paper_that_measures_no_parameter_is_read_not_missing(seeded):
+    """`epi_params` was partial for ever: the extraction only writes a row for a paper
+    whose text holds a measurement term, so the others could never carry one."""
+    with seeded.cursor() as cur:
+        # 9951 measures something and was extracted; 9952 was read by the same pass and
+        # holds no measurement term, so it carries the date and no result.
+        cur.execute("UPDATE literature_document SET epi_params_json = %s::jsonb, "
+                    "epi_params_at = NOW() WHERE id = 9951",
+                    (json.dumps({"v": 1, "parameters": [{"name": "r0", "value": 2.1}]}),))
+        cur.execute("UPDATE literature_document SET epi_params_at = NOW() WHERE id = 9952")
+    out = scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert (o["epi_params"]["n"], o["epi_params"]["of"]) == (1, 2), (
+        "the figure shown is the fact: one of the two relevant papers reports a parameter")
+    assert o["epi_params"]["n_done"] == 2, "and both were read"
+    assert o["epi_params"]["state"] == READY
+    assert "epi_params" not in out["todo"]
+
+
+def test_a_paper_the_pass_never_reached_is_still_missing(seeded):
+    """The other half of the same rule, or this would hide real work: a paper the pass has
+    not considered carries no date, and stays a gap."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET epi_params_json = %s::jsonb, "
+                    "epi_params_at = NOW() WHERE id = 9951", (json.dumps({"v": 1}),))
+    o = _by_key(scenario_outputs(SID, lang="en"))
+    assert (o["epi_params"]["n"], o["epi_params"]["n_done"]) == (1, 1)
+    assert o["epi_params"]["state"] == PARTIAL
+    assert "epi_params" in scenario_outputs(SID, lang="en")["todo"]
+
+
+def test_a_record_with_no_abstract_is_not_a_missing_cross_encoder_score(seeded):
+    """The largest phantom gap of the four reviews: 9,772 cross-encoder scores reported
+    missing, of which 9,301 cannot exist. A cross-encoder compares the question to a text,
+    and a record with no abstract has none to give it, so the scan does not select it.
+    `GET /rerank/status` said so already ("scorable 106,011, missing 357, unscorable
+    6,171"); the panel asked for a per-article pass over all of them."""
+    with seeded.cursor() as cur:
+        # 9951 is scored. 9953 keeps no usable abstract: nothing to score, ever.
+        cur.execute("UPDATE literature_document SET abstract = 'too short' WHERE id = 9953")
+    out = scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert (o["rerank"]["n"], o["rerank"]["of"]) == (1, 3), "the scores, as before"
+    assert o["rerank"]["n_done"] == 2, "the scored one, and the one that cannot be"
+    assert o["rerank"]["state"] == PARTIAL, "9952 can be scored and is not: a real gap"
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET rerank_score = 0.4 "
+                    "WHERE scenario_id = %s AND document_id = 9952", (SID,))
+    out = scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert (o["rerank"]["n"], o["rerank"]["n_done"]) == (2, 3)
+    assert o["rerank"]["state"] == READY and "rerank" not in out["todo"], (
+        "every record that can carry a score has one: nothing left to spend")
+
+
+def test_a_study_that_names_no_place_is_read_not_missing(seeded):
+    """The geography panel places 630 of 819 studies and that is the truth about the
+    papers, not a gap to fill: the 189 others were read and name no place."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET extraction_json = %s::jsonb "
+                    "WHERE id = 9952",
+                    (json.dumps({"source": "abstract", "ref": {}, "observations": []}),))
+    out = scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert (o["place"]["n"], o["place"]["of"]) == (1, 2), "what the map places, unchanged"
+    assert o["place"]["n_done"] == 2, "both extractions have run"
+    assert o["place"]["state"] == READY and "place" not in out["todo"]
+    # And the extraction line agrees, since it is the same work.
+    assert o["extraction"]["state"] == READY
+
+
 def test_an_empty_scenario_reports_no_object_rather_than_a_gap(seeded):
     """A corpus with nothing relevant has nothing to extract. That is `empty`, and it is
     not work: a list of fourteen red dots on a scenario nobody has searched yet would
@@ -342,6 +452,33 @@ def test_a_measurement_that_fails_reads_unknown_and_never_missing(seeded, monkey
     assert out["complete"] is False
     assert "the_pipeline_forgot" in out["errors"]["coverage"]
     assert "extraction" not in out["todo"], "unknown is not work: we do not know yet"
+
+
+def test_a_coverage_that_breaks_in_the_database_leaves_the_artefacts_readable(seeded, monkeypatch):
+    """The same guarantee, against the failure that really happens: a column the panel
+    reads and the database does not have.
+
+    A Python-level failure never reached the database, so the test above passed while the
+    real case did not. The two reads shared ONE connection: a genuine SQL error left its
+    transaction in error and the artefact read that followed could do nothing but fail
+    too (`current transaction is aborted`), so a single missing column turned every line
+    of the panel into "nobody knows". One connection per read, and the half that can be
+    measured still is."""
+    import api.outputs as outputs
+    from sqlalchemy import text as _text
+
+    def _broken(conn, scenario_id, thr):                      # noqa: ANN001
+        conn.execute(_text("SELECT the_column_the_pipeline_forgot FROM scenario_settings"))
+        return {}
+
+    monkeypatch.setattr(outputs, "_counts", _broken)
+    out = outputs.scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert o["extraction"]["state"] == UNKNOWN, "the half that broke says so"
+    assert "coverage" in out["errors"] and "artefact" not in out["errors"]
+    assert o["brief_report"]["state"] == MISSING, "the half that can be read, is"
+    assert o["clustering"]["state"] == MISSING
+    assert out["complete"] is False
 
 
 def test_two_dates_that_disagree_about_the_timezone_do_not_fell_the_panel(seeded):

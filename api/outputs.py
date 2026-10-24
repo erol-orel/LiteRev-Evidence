@@ -42,6 +42,7 @@ from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, require_api_key
 from .digest import _rows
+from .relevance import rerank_scorable_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
                              capabilities_for, normalise_kind, relevant_gate_sql)
@@ -86,9 +87,25 @@ def _artefact(key: str, column: str, stamp: str, stage: str, cost: str,
 
 def _coverage(key: str, expr: str, over: str, stage: str, cost: str,
               name_en: str, name_fr: str, rebuild: str, tab: str,
-              needs: str | None = None) -> dict[str, Any]:
-    """`expr` compte les articles qui PORTENT le fait ; `over` dit sur quel ensemble."""
-    return {"key": key, "shape": COVERAGE, "expr": expr, "over": over,
+              needs: str | None = None, done: str | None = None) -> dict[str, Any]:
+    """`expr` compte les articles qui PORTENT le fait ; `over` dit sur quel ensemble.
+
+    `done` compte ceux sur qui le TRAVAIL a eu lieu, quand ce n'est pas la même chose. Les
+    deux se confondent pour la plupart des couvertures : une passe PICO écrit un PICO pour
+    chaque article qu'elle lit, donc porter le fait prouve le travail. Deux ne s'y plient
+    pas, et c'est l'état, jamais le chiffre affiché, qui en dépend :
+
+      - un article qui ne mesure aucun paramètre épidémiologique n'en portera jamais un,
+        quoi qu'on dépense ;
+      - une étude dont l'extraction a eu lieu et qui ne nomme aucun lieu n'en nommera pas
+        davantage à la relire.
+
+    Sans cette distinction, les deux lignes restaient « partielles » pour toujours, avec un
+    coût par article affiché en face : sur les quatre revues des partenaires, « 221 sur
+    819 » pour des paramètres extraits de 221 articles candidats sur 221. Un panneau de
+    complétude qui réclame un travail déjà fait apprend à ne plus le lire, et c'est
+    exactement la panne qu'il existe pour empêcher."""
+    return {"key": key, "shape": COVERAGE, "expr": expr, "over": over, "done": done,
             "stage": stage, "cost": cost, "name_en": name_en, "name_fr": name_fr,
             "rebuild": rebuild, "tab": tab, "needs": needs}
 
@@ -97,6 +114,10 @@ def _coverage(key: str, expr: str, over: str, stage: str, cost: str,
 #: (le score se mesure là, sinon la mesure serait circulaire : c'est lui qui fait la
 #: pertinence) ; `relevant` = le sous-ensemble pertinent, pour tout le reste.
 OF_CORPUS, OF_RELEVANT = "corpus", "relevant"
+
+#: Le suffixe de la colonne qui compte le TRAVAIL d'une couverture, à côté de celle qui
+#: compte le fait. Une constante, parce que la requête l'écrit et la lecture le lit.
+_DONE_SUFFIX = "__done"
 
 #: LA LISTE. Chaque ligne est un résultat qu'un scénario devrait porter, avec ce qui le
 #: produit, ce qu'il coûte à refaire et où il se lit.
@@ -152,10 +173,19 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # est exactement ce que le commentaire du clustering ci-dessus condamne, « le genre de
     # bouton qui dépense sans prévenir », et c'est la même erreur que le clustering portait
     # avant #394. ONE_PASS parce que le coût suit le nombre d'articles : il les lit tous.
+    #
+    # Et de ces 9 772, 9 301 ne peuvent PAS être notés : un cross-encoder compare une
+    # requête à un TEXTE, et ces notices n'ont pas de résumé (ou moins de 30 caractères),
+    # d'où la sélection du balayage. `GET /rerank/status` le disait déjà, et pas le
+    # panneau : « scorable 106 011, missing 357, unscorable 6 171 » sur la revue COVID.
+    # Il reste 471 scores à poser sur les quatre revues, soit cinq lots, et non une
+    # centaine. La règle recopie celle du balayage, parce que c'est son travail à lui qui
+    # est possible ou non.
     _coverage("rerank", "ars.rerank_score IS NOT NULL", OF_CORPUS,
               "cross_encoder", ONE_PASS,
               "Cross-encoder scores", "Scores du cross-encoder",
-              "POST /scenarios/{id}/rerank?missing_only=true", "review"),
+              "POST /scenarios/{id}/rerank?missing_only=true", "review",
+              done=f"ars.rerank_score IS NOT NULL OR NOT ({rerank_scorable_sql('d')})"),
     _coverage("fulltext", "d.has_fulltext IS TRUE", OF_RELEVANT,
               "fulltext", FREE,
               "Full texts", "Textes intégraux",
@@ -172,10 +202,16 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               OF_RELEVANT, "knowledge_graph", ONE_PASS,
               "Concepts of each paper", "Concepts de chaque article",
               "POST /user-scenarios/{id}/outputs/rebuild", "viz"),
+    # `n` reste le RENDEMENT : combien d'articles rapportent un paramètre (221 sur 819 sur
+    # la revue persistance). L'état vient de `epi_params_at`, que la passe tamponne sur
+    # CHAQUE article pertinent qu'elle a examiné, celui qui ne mesure rien compris : sans
+    # cela, 598 articles qui n'ont aucun terme de mesure dans leur texte restaient un
+    # manque à combler, à un appel de modèle par article, pour toujours.
     _coverage("epi_params", "jsonb_typeof(d.epi_params_json) = 'object'", OF_RELEVANT,
               "extraction", ONE_PASS,
               "Epidemiological parameters", "Paramètres épidémiologiques",
-              "POST /scenarios/{id}/epidemic-parameters/extract", "evidence"),
+              "POST /scenarios/{id}/epidemic-parameters/extract", "evidence",
+              done="d.epi_params_at IS NOT NULL"),
     # LE LIEU TEL QUE LE PANNEAU GÉOGRAPHIE LE LIT, c'est-à-dire celui que l'extraction a
     # noté (`extraction_json.ref.location`), résolu ensuite en pays et en région NUTS.
     # Cette ligne mesurait `literature_document.country`, une colonne de métadonnées dont
@@ -184,10 +220,16 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # panneau de complétude qui déclare absent ce qui est là envoie dépenser 881 appels de
     # modèle pour remplir une colonne que personne ne lit, et c'est exactement la panne
     # qu'il existe pour empêcher. Mesurer ce que l'écran affiche, toujours.
+    #
+    # Le travail, ici, c'est l'extraction : une étude lue qui ne nomme aucun lieu n'en
+    # nommera pas plus à la relire. L'état suit donc l'extraction, et `n` reste ce que la
+    # carte place. Sans cela la ligne annonçait 189 lieux manquants sur une revue dont les
+    # 819 extractions sont faites, au prix d'une passe par article.
     _coverage("place", "COALESCE(TRIM(d.extraction_json->'ref'->>'location'), '') <> ''",
               OF_RELEVANT, "extraction", ONE_PASS,
               "Place of each study", "Lieu de chaque étude",
-              "POST /user-scenarios/{id}/extraction/run", "evidence"),
+              "POST /user-scenarios/{id}/extraction/run", "evidence",
+              done="jsonb_typeof(d.extraction_json) = 'object'"),
 )
 
 OUTPUT_KEYS = tuple(o["key"] for o in OUTPUTS)
@@ -234,6 +276,12 @@ def _counts(conn, scenario_id: str, thr: float) -> dict[str, int]:
             continue
         scope = gate if o["over"] == OF_RELEVANT else "TRUE"
         cov.append(f"COUNT(*) FILTER (WHERE ({scope}) AND ({o['expr']})) AS {o['key']}")
+        # Le travail accompli, quand il ne se lit pas sur le fait lui-même. Un prédicat de
+        # colonne, dans la MÊME passe : le panneau est lu devant des partenaires, et une
+        # requête de plus par ligne le ferait attendre.
+        if o["done"]:
+            cov.append(f"COUNT(*) FILTER (WHERE ({scope}) AND ({o['done']}))"
+                       f" AS {o['key']}{_DONE_SUFFIX}")
     sql = f"""
         SELECT COUNT(*) AS n_corpus,
                COUNT(*) FILTER (WHERE {gate}) AS n_relevant,
@@ -274,11 +322,11 @@ def _state_of(o: dict[str, Any], settings: dict[str, Any], counts: dict[str, int
     out: dict[str, Any] = {k: o[k] for k in ("key", "shape", "stage", "cost", "tab")}
     out["needs"] = o["needs"]
     if o["needs"] and o["needs"] not in caps:
-        return {**out, "state": NOT_APPLICABLE, "n": None, "of": None,
+        return {**out, "state": NOT_APPLICABLE, "n": None, "of": None, "n_done": None,
                 "generated_at": None, "why": None, "rebuild": None}
     out["rebuild"] = o["rebuild"]
     if unread and o["shape"] in unread:
-        return {**out, "state": UNKNOWN, "n": None, "of": None,
+        return {**out, "state": UNKNOWN, "n": None, "of": None, "n_done": None,
                 "generated_at": None, "why": WHY_NOT_MEASURED}
 
     if o["shape"] == ARTEFACT:
@@ -292,13 +340,18 @@ def _state_of(o: dict[str, Any], settings: dict[str, Any], counts: dict[str, int
             state, because = STALE, WHY_CORPUS_MOVED
         elif not when:
             state, because = STALE, (WHY_DATE_UNREADABLE if at else WHY_NO_DATE)
-        return {**out, "state": state, "n": None, "of": None,
+        return {**out, "state": state, "n": None, "of": None, "n_done": None,
                 "generated_at": when.isoformat() if when else None, "why": because}
 
     n = int(counts.get(o["key"]) or 0)
     of = int(counts.get("n_relevant" if o["over"] == OF_RELEVANT else "n_corpus") or 0)
-    state = EMPTY if of == 0 else READY if n >= of else MISSING if n == 0 else PARTIAL
-    return {**out, "state": state, "n": n, "of": of, "over": o["over"],
+    # Le chiffre affiché reste le fait ; l'ÉTAT suit le travail. Les deux se confondent
+    # partout sauf là où un article ne peut pas porter le fait (il ne mesure aucun
+    # paramètre, il ne nomme aucun lieu) : le dire autrement réclamait une passe par
+    # article pour un travail déjà fait.
+    done = int(counts.get(f"{o['key']}{_DONE_SUFFIX}") or 0) if o["done"] else n
+    state = EMPTY if of == 0 else READY if done >= of else MISSING if done == 0 else PARTIAL
+    return {**out, "state": state, "n": n, "of": of, "over": o["over"], "n_done": done,
             "generated_at": None, "why": None}
 
 
@@ -314,7 +367,11 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
     english = _norm_lang(lang).startswith("en")
 
     # Chaque lecture peut échouer sans emporter les autres : un panneau de complétude qui
-    # tombe est précisément le silence qu'il doit supprimer.
+    # tombe est précisément le silence qu'il doit supprimer. D'où UNE CONNEXION PAR
+    # LECTURE : les deux partageaient la même, donc la première qui échouait laissait sa
+    # transaction en erreur et la seconde ne pouvait plus rien lire (« current transaction
+    # is aborted »). La garantie était écrite ici et le code la défaisait : une colonne
+    # manquante côté couverture rendait aussi tous les artefacts « non mesurés ».
     counts: dict[str, Any] = {}
     settings: dict[str, Any] = {}
     errors: dict[str, str] = {}
@@ -330,9 +387,9 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
             errors["threshold"] = str(e)[:300]
             thr = DEFAULT_SIMILARITY_THRESHOLD
 
-    with engine.connect() as conn:
-        for shape, name, read in ((COVERAGE, "coverage", _counts),
-                                  (ARTEFACT, "artefact", _settings)):
+    for shape, name, read in ((COVERAGE, "coverage", _counts),
+                              (ARTEFACT, "artefact", _settings)):
+        with engine.connect() as conn:
             try:
                 got = read(conn, scenario_id, thr) if read is _counts else read(conn, scenario_id)
             except Exception as e:                           # noqa: BLE001

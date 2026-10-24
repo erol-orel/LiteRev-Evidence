@@ -5650,6 +5650,12 @@ export interface ScenarioOutput {
   /** Pour une couverture : n articles sur `of`. Null pour un artefact. */
   n: number | null;
   of: number | null;
+  /** Les articles sur qui le TRAVAIL a eu lieu : c'est de LUI que vient l'état, et c'est
+   *  lui qui dit ce qui reste à dépenser. Égal à `n` partout sauf là où un article peut
+   *  avoir été lu sans porter le fait : il ne mesure aucun paramètre épidémiologique, son
+   *  extraction ne nomme aucun lieu. Les compter comme un manque réclamait une passe par
+   *  article pour un travail déjà fait, et pour toujours. */
+  n_done: number | null;
   over?: "corpus" | "relevant";
   generated_at: string | null;
   /** Un CODE, traduit par l'interface (`readiness.why.*`), jamais une phrase du serveur. */

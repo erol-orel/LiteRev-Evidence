@@ -360,6 +360,43 @@ def _epi_cache_write(results: list[dict], sources: dict[int, str],
     return len(rows)
 
 
+def _epi_stamp_considered(scenario_id: str, threshold: float | None,
+                          candidate_ids: list[int]) -> int:
+    """Date `epi_params_at` sur chaque article pertinent que la passe vient d'examiner sans
+    avoir rien à lui demander : celui dont le texte ne porte aucun terme de mesure.
+
+    « Examiné » ne veut pas dire « envoyé au modèle ». La passe lit le titre, le résumé et
+    le texte intégral de TOUT le sous-ensemble pertinent pour choisir ses candidats, et un
+    article qui ne mesure aucun paramètre est une réponse, pas un oubli : il n'en portera
+    jamais un, quoi qu'on dépense. Sans cette date, le panneau de complétude comptait ces
+    articles comme un manque à combler à un appel de modèle par article, pour toujours :
+    « 221 sur 819 », partiel, sur une revue dont les 221 candidats sont tous lus.
+
+    Les candidats sont EXCLUS : leur date vient de `_epi_cache_write`, quand le modèle a
+    répondu. Celui qu'un plafond a laissé de côté reste donc un manque, et c'en est un.
+    Rien n'est écrit dans `epi_params_json`, qui garde son sens : ce que le modèle a dit
+    d'un article qu'il a lu."""
+    if threshold is None:
+        threshold = _get_scenario_threshold(scenario_id)
+    try:
+        with engine.begin() as conn:
+            return int(conn.execute(text(f"""
+                UPDATE literature_document AS d
+                   SET epi_params_at = NOW()
+                  FROM article_scenarios ars
+                 WHERE ars.document_id = d.id
+                   AND ars.scenario_id = :sid
+                   AND d.is_duplicate IS NOT TRUE
+                   AND d.epi_params_at IS NULL
+                   AND NOT (d.id = ANY(CAST(:cands AS bigint[])))
+                   AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+            """), {"sid": scenario_id, "thr": threshold,
+                   "cands": [int(i) for i in candidate_ids]}).rowcount or 0)
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Paramètres épidémiologiques {scenario_id}: date non posée ({_e})")
+        return 0
+
+
 def _as_int(v) -> int | None:
     try:
         return int(v)
@@ -392,7 +429,7 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
         # compteurs, une panne complète du modèle se lisait comme un constat sur la
         # littérature.
         "n_batches": 0, "n_batches_failed": 0, "n_batches_split": 0, "n_from_cache": 0,
-        "n_not_examined": 0, "failed_article_ids": [],
+        "n_not_examined": 0, "failed_article_ids": [], "n_dated": 0,
         "status": "no_key" if not _os.getenv("OPENAI_API_KEY") else "ok",
         "articles": [{"id": a["id"], "title": a.get("title"), "year": a.get("year"),
                       "doi": a.get("doi"), "quality_score": a.get("quality_score"),
@@ -401,11 +438,18 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
                       "from_fulltext": bool(a.get("fulltext_passages"))} for a in candidates],
     }
     if not candidates or not _os.getenv("OPENAI_API_KEY"):
+        # Aucun candidat, avec une clé : la passe a bel et bien lu tout le sous-ensemble
+        # pertinent et n'y a trouvé aucun terme de mesure. C'est un résultat, et il se date.
+        if not candidates and _os.getenv("OPENAI_API_KEY"):
+            out["n_dated"] = _epi_stamp_considered(scenario_id, threshold, [])
         return out
     try:
         client = _epi_llm_client()
     except Exception as _e:                                  # noqa: BLE001 - SDK absent ou clé illisible
         logger.warning(f"Extraction des paramètres {scenario_id}: client LLM indisponible ({_e})")
+        # Rien n'a été examiné : ni date, ni « ok ». `status` restait « ok » ici, donc une
+        # panne du fournisseur se lisait comme une passe réussie sans valeur trouvée.
+        out["status"] = "llm_unavailable"
         return out                                           # les candidats restent comptés
     # ── map : ce qui est déjà extrait n'est pas redemandé ────────────────────
     cached, to_ask = [], []
@@ -485,8 +529,11 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
                      else "ok")
     if diseases:
         out["disease"] = max(diseases.items(), key=lambda kv: kv[1])[0]
+    # Ce que la passe a lu sans avoir à le demander : les pertinents qui ne mesurent rien.
+    out["n_dated"] = _epi_stamp_considered(scenario_id, threshold, sorted(valid_ids))
     logger.info(f"Paramètres épidémiologiques {scenario_id}: {len(candidates)} articles candidats, "
-                f"{out['n_with_values']} avec une valeur, paramètres={sorted(out['params'])}")
+                f"{out['n_with_values']} avec une valeur, {out['n_dated']} sans terme de "
+                f"mesure, paramètres={sorted(out['params'])}")
     return out
 
 
