@@ -468,6 +468,7 @@ export const fr = {
       todo: "{n} résultats manquent, sont partiels, ou sont plus vieux que le corpus.",
       priced: "{n} d'entre eux lisent chaque article : ils coûtent un appel de modèle par article.",
       note: "Mesuré sur les {relevant} articles pertinents des {corpus} du corpus. Lecture seule : rien n'est lancé d'ici.",
+      read: "{n} articles sur {of} ont été lus : les autres ont été lus aussi et ne portent pas ce fait.",
       footer: "Un résultat peut être vieux. Il ne doit jamais être absent : un résultat périmé est quand même servi, avec la date à laquelle il a été construit. « Sans objet » veut dire qu'il n'a encore rien à lire, et « pas pour cette revue » qu'une revue de littérature n'a pas de modèle.",
       state: {
         ready: "à jour",

@@ -309,6 +309,86 @@ def test_what_is_missing_is_priced_by_class(seeded):
     assert out["cost_of_todo"][ONE_PASS] >= 2, "pico and the others read every paper"
 
 
+# ── A gap that no spending can close is not a gap ────────────────────────────
+# Two coverages are bounded by what the papers themselves can carry, and both read as a
+# permanent, priced gap until this was separated: `epi_params` reported "221 of 819,
+# partial, one model call per paper" on the persistence review whose 221 candidate papers
+# are ALL extracted, and `place` reported 189 missing places on a review whose 819
+# extractions are done. An article that measures no parameter and a study that names no
+# place have been read; no money changes that. So the figure shown stays the FACT, and the
+# state follows the WORK.
+
+def test_a_bounded_coverage_declares_how_the_work_is_proven():
+    """The contract, not the answer: a coverage whose fact an article may be unable to
+    carry says in SQL what proves the work instead, or the panel sends a reviewer to buy a
+    pass over papers that were already read."""
+    by_key = {o["key"]: o for o in OUTPUTS}
+    assert by_key["epi_params"]["done"] == "d.epi_params_at IS NOT NULL", (
+        "the pass dates every relevant paper it considered, the one that measures nothing "
+        "included, and that date is what says the work happened")
+    assert "extraction_json" in by_key["place"]["done"], (
+        "a study whose extraction has run and that names no place will not name one on a "
+        "re-read: the work here is the extraction")
+    # And every other coverage proves itself by carrying its fact, which is the default.
+    for o in OUTPUTS:
+        if o["shape"] != COVERAGE:
+            continue
+        assert o["done"] is None or "d." in o["done"], (
+            f"{o['key']} proves its work with something that reads no column of the "
+            f"article: {o['done']!r}")
+        if o["key"] in ("pico", "extraction", "concepts", "rerank", "scores", "fulltext"):
+            assert o["done"] is None, (
+                f"{o['key']} writes a row for every paper it reads, so carrying the fact "
+                f"already proves the work")
+
+
+def test_a_paper_that_measures_no_parameter_is_read_not_missing(seeded):
+    """`epi_params` was partial for ever: the extraction only writes a row for a paper
+    whose text holds a measurement term, so the others could never carry one."""
+    with seeded.cursor() as cur:
+        # 9951 measures something and was extracted; 9952 was read by the same pass and
+        # holds no measurement term, so it carries the date and no result.
+        cur.execute("UPDATE literature_document SET epi_params_json = %s::jsonb, "
+                    "epi_params_at = NOW() WHERE id = 9951",
+                    (json.dumps({"v": 1, "parameters": [{"name": "r0", "value": 2.1}]}),))
+        cur.execute("UPDATE literature_document SET epi_params_at = NOW() WHERE id = 9952")
+    out = scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert (o["epi_params"]["n"], o["epi_params"]["of"]) == (1, 2), (
+        "the figure shown is the fact: one of the two relevant papers reports a parameter")
+    assert o["epi_params"]["n_done"] == 2, "and both were read"
+    assert o["epi_params"]["state"] == READY
+    assert "epi_params" not in out["todo"]
+
+
+def test_a_paper_the_pass_never_reached_is_still_missing(seeded):
+    """The other half of the same rule, or this would hide real work: a paper the pass has
+    not considered carries no date, and stays a gap."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET epi_params_json = %s::jsonb, "
+                    "epi_params_at = NOW() WHERE id = 9951", (json.dumps({"v": 1}),))
+    o = _by_key(scenario_outputs(SID, lang="en"))
+    assert (o["epi_params"]["n"], o["epi_params"]["n_done"]) == (1, 1)
+    assert o["epi_params"]["state"] == PARTIAL
+    assert "epi_params" in scenario_outputs(SID, lang="en")["todo"]
+
+
+def test_a_study_that_names_no_place_is_read_not_missing(seeded):
+    """The geography panel places 630 of 819 studies and that is the truth about the
+    papers, not a gap to fill: the 189 others were read and name no place."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET extraction_json = %s::jsonb "
+                    "WHERE id = 9952",
+                    (json.dumps({"source": "abstract", "ref": {}, "observations": []}),))
+    out = scenario_outputs(SID, lang="en")
+    o = _by_key(out)
+    assert (o["place"]["n"], o["place"]["of"]) == (1, 2), "what the map places, unchanged"
+    assert o["place"]["n_done"] == 2, "both extractions have run"
+    assert o["place"]["state"] == READY and "place" not in out["todo"]
+    # And the extraction line agrees, since it is the same work.
+    assert o["extraction"]["state"] == READY
+
+
 def test_an_empty_scenario_reports_no_object_rather_than_a_gap(seeded):
     """A corpus with nothing relevant has nothing to extract. That is `empty`, and it is
     not work: a list of fourteen red dots on a scenario nobody has searched yet would

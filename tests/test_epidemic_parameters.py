@@ -196,6 +196,100 @@ def test_a_result_read_from_the_abstract_alone_is_asked_again_once_the_full_text
     assert main._epi_cache_hit(fresh, None) is not None
 
 
+# ── What the pass read, and not only what it found ───────────────────────────
+# The pass reads the title, the abstract and the full text of the WHOLE relevant subset to
+# choose its candidates, and only a candidate ever gets a row. So the completeness panel,
+# which counts the rows, read "221 of 819, partial, one model call per paper" on a review
+# whose 221 candidates are all extracted, and said it for ever: the other 598 papers hold
+# no measurement term and will never carry a parameter, whatever anyone spends. The pass
+# now dates every paper it considered, so what it read is a fact of its own.
+
+def _epi_dates(db_conn) -> dict[int, tuple[bool, bool]]:
+    """{id: (porte un résultat, porte une date)} pour les quatre articles du seed."""
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT id, epi_params_json IS NOT NULL, epi_params_at IS NOT NULL "
+                    "FROM literature_document WHERE id BETWEEN 9001 AND 9004 ORDER BY id")
+        return {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+
+
+def _epi_clean(db_conn) -> None:
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9001 AND 9004")
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+
+
+def test_the_pass_dates_every_paper_it_read_including_those_that_measure_nothing(
+        db_conn, monkeypatch):
+    _seed(db_conn)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_epi_llm_client", lambda: object())
+    # 9001 is answered for; 9002 is a candidate the model never answers about.
+    patch_app(monkeypatch, "_epi_extract_batch", lambda client, batch, hint: [
+        {"id": 9001, "disease": "chikungunya", "parameters": [{"name": "r0", "value": 2.1}]}])
+    try:
+        out = main.extract_epidemic_observations(SID, disease_hint="Chikungunya")
+        assert out["n_candidates"] == 2
+        assert out["n_dated"] == 2, "9003 and 9004 were read and hold no measurement term"
+        assert _epi_dates(db_conn) == {
+            9001: (True, True),      # read, and it measures something
+            9002: (False, False),    # a candidate nobody answered about: still to do
+            9003: (False, True),     # read, measures nothing: a result, not a gap
+            9004: (False, True),
+        }
+    finally:
+        _epi_clean(db_conn)
+
+
+def test_a_corpus_where_no_paper_measures_anything_is_a_result_not_a_gap(db_conn, monkeypatch):
+    """No candidate at all is the strongest case: not one model call is made, and the whole
+    relevant subset has still been read."""
+    _seed(db_conn)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_parameter_candidate_articles", lambda sid, thr=None, cap=0: [])
+    try:
+        out = main.extract_epidemic_observations(SID)
+        assert (out["n_candidates"], out["n_dated"], out["status"]) == (0, 4, "ok")
+        assert all(dated for _json, dated in _epi_dates(db_conn).values())
+        assert not any(_json for _json, _dated in _epi_dates(db_conn).values()), (
+            "nothing is written into epi_params_json, which keeps its meaning: what the "
+            "model said about a paper it read")
+    finally:
+        _epi_clean(db_conn)
+
+
+def test_a_provider_that_never_answers_dates_nothing_and_says_so(db_conn, monkeypatch):
+    """The rule that keeps the date honest. `status` read "ok" when the client itself could
+    not be built, so a provider outage looked like a pass that found nothing."""
+    _seed(db_conn)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    def _no_client():
+        raise RuntimeError("the SDK is not installed")
+
+    patch_app(monkeypatch, "_epi_llm_client", _no_client)
+    try:
+        out = main.extract_epidemic_observations(SID)
+        assert out["status"] == "llm_unavailable" and out["n_dated"] == 0
+        assert out["n_candidates"] == 2, "the candidates are still counted"
+        assert not any(dated for _json, dated in _epi_dates(db_conn).values()), (
+            "nothing was read, so nothing is dated")
+    finally:
+        _epi_clean(db_conn)
+
+
+def test_without_a_key_nothing_is_dated(db_conn, monkeypatch):
+    """A date that grew with no key would say the work happened when none can."""
+    _seed(db_conn)
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    try:
+        out = main.extract_epidemic_observations(SID)
+        assert out["status"] == "no_key" and out["n_dated"] == 0
+        assert not any(dated for _json, dated in _epi_dates(db_conn).values())
+    finally:
+        _epi_clean(db_conn)
+
+
 FT_IDS = (9011, 9012, 9013, 9014)
 
 

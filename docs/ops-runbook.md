@@ -465,3 +465,34 @@ An empty `replayed_from_cache` on a scenario that was searched means nothing is 
 under the key, so the next search is a full one. Either the answers expired, or the
 strategy was edited (`PUT .../search-strategy` forgets them on purpose, since the corpus
 must be rebuilt on the new boolean and the old answers belong to the old one).
+
+---
+
+## 13. Reading the completeness panel when the figure and the state disagree
+
+`GET /user-scenarios/{id}/outputs` answers, line by line, what a finished scenario should
+hold. Two kinds of line:
+
+- an **artefact** is built once and stored, so it can be missing, or older than the corpus;
+- a **coverage** is a fact cached on each article, so it is partial until every article
+  carries it.
+
+Two coverages are bounded by what the papers themselves can say, and those two show a
+figure and a state that do not move together:
+
+- **Epidemiological parameters**: "221 of 819" is the yield, the papers that report an R₀,
+  an incubation period, a case fatality. The pass reads the title, the abstract and the
+  full text of the whole relevant subset to find them, and dates every article it read
+  (`epi_params_at`), the one that measures nothing included. So the state is `ready` at
+  221 of 819: the 598 others were read and hold no measurement term, and no spending will
+  put one there. `GET /scenarios/{id}/epidemic-parameters/candidates` counts the candidates
+  with no model call, and that count is the one the pass works through.
+- **Place of each study**: "630 of 819" is what the map places. The work behind it is the
+  extraction, so the state follows the extraction: a study that was read and names no place
+  is a fact about the paper, not a gap.
+
+What this means in practice: the per-article price the panel announces counts the articles
+the WORK has not reached, never the articles that carry no fact. Before this rule the two
+lines read "partial, one model call per article" for ever on all four partner reviews, and
+pressing the button did nothing because every candidate was already extracted. If a line
+looks stuck at partial, read the tooltip on its figure: it says how many papers were read.

@@ -468,6 +468,7 @@ export const en: Translations = {
       todo: "{n} outputs are missing, partial or older than the corpus.",
       priced: "{n} of them read every paper, so they cost one model call per paper.",
       note: "Measured over the {relevant} relevant articles of the {corpus} in the corpus. Read only: nothing is started from here.",
+      read: "{n} papers of {of} have been read: the others were read too and carry no such fact.",
       footer: "An output may be old. It must never be absent: a stale one is still served, with the date it was built. \"Without object\" means there is nothing yet for it to read, and \"not for this review\" means a literature review has no model.",
       state: {
         ready: "current",
