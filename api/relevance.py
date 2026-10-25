@@ -11,6 +11,7 @@ import threading
 from typing import Any
 
 from fastapi import Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy import text
 
 from .core import (
@@ -1299,6 +1300,133 @@ def _maps_follow_rerank(scenario_id: str, ce: dict | None) -> None:
             mark_corpus_moved(_c, scenario_id)
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"Rerank {scenario_id}: caches dérivés non invalidés ({_e}).")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Essayer une formulation de requête sans rien écrire ni rien repayer
+# ─────────────────────────────────────────────────────────────────────────────
+# Les deux scores qui décident de la pertinence reçoivent la STRATÉGIE BOOLÉENNE comme
+# requête : sur les revues des partenaires, 3 200 caractères de termes MeSH et de synonymes
+# entre parenthèses, une fois les tags de champ retirés. Un cross-encoder est entraîné sur
+# des questions en langue naturelle ; un plongement s'accommode mieux d'un sac de termes.
+# Personne ne pouvait le vérifier : changer la requête voulait dire relancer le scoring de
+# tout un corpus, donc payer, écrire, et déplacer le sous-ensemble pertinent.
+#
+# Cette sonde répond à la question sans rien de tout cela. Elle prend un TEXTE, le plonge
+# avec le modèle de production, rend le cosinus de chaque article demandé, éventuellement
+# son score de cross-encoder pour le même texte, et la décision du relecteur à côté. Elle
+# n'écrit rien, jamais : c'est une mesure, pas une passe.
+#: Au-delà, la sonde refuse : elle est faite pour mesurer sur un jeu étiqueté, pas pour
+#: reranker un corpus par la bande (ce que fait `POST /rerank`, qui lui est compté).
+PROBE_MAX_DOCS = 5_000
+
+
+class RelevanceProbeIn(BaseModel):
+    """Le texte à essayer, et sur quels articles."""
+    query: str | None = None          # à défaut, la requête du scénario, telle quelle
+    ids: list[int] | None = None      # à défaut, les articles que des relecteurs ont tranchés
+    cross_encoder: bool = False       # explicite : c'est la seule moitié qui est facturée
+
+
+@app.post("/scenarios/{scenario_id}/relevance-probe")
+def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
+                    _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Ce que vaudrait CETTE formulation de la requête, sur ces articles, sans rien écrire.
+
+    Un appel de plongement pour la requête, puis du SQL ; le cross-encoder seulement s'il
+    est demandé, et la réponse dit combien de lots il a coûté. Les scores stockés ne sont
+    pas touchés : la sonde sert à comparer deux façons de poser la même question avant de
+    décider laquelle le pipeline doit poser."""
+    row = _get_user_scenario_or_404(scenario_id)
+    query = (body.query if body.query is not None else (row.get("query") or "")).strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Aucune requête à essayer.")
+
+    ids = [int(i) for i in (body.ids or [])]
+    with engine.connect() as conn:
+        if not ids:
+            ids = [int(r[0]) for r in conn.execute(text(f"""
+                SELECT d.id
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+                WHERE {screening_status_sql('d', 'ars')} IN ('included', 'excluded')
+                ORDER BY d.id
+            """), {"sid": scenario_id}).all()]
+        if len(ids) > PROBE_MAX_DOCS:
+            raise HTTPException(status_code=400,
+                                detail=f"{len(ids)} articles demandés, {PROBE_MAX_DOCS} au plus.")
+        if not ids:
+            return {"scenario_id": scenario_id, "n": 0, "articles": [],
+                    "message": "Aucun article tranché par un relecteur, et aucune liste donnée."}
+        rows = conn.execute(text(f"""
+            SELECT d.id, d.title, d.abstract,
+                   {screening_status_sql('d', 'ars')} AS status,
+                   ars.similarity_score AS stored_cosine, ars.rerank_score AS stored_rerank
+            FROM literature_document d
+            JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+            WHERE d.id = ANY(CAST(:ids AS bigint[]))
+            ORDER BY d.id
+        """), {"sid": scenario_id, "ids": ids}).mappings().all()
+
+    out: dict[int, dict[str, Any]] = {
+        int(r["id"]): {"id": int(r["id"]), "status": r["status"],
+                       "stored_cosine": r["stored_cosine"], "stored_rerank": r["stored_rerank"],
+                       "cosine": None, "rerank": None} for r in rows}
+
+    # ── Le cosinus, avec le modèle de production, sans écrire le score ───────
+    # La moitié qui échoue n'emporte pas l'autre : sans pgvector (le cas de l'intégration
+    # continue) ou sans clé, la sonde rend quand même les décisions et, si on l'a demandé,
+    # les scores du cross-encoder, et DIT ce qui lui a manqué.
+    qv = _embed_query_vector(query)
+    cosine_error: str | None = None
+    if qv:
+        try:
+            with engine.connect() as conn:
+                for r in conn.execute(text("""
+                    SELECT c.document_id AS id, MAX(1 - (c.embedding <=> CAST(:q AS vector))) AS sim
+                    FROM document_chunk c
+                    WHERE c.document_id = ANY(CAST(:ids AS bigint[]))
+                      AND c.embedding IS NOT NULL AND c.chunk_type = 'title_abstract'
+                    GROUP BY c.document_id
+                """), {"q": qv, "ids": list(out)}).mappings():
+                    if int(r["id"]) in out:
+                        out[int(r["id"])]["cosine"] = float(r["sim"])
+        except Exception as _e:                              # noqa: BLE001
+            cosine_error = redact_keys(str(_e))[:200]
+            logger.warning(f"relevance_probe {scenario_id}: cosinus indisponible ({_e})")
+
+    # ── Le cross-encoder, seulement si on l'a demandé, et chiffré ────────────
+    ce: dict[str, Any] = {"asked": bool(body.cross_encoder), "scored": 0, "calls": 0,
+                          "failed": 0, "last_error": None}
+    if body.cross_encoder:
+        # La requête passe par la même préparation que le balayage (tags de champ retirés,
+        # bornée), sinon la version booléenne mesurée ici ne serait pas celle qui tourne.
+        ce_query = rerank_query_text(query)
+        scorable = [r for r in rows if (r["abstract"] or "") and len(r["abstract"]) > 30]
+        for i in range(0, len(scorable), _RERANK_BATCH):
+            batch = scorable[i:i + _RERANK_BATCH]
+            failure: dict[str, Any] = {}
+            scores = _cohere_rerank(ce_query, [rerank_document_text(b["title"], b["abstract"]) for b in batch],
+                                    failure=failure)
+            ce["calls"] += 1
+            if scores is None or len(scores) != len(batch):
+                ce["failed"] += 1
+                ce["last_error"] = redact_keys(str(failure.get("message") or ""))[:200] or None
+                if failure.get("permanent"):
+                    break
+                continue
+            for b, s in zip(batch, scores):
+                out[int(b["id"])]["rerank"] = float(s)
+                ce["scored"] += 1
+
+    return {"scenario_id": scenario_id,
+            "query_chars": len(query), "query_head": query[:120],
+            "n": len(out),
+            "n_cosine": sum(1 for v in out.values() if v["cosine"] is not None),
+            "cross_encoder": ce,
+            "embedded": bool(qv),
+            "cosine_error": cosine_error,
+            "articles": list(out.values())}
 
 
 @app.get("/scenarios/{scenario_id}/rerank/status")
