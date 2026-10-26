@@ -74,6 +74,56 @@ def test_the_rule_is_written_once_per_pass():
     assert conc in (rows["concepts"]["done"] or "")
 
 
+#: Les garde-fous anti-boucle que le worker d'enrichissement créait dans SON fil, donc
+#: après que l'application se mette à servir.
+_LATE_COLUMNS = ("pico_attempts", "pico_fulltext_attempted", "abstract_backfill_attempted")
+
+
+def test_a_column_the_panel_reads_is_created_at_startup(db_conn):
+    """Le panneau lit `pico_attempts` depuis que l'illisible n'est plus une lacune, et
+    cette colonne naissait dans le fil du worker de fond : une requête qui la lit courait
+    contre ce fil et, sur une base neuve, perdait. Le panneau ne tombe pas (il est à
+    l'épreuve, cf. test_a_scenario_says_what_it_is_missing), il rend SEPT lignes de
+    couverture en « inconnu », parce que l'agrégat entier échoue pour une colonne.
+
+    On le reproduit en retirant les colonnes, puis on vérifie que le DDL de DÉMARRAGE les
+    rend. Elles sont remises dans tous les cas : la base du lot est partagée."""
+    from sqlalchemy import text
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    sid = f"{SID}-ddl"
+    try:
+        with main.engine.begin() as c:
+            c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": sid})
+            c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters, kind)"
+                           " VALUES (:s, 'DDL', 'dengue', 'boolean', '{}', 'review')"),
+                      {"s": sid})
+            for col in _LATE_COLUMNS:
+                c.execute(text(f"ALTER TABLE literature_document DROP COLUMN IF EXISTS {col}"))
+        unknown = [o["key"] for o in (main.scenario_outputs(sid, lang="en")["outputs"])
+                   if o.get("state") == main.UNKNOWN]
+        assert "pico" in unknown and "extraction" in unknown, (
+            "la reproduction ne reproduit rien : le panneau répond déjà")
+        # Le DDL de DÉMARRAGE les rend, et le prédicat du panneau s'exécute ensuite contre
+        # la vraie table. On vérifie le prédicat lui-même et non l'absence totale de ligne
+        # « inconnu » : l'agrégat du panneau est UNE requête, qui lit aussi des colonnes
+        # créées par d'autres modules, et un fichier de tests qui recrée
+        # `literature_document` les emporte (cf. le commentaire de la fixture).
+        main._ensure_bibliographic_columns()
+        with main.engine.connect() as c:
+            present = {r[0] for r in c.execute(text(
+                "SELECT column_name FROM information_schema.columns WHERE table_name ="
+                " 'literature_document' AND column_name = ANY(:c)"), {"c": list(_LATE_COLUMNS)})}
+            assert present == set(_LATE_COLUMNS), f"le DDL de démarrage ne crée que {present}"
+            n = c.execute(text(f"SELECT COUNT(*) FILTER (WHERE "
+                               f"{pico_extractable_sql('d')}) FROM literature_document d")).scalar()
+        assert n is not None, "le prédicat du PICO ne s'exécute pas contre la table"
+    finally:
+        main._ensure_bibliographic_columns()                 # jamais laisser la base amputée
+        with main.engine.begin() as c:
+            c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": sid})
+
+
 @pytest.mark.parametrize("row", ROWS, ids=[str(r[0]) for r in ROWS])
 def test_the_python_predicate_of_the_concepts_agrees_with_its_sql(row):
     """Le seul des trois qui ait un jumeau Python : les deux doivent dire la même chose,

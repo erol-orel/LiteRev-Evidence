@@ -729,34 +729,14 @@ def startup_event() -> None:
                 logger.debug(f"BG PICO doc {row['id']}: {_pe}")
                 return None
 
-        # Colonne de suivi : évite de re-tenter indéfiniment les notices dont
-        # EuropePMC n'a pas de résumé (sinon le même lot bloquerait la file).
-        try:
-            with engine.begin() as _cc:
-                _cc.execute(text(
-                    "ALTER TABLE literature_document "
-                    "ADD COLUMN IF NOT EXISTS abstract_backfill_attempted BOOLEAN DEFAULT FALSE"
-                ))
-                # Garde-fou anti-boucle : ne ré-extraire le PICO « texte intégral »
-                # qu'UNE SEULE fois par article. Sans cela, tout article avec
-                # has_fulltext=TRUE mais SANS chunk fulltext exploitable garde
-                # pico_source='abstract' et re-matche le sélecteur PICO à CHAQUE
-                # cycle (30 s) → ré-extraction gpt-4.1-mini infinie = fuite de tokens.
-                _cc.execute(text(
-                    "ALTER TABLE literature_document "
-                    "ADD COLUMN IF NOT EXISTS pico_fulltext_attempted BOOLEAN DEFAULT FALSE"
-                ))
-                # Compteur de tentatives PICO. Un article dont l'extraction échoue
-                # de façon DÉTERMINISTE (sortie LLM malformée : clé manquante ou JSON
-                # invalide) revenait dans le sélecteur à CHAQUE cycle et était ré-envoyé
-                # à gpt-4.1-mini indéfiniment (même échec, temperature=0/seed=42) →
-                # 2e fuite de tokens. On borne à PICO_MAX_ATTEMPTS essais par article.
-                _cc.execute(text(
-                    "ALTER TABLE literature_document "
-                    "ADD COLUMN IF NOT EXISTS pico_attempts INTEGER DEFAULT 0"
-                ))
-        except Exception as _ce:
-            logger.warning(f"ensure backfill/pico-attempt columns: {_ce}")
+        # Les trois colonnes que ce bloc créait (abstract_backfill_attempted,
+        # pico_fulltext_attempted, pico_attempts) sont désormais créées au DÉMARRAGE, avec
+        # les autres colonnes que des requêtes lisent (_ensure_bibliographic_columns).
+        # Elles naissaient ici, dans le fil du worker, APRÈS que l'application se mette à
+        # servir : toute requête qui les lit courait contre ce fil, et sur une base neuve
+        # elle perdait. Le panneau de complétude lit `pico_attempts` depuis qu'un article
+        # illisible n'y est plus une lacune, et il échouait donc entièrement au premier
+        # appel ; un environnement sans ce worker ne les aurait jamais eues.
 
         logger.info("Background enrichment worker started (abstract backfill + embedding + PICO).")
         while True:
@@ -1025,6 +1005,21 @@ def _ensure_bibliographic_columns():
         # UPDATE … SET pico_extracted_at = :ts) et créées nulle part non plus.
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS has_fulltext BOOLEAN DEFAULT FALSE",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pico_extracted_at TIMESTAMP",
+        # Les trois garde-fous anti-boucle des passes de fond. Ils naissaient dans le fil
+        # du worker d'enrichissement, après que l'application se mette à servir : une
+        # requête qui les lit courait contre ce fil et, sur une base neuve, perdait. Le
+        # panneau de complétude lit `pico_attempts` (un article illisible n'est pas une
+        # lacune) et échouait ENTIÈREMENT pour cette seule colonne.
+        #   abstract_backfill_attempted : ne pas redemander sans fin à Europe PMC le résumé
+        #     d'une notice qui n'en a pas, sinon le même lot bloque la file ;
+        #   pico_fulltext_attempted : ne ré-extraire le PICO « texte intégral » qu'une fois,
+        #     sinon un article marqué has_fulltext sans morceau de texte exploitable
+        #     repasse à chaque cycle de 30 s ;
+        #   pico_attempts : borner les échecs DÉTERMINISTES (sortie LLM malformée, à
+        #     température 0), qui sans cela étaient repayés à chaque cycle.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS abstract_backfill_attempted BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pico_fulltext_attempted BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pico_attempts INTEGER DEFAULT 0",
     ]
     # Une instruction par transaction : une seule qui échoue ne doit pas faire annuler
     # les précédentes (cf. _exec_ddl_isolated).

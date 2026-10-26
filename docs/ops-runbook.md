@@ -751,6 +751,16 @@ Each returns TRUE or FALSE and never NULL, because the panel reads it under a `N
 which is exactly the bug in miniature. `n` still counts the FACT, so the figure on screen
 is never rounded up; it is the STATE that stops being partial for ever.
 
-`tests/test_nothing_to_read_is_not_a_gap.py` pins both halves: that the rule is one rule
-(the panel's `done` contains each worker's own predicate, and no bare literal), and that
-the panel counts as done what no pass will produce.
+One consequence, found by CI rather than by reading: `pico_attempts` (with
+`pico_fulltext_attempted` and `abstract_backfill_attempted`) was created inside the
+background enrichment worker's own thread, after the application had started serving. A
+query that reads it raced that thread, and on a fresh database it lost: the panel's
+aggregate is ONE statement, so a single missing column turned all seven coverage rows to
+`unknown`. The three now live with the other columns a query reads
+(`schema_boot._ensure_bibliographic_columns`, run at import). A column a request reads
+belongs in the startup DDL, never in a worker.
+
+`tests/test_nothing_to_read_is_not_a_gap.py` pins all of it: that the rule is one rule
+(the panel's `done` contains each worker's own predicate, and no bare literal), that the
+panel counts as done what no pass will produce, and that dropping those three columns
+reproduces the `unknown` rows while the startup DDL brings them back.
