@@ -622,10 +622,41 @@ caller can spend whatever it does; the scan stops before even reading the corpus
 `skipped_disabled`; the completeness panel stops asking for a pass that will not come; and
 the button that launched a catch-up scan is gone from the threshold bar.
 
-What does NOT change, deliberately: the 960,321 scores already stored stay, the scenarios
-that gate their relevant subset on a rerank threshold (COVID susceptibility, at 0.6055)
-keep that gate, and the screening queues that order by the stored rerank score keep that
-order. Muting stops new spending; it does not move a finished review.
+The 960,321 scores already stored stay, and nothing recomputes them. But nothing of them
+DECIDES any more either, which was the first attempt's mistake: leaving the gate and the
+order in place kept nothing, it only froze two decisions onto a signal that will never be
+computed again.
+
+- **The relevance gate.** `_get_scenario_rerank_threshold` and
+  `scenario_rerank_threshold_sql` read 0 while the cross-encoder is off, whatever the row
+  holds. A stored threshold cut the corpus by two rules: an article already scored below
+  it stayed out for good, while an article that arrived afterwards, with no score, passed
+  freely. Three reviews carried one, and it was doing most of the screening: HPAI
+  exposure ISS B held 1,019 records above its cosine threshold and the rerank gate removed
+  563 of them; COVID susceptibility held 1,013 and the gate removed 913, leaving a relevant
+  subset of 100. Those subsets widen back on deploy, which only ADDS articles, and the
+  background enrichment worker then extracts the PICO of the newcomers, 50 per 30-second
+  cycle. The stored value is kept and still served as `rerank_threshold_stored`, with
+  `rerank_threshold_dormant` saying it sleeps; the threshold bar names it instead of
+  showing a slider that cuts nothing, and a save no longer overwrites it.
+  To restore one deliberately: `PATCH /scenarios/{id}/settings` with `rerank_threshold`,
+  which takes effect only if the cross-encoder is switched on again.
+- **The order.** `relevance_order_sql` drops the rerank clauses while it is off. This is
+  coherence, not quality: `(rerank_score IS NOT NULL) DESC` put every scored article ahead
+  of every unscored one, so on a review whose scan had stopped halfway the queue showed the
+  old block first whatever the relevance. That order is not cosmetic, it decides the
+  Corpus tab, the exports, which articles the enrichment reads first, which the brief
+  quotes, and which the clustering and the graph project. On the ISS B stored scores both
+  signals are near chance anyway (AUC 0.512 for the rerank, 0.538 for the cosine, both
+  answering a 4,041-character Boolean string); what separates them is that the cosine can
+  still be recomputed on a question and reach 0.637, and the rerank cannot.
+
+Every one of those reads the switch AT READ TIME, so switching the cross-encoder back on
+restores the previous meaning with no migration. Four SQL fragments that used to be module
+constants (`digest._relevant`, `alerts._relevant_gate`, `exports._by_ids_sql`,
+`knowledge_graph._kg_node_sql` and `_concept_rows_sql`) are built per call for that reason:
+as constants they froze the gate and the order at import, and the similarity graph was
+still ranking on the muted score.
 
 To re-measure, set `COHERE_RERANK_ENABLED=1` on the server for the length of the
 measurement and use `POST /scenarios/{id}/relevance-probe` with `cross_encoder: true`,

@@ -1422,6 +1422,8 @@ copyQuery: "Copier",
       rerankOff: "off",
       rerankHelp: "Le rerank juge la pertinence à la question, le cosinus la proximité de vocabulaire. Sur un corpus thématique les deux divergent, et un article hors sujet peut avoir un cosinus plus élevé qu'un article du sujet. Ce second seuil est ce qui les sépare. Un article que le rerank n'a pas encore noté est gardé.",
       rerankFooter: "Le second seuil s'ajoute au premier : un article doit passer les deux. 0 le désactive, et c'est la valeur par défaut. Un article pas encore reranké est gardé plutôt que compté zéro.",
+      rerankDormant: "Seuil de rerank en sommeil : {value}, non appliqué",
+      rerankDormantHint: "Ce scénario porte un seuil de rerank réglé avant l'extinction du cross-encoder. Il n'est plus appliqué : un score de rerank ne sera plus calculé, donc le seuil retenait pour toujours les articles déjà notés en dessous, pendant qu'un article arrivé depuis, sans score, passait d'office. La porte de pertinence le lit donc 0, comme pour tout autre scénario. La valeur reste enregistrée et redeviendra effective si le cross-encoder est rallumé.",
       curve: {
         scoreSimilarity: "Cosinus",
         scoreRerank: "Rerank",

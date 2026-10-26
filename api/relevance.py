@@ -1984,7 +1984,13 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
 
     `similarity_threshold` est le seuil EN VIGUEUR (jamais un NULL ni une valeur stockée
     d'office), et `threshold_chosen` dit si une personne l'a réglé : un seuil de départ
-    ne se présente pas comme un choix."""
+    ne se présente pas comme un choix.
+
+    `rerank_threshold` est de même celui EN VIGUEUR, donc 0 quand le cross-encoder est
+    éteint ; `rerank_threshold_stored` garde la valeur réglée et `rerank_threshold_dormant`
+    dit que les deux diffèrent. Trois clés plutôt qu'une parce qu'un curseur qui montre
+    0,6412 sans filtrer rien, ou un 0 qui effacerait de l'écran un réglage que la base
+    porte encore, mentent tous les deux."""
     with engine.connect() as conn:
         row = conn.execute(text("""
             SELECT * FROM scenario_settings WHERE scenario_id = :sid
@@ -1997,6 +2003,8 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
             "threshold_chosen": False,
             "similarity_threshold_set_at": None,
             "rerank_threshold": DEFAULT_RERANK_THRESHOLD,
+            "rerank_threshold_stored": DEFAULT_RERANK_THRESHOLD,
+            "rerank_threshold_dormant": False,
             "double_blind_below_sample": 0,
             "brief_generated_at": None,
             "variables_validated": False,
@@ -2008,8 +2016,11 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
     out["threshold_chosen"] = info["chosen"]
     # NULL en base veut dire « jamais réglé », et la porte le lit comme 0. L'interface doit
     # lire la même chose, sans quoi le curseur s'afficherait vide sur un corpus non filtré.
-    if out.get("rerank_threshold") is None:
-        out["rerank_threshold"] = DEFAULT_RERANK_THRESHOLD
+    _stored = out.get("rerank_threshold")
+    _stored = DEFAULT_RERANK_THRESHOLD if _stored is None else float(_stored)
+    out["rerank_threshold"] = _get_scenario_rerank_threshold(scenario_id)
+    out["rerank_threshold_stored"] = _stored
+    out["rerank_threshold_dormant"] = _stored != out["rerank_threshold"]
     out["double_blind_below_sample"] = int(out.get("double_blind_below_sample") or 0)
     out["cached"] = {_blob_key(c): bool(row.get(c)) for c in _SETTINGS_BLOB_COLUMNS if c in row}
     return out
@@ -2172,9 +2183,15 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             "similarity_threshold": info["threshold"],
             "threshold_chosen": info["chosen"],
             "similarity_threshold_set_at": info["set_at"],
-            "rerank_threshold": (float(updated_row["rerank_threshold"])
-                                 if updated_row["rerank_threshold"] is not None
-                                 else DEFAULT_RERANK_THRESHOLD),
+            # En vigueur, stocké, et si les deux diffèrent : la même lecture que le GET,
+            # sans quoi l'écran afficherait après un PATCH un seuil que la porte n'applique
+            # pas, et le rechargement le contredirait.
+            "rerank_threshold": _get_scenario_rerank_threshold(scenario_id),
+            "rerank_threshold_stored": (float(updated_row["rerank_threshold"])
+                                        if updated_row["rerank_threshold"] is not None
+                                        else DEFAULT_RERANK_THRESHOLD),
+            "rerank_threshold_dormant": not CROSS_ENCODER_ENABLED and bool(
+                updated_row["rerank_threshold"]),
             "double_blind_below_sample": int(updated_row["double_blind_below_sample"] or 0),
             "variables_validated": bool(updated_row["variables_validated"]),
             "updated_at": updated_row["updated_at"].isoformat() if updated_row["updated_at"] else None,
@@ -2421,6 +2438,11 @@ def get_threshold_curve(scenario_id: str, target: int | None = None,
         "reachable": {"min": free + 1, "max": len(rows) + free} if rows else None,
         "with_parameter_total": sum(1 for _, p in rows if p),
         "scoring_in_progress": _rerank_job_active(scenario_id),
+        # Une courbe de rerank sur un cross-encoder éteint propose des coupes que la porte
+        # ne fera plus : le score est figé à ce qui a été payé, et le seuil se lit 0 partout
+        # ailleurs. La courbe reste calculée, pour celui qui rallume et pour la mesure,
+        # mais elle le DIT, et l'interface n'offre pas de curseur.
+        "disabled": score == "rerank" and not CROSS_ENCODER_ENABLED,
         # Un découpage par clusters ou par concepts ne juge que les articles pertinents AU
         # MOMENT où il est posé. Descendre le seuil sous cette frontière fait donc rentrer
         # des articles que la sélection n'a jamais vus, et la courbe les propose avec le

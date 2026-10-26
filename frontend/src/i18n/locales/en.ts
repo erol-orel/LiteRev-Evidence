@@ -1422,6 +1422,8 @@ copyQuery: "Copy",
       rerankOff: "off",
       rerankHelp: "The rerank judges relevance to the question, the cosine judges closeness of vocabulary. On a thematic corpus the two disagree, and off-topic papers can score higher on the cosine than on-topic ones. This second gate is what separates them. An article the rerank has not scored yet is kept.",
       rerankFooter: "The second threshold applies on top of the first: an article must clear both. 0 disables it, which is the default. An article not yet reranked is kept rather than counted as zero.",
+      rerankDormant: "Rerank threshold asleep: {value}, not applied",
+      rerankDormantHint: "This review carries a rerank threshold set before the cross-encoder was switched off. It no longer applies: no rerank score will ever be computed again, so the threshold held out the already-scored articles below it for good, while an article that arrived since, with no score, passed freely. The relevance gate therefore reads it as 0, as it does for every other review. The value stays stored and comes back into force if the cross-encoder is switched on again.",
       curve: {
         scoreSimilarity: "Cosine",
         scoreRerank: "Rerank",

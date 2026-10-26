@@ -220,7 +220,15 @@ def _build_knowledge_graph(
 # 0.40, alors que l'onglet Corpus, l'export et les extractions classent le second avant.
 # Les colonnes que l'ordre lit sont reprises sous leur nom, et l'ordre est appliqué à
 # `sub` comme document ET comme lien.
-_KG_NODE_SQL = f"""
+#
+# Construit À L'APPEL, et non une fois à l'import : l'ordre lit l'interrupteur du
+# cross-encoder (`relevance_order_sql`), et une constante de module l'aurait figé à ce
+# qu'il valait au démarrage. Le graphe aurait alors continué de classer sur un score
+# éteint jusqu'au prochain redémarrage, et aucun test n'aurait pu l'éprouver dans les deux
+# états. Le coût est une mise en forme de chaîne par appel, sur une requête qui lit
+# ensuite des milliers d'embeddings.
+def _kg_node_sql() -> str:
+    return f"""
     SELECT * FROM (
         SELECT DISTINCT ON (d.id)
             d.id, d.title, d.year, d.journal, d.study_design, d.quality_score,
@@ -263,7 +271,7 @@ def _compute_user_kg(scenario_id: str, max_nodes: int = 400, min_similarity: flo
     # centaines d'articles hors-sujet ramenés par la fédération.
     _thr = _get_scenario_threshold(scenario_id)
     _relevant = " AND " + f"{relevant_gate_tail_sql('d', 'ars', ':thr')}"
-    sql = _KG_NODE_SQL.format(
+    sql = _kg_node_sql().format(
         join=("JOIN article_scenarios ars ON ars.document_id = d.id"
               " JOIN document_chunk c ON c.document_id = d.id"),
         where="ars.scenario_id = :sid" + _relevant,
@@ -916,7 +924,10 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
             "n_with_concepts": n_with, "description": description}
 
 
-_CONCEPT_ROWS_SQL = f"""
+# Construit à l'appel : la porte lit l'interrupteur du cross-encoder, et une constante
+# de module l'aurait figée à l'import.
+def _concept_rows_sql() -> str:
+    return f"""
     SELECT d.id, d.title, d.year, d.quality_score AS quality, d.doi, d.pmid, d.country,
            d.study_design, d.pico_json, d.metadata_json, d.keywords, d.concepts_json, d.abstract,
            COALESCE(d.concepts_attempts, 0) AS concepts_attempts,
@@ -931,6 +942,8 @@ _CONCEPT_ROWS_SQL = f"""
              ars.similarity_score DESC NULLS LAST, d.year DESC NULLS LAST, d.id
     LIMIT :cap
 """
+
+
 # Aucun plafond par défaut : la carte compte les concepts de TOUS les articles pertinents
 # (lecture de colonnes déjà extraites, sans LLM). > 0 pose un plafond d'exploitation.
 CONCEPT_GRAPH_MAX_ARTICLES = int(os.getenv("CONCEPT_GRAPH_MAX_ARTICLES", "0") or 0)
@@ -940,7 +953,7 @@ def _concept_rows(scenario_id: str) -> tuple[list[dict], int]:
     thr = _get_scenario_threshold(scenario_id)
     _cap = CONCEPT_GRAPH_MAX_ARTICLES if CONCEPT_GRAPH_MAX_ARTICLES > 0 else None
     with engine.connect() as conn:
-        rows = [dict(r) for r in conn.execute(text(_CONCEPT_ROWS_SQL),
+        rows = [dict(r) for r in conn.execute(text(_concept_rows_sql()),
                                               {"sid": scenario_id, "thr": thr,
                                                "cap": _cap}).mappings().all()]
         n_total = conn.execute(text(

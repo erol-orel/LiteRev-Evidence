@@ -3590,8 +3590,15 @@ export interface ScenarioSettings {
   threshold_chosen?: boolean;
   similarity_threshold_set_at?: string | null;
   /** The second gate, on the rerank score. 0 means no filtering, which is the default
-   *  and exactly the behaviour that existed before it was added. */
+   *  and exactly the behaviour that existed before it was added. This is the threshold
+   *  IN FORCE, so 0 whenever the cross-encoder is off, whatever the database holds. */
   rerank_threshold: number;
+  /** The threshold as STORED, which differs from the one in force only when the
+   *  cross-encoder is off and somebody had set one. `dormant` says the two differ: the
+   *  screen then names the sleeping setting instead of showing a slider that cuts
+   *  nothing, and a save leaves it where it is. */
+  rerank_threshold_stored?: number;
+  rerank_threshold_dormant?: boolean;
   /** Size of the double-blind audit sample drawn below the threshold (0 = off). */
   double_blind_below_sample?: number;
   brief_generated_at: string | null;

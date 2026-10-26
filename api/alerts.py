@@ -264,8 +264,10 @@ def _count_new_articles_for_scenario(conn, scenario_id: str, since) -> int:
 # non tenue que ce projet retire partout ailleurs.
 
 # Gate de pertinence : le MÊME prédicat que partout (jamais les exclus, inclus par un
-# relecteur ou au-dessus du seuil).
-_RELEVANT_GATE = f"""
+# relecteur ou au-dessus du seuil). Construit à l'appel : la porte lit l'interrupteur du
+# cross-encoder, et une constante de module l'aurait figé à l'import.
+def _relevant_gate() -> str:
+    return f"""
       AND {relevant_gate_tail_sql('d', 'a', ':thr')}
 """
 
@@ -286,7 +288,7 @@ def _new_relevant_rows(conn, scenario_id: str, since, threshold: float) -> list[
         JOIN article_scenarios a ON a.document_id = d.id AND a.scenario_id = :sid
         WHERE d.is_duplicate IS NOT TRUE
           AND {_IS_NEW}
-          {_RELEVANT_GATE}
+          {_relevant_gate()}
         ORDER BY COALESCE(a.rerank_score, a.similarity_score, 0) DESC NULLS LAST, d.id
     """), {"sid": scenario_id, "since": since, "thr": float(threshold)}).mappings().all()]
 
