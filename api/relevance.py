@@ -193,6 +193,111 @@ def _ensure_score_pass_table() -> None:
         logger.warning(f"_ensure_score_pass_table: {_e}")
 
 
+# ── Sur quel texte les deux scores jugent ─────────────────────────────────────────────
+# Le cosinus et le cross-encoder comparent chaque article à UN texte. C'était la requête
+# du scénario, donc sur une revue de partenaire une stratégie booléenne de 3 211
+# caractères, que ni un plongement ni un cross-encoder ne lisent : la mesure est portée
+# par le commentaire de `SCORING_QUESTION_MAX_CHARS`, dans api/search.py. Un scénario peut
+# désormais porter la MÊME question écrite en une phrase, et les deux scores la reçoivent
+# à la place de la stratégie.
+#
+# `user_scenarios.scoring_question` a trois états, et c'est lui l'interrupteur :
+#   NULL  : personne n'a posé la question. Les deux scores lisent la requête, comme avant.
+#           C'est l'état des quatre revues des partenaires, et rien ne l'en sort tout
+#           seul : seul le premier `populate` d'un scénario NEUF (aucun score encore
+#           écrit), ou un relecteur depuis l'onglet Stratégie.
+#   ''    : examinée, rien à ajouter (la requête est déjà une phrase). On ne redemande
+#           donc plus au modèle à chaque passage.
+#   texte : la phrase que les deux scores comparent aux articles.
+def scenario_scoring_question(scenario_id: str, conn=None) -> str:
+    """La phrase sur laquelle ce scénario juge la pertinence, "" s'il n'en a pas.
+
+    Jamais bloquante : une base qui n'a pas encore la colonne, ou un scénario qui n'existe
+    pas, répond "" et les scores lisent la requête, l'ancien comportement exactement."""
+    _sql = text("SELECT scoring_question FROM user_scenarios WHERE id = :sid")
+    try:
+        if conn is not None:
+            got = conn.execute(_sql, {"sid": scenario_id}).scalar()
+        else:
+            with engine.connect() as _c:
+                got = _c.execute(_sql, {"sid": scenario_id}).scalar()
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"scenario_scoring_question {scenario_id}: {_e}")
+        return ""
+    return " ".join(str(got or "").split())
+
+
+def scoring_query_text(scenario_id: str, query: str) -> str:
+    """Le texte que les deux scores comparent aux articles : la question du scénario quand
+    il en a une, sinon sa requête.
+
+    IDEMPOTENTE (résoudre une question déjà résolue rend la même question), ce qui permet
+    de l'appliquer au bord de chaque fonction de score et de chaque empreinte de passage,
+    sans qu'aucun appelant ait à savoir lequel des deux textes il tient."""
+    return scenario_scoring_question(scenario_id) or (query or "")
+
+
+def store_scoring_question(scenario_id: str, question: str, by: str = "model") -> str:
+    """Écrire la question d'un scénario, et dire QUI l'a écrite (`model` ou `reviewer`) :
+    un relecteur doit pouvoir lire la phrase et savoir si la régénérer lui coûte la
+    sienne. Renvoie la question enregistrée, bornée. LÈVE si l'écriture échoue."""
+    from .search import SCORING_QUESTION_MAX_CHARS
+    text_ = " ".join((question or "").split())[:SCORING_QUESTION_MAX_CHARS]
+    with engine.begin() as _c:
+        _c.execute(text("UPDATE user_scenarios SET scoring_question = :q, "
+                        "scoring_question_by = :by, updated_at = NOW() WHERE id = :sid"),
+                   {"q": text_, "by": (by or "model")[:16], "sid": scenario_id})
+    return text_
+
+
+def ensure_scoring_question(scenario_id: str, query: str) -> str | None:
+    """Donner sa question à un scénario NEUF, une fois, et ne toucher à aucun autre.
+
+    Appelée au `populate`, avant tout score. Elle n'écrit que si la colonne est NULL
+    (personne n'a posé la question) ET que le scénario ne porte encore AUCUN score : un
+    corpus déjà scoré garderait sinon des scores répondant à une question et un ordre
+    répondant à une autre, et il faudrait tout rescorer, donc tout repayer, pour les
+    réconcilier. C'est cette borne qui laisse les quatre revues des partenaires exactement
+    où elles sont, pendant qu'un scénario créé après ce changement part avec sa phrase.
+
+    Renvoie la question écrite ; "" quand la requête est déjà une phrase (rien à ajouter,
+    et on ne redemandera plus) ; None quand rien n'a été décidé, et qu'un prochain passage
+    reposera la question : colonne déjà posée, corpus déjà scoré, ou modèle indisponible."""
+    try:
+        with engine.connect() as _c:
+            row = _c.execute(text("""
+                SELECT sc.scoring_question IS NOT NULL AS asked,
+                       EXISTS (SELECT 1 FROM article_scenarios a
+                                WHERE a.scenario_id = sc.id
+                                  AND (a.similarity_score IS NOT NULL
+                                       OR a.rerank_score IS NOT NULL)) AS scored
+                  FROM user_scenarios sc WHERE sc.id = :sid
+            """), {"sid": scenario_id}).mappings().first()
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"ensure_scoring_question {scenario_id}: {_e}")
+        return None
+    if not row or row["asked"] or row["scored"]:
+        return None
+    from .search import _generate_scoring_question, _is_boolean_strategy
+    try:
+        # Une requête qui est déjà une phrase EST la question : on enregistre "" pour ne
+        # plus reposer la question à chaque passage, et les scores lisent la requête.
+        if not _is_boolean_strategy(query):
+            return store_scoring_question(scenario_id, "", by="query")
+        question = _generate_scoring_question(query)
+        if not question:
+            # Modèle absent ou réponse inutilisable : la colonne reste NULL, donc les
+            # scores lisent la stratégie et le prochain populate réessaiera.
+            return None
+        got = store_scoring_question(scenario_id, question, by="model")
+        logger.info(f"Scénario {scenario_id} : question de scoring écrite, "
+                    f"{len(got)} caractères pour une stratégie de {len(query or '')}.")
+        return got
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"ensure_scoring_question {scenario_id} write: {_e}")
+        return None
+
+
 def score_query_sha(query: str) -> str:
     """L'empreinte de la question telle que le score la lit. Pure."""
     import hashlib
@@ -203,8 +308,14 @@ def needs_full_score_pass(scenario_id: str, query: str, kind: str) -> bool:
     """Faut-il rebalayer TOUT le corpus pour ce score, ou seulement les manques ?
 
     Vrai quand aucun balayage complet n'est enregistré pour cette question : un corpus
-    neuf, une question modifiée, ou une base qui ne retient pas encore la trace."""
+    neuf, une question modifiée, ou une base qui ne retient pas encore la trace.
+
+    L'empreinte porte sur le texte RÉELLEMENT comparé aux articles (`scoring_query_text`),
+    sinon un relecteur qui réécrit la phrase du scénario laisserait l'empreinte de la
+    stratégie en place, et les scores qui répondent à l'ancienne question ne seraient
+    jamais refaits."""
     _ensure_score_pass_table()
+    query = scoring_query_text(scenario_id, query)
     try:
         with engine.connect() as _c:
             got = _c.execute(text("""
@@ -218,8 +329,10 @@ def needs_full_score_pass(scenario_id: str, query: str, kind: str) -> bool:
 
 
 def note_full_score_pass(scenario_id: str, query: str, kind: str) -> None:
-    """Retenir que le corpus a été balayé en entier pour cette question."""
+    """Retenir que le corpus a été balayé en entier pour cette question. Elle est résolue
+    comme dans `needs_full_score_pass` : les deux empreintes portent sur le même texte."""
     _ensure_score_pass_table()
+    query = scoring_query_text(scenario_id, query)
     try:
         with engine.begin() as _c:
             _c.execute(text("""
@@ -361,6 +474,10 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                 "crossed_threshold": 0, "cleared": 0, "fallback_failed": 0,
                 "fallback_batches_failed": 0, "partial": False, "partial_reason": None,
                 "retry_after_s": None, "unscored": None, "retryable": None, "error": None})
+    # Le texte comparé aux articles : la question du scénario s'il en a une (cf.
+    # `scoring_query_text`), sinon sa requête. Résolu ICI, au bord de la fonction, et non
+    # chez les six appelants, pour qu'aucun chemin de score ne puisse y échapper.
+    query = scoring_query_text(scenario_id, query)
     try:
         from llm_usage import MeteredOpenAI as _OAI
         _client = _OAI(timeout=90.0)
@@ -786,6 +903,9 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
     heures sans rien dire."""
     out: dict[str, Any] = {"scored": 0, "batches_ok": 0, "batches_failed": 0, "candidates": 0,
                            "skipped_no_key": 0, "last_error": None, "stopped": None}
+    # Même résolution que pour le cosinus, au même endroit : les deux scores d'un scénario
+    # répondent toujours à la même question, sinon son ordre et sa porte divergeraient.
+    query = scoring_query_text(scenario_id, query)
 
     def _report() -> None:
         if progress is not None:
@@ -1323,7 +1443,7 @@ PROBE_MAX_DOCS = 5_000
 
 class RelevanceProbeIn(BaseModel):
     """Le texte à essayer, et sur quels articles."""
-    query: str | None = None          # à défaut, la requête du scénario, telle quelle
+    query: str | None = None          # à défaut, le texte sur lequel ce scénario juge
     ids: list[int] | None = None      # à défaut, les articles que des relecteurs ont tranchés
     cross_encoder: bool = False       # explicite : c'est la seule moitié qui est facturée
 
@@ -1338,7 +1458,12 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
     pas touchés : la sonde sert à comparer deux façons de poser la même question avant de
     décider laquelle le pipeline doit poser."""
     row = _get_user_scenario_or_404(scenario_id)
-    query = (body.query if body.query is not None else (row.get("query") or "")).strip()
+    # À défaut de texte, celui que les deux scores de ce scénario reçoivent RÉELLEMENT :
+    # sa question s'il en a une, sinon sa requête. Autrement la mesure « sans rien passer »
+    # serait celle d'un texte que le scénario n'utilise plus, et comparer une formulation
+    # à la formulation courante ne voudrait plus rien dire.
+    query = (body.query if body.query is not None
+             else scoring_query_text(scenario_id, row.get("query") or "")).strip()
     if not query:
         raise HTTPException(status_code=400, detail="Aucune requête à essayer.")
 

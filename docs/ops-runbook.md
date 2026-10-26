@@ -506,3 +506,56 @@ The same panel can no longer lose a half it could measure: the two reads, the co
 and the artefacts, each take their own connection. They shared one, so a single column the
 panel reads and the database does not have left the transaction in error and turned every
 line into "nobody knows", including those sitting there readable.
+
+## 14. The question the two relevance scores judge on
+
+Both relevance scores compare a record to one text: the cosine of an OpenAI embedding, and
+Cohere's cross-encoder. That text used to be the scenario's query, so on a partner review a
+Boolean strategy of 3,211 characters of MeSH terms, synonyms and parentheses once the field
+tags are stripped. Neither model reads that as a question, and it shows: measured with
+`POST /scenarios/{id}/relevance-probe` on the 1,467 records the ISS team decided (1,447 of
+them carrying an abstract the cross-encoder can read), the cosine scored AUC 0.538 and Cohere
+0.512, both at chance. The same question written as one sentence lifts both (+0.055 and
++0.072 paired record by record) and raises the papers the team kept that clear the
+scenario's threshold from 11 of 73 to 50 of 73. The same content written as a
+1,263 character paragraph was measured too, and it is the control that matters: on the cosine
+it was worth no more than the strategy (0.537), and on Cohere it stayed below the sentence
+(0.552). More text is not better, which is why the prompt asks for 40 to 90 words and the
+stored question is bounded at 1,500 characters.
+
+A scenario can therefore carry that sentence, in `user_scenarios.scoring_question`:
+
+- `NULL` means nobody asked the question, and both scores read the query, exactly as before.
+  This is the state of every scenario created before the change, the four partner reviews
+  included, and nothing moves them out of it on its own.
+- `''` means it was considered and there was nothing to add: the query is already a
+  sentence, so the model is not asked again.
+- a sentence is the text both scores receive.
+
+Where each thing happens:
+
+- the **search screen** proposes it while the strategy is still editable
+  (`POST /scoring-question`, which writes nothing), shows it beside the Boolean, lets the
+  user rewrite it or ask for another, and sends whatever is on screen with
+  `POST /user-scenarios`. So what the scores will judge on is what was read before the
+  search, and it is stored only on a scenario that is really new: an existing one returned
+  by the create upsert keeps its own, which is what protects a review under way;
+- a **new** scenario that arrives without one (the API, a script) gets one at its first
+  populate, and only if it carries no score yet (`ensure_scoring_question`,
+  `api/relevance.py`). A corpus that is already scored would otherwise hold scores
+  answering one question and an order answering another, and reconciling them means
+  rescoring everything, which Cohere bills;
+- a **reviewer** writes, replaces or removes it from the Strategy tab,
+  `PUT /user-scenarios/{id}/scoring-question`: a sentence saves it, `""` removes it, and a
+  body with no `question` asks the model for one. `GET .../search-strategy` reads it back.
+  On a scenario that already carries scores the first call is refused with 409 and the
+  count of scores it would stale; `confirm: true` passes, and nothing is written or spent
+  on the refusal;
+- the two scoring functions resolve it at their own edge (`scoring_query_text`), so no
+  scoring path can bypass it, and the fingerprint of the last full pass is taken on the
+  same text: rewriting the question is what makes the next pass a full one.
+
+What it costs: writing the question is one `bulk` model call per distinct strategy, cached
+in `search_strategy_cache` under a `sq:` key. Changing it on a review that already holds
+scores costs a full rescore, Cohere included, and the tab says so before anything runs
+(`scores_stale`). Saving by itself rescores nothing and moves no article.

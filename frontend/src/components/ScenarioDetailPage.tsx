@@ -190,9 +190,11 @@ import {
   type RerankJob,
   fetchSourceQueryPlan,
   putSearchStrategy,
+  putScoringQuestion,
   rerunScenarioSource,
   type SourceQueryPlan,
   type SavedSearchStrategy,
+  type SavedScoringQuestion,
 } from "../lib/api";
 import { pollJob, type PollHandle } from "../lib/poll";
 import {
@@ -314,6 +316,17 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<SavedSearchStrategy | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  // La phrase sur laquelle les deux scores de pertinence jugent. Ni le plongement ni le
+  // cross-encoder ne lisent une stratégie booléenne : ils comparent un article à une
+  // QUESTION, et la stratégie en tenait lieu. Elle vit à côté de la stratégie, parce que
+  // c'est le même écran qui répond à « sur quoi ce scénario juge-t-il ? ».
+  const [qEditing, setQEditing] = useState(false);
+  const [qDraft, setQDraft] = useState("");
+  const [qSaving, setQSaving] = useState(false);
+  const [qSaved, setQSaved] = useState<SavedScoringQuestion | null>(null);
+  const [qError, setQError] = useState<string | null>(null);
+  // L'intention refusée faute de confirmation, gardée telle quelle pour la renvoyer.
+  const [qConfirm, setQConfirm] = useState<{ question: string | null } | null>(null);
   // Une base interrogée de nouveau, seule : les autres sont rejouées depuis le cache.
   const [rerunning, setRerunning] = useState<string | null>(null);
   const [rerunNote, setRerunNote] = useState<string | null>(null);
@@ -373,6 +386,29 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
       .catch(e => setSaveError(e.message))
       .finally(() => setSaving(false));
   }, [draft, scenarioId]);
+
+  // `null` demande une question au modèle, "" la retire, une phrase l'enregistre.
+  // Enregistrer ne rescore rien : la réponse dit si les scores en base répondent encore
+  // au texte précédent, et c'est le prochain passage de score qui les refait. Un scénario
+  // déjà scoré refuse le premier appel et dit ce que refaire ses scores coûte : on garde
+  // alors l'intention sous la main, et le bouton de confirmation la renvoie telle quelle.
+  const saveQuestion = useCallback((next: string | null, confirm = false) => {
+    setQSaving(true);
+    setQError(null);
+    setQConfirm(null);
+    putScoringQuestion(scenarioId, next, confirm)
+      .then(res => {
+        setQSaved(res);
+        setQEditing(false);
+        setStrategy(s => (s ? { ...s, scoring_question: res.question,
+                                scoring_question_by: res.scoring_question_by } : s));
+      })
+      .catch(e => {
+        setQError(e.message);
+        if (e.needsConfirm) setQConfirm({ question: next });
+      })
+      .finally(() => setQSaving(false));
+  }, [scenarioId]);
 
   const rerunSource = useCallback((source: string) => {
     setRerunning(source);
@@ -438,6 +474,131 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
             <p className="text-[11px] text-white/45 leading-5">
               {t("scenarioDetail.queries.strategyIsWhatIsSent")}
             </p>
+          )}
+        </div>
+      )}
+      {/* La question sur laquelle les deux scores jugent. Une stratégie booléenne dit
+          quels articles entrent ; elle ne dit à aucun des deux modèles ce qu'on cherche,
+          puisqu'ils comparent un article à une question. Ce bloc rend la phrase lisible,
+          modifiable, et dit ce que l'enregistrer coûte. */}
+      {isUserScenario(scenarioId) && (
+        <div className="rounded-2xl border border-white/10 bg-white/3 p-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <MessageSquare size={12} className="text-brand-400" />
+            <span className="text-xs font-semibold text-brand-300 uppercase tracking-wider">
+              {t("scenarioDetail.queries.scoringQuestion")}
+            </span>
+            {strategy?.scoring_question && (
+              <>
+                <span className="text-[10px] text-white/35">
+                  {t("scenarioDetail.queries.queryChars")
+                    .replace("{chars}", strategy.scoring_question.length.toLocaleString())}
+                </span>
+                <span className="rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] text-white/50">
+                  {strategy.scoring_question_by === "reviewer"
+                    ? t("scenarioDetail.queries.scoringQuestionByReviewer")
+                    : t("scenarioDetail.queries.scoringQuestionByModel")}
+                </span>
+              </>
+            )}
+            {!qEditing && (
+              <div className="ml-auto flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  disabled={qSaving}
+                  onClick={() => saveQuestion(null)}
+                  className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition disabled:opacity-40"
+                >
+                  {qSaving
+                    ? t("scenarioDetail.queries.scoringQuestionWorking")
+                    : strategy?.scoring_question
+                      ? t("scenarioDetail.queries.scoringQuestionRegenerate")
+                      : t("scenarioDetail.queries.scoringQuestionGenerate")}
+                </button>
+                <button
+                  type="button"
+                  disabled={qSaving}
+                  onClick={() => { setQDraft(strategy?.scoring_question || ""); setQEditing(true); }}
+                  className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition disabled:opacity-40"
+                >
+                  {t("scenarioDetail.queries.scoringQuestionEdit")}
+                </button>
+                {strategy?.scoring_question && (
+                  <button
+                    type="button"
+                    disabled={qSaving}
+                    onClick={() => saveQuestion("")}
+                    className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/50 hover:bg-white/10 transition disabled:opacity-40"
+                  >
+                    {t("scenarioDetail.queries.scoringQuestionRemove")}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          <p className="text-[11px] text-white/45 leading-5">
+            {t("scenarioDetail.queries.scoringQuestionHint")}
+          </p>
+          {qEditing ? (
+            <div className="space-y-2">
+              <textarea
+                value={qDraft}
+                onChange={e => setQDraft(e.target.value)}
+                rows={5}
+                className="w-full rounded-xl border border-white/15 bg-white/[0.03] p-2 text-[12px]
+                           leading-5 text-white/85 outline-none focus:border-brand-400/50"
+              />
+              <p className="text-[11px] text-white/40 leading-5">
+                {t("scenarioDetail.queries.scoringQuestionEditHint")}
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={qSaving}
+                  onClick={() => saveQuestion(qDraft.trim())}
+                  className="rounded-lg border border-brand-400/40 bg-brand-500/15 px-2.5 py-1 text-[11px] text-brand-200 hover:bg-brand-500/25 transition disabled:opacity-40"
+                >
+                  {qSaving
+                    ? t("scenarioDetail.queries.scoringQuestionWorking")
+                    : t("scenarioDetail.queries.scoringQuestionSave")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQEditing(false)}
+                  className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:bg-white/10 transition"
+                >
+                  {t("scenarioDetail.queries.scoringQuestionCancel")}
+                </button>
+              </div>
+            </div>
+          ) : strategy?.scoring_question ? (
+            <p className="whitespace-pre-wrap break-words rounded-xl bg-white/[0.03] p-2 text-[12px] leading-5 text-white/80">
+              {strategy.scoring_question}
+            </p>
+          ) : (
+            <p className="text-[11px] text-white/40 leading-5">
+              {t("scenarioDetail.queries.scoringQuestionNone")
+                .replace("{chars}", (strategy?.general || detail.query || "").length.toLocaleString())}
+            </p>
+          )}
+          {qSaved && (
+            <p className="text-[11px] text-gold-300/80 leading-5">
+              {qSaved.scores_stale
+                ? t("scenarioDetail.queries.scoringQuestionSavedStale")
+                    .replace("{n}", qSaved.scored_articles.toLocaleString())
+                : t("scenarioDetail.queries.scoringQuestionSavedFresh")}
+            </p>
+          )}
+          {qError && <p className="text-[11px] text-rose-300 leading-5">{qError}</p>}
+          {qConfirm && (
+            <button
+              type="button"
+              disabled={qSaving}
+              onClick={() => saveQuestion(qConfirm.question, true)}
+              className="rounded-lg border border-rose-400/40 bg-rose-500/15 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/25 transition disabled:opacity-40"
+            >
+              {t("scenarioDetail.queries.scoringQuestionConfirm")}
+            </button>
           )}
         </div>
       )}

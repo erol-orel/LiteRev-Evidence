@@ -146,6 +146,15 @@ def _ensure_user_scenarios_table() -> None:
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_lang VARCHAR(8)",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
+            # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
+            # ni un plongement ni un cross-encoder ne lisent une stratégie booléenne de
+            # 3 000 caractères (cf. SCORING_QUESTION_MAX_CHARS, api/search.py). NULL dit
+            # que personne ne l'a posée, et les scores lisent alors la requête, comme
+            # avant : c'est l'état de tout scénario antérieur à ce changement.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question TEXT",
+            # Qui l'a écrite : `model`, `reviewer`, ou `query` quand la requête était déjà
+            # une phrase. Un relecteur doit savoir si régénérer lui coûte la sienne.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question_by VARCHAR(16)",
             # Chiffres PRISMA « identification » du dernier populate / rebuild (enregistrements
             # par source, doublons, uniques) - cf. _prisma_identification_figures.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS prisma_identification JSONB",
@@ -284,6 +293,14 @@ class UserScenarioIn(BaseModel):
     # Propriétaire (email) : relie le scénario à un utilisateur pour la living review
     # et les alertes email. Optionnel (les scénarios restent utilisables sans compte).
     owner_email: str | None = None
+    # La question sur laquelle les deux scores de pertinence jugeront, telle que l'écran de
+    # recherche l'a PROPOSÉE et telle que l'utilisateur l'a éventuellement réécrite
+    # (`POST /scoring-question`). Elle n'est posée que sur un scénario NEUF : un scénario
+    # existant renvoyé par l'upsert garde la sienne, c'est ce qui protège une revue en
+    # cours. Absente, le premier populate en écrit une (cf. `ensure_scoring_question`).
+    scoring_question: str | None = Field(default=None, max_length=2000)
+    #: `model` (proposée telle quelle) ou `reviewer` (réécrite avant de chercher).
+    scoring_question_by: str | None = Field(default=None, max_length=16)
 
     @field_validator("name", mode="before")
     @classmethod
@@ -636,6 +653,20 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
             "owner_email": payload.owner_email,
             "created_ip": client_ip(request) if request is not None else None,
         })
+        # La question lue à la recherche suit le scénario NEUF, pour que ce sur quoi les
+        # scores jugeront soit ce que l'utilisateur a vu et accepté. Sur ce chemin
+        # seulement : un scénario existant rendu par l'upsert plus haut garde la sienne.
+        _question = " ".join((payload.scoring_question or "").split())
+        if _question:
+            try:
+                conn.execute(text(
+                    "UPDATE user_scenarios SET scoring_question = :q, scoring_question_by = :by "
+                    "WHERE id = :id"),
+                    {"q": _question[:2000], "id": new_id,
+                     "by": payload.scoring_question_by
+                           if payload.scoring_question_by in ("model", "reviewer") else "model"})
+            except Exception as _e:                          # noqa: BLE001 - jamais bloquant
+                logger.warning(f"scoring question à la création {new_id}: {_e}")
         # Propriétaire renseigné → l'abonner aux alertes de SON scénario (living review).
         if payload.owner_email:
             try:
