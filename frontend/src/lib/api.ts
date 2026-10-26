@@ -3841,8 +3841,12 @@ export async function getRerankStatus(
   scenarioId: string,
 ): Promise<RerankJob & {
   /** Read from the database, not from the in-memory job: "idle" used to mean "I have
-   *  forgotten", since every deploy wipes the job. These say what is true now. */
+   *  forgotten", since every deploy wipes the job. These say what is true now.
+   *  `disabled`: the cross-encoder is off, so `missing` is 0 because no pass will come;
+   *  `missing_if_enabled` is what it would be. Measured against a review team's own
+   *  decisions, the paid cross-encoder ranks below the free semantic score. */
   scorable?: number; missing?: number; unscorable?: number;
+  disabled?: boolean; missing_if_enabled?: number;
 }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/rerank/status`);
   if (!r.ok) throw new Error(httpMessage(r.status));

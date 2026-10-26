@@ -42,7 +42,7 @@ from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, require_api_key
 from .digest import _rows
-from .relevance import rerank_scorable_sql
+from .relevance import CROSS_ENCODER_ENABLED, rerank_scorable_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
                              capabilities_for, normalise_kind, relevant_gate_sql)
@@ -181,11 +181,17 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # Il reste 471 scores à poser sur les quatre revues, soit cinq lots, et non une
     # centaine. La règle recopie celle du balayage, parce que c'est son travail à lui qui
     # est possible ou non.
+    # ÉTEINT depuis la mesure (cf. CROSS_ENCODER_ENABLED, api/relevance.py) : aucun
+    # passage ne viendra plus combler ces scores, donc la ligne ne demande plus rien.
+    # `done` le dit sans toucher au reste : tout article compte comme fait, l'état est
+    # `ready`, et le chiffre affiché reste ce que le corpus porte réellement. Rallumer
+    # l'interrupteur rend la ligne à son ancien sens, sans rien changer ici.
     _coverage("rerank", "ars.rerank_score IS NOT NULL", OF_CORPUS,
               "cross_encoder", ONE_PASS,
               "Cross-encoder scores", "Scores du cross-encoder",
               "POST /scenarios/{id}/rerank?missing_only=true", "review",
-              done=f"ars.rerank_score IS NOT NULL OR NOT ({rerank_scorable_sql('d')})"),
+              done=("TRUE" if not CROSS_ENCODER_ENABLED else
+                    f"ars.rerank_score IS NOT NULL OR NOT ({rerank_scorable_sql('d')})")),
     _coverage("fulltext", "d.has_fulltext IS TRUE", OF_RELEVANT,
               "fulltext", FREE,
               "Full texts", "Textes intégraux",
