@@ -197,7 +197,12 @@ def test_stored_figures_survive_a_round_trip(seeded):
     figures = main._prisma_identification_figures({"db_cache": 557, "openalex": 1673}, 2000, 3, 1990)
     main._store_prisma_identification(SID_RUN, figures)
     loaded = main._load_prisma_identification(SID_RUN)
-    assert loaded == json.loads(json.dumps(figures))
+    # Tout ce que la recherche a établi revient au caractère près. L'écriture AJOUTE
+    # désormais l'historique des recherches et leurs sommes (`_prisma_with_rounds`), parce
+    # que PRISMA demande les enregistrements identifiés sur toute la revue et non au
+    # dernier tour : les clés en plus sont cela, et rien de ce qui précède ne bouge.
+    assert loaded.items() >= json.loads(json.dumps(figures)).items()
+    assert loaded["rounds_count"] == 1
     assert main._load_prisma_identification(SID_OLD) is None
     assert main._load_prisma_identification("no-such-scenario") is None
 

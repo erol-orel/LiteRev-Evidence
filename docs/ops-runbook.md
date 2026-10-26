@@ -516,12 +516,14 @@ tags are stripped. Neither model reads that as a question, and it shows: measure
 `POST /scenarios/{id}/relevance-probe` on the 1,467 records the ISS team decided (1,447 of
 them carrying an abstract the cross-encoder can read), the cosine scored AUC 0.538 and Cohere
 0.512, both at chance. The same question written as one sentence lifts both (+0.055 and
-+0.072 paired record by record) and raises the papers the team kept that clear the
-scenario's threshold from 11 of 73 to 50 of 73. The same content written as a
-1,263 character paragraph was measured too, and it is the control that matters: on the cosine
-it was worth no more than the strategy (0.537), and on Cohere it stayed below the sentence
-(0.552). More text is not better, which is why the prompt asks for 40 to 90 words and the
-stored question is bounded at 1,500 characters.
++0.072 paired record by record). Asking production for a question from that review's own
+4,041 character strategy then measured better still, prompt v2 reaching AUC 0.637 and AP
+0.085 where that strategy scores 0.490, a shade below chance: screening the top tenth of
+the corpus finds 19 per cent of the papers the team kept, against 3 per cent on the
+strategy. The same content written as a 1,263 character paragraph is the control that
+matters: on the cosine it was worth no more than the strategy (0.537), and on Cohere it
+stayed below the sentence (0.552). More text is not better, which is why the prompt asks
+for 40 to 90 words and the stored question is bounded at 1,500 characters.
 
 A scenario can therefore carry that sentence, in `user_scenarios.scoring_question`:
 
@@ -569,3 +571,32 @@ What it costs: writing the question is one `bulk` model call per distinct strate
 in `search_strategy_cache` under a versioned `sq<n>:` key. Changing it on a review that already holds
 scores costs a full rescore, Cohere included, and the tab says so before anything runs
 (`scores_stale`). Saving by itself rescores nothing and moves no article.
+
+## 15. The PRISMA identification counts every search, not the last one
+
+PRISMA 2020 asks for the records identified per database over the whole review. A living
+review is searched more than once, and each search used to overwrite the figures of the
+one before: on the COVID exposure review the table read 104,580 identified from databases
+and 49,039 "kept from earlier searches", so a methods section would have published 104,580
+for a review whose databases supplied far more. The figures were not wrong, they did not
+answer the question asked.
+
+`user_scenarios.prisma_identification` now carries the searches themselves:
+
+- `rounds` holds one entry per populate, oldest first, each with its date and what each
+  database supplied, bounded at `PRISMA_MAX_ROUNDS` (20). A rebuild adds none: it queries
+  nothing, it recounts.
+- `records_by_source_all` and `records_identified_databases_all` are the exact sums over
+  those searches, served only past one known search, since with a single one they would
+  repeat the last-search figures and read as a total they are not.
+- `records_identified_floor` is for a review searched before the searches were kept, whose
+  history cannot be reconstructed. It adds this search to the records kept from the earlier
+  ones, which is a LOWER bound, never a total: the duplicates of those searches are no
+  longer counted. The panel says so in those words, and the next search replaces it with
+  the exact sum.
+
+What this means for the four partner reviews: their table keeps reporting the last search
+plus the floor until one of them is searched again. Nothing can recover the detail of what
+each database returned in their earlier rounds, because `source_fetch_cursor` keeps a row
+only while a source is cut off mid-read, and `source_query_cache` is keyed by query, so a
+second search on the same query overwrites the first.

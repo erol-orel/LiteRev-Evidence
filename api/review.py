@@ -371,6 +371,29 @@ def get_user_scenario_prisma(
             "method": str(_figures.get("method") or "populate"),
             "last_search": _figures.get("last_search") or None,
             "computed_at": _figures.get("computed_at"),
+            # ── Les TOURS de recherche ────────────────────────────────────────
+            # PRISMA demande les enregistrements identifiés par base sur TOUTE la revue.
+            # `by_source` ci-dessus est le dernier tour, qui est ce que le tableau
+            # affichait comme s'il était le total. `rounds` porte chaque recherche avec
+            # sa date, et `*_all` leur somme exacte, depuis que les tours sont gardés.
+            # Un scénario cherché avant n'a qu'un tour connu : sa somme vaudrait alors ce
+            # dernier tour et serait fausse, donc elle n'est pas servie, et c'est le
+            # PLANCHER qui l'est, nommé comme tel.
+            "rounds": [{"computed_at": r.get("computed_at"),
+                        "records_identified_databases": int(r.get("records_identified_databases") or 0),
+                        "records_identified_library": int(r.get("records_identified_library") or 0),
+                        "by_source": {str(k): int(v or 0)
+                                      for k, v in (r.get("records_by_source") or {}).items()}}
+                       for r in (_figures.get("rounds") or []) if isinstance(r, dict)],
+            "rounds_count": int(_figures.get("rounds_count") or 0),
+            **({"by_source_all": {str(k): int(v or 0) for k, v
+                                  in (_figures.get("records_by_source_all") or {}).items()},
+                "records_identified_databases_all":
+                    int(_figures.get("records_identified_databases_all") or 0),
+                "records_identified_library_all":
+                    int(_figures.get("records_identified_library_all") or 0)}
+               if int(_figures.get("rounds_count") or 0) > 1 else {}),
+            "records_identified_floor": _figures.get("records_identified_floor"),
             "federation_incomplete": bool(_figures.get("federation_incomplete")),
             "per_source_cap": _figures.get("per_source_cap"),
         }

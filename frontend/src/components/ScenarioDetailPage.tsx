@@ -5475,6 +5475,39 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
               <PrismaRow label={t("scenarioDetail.prisma.identifiedLibrary")} value={num(ident.records_identified_library)} />
             </div>
           )}
+          {/* Les RECHERCHES. PRISMA demande les enregistrements identifiés sur toute la
+              revue, et une revue vivante est cherchée plusieurs fois : les lignes
+              au-dessus sont la dernière recherche. Deux cas, et ils se disent
+              différemment : la somme EXACTE quand les recherches sont connues, et un
+              PLANCHER pour une revue cherchée avant qu'elles soient gardées, dont
+              l'histoire ne peut pas être reconstituée. */}
+          {num(ident.rounds_count) > 1 && (
+            <div className="space-y-1 rounded-xl border border-gold-500/20 bg-gold-500/5 p-2">
+              <PrismaRow
+                label={t("scenarioDetail.prisma.identifiedAllSearches").replace("{n}", String(num(ident.rounds_count)))}
+                value={num(ident.records_identified_databases_all) + num(ident.records_identified_library_all)} />
+              <p className="text-[11px] text-white/45 leading-5">
+                {t("scenarioDetail.prisma.identifiedAllSearchesHint")}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {(ident.rounds ?? []).map((r, i) => (
+                  <span key={i} className="rounded px-2 py-0.5 text-[10px] font-mono text-white/60 bg-white/5">
+                    {r.computed_at ? new Date(r.computed_at).toLocaleDateString() : `#${i + 1}`}
+                    {" "}{(r.records_identified_databases + r.records_identified_library).toLocaleString()}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {num(ident.rounds_count) <= 1 && num(ident.records_identified_floor) > 0 && (
+            <div className="space-y-1 rounded-xl border border-gold-500/20 bg-gold-500/5 p-2">
+              <PrismaRow label={t("scenarioDetail.prisma.identifiedFloor")}
+                         value={num(ident.records_identified_floor)} />
+              <p className="text-[11px] text-white/45 leading-5">
+                {t("scenarioDetail.prisma.identifiedFloorHint")}
+              </p>
+            </div>
+          )}
           {/* L'issue de chaque source, nommée. Une source à zéro reste dans le tableau :
               c'est la seule façon de lire qu'elle a échoué plutôt que de ne rien trouver. */}
           {activeSources.length > 0 && (

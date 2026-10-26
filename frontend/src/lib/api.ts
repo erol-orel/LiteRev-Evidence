@@ -1211,6 +1211,25 @@ export interface ScenarioPrisma {
      *  the identified total and the duplicates. */
     records_identified_databases?: number;
     records_identified_library?: number;
+    /** The SEARCHES, oldest first, each with its date and what each database supplied.
+     *  PRISMA asks for the records identified over the whole review, and a living review
+     *  is searched more than once: `by_source` above is the LAST search only. */
+    rounds?: Array<{
+      computed_at?: string | null;
+      records_identified_databases: number;
+      records_identified_library: number;
+      by_source: Record<string, number>;
+    }>;
+    rounds_count?: number;
+    /** The exact sums over every stored search. Served only past one known search: with a
+     *  single one they would repeat the figures above and read as a total they are not. */
+    by_source_all?: Record<string, number>;
+    records_identified_databases_all?: number;
+    records_identified_library_all?: number;
+    /** A review searched before the searches were kept has no recoverable history. What
+     *  remains of its earlier searches is the records kept from them, so this is a FLOOR
+     *  for what the databases returned, never a total. */
+    records_identified_floor?: number | null;
     per_source_cap?: number | null;
     /** The sources that received KEYWORDS instead of the boolean query, and the keywords
      *  they received. Past 1200 characters of portable boolean, five of the twelve fall
