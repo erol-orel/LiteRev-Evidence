@@ -74,6 +74,27 @@ _EXTRACTION_WORKERS = _env_int("EXTRACTION_WORKERS", 4, 1)
 _MAX_ATTEMPTS = 3
 _MAX_OBSERVATIONS = 120
 _MIN_ABSTRACT_CHARS = 80
+
+
+def extraction_possible_sql(doc: str = "d") -> str:
+    """Can this article still be extracted at all? The SQL half of `_needs_extraction`.
+
+    The two first gates of that predicate, the only ones that can never be lifted: a paper
+    with nothing to read (no full text chunk and no usable abstract) and one that has spent
+    its attempts. What follows in `_needs_extraction` decides whether an article that CAN be
+    read should be read AGAIN, which is not what a completeness panel asks.
+
+    "We hold the text" is the presence of a stored chunk, never the `has_fulltext` flag,
+    for the reason `_needs_extraction` gives: the flag is set as soon as Unpaywall returns a
+    link, with no text behind it. Pure: no connection, and the one place the two literals
+    `_MAX_ATTEMPTS` and `_MIN_ABSTRACT_CHARS` are read from for a query.
+
+    TRUE or FALSE, never NULL, because the completeness panel reads it under a `NOT (...)`:
+    a predicate that returns NULL loses the article there, and it becomes a gap again."""
+    return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
+            f" AND (LENGTH(TRIM(COALESCE({doc}.abstract, ''))) >= {_MIN_ABSTRACT_CHARS}"
+            f" OR EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = {doc}.id"
+            f" AND c.chunk_type IN ('fulltext_section', 'full_text'))), FALSE)")
 #: A row's verbatim quote and its description, in characters. They were 300 and 400: a serology
 #: table row or an adjusted odds ratio with its interval and covariates did not fit, and the
 #: quote, cut, no longer held the figures it was meant to prove. Rows extracted before keep

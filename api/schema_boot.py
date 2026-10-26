@@ -474,14 +474,13 @@ def background_pico_sql() -> str:
     du résumé alors que le texte intégral est désormais disponible (pico_source !=
     'fulltext'). Les articles jamais traités passent en premier. Pur : aucune connexion."""
     from .scenario_store import scenario_scope_sql   # lazy: une seule définition de la porte
+    from .enrichment import pico_extractable_sql     # lazy: une seule définition du lisible
     gate = scenario_scope_sql("relevant", doc="literature_document", link="ars", sid="ars.scenario_id")
     return f"""
         SELECT id, title, abstract, has_fulltext
         FROM literature_document
         WHERE project_context = 'literev'
-          AND abstract IS NOT NULL
-          AND LENGTH(abstract) > 50
-          AND COALESCE(pico_attempts, 0) < :max_attempts  -- borne les échecs déterministes
+          AND {pico_extractable_sql('literature_document')}
           AND EXISTS (
               SELECT 1 FROM article_scenarios ars
               WHERE ars.document_id = literature_document.id
@@ -660,7 +659,6 @@ def startup_event() -> None:
         _PICO_WORKERS  = 5     # threads parallèles pour extraction PICO
         _CYCLE_SLEEP   = 30    # secondes entre deux cycles
         _PICO_BATCH    = 50    # articles PICO par cycle
-        _PICO_MAX_ATTEMPTS = 3 # essais max par article (borne les échecs déterministes)
         _ABS_BATCH     = 50    # notices sans résumé traitées par cycle (backfill)
 
         def _extract_pico_one(row, client):
@@ -685,7 +683,7 @@ def startup_event() -> None:
                 # Une RÉPONSE inutilisable (coupée deux fois, JSON invalide), elle, COMPTE
                 # la tentative : un article dont la sortie est malformée de façon
                 # déterministe (temperature=0/seed=42) serait sinon ré-extrait à l'infini.
-                # pico_attempts (plafonné par _PICO_MAX_ATTEMPTS dans le sélecteur) borne
+                # pico_attempts (plafonné par PICO_MAX_ATTEMPTS dans le sélecteur) borne
                 # ces échecs. Les clés manquantes, elles, sont complétées (TOLÉRANT).
                 try:
                     # `pico_source` (fulltext ou abstract) est porté par le PICO lui-même.
@@ -752,7 +750,7 @@ def startup_event() -> None:
                 # de façon DÉTERMINISTE (sortie LLM malformée : clé manquante ou JSON
                 # invalide) revenait dans le sélecteur à CHAQUE cycle et était ré-envoyé
                 # à gpt-4.1-mini indéfiniment (même échec, temperature=0/seed=42) →
-                # 2e fuite de tokens. On borne à _PICO_MAX_ATTEMPTS essais par article.
+                # 2e fuite de tokens. On borne à PICO_MAX_ATTEMPTS essais par article.
                 _cc.execute(text(
                     "ALTER TABLE literature_document "
                     "ADD COLUMN IF NOT EXISTS pico_attempts INTEGER DEFAULT 0"
@@ -823,7 +821,7 @@ def startup_event() -> None:
                 # ── 2. PICO ───────────────────────────────────────────────────
                 with engine.connect() as _conn:
                     _pico_rows = _conn.execute(text(background_pico_sql()), {
-                        "lim": _PICO_BATCH, "max_attempts": _PICO_MAX_ATTEMPTS,
+                        "lim": _PICO_BATCH,
                     }).mappings().fetchall()
 
                 # Coupe-circuit : PICO_AUTOEXTRACT_ENABLED=0 dans /etc/literev-api.env

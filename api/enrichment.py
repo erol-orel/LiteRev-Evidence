@@ -25,6 +25,33 @@ from .scenario_store import (SCOPES, _get_scenario_threshold, _get_user_scenario
 from llm_usage import model_for as _model
 
 
+# ── Ce que la passe PICO peut lire, et combien de fois elle réessaie ─────────
+#: La longueur sous laquelle le PICO n'a rien à lire. Le résumé est la SEULE entrée de la
+#: sélection : un article sans résumé exploitable n'aura jamais de PICO, même avec un texte
+#: intégral, parce que le lot ne le prend pas. Écrit ici une fois, lu par les deux
+#: sélections de ce module, par celle du worker de fond (schema_boot.background_pico_sql)
+#: et par le panneau de complétude, qui comptait un manque que rien ne pouvait combler.
+#: 50 et non ABSTRACT_MIN_CHARS (30) : un article de 40 caractères de résumé est pertinent
+#: et n'est pas extractible, et c'est exactement l'écart que le panneau affichait.
+PICO_MIN_ABSTRACT_CHARS = 50
+#: Essais après lesquels un article n'est plus redemandé (échecs déterministes, à
+#: température 0). Une panne de l'API n'est comptée à personne.
+PICO_MAX_ATTEMPTS = 3
+
+
+def pico_extractable_sql(doc: str = "d") -> str:
+    """Cet article peut-il encore recevoir un PICO ? MÊME prédicat que la sélection du lot.
+
+    Assez de texte à lire, et des essais qui restent. Pur : aucune connexion. Le panneau de
+    complétude le lit pour ne plus réclamer un PICO que la passe ne prendra jamais.
+
+    VRAI ou FAUX, jamais NULL, parce que le panneau le prend en `NOT (...)` : un prédicat
+    qui rend NULL y perd l'article, qui redevient une lacune à combler."""
+    return (f"COALESCE({doc}.abstract IS NOT NULL"
+            f" AND LENGTH({doc}.abstract) > {PICO_MIN_ABSTRACT_CHARS}"
+            f" AND COALESCE({doc}.pico_attempts, 0) < {PICO_MAX_ATTEMPTS}, FALSE)")
+
+
 def _scope(scope: Optional[str]) -> str:
     """Valide la portée d'un lot. Par défaut tout le scénario, comme avant."""
     value = (scope or "all").strip().lower()
@@ -79,18 +106,17 @@ def extract_pico_batch(
                 WHERE ld.project_context = 'literev'
                   AND ({scenario_scope_sql(scope)})
                   AND (ld.pico_json IS NULL OR (ld.pico_json->>'pico_confidence')::float < 0.5)
-                  AND COALESCE(ld.pico_attempts, 0) < 3  -- borne les échecs déterministes (token-bleed)
+                  AND {pico_extractable_sql('ld')}
                 ORDER BY ld.id
                 LIMIT :lim
             """), {"sid": scenario_id, "lim": limit}).mappings().fetchall()
         else:
-            rows = conn.execute(text("""
+            rows = conn.execute(text(f"""
                 SELECT id, title, abstract
                 FROM literature_document
                 WHERE project_context = 'literev'
                   AND (pico_json IS NULL OR (pico_json->>'pico_confidence')::float < 0.5)
-                  AND abstract IS NOT NULL AND length(abstract) > 50
-                  AND COALESCE(pico_attempts, 0) < 3  -- borne les échecs déterministes (token-bleed)
+                  AND {pico_extractable_sql('literature_document')}
                 ORDER BY id
                 LIMIT :lim
             """), {"lim": limit}).mappings().fetchall()

@@ -42,6 +42,9 @@ from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, require_api_key
 from .digest import _rows
+from .enrichment import pico_extractable_sql
+from .extraction import extraction_possible_sql
+from .knowledge_graph import concepts_annotatable_sql
 from . import relevance as _rel
 from .relevance import rerank_scorable_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
@@ -197,18 +200,30 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "fulltext", FREE,
               "Full texts", "Textes intégraux",
               "POST /fulltext/fetch", "enrichment"),
+    # Les trois passes payantes qui LISENT un article. Chacune a sa règle pour « il n'y a
+    # rien à lire » et son plafond d'essais, et chacune les écrit là où vit son worker : le
+    # panneau les LIT (`done`) au lieu d'en tenir une quatrième copie. Sans cela il réclamait
+    # pour toujours, à un appel de modèle par article, un PICO sur une notice de 40
+    # caractères de résumé (pertinente à partir de 30, extractible à partir de 50) et une
+    # extraction sur un article que trois tentatives avaient déjà abandonné. `n` reste le
+    # FAIT : ce que le scénario porte, sans rien arrondir.
     _coverage("pico", "jsonb_typeof(d.pico_json) = 'object'", OF_RELEVANT,
               "pico", ONE_PASS,
               "PICO of each paper", "PICO de chaque article",
-              "POST /pico/extract", "evidence"),
+              "POST /pico/extract", "evidence",
+              done=f"jsonb_typeof(d.pico_json) = 'object' OR NOT ({pico_extractable_sql('d')})"),
     _coverage("extraction", "jsonb_typeof(d.extraction_json) = 'object'", OF_RELEVANT,
               "extraction", ONE_PASS,
               "Extraction of each paper", "Extraction de chaque article",
-              "POST /user-scenarios/{id}/extraction/run", "evidence"),
+              "POST /user-scenarios/{id}/extraction/run", "evidence",
+              done=f"jsonb_typeof(d.extraction_json) = 'object'"
+                   f" OR NOT ({extraction_possible_sql('d')})"),
     _coverage("concepts", "jsonb_typeof(d.concepts_json->'concepts') = 'array'",
               OF_RELEVANT, "knowledge_graph", ONE_PASS,
               "Concepts of each paper", "Concepts de chaque article",
-              "POST /user-scenarios/{id}/outputs/rebuild", "viz"),
+              "POST /user-scenarios/{id}/outputs/rebuild", "viz",
+              done=f"jsonb_typeof(d.concepts_json->'concepts') = 'array'"
+                   f" OR NOT ({concepts_annotatable_sql('d')})"),
     # `n` reste le RENDEMENT : combien d'articles rapportent un paramètre (221 sur 819 sur
     # la revue persistance). L'état vient de `epi_params_at`, que la passe tamponne sur
     # CHAQUE article pertinent qu'elle a examiné, celui qui ne mesure rien compris : sans

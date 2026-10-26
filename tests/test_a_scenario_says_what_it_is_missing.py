@@ -203,11 +203,15 @@ def seeded(db_conn):
                                              project_context, country, extraction_json)
             VALUES (9951, 'Read', 'A cross-sectional study of exposure among poultry cullers, with counts by sex.', 'pubmed', FALSE, 'literev',
                     'Italy', %s::jsonb),
+                   -- Un résumé assez long pour que l'extraction le LISE (80 caractères,
+                   -- api/extraction._MIN_ABSTRACT_CHARS) : il en faisait 78, et la ligne
+                   -- d'extraction se lisait « faite » parce que l'article ne pouvait pas
+                   -- être lu, au lieu de la lacune réelle que ce cas veut montrer.
                    -- `country` SANS extraction : la colonne de métadonnées est remplie,
                    -- mais personne n'a lu le lieu dans l'article. Le panneau Géographie
                    -- ne place pas celui-là, donc le registre ne doit pas le compter : si
                    -- cette ligne revenait à lire `d.country`, le lieu dirait 2 sur 2.
-                   (9952, 'Not read', 'A cohort study of exposure at live bird markets, with seropositivity by stall.', 'pubmed', FALSE, 'literev',
+                   (9952, 'Not read', 'A cohort study of exposure at live bird markets, reporting seropositivity by stall and by month of the season.', 'pubmed', FALSE, 'literev',
                     'China', NULL),
                    (9953, 'Below', 'An unrelated paper about something else entirely, long enough to be scored.', 'pubmed', FALSE, 'literev', NULL, NULL)
         """, (json.dumps({"source": "abstract", "ref": {"location": "Lombardy, Italy"},
@@ -338,6 +342,19 @@ def test_a_bounded_coverage_declares_how_the_work_is_proven():
     # panel cannot contradict each other.
     assert by_key["rerank"]["done"] == (
         f"ars.rerank_score IS NOT NULL OR NOT ({main.rerank_scorable_sql('d')})")
+    # The same holds for the three passes that READ a paper: each has its own idea of
+    # "there is nothing to read" and its own ceiling of attempts, and each writes it where
+    # its worker lives. The panel READS those, instead of keeping a fourth copy that would
+    # drift: it used to claim a PICO was owed on a record of forty characters of abstract,
+    # which is relevant from thirty and extractable from fifty, at a model call per paper.
+    assert by_key["pico"]["done"] == (
+        f"jsonb_typeof(d.pico_json) = 'object' OR NOT ({main.pico_extractable_sql('d')})")
+    assert by_key["extraction"]["done"] == (
+        f"jsonb_typeof(d.extraction_json) = 'object'"
+        f" OR NOT ({main.extraction_possible_sql('d')})")
+    assert by_key["concepts"]["done"] == (
+        f"jsonb_typeof(d.concepts_json->'concepts') = 'array'"
+        f" OR NOT ({main.concepts_annotatable_sql('d')})")
     # And every other coverage proves itself by carrying its fact, which is the default.
     for o in OUTPUTS:
         if o["shape"] != COVERAGE:
@@ -345,7 +362,7 @@ def test_a_bounded_coverage_declares_how_the_work_is_proven():
         assert o["done"] is None or "d." in o["done"], (
             f"{o['key']} proves its work with something that reads no column of the "
             f"article: {o['done']!r}")
-        if o["key"] in ("pico", "extraction", "concepts", "scores", "fulltext"):
+        if o["key"] in ("scores", "fulltext"):
             assert o["done"] is None, (
                 f"{o['key']} writes a row for every paper it reads, so carrying the fact "
                 f"already proves the work")

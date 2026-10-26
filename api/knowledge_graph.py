@@ -1071,6 +1071,28 @@ CONCEPTS_MAX_ATTEMPTS = int(os.getenv("CONCEPTS_MAX_ATTEMPTS", "3") or 3)
 CONCEPTS_PER_ARTICLE_MAX = 8
 
 
+#: La longueur sous laquelle un résumé seul ne suffit pas à annoter (un PICO déjà extrait
+#: suffit, lui). Écrit une fois, lu par le prédicat Python et par celui en SQL.
+CONCEPTS_MIN_ABSTRACT_CHARS = 80
+
+
+def concepts_annotatable_sql(doc: str = "d") -> str:
+    """Cet article peut-il encore être annoté ? La moitié SQL de `_concepts_annotatable`.
+
+    Ses deux conditions qui ne se lèveront jamais : plus d'essais, ou rien à lire (ni PICO
+    extrait, ni résumé assez long). Le panneau de complétude la lit pour ne plus réclamer
+    des concepts qu'aucune passe ne produira. Pure : aucune connexion.
+
+    VRAI ou FAUX, jamais NULL : `jsonb_typeof(NULL)` vaut NULL, donc sans le COALESCE la
+    comparaison rendait NULL, le ET aussi, et le `NOT (...)` du panneau encore. Un article
+    sans PICO ET sans résumé lisible retombait ainsi dans les lacunes qu'il existe pour
+    retirer : cinq articles sur sept dans le test, comptés « à faire » pour toujours."""
+    return (f"COALESCE(COALESCE({doc}.concepts_attempts, 0) < {CONCEPTS_MAX_ATTEMPTS}"
+            f" AND (jsonb_typeof({doc}.pico_json) = 'object'"
+            f" OR LENGTH(COALESCE({doc}.abstract, '')) > {CONCEPTS_MIN_ABSTRACT_CHARS}),"
+            f" FALSE)")
+
+
 def _concepts_annotatable(row: dict) -> bool:
     """Cet article peut-il encore être annoté ? MÊME prédicat que la sélection du lot.
 
@@ -1081,7 +1103,8 @@ def _concepts_annotatable(row: dict) -> bool:
     if int(row.get("concepts_attempts") or 0) >= CONCEPTS_MAX_ATTEMPTS:
         return False
     return bool(isinstance(row.get("pico_json"), dict)
-                or (row.get("abstract") and len(row["abstract"]) > 80))
+                or (row.get("abstract")
+                    and len(row["abstract"]) > CONCEPTS_MIN_ABSTRACT_CHARS))
 
 
 def _concepts_ask(client, batch: list[dict], watch: ProviderWatch, split: bool = True) -> tuple[dict[int, list[dict]], list[int]]:
