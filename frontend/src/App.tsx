@@ -44,6 +44,7 @@ import {
   type CorpusMaintenanceReport,
   fetchSearchStrategy,
   type SearchStrategy,
+  fetchScoringQuestionFor,
   fetchSourceQueryPlanFor,
   type SourceQueryPlan,
   populateUserScenario,
@@ -2185,6 +2186,17 @@ export default function App() {
   // après coup dans les notes PRISMA : une base qui refusait la requête n'apparaissait
   // jusqu'ici qu'« en échec ». Fonction pure côté serveur, aucun appel réseau.
   const [sourcePlan, setSourcePlan] = useState<SourceQueryPlan | null>(null);
+  // La question sur laquelle les deux scores de pertinence jugeront le corpus. Ni le
+  // plongement ni le cross-encoder ne lisent une stratégie booléenne : ils comparent un
+  // article à une QUESTION. Elle est donc PROPOSÉE ici, pendant que la stratégie est
+  // encore modifiable, elle part avec le scénario, et l'onglet Stratégie la rouvre ensuite.
+  const [scoringQuestion, setScoringQuestion] = useState<string | null>(null);
+  const [scoringQuestionLoading, setScoringQuestionLoading] = useState(false);
+  const [questionEditing, setQuestionEditing] = useState(false);
+  const [questionDraft, setQuestionDraft] = useState("");
+  // La phrase vient-elle de l'utilisateur ? Un ref et non un état : la proposition
+  // automatique le LIT sans se relancer quand il change.
+  const questionIsReviewersRef = useRef(false);
   // Une correction PROPOSÉE pour la requête saisie (parenthèses ou guillemets déséquilibrés,
   // opérateurs sans sens...) : affichée, et la recherche attend le choix de l'utilisateur.
   // Rien ne change sans son accord ; « garder ma requête » la lance telle que saisie.
@@ -2206,12 +2218,22 @@ export default function App() {
   // requête booléenne à planifier, et le plan du scénario le dira après.
   useEffect(() => {
     const q = query.trim();
-    if (mode !== "boolean" || q.length < 60) { setSourcePlan(null); return; }
+    if (mode !== "boolean" || q.length < 60) { setSourcePlan(null); setScoringQuestion(null); return; }
     let alive = true;
     const timer = window.setTimeout(() => {
       fetchSourceQueryPlanFor(q)
         .then(p => { if (alive) setSourcePlan(p); })
         .catch(() => { if (alive) setSourcePlan(null); });
+      // La question sur laquelle les deux scores jugeront, PROPOSÉE au même moment que le
+      // plan, pendant que tout est encore modifiable. Jamais par-dessus une phrase que
+      // l'utilisateur a réécrite : la sienne gagne, et seul le bouton en redemande une.
+      if (!questionIsReviewersRef.current) {
+        setScoringQuestionLoading(true);
+        fetchScoringQuestionFor(q)
+          .then(r => { if (alive) setScoringQuestion(r.question); })
+          .catch(() => { if (alive) setScoringQuestion(null); })
+          .finally(() => { if (alive) setScoringQuestionLoading(false); });
+      }
     }, 700);
     return () => { alive = false; window.clearTimeout(timer); };
   }, [query, mode]);
@@ -2555,6 +2577,12 @@ export default function App() {
         result_count: 0,
         pinned: false,
         search_strategy: strategy ?? undefined,
+        // La question LUE à l'écran part avec le scénario : ce sur quoi les scores
+        // jugeront est ce que l'utilisateur a vu, et a pu réécrire, avant de chercher.
+        ...(mode === "boolean" && scoringQuestion
+            ? { scoring_question: scoringQuestion,
+                scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
+            : {}),
         ...(_sub ? { sub_queries: _sub, combinator } : {}),
       });
       const sid = newScenario.id;
@@ -2847,6 +2875,10 @@ export default function App() {
         result_count: searchTotalMatching ?? results.length,
         pinned: true,
         search_strategy: (mode === "boolean" ? booleanStrategy : null) ?? undefined,
+        ...(mode === "boolean" && scoringQuestion
+            ? { scoring_question: scoringQuestion,
+                scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
+            : {}),
         ...(_sub ? { sub_queries: _sub, combinator } : {}),
       }).then(newScenario => {
         setUserScenarios(prev => [newScenario, ...prev]);
@@ -3566,6 +3598,96 @@ export default function App() {
                     {booleanStrategy?.truncated && (
                       <p className="mt-1.5 text-[11px] text-amber-300/90">{t("search.strategyTruncated")}</p>
                     )}
+                  </div>
+                )}
+
+                {/* La question sur laquelle les deux scores jugeront, PROPOSÉE avant la
+                    recherche. La stratégie dit quels articles entrent ; cette phrase dit
+                    comment ils sont ordonnés et où tombe le seuil. Modifiable ici, et
+                    ensuite dans l'onglet Stratégie du scénario. */}
+                {mode === "boolean" && (scoringQuestionLoading || scoringQuestion) && (
+                  <div className="mt-3 rounded-2xl border border-white/10 bg-white/[0.03] p-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-brand-300/80">
+                      <span>{t("search.scoringQuestion")}</span>
+                      {scoringQuestionLoading && (
+                        <span className="text-white/40">{t("search.scoringQuestionWriting")}</span>
+                      )}
+                      {scoringQuestion && !scoringQuestionLoading && (
+                        <span className="text-[10px] text-white/35">
+                          {questionIsReviewersRef.current
+                            ? t("search.scoringQuestionByReviewer")
+                            : t("search.scoringQuestionByModel")}
+                        </span>
+                      )}
+                      {scoringQuestion && !questionEditing && (
+                        <span className="ml-auto flex gap-1">
+                          <button
+                            type="button"
+                            onClick={() => { setQuestionDraft(scoringQuestion); setQuestionEditing(true); }}
+                            className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition"
+                          >
+                            {t("search.scoringQuestionEdit")}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={scoringQuestionLoading}
+                            onClick={() => {
+                              // Une autre proposition : la phrase redevient celle du modèle,
+                              // donc la proposition automatique reprend la main.
+                              questionIsReviewersRef.current = false;
+                              setScoringQuestionLoading(true);
+                              fetchScoringQuestionFor(query.trim())
+                                .then(r => setScoringQuestion(r.question))
+                                .catch(() => {})
+                                .finally(() => setScoringQuestionLoading(false));
+                            }}
+                            className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition disabled:opacity-40"
+                          >
+                            {t("search.scoringQuestionAnother")}
+                          </button>
+                        </span>
+                      )}
+                    </div>
+                    {questionEditing ? (
+                      <div className="mt-1.5 space-y-2">
+                        <textarea
+                          value={questionDraft}
+                          onChange={e => setQuestionDraft(e.target.value)}
+                          rows={4}
+                          className="w-full rounded-xl border border-white/15 bg-white/[0.03] p-2 text-[12px]
+                                     leading-5 text-white/85 outline-none focus:border-brand-400/50"
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = questionDraft.trim();
+                              if (!next) return;
+                              questionIsReviewersRef.current = true;
+                              setScoringQuestion(next);
+                              setQuestionEditing(false);
+                            }}
+                            className="rounded-lg border border-brand-400/40 bg-brand-500/15 px-2.5 py-1 text-[11px] text-brand-200 hover:bg-brand-500/25 transition"
+                          >
+                            {t("search.scoringQuestionKeep")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setQuestionEditing(false)}
+                            className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:bg-white/10 transition"
+                          >
+                            {t("search.scoringQuestionCancel")}
+                          </button>
+                        </div>
+                      </div>
+                    ) : scoringQuestion ? (
+                      <p className="mt-1.5 whitespace-pre-wrap break-words text-[12px] leading-5 text-white/80">
+                        {scoringQuestion}
+                      </p>
+                    ) : null}
+                    <p className="mt-1.5 text-[11px] text-white/40 leading-5">
+                      {t("search.scoringQuestionHint")}
+                    </p>
                   </div>
                 )}
 

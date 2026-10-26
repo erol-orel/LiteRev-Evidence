@@ -408,6 +408,56 @@ def test_a_model_that_answers_nothing_is_said_not_guessed(seeded, monkeypatch):
     assert _stored_question(seeded) == (None, None)
 
 
+# ── Proposée AVANT la recherche, et portée par le scénario neuf ───────────────
+
+def test_a_strategy_can_be_asked_its_question_before_a_scenario_exists(seeded, monkeypatch):
+    """L'écran de recherche la propose pendant que la stratégie est encore modifiable.
+    Rien n'est écrit : c'est une proposition, pas une décision."""
+    patch_app(monkeypatch, "_generate_scoring_question", lambda q: QUESTION)
+    body = _client().post("/scoring-question", json={"query": BOOLEAN}).json()
+    assert body == {"question": QUESTION, "chars": len(QUESTION),
+                    "strategy_chars": len(BOOLEAN), "input_kind": "boolean"}
+    assert _stored_question(seeded) == (None, None)
+
+
+def test_a_sentence_has_no_question_to_propose(monkeypatch):
+    """Une requête qui est déjà une phrase EST la question : rien à proposer, et pas un
+    appel au modèle pour l'apprendre."""
+    patch_app(monkeypatch, "_generate_scoring_question",
+              lambda q: pytest.fail("le modèle a été appelé sur une phrase"))
+    body = _client().post("/scoring-question",
+                          json={"query": "How are poultry workers exposed to avian influenza?"}).json()
+    assert body["question"] is None and body["input_kind"] == "natural"
+
+
+def test_the_question_read_at_the_search_travels_with_the_new_scenario(db_conn, monkeypatch):
+    """Ce sur quoi les scores jugeront est ce que l'utilisateur a vu, et a pu réécrire,
+    avant de chercher : le premier populate n'a donc plus de question à poser."""
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    patch_app(monkeypatch, "_generate_scoring_question",
+              lambda q: pytest.fail("le modèle a été appelé alors que la phrase était fournie"))
+    patch_app(monkeypatch, "_launch_full_pipeline", lambda *a, **kw: None)
+    made = _client().post("/user-scenarios", headers={"X-API-Key": "test-write-key"},
+                          json={"name": "Question portée", "query": BOOLEAN, "mode": "boolean",
+                                "filters": {}, "pinned": False,
+                                "scoring_question": QUESTION, "scoring_question_by": "reviewer"})
+    assert made.status_code in (200, 201), made.text
+    sid = made.json()["id"]
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT scoring_question, scoring_question_by FROM user_scenarios "
+                        "WHERE id = %s", (sid,))
+            assert cur.fetchone() == (QUESTION, "reviewer")
+        assert R.scoring_query_text(sid, BOOLEAN) == QUESTION
+        # La colonne est posée : le populate ne repose pas la question (le modèle plus haut
+        # échouerait le test s'il était appelé).
+        assert R.ensure_scoring_question(sid, BOOLEAN) is None
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
+
+
 def test_the_strategy_tab_reads_the_question_beside_the_strategy(seeded):
     R.store_scoring_question(SID, QUESTION, by="reviewer")
     body = _client().get(f"/user-scenarios/{SID}/search-strategy").json()

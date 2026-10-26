@@ -2992,6 +2992,11 @@ export interface UserScenarioCreatePayload {
   // intersection = AND). Omitted for a normal single-query search.
   sub_queries?: SubQuery[];
   combinator?: "union" | "intersection";
+  /** The sentence the two relevance scores will judge on, as the search screen proposed
+   *  it and as the user may have rewritten it. Set only on a NEW scenario: an existing one
+   *  returned by the upsert keeps its own, which is what protects a review under way. */
+  scoring_question?: string | null;
+  scoring_question_by?: "model" | "reviewer";
 }
 
 export interface PipelineStepStatus {
@@ -5159,6 +5164,23 @@ export async function fetchSearchStrategy(query: string): Promise<SearchStrategy
     headers: authHeaders({ "Content-Type": "application/json" }),
     // La langue de l'interface : celle de l'explication d'une correction proposée.
     body: JSON.stringify({ query, lang: currentLang() }),
+  });
+  if (!r.ok) throw new Error(httpMessage(r.status));
+  return r.json();
+}
+
+/** What a strategy would give as a question, before any scenario exists: the search screen
+ *  proposes it while the strategy is still editable, and whatever is on screen then travels
+ *  with the scenario. `question` is null when there is nothing to propose: a query that is
+ *  already a sentence IS the question, and an unavailable model invents none. */
+export async function fetchScoringQuestionFor(
+  query: string,
+): Promise<{ question: string | null; chars: number; strategy_chars: number;
+            input_kind: "boolean" | "natural" }> {
+  const r = await safeFetch(`${API_BASE_URL}/scoring-question`, {
+    method: 'POST',
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ query }),
   });
   if (!r.ok) throw new Error(httpMessage(r.status));
   return r.json();

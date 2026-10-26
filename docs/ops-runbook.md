@@ -534,10 +534,17 @@ A scenario can therefore carry that sentence, in `user_scenarios.scoring_questio
 
 Where each thing happens:
 
-- a **new** scenario gets one at its first populate, and only if it carries no score yet
-  (`ensure_scoring_question`, `api/relevance.py`). A corpus that is already scored would
-  otherwise hold scores answering one question and an order answering another, and
-  reconciling them means rescoring everything, which Cohere bills;
+- the **search screen** proposes it while the strategy is still editable
+  (`POST /scoring-question`, which writes nothing), shows it beside the Boolean, lets the
+  user rewrite it or ask for another, and sends whatever is on screen with
+  `POST /user-scenarios`. So what the scores will judge on is what was read before the
+  search, and it is stored only on a scenario that is really new: an existing one returned
+  by the create upsert keeps its own, which is what protects a review under way;
+- a **new** scenario that arrives without one (the API, a script) gets one at its first
+  populate, and only if it carries no score yet (`ensure_scoring_question`,
+  `api/relevance.py`). A corpus that is already scored would otherwise hold scores
+  answering one question and an order answering another, and reconciling them means
+  rescoring everything, which Cohere bills;
 - a **reviewer** writes, replaces or removes it from the Strategy tab,
   `PUT /user-scenarios/{id}/scoring-question`: a sentence saves it, `""` removes it, and a
   body with no `question` asks the model for one. `GET .../search-strategy` reads it back.

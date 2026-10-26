@@ -232,6 +232,7 @@ EXPENSIVE_PATHS = {
     # La question de scoring, quand on en demande une au modèle plutôt que de l'écrire :
     # un appel par stratégie distincte, et une ligne de cache persistée.
     "/user-scenarios/{scenario_id}/scoring-question",
+    "/scoring-question",
     # Les actions recommandées et la carte des concepts : un GET y déclenche une
     # génération payante (cf. leurs commentaires respectifs).
     "/scenarios/{scenario_id}/recommended-actions",

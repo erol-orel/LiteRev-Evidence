@@ -2938,6 +2938,31 @@ def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
     return out
 
 
+class ScoringQuestionProposalIn(BaseModel):
+    # Même plafond que la stratégie : c'est une stratégie collée qu'on rend en phrase.
+    query: str = Field(..., min_length=1, max_length=SEARCH_STRATEGY_MAX_CHARS)
+
+
+@app.post("/scoring-question")
+def post_scoring_question(payload: ScoringQuestionProposalIn) -> dict[str, Any]:
+    """La question qu'une stratégie donnerait, AVANT qu'un scénario existe.
+
+    L'écran de recherche la propose pendant que la stratégie est encore modifiable : la
+    phrase part ensuite avec le scénario (`POST /user-scenarios`), de sorte que ce qui a
+    été lu à la recherche est ce sur quoi les scores jugent. Rien n'est écrit ici.
+
+    `question` est nulle quand il n'y a rien à proposer : une requête qui est déjà une
+    phrase EST la question (`input_kind: natural`), et un modèle indisponible ne donne
+    pas une phrase inventée (cf. `_generate_scoring_question`). Le même appel que ferait
+    le premier `populate`, au même cache : le proposer ici ne coûte rien de plus."""
+    query = payload.query.strip()
+    boolean = _is_boolean_strategy(query)
+    question = _generate_scoring_question(query) if boolean else ""
+    return {"question": question or None, "chars": len(question),
+            "strategy_chars": len(query),
+            "input_kind": "boolean" if boolean else "natural"}
+
+
 class ScoringQuestionIn(BaseModel):
     """La question de scoring qu'un relecteur enregistre.
 
