@@ -589,6 +589,11 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                 : t("scenarioDetail.queries.scoringQuestionSavedFresh")}
             </p>
           )}
+          {saved?.scoring_question_stale && (
+            <p className="text-[11px] text-gold-300/80 leading-5">
+              {t("scenarioDetail.queries.scoringQuestionStrategyChanged")}
+            </p>
+          )}
           {qError && <p className="text-[11px] text-rose-300 leading-5">{qError}</p>}
           {qConfirm && (
             <button
