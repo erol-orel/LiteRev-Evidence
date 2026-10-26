@@ -14,6 +14,16 @@ pytest.importorskip("fastapi")
 
 from api import relevance as R  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def _cross_encoder_on(monkeypatch):
+    """Le cross-encoder est ÉTEINT en production depuis qu'on l'a mesuré : il classe moins
+    bien que le cosinus, qui est gratuit (cf.
+    tests/test_the_cross_encoder_is_off_and_spends_nothing.py, qui pine l'extinction).
+    Ce fichier pine CE QU'ON LUI ENVOIE, qui reste vrai quand on le rallume : allumé ici,
+    et ici seulement."""
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
+
+
 LONG_QUERY = (" OR ".join(f'"exposure concept number {i:03d}"[tiab]' for i in range(160))
               + ' AND "Influenza in Birds"[mh]')
 
