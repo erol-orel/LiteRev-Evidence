@@ -780,7 +780,18 @@ def _cohere_rerank(query: str, docs: list[str], model: str = "rerank-v3.5",
     Le code le promettait déjà, et réessayait pourtant les 400, 401 et 403 : il passait
     par `raise_for_status()`, dont l'exception est une `RequestException`, attrapée par la
     branche « panne réseau ». Une clé refusée coûtait ainsi deux minutes d'attentes par
-    lot, et un balayage de 157 lots plus de cinq heures, sans un mot à l'écran."""
+    lot, et un balayage de 157 lots plus de cinq heures, sans un mot à l'écran.
+
+    ÉTEINT PAR DÉFAUT (cf. `CROSS_ENCODER_ENABLED`). Le refus est ici, au seul endroit
+    d'où part l'argent : quel que soit l'appelant, rien n'est dépensé tant que
+    l'interrupteur est à zéro."""
+    if not CROSS_ENCODER_ENABLED:
+        if failure is not None:
+            failure.update({"status": None, "permanent": True,
+                            "message": "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
+                                       "Mesuré sur les décisions de l'ISS, il classe moins "
+                                       "bien que le score sémantique, qui est gratuit."})
+        return None
     key = os.getenv("COHERE_API_KEY")
     if not key or not docs:
         return None
@@ -872,6 +883,23 @@ _RERANK_PAUSE_S = float(os.getenv("RERANK_PAUSE_S", "1.0") or 1.0)
 #: par minute, et continuer ne ferait que brûler le temps et le quota restant.
 _RERANK_MAX_CONSECUTIVE_FAILURES = _env_int("RERANK_MAX_CONSECUTIVE_FAILURES", 3, 1)
 
+# ── L'interrupteur du cross-encoder ───────────────────────────────────────────────────
+# ÉTEINT par défaut, et c'est une décision mesurée, pas une précaution. Sur les 1 447
+# décisions de l'équipe de l'ISS, avec la MÊME question pour les deux scores, le cosinus
+# du plongement classe mieux que le cross-encoder de Cohere à toutes les coupes qu'un
+# relecteur ferait : AUC 0,644 contre 0,585, et dans les 10 % de tête 19 % des articles
+# retenus contre 11 %. Les fusionner par les rangs tombe entre les deux (0,622). Le même
+# ordre se retrouve sur les trois formulations essayées (booléen 0,538 contre 0,512 ;
+# phrase écrite à la main 0,593 contre 0,584). Le gratuit gagne, et le payant avait
+# accumulé 151 dollars.
+#
+# Ce qui reste : les scores DÉJÀ écrits (960 321 documents) ne bougent pas, la porte et
+# l'ordre des revues qui s'en servent ne changent pas, et la sonde `/relevance-probe`
+# reste le chemin par lequel on rouvrirait la question. Pour remesurer, poser
+# COHERE_RERANK_ENABLED=1 le temps de la mesure.
+CROSS_ENCODER_ENABLED = (os.getenv("COHERE_RERANK_ENABLED", "") or "").strip().lower() \
+    in ("1", "true", "yes", "on")
+
 
 def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = None,
                               only_missing: bool = False, progress=None) -> dict[str, Any]:
@@ -902,7 +930,15 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
     l'écran pendant le balayage, qui affichait « Lancement du scoring... » pendant des
     heures sans rien dire."""
     out: dict[str, Any] = {"scored": 0, "batches_ok": 0, "batches_failed": 0, "candidates": 0,
-                           "skipped_no_key": 0, "last_error": None, "stopped": None}
+                           "skipped_no_key": 0, "skipped_disabled": 0,
+                           "last_error": None, "stopped": None}
+    # Éteint : on ne lit même pas le corpus. `_cohere_rerank` refuserait de toute façon
+    # (c'est là qu'est la garantie), mais un balayage qui parcourt 112 182 articles pour
+    # n'en envoyer aucun coûte du temps et remplit le journal pour rien.
+    if not CROSS_ENCODER_ENABLED:
+        out["skipped_disabled"] = 1
+        out["stopped"] = "disabled"
+        return out
     # Même résolution que pour le cosinus, au même endroit : les deux scores d'un scénario
     # répondent toujours à la même question, sinon son ordre et sa porte divergeraient.
     query = scoring_query_text(scenario_id, query)
@@ -1587,7 +1623,7 @@ def get_rerank_status(scenario_id: str) -> dict[str, Any]:
     return out
 
 
-def _rerank_coverage(scenario_id: str, conn=None) -> dict[str, int]:
+def _rerank_coverage(scenario_id: str, conn=None) -> dict[str, Any]:
     """Combien d'articles du corpus peuvent porter un score de rerank (`scorable`),
     combien n'en ont pas encore (`missing`), et combien n'en auront jamais faute de
     résumé exploitable (`unscorable`). Une instruction, lue en base."""
@@ -1607,8 +1643,14 @@ def _rerank_coverage(scenario_id: str, conn=None) -> dict[str, int]:
     else:
         row = conn.execute(sql, {"sid": scenario_id}).mappings().first() or {}
     # Un article sans résumé utilisable ne peut PAS recevoir de score : le dire, plutôt
-    # que de laisser croire qu'un lancement de plus le rattrapera.
-    return {"scorable": int(row.get("scorable") or 0), "missing": int(row.get("missing") or 0),
+    # que de laisser croire qu'un lancement de plus le rattrapera. Et quand le
+    # cross-encoder est éteint, il n'y a plus de manque du tout : aucun passage ne viendra,
+    # donc l'écran ne doit proposer ni compter un rattrapage (`disabled` le dit).
+    _missing = int(row.get("missing") or 0)
+    return {"scorable": int(row.get("scorable") or 0),
+            "missing": 0 if not CROSS_ENCODER_ENABLED else _missing,
+            "missing_if_enabled": _missing,
+            "disabled": not CROSS_ENCODER_ENABLED,
             "unscorable": int(row.get("unscorable") or 0)}
 
 

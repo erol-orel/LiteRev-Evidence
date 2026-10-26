@@ -7994,7 +7994,10 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   const [saveError, setSaveError] = React.useState<string | null>(null);
   // Ce que le bouton va VRAIMENT faire : combien d'articles n'ont pas de score, et
   // combien n'en auront jamais faute de résumé exploitable.
-  const [coverage, setCoverage] = React.useState<{ scorable: number; missing: number; unscorable: number } | null>(null);
+  // `disabled` : le cross-encoder est éteint, donc `missing` vaut zéro parce qu'aucun
+  // passage ne viendra, et il n'y a plus de bouton pour en lancer un.
+  const [coverage, setCoverage] = React.useState<
+    { scorable: number; missing: number; unscorable: number; disabled?: boolean } | null>(null);
   const [showCurve, setShowCurve] = React.useState(false);
   const [curveKey, setCurveKey] = React.useState(0);
   const pollRef = React.useRef<PollHandle<unknown> | null>(null);
@@ -8241,7 +8244,17 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           <RefreshCw size={10} />
           {t("scenarioDetail.seuil.recalculateScores")}
         </button>
-        {coverage && coverage.missing > 0 && (
+        {/* Le cross-encoder est éteint : plus de bouton pour le lancer, et la ligne dit
+            pourquoi. Il était payant et, mesuré sur les décisions d'une équipe de
+            relecteurs, il classait moins bien que le score sémantique, qui est gratuit.
+            Le bouton « recalculer » à côté reste : il refait le score sémantique. */}
+        {coverage?.disabled && (
+          <span className="text-[10px] text-white/35"
+                title={t("scenarioDetail.seuil.crossEncoderOffHint")}>
+            {t("scenarioDetail.seuil.crossEncoderOff")}
+          </span>
+        )}
+        {coverage && !coverage.disabled && coverage.missing > 0 && (
           <button onClick={() => handleRerank(true)}
             title={t("scenarioDetail.seuil.scoreMissingHint")}
             className="flex items-center gap-1 rounded-lg bg-gold-400/15 hover:bg-gold-400/25 border border-gold-400/30 text-gold-300 px-2.5 py-1 text-[11px] font-medium transition">

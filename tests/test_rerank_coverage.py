@@ -66,6 +66,19 @@ def test_the_pipeline_no_longer_hides_the_cross_encoder_behind_the_callback_guar
 
 # ─── Contre une vraie base, avec un Cohere simulé ────────────────────────────
 
+@pytest.fixture(autouse=True)
+def _cross_encoder_on(monkeypatch):
+    """Le cross-encoder est ÉTEINT en production depuis qu'on l'a mesuré : sur les
+    décisions de l'ISS il classe moins bien que le cosinus, qui est gratuit (cf.
+    tests/test_the_cross_encoder_is_off_and_spends_nothing.py, qui pine l'extinction).
+
+    Ce fichier-ci pine le BALAYAGE et l'appel : comment il sélectionne, comment il
+    découpe en lots, ce qu'il réessaie et ce qu'il refuse de réessayer. Tout cela reste
+    vrai quand on le rallume, et c'est justement ce qu'on veut garder testé pour le jour
+    où on le rallumerait. Il est donc allumé pour ce fichier, et pour lui seul."""
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
+
+
 @pytest.fixture()
 def seeded(db_conn, monkeypatch):
     if not _engine_ok():

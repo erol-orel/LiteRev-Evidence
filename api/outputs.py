@@ -42,6 +42,7 @@ from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, require_api_key
 from .digest import _rows
+from . import relevance as _rel
 from .relevance import rerank_scorable_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
@@ -87,7 +88,8 @@ def _artefact(key: str, column: str, stamp: str, stage: str, cost: str,
 
 def _coverage(key: str, expr: str, over: str, stage: str, cost: str,
               name_en: str, name_fr: str, rebuild: str, tab: str,
-              needs: str | None = None, done: str | None = None) -> dict[str, Any]:
+              needs: str | None = None, done: str | None = None,
+              off=None) -> dict[str, Any]:
     """`expr` compte les articles qui PORTENT le fait ; `over` dit sur quel ensemble.
 
     `done` compte ceux sur qui le TRAVAIL a eu lieu, quand ce n'est pas la même chose. Les
@@ -107,7 +109,7 @@ def _coverage(key: str, expr: str, over: str, stage: str, cost: str,
     exactement la panne qu'il existe pour empêcher."""
     return {"key": key, "shape": COVERAGE, "expr": expr, "over": over, "done": done,
             "stage": stage, "cost": cost, "name_en": name_en, "name_fr": name_fr,
-            "rebuild": rebuild, "tab": tab, "needs": needs}
+            "rebuild": rebuild, "tab": tab, "needs": needs, "off": off}
 
 
 #: Les deux dénominateurs d'une couverture. `corpus` = tout ce que la recherche a ramené
@@ -181,11 +183,16 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # Il reste 471 scores à poser sur les quatre revues, soit cinq lots, et non une
     # centaine. La règle recopie celle du balayage, parce que c'est son travail à lui qui
     # est possible ou non.
+    # ÉTEINT depuis la mesure (cf. CROSS_ENCODER_ENABLED, api/relevance.py) : aucun
+    # passage ne viendra plus combler ces scores, donc la ligne ne demande rien et ne
+    # coûte rien. `off` est lu à CHAQUE lecture, et non figé à l'import : rallumer
+    # l'interrupteur rend la ligne à son sens entier, `done` compris.
     _coverage("rerank", "ars.rerank_score IS NOT NULL", OF_CORPUS,
               "cross_encoder", ONE_PASS,
               "Cross-encoder scores", "Scores du cross-encoder",
               "POST /scenarios/{id}/rerank?missing_only=true", "review",
-              done=f"ars.rerank_score IS NOT NULL OR NOT ({rerank_scorable_sql('d')})"),
+              done=f"ars.rerank_score IS NOT NULL OR NOT ({rerank_scorable_sql('d')})",
+              off=lambda: not _rel.CROSS_ENCODER_ENABLED),
     _coverage("fulltext", "d.has_fulltext IS TRUE", OF_RELEVANT,
               "fulltext", FREE,
               "Full texts", "Textes intégraux",
@@ -322,6 +329,12 @@ def _state_of(o: dict[str, Any], settings: dict[str, Any], counts: dict[str, int
     out: dict[str, Any] = {k: o[k] for k in ("key", "shape", "stage", "cost", "tab")}
     out["needs"] = o["needs"]
     if o["needs"] and o["needs"] not in caps:
+        return {**out, "state": NOT_APPLICABLE, "n": None, "of": None, "n_done": None,
+                "generated_at": None, "why": None, "rebuild": None}
+    # Un interrupteur ÉTEINT : la ligne ne s'applique pas, elle n'est pas « manquante ».
+    # Un panneau qui réclame un travail qu'aucun passage ne fera plus apprend à ne plus
+    # être lu. Interrogé ici, à la lecture, et non figé à l'import du module.
+    if o.get("off") and o["off"]():
         return {**out, "state": NOT_APPLICABLE, "n": None, "of": None, "n_done": None,
                 "generated_at": None, "why": None, "rebuild": None}
     out["rebuild"] = o["rebuild"]

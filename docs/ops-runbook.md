@@ -600,3 +600,33 @@ plus the floor until one of them is searched again. Nothing can recover the deta
 each database returned in their earlier rounds, because `source_fetch_cursor` keeps a row
 only while a source is cut off mid-read, and `source_query_cache` is keyed by query, so a
 second search on the same query overwrites the first.
+
+## 16. The cross-encoder is off, and what that means
+
+Cohere's cross-encoder no longer runs. The decision is a measurement, not a precaution:
+on the 1,467 records the ISS team decided, with the SAME question given to both scores,
+
+| ranking | AUC | top 5% | top 10% | top 20% |
+|---|---|---|---|---|
+| cosine of the embedding (free) | **0.644** | **10%** | **19%** | **38%** |
+| Cohere cross-encoder (billed) | 0.585 | 6% | 11% | 18% |
+| the two fused by rank | 0.622 | 8% | 12% | 33% |
+
+and the same order holds on all three query forms tried (Boolean 0.538 against 0.512,
+hand-written sentence 0.593 against 0.584). The free one wins, and the billed one had run
+up 151 dollars across 960,321 scored documents.
+
+`CROSS_ENCODER_ENABLED` (`COHERE_RERANK_ENABLED` in the environment) is off by default.
+The refusal sits inside `_cohere_rerank`, the one place the money leaves from, so no
+caller can spend whatever it does; the scan stops before even reading the corpus and says
+`skipped_disabled`; the completeness panel stops asking for a pass that will not come; and
+the button that launched a catch-up scan is gone from the threshold bar.
+
+What does NOT change, deliberately: the 960,321 scores already stored stay, the scenarios
+that gate their relevant subset on a rerank threshold (COVID susceptibility, at 0.6055)
+keep that gate, and the screening queues that order by the stored rerank score keep that
+order. Muting stops new spending; it does not move a finished review.
+
+To re-measure, set `COHERE_RERANK_ENABLED=1` on the server for the length of the
+measurement and use `POST /scenarios/{id}/relevance-probe` with `cross_encoder: true`,
+which writes nothing. That probe is how this was decided, and it is how it would be undone.
