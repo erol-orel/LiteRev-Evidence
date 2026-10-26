@@ -302,6 +302,10 @@ def test_the_semantic_score_compares_articles_to_the_question(seeded, monkeypatc
 
 def test_the_cross_encoder_compares_articles_to_the_question(seeded, monkeypatch):
     seen: list[str] = []
+    # Le cross-encoder est ÉTEINT par défaut (il classe moins bien que le cosinus, cf.
+    # tests/test_the_cross_encoder_is_off_and_spends_nothing.py). Ce qui est pinné ici
+    # reste vrai quand on le rallume : les deux scores reçoivent LE MÊME texte.
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
     monkeypatch.setenv("COHERE_API_KEY", "co-test")
     patch_app(monkeypatch, "_cohere_rerank",
               lambda q, docs, failure=None: seen.append(q) or [0.5] * len(docs))
@@ -314,6 +318,7 @@ def test_without_a_question_the_cross_encoder_reads_the_strategy_as_before(seede
     """L'ancien comportement, au caractère près, pour tout scénario qui n'a pas de
     question : les tags de champ retirés par le balayage, et rien d'autre."""
     seen: list[str] = []
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
     monkeypatch.setenv("COHERE_API_KEY", "co-test")
     patch_app(monkeypatch, "_cohere_rerank",
               lambda q, docs, failure=None: seen.append(q) or [0.5] * len(docs))

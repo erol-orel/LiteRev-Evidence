@@ -247,8 +247,11 @@ def test_a_scenario_with_nothing_built_says_so_output_by_output(seeded):
     # Coverages: counted out of their own denominator.
     assert (o["scores"]["n"], o["scores"]["of"]) == (3, 3), "scores are of the corpus"
     assert o["scores"]["state"] == READY
-    assert (o["rerank"]["n"], o["rerank"]["of"]) == (1, 3)
-    assert o["rerank"]["state"] == PARTIAL
+    # Le cross-encoder est ÉTEINT (il classe moins bien que le cosinus, qui est gratuit) :
+    # sa ligne ne s'applique plus, au lieu d'être « partielle » pour un passage qui ne
+    # viendra pas. Rallumé, elle redevient partielle : cf.
+    # tests/test_the_cross_encoder_is_off_and_spends_nothing.py.
+    assert o["rerank"]["state"] == NOT_APPLICABLE
     assert (o["extraction"]["n"], o["extraction"]["of"]) == (1, 2), "of the relevant"
     assert o["extraction"]["state"] == PARTIAL
     assert o["pico"]["state"] == MISSING and o["pico"]["n"] == 0
@@ -379,12 +382,18 @@ def test_a_paper_the_pass_never_reached_is_still_missing(seeded):
     assert "epi_params" in scenario_outputs(SID, lang="en")["todo"]
 
 
-def test_a_record_with_no_abstract_is_not_a_missing_cross_encoder_score(seeded):
+def test_a_record_with_no_abstract_is_not_a_missing_cross_encoder_score(seeded, monkeypatch):
     """The largest phantom gap of the four reviews: 9,772 cross-encoder scores reported
     missing, of which 9,301 cannot exist. A cross-encoder compares the question to a text,
     and a record with no abstract has none to give it, so the scan does not select it.
     `GET /rerank/status` said so already ("scorable 106,011, missing 357, unscorable
-    6,171"); the panel asked for a per-article pass over all of them."""
+    6,171"); the panel asked for a per-article pass over all of them.
+
+    The cross-encoder is OFF in production now (it ranks below the free cosine), which
+    makes the whole line not applicable. This rule is what the line means when it is on,
+    so it is pinned with it on."""
+    from api import relevance as _R
+    monkeypatch.setattr(_R, "CROSS_ENCODER_ENABLED", True)
     with seeded.cursor() as cur:
         # 9951 is scored. 9953 keeps no usable abstract: nothing to score, ever.
         cur.execute("UPDATE literature_document SET abstract = 'too short' WHERE id = 9953")

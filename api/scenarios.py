@@ -2000,8 +2000,23 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     # « Cohere » en vert, pour 100 articles rerankés sur 15 660, pendant que le panneau du
     # seuil disait l'inverse. Partiel, il est ambre et dit combien.
     rerank_scorable = int(rerank_cov.get("scorable") or 0)
-    rerank_missing = int(rerank_cov.get("missing") or 0)
+    # ÉTEINT : le compte des manquants vaut zéro parce qu'aucun passage ne viendra, et un
+    # zéro de cette sorte ne veut PAS dire « tout est scoré ». Sans cette distinction le
+    # voyant passait au vert sur un scénario où un article sur six portait un score :
+    # exactement le défaut que ce voyant a été écrit pour empêcher, dans l'autre sens.
+    # C'est le compte RÉEL qui décide ici (`missing_if_enabled`), et l'extinction se dit
+    # sur sa propre clé.
+    rerank_off = bool(rerank_cov.get("disabled"))
+    rerank_missing = int((rerank_cov.get("missing_if_enabled")
+                          if rerank_off else rerank_cov.get("missing")) or 0)
+    # Les voyants décrivent LES DONNÉES, et `cohere_disabled` décrit la fonction : un
+    # corpus dont tout ce qui peut porter un score en porte un est complet, que le
+    # cross-encoder tourne encore ou non. Ce qui ne doit jamais arriver, c'est le vert
+    # obtenu par un zéro qui veut dire « éteint » : d'où le compte réel ci-dessus.
     cohere_ready = cohere_configured and rerank_scorable > 0 and rerank_missing == 0
+    # PARTIEL reste partiel quand c'est éteint : les scores stockés ne couvrent qu'une
+    # partie du corpus, et les files qui s'en servent pour ordonner méritent de le savoir.
+    # Ce qui change, c'est qu'aucun bouton ne suit : `cohere_disabled` dit pourquoi.
     cohere_partial = cohere_configured and rank_reranked > 0 and not cohere_ready
 
     if chunkless > 0:
@@ -2061,6 +2076,9 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
             "rerank_scorable": rerank_scorable,
             "rerank_missing": rerank_missing,
             "rerank_complete": cohere_ready,
+            # Le cross-encoder ne tourne plus : un écran qui lit « 0 manquant » doit
+            # pouvoir dire pourquoi, au lieu de l'afficher comme un travail terminé.
+            "rerank_disabled": rerank_off,
         },
         # Disponibilité RÉELLE de chaque mode de pertinence (plus de voyant "lexical"
         # toujours vert, qui n'apportait aucune information) :
@@ -2073,6 +2091,7 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
             "cohere": cohere_ready,
             "cohere_partial": cohere_partial,
             "cohere_configured": cohere_configured,
+            "cohere_disabled": rerank_off,
         }
     }
 

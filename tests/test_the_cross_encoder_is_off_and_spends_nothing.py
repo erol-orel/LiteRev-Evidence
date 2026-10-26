@@ -62,13 +62,22 @@ def test_the_scan_stops_before_reading_anything(monkeypatch):
     assert out["scored"] == 0
 
 
-def test_the_completeness_panel_asks_for_nothing_more():
-    """Le prix d'une ligne est ce qu'elle réclame. Éteinte, elle ne réclame rien : chaque
-    article compte comme fait, quel que soit son score."""
-    rows = [o for o in main.OUTPUTS if o["key"] == "rerank"]
-    assert len(rows) == 1
-    assert rows[0]["done"] == "TRUE", (
-        "éteint, le cross-encoder ne doit plus laisser le panneau demander un passage")
+def test_the_completeness_panel_asks_for_nothing_more(monkeypatch):
+    """Le prix d'une ligne est ce qu'elle réclame. Éteinte, elle ne s'applique pas : ni
+    manquante, ni partielle, et sans bouton. L'interrupteur est lu À LA LECTURE, donc le
+    rallumer rend la ligne à son sens entier au lieu de la figer à l'import."""
+    row = next(o for o in main.OUTPUTS if o["key"] == "rerank")
+    assert row["off"] is not None and row["off"]() is True
+    state = main._state_of(row, {}, {"rerank": 0, "rerank__done": 0, "n_corpus": 1_000},
+                           None, frozenset(main.capabilities_for("review")))
+    assert state["state"] == main.NOT_APPLICABLE
+    assert state["rebuild"] is None, "une ligne qui ne s'applique pas n'offre pas de bouton"
+    # Rallumé, le panneau redevient ce qu'il était : la ligne compte de nouveau.
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
+    assert row["off"]() is False
+    back = main._state_of(row, {}, {"rerank": 0, "rerank__done": 0, "n_corpus": 1_000},
+                          None, frozenset(main.capabilities_for("review")))
+    assert back["state"] == main.MISSING
 
 
 def test_the_measurement_path_is_still_there():
