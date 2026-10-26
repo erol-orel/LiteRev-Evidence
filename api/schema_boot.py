@@ -474,14 +474,13 @@ def background_pico_sql() -> str:
     du résumé alors que le texte intégral est désormais disponible (pico_source !=
     'fulltext'). Les articles jamais traités passent en premier. Pur : aucune connexion."""
     from .scenario_store import scenario_scope_sql   # lazy: une seule définition de la porte
+    from .enrichment import pico_extractable_sql     # lazy: une seule définition du lisible
     gate = scenario_scope_sql("relevant", doc="literature_document", link="ars", sid="ars.scenario_id")
     return f"""
         SELECT id, title, abstract, has_fulltext
         FROM literature_document
         WHERE project_context = 'literev'
-          AND abstract IS NOT NULL
-          AND LENGTH(abstract) > 50
-          AND COALESCE(pico_attempts, 0) < :max_attempts  -- borne les échecs déterministes
+          AND {pico_extractable_sql('literature_document')}
           AND EXISTS (
               SELECT 1 FROM article_scenarios ars
               WHERE ars.document_id = literature_document.id
@@ -660,7 +659,6 @@ def startup_event() -> None:
         _PICO_WORKERS  = 5     # threads parallèles pour extraction PICO
         _CYCLE_SLEEP   = 30    # secondes entre deux cycles
         _PICO_BATCH    = 50    # articles PICO par cycle
-        _PICO_MAX_ATTEMPTS = 3 # essais max par article (borne les échecs déterministes)
         _ABS_BATCH     = 50    # notices sans résumé traitées par cycle (backfill)
 
         def _extract_pico_one(row, client):
@@ -685,7 +683,7 @@ def startup_event() -> None:
                 # Une RÉPONSE inutilisable (coupée deux fois, JSON invalide), elle, COMPTE
                 # la tentative : un article dont la sortie est malformée de façon
                 # déterministe (temperature=0/seed=42) serait sinon ré-extrait à l'infini.
-                # pico_attempts (plafonné par _PICO_MAX_ATTEMPTS dans le sélecteur) borne
+                # pico_attempts (plafonné par PICO_MAX_ATTEMPTS dans le sélecteur) borne
                 # ces échecs. Les clés manquantes, elles, sont complétées (TOLÉRANT).
                 try:
                     # `pico_source` (fulltext ou abstract) est porté par le PICO lui-même.
@@ -731,34 +729,14 @@ def startup_event() -> None:
                 logger.debug(f"BG PICO doc {row['id']}: {_pe}")
                 return None
 
-        # Colonne de suivi : évite de re-tenter indéfiniment les notices dont
-        # EuropePMC n'a pas de résumé (sinon le même lot bloquerait la file).
-        try:
-            with engine.begin() as _cc:
-                _cc.execute(text(
-                    "ALTER TABLE literature_document "
-                    "ADD COLUMN IF NOT EXISTS abstract_backfill_attempted BOOLEAN DEFAULT FALSE"
-                ))
-                # Garde-fou anti-boucle : ne ré-extraire le PICO « texte intégral »
-                # qu'UNE SEULE fois par article. Sans cela, tout article avec
-                # has_fulltext=TRUE mais SANS chunk fulltext exploitable garde
-                # pico_source='abstract' et re-matche le sélecteur PICO à CHAQUE
-                # cycle (30 s) → ré-extraction gpt-4.1-mini infinie = fuite de tokens.
-                _cc.execute(text(
-                    "ALTER TABLE literature_document "
-                    "ADD COLUMN IF NOT EXISTS pico_fulltext_attempted BOOLEAN DEFAULT FALSE"
-                ))
-                # Compteur de tentatives PICO. Un article dont l'extraction échoue
-                # de façon DÉTERMINISTE (sortie LLM malformée : clé manquante ou JSON
-                # invalide) revenait dans le sélecteur à CHAQUE cycle et était ré-envoyé
-                # à gpt-4.1-mini indéfiniment (même échec, temperature=0/seed=42) →
-                # 2e fuite de tokens. On borne à _PICO_MAX_ATTEMPTS essais par article.
-                _cc.execute(text(
-                    "ALTER TABLE literature_document "
-                    "ADD COLUMN IF NOT EXISTS pico_attempts INTEGER DEFAULT 0"
-                ))
-        except Exception as _ce:
-            logger.warning(f"ensure backfill/pico-attempt columns: {_ce}")
+        # Les trois colonnes que ce bloc créait (abstract_backfill_attempted,
+        # pico_fulltext_attempted, pico_attempts) sont désormais créées au DÉMARRAGE, avec
+        # les autres colonnes que des requêtes lisent (_ensure_bibliographic_columns).
+        # Elles naissaient ici, dans le fil du worker, APRÈS que l'application se mette à
+        # servir : toute requête qui les lit courait contre ce fil, et sur une base neuve
+        # elle perdait. Le panneau de complétude lit `pico_attempts` depuis qu'un article
+        # illisible n'y est plus une lacune, et il échouait donc entièrement au premier
+        # appel ; un environnement sans ce worker ne les aurait jamais eues.
 
         logger.info("Background enrichment worker started (abstract backfill + embedding + PICO).")
         while True:
@@ -823,7 +801,7 @@ def startup_event() -> None:
                 # ── 2. PICO ───────────────────────────────────────────────────
                 with engine.connect() as _conn:
                     _pico_rows = _conn.execute(text(background_pico_sql()), {
-                        "lim": _PICO_BATCH, "max_attempts": _PICO_MAX_ATTEMPTS,
+                        "lim": _PICO_BATCH,
                     }).mappings().fetchall()
 
                 # Coupe-circuit : PICO_AUTOEXTRACT_ENABLED=0 dans /etc/literev-api.env
@@ -1027,6 +1005,21 @@ def _ensure_bibliographic_columns():
         # UPDATE … SET pico_extracted_at = :ts) et créées nulle part non plus.
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS has_fulltext BOOLEAN DEFAULT FALSE",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pico_extracted_at TIMESTAMP",
+        # Les trois garde-fous anti-boucle des passes de fond. Ils naissaient dans le fil
+        # du worker d'enrichissement, après que l'application se mette à servir : une
+        # requête qui les lit courait contre ce fil et, sur une base neuve, perdait. Le
+        # panneau de complétude lit `pico_attempts` (un article illisible n'est pas une
+        # lacune) et échouait ENTIÈREMENT pour cette seule colonne.
+        #   abstract_backfill_attempted : ne pas redemander sans fin à Europe PMC le résumé
+        #     d'une notice qui n'en a pas, sinon le même lot bloque la file ;
+        #   pico_fulltext_attempted : ne ré-extraire le PICO « texte intégral » qu'une fois,
+        #     sinon un article marqué has_fulltext sans morceau de texte exploitable
+        #     repasse à chaque cycle de 30 s ;
+        #   pico_attempts : borner les échecs DÉTERMINISTES (sortie LLM malformée, à
+        #     température 0), qui sans cela étaient repayés à chaque cycle.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS abstract_backfill_attempted BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pico_fulltext_attempted BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pico_attempts INTEGER DEFAULT 0",
     ]
     # Une instruction par transaction : une seule qui échoue ne doit pas faire annuler
     # les précédentes (cf. _exec_ddl_isolated).

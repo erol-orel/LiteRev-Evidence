@@ -722,3 +722,45 @@ AUC 0.637 against 0.538), and let the classifier do the finding as the decisions
 A tight threshold buys a smaller extraction bill, not a better review, and section 16 is
 the cautionary tale: a second cut on a score of AUC 0.512 was holding 913 of 1,013 articles
 out of one review's evidence.
+
+## 18. An article with nothing to read is not an extraction gap
+
+Three passes READ a paper and cost a model call per article: the PICO, the extraction and
+the concepts. None of them takes every paper. Each needs enough text, and each gives up
+after three attempts on a paper that keeps coming back unreadable. The completeness panel
+counted every relevant paper without the artefact as a gap to fill, with a per-article cost
+beside it, so it asked for ever:
+
+- a PICO on a record of 40 characters of abstract, which is relevant from 30
+  (`ABSTRACT_MIN_CHARS`) and extractable only above 50 (`PICO_MIN_ABSTRACT_CHARS`): the
+  gap between the two literals was a permanent gap on screen;
+- an extraction on a paper three attempts had already abandoned;
+- concepts on a paper with no PICO and no abstract long enough to annotate.
+
+The rule is not copied into the panel. Each pass writes it where its worker lives, as a
+pure function, and the panel READS it:
+
+| pass | the predicate | enough to read | attempts |
+|---|---|---|---|
+| PICO | `api/enrichment.pico_extractable_sql` | abstract > 50 | `PICO_MAX_ATTEMPTS` = 3 |
+| extraction | `api/extraction.extraction_possible_sql` | abstract >= 80 or a stored full-text chunk | `_MAX_ATTEMPTS` = 3 |
+| concepts | `api/knowledge_graph.concepts_annotatable_sql` | a PICO, or abstract > 80 | `CONCEPTS_MAX_ATTEMPTS` = 3 |
+
+Each returns TRUE or FALSE and never NULL, because the panel reads it under a `NOT (...)`:
+`jsonb_typeof(NULL)` is NULL, and a NULL there lost the article and made it a gap again,
+which is exactly the bug in miniature. `n` still counts the FACT, so the figure on screen
+is never rounded up; it is the STATE that stops being partial for ever.
+
+One consequence, found by CI rather than by reading: `pico_attempts` (with
+`pico_fulltext_attempted` and `abstract_backfill_attempted`) was created inside the
+background enrichment worker's own thread, after the application had started serving. A
+query that reads it raced that thread, and on a fresh database it lost: the panel's
+aggregate is ONE statement, so a single missing column turned all seven coverage rows to
+`unknown`. The three now live with the other columns a query reads
+(`schema_boot._ensure_bibliographic_columns`, run at import). A column a request reads
+belongs in the startup DDL, never in a worker.
+
+`tests/test_nothing_to_read_is_not_a_gap.py` pins all of it: that the rule is one rule
+(the panel's `done` contains each worker's own predicate, and no bare literal), that the
+panel counts as done what no pass will produce, and that dropping those three columns
+reproduces the `unknown` rows while the startup DDL brings them back.

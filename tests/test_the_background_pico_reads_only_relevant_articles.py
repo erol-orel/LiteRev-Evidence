@@ -35,8 +35,16 @@ def test_each_scenario_brings_its_own_threshold():
 
 
 def test_what_the_batch_already_bounded_stays_bounded():
+    """The ceiling of attempts and the minimum length of a readable abstract are now ONE
+    rule, written where the worker lives (`api/enrichment.pico_extractable_sql`) and read
+    by this batch, by the explicit pass and by the completeness panel. The bound is the
+    same bound; what changed is that it can no longer drift from the panel that prices it.
+    """
     sql = main.background_pico_sql()
-    assert "COALESCE(pico_attempts, 0) < :max_attempts" in sql
+    assert main.pico_extractable_sql("literature_document") in sql
+    assert f"< {main.PICO_MAX_ATTEMPTS}" in sql, "the ceiling is still there"
+    assert f"> {main.PICO_MIN_ABSTRACT_CHARS}" in sql, "and so is the minimum to read"
+    assert ":max_attempts" not in sql, "the ceiling is a constant now, not a bound param"
     assert "pico_fulltext_attempted IS NOT TRUE" in sql
     assert "project_context = 'literev'" in sql
     assert "LIMIT :lim" in sql
