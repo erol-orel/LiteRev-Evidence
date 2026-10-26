@@ -675,12 +675,23 @@ the classifier 35%. Tightening the threshold does not seed that model faster, si
 first six decisions come off the top of the order either way; it only removes articles
 from the subset everything downstream reads.
 
-**No absolute cosine value is portable.** The corpus of HPAI exposure ISS B spans 0.117 to
-0.752 with a median of 0.489, measured on a stratified sample of 3,000 of its 52,771
-records: the start value of 0.45 keeps 63% of that corpus, while 0.5755 keeps 15%. The same
-number means something different on the next corpus, which is why a threshold nobody has
-set is reported as "default, not chosen" (`threshold_chosen`) and why the curve exists.
+**No absolute cosine value is portable.** On HPAI exposure ISS B, scored on its question,
+the start value of 0.45 keeps the top 46% of the corpus while 0.5755 keeps the top 9%. The
+same number means something different on the next corpus, which is why a threshold nobody
+has set is reported as "default, not chosen" (`threshold_chosen`) and why the curve exists.
 Read a cut as a share of the corpus, never as a number with a meaning of its own.
+
+**How to measure that share, and how not to.** The curve's `kept_scored` is counted in SQL
+over every candidate, so it is exact: take the share from there. A share taken from a
+sample of the corpus is easy to get wrong, and was wrong twice here. The corpus is served
+in RELEVANCE order, so a sample of its first N ranks is the top of the corpus and not a
+sample at all; and a sample spread evenly over the ranks has a resolution of one stride,
+which is useless at the top, where every threshold lives: with a stride of 5,000 on this
+corpus, every record above 0.5755 fell in the first block, so the share could only be read
+as somewhere between 0.5% and 9.5%. What works is a weighted sample, dense at the top and
+sparse below, each block carrying the span of ranks it stands for. That one lands within
+8% of a count production can check (it estimates 1,100 records above 0.5755, against 1,019
+counted).
 
 **Read the cut against the decisions, not against the article count.** The threshold curve
 (`GET /scenarios/{id}/threshold-curve`) now reports, per point, `found` of `found_of`: how
@@ -692,20 +703,20 @@ included, a base rate of 5.0%), with the scores recomputed on a scoring question
 
 | cut | share of the corpus | of the 73 included | share included above the cut |
 |---|---|---|---|
-| 0.489 | top 50% | 65 (89%) | 5.9% |
-| 0.543 | top 30% | 52 (71%) | 6.5% |
-| 0.573 | top 20% | 43 (59%) | 7.4% |
-| 0.613 | top 10% | 27 (37%) | 8.7% |
-| 0.639 | top 5% | 14 (19%) | 9.5% |
-| 0.682 | top 1% | 3 (4%) | 12.5% |
+| 0.437 | top 50% | 70 (96%) | 5.3% |
+| 0.503 | top 30% | 63 (86%) | 6.1% |
+| 0.537 | top 20% | 55 (75%) | 6.7% |
+| 0.569 | top 10% | 43 (59%) | 7.0% |
+| 0.596 | top 5% | 32 (44%) | 7.8% |
+| 0.648 | top 1% | 11 (15%) | 10.3% |
 
 So the honest answer to "which threshold gives the best chance that a paper above it is
 relevant" is: the tightest one, and it is a bad trade. Tightening from the top half to the
-top 1% multiplies the density by 2.1 and loses 62 of the 73 papers. A cosine cut cannot
+top 1% multiplies the density by 1.9 and loses 59 of the 73 papers. A cosine cut cannot
 separate this corpus, and no cut will: that is a property of the score, not of the number.
 
 **What to do instead.** Keep the cut loose enough to hold the papers (the top half of the
-corpus held 89% of the includes here, and the 0.45 start value 93%), give the review a
+corpus held 96% of the includes here, and the 0.45 start value 93%), give the review a
 scoring question so the score answers the review rather than a Boolean string (section 14:
 AUC 0.637 against 0.538), and let the classifier do the finding as the decisions arrive.
 A tight threshold buys a smaller extraction bill, not a better review, and section 16 is

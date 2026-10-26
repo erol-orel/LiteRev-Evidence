@@ -2449,7 +2449,9 @@ def get_threshold_curve(scenario_id: str, target: int | None = None,
     `found_rejected` sur ceux qu'ils ont écartés. C'est la seule façon de choisir un seuil
     autrement qu'à l'habitude, et elle répond à la question qu'on se pose vraiment : « ce
     seuil aurait-il trouvé les papiers que cette revue a choisis ? ». Sur le scénario B de
-    l'ISS, 1 467 décisions dont 73 retenus, la coupe en vigueur (0,5755) en trouve 11.
+    l'ISS, 1 467 décisions dont 73 retenus, la coupe en vigueur (0,5755) en trouve 11 sur
+    les scores STOCKÉS, qui répondent à une requête booléenne, et 43 sur les mêmes articles
+    rescorés sur une question : le seuil n'est pas seul en cause, le texte scoré aussi.
     Attention : ces articles passent la porte par leur STATUT quel que soit le seuil, donc
     `found` ne dit pas ce que la coupe retire du corpus pertinent, mais ce qu'elle vaut.
 
