@@ -8663,6 +8663,15 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                     <th className="py-1 pr-3 font-medium">{t("scenarioDetail.seuil.curve.colKept")}</th>
                     <th className="py-1 pr-3 font-medium">{t("scenarioDetail.seuil.curve.colParamKept")}</th>
                     <th className="py-1 pr-3 font-medium">{t("scenarioDetail.seuil.curve.colParamCut")}</th>
+                    {/* La seule colonne qui permette de CHOISIR un seuil : combien des
+                        articles que les relecteurs ont retenus cette coupe aurait trouvés.
+                        Absente tant que personne n'a jugé, plutôt qu'une colonne de zéros. */}
+                    {data.decided && data.decided.included > 0 && (
+                      <th className="py-1 pr-3 font-medium text-brand-300/70"
+                          title={t("scenarioDetail.seuil.curve.colFoundHint")}>
+                        {t("scenarioDetail.seuil.curve.colFound")}
+                      </th>
+                    )}
                     <th className="py-1" />
                   </tr>
                 </thead>
@@ -8685,6 +8694,21 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                       <td className={`py-1 pr-3 font-mono ${p.with_parameter_cut > 0 ? "text-gold-400/70" : "text-white/30"}`}>
                         {p.with_parameter_cut.toLocaleString()}
                       </td>
+                      {data.decided && data.decided.included > 0 && (
+                        <td className="py-1 pr-3 font-mono">
+                          <span className={(p.found ?? 0) * 2 >= (p.found_of ?? 1)
+                            ? "text-brand-300" : "text-rose-300"}>
+                            {(p.found ?? 0).toLocaleString()}
+                          </span>
+                          <span className="text-white/30">/{(p.found_of ?? 0).toLocaleString()}</span>
+                          {p.found_rejected !== null && (
+                            <span className="ml-1 text-white/25">
+                              {t("scenarioDetail.seuil.curve.foundRejected")
+                                .replace("{n}", p.found_rejected.toLocaleString())}
+                            </span>
+                          )}
+                        </td>
+                      )}
                       <td className="py-1">
                         <button
                           onClick={() => pick(p.threshold)}
@@ -8705,6 +8729,15 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                 .replace("{n}", String(askedFor))
                 .replace("{min}", data.reachable.min.toLocaleString())
                 .replace("{max}", data.reachable.max.toLocaleString())}
+            </p>
+          )}
+          {/* Le taux de base, sans lequel « 11 retenus au-dessus du seuil » ne se lit pas. */}
+          {data.decided && data.decided.included > 0 && (
+            <p className="text-[10px] text-white/30">
+              {t("scenarioDetail.seuil.curve.decidedNote")
+                .replace("{included}", data.decided.included.toLocaleString())
+                .replace("{total}", data.decided.total.toLocaleString())
+                .replace("{rate}", (data.decided.included / data.decided.total * 100).toFixed(1))}
             </p>
           )}
           <p className="text-[10px] text-white/25">{t("scenarioDetail.seuil.curve.pickNote")}</p>

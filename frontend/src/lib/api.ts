@@ -3630,6 +3630,16 @@ export interface ThresholdCurvePoint {
   exact: boolean | null;
   with_parameter_kept: number;
   with_parameter_cut: number;
+  /** What this cut WOULD HAVE FOUND of the reviewers' own decisions: `found` of
+   *  `found_of` included articles clear it on score alone, `found_rejected` of
+   *  `found_rejected_of` excluded ones do too. Those articles pass the gate by their
+   *  status whatever the threshold, so this is not what the cut removes: it is what the
+   *  cut is worth, measured on the only ground truth a review has. Null, not 0, while
+   *  nobody has judged: "no decision yet" and "finds nothing" must not read alike. */
+  found: number | null;
+  found_of: number | null;
+  found_rejected: number | null;
+  found_rejected_of: number | null;
 }
 
 export interface ThresholdCurve {
@@ -3651,6 +3661,9 @@ export interface ThresholdCurve {
    *  pass whatever happens, above `max` there is nothing left. Null on an empty corpus. */
   reachable: { min: number; max: number } | null;
   with_parameter_total: number;
+  /** This review's ground truth, and the base rate every cut is compared against: with
+   *  73 included among 1,467 decided, 11 included above a cut is not a good cut. */
+  decided: { included: number; excluded: number; total: number };
   scoring_in_progress: boolean;
   /** A cluster or concept narrowing in force. It only ever judged the articles relevant
    *  at `judged_above_threshold`, so a threshold below that brings back articles it never

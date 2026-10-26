@@ -661,3 +661,53 @@ still ranking on the muted score.
 To re-measure, set `COHERE_RERANK_ENABLED=1` on the server for the length of the
 measurement and use `POST /scenarios/{id}/relevance-probe` with `cross_encoder: true`,
 which writes nothing. That probe is how this was decided, and it is how it would be undone.
+
+## 17. Choosing a similarity threshold, and what the threshold is for
+
+The threshold does **one** job: it decides membership of the relevant subset, the set that
+every extraction, the brief, the PRISMA counts and the completeness panel read. It is not
+what puts papers in front of a reviewer first. That is the ORDER
+(`scenario_store.relevance_order_sql`), and above the order sits the classifier trained on
+the reviewers' own decisions (`api/learning.py`), which needs three includes and three
+excludes to start and then beats every cosine cut: on the ISS team's review the cosine
+order needed 66% of the records screened to reach 90% of the 73 papers they included, and
+the classifier 35%. Tightening the threshold does not seed that model faster, since the
+first six decisions come off the top of the order either way; it only removes articles
+from the subset everything downstream reads.
+
+**No absolute cosine value is portable.** The corpus of HPAI exposure ISS B spans 0.117 to
+0.752 with a median of 0.489, measured on a stratified sample of 3,000 of its 52,771
+records: the start value of 0.45 keeps 63% of that corpus, while 0.5755 keeps 15%. The same
+number means something different on the next corpus, which is why a threshold nobody has
+set is reported as "default, not chosen" (`threshold_chosen`) and why the curve exists.
+Read a cut as a share of the corpus, never as a number with a meaning of its own.
+
+**Read the cut against the decisions, not against the article count.** The threshold curve
+(`GET /scenarios/{id}/threshold-curve`) now reports, per point, `found` of `found_of`: how
+many of the articles the reviewers INCLUDED would clear that cut on score alone, plus
+`found_rejected` on the ones they excluded, and `decided` carries the base rate. Those
+articles pass the gate through their decision whatever the threshold, so this is not what
+the cut removes; it is what the cut is worth. Measured on ISS B (1,467 decisions, 73
+included, a base rate of 5.0%), with the scores recomputed on a scoring question:
+
+| cut | share of the corpus | of the 73 included | share included above the cut |
+|---|---|---|---|
+| 0.489 | top 50% | 65 (89%) | 5.9% |
+| 0.543 | top 30% | 52 (71%) | 6.5% |
+| 0.573 | top 20% | 43 (59%) | 7.4% |
+| 0.613 | top 10% | 27 (37%) | 8.7% |
+| 0.639 | top 5% | 14 (19%) | 9.5% |
+| 0.682 | top 1% | 3 (4%) | 12.5% |
+
+So the honest answer to "which threshold gives the best chance that a paper above it is
+relevant" is: the tightest one, and it is a bad trade. Tightening from the top half to the
+top 1% multiplies the density by 2.1 and loses 62 of the 73 papers. A cosine cut cannot
+separate this corpus, and no cut will: that is a property of the score, not of the number.
+
+**What to do instead.** Keep the cut loose enough to hold the papers (the top half of the
+corpus held 89% of the includes here, and the 0.45 start value 93%), give the review a
+scoring question so the score answers the review rather than a Boolean string (section 14:
+AUC 0.637 against 0.538), and let the classifier do the finding as the decisions arrive.
+A tight threshold buys a smaller extraction bill, not a better review, and section 16 is
+the cautionary tale: a second cut on a score of AUC 0.512 was holding 913 of 1,013 articles
+out of one review's evidence.
