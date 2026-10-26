@@ -748,9 +748,19 @@ def get_scenario_corpus(
     source: str | None = None,
     threshold: float | None = None,
 ) -> dict[str, Any]:
-    """Delegue a l'implementation user-scenario unifiee (pipeline unique)."""
+    """Delegue a l'implementation user-scenario unifiee (pipeline unique).
+
+    PAR MOTS-CLÉS, et en passant explicitement ce que cette route n'expose pas. L'appel
+    positionnel laissait aux paramètres suivants leur valeur par défaut, et celle
+    d'`abstract_chars` est un objet `Query(None, ge=0, le=20000)` : FastAPI le résout
+    quand il sert la route lui-même, personne ne le résout pour un appel direct. L'objet
+    n'est pas None, la requête SQL partait donc en `LEFT(d.abstract, :abstract_chars)` et
+    `int(Query(...))` levait : 500 sur cette route pour tous les scénarios, depuis la
+    découpe de main.py en modules (#271, 15 septembre)."""
     from .scenarios import get_user_scenario_corpus  # lazy: scenarios is loaded after this module
-    return get_user_scenario_corpus(scenario_id, limit, offset, year_from, year_to, fulltext_only, source, threshold)
+    return get_user_scenario_corpus(
+        scenario_id, limit=limit, offset=offset, year_from=year_from, year_to=year_to,
+        fulltext_only=fulltext_only, source=source, threshold=threshold, abstract_chars=None)
 
 
 def _get_scenario_name(scenario_id: str) -> str:

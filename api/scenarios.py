@@ -1063,6 +1063,12 @@ def get_user_scenario_corpus(
     # la jointure en RAM/JSON). 100000 couvre largement le plus gros corpus.
     limit = max(1, min(int(limit), 100000))
     offset = max(0, int(offset))
+    # Un appelant DIRECT (une autre route qui délègue ici) ne passe pas par FastAPI, et la
+    # valeur par défaut d'`abstract_chars` est alors l'objet `Query(...)` lui-même, qui
+    # n'est pas None : la requête partait tronquée sur un paramètre impossible à lier.
+    # Ce qui n'est pas un entier ne tronque rien, comme l'absence du paramètre.
+    if not isinstance(abstract_chars, int) or isinstance(abstract_chars, bool):
+        abstract_chars = None
     _abstract_sql = "d.abstract" if abstract_chars is None else "LEFT(d.abstract, :abstract_chars)"
     _year_order = {"year_desc": "d.year DESC NULLS LAST, ",
                    "year_asc": "d.year ASC NULLS LAST, "}.get(sort, "")
