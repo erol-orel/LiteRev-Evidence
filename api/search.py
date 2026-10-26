@@ -1923,10 +1923,74 @@ def _reconcile_prisma_identification(figures: dict, corpus_now: int) -> dict[str
     return out
 
 
+#: Combien de tours de recherche la colonne garde. Une revue vivante en fait deux ou
+#: trois ; vingt bornent la ligne sans jamais mordre en pratique.
+PRISMA_MAX_ROUNDS = 20
+#: Ce qu'un tour retient. Pas tout le détail d'une identification (les issues par source,
+#: les tranches d'années, les replis mots-clés) : ce qu'il faut pour SOMMER et pour dater.
+_PRISMA_ROUND_KEYS = ("computed_at", "records_by_source", "records_identified_databases",
+                      "records_identified_library", "duplicates_removed",
+                      "source_query_hash", "search_mode")
+
+
+def _prisma_with_rounds(previous: dict | None, figures: dict) -> dict:
+    """Les chiffres à écrire : ceux de CE tour, plus l'historique des tours et leurs sommes.
+
+    PRISMA 2020 demande les enregistrements identifiés PAR BASE pour toute la revue, pas
+    au dernier tour. Or une revue vivante est cherchée plusieurs fois, et chaque recherche
+    écrasait les chiffres de la précédente : sur la revue COVID exposition, OpenAlex
+    lisait 39 521 au dernier tour, et ce que les tours précédents avaient ramené ne
+    survivait que sur la ligne « gardés d'avant » (49 039 enregistrements), que personne ne
+    lit comme une identification. Le tableau n'était pas faux, il ne répondait pas à la
+    question posée.
+
+    Seul un `populate` ajoute un tour : un `rebuild` ne cherche rien, il recompte.
+
+    `records_identified_databases_all` est la somme EXACTE des tours connus. Un scénario
+    cherché avant cette comptabilité n'a pas d'historique, et sa somme ne peut pas être
+    reconstituée : ce qui reste de ses tours passés est le nombre d'enregistrements gardés
+    d'avant, qui en est un PLANCHER, servi comme tel (`records_identified_floor`), jamais
+    comme un total. PUR : ne lit ni base ni horloge."""
+    out = dict(figures or {})
+    prev = previous if isinstance(previous, dict) else {}
+    rounds = [r for r in (prev.get("rounds") or []) if isinstance(r, dict)]
+    if str(out.get("method") or "") == "populate":
+        rounds = rounds + [{k: out[k] for k in _PRISMA_ROUND_KEYS if out.get(k) is not None}]
+        rounds = rounds[-PRISMA_MAX_ROUNDS:]
+    out["rounds"] = rounds
+    out["rounds_count"] = len(rounds)
+    by_source: dict[str, int] = {}
+    for r in rounds:
+        for k, v in (r.get("records_by_source") or {}).items():
+            try:
+                by_source[str(k)] = by_source.get(str(k), 0) + int(v or 0)
+            except (TypeError, ValueError):
+                continue
+    out["records_by_source_all"] = by_source
+    out["records_identified_databases_all"] = sum(by_source.values())
+    out["records_identified_library_all"] = sum(int(r.get("records_identified_library") or 0)
+                                                for r in rounds)
+    # Le plancher d'un scénario sans historique : ce tour, plus ce qu'il a gardé des tours
+    # d'avant. Une borne basse, parce que les doublons de ces tours ne sont plus comptés.
+    kept = max(0, int(out.get("kept_previous_links") or 0))
+    out["records_identified_floor"] = (
+        int(out.get("records_identified_databases") or 0)
+        + int(out.get("records_identified_library") or 0) + kept) if kept and len(rounds) <= 1 else None
+    return out
+
+
 def _store_prisma_identification(scenario_id: str, figures: dict) -> None:
-    """Persiste les chiffres (colonne JSONB user_scenarios.prisma_identification).
+    """Persiste les chiffres (colonne JSONB user_scenarios.prisma_identification), en
+    gardant l'historique des tours de recherche (cf. `_prisma_with_rounds`) : chaque
+    recherche écrasait les chiffres de la précédente, alors que PRISMA demande les
+    enregistrements identifiés sur TOUTE la revue.
+
     best-effort : une colonne absente ou une panne ne doit jamais faire échouer un
     populate - le PRISMA retombe alors sur le calcul historique (cf. get_user_scenario_prisma)."""
+    try:
+        figures = _prisma_with_rounds(_load_prisma_identification(scenario_id), figures)
+    except Exception as _e:                              # noqa: BLE001 - les chiffres du tour tiennent
+        logger.warning(f"prisma rounds {scenario_id}: {_e}")
     try:
         with engine.begin() as _c:
             _c.execute(text("UPDATE user_scenarios SET prisma_identification = CAST(:f AS jsonb) "
