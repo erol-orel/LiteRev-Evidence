@@ -555,7 +555,17 @@ Where each thing happens:
   scoring path can bypass it, and the fingerprint of the last full pass is taken on the
   same text: rewriting the question is what makes the next pass a full one.
 
+Two traps worth knowing. The cache key carries the PROMPT VERSION
+(`_SCORING_QUESTION_PROMPT_VERSION`, `api/search.py`): without it a sentence already
+written for a strategy would be served for ever, and a better prompt would reach only
+strategies nobody had searched yet, so bump that constant with any prompt change meant to
+produce another sentence. And a threshold does not survive a change of question: another
+text gives another scale of scores, so the threshold chosen against the previous
+distribution no longer cuts the same subset, and has to be chosen again. On the ISS
+decisions, at an unchanged 0.5755, the included papers that clear it went 11, then 50, then
+34 across three texts that each ranked better than the last.
+
 What it costs: writing the question is one `bulk` model call per distinct strategy, cached
-in `search_strategy_cache` under a `sq:` key. Changing it on a review that already holds
+in `search_strategy_cache` under a versioned `sq<n>:` key. Changing it on a review that already holds
 scores costs a full rescore, Cohere included, and the tab says so before anything runs
 (`scores_stale`). Saving by itself rescores nothing and moves no article.

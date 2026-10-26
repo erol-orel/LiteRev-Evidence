@@ -2729,11 +2729,14 @@ _SCORING_QUESTION_SYSTEM_PROMPT = (
     "- One or two sentences, 40 to 90 words, and nothing else. Plain prose: no Boolean "
     "operators (AND, OR, NOT), no quotation marks around phrases, no field tags such as "
     "[tiab] or [Mesh], no wildcards, no bullet points, no line breaks.\n"
-    "- Name the populations, the exposures or interventions, the outcomes and the settings "
-    "the strategy asks for, and keep the acronyms and the key subtypes it names (H5N1, "
-    "SARS-CoV-2, PPE), because the records use them too.\n"
+    "- OPEN with the population the review is about and the exposure, intervention or "
+    "disease it studies, then give the outcomes, then the settings. A strategy lists its "
+    "term groups in whatever order it was written; your sentence must not inherit that "
+    "order, because the first words carry the most weight.\n"
+    "- Keep the acronyms and the key subtypes the strategy names (H5N1, SARS-CoV-2, PPE), "
+    "because the records use them too.\n"
     "- Cover every concept group of the strategy and add no concept it does not ask for. "
-    "Mention what it excludes only when that exclusion is central, as prose.\n"
+    "Mention what it excludes only when that exclusion is central, and put it last.\n"
     "- Write in English whatever the language of the strategy: the records are in English.\n"
     "Return ONLY valid JSON: {\"question\": \"the sentence\"}\n"
     "Never write the em dash character; use a comma, a colon or a hyphen."
@@ -2744,15 +2747,28 @@ _SCORING_QUESTION_SYSTEM_PROMPT = (
 _SCORING_QUESTION_CACHE: dict[str, str] = {}
 
 
+#: La VERSION du prompt, dans la clé de cache. Sans elle, une question déjà écrite pour
+#: une stratégie serait resservie pour toujours : améliorer le prompt n'aurait atteint que
+#: les stratégies jamais vues, et aucune des revues en cours. À incrémenter à chaque
+#: changement du prompt qui doit produire une autre phrase.
+#:   v1 : première version.
+#:   v2 : ouvrir sur la population et l'exposition, et non sur le premier groupe de termes
+#:        de la stratégie ; exclusions en dernier. Mesuré : la question écrite en v1 depuis
+#:        la stratégie T2.4 HPAI exposition ouvrait sur la supertransmission et le genre.
+_SCORING_QUESTION_PROMPT_VERSION = 2
+
+
 def _scoring_question_cache_key(query: str) -> str:
     """La clé de cache de la question d'une requête. Le préfixe la distingue de la
-    stratégie de la même requête, qui partage la table. Le texte EXACT (blancs repliés),
-    et au-delà de 2 000 caractères son empreinte : `query_key` est la clé primaire d'un
-    index btree, dont une entrée ne passe pas ~2 700 octets. PUR."""
-    key = "sq:" + re.sub(r"\s+", " ", (query or "").strip())
+    stratégie de la même requête, qui partage la table, et porte la VERSION du prompt. Le
+    texte EXACT (blancs repliés), et au-delà de 2 000 caractères son empreinte :
+    `query_key` est la clé primaire d'un index btree, dont une entrée ne passe pas
+    ~2 700 octets. PUR."""
+    head = f"sq{_SCORING_QUESTION_PROMPT_VERSION}:"
+    key = head + re.sub(r"\s+", " ", (query or "").strip())
     if len(key) > 2000:
         import hashlib
-        key = f"sq:sha256:{hashlib.sha256(key.encode('utf-8')).hexdigest()}"
+        key = f"{head}sha256:{hashlib.sha256(key.encode('utf-8')).hexdigest()}"
     return key
 
 
@@ -2931,10 +2947,21 @@ def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
         logger.warning(f"put_search_strategy cache {scenario_id}: {_e}")
     check = _boolean_syntax_check(general)
     out = _source_plan_payload(general, pubmed=pubmed)
+    # A question written from the PREVIOUS strategy still answers that one. The screen says
+    # so and offers to write another: regenerating here would overwrite a sentence the
+    # reviewer may have written themselves, and would re-score the corpus on a text nobody
+    # has read. False when the scenario carries no question, so nothing new is implied.
+    _question_stale = False
+    try:
+        from .relevance import scenario_scoring_question
+        _question_stale = bool(scenario_scoring_question(scenario_id))
+    except Exception as _e:                                  # noqa: BLE001 - la sauvegarde tient
+        logger.warning(f"put_search_strategy question {scenario_id}: {_e}")
     out.update(scenario_id=scenario_id, planned_from="strategy", pubmed_query=pubmed,
                saved=True, forgotten_source_answers=forgotten,
                # The corpus answers the PREVIOUS boolean until a search runs again.
-               corpus_stale=True, issues=check.get("issues") or [], fixed=check.get("fixed"))
+               corpus_stale=True, scoring_question_stale=_question_stale,
+               issues=check.get("issues") or [], fixed=check.get("fixed"))
     return out
 
 
@@ -3020,8 +3047,10 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
             detail=(f"Ce scénario porte déjà {scored:,} article{_s} scoré{_s}".replace(",", " ")
                     + ", dont les scores répondent au texte actuel. Changer la question les "
                       "périme : le prochain passage rescorera le corpus entier, cross-encoder "
-                      "payant compris, et le sous-ensemble pertinent peut changer. Confirmez "
-                      "pour l'enregistrer quand même."))
+                      "payant compris. Et le seuil de pertinence sera à REchoisir : un autre "
+                      "texte donne une autre échelle de scores, donc le seuil actuel ne "
+                      "découpe plus le même sous-ensemble. Confirmez pour l'enregistrer "
+                      "quand même."))
     asked = payload.question
     if asked is None:
         question = _generate_scoring_question(general)

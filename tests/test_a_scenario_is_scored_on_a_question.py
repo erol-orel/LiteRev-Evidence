@@ -458,6 +458,59 @@ def test_the_question_read_at_the_search_travels_with_the_new_scenario(db_conn, 
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
 
 
+def test_a_better_prompt_reaches_the_strategies_already_seen(monkeypatch):
+    """LE piège du cache. La question est mise en cache sous le texte de la stratégie :
+    sans la version du prompt dans la clé, une phrase déjà écrite serait resservie pour
+    toujours, et améliorer le prompt n'aurait atteint que les stratégies jamais vues."""
+    key_now = S._scoring_question_cache_key(BOOLEAN)
+    assert key_now.startswith(f"sq{S._SCORING_QUESTION_PROMPT_VERSION}:")
+    monkeypatch.setattr(S, "_SCORING_QUESTION_PROMPT_VERSION",
+                        S._SCORING_QUESTION_PROMPT_VERSION + 1)
+    assert S._scoring_question_cache_key(BOOLEAN) != key_now
+    # Y compris pour une stratégie assez longue pour être réduite à son empreinte.
+    long = BOOLEAN + " AND (" + " OR ".join(f'"term {i}"[tiab]' for i in range(400)) + ")"
+    assert len(long) > 2000
+    assert S._scoring_question_cache_key(long).startswith(
+        f"sq{S._SCORING_QUESTION_PROMPT_VERSION}:sha256:")
+
+
+def test_the_prompt_says_to_open_on_the_population(monkeypatch):
+    """Une stratégie liste ses groupes de termes dans l'ordre où elle a été écrite ; la
+    phrase ne doit pas en hériter. Mesuré sur la stratégie T2.4 HPAI exposition, la
+    première version ouvrait sur la supertransmission et le genre."""
+    prompt = S._SCORING_QUESTION_SYSTEM_PROMPT
+    assert "OPEN with the population" in prompt
+    assert "must not inherit that order" in prompt
+
+
+def test_changing_the_strategy_says_the_question_answers_the_old_one(seeded):
+    R.store_scoring_question(SID, QUESTION, by="reviewer")
+    body = _client().put(f"/user-scenarios/{SID}/search-strategy",
+                         json={"general": '"avian influenza"[tiab] AND poultry[tiab]'},
+                         headers={"X-API-Key": "test-write-key"}).json()
+    assert body["scoring_question_stale"] is True
+    # Et la phrase n'a pas été réécrite dans le dos du relecteur.
+    assert R.scenario_scoring_question(SID) == QUESTION
+
+
+def test_a_scenario_without_a_question_implies_nothing_when_the_strategy_changes(seeded):
+    body = _client().put(f"/user-scenarios/{SID}/search-strategy",
+                         json={"general": '"avian influenza"[tiab] AND poultry[tiab]'},
+                         headers={"X-API-Key": "test-write-key"}).json()
+    assert body["scoring_question_stale"] is False
+
+
+def test_the_refusal_says_the_threshold_has_to_be_chosen_again(seeded):
+    """Un autre texte donne une autre échelle de scores : le seuil ne découpe plus le même
+    sous-ensemble. Mesuré sur les décisions de l'ISS, à seuil inchangé, le nombre
+    d'articles retenus qui le passent change du simple au quintuple."""
+    _score(seeded, 9981, 0.42)
+    r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={"question": QUESTION},
+                      headers={"X-API-Key": "test-write-key"})
+    assert r.status_code == 409
+    assert "seuil" in r.json()["detail"]
+
+
 def test_the_strategy_tab_reads_the_question_beside_the_strategy(seeded):
     R.store_scoring_question(SID, QUESTION, by="reviewer")
     body = _client().get(f"/user-scenarios/{SID}/search-strategy").json()

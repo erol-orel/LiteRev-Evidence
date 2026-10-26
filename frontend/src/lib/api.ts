@@ -5100,6 +5100,9 @@ export interface SourceQueryPlan {
 export interface SavedSearchStrategy extends SourceQueryPlan {
   saved: boolean;
   corpus_stale: boolean;
+  /** The scenario carries a scoring question, and it was written from the PREVIOUS
+   *  strategy: it still answers that one until someone asks for another. */
+  scoring_question_stale?: boolean;
   forgotten_source_answers: number;
   issues: Array<{ kind: string; count: number }>;
   fixed: string | null;
