@@ -7985,6 +7985,10 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   // Les deux seuils tels qu'ils sont enregistrés, pour savoir ce que l'utilisateur a bougé.
   const [savedThresholds, setSavedThresholds] =
     React.useState<{ similarity: number; rerank: number } | null>(null);
+  // Le seuil de rerank STOCKÉ, quand il diffère de celui en vigueur : le cross-encoder est
+  // éteint, donc la porte lit 0, et le réglage dort en base. L'écran le dit au lieu
+  // d'afficher un curseur qui ne coupe rien, ou d'effacer un réglage qui existe encore.
+  const [rerankDormant, setRerankDormant] = React.useState<number | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [saved, setSaved] = React.useState(false);
   const [rerankStatus, setRerankStatus] = React.useState<string | null>(null);
@@ -8028,8 +8032,12 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
       running: s => s.status === "running",
       onStatus: s => {
         // La couverture suit le scoring : le bouton « Noter les N manquants » descend
-        // au fil des lots écrits.
-        setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0 });
+        // au fil des lots écrits. `disabled` est reporté ici aussi, sans quoi l'étiquette
+        // « cross-encoder éteint » dépendait d'un champ que ces deux lectures ne
+        // remplissaient pas : elle ne s'affichait jamais, et l'écran se contentait de ne
+        // plus proposer de bouton, sans dire pourquoi.
+        setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0,
+                      disabled: s.disabled });
         if (s.status === "running") setRerankStatus(describeJob(s));
       },
     });
@@ -8078,11 +8086,13 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
         setRerankThreshold(rerank);
         setThresholdChosen(s.threshold_chosen ?? true);
         setSavedThresholds({ similarity, rerank });
+        setRerankDormant(s.rerank_threshold_dormant ? (s.rerank_threshold_stored ?? 0) : null);
       })
       .catch(() => {});
     getRerankStatus(scenarioId)
       .then(s => {
-        setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0 });
+        setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0,
+                      disabled: s.disabled });
         // Un scoring lancé avant d'ouvrir la page (ou avant un rechargement) se suit aussi.
         if (s.status === "running") { setRerankStatus(describeJob(s)); startPolling(); }
       })
@@ -8109,12 +8119,19 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
     // appliqué tel quel (rien d'autre n'a bougé). Régler le seul seuil de rerank ne
     // transforme pas le seuil de départ en décision de la revue.
     const similarityMoved = savedThresholds === null || threshold !== savedThresholds.similarity;
-    const rerankMoved = savedThresholds !== null && rerankThreshold !== savedThresholds.rerank;
+    // Le cross-encoder éteint, le curseur de rerank n'est plus à l'écran et l'API rend le
+    // seuil EN VIGUEUR, c'est-à-dire 0 : l'envoyer écraserait la valeur réglée (0,6412 sur
+    // le scénario B de l'ISS) au premier enregistrement du seuil de similarité. Il n'est
+    // donc pas envoyé du tout, et ce que la base porte est gardé pour le jour où quelqu'un
+    // rallume.
+    const rerankLive = !coverage?.disabled;
+    const rerankMoved = rerankLive && savedThresholds !== null
+      && rerankThreshold !== savedThresholds.rerank;
     const sendSimilarity = thresholdChosen || similarityMoved || !rerankMoved;
     try {
       await patchScenarioSettings(scenarioId, {
         ...(sendSimilarity ? { similarity_threshold: threshold } : {}),
-        rerank_threshold: rerankThreshold,
+        ...(rerankLive ? { rerank_threshold: rerankThreshold } : {}),
       });
       if (sendSimilarity) setThresholdChosen(true);
       setSavedThresholds({ similarity: threshold, rerank: rerankThreshold });
@@ -8196,6 +8213,20 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           </span>
         )}
       </div>
+      {/* Le second seuil n'a de sens que si un score de rerank peut encore être calculé.
+          Le cross-encoder éteint, la porte le lit 0 partout : le curseur disparaît plutôt
+          que de promettre une coupe que rien ne fera, et si la base porte encore un
+          réglage, la ligne le dit, avec sa valeur, pour que personne ne le croie perdu. */}
+      {coverage?.disabled ? (
+        rerankDormant ? (
+          <div className="flex items-center gap-2 text-xs text-white/40"
+               title={t("scenarioDetail.seuil.rerankDormantHint")}>
+            <Target size={12} className="text-white/30 shrink-0" />
+            <span>{t("scenarioDetail.seuil.rerankDormant")
+              .replace("{value}", rerankDormant.toFixed(4))}</span>
+          </div>
+        ) : null
+      ) : (
       <div className="flex items-center gap-2 text-xs text-white/60"
            title={t("scenarioDetail.seuil.rerankHelp")}>
         <Target size={12} className="text-gold-400 shrink-0" />
@@ -8221,6 +8252,7 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           {rerankThreshold > 0 ? "" : t("scenarioDetail.seuil.rerankOff")}
         </span>
       </div>
+      )}
       <div className="flex items-center gap-2">
         {/* Rien à appliquer quand les deux seuils affichés sont ceux qui sont déjà en
             vigueur : le bouton devient gris et inerte, et dit que c'est le seuil appliqué.
@@ -8631,6 +8663,15 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                     <th className="py-1 pr-3 font-medium">{t("scenarioDetail.seuil.curve.colKept")}</th>
                     <th className="py-1 pr-3 font-medium">{t("scenarioDetail.seuil.curve.colParamKept")}</th>
                     <th className="py-1 pr-3 font-medium">{t("scenarioDetail.seuil.curve.colParamCut")}</th>
+                    {/* La seule colonne qui permette de CHOISIR un seuil : combien des
+                        articles que les relecteurs ont retenus cette coupe aurait trouvés.
+                        Absente tant que personne n'a jugé, plutôt qu'une colonne de zéros. */}
+                    {data.decided && data.decided.included > 0 && (
+                      <th className="py-1 pr-3 font-medium text-brand-300/70"
+                          title={t("scenarioDetail.seuil.curve.colFoundHint")}>
+                        {t("scenarioDetail.seuil.curve.colFound")}
+                      </th>
+                    )}
                     <th className="py-1" />
                   </tr>
                 </thead>
@@ -8653,6 +8694,21 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                       <td className={`py-1 pr-3 font-mono ${p.with_parameter_cut > 0 ? "text-gold-400/70" : "text-white/30"}`}>
                         {p.with_parameter_cut.toLocaleString()}
                       </td>
+                      {data.decided && data.decided.included > 0 && (
+                        <td className="py-1 pr-3 font-mono">
+                          <span className={(p.found ?? 0) * 2 >= (p.found_of ?? 1)
+                            ? "text-brand-300" : "text-rose-300"}>
+                            {(p.found ?? 0).toLocaleString()}
+                          </span>
+                          <span className="text-white/30">/{(p.found_of ?? 0).toLocaleString()}</span>
+                          {p.found_rejected !== null && (
+                            <span className="ml-1 text-white/25">
+                              {t("scenarioDetail.seuil.curve.foundRejected")
+                                .replace("{n}", p.found_rejected.toLocaleString())}
+                            </span>
+                          )}
+                        </td>
+                      )}
                       <td className="py-1">
                         <button
                           onClick={() => pick(p.threshold)}
@@ -8673,6 +8729,15 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                 .replace("{n}", String(askedFor))
                 .replace("{min}", data.reachable.min.toLocaleString())
                 .replace("{max}", data.reachable.max.toLocaleString())}
+            </p>
+          )}
+          {/* Le taux de base, sans lequel « 11 retenus au-dessus du seuil » ne se lit pas. */}
+          {data.decided && data.decided.included > 0 && (
+            <p className="text-[10px] text-white/30">
+              {t("scenarioDetail.seuil.curve.decidedNote")
+                .replace("{included}", data.decided.included.toLocaleString())
+                .replace("{total}", data.decided.total.toLocaleString())
+                .replace("{rate}", (data.decided.included / data.decided.total * 100).toFixed(1))}
             </p>
           )}
           <p className="text-[10px] text-white/25">{t("scenarioDetail.seuil.curve.pickNote")}</p>

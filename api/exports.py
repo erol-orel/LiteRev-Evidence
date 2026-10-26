@@ -34,9 +34,10 @@ _CONTENT_TYPES = {
 }
 _EXTENSIONS = {"csv": "csv", "xlsx": "xlsx", "ris": "ris", "bibtex": "bib", "json": "json", "md": "md"}
 
-# One row per article, the same columns in every tabular format. `rerank_score` sits
-# next to the cosine: the rows are ORDERED by it first (relevance_order_sql), and a file
-# that sorts on a score it does not carry cannot be checked against the screen.
+# One row per article, the same columns in every tabular format. `rerank_score` sits next
+# to the cosine because a file that carries a score the screen shows can be checked
+# against it. It no longer drives the order: with the cross-encoder off the rows follow the
+# cosine (relevance_order_sql), and the column is then the record of what was once paid for.
 EXPORT_COLUMNS = (
     "rank", "id", "title", "authors", "year", "journal", "doi", "pmid", "url", "source",
     "study_design", "similarity_score", "rerank_score", "quality_score", "citation_count",
@@ -469,8 +470,11 @@ def _normalize_format(fmt: str) -> str:
 
 # Colonnes lues pour un export par identifiants. Mêmes noms que
 # `_get_above_threshold_articles`, pour que `export_rows` ne voie aucune différence
-# entre un sous-ensemble et le corpus pertinent.
-_BY_IDS_SQL = f"""
+# entre un sous-ensemble et le corpus pertinent. Construit à l'appel : l'ordre lit
+# l'interrupteur du cross-encoder, et une constante de module l'aurait figé à l'import,
+# donc un export aurait pu classer autrement que l'écran qui l'a déclenché.
+def _by_ids_sql() -> str:
+    return f"""
     SELECT d.id, d.title, d.year, d.journal, d.authors, d.doi, d.study_design,
            d.citation_count, d.quality_score, d.abstract, d.pico_json,
            {screening_status_sql('d', 'ars')} AS screening_status,
@@ -492,7 +496,7 @@ def articles_by_ids(scenario_id: str, ids: list[int]) -> list[dict]:
     if not ids:
         return []
     with engine.connect() as conn:
-        rows = conn.execute(text(_BY_IDS_SQL), {"sid": scenario_id, "ids": ids}).mappings().all()
+        rows = conn.execute(text(_by_ids_sql()), {"sid": scenario_id, "ids": ids}).mappings().all()
     return [dict(r) for r in rows]
 
 

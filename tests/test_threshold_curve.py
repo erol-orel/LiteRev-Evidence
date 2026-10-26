@@ -134,6 +134,40 @@ def test_the_target_asked_for_wins_the_label_over_one_from_the_standard_ladder()
     assert by_request[0]["kept"] == 41 and by_request[0]["exact"] is False
 
 
+def test_a_cut_says_how_many_of_the_chosen_papers_it_would_have_found():
+    """A threshold cannot be chosen from how many articles it keeps. The only ground truth
+    a review has is its own decisions, so each point says how many of the INCLUDED
+    articles would clear the cut on score alone, and how many of the EXCLUDED ones."""
+    rows = [(0.9, False), (0.5, False), (0.1, False)]
+    decided = [(0.95, True), (0.80, False), (0.60, True), (0.20, False), (0.05, True)]
+    curve = threshold_curve(rows, 0, targets=(1, 2, 3), decided=decided)
+    at = {p["threshold"]: p for p in curve}
+    assert at[0.9]["found"] == 1 and at[0.9]["found_of"] == 3
+    assert at[0.9]["found_rejected"] == 0 and at[0.9]["found_rejected_of"] == 2
+    assert at[0.5]["found"] == 2            # 0.95 and 0.60
+    assert at[0.5]["found_rejected"] == 1   # 0.80
+    # The third include scores 0.05: no point of this curve reaches it, which is the whole
+    # point of the column. A reviewer sees that one chosen paper is below every cut offered.
+    assert at[0.1]["found"] == 2 and at[0.1]["found_rejected"] == 2
+
+
+def test_without_a_decision_the_column_is_absent_not_zero():
+    """« Nobody has judged yet » and « this cut finds nothing » must not read the same."""
+    (point,) = threshold_curve([(0.9, False)], 0, targets=(1,))
+    assert point["found"] is None and point["found_of"] is None
+    assert point["found_rejected"] is None and point["found_rejected_of"] is None
+
+
+def test_the_decided_articles_are_measured_at_the_cut_not_ranked_into_it():
+    """They pass the gate by their STATUS whatever the threshold, so they must not change
+    `kept`: the column measures the cut, it does not describe what the cut removes."""
+    rows = [(0.9, False), (0.5, False)]
+    plain = threshold_curve(rows, 0, targets=(1,))
+    with_dec = threshold_curve(rows, 0, targets=(1,), decided=[(0.99, True)] * 40)
+    assert [p["kept"] for p in plain] == [p["kept"] for p in with_dec]
+    assert with_dec[0]["found"] == 40
+
+
 def test_the_curve_is_monotone_and_never_repeats_a_threshold():
     """Lowering the threshold can only keep more. Two targets that fall inside the same
     tie produce the same threshold and must collapse into one point."""
@@ -183,6 +217,9 @@ def seeded(db_conn):
                     "VALUES (%s, 'Threshold curve', 'dengue', 'boolean', '{}', TRUE)", (SID,))
         # Three of the candidates report a parameter (9401, 9403, 9405); 9404 ties with
         # 9403; 9406 is excluded, 9407 included by hand, 9408 a duplicate, 9409 unscored.
+        # 9406 and 9407 both carry a usable abstract, so both reach the measurement of each
+        # cut against the reviewers' decisions: the score reads the abstract, and judging a
+        # cut on an article that has none would be judging it on a title.
         cur.execute(
             "INSERT INTO literature_document (id, title, source, abstract, is_duplicate, project_context) VALUES "
             "(9401, 'Transmission', 'pubmed', 'the basic reproduction number was 2.4', false, 'literev'),"
@@ -190,7 +227,7 @@ def seeded(db_conn):
             "(9403, 'Severity',    'pubmed', 'the case fatality rate reached 1.2%%', false, 'literev'),"
             "(9404, 'Vectors',     'pubmed', 'breeding sites in urban settings', false, 'literev'),"
             "(9405, 'Natural history', 'pubmed', 'the incubation period was 5 days', false, 'literev'),"
-            "(9406, 'Excluded',    'pubmed', 'off topic entirely', false, 'literev'),"
+            "(9406, 'Excluded',    'pubmed', 'a study of something else entirely, judged off topic', false, 'literev'),"
             "(9407, 'Hand picked', 'pubmed', 'a report the reviewer insisted on', false, 'literev'),"
             "(9408, 'Duplicate',   'pubmed', 'the basic reproduction number again', true, 'literev'),"
             "(9409, 'Never scored','pubmed', 'ingested after the ranking ran', false, 'literev')")
@@ -230,6 +267,20 @@ def test_the_endpoint_counts_the_corpus_the_way_the_rest_of_the_app_does(seeded)
     assert body["with_parameter_total"] == 3  # 9401, 9403, 9405; the duplicate is not one
     assert body["current_threshold"] == 0.45
     assert body["scoring_in_progress"] is False
+
+
+def test_the_endpoint_measures_each_cut_against_the_reviewers_decisions(seeded):
+    """The fixture holds the case that matters: 9406, which a reviewer EXCLUDED, scores
+    0.95, and 9407, which a reviewer INCLUDED, scores 0.05. Every cut above 0.05 therefore
+    keeps the paper they rejected and misses the one they chose, and the curve has to say
+    so: that is the only signal that lets a threshold be chosen rather than inherited."""
+    body = _client().get(f"/scenarios/{SID}/threshold-curve?target=3").json()
+    assert body["decided"] == {"included": 1, "excluded": 1, "total": 2}
+    sug = body["suggestion"]
+    assert sug["found"] == 0 and sug["found_of"] == 1
+    assert sug["found_rejected"] == 1 and sug["found_rejected_of"] == 1
+    # And the cut does not pull them into what it keeps: they pass on their status.
+    assert sug["kept"] == 3
 
 
 def test_a_requested_target_comes_back_as_a_usable_threshold(seeded):

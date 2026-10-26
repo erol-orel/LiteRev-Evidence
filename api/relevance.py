@@ -1984,7 +1984,13 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
 
     `similarity_threshold` est le seuil EN VIGUEUR (jamais un NULL ni une valeur stockée
     d'office), et `threshold_chosen` dit si une personne l'a réglé : un seuil de départ
-    ne se présente pas comme un choix."""
+    ne se présente pas comme un choix.
+
+    `rerank_threshold` est de même celui EN VIGUEUR, donc 0 quand le cross-encoder est
+    éteint ; `rerank_threshold_stored` garde la valeur réglée et `rerank_threshold_dormant`
+    dit que les deux diffèrent. Trois clés plutôt qu'une parce qu'un curseur qui montre
+    0,6412 sans filtrer rien, ou un 0 qui effacerait de l'écran un réglage que la base
+    porte encore, mentent tous les deux."""
     with engine.connect() as conn:
         row = conn.execute(text("""
             SELECT * FROM scenario_settings WHERE scenario_id = :sid
@@ -1997,6 +2003,8 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
             "threshold_chosen": False,
             "similarity_threshold_set_at": None,
             "rerank_threshold": DEFAULT_RERANK_THRESHOLD,
+            "rerank_threshold_stored": DEFAULT_RERANK_THRESHOLD,
+            "rerank_threshold_dormant": False,
             "double_blind_below_sample": 0,
             "brief_generated_at": None,
             "variables_validated": False,
@@ -2008,8 +2016,11 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
     out["threshold_chosen"] = info["chosen"]
     # NULL en base veut dire « jamais réglé », et la porte le lit comme 0. L'interface doit
     # lire la même chose, sans quoi le curseur s'afficherait vide sur un corpus non filtré.
-    if out.get("rerank_threshold") is None:
-        out["rerank_threshold"] = DEFAULT_RERANK_THRESHOLD
+    _stored = out.get("rerank_threshold")
+    _stored = DEFAULT_RERANK_THRESHOLD if _stored is None else float(_stored)
+    out["rerank_threshold"] = _get_scenario_rerank_threshold(scenario_id)
+    out["rerank_threshold_stored"] = _stored
+    out["rerank_threshold_dormant"] = _stored != out["rerank_threshold"]
     out["double_blind_below_sample"] = int(out.get("double_blind_below_sample") or 0)
     out["cached"] = {_blob_key(c): bool(row.get(c)) for c in _SETTINGS_BLOB_COLUMNS if c in row}
     return out
@@ -2172,9 +2183,15 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             "similarity_threshold": info["threshold"],
             "threshold_chosen": info["chosen"],
             "similarity_threshold_set_at": info["set_at"],
-            "rerank_threshold": (float(updated_row["rerank_threshold"])
-                                 if updated_row["rerank_threshold"] is not None
-                                 else DEFAULT_RERANK_THRESHOLD),
+            # En vigueur, stocké, et si les deux diffèrent : la même lecture que le GET,
+            # sans quoi l'écran afficherait après un PATCH un seuil que la porte n'applique
+            # pas, et le rechargement le contredirait.
+            "rerank_threshold": _get_scenario_rerank_threshold(scenario_id),
+            "rerank_threshold_stored": (float(updated_row["rerank_threshold"])
+                                        if updated_row["rerank_threshold"] is not None
+                                        else DEFAULT_RERANK_THRESHOLD),
+            "rerank_threshold_dormant": not CROSS_ENCODER_ENABLED and bool(
+                updated_row["rerank_threshold"]),
             "double_blind_below_sample": int(updated_row["double_blind_below_sample"] or 0),
             "variables_validated": bool(updated_row["variables_validated"]),
             "updated_at": updated_row["updated_at"].isoformat() if updated_row["updated_at"] else None,
@@ -2280,18 +2297,58 @@ def _threshold_curve_inputs(scenario_id: str, score: str = "similarity") -> dict
                        AND {'ars.rerank_score' if rerank else 'ars.similarity_score'} IS NULL) AS unscored
             {sql_where}
         """), {"sid": scenario_id}).mappings().first() or {}
+        # ── CE QUE LA COUPE AURAIT TROUVÉ ────────────────────────────────────
+        # La courbe disait combien d'articles un seuil garde, jamais combien de PAPIERS
+        # PERTINENTS il perd, si bien qu'aucun seuil ne pouvait se choisir autrement qu'à
+        # l'habitude. Les décisions des relecteurs sont la seule vérité terrain d'une
+        # revue : pour chaque coupe, combien des articles qu'ils ont RETENUS passeraient
+        # sur le seul score, et combien de ceux qu'ils ont ÉCARTÉS.
+        #
+        # Ces articles-là passent la porte par leur STATUT, quel que soit le seuil : cette
+        # colonne ne dit donc pas ce que la coupe retire aujourd'hui, elle MESURE la coupe,
+        # en répondant « aurait-elle trouvé ce que la revue a choisi ? ». Ils sont exclus de
+        # `rows` pour cette raison, et lus ici à part.
+        #
+        # Le MÊME lot que `rows` : l'autre moitié de la porte s'applique (`other_half`), et
+        # une notice sans résumé exploitable est écartée, parce que son score ne lit que son
+        # titre et qu'on ne juge pas une coupe là-dessus. Sans cette symétrie, « gardés
+        # 1 019 » et « retenus trouvés 11 sur 73 » porteraient sur deux ensembles
+        # différents, et la comparaison que l'écran invite à faire serait fausse.
+        decided = [(float(r["s"]), bool(r["inc"])) for r in conn.execute(text(f"""
+            SELECT {col} AS s,
+                   ({screening_status_sql('d', 'ars')} = 'included') AS inc
+            FROM literature_document d
+            JOIN article_scenarios ars ON ars.document_id = d.id
+            WHERE ars.scenario_id = :sid
+              AND d.is_duplicate IS NOT TRUE
+              AND {screening_status_sql('d', 'ars')} IN ('included', 'excluded')
+              AND {has_abstract_sql('d')}
+              {other_half}
+              {only_scored}
+            ORDER BY s DESC
+        """), {"sid": scenario_id}).mappings()]
     return {"rows": rows, "included": int(head.get("included") or 0),
-            "unscored": int(head.get("unscored") or 0),
+            "unscored": int(head.get("unscored") or 0), "decided": decided,
             "score": score, "unscored_are_kept": rerank}
 
 
 def threshold_curve(rows: list[tuple[float, bool]], included: int = 0, targets=_CURVE_TARGETS,
-                    current: float | None = None) -> list[dict]:
+                    current: float | None = None,
+                    decided: list[tuple[float, bool]] = ()) -> list[dict]:
     """La courbe seuil ↔ nombre d'articles gardés. PURE, testable hors base.
 
     `rows` : (score, rapporte un paramètre) par candidat, DÉCROISSANT. `included` : les
     articles retenus à la main, qui passent quel que soit le seuil et s'ajoutent donc à
     chaque total.
+
+    `decided` : (score, retenu ?) par article qu'un relecteur a JUGÉ. Pour chaque coupe,
+    `found` dit combien des articles retenus passeraient sur le seul score, sur `found_of`.
+    C'est la seule mesure honnête d'un seuil : « combien des papiers que cette revue a
+    choisis cette coupe aurait-elle trouvés ? ». Ces articles passent la porte par leur
+    statut, quel que soit le seuil, donc ce n'est pas ce que la coupe retire ; c'est ce
+    qu'elle vaut. `found_rejected` fait le pendant sur les articles écartés, de quoi lire
+    une densité : 11 retenus et 265 écartés au-dessus d'une coupe, c'est 4 %, à comparer
+    au 5 % du lot jugé entier.
 
     Les ÉGALITÉS empêchent d'atteindre un nombre rond : viser 100 sur un corpus où trente
     articles partagent le score frontière en garde 115, pas 100. Chaque point renvoie donc
@@ -2305,6 +2362,8 @@ def threshold_curve(rows: list[tuple[float, bool]], included: int = 0, targets=_
     for i, (_, p) in enumerate(rows):
         cum[i + 1] = cum[i] + (1 if p else 0)
     scores = [s for s, _ in rows]
+    inc_scores = sorted((s for s, inc in decided if inc), reverse=True)
+    exc_scores = sorted((s for s, inc in decided if not inc), reverse=True)
 
     here = _floor4(current) if current is not None else None
 
@@ -2328,6 +2387,13 @@ def threshold_curve(rows: list[tuple[float, bool]], included: int = 0, targets=_
             "exact": None if label is None else (kept_scored + included) == label,
             "with_parameter_kept": kept_param,
             "with_parameter_cut": total_param - kept_param,
+            # Ce que la coupe aurait trouvé des décisions de la revue. None, et non 0,
+            # quand personne n'a encore jugé : « aucune décision » et « aucune trouvée »
+            # ne se lisent pas pareil sur un écran.
+            "found": sum(1 for s in inc_scores if s >= thr) if inc_scores else None,
+            "found_of": len(inc_scores) or None,
+            "found_rejected": sum(1 for s in exc_scores if s >= thr) if exc_scores else None,
+            "found_rejected_of": len(exc_scores) or None,
         }
 
     out: list[dict] = []
@@ -2378,6 +2444,17 @@ def get_threshold_curve(scenario_id: str, target: int | None = None,
     `null` si aucun seuil ne l'atteint : `reachable` dit alors ce que le seuil PEUT faire,
     plutôt que de rendre le point voisin en le faisant passer pour la réponse.
 
+    Chaque point dit aussi ce que la coupe AURAIT TROUVÉ : `found` sur `found_of`, les
+    articles que les relecteurs ont retenus qui passeraient sur le seul score, et
+    `found_rejected` sur ceux qu'ils ont écartés. C'est la seule façon de choisir un seuil
+    autrement qu'à l'habitude, et elle répond à la question qu'on se pose vraiment : « ce
+    seuil aurait-il trouvé les papiers que cette revue a choisis ? ». Sur le scénario B de
+    l'ISS, 1 467 décisions dont 73 retenus, la coupe en vigueur (0,5755) en trouve 11 sur
+    les scores STOCKÉS, qui répondent à une requête booléenne, et 43 sur les mêmes articles
+    rescorés sur une question : le seuil n'est pas seul en cause, le texte scoré aussi.
+    Attention : ces articles passent la porte par leur STATUT quel que soit le seuil, donc
+    `found` ne dit pas ce que la coupe retire du corpus pertinent, mais ce qu'elle vaut.
+
     Ce que la réponse ne cache pas : `unscored` (des articles sans score, comptés 0 comme
     partout ailleurs, donc gardés seulement à seuil 0) et `scoring_in_progress` (la courbe
     bouge encore). Aucun point n'est « exact » par construction : les ex aequo font qu'une
@@ -2402,7 +2479,7 @@ def get_threshold_curve(scenario_id: str, target: int | None = None,
         if t < 1:
             raise HTTPException(status_code=422, detail="target doit être un entier positif")
         targets.insert(0, t)                    # en tête : elle l'emporte sur le barème
-    curve = threshold_curve(rows, free, targets, current)
+    curve = threshold_curve(rows, free, targets, current, data["decided"])
     out: dict[str, Any] = {
         "scenario_id": scenario_id,
         "score": score,
@@ -2420,7 +2497,19 @@ def get_threshold_curve(scenario_id: str, target: int | None = None,
         # d'office passent quoi qu'on fasse ; au-delà de `max`, il n'y a plus d'articles.
         "reachable": {"min": free + 1, "max": len(rows) + free} if rows else None,
         "with_parameter_total": sum(1 for _, p in rows if p),
+        # La vérité terrain de CETTE revue, et le taux de base auquel toute coupe se
+        # compare : sans lui, « 11 retenus au-dessus du seuil » ne se lit pas.
+        "decided": {
+            "included": sum(1 for _, inc in data["decided"] if inc),
+            "excluded": sum(1 for _, inc in data["decided"] if not inc),
+            "total": len(data["decided"]),
+        },
         "scoring_in_progress": _rerank_job_active(scenario_id),
+        # Une courbe de rerank sur un cross-encoder éteint propose des coupes que la porte
+        # ne fera plus : le score est figé à ce qui a été payé, et le seuil se lit 0 partout
+        # ailleurs. La courbe reste calculée, pour celui qui rallume et pour la mesure,
+        # mais elle le DIT, et l'interface n'offre pas de curseur.
+        "disabled": score == "rerank" and not CROSS_ENCODER_ENABLED,
         # Un découpage par clusters ou par concepts ne juge que les articles pertinents AU
         # MOMENT où il est posé. Descendre le seuil sous cette frontière fait donc rentrer
         # des articles que la sélection n'a jamais vus, et la courbe les propose avec le

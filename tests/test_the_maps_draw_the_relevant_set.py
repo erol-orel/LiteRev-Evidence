@@ -136,7 +136,20 @@ def corpus(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
 
 
-def test_the_theme_map_draws_in_the_apps_relevance_order(corpus):
+@pytest.fixture
+def cross_encoder_on(monkeypatch):
+    """The cross-encoder on, for the cases about where ITS score ranks.
+
+    It is off by default (`tests/test_the_cross_encoder_is_off_and_spends_nothing.py`) and
+    the one order then stops reading it. What this file is about, that the maps draw in the
+    application's order rather than one of their own, holds in both states, and the two
+    cases below check it in each.
+    """
+    from api import relevance as _R
+    monkeypatch.setattr(_R, "CROSS_ENCODER_ENABLED", True)
+
+
+def test_the_theme_map_draws_in_the_apps_relevance_order(corpus, cross_encoder_on):
     counts: dict = {}
     docs, total = main._clustering_docs(SID, 0.45, cap=5, counts=counts)
     # Hand inclusions first, then the reranked by rerank score; the unreranked 0.90 cosine
@@ -145,6 +158,19 @@ def test_the_theme_map_draws_in_the_apps_relevance_order(corpus):
     # The total is the WHOLE relevant set, the article without an abstract included.
     assert total == 14
     assert counts == {"relevant": 14, "clusterable": 13, "no_abstract": 1}
+
+
+def test_the_map_follows_the_cosine_once_the_cross_encoder_is_off(corpus):
+    """Off, the one order drops the rerank, and the map follows it there: the hand
+    inclusion still opens the list, then the cosine decides. Article 2, unreranked at 0.90,
+    was held behind all ten reranked articles at 0.50 and fell outside a cap of five; it is
+    now second. What a cap draws is decided by that order, so this is the set of articles
+    the map actually shows."""
+    docs, total = main._clustering_docs(SID, 0.45, cap=5)
+    # 1 included by hand, 2 at 0.90, 13 at 0.80, then the 0.50 ties by id (14 has no
+    # usable abstract, so it is relevant but not clusterable).
+    assert [d["id"] for d in docs] == [1, 2, 13, 3, 4]
+    assert total == 14
 
 
 def test_relevant_means_the_same_everywhere(corpus):
@@ -157,7 +183,7 @@ def test_relevant_means_the_same_everywhere(corpus):
     assert 13 in {d["id"] for d in drawn}
 
 
-def test_the_similarity_graph_ranks_like_the_rest_of_the_app(corpus):
+def test_the_similarity_graph_ranks_like_the_rest_of_the_app(corpus, cross_encoder_on):
     kg = main._compute_user_kg(SID, max_nodes=10, min_similarity=0.35)
     ids = [n["id"] for n in kg["nodes"]]
     assert ids == [1, 13, 12, 11, 10, 9, 8, 7, 6, 5], (

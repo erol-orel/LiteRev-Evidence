@@ -3590,8 +3590,15 @@ export interface ScenarioSettings {
   threshold_chosen?: boolean;
   similarity_threshold_set_at?: string | null;
   /** The second gate, on the rerank score. 0 means no filtering, which is the default
-   *  and exactly the behaviour that existed before it was added. */
+   *  and exactly the behaviour that existed before it was added. This is the threshold
+   *  IN FORCE, so 0 whenever the cross-encoder is off, whatever the database holds. */
   rerank_threshold: number;
+  /** The threshold as STORED, which differs from the one in force only when the
+   *  cross-encoder is off and somebody had set one. `dormant` says the two differ: the
+   *  screen then names the sleeping setting instead of showing a slider that cuts
+   *  nothing, and a save leaves it where it is. */
+  rerank_threshold_stored?: number;
+  rerank_threshold_dormant?: boolean;
   /** Size of the double-blind audit sample drawn below the threshold (0 = off). */
   double_blind_below_sample?: number;
   brief_generated_at: string | null;
@@ -3623,6 +3630,16 @@ export interface ThresholdCurvePoint {
   exact: boolean | null;
   with_parameter_kept: number;
   with_parameter_cut: number;
+  /** What this cut WOULD HAVE FOUND of the reviewers' own decisions: `found` of
+   *  `found_of` included articles clear it on score alone, `found_rejected` of
+   *  `found_rejected_of` excluded ones do too. Those articles pass the gate by their
+   *  status whatever the threshold, so this is not what the cut removes: it is what the
+   *  cut is worth, measured on the only ground truth a review has. Null, not 0, while
+   *  nobody has judged: "no decision yet" and "finds nothing" must not read alike. */
+  found: number | null;
+  found_of: number | null;
+  found_rejected: number | null;
+  found_rejected_of: number | null;
 }
 
 export interface ThresholdCurve {
@@ -3644,6 +3661,9 @@ export interface ThresholdCurve {
    *  pass whatever happens, above `max` there is nothing left. Null on an empty corpus. */
   reachable: { min: number; max: number } | null;
   with_parameter_total: number;
+  /** This review's ground truth, and the base rate every cut is compared against: with
+   *  73 included among 1,467 decided, 11 included above a cut is not a good cut. */
+  decided: { included: number; excluded: number; total: number };
   scoring_in_progress: boolean;
   /** A cluster or concept narrowing in force. It only ever judged the articles relevant
    *  at `judged_above_threshold`, so a threshold below that brings back articles it never

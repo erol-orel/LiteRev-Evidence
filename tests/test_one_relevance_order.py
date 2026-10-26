@@ -20,20 +20,39 @@ import pytest
 
 pytest.importorskip("fastapi")
 
+from api import relevance as R  # noqa: E402
 from api.scenario_store import relevance_order_sql  # noqa: E402
 
 API = pathlib.Path(__file__).resolve().parent.parent / "api"
 
 
+@pytest.fixture
+def cross_encoder_on(monkeypatch):
+    """Le cross-encoder allumé, pour les cas qui portent sur SON rang dans l'ordre.
+
+    Il est éteint par défaut (`tests/test_the_cross_encoder_is_off_and_spends_nothing.py`)
+    et l'ordre cesse alors de le lire. L'unicité de l'ordre, elle, ne dépend pas de
+    l'interrupteur : c'est ce que ce fichier vérifie, dans les deux états."""
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
+
+
 def test_the_order_is_a_pure_function_of_its_aliases():
     sql = relevance_order_sql("d", "ars")
-    assert "ars.rerank_score DESC NULLS LAST" in sql
     assert "ars.similarity_score DESC NULLS LAST" in sql
     assert "d.citation_count DESC NULLS LAST" in sql
     assert sql.endswith("d.id")
     other = relevance_order_sql("ld", "asn")
     assert "ld." in other and "asn." in other
     assert " d." not in other and "ars." not in other
+
+
+def test_the_rerank_takes_its_rank_only_while_it_runs(cross_encoder_on):
+    """Allumé, le rerank passe avant le cosinus ; éteint, l'ordre ne le lit plus du tout.
+    Un classement mené par un score que plus rien ne calcule coupait la file en deux
+    blocs, les articles déjà notés avant tous les autres."""
+    on = relevance_order_sql("d", "ars")
+    assert "ars.rerank_score DESC NULLS LAST" in on
+    assert on.index("rerank_score") < on.index("similarity_score")
 
 
 def test_a_threshold_puts_the_relevant_first_and_nothing_else_changes():

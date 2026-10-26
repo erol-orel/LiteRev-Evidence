@@ -39,7 +39,10 @@ from .scenario_store import (_get_scenario_threshold, relevant_gate_sql,
 
 # Sous-ensemble PERTINENT : même porte que partout ailleurs (jamais les exclus ; inclus
 # manuellement OU au-dessus du seuil). Une seule définition, reprise par chaque agrégat.
-_RELEVANT = f"""
+#: La porte, construite À L'APPEL : elle lit l'interrupteur du cross-encoder, et une
+#: constante de module l'aurait figée à l'import.
+def _relevant() -> str:
+    return f"""
     FROM literature_document d
     JOIN article_scenarios ars ON ars.document_id = d.id
     WHERE ars.scenario_id = :sid
@@ -111,13 +114,13 @@ def concept_matrix(scenario_id: str, row_type: str, col_type: str,
                 SELECT COUNT(*) AS relevant,
                        COUNT(*) FILTER (
                            WHERE jsonb_typeof(d.concepts_json->'concepts') = 'array') AS with_concepts
-                {_RELEVANT}
+                {_relevant()}
             """, scenario_id, thr)
             out["coverage"] = dict(cov[0]) if cov else {"relevant": 0, "with_concepts": 0}
 
             # Les types disponibles, pour que l'appelant puisse choisir ses axes sans les
             # deviner : un corpus sans « vector » ne doit pas proposer cet axe.
-            # La porte `_RELEVANT` n'est pas réutilisable ici : elle commence par son
+            # La porte `_relevant()` n'est pas réutilisable ici : elle commence par son
             # propre FROM et le CROSS JOIN LATERAL doit s'insérer avant le WHERE. La
             # condition est donc répétée, à l'identique, plutôt que fabriquée par
             # bricolage de chaîne.
@@ -209,7 +212,7 @@ def _findings(conn, scenario_id: str, thr: float) -> dict[str, Any]:
                COUNT(*) FILTER (WHERE NULLIF(TRIM(d.pico_json->>'key_finding'), '') IS NOT NULL)
                    AS n_with_finding,
                {dirs}
-        {_RELEVANT}
+        {_relevant()}
     """, scenario_id, thr)[0]
     out: dict[str, Any] = {
         "n_read": int(head["n_read"] or 0),
@@ -260,7 +263,7 @@ def _findings(conn, scenario_id: str, thr: float) -> dict[str, Any]:
                    {per_label},
                    COUNT(*) OVER () AS n_labels
             FROM (SELECT d.pico_json->>'finding_direction' AS dir, {label} AS label
-                  {_RELEVANT}) o
+                  {_relevant()}) o
             WHERE o.label IS NOT NULL
             GROUP BY 1 ORDER BY n DESC, 1 LIMIT :top
         """, scenario_id, thr, top=_TOP_FINDING_OUTCOMES)
@@ -302,7 +305,7 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
                        -- porte que sur les articles qui en ont un, et leur nombre est dit.
                        SUM(d.citation_count) AS total_citations,
                        COUNT(d.citation_count) AS n_with_citations
-                {_RELEVANT}
+                {_relevant()}
             """, scenario_id, thr)
             # AVG renvoie un Decimal : coercé en float pour rester sérialisable en JSON.
             _h = dict(head[0]) if head else {}
@@ -312,7 +315,7 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
 
             out["by_year"] = _rows(conn, f"""
                 SELECT d.year AS value, COUNT(*) AS n
-                {_RELEVANT} AND d.year IS NOT NULL
+                {_relevant()} AND d.year IS NOT NULL
                 GROUP BY d.year ORDER BY d.year DESC LIMIT 20
             """, scenario_id, thr)
 
@@ -320,20 +323,20 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
             # qui traite les marqueurs d'absence comme une absence des deux côtés.
             out["by_design"] = _rows(conn, f"""
                 SELECT LOWER({_raw_design_d}) AS value, COUNT(*) AS n
-                {_RELEVANT}
+                {_relevant()}
                 GROUP BY 1 HAVING LOWER({_raw_design_d}) <> ''
                 ORDER BY n DESC LIMIT :top
             """, scenario_id, thr, top=_TOP_N)
 
             out["by_country"] = _rows(conn, f"""
                 SELECT UPPER(TRIM(d.country)) AS value, COUNT(*) AS n
-                {_RELEVANT} AND d.country IS NOT NULL AND LENGTH(TRIM(d.country)) = 2
+                {_relevant()} AND d.country IS NOT NULL AND LENGTH(TRIM(d.country)) = 2
                 GROUP BY 1 ORDER BY n DESC LIMIT :top
             """, scenario_id, thr, top=_TOP_N)
 
             out["by_journal"] = _rows(conn, f"""
                 SELECT TRIM(d.journal) AS value, COUNT(*) AS n
-                {_RELEVANT} AND d.journal IS NOT NULL AND LENGTH(TRIM(d.journal)) > 1
+                {_relevant()} AND d.journal IS NOT NULL AND LENGTH(TRIM(d.journal)) > 1
                 GROUP BY 1 ORDER BY n DESC LIMIT :top
             """, scenario_id, thr, top=_TOP_N)
 

@@ -61,6 +61,21 @@ _LEGACY_DDL_THRESHOLD = 0.45
 DEFAULT_RERANK_THRESHOLD = 0.0
 
 
+def cross_encoder_enabled() -> bool:
+    """L'interrupteur du cross-encoder, lu À LA LECTURE (cf. api/relevance.py).
+
+    Import tardif parce que `relevance` importe ce module : la dépendance ne va dans ce
+    sens qu'ici, à l'appel, et jamais à l'import. Les deux fonctions ci-dessous restent
+    pures au sens où elles comptent : aucune connexion, testables hors base, et un
+    `monkeypatch` de l'interrupteur les change toutes les deux d'un coup.
+
+    Éteint, le cross-encoder ne calculera plus jamais un score. Les deux endroits où son
+    score DÉCIDAIT encore se lisent donc à zéro, sans qu'une seule valeur stockée bouge :
+    rallumer l'interrupteur leur rend exactement leur sens d'avant."""
+    from . import relevance                    # tardif : relevance importe scenario_store
+    return bool(relevance.CROSS_ENCODER_ENABLED)
+
+
 def threshold_chosen_sql(ss: str = "ss") -> str:
     """Vrai quand une PERSONNE a choisi le seuil de similarité de cette ligne de réglages.
 
@@ -107,7 +122,17 @@ def _get_scenario_threshold(scenario_id: str) -> float:
 
 
 def _get_scenario_rerank_threshold(scenario_id: str) -> float:
-    """Retourne le seuil de rerank configuré pour ce scénario (0 = aucun filtrage)."""
+    """Retourne le seuil de rerank EN VIGUEUR pour ce scénario (0 = aucun filtrage).
+
+    Zéro quand le cross-encoder est éteint, quelle que soit la valeur stockée, comme
+    `scenario_rerank_threshold_sql` : un seuil posé sur un score qui ne sera plus jamais
+    calculé coupait le corpus en deux règles. Un article déjà scoré sous le seuil restait
+    dehors pour toujours, alors qu'un article arrivé après, sans score, passait d'office.
+    Le scénario B de l'ISS porte 0,6412 : 634 de ses articles étaient retenus par un
+    signal que plus rien ne peut rendre. La valeur stockée reste, et se lit encore dans
+    les réglages (`rerank_threshold`), à côté de celle qui s'applique."""
+    if not cross_encoder_enabled():
+        return DEFAULT_RERANK_THRESHOLD
     with engine.connect() as conn:
         row = conn.execute(text("""
             SELECT rerank_threshold FROM scenario_settings WHERE scenario_id = :sid
@@ -121,7 +146,13 @@ def scenario_rerank_threshold_sql(sid: str = ":sid") -> str:
     Passé en sous-requête corrélée plutôt qu'en paramètre lié pour que la porte reste UNE
     chaîne utilisable telle quelle par les quinze appelants : ajouter un `:rthr` aurait
     obligé chacun à le lier, et le premier oubli aurait fait diverger un compteur de son
-    lot, ce que cette fonction existe précisément pour empêcher."""
+    lot, ce que cette fonction existe précisément pour empêcher.
+
+    Le cross-encoder éteint, c'est le littéral 0 : la sous-requête n'est même plus
+    envoyée, et les quinze appelants cessent d'un coup de couper sur lui (cf.
+    `_get_scenario_rerank_threshold`, qui dit pourquoi)."""
+    if not cross_encoder_enabled():
+        return str(DEFAULT_RERANK_THRESHOLD)
     return (f"COALESCE((SELECT ss.rerank_threshold FROM scenario_settings ss"
             f" WHERE ss.scenario_id = {sid}), {DEFAULT_RERANK_THRESHOLD})")
 
@@ -249,14 +280,29 @@ def relevance_order_sql(doc: str = "d", link: str = "ars", thr: str | None = Non
     `IS TRUE` : un article jamais jugé a un statut NULL, et `NULL = 'included'` vaut NULL,
     que PostgreSQL range EN TÊTE d'un tri décroissant. Les inclusions à la main passaient
     donc après tous les articles jamais jugés, c'est-à-dire presque tout le corpus, au lieu
-    d'ouvrir la liste."""
+    d'ouvrir la liste.
+
+    Le cross-encoder ÉTEINT, l'ordre ne le lit plus, et ce n'est pas une question de
+    qualité mais de cohérence : `(rerank_score IS NOT NULL) DESC` coupait la file en deux
+    blocs, tous les articles scorés avant tous les autres, quelle que soit leur pertinence.
+    Tant que le balayage finissait, le bloc valait le corpus ; éteint, il est figé à ce
+    qu'il était, et un article arrivé depuis passe derrière 7 900 articles de 2019 quelle
+    que soit sa similarité. Ce que l'ordre décide ici n'est pas un détail d'affichage :
+    c'est l'onglet Corpus, les exports, quels articles l'enrichissement lit d'abord, ceux
+    que le brief cite, et ceux que le clustering et le graphe projettent. Sur le scénario B
+    de l'ISS, mesuré sur les 1 467 décisions de l'équipe, le signal qui menait cet ordre
+    vaut AUC 0,512, et le cosinus stocké 0,538 : deux fois le hasard, parce que les deux
+    répondent à une requête booléenne de 4 041 caractères. La différence n'est donc pas
+    dans le classement d'aujourd'hui, elle est dans ce qui peut encore s'améliorer : le
+    cosinus se recalcule sur une question (AUC 0,637), le rerank jamais."""
     status = screening_status_sql(doc, link)
     head = (f"CASE WHEN COALESCE({link}.similarity_score, 0) >= {thr} THEN 0 ELSE 1 END ASC, "
             if thr else "")
+    rerank = (f"({link}.rerank_score IS NOT NULL) DESC, "
+              f"{link}.rerank_score DESC NULLS LAST, " if cross_encoder_enabled() else "")
     return (head
             + f"({status} = 'included') IS TRUE DESC, "
-            + f"({link}.rerank_score IS NOT NULL) DESC, "
-            + f"{link}.rerank_score DESC NULLS LAST, "
+            + rerank
             + f"{link}.similarity_score DESC NULLS LAST, "
             + f"{doc}.year DESC NULLS LAST, "
             + f"{doc}.citation_count DESC NULLS LAST, "

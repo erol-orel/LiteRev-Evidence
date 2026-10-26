@@ -622,11 +622,103 @@ caller can spend whatever it does; the scan stops before even reading the corpus
 `skipped_disabled`; the completeness panel stops asking for a pass that will not come; and
 the button that launched a catch-up scan is gone from the threshold bar.
 
-What does NOT change, deliberately: the 960,321 scores already stored stay, the scenarios
-that gate their relevant subset on a rerank threshold (COVID susceptibility, at 0.6055)
-keep that gate, and the screening queues that order by the stored rerank score keep that
-order. Muting stops new spending; it does not move a finished review.
+The 960,321 scores already stored stay, and nothing recomputes them. But nothing of them
+DECIDES any more either, which was the first attempt's mistake: leaving the gate and the
+order in place kept nothing, it only froze two decisions onto a signal that will never be
+computed again.
+
+- **The relevance gate.** `_get_scenario_rerank_threshold` and
+  `scenario_rerank_threshold_sql` read 0 while the cross-encoder is off, whatever the row
+  holds. A stored threshold cut the corpus by two rules: an article already scored below
+  it stayed out for good, while an article that arrived afterwards, with no score, passed
+  freely. Three reviews carried one, and it was doing most of the screening: HPAI
+  exposure ISS B held 1,019 records above its cosine threshold and the rerank gate removed
+  563 of them; COVID susceptibility held 1,013 and the gate removed 913, leaving a relevant
+  subset of 100. Those subsets widen back on deploy, which only ADDS articles, and the
+  background enrichment worker then extracts the PICO of the newcomers, 50 per 30-second
+  cycle. The stored value is kept and still served as `rerank_threshold_stored`, with
+  `rerank_threshold_dormant` saying it sleeps; the threshold bar names it instead of
+  showing a slider that cuts nothing, and a save no longer overwrites it.
+  To restore one deliberately: `PATCH /scenarios/{id}/settings` with `rerank_threshold`,
+  which takes effect only if the cross-encoder is switched on again.
+- **The order.** `relevance_order_sql` drops the rerank clauses while it is off. This is
+  coherence, not quality: `(rerank_score IS NOT NULL) DESC` put every scored article ahead
+  of every unscored one, so on a review whose scan had stopped halfway the queue showed the
+  old block first whatever the relevance. That order is not cosmetic, it decides the
+  Corpus tab, the exports, which articles the enrichment reads first, which the brief
+  quotes, and which the clustering and the graph project. On the ISS B stored scores both
+  signals are near chance anyway (AUC 0.512 for the rerank, 0.538 for the cosine, both
+  answering a 4,041-character Boolean string); what separates them is that the cosine can
+  still be recomputed on a question and reach 0.637, and the rerank cannot.
+
+Every one of those reads the switch AT READ TIME, so switching the cross-encoder back on
+restores the previous meaning with no migration. Four SQL fragments that used to be module
+constants (`digest._relevant`, `alerts._relevant_gate`, `exports._by_ids_sql`,
+`knowledge_graph._kg_node_sql` and `_concept_rows_sql`) are built per call for that reason:
+as constants they froze the gate and the order at import, and the similarity graph was
+still ranking on the muted score.
 
 To re-measure, set `COHERE_RERANK_ENABLED=1` on the server for the length of the
 measurement and use `POST /scenarios/{id}/relevance-probe` with `cross_encoder: true`,
 which writes nothing. That probe is how this was decided, and it is how it would be undone.
+
+## 17. Choosing a similarity threshold, and what the threshold is for
+
+The threshold does **one** job: it decides membership of the relevant subset, the set that
+every extraction, the brief, the PRISMA counts and the completeness panel read. It is not
+what puts papers in front of a reviewer first. That is the ORDER
+(`scenario_store.relevance_order_sql`), and above the order sits the classifier trained on
+the reviewers' own decisions (`api/learning.py`), which needs three includes and three
+excludes to start and then beats every cosine cut: on the ISS team's review the cosine
+order needed 66% of the records screened to reach 90% of the 73 papers they included, and
+the classifier 35%. Tightening the threshold does not seed that model faster, since the
+first six decisions come off the top of the order either way; it only removes articles
+from the subset everything downstream reads.
+
+**No absolute cosine value is portable.** On HPAI exposure ISS B, scored on its question,
+the start value of 0.45 keeps the top 46% of the corpus while 0.5755 keeps the top 9%. The
+same number means something different on the next corpus, which is why a threshold nobody
+has set is reported as "default, not chosen" (`threshold_chosen`) and why the curve exists.
+Read a cut as a share of the corpus, never as a number with a meaning of its own.
+
+**How to measure that share, and how not to.** The curve's `kept_scored` is counted in SQL
+over every candidate, so it is exact: take the share from there. A share taken from a
+sample of the corpus is easy to get wrong, and was wrong twice here. The corpus is served
+in RELEVANCE order, so a sample of its first N ranks is the top of the corpus and not a
+sample at all; and a sample spread evenly over the ranks has a resolution of one stride,
+which is useless at the top, where every threshold lives: with a stride of 5,000 on this
+corpus, every record above 0.5755 fell in the first block, so the share could only be read
+as somewhere between 0.5% and 9.5%. What works is a weighted sample, dense at the top and
+sparse below, each block carrying the span of ranks it stands for. That one lands within
+8% of a count production can check (it estimates 1,100 records above 0.5755, against 1,019
+counted).
+
+**Read the cut against the decisions, not against the article count.** The threshold curve
+(`GET /scenarios/{id}/threshold-curve`) now reports, per point, `found` of `found_of`: how
+many of the articles the reviewers INCLUDED would clear that cut on score alone, plus
+`found_rejected` on the ones they excluded, and `decided` carries the base rate. Those
+articles pass the gate through their decision whatever the threshold, so this is not what
+the cut removes; it is what the cut is worth. Measured on ISS B (1,467 decisions, 73
+included, a base rate of 5.0%), with the scores recomputed on a scoring question:
+
+| cut | share of the corpus | of the 73 included | share included above the cut |
+|---|---|---|---|
+| 0.437 | top 50% | 70 (96%) | 5.3% |
+| 0.503 | top 30% | 63 (86%) | 6.1% |
+| 0.537 | top 20% | 55 (75%) | 6.7% |
+| 0.569 | top 10% | 43 (59%) | 7.0% |
+| 0.596 | top 5% | 32 (44%) | 7.8% |
+| 0.648 | top 1% | 11 (15%) | 10.3% |
+
+So the honest answer to "which threshold gives the best chance that a paper above it is
+relevant" is: the tightest one, and it is a bad trade. Tightening from the top half to the
+top 1% multiplies the density by 1.9 and loses 59 of the 73 papers. A cosine cut cannot
+separate this corpus, and no cut will: that is a property of the score, not of the number.
+
+**What to do instead.** Keep the cut loose enough to hold the papers (the top half of the
+corpus held 96% of the includes here, and the 0.45 start value 93%), give the review a
+scoring question so the score answers the review rather than a Boolean string (section 14:
+AUC 0.637 against 0.538), and let the classifier do the finding as the decisions arrive.
+A tight threshold buys a smaller extraction bill, not a better review, and section 16 is
+the cautionary tale: a second cut on a score of AUC 0.512 was holding 913 of 1,013 articles
+out of one review's evidence.

@@ -3743,9 +3743,18 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # Elle manquait au pipeline complet, c'est-à-dire au chemin normal : huit
         # scénarios de production n'avaient aucun score de rerank pour cette seule
         # raison, et le second seuil ne pouvait donc rien filtrer chez eux.
-        update_step("cross_encoder", "running")
+        # Éteinte, l'étape est dite IGNORÉE, avec sa raison, comme pour une clé absente.
+        # Elle passait par « en cours » puis « terminé, 0 noté sur 0 candidat », ce qui se
+        # lit comme un corpus déjà noté. L'interrupteur est lu ICI, à l'exécution : le
+        # rallumer rend l'étape au pipeline sans toucher à ce code.
+        from . import relevance as _rel_mod
         try:
-            if os.getenv("COHERE_API_KEY"):
+            if not _rel_mod.CROSS_ENCODER_ENABLED:
+                update_step("cross_encoder", "skipped", reason="Cross-encoder éteint")
+            elif not os.getenv("COHERE_API_KEY"):
+                update_step("cross_encoder", "skipped", reason="Clé Cohere non configurée")
+            else:
+                update_step("cross_encoder", "running")
                 # Celle-ci appelle une API PAYANTE, un lot d'articles à la fois : la
                 # relancer en entier sur un corpus déjà noté, c'est renvoyer 81 766
                 # articles à Cohere pour réécrire les mêmes nombres. À question
@@ -3766,8 +3775,6 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                 batches_failed=_ce_res.get("batches_failed", 0),
                                 stopped=_ce_res.get("stopped"),
                                 full_pass=_full_ce)
-            else:
-                update_step("cross_encoder", "skipped", reason="Clé Cohere non configurée")
         except Exception as _ce_ex:
             update_step("cross_encoder", "error", error=str(_ce_ex))
 

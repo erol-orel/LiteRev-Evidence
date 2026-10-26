@@ -130,15 +130,19 @@ def test_the_tail_helper_is_the_gate_minus_its_first_clause():
     assert "rerank_score" in tail and "IS DISTINCT FROM 'excluded'" in tail
 
 
-def test_the_shared_sql_constants_really_interpolate_the_gate():
-    """Les constantes SQL partagées portent la SORTIE de la fonction, donc elles suivront
-    la prochaine clause. Épinglé en comparant leur texte à ce que la fonction rend
-    aujourd'hui, sans recharger les modules (un reload rebâtirait des routeurs)."""
+def test_the_shared_sql_builders_really_interpolate_the_gate():
+    """Les morceaux de SQL partagés portent la SORTIE de la fonction, donc ils suivront la
+    prochaine clause.
+
+    Ce sont des FONCTIONS, et non des constantes de module : la porte lit l'interrupteur du
+    cross-encoder, et une constante aurait figé à l'import le SQL que ces quatre chemins
+    envoient. Le graphe de similarité l'avait fait, et classait encore sur un score éteint.
+    Appelées ici, elles disent donc ce qui partira vraiment en base."""
     from api.scenario_store import relevant_gate_sql, relevant_gate_tail_sql
     from api import alerts, digest, knowledge_graph
-    assert relevant_gate_sql("d", "ars", ":thr") in digest._RELEVANT
-    assert relevant_gate_tail_sql("d", "a", ":thr") in alerts._RELEVANT_GATE
-    assert relevant_gate_tail_sql("d", "ars", ":thr") in knowledge_graph._CONCEPT_ROWS_SQL
+    assert relevant_gate_sql("d", "ars", ":thr") in digest._relevant()
+    assert relevant_gate_tail_sql("d", "a", ":thr") in alerts._relevant_gate()
+    assert relevant_gate_tail_sql("d", "ars", ":thr") in knowledge_graph._concept_rows_sql()
 
 
 def test_the_allowed_exceptions_still_exist():

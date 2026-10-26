@@ -13,12 +13,18 @@ Ce que ces tests épinglent :
   zéro aurait fait disparaître sans un mot les articles pas encore jugés ;
 - un seuil hors de [0, 1] est refusé plutôt qu'appliqué ;
 - la courbe du rerank compte les non scorés parmi ceux qui passent d'office.
+
+Tout ce fichier décrit ce second seuil QUAND il s'applique, donc cross-encoder allumé : il
+est éteint par défaut depuis la mesure (`test_the_cross_encoder_is_off_and_spends_nothing`,
+qui épingle l'autre moitié, à savoir que la porte cesse alors de le lire). Les deux
+fichiers disent ensemble le comportement entier, chacun dans son état.
 """
 import pytest
 
 pytest.importorskip("fastapi")
 
 import main  # noqa: E402
+from api import relevance as _R  # noqa: E402
 from api.scenario_store import (  # noqa: E402
     DEFAULT_RERANK_THRESHOLD,
     relevant_gate_sql,
@@ -26,6 +32,12 @@ from api.scenario_store import (  # noqa: E402
 )
 
 SID = "rerank-gate"
+
+
+@pytest.fixture(autouse=True)
+def _cross_encoder_on(monkeypatch):
+    """Le second seuil ne s'applique que si un score de rerank peut être calculé."""
+    monkeypatch.setattr(_R, "CROSS_ENCODER_ENABLED", True)
 
 
 def _engine_ok() -> bool:
