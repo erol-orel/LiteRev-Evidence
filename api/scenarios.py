@@ -146,6 +146,15 @@ def _ensure_user_scenarios_table() -> None:
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_lang VARCHAR(8)",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
+            # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
+            # ni un plongement ni un cross-encoder ne lisent une stratégie booléenne de
+            # 3 000 caractères (cf. SCORING_QUESTION_MAX_CHARS, api/search.py). NULL dit
+            # que personne ne l'a posée, et les scores lisent alors la requête, comme
+            # avant : c'est l'état de tout scénario antérieur à ce changement.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question TEXT",
+            # Qui l'a écrite : `model`, `reviewer`, ou `query` quand la requête était déjà
+            # une phrase. Un relecteur doit savoir si régénérer lui coûte la sienne.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question_by VARCHAR(16)",
             # Chiffres PRISMA « identification » du dernier populate / rebuild (enregistrements
             # par source, doublons, uniques) - cf. _prisma_identification_figures.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS prisma_identification JSONB",

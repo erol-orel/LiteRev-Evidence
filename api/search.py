@@ -2148,7 +2148,21 @@ def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_len
                     """), {"id": scenario_id, "strategy": json.dumps(_strategy_to_store(strategy))})
             except Exception as _e:
                 logger.warning(f"get_search_strategy store error: {_e}")
-    return strategy if isinstance(strategy, dict) else {}
+    out = dict(strategy) if isinstance(strategy, dict) else {}
+    # La question sur laquelle les deux scores jugent, lue à part : elle vit dans sa propre
+    # colonne, et non dans ce JSON, pour qu'une stratégie régénérée ne l'emporte pas.
+    # `null` dit que personne ne l'a posée (les scores lisent la stratégie), "" qu'il n'y
+    # avait rien à ajouter.
+    try:
+        with engine.connect() as _qc:
+            _qrow = _qc.execute(text(
+                "SELECT scoring_question, scoring_question_by FROM user_scenarios "
+                "WHERE id = :id"), {"id": scenario_id}).mappings().first()
+        out["scoring_question"] = " ".join(str((_qrow or {}).get("scoring_question") or "").split()) or None
+        out["scoring_question_by"] = (_qrow or {}).get("scoring_question_by")
+    except Exception as _e:                                  # noqa: BLE001 - la stratégie reste
+        logger.warning(f"get_search_strategy scoring question {scenario_id}: {_e}")
+    return out
 
 
 def _source_plan_payload(query: str, pubmed: str | None = None) -> dict[str, Any]:
@@ -2684,6 +2698,142 @@ def _generate_search_strategy(query: str) -> dict:
                                         "synonyms": [], "degraded": True}, _strict)
 
 
+# ── La question sur laquelle les deux scores jugent ───────────────────────────────────
+# Les deux scores de pertinence comparent chaque article à UNE REQUÊTE : le cosinus d'un
+# plongement OpenAI, puis le cross-encoder de Cohere. Ils recevaient la stratégie
+# booléenne elle-même, soit 3 211 caractères de termes MeSH, de synonymes et de
+# parenthèses sur les revues des partenaires, une fois les tags de champ retirés. Or ces
+# deux modèles sont entraînés sur des questions en langue naturelle : mesurés sur les
+# 1 467 décisions de l'équipe de l'ISS (sonde `/relevance-probe`, aucune écriture, les
+# 1 447 qui portent un résumé pour le cross-encoder), les deux lisaient la stratégie au
+# hasard : AUC 0,538 pour le cosinus et 0,512 pour Cohere.
+# La MÊME question écrite en une phrase les fait remonter tous les deux (+0,055 et +0,072
+# en appariant article par article) et porte de 11 à 50, sur les 73 articles que l'équipe
+# a retenus, ceux qui passent le seuil du scénario.
+#
+# La phrase ne remplace PAS la stratégie, et ne touche à rien de ce qui définit le corpus :
+# la stratégie dit ce que chaque base reçoit et donc quels articles entrent, la phrase dit
+# seulement comment ils sont ORDONNÉS et où tombe le seuil. Rien d'autre ne la lit.
+#: La plus longue question qu'on enregistre. La phrase mesurée en faisait 657. Le même
+#: contenu en un paragraphe de 1 263 caractères a été mesuré aussi, et c'est le témoin qui
+#: compte : il ne valait pas mieux que la stratégie pour le cosinus (AUC 0,537 contre
+#: 0,538) et restait sous la phrase pour Cohere (0,552 contre 0,584). Plus de texte n'est
+#: pas mieux : la borne protège de la dérive vers un second sac de termes.
+SCORING_QUESTION_MAX_CHARS = 1500
+
+_SCORING_QUESTION_SYSTEM_PROMPT = (
+    "You are a systematic review methodologist. The user gives you the Boolean search "
+    "strategy of a review. Write that review's question as prose, for a semantic relevance "
+    "model which will compare your text to the title and the abstract of each record.\n"
+    "Rules:\n"
+    "- One or two sentences, 40 to 90 words, and nothing else. Plain prose: no Boolean "
+    "operators (AND, OR, NOT), no quotation marks around phrases, no field tags such as "
+    "[tiab] or [Mesh], no wildcards, no bullet points, no line breaks.\n"
+    "- Name the populations, the exposures or interventions, the outcomes and the settings "
+    "the strategy asks for, and keep the acronyms and the key subtypes it names (H5N1, "
+    "SARS-CoV-2, PPE), because the records use them too.\n"
+    "- Cover every concept group of the strategy and add no concept it does not ask for. "
+    "Mention what it excludes only when that exclusion is central, as prose.\n"
+    "- Write in English whatever the language of the strategy: the records are in English.\n"
+    "Return ONLY valid JSON: {\"question\": \"the sentence\"}\n"
+    "Never write the em dash character; use a comma, a colon or a hyphen."
+)
+
+#: Cache mémoire des questions, borné comme celui des stratégies. Le cache persistant est
+#: la MÊME table (`search_strategy_cache`), sous une clé préfixée.
+_SCORING_QUESTION_CACHE: dict[str, str] = {}
+
+
+def _scoring_question_cache_key(query: str) -> str:
+    """La clé de cache de la question d'une requête. Le préfixe la distingue de la
+    stratégie de la même requête, qui partage la table. Le texte EXACT (blancs repliés),
+    et au-delà de 2 000 caractères son empreinte : `query_key` est la clé primaire d'un
+    index btree, dont une entrée ne passe pas ~2 700 octets. PUR."""
+    key = "sq:" + re.sub(r"\s+", " ", (query or "").strip())
+    if len(key) > 2000:
+        import hashlib
+        key = f"sq:sha256:{hashlib.sha256(key.encode('utf-8')).hexdigest()}"
+    return key
+
+
+def _generate_scoring_question(query: str) -> str:
+    """La question d'une stratégie booléenne, en une phrase, par le modèle `bulk`.
+
+    Déterministe (temperature 0, seed 42) et mise en cache, mémoire puis base, comme la
+    stratégie : elle est écrite une fois par scénario et relue à chaque passage de score.
+
+    Renvoie "" quand le modèle manque, refuse, ou ne répond rien d'utilisable : l'appelant
+    garde alors la requête du scénario, l'ancien comportement, et réessaiera. Jamais de
+    repli bricolé : une phrase fausse déplacerait le sous-ensemble pertinent d'une revue."""
+    _cache_key = _scoring_question_cache_key(query)
+    _cached = _SCORING_QUESTION_CACHE.get(_cache_key)
+    if _cached is not None:
+        return _cached
+    try:
+        with engine.connect() as _qc:
+            _qrow = _qc.execute(text(
+                "SELECT strategy FROM search_strategy_cache WHERE query_key = :k"),
+                {"k": _cache_key}).mappings().first()
+        if _qrow and isinstance(_qrow["strategy"], dict):
+            _stored = str(_qrow["strategy"].get("question") or "").strip()
+            if _stored:
+                _SCORING_QUESTION_CACHE[_cache_key] = _stored
+                return _stored
+    except Exception as _ce:                                 # noqa: BLE001 - jamais bloquant
+        logger.warning(f"_generate_scoring_question DB cache read: {_ce}")
+    openai_key = os.getenv("OPENAI_API_KEY")
+    if not openai_key:
+        return ""
+    try:
+        from llm_usage import MeteredOpenAI as _OAI_sq, json_content as _json_content
+        _client = _OAI_sq(api_key=openai_key)
+        _response = _client.chat.completions.create(
+            model=_model("bulk"),
+            messages=[{"role": "system", "content": _SCORING_QUESTION_SYSTEM_PROMPT},
+                      {"role": "user", "content": f"Search strategy: {query}"}],
+            temperature=0,
+            seed=42,
+            # Une phrase de 90 mots, en JSON : 600 tokens laissent de la marge sans
+            # permettre au modèle de rendre un paragraphe à la place.
+            max_tokens=600,
+            response_format={"type": "json_object"},
+        )
+        _parsed = json.loads(_json_content(_response, label="scoring question"))
+        _question = " ".join(str((_parsed or {}).get("question") or "").split())
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"_generate_scoring_question failed: {_e}")
+        return ""
+    # Ce que le modèle rend n'est une question que s'il a suivi la consigne : une stratégie
+    # recopiée (opérateurs, tags de champ) serait exactement le texte qu'on cherche à
+    # quitter, et une phrase vide ou tronquée n'ordonne rien. Dans ces cas : pas de
+    # question, la requête reste.
+    if not _question or len(_question) < 40 or _is_boolean_strategy(_question):
+        if _question:
+            logger.warning(f"_generate_scoring_question: réponse inutilisable "
+                           f"({len(_question)} caractères), la requête est gardée.")
+        return ""
+    _question = _question[:SCORING_QUESTION_MAX_CHARS]
+    try:
+        with engine.begin() as _qw:
+            _qw.execute(text(
+                "INSERT INTO search_strategy_cache (query_key, strategy) "
+                "VALUES (:k, CAST(:s AS jsonb)) ON CONFLICT (query_key) DO NOTHING"),
+                {"k": _cache_key, "s": json.dumps({"question": _question})})
+            _wrow = _qw.execute(text(
+                "SELECT strategy FROM search_strategy_cache WHERE query_key = :k"),
+                {"k": _cache_key}).mappings().first()
+        # Le PREMIER writer gagne, puis on RELIT : deux scénarios créés en même temps sur
+        # la même stratégie reçoivent la même phrase, donc le même ordre.
+        if _wrow and isinstance(_wrow["strategy"], dict):
+            _question = str(_wrow["strategy"].get("question") or _question)
+    except Exception as _we:                                 # noqa: BLE001
+        logger.warning(f"_generate_scoring_question DB cache write: {_we}")
+    if len(_SCORING_QUESTION_CACHE) >= _STRATEGY_CACHE_MAX:
+        _SCORING_QUESTION_CACHE.clear()          # borne simple : flush à la capacité
+    _SCORING_QUESTION_CACHE[_cache_key] = _question
+    return _question
+
+
 class SearchStrategyIn(BaseModel):
     # BORNÉE. Ce texte devient le prompt d'un appel au modèle ET la clé d'une ligne de
     # cache persistée : sans longueur maximale, une chaîne arbitrairement longue
@@ -2786,6 +2936,95 @@ def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
                # The corpus answers the PREVIOUS boolean until a search runs again.
                corpus_stale=True, issues=check.get("issues") or [], fixed=check.get("fixed"))
     return out
+
+
+class ScoringQuestionIn(BaseModel):
+    """La question de scoring qu'un relecteur enregistre.
+
+    Trois intentions, et elles se distinguent : une PHRASE l'enregistre ; `""` dit qu'il
+    n'en veut pas, et les deux scores relisent la stratégie ; `null` (champ absent) en
+    demande une au modèle, depuis la stratégie du scénario."""
+    question: str | None = Field(default=None, max_length=SCORING_QUESTION_MAX_CHARS)
+    #: Changer la question d'une revue DÉJÀ SCORÉE périme tous ses scores, et les refaire
+    #: repasse le corpus entier au cross-encoder, que Cohere facture. L'appel est donc
+    #: refusé une première fois, avec le nombre d'articles concernés, et c'est ce drapeau
+    #: qui dit « oui, je l'ai lu ». Un scénario sans score n'en a pas besoin.
+    confirm: bool = False
+
+
+@app.put("/user-scenarios/{scenario_id}/scoring-question")
+def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
+                         _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """La phrase sur laquelle les deux scores de pertinence jugent ce scénario.
+
+    Les deux scores comparent chaque article à un texte. Par défaut c'est la stratégie
+    booléenne, que ni le plongement ni le cross-encoder ne lisent : mesuré sur les 1 467
+    décisions de l'équipe de l'ISS, les deux classaient au hasard (AUC 0,538 et 0,512), et
+    la même question en une phrase les relève tous les deux. Un scénario créé depuis ce
+    changement reçoit la sienne au premier `populate` ; cet appel est le seul autre chemin,
+    ce qui laisse une revue déjà scorée exactement où elle est jusqu'à ce qu'un relecteur
+    la demande.
+
+    Enregistrer NE RESCORE RIEN et ne déplace aucun article tout seul : les scores en base
+    répondent encore à l'ancien texte, la réponse le dit (`scores_stale`), et c'est le
+    prochain passage de score, lancé depuis le panneau, qui les refait, en entier.
+
+    Sur un scénario qui porte DÉJÀ des scores, le premier appel est refusé (409) avec leur
+    nombre et ce que les refaire coûte ; `confirm: true` passe outre. C'est la seule
+    protection des revues en cours, puisque les refaire se paie."""
+    row = _get_user_scenario_or_404(scenario_id)
+    from .relevance import (needs_full_score_pass, scenario_scoring_question,
+                            store_scoring_question)
+    general, _pubmed, _src = _federated_boolean(row)
+    # Combien de scores répondent au texte actuel, AVANT de toucher à quoi que ce soit, et
+    # avant tout appel au modèle : changer la question d'un corpus déjà scoré les périme
+    # tous, et les refaire repasse chaque article au cross-encoder, que Cohere facture.
+    scored = 0
+    try:
+        with engine.connect() as _c:
+            scored = int(_c.execute(text(
+                "SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = :sid "
+                "AND (similarity_score IS NOT NULL OR rerank_score IS NOT NULL)"),
+                {"sid": scenario_id}).scalar() or 0)
+    except Exception as _e:                                  # noqa: BLE001 - la lecture seule
+        logger.warning(f"put_scoring_question {scenario_id} scores: {_e}")
+    if scored and not payload.confirm:
+        _s = "" if scored == 1 else "s"
+        raise HTTPException(
+            status_code=409,
+            detail=(f"Ce scénario porte déjà {scored:,} article{_s} scoré{_s}".replace(",", " ")
+                    + ", dont les scores répondent au texte actuel. Changer la question les "
+                      "périme : le prochain passage rescorera le corpus entier, cross-encoder "
+                      "payant compris, et le sous-ensemble pertinent peut changer. Confirmez "
+                      "pour l'enregistrer quand même."))
+    asked = payload.question
+    if asked is None:
+        question = _generate_scoring_question(general)
+        if not question:
+            raise HTTPException(
+                status_code=503,
+                detail="Le modèle n'a pas rendu de question utilisable pour cette "
+                       "stratégie. La stratégie reste la question des deux scores ; "
+                       "réessayez, ou écrivez la phrase vous-même.")
+        by = "model"
+    else:
+        question = " ".join(asked.split())
+        by = "reviewer" if question else "query"
+    try:
+        stored = store_scoring_question(scenario_id, question, by=by)
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"put_scoring_question {scenario_id}: {_e}")
+        raise HTTPException(status_code=500, detail="La question n'a pas pu être "
+                                                   "enregistrée.") from _e
+    # Les scores en base répondent-ils à un autre texte que celui qu'on vient d'écrire ?
+    # `needs_full_score_pass` résout la question elle-même : elle compare donc bien la
+    # NOUVELLE phrase à l'empreinte du dernier balayage complet.
+    stale = bool(scored) and any(needs_full_score_pass(scenario_id, general, k)
+                                 for k in ("semantic", "rerank"))
+    return {"scenario_id": scenario_id, "question": scenario_scoring_question(scenario_id) or None,
+            "scoring_question_by": by, "chars": len(stored),
+            "strategy_chars": len(general or ""), "saved": True,
+            "scored_articles": scored, "scores_stale": stale}
 
 
 class FacetPreviewIn(BaseModel):

@@ -5033,6 +5033,26 @@ export interface SearchStrategy {
   /** What was found: "unclosed_parenthesis", "unmatched_closing_parenthesis",
    *  "unpaired_quote", "typographic_quotes", and "model" when the model proposed it. */
   proposal_issues?: string[];
+  /** The sentence the two relevance scores compare each record to. `null` means nobody
+   *  asked the question, and both scores read the Boolean strategy, which is what every
+   *  scenario did until now: a strategy of 3,000 characters that neither the embedding nor
+   *  the cross-encoder reads as a question. */
+  scoring_question?: string | null;
+  /** Who wrote it: "model", "reviewer", or "query" when the query was already a sentence. */
+  scoring_question_by?: string | null;
+}
+
+/** What `PUT .../scoring-question` answers. Saving does not rescore: the stored scores
+ *  still answer the previous text, which `scores_stale` says. */
+export interface SavedScoringQuestion {
+  scenario_id: string;
+  question: string | null;
+  scoring_question_by: string;
+  chars: number;
+  strategy_chars: number;
+  saved: boolean;
+  scored_articles: number;
+  scores_stale: boolean;
 }
 
 /** What each database will receive of a query, before any search runs: whole, in the
@@ -5141,6 +5161,28 @@ export async function fetchSearchStrategy(query: string): Promise<SearchStrategy
     body: JSON.stringify({ query, lang: currentLang() }),
   });
   if (!r.ok) throw new Error(httpMessage(r.status));
+  return r.json();
+}
+
+/** The sentence the two relevance scores judge on. `question` as a string saves it, `""`
+ *  removes it (both scores read the strategy again), and `null` asks the model for one.
+ *  Saving never rescores: the next scoring pass does, in full.
+ *
+ *  A scenario that already carries scores refuses the first call with 409 and says how
+ *  many, since redoing them passes the whole corpus through the billed cross-encoder:
+ *  `confirm` is how a reviewer says they read that. */
+export async function putScoringQuestion(
+  scenarioId: string, question: string | null, confirm = false,
+): Promise<SavedScoringQuestion> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/scoring-question`, {
+    method: 'PUT',
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ question, confirm }),
+  });
+  if (!r.ok) {
+    const message = await apiError(r);
+    throw Object.assign(new Error(message), { needsConfirm: r.status === 409 });
+  }
   return r.json();
 }
 

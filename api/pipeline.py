@@ -1570,6 +1570,20 @@ def _run_user_scenario_populate(
                                      {"s": json.dumps(_strategy_to_store(_gen)), "id": scenario_id})
         except Exception as _be:
             logger.warning(f"Populate {scenario_id} boolean strategy: {_be}")
+        # La question sur laquelle les deux scores jugeront, écrite UNE FOIS, et seulement
+        # pour un scénario qui ne porte encore aucun score (cf. `ensure_scoring_question`,
+        # api/relevance.py) : la stratégie dit quels articles entrent, la phrase dit
+        # comment ils sont ordonnés. Ici parce que c'est le seul moment où un scénario a
+        # sa stratégie et pas encore de score. Jamais bloquante, jamais payante deux fois.
+        try:
+            from .relevance import ensure_scoring_question  # lazy: relevance vient après
+            # La requête TELLE QUE SAISIE, et non le booléen fédéré : une stratégie collée
+            # est la requête au caractère près, et une question posée en langage naturel
+            # EST déjà la question. La régénérer depuis sa traduction booléenne ferait un
+            # aller-retour qui ne peut que perdre ce que le relecteur a écrit.
+            ensure_scoring_question(scenario_id, query)
+        except Exception as _qe:                             # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Populate {scenario_id} question de scoring: {_qe}")
         # Facettes UNIES (OU) d'une recherche multi-facettes : fédérées AUSSI, en
         # élargissant les requêtes live (« principal OR facette »). Les facettes ET
         # restent re-matchées localement (sous-ensemble du principal).
