@@ -136,6 +136,21 @@ def test_the_threshold_in_force_is_zero_without_asking_the_base(monkeypatch):
         S._get_scenario_rerank_threshold("usr-whatever")     # rallumé, il la lit de nouveau
 
 
+def test_the_pipeline_step_says_it_is_ignored_instead_of_doing_nothing():
+    """Éteinte, l'étape 5 du pipeline complet est IGNORÉE, avec sa raison. Elle passait par
+    « en cours » puis « terminé, 0 noté sur 0 candidat », qui se lit comme un corpus déjà
+    noté, et l'interrupteur se lit à l'exécution, pas à l'import du module."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "pipeline.py").read_text(
+        encoding="utf-8")
+    step = src[src.index("# ── Étape 5 : Cross-encoder"):src.index('update_step("cross_encoder", "running")')]
+    assert "_rel_mod.CROSS_ENCODER_ENABLED" in step, (
+        "l'étape ne lit pas l'interrupteur avant de s'annoncer en cours")
+    assert 'update_step("cross_encoder", "skipped", reason="Cross-encoder éteint")' in step
+    # Et l'appel payant reste DERRIÈRE l'annonce « en cours », donc derrière l'interrupteur.
+    assert "_run_cross_encoder_rerank" not in step
+
+
 def test_the_measurement_path_is_still_there():
     """On éteint sur une mesure ; il faut pouvoir la refaire. La sonde reste, et elle
     passe par le même interrupteur : la rallumer est un geste explicite, pas un oubli."""
