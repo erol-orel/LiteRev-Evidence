@@ -380,6 +380,29 @@ def require_api_key_if_forced(force_refresh: bool = False,
         require_api_key(x_api_key)
 
 
+def require_api_key_if_refresh(refresh: bool = False,
+                               x_api_key: str | None = Header(default=None)) -> None:
+    """La clé seulement quand la requête demande `?refresh=true`.
+
+    Même règle que ci-dessus pour la carte des concepts : le rafraîchissement recalcule la
+    carte sur toute la base et ÉCRASE le cache servi à tout le monde, ce qui n'est plus une
+    lecture. Le GET simple reste ouvert."""
+    if refresh:
+        require_api_key(x_api_key)
+
+
+def key_is_valid(x_api_key: str | None) -> bool:
+    """Vrai quand la requête porte la clé d'écriture.
+
+    Pour une route de LECTURE qui peut faire un travail de plus pour un administrateur
+    (régénérer une stratégie dégradée) : sans clé, ou avec une mauvaise clé, la lecture
+    reste une lecture, elle ne devient pas un 401. Comparaison en octets : `compare_digest`
+    refuse une chaîne qui porte un caractère non ASCII."""
+    if not WRITE_API_KEY or not isinstance(x_api_key, str) or not x_api_key:
+        return False
+    return _secrets.compare_digest(x_api_key.encode("utf-8"), WRITE_API_KEY.encode("utf-8"))
+
+
 # Seuil minimal de similarité (cosinus) pour qu'un chunk soit jugé pertinent par
 # le RAG question→passage. Volontairement bas : text-embedding-3-small produit des
 # similarités Q→passage modestes, donc un seuil élevé écarterait de bons

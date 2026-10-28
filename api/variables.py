@@ -1788,7 +1788,7 @@ def extract_scenario_epidemic_parameters(scenario_id: str, max_articles: int = 0
 def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> dict[str, Any]:
     """
     Retourne les variables & modèle générés.
-    Si absent, déclenche la génération.
+    Si absent, dit qu'ils ne sont pas générés : la génération reste derrière son POST.
     """
     with engine.connect() as conn:
         row = conn.execute(text("""
@@ -1815,22 +1815,34 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
                 "Aucun article au-dessus du seuil. Ajoutez des articles ou abaissez le seuil de similarité.",
                 "No article above the threshold. Add articles or lower the similarity threshold.")}
 
+    # Une revue de littérature ne fabrique pas de variables prédictives : la même réponse
+    # que le POST, dans la forme que l'API parle déjà, sans passer par lui.
+    from .scenario_store import CAP_MODEL, capability_refusal, scenario_can
+    if not scenario_can(scenario_id, CAP_MODEL):
+        return {"status": "not_applicable", **capability_refusal(scenario_id, CAP_MODEL)}
+
     # Job en échec : renvoyer l'erreur au lieu de relancer à chaque poll (évite
     # une boucle de regénération quand la génération échoue de façon persistante).
     _vj = _VARIABLES_GENERATION_JOBS.get(scenario_id, {})
     if _vj.get("status") == "error":
         return {"status": "error", "message": _vj.get("error", "Échec de la génération des variables.")}
 
-    # Déclencher la génération. On passe lang EXPLICITEMENT : appeler l'endpoint
-    # directement sans cet argument passerait l'objet Query(None) par défaut (et non
-    # None) jusqu'à _llm_lang_directive → crash « 'Query' object has no attribute 'strip' ».
-    started = generate_scenario_variables(scenario_id, lang=lang)
-    # Refusée parce que la question n'appelle pas de modèle : on le dit, au lieu
-    # d'annoncer une génération qui n'a pas commencé et ne commencera pas.
-    if isinstance(started, dict) and started.get("status") == "not_applicable":
-        return started
-    return {"status": "generating", "message": _msg(lang, "Génération en cours, réessayez dans 30 secondes.",
-                                                    "Generating, try again in 30 seconds.")}
+    # ── Un GET ne DÉPENSE pas ───────────────────────────────────────────────
+    # Cette lecture appelait `generate_scenario_variables`, pourtant déclaré avec
+    # `Depends(require_api_key)` : invoqué comme une fonction ordinaire, la dépendance ne
+    # s'applique pas, et n'importe quel GET non authentifié lançait une génération LLM
+    # complète (une par langue, à chaque ouverture de l'onglet tant que rien n'était
+    # stocké). La génération reste derrière son POST, qui porte la clé ; ici on dit
+    # seulement où elle en est, comme pour le brief (api/evidence.py).
+    if _job_is_active(_vj):
+        return {"status": "generating", "message": _msg(lang, "Génération en cours, réessayez dans 30 secondes.",
+                                                        "Generating, try again in 30 seconds.")}
+    return {"status": "not_generated",
+            "message": _msg(lang,
+                            "Variables et modèle pas encore générés pour ce corpus. "
+                            "Lancez la génération depuis le bouton dédié.",
+                            "Variables and model not generated yet for this corpus. "
+                            "Start the generation from its own button.")}
 
 
 @app.post("/scenarios/{scenario_id}/variables/validate")

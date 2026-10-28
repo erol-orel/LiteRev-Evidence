@@ -15,7 +15,7 @@ from fastapi import Depends, Query
 from sqlalchemy import text
 
 from .core import (_is_openai_quota_error, _openai_in_cooldown, _trip_openai_cooldown, app, engine, logger,
-                   require_api_key)
+                   require_api_key, require_api_key_if_refresh)
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_tail_sql, screening_status_sql)
 from .clustering import _load_viz_cache, _save_viz_cache
@@ -1289,7 +1289,11 @@ def get_user_scenario_concept_graph_payload(scenario_id: str, refresh: bool = Fa
 
 
 @app.get("/user-scenarios/{scenario_id}/concept-graph")
-def get_user_scenario_concept_graph(scenario_id: str, refresh: bool = False) -> dict[str, Any]:
+def get_user_scenario_concept_graph(scenario_id: str, refresh: bool = False,
+                                    # `?refresh=true` recalcule la carte et écrase le cache
+                                    # servi à tous : ce n'est plus une lecture, il demande
+                                    # la clé. Le GET simple reste ouvert.
+                                    _: None = Depends(require_api_key_if_refresh)) -> dict[str, Any]:
     """Carte des concepts du corpus pertinent (voir le commentaire de section)."""
     return get_user_scenario_concept_graph_payload(scenario_id, refresh)
 

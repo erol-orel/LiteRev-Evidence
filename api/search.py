@@ -10,13 +10,13 @@ import os
 import re
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import text, bindparam
 
 import lexical_search as _lex
 
-from .core import _norm_lang, app, engine, logger, require_api_key
+from .core import _norm_lang, app, engine, key_is_valid, logger, require_api_key
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors
 from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, has_abstract_sql,
                              reviewer_decision_sql)
@@ -2192,9 +2192,15 @@ def _plain_keywords(query: str, max_words: int = 8) -> str:
 
 
 @app.get("/user-scenarios/{scenario_id}/search-strategy")
-def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_length=8)) -> dict[str, Any]:
+def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_length=8),
+                        x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
     """Returns the stored search_strategy JSON for this scenario.
-    If not yet generated, generates it now and stores it (without a proposed correction:
+
+    A missing or degraded strategy (generated during an OpenAI outage: the raw query echoed
+    back) is regenerated and stored only when the request carries the write key, which the
+    scenario page sends. A visitor's read stays a read: it used to pay a model call and
+    write the scenario on every open, without any key. Without the key the stored value is
+    returned as it is, with `degraded: true` (without a proposed correction either way:
     that is offered on the search screen, and the choice belongs to the user)."""
     row = _get_user_scenario_or_404(scenario_id)
     query = row["query"]
@@ -2203,15 +2209,19 @@ def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_len
     # généré pendant une panne de quota OpenAI → requête brute échoée). On ne
     # persiste QUE les stratégies valides, pour ne pas figer un cache empoisonné.
     if _strategy_is_degraded(strategy, query):
-        strategy = _strategy_in_lang(_generate_search_strategy(query), lang)
-        if not _strategy_is_degraded(strategy, query):
-            try:
-                with engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE user_scenarios SET search_strategy = CAST(:strategy AS jsonb) WHERE id = :id
-                    """), {"id": scenario_id, "strategy": json.dumps(_strategy_to_store(strategy))})
-            except Exception as _e:
-                logger.warning(f"get_search_strategy store error: {_e}")
+        if key_is_valid(x_api_key):
+            strategy = _strategy_in_lang(_generate_search_strategy(query), lang)
+            if not _strategy_is_degraded(strategy, query):
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text("""
+                            UPDATE user_scenarios SET search_strategy = CAST(:strategy AS jsonb) WHERE id = :id
+                        """), {"id": scenario_id, "strategy": json.dumps(_strategy_to_store(strategy))})
+                except Exception as _e:
+                    logger.warning(f"get_search_strategy store error: {_e}")
+        else:
+            strategy = dict(strategy) if isinstance(strategy, dict) else {"general": query, "pubmed": query}
+            strategy["degraded"] = True
     out = dict(strategy) if isinstance(strategy, dict) else {}
     # La question sur laquelle les deux scores jugent, lue à part : elle vit dans sa propre
     # colonne, et non dans ce JSON, pour qu'une stratégie régénérée ne l'emporte pas.

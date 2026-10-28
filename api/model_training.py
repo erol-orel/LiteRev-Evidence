@@ -341,8 +341,11 @@ def get_model_train_status(scenario_id: str) -> dict[str, Any]:
 
 
 @app.get("/scenarios/{scenario_id}/model/run")
-def get_model_run(scenario_id: str) -> dict[str, Any]:
-    """Dernier modèle entraîné actif : métriques, hyperparamètres, importances."""
+def get_model_run(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Dernier modèle entraîné actif : métriques, hyperparamètres, importances.
+
+    Authentifié, comme /model/data : les importances, les hyperparamètres et le résumé
+    sont tirés des données chargées, qui ne sont pas publiques."""
     with engine.connect() as conn:
         row = conn.execute(text("""
             SELECT id, dataset_id, status, family, task_type, metric, metrics_json,
@@ -606,10 +609,14 @@ def export_model_xlsx(scenario_id: str, _: None = Depends(require_api_key)):
 
 
 @app.get("/scenarios/{scenario_id}/model/monitor")
-def monitor_scenario_model(scenario_id: str, window: int = 7, lang: str | None = Query(None)) -> dict[str, Any]:
+def monitor_scenario_model(scenario_id: str, window: int = 7, lang: str | None = Query(None),
+                           _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Statut live du modèle entraîné : score les `window` dernières lignes du
     dataset branché et renvoie un niveau d'alerte + la valeur courante.
+
+    Authentifié, comme /model/data : la valeur courante est calculée sur les dernières
+    lignes des données chargées, qui ne sont pas publiques.
     """
     from datetime import datetime, timezone
 

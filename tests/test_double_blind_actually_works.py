@@ -106,6 +106,13 @@ def _vote(c, doc_id: int, status: str, code: str):
                   json={"article_id": doc_id, "status": status, "reviewer_code": code})
 
 
+def _register(c, code: str):
+    """What the panel does before its first read: a read registers nobody any more."""
+    r = c.post(f"/user-scenarios/{SID}/double-blind/register?reviewer_code={code}", headers=KEY)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
 # ── 1. Le 500 ────────────────────────────────────────────────────────────────
 
 def test_a_decision_returns_200_and_is_actually_stored(seeded):
@@ -241,6 +248,8 @@ def test_a_conflict_names_the_two_reviewers(seeded):
 
 def test_the_queue_offers_the_relevant_articles_this_reviewer_has_not_judged(seeded):
     c = _client()
+    _register(c, R1)
+    _register(c, R2)
     q = c.get(f"/user-scenarios/{SID}/double-blind/queue?reviewer_code={R1}").json()
     assert q["reviewer"] == 1
     assert q["remaining"] == 4 and len(q["articles"]) == 4
@@ -263,7 +272,9 @@ def test_the_queue_leaves_out_what_the_review_did_not_retain(seeded):
                     " WHERE scenario_id = %s AND document_id = 703", (SID,))
         cur.execute("UPDATE literature_document SET is_duplicate = TRUE WHERE id = 702")
         seeded.commit()
-    q = _client().get(f"/user-scenarios/{SID}/double-blind/queue?reviewer_code={R1}").json()
+    c = _client()
+    _register(c, R1)
+    q = c.get(f"/user-scenarios/{SID}/double-blind/queue?reviewer_code={R1}").json()
     assert [a["id"] for a in q["articles"]] == [700, 701]
     assert q["remaining"] == 2
 
@@ -295,7 +306,9 @@ def test_a_reviewer_can_read_back_what_they_decided(seeded):
     got = {d["id"]: d for d in h["decisions"]}
     assert got[700]["my_status"] == "included" and got[701]["my_status"] == "excluded"
     assert got[700]["decided_at"], "sans horodatage, un historique n'a pas d'ordre"
-    # The other reviewer's history is their own, and starts empty.
+    # The other reviewer's history is their own, and starts empty (once registered: a
+    # read does not register a code).
+    _register(c, R2)
     assert _history(c, R2)["total"] == 0
 
 

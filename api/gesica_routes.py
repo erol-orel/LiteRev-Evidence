@@ -10,10 +10,11 @@ from typing import Any
 from fastapi import Depends, Query
 from fastapi import UploadFile, File
 
-from .core import app, require_api_key
+from .core import app, require_api_key, require_api_key_if_forced, require_api_key_if_refresh
 from .gesica import _get_db_gesica_scenario_or_404, get_scenario_detail
 from .clustering import get_user_scenario_clustering, get_user_scenario_clustering_status
-from .knowledge_graph import _compute_user_kg, get_user_scenario_concept_graph_payload
+from .knowledge_graph import (_KG_MAX_NODES, get_user_scenario_concept_graph_payload,
+                              get_user_scenario_knowledge_graph)
 from .double_blind import get_user_scenario_conflicts, get_user_scenario_kappa
 from .review import (
     extract_user_scenario_article_pico,
@@ -28,8 +29,17 @@ from .evidence import get_user_scenario_evidence_brief, get_user_scenario_eviden
 from .assistant import AskIn, user_scenario_rag_assistant
 from .model_data import upload_model_dataset
 
+# Un alias appelle le handler de sa jumelle comme une fonction ordinaire : FastAPI ne
+# résout alors ni ses `Depends`, ni les bornes de ses `Query`. Chaque alias déclare donc
+# lui-même les gardes et les bornes de la route à laquelle il délègue, et
+# tests/test_an_alias_carries_the_guards_of_its_twin.py parcourt la table des routes pour
+# que le prochain alias ne dérive pas.
+
 @app.get("/gesica/scenarios/{scenario_id}/clustering")
-def get_scenario_clustering(scenario_id: str, force_refresh: bool = False, lang: str | None = Query(None)) -> dict[str, Any]:
+def get_scenario_clustering(scenario_id: str, force_refresh: bool = False, lang: str | None = Query(None),
+                            # Le recalcul forcé recalcule UMAP/HDBSCAN et paie les résumés :
+                            # la jumelle demande la clé, l'alias la demandait à personne.
+                            _: None = Depends(require_api_key_if_forced)) -> dict[str, Any]:
     """Delegue a l'implementation user-scenario unifiee (pipeline unique)."""
     return get_user_scenario_clustering(scenario_id, force_refresh, lang)
 
@@ -138,15 +148,19 @@ def get_conflicts(scenario_id: str) -> list[dict[str, Any]]:
 @app.get("/gesica/scenarios/{scenario_id}/knowledge-graph")
 def get_knowledge_graph(
     scenario_id: str,
-    max_nodes: int = 400,
-    min_similarity: float = 0.35,
+    # Les mêmes bornes que la jumelle : l'alias appelait `_compute_user_kg` directement,
+    # donc sans le cache ni les bornes, et un `max_nodes=20000` recalculait une matrice
+    # n x n à chaque appel.
+    max_nodes: int = Query(400, ge=10, le=_KG_MAX_NODES),
+    min_similarity: float = Query(0.35, ge=0.0, le=1.0),
 ) -> dict[str, Any]:
-    """Delegue a l'implementation user-scenario unifiee (pipeline unique)."""
-    return _compute_user_kg(scenario_id, max_nodes, min_similarity)
+    """Delegue a la route user-scenario, qui sert le cache et borne les parametres."""
+    return get_user_scenario_knowledge_graph(scenario_id, max_nodes, min_similarity)
 
 
 @app.get("/gesica/scenarios/{scenario_id}/concept-graph")
-def get_concept_graph(scenario_id: str, refresh: bool = False) -> dict[str, Any]:
+def get_concept_graph(scenario_id: str, refresh: bool = False,
+                      _: None = Depends(require_api_key_if_refresh)) -> dict[str, Any]:
     """Carte des concepts - delegue a l'implementation user-scenario unifiee."""
     return get_user_scenario_concept_graph_payload(scenario_id, refresh)
 
@@ -190,6 +204,9 @@ def get_user_scenario_screening_alias(scenario_id: str) -> dict[str, Any]:
 
 # ─── Alias GESICA : /gesica/scenarios/{id} → /gesica/scenarios/{id}/detail ───
 @app.get("/gesica/scenarios/{scenario_id}")
-def get_gesica_scenario_root_alias(scenario_id: str) -> dict[str, Any]:
-    """Alias vers /detail pour compatibilité frontend (évite les 404 sur la route racine)."""
-    return get_scenario_detail(scenario_id)
+def get_gesica_scenario_root_alias(scenario_id: str, lang: str | None = Query(None)) -> dict[str, Any]:
+    """Alias vers /detail pour compatibilité frontend (évite les 404 sur la route racine).
+
+    `lang` est passé explicitement : appelé sans lui, le handler recevait l'objet
+    `Query(None)` par défaut à la place de None."""
+    return get_scenario_detail(scenario_id, lang)

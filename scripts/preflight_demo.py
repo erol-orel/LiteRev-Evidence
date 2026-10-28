@@ -219,8 +219,13 @@ class Preflight:
         if emb is not None and not (emb.get("score_availability") or {}).get("cohere_configured"):
             self.add("WARN", f"{sid}: Cohere", "no COHERE_API_KEY: the relevance order is the cosine score only")
         self.read(f"{sid}: screening", f"/user-scenarios/{sid}/screening-progress")
-        self.read(f"{sid}: model monitor", f"/scenarios/{sid}/model/monitor?lang={lang}",
-                  lambda b: f"status={b.get('status', '?')}")
+        # The live status scores the uploaded data, so the route asks the write key, as
+        # /model/data does: without one it is reported, not read.
+        if self.api_key:
+            self.read(f"{sid}: model monitor", f"/scenarios/{sid}/model/monitor?lang={lang}",
+                      lambda b: f"status={b.get('status', '?')}")
+        else:
+            self.add("WARN", f"{sid}: model monitor", "needs the API key: rerun with --api-key to read it")
         # SEIR: when it does not apply, say what the corpus holds. "No parameter extracted"
         # alone reads like a failure; "0 values out of 37 articles that mention one" does not.
         def _seir_detail(b):

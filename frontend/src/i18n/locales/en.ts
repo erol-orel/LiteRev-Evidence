@@ -658,6 +658,9 @@ copyQuery: "Copy",
       emptyTitle: "No article available",
       emptyDefaultMsg:
         "Add articles or lower the similarity threshold to generate the variables.",
+      notGeneratedTitle: "Not generated yet",
+      notGeneratedDefaultMsg:
+        "Variables and model are not generated yet for this corpus: use the button below.",
       generateFromPico: "Generate automatically from relevant articles",
       genStarting: "Starting generation...",
       genInProgress: "Generation in progress...",
@@ -2206,6 +2209,7 @@ copyQuery: "Copy",
     },
     model: {
       loadingTrained: "Loading the trained model...",
+      needsKey: "Reading the trained model and its live status needs the admin key: the header shows Read-only. Click it to set the key.",
       jobFailed: "The computation failed on the server: the model shown is the previous one.",
       liveStatus: "Live Status (trained model)",
       dashboard: {
