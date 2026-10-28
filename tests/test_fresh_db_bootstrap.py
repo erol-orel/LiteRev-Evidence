@@ -59,9 +59,15 @@ REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_at
 # The columns a restart reads to tell a new scenario from an existing one (`pipeline_done_at`,
 # created with its one-time backfill by api/scenarios.py `_ensure_pipeline_done_at`), the
 # mark of a pipeline the daily cost ceiling stopped (`pipeline_budget_paused_at`) and that of
-# a search a restart cut and did not relaunch (`populate_interrupted_at`).
+# a search a restart cut and did not relaunch (`populate_interrupted_at`); what the last
+# finished pipeline read (`pipeline_done_sha`, written with `pipeline_done_at`): the pin reads
+# both to decide whether a run is needed at all.
 REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "pipeline_restarts",
-                             "created_at", "populate_interrupted_at"}
+                             "created_at", "populate_interrupted_at", "pipeline_done_sha"}
+
+# The score-pass table, created at startup by api/schema_boot.py, and the column that keeps
+# the question's vector between passes.
+REQUIRED_SCORE_PASS_COLUMNS = {"scenario_id", "kind", "query_sha", "query_vector"}
 
 
 def _admin_url():
@@ -173,6 +179,9 @@ with main.engine.begin() as c:
     out["_scenario_columns"] = sorted(r[0] for r in c.execute(text(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_schema='public' AND table_name='user_scenarios'")))
+    out["_score_pass_columns"] = sorted(r[0] for r in c.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema='public' AND table_name='scenario_score_pass'")))
 print("RESULT " + json.dumps(out))
 """
     env = {**os.environ,
@@ -202,10 +211,14 @@ print("RESULT " + json.dumps(out))
     lacking = REQUIRED_ATTEMPT_COLUMNS - columns
     assert not lacking, f"a fresh database is missing attempt counters: {sorted(lacking)}"
 
-    # What a restart and the daily cost ceiling read: the list of scenarios selects them, so a
-    # missing one would fail the whole list.
+    # What a restart, the daily cost ceiling and the pin read: the list of scenarios selects
+    # them, so a missing one would fail the whole list.
     lacking = REQUIRED_SCENARIO_COLUMNS - set(got.pop("_scenario_columns"))
     assert not lacking, f"a fresh database is missing scenario columns: {sorted(lacking)}"
+    # A scoring pass keeps the question's vector in the score-pass table, from the startup DDL.
+    score_pass_columns = set(got.pop("_score_pass_columns"))
+    lacking = REQUIRED_SCORE_PASS_COLUMNS - score_pass_columns
+    assert not lacking, f"a fresh database is missing the score-pass table or its vector column: {sorted(lacking)}"
 
     unrecorded = EXPECTED_TABLES - tables
     assert not unrecorded, (

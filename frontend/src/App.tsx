@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
-import { StaleNote } from "./components/StaleNote";
+import { RecommendedActions } from "./components/RecommendedActions";
 import { fetchActivity } from "./lib/api";
 import type { ActivityItem } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
@@ -64,7 +64,6 @@ import {
   updateFolder,
   deleteFolder,
   assignScenarioToFolder,
-  getRecommendedActions,
   hasApiKey,
   setApiKey,
   clearApiKey,
@@ -1249,80 +1248,6 @@ function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefre
             })}
           </div>
         </div>
-      )}
-    </div>
-  );
-}
-
-// Actions recommandées - composant HOISTÉ (niveau module) : identité stable, pas de
-// remontage à chaque rendu. C'est le seul endroit qui porte des hooks, ce qui permet
-// à renderScenarioCard d'être une simple fonction inline (cf. correctif double-clic).
-function RecommendedActions({ scenario, isUser }: { scenario: GesicaScenario; isUser: boolean }) {
-  const { t, lang } = useI18n();
-  const [fetchedActions, setFetchedActions] = React.useState<string[] | null>(null);
-  const [actionsGenerating, setActionsGenerating] = React.useState(false);
-  // Les actions ne sont plus effacées quand le corpus bouge (elles coûtent un appel) :
-  // la carte dit alors de quel corpus elles sont tirées.
-  const [actionsAge, setActionsAge] = React.useState<
-    { built?: string | null; moved?: string | null } | null>(null);
-  // La génération tournait quand le suivi a perdu le serveur : on le dit, au lieu de
-  // faire disparaître le bloc comme le faisait l'ancienne boucle au bout de 20 essais.
-  const [lostWhileGenerating, setLostWhileGenerating] = React.useState(false);
-  React.useEffect(() => {
-    if (!isUser) return;
-    if (scenario.recommendedActions && scenario.recommendedActions.length > 0) return;
-    // Réinitialiser avant de (re)charger : au changement de langue on ne veut pas
-    // afficher les anciennes actions (autre langue) le temps de la régénération.
-    setFetchedActions(null);
-    setLostWhileGenerating(false);
-    let generating = false;
-    // Tant que le serveur dit « generating », sans plafond (plus lentement après 5 min).
-    const job = pollJob({
-      intervalMs: 4000,
-      firstDelayMs: 0,
-      read: () => getRecommendedActions(scenario.id),
-      running: (r) => r.status === "generating",
-      onStatus: (r) => { generating = r.status === "generating"; setActionsGenerating(generating); },
-    });
-    job.promise.then((out) => {
-      if (out.kind === "cancelled") return;
-      setActionsGenerating(false);
-      if (out.kind === "done") {
-        setFetchedActions(out.status.status === "ready" ? (out.status.actions ?? []) : []);
-        setActionsAge(out.status.stale
-          ? { built: out.status.generated_at, moved: out.status.corpus_moved_at } : null);
-      }
-      else { setFetchedActions([]); setLostWhileGenerating(generating); }
-    });
-    // Au démontage / changement de langue : plus de lecture planifiée.
-    return () => job.cancel();
-    // `lang` dans les deps : changer la langue de l'UI régénère les actions.
-  }, [isUser, scenario.id, lang]);
-  const actions = (scenario.recommendedActions && scenario.recommendedActions.length > 0)
-    ? scenario.recommendedActions
-    : (fetchedActions ?? []);
-  if (!(actions.length > 0 || actionsGenerating || lostWhileGenerating)) return null;
-  return (
-    <div>
-      <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-forest-400">{t("common.recommendedActions")}</h4>
-      {actionsAge && (
-        <StaleNote builtAt={actionsAge.built} movedAt={actionsAge.moved} className="mb-2" />
-      )}
-      {actions.length > 0 ? (
-        <ul className="space-y-1.5">
-          {actions.map((action, i) => (
-            <li key={i} className="flex items-start gap-2 text-sm text-white/80">
-              <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-brand-400" />
-              {action}
-            </li>
-          ))}
-        </ul>
-      ) : lostWhileGenerating ? (
-        <p className="text-xs text-white/45">{t("common.recommendedActionsStillRunning")}</p>
-      ) : (
-        <p className="text-xs text-forest-400 flex items-center gap-1.5">
-          <RefreshCw size={11} className="animate-spin" /> {t("common.generatingRecommendedActions")}
-        </p>
       )}
     </div>
   );

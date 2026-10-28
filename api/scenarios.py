@@ -161,8 +161,13 @@ def _ensure_user_scenarios_table() -> None:
             # schema_boot._mark_orphan_stopped) : la carte le dit. Effacée par la recherche ou
             # le pipeline suivants. Le pipeline interrompu, lui, a `pipeline_step`.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS populate_interrupted_at TIMESTAMPTZ",
-            # `pipeline_done_at` (le dernier pipeline complet fini) est créée À PART, avec son
-            # rattrapage : cf. _ensure_pipeline_done_at, juste après.
+            # `pipeline_done_at` (la fin du dernier pipeline complet allé au bout) est créée À
+            # PART, avec son rattrapage : cf. _ensure_pipeline_done_at, juste après. L'ajouter
+            # ici la créerait avant lui, qui la trouverait présente et ne rattraperait rien.
+            # Ce que ce passage a lu (question, seuil, langue : `pipeline_run_sha`), écrit avec
+            # `pipeline_done_at` : un épinglage qui ne change rien n'en relance pas un identique
+            # (audit A4-22).
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_sha VARCHAR(40)",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
             # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
@@ -756,8 +761,9 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                 # Scénario SAUVEGARDÉ (épinglé) → tout se calcule côté serveur : on
                 # déclenche le pipeline COMPLET d'enrichissement (best-effort, dédupliqué
                 # par le verrou). Le front peut aussi l'appeler - le garde empêche le double.
+                # Sauf quand rien n'a changé depuis le dernier passage fini (audit A4-22).
                 try:
-                    _launch_full_pipeline(existing, lang=lang)
+                    _launch_full_pipeline(existing, lang=lang, only_if_changed=True)
                 except Exception as _e:
                     logger.warning(f"auto full-pipeline on pin {existing}: {_e}")
                 return _user_scenario_to_gesica_format(row)
@@ -947,10 +953,11 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
         conn.execute(text(f"""
             UPDATE user_scenarios SET {', '.join(updates)} WHERE id = :id
         """), params)
-    # Épinglage via PATCH → scénario SAUVEGARDÉ : enrichissement complet côté serveur.
+    # Épinglage via PATCH → scénario SAUVEGARDÉ : enrichissement complet côté serveur,
+    # sauf quand rien n'a changé depuis le dernier passage fini (audit A4-22).
     if payload.pinned is True:
         try:
-            _launch_full_pipeline(scenario_id, lang=lang)
+            _launch_full_pipeline(scenario_id, lang=lang, only_if_changed=True)
         except Exception as _e:
             logger.warning(f"auto full-pipeline on patch-pin {scenario_id}: {_e}")
     row = _get_user_scenario_or_404(scenario_id)
@@ -1769,19 +1776,64 @@ def get_user_scenario_populate_status(scenario_id: str) -> dict[str, Any]:
     return {"scenario_id": scenario_id, **job}
 
 
+def pipeline_run_sha(scenario_id: str, query: str | None, lang: str | None) -> str:
+    """L'empreinte de ce qu'un passage complet du pipeline lit : la question réellement
+    notée (`scoring_query_text`), le seuil et la langue de production. Deux passages de
+    même empreinte, sur un corpus qui n'a pas bougé, écrivent la même chose."""
+    import hashlib
+    from .relevance import scoring_query_text          # lazy: relevance is loaded after this module
+    from .scenario_store import scenario_threshold_info
+    try:
+        thr = scenario_threshold_info(scenario_id).get("threshold")
+    except Exception:                                        # noqa: BLE001 - l'empreinte reste calculable
+        thr = None
+    try:
+        q = scoring_query_text(scenario_id, query or "")
+    except Exception:                                        # noqa: BLE001
+        q = query or ""
+    key = f"{(q or '').strip()}|thr={thr}|lang={_norm_lang(lang) or 'fr'}"
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:40]
+
+
+def _pipeline_is_current(scenario_id: str, query: str | None, lang: str | None) -> bool:
+    """Le dernier pipeline FINI a lu la même question, le même seuil et la même langue, et
+    le sous-ensemble pertinent n'a pas bougé depuis : le relancer réécrirait la même chose
+    (audit A4-22). Faux au moindre doute : une base sans les colonnes, un passage jamais
+    fini, un corpus qui a bougé."""
+    try:
+        from .scenario_store import corpus_moved_at, is_stale
+        with engine.connect() as _c:
+            row = _c.execute(text(
+                "SELECT pipeline_status, pipeline_done_at, pipeline_done_sha "
+                "FROM user_scenarios WHERE id = :sid"), {"sid": scenario_id}).mappings().first()
+            moved = corpus_moved_at(_c, scenario_id)
+    except Exception as _e:                                  # noqa: BLE001 - dans le doute, on relance
+        logger.warning(f"_pipeline_is_current {scenario_id}: {_e}")
+        return False
+    if not row or row.get("pipeline_status") != "done" or not row.get("pipeline_done_sha"):
+        return False
+    if row["pipeline_done_sha"] != pipeline_run_sha(scenario_id, query, lang):
+        return False
+    return not is_stale(row.get("pipeline_done_at"), moved)
+
+
 def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOURCE,
-                          lang: str | None = None) -> str:
+                          lang: str | None = None, only_if_changed: bool = False) -> str:
     """Démarre le pipeline COMPLET d'enrichissement en arrière-plan (un seul à la fois
-    par scénario). Renvoie 'started' | 'already_running' | 'no_query'. Partagé par
-    l'endpoint POST /pipeline, l'auto-déclenchement à l'ÉPINGLAGE (« scénario sauvegardé
-    → tout est calculé côté serveur ») et le bouton « tout recalculer ». Robuste : ne
-    lève jamais (usage best-effort depuis les handlers de sauvegarde).
+    par scénario). Renvoie 'started' | 'already_running' | 'no_query' | 'up_to_date'.
+    Partagé par l'endpoint POST /pipeline, l'auto-déclenchement à l'ÉPINGLAGE (« scénario
+    sauvegardé → tout est calculé côté serveur ») et le bouton « tout recalculer ».
+    Robuste : ne lève jamais (usage best-effort depuis les handlers de sauvegarde).
 
     `lang` : la langue de l'interface qui déclenche le pipeline. TOUT ce que le pipeline
     produit et met en cache - résumés de clusters, brief, variables et spécification du
     modèle, actions recommandées - l'est dans cette langue, pour qu'aucun onglet n'ait
     à générer quoi que ce soit à sa première ouverture. Avant : tout en français, puis
-    régénéré ou traduit à l'ouverture sous le toggle anglais."""
+    régénéré ou traduit à l'ouverture sous le toggle anglais.
+
+    `only_if_changed` (l'épinglage) : rien n'est lancé, et 'up_to_date' est rendu, quand le
+    dernier pipeline fini a lu la même question, le même seuil et la même langue sur un
+    corpus qui n'a pas bougé (audit A4-22). Un POST /pipeline explicite relance toujours."""
     from .pipeline import _run_user_scenario_full_pipeline  # lazy: pipeline is loaded after this module
     import threading
     try:
@@ -1791,6 +1843,9 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
     query = row.get("query")
     if not query:
         return "no_query"
+    if only_if_changed and _pipeline_is_current(scenario_id, query, lang):
+        logger.info(f"Pipeline {scenario_id}: rien n'a changé depuis le dernier passage fini, pas de relance.")
+        return "up_to_date"
     import time as _t
     with _pipeline_jobs_lock:
         job = _user_scenario_pipeline_jobs.get(scenario_id)

@@ -373,7 +373,9 @@ Then:
   literature result, and it must not be presented as one. `GET
   /scenarios/{id}/epidemic-parameters/candidates` says what the corpus holds (no LLM,
   instant); `POST /scenarios/{id}/epidemic-parameters/extract` re-runs the extraction
-  alone on a scenario whose spec predates it. A scenario with no such article is not a
+  alone on a scenario whose spec predates it, as a background job (one per scenario; it
+  answers `started`, `GET .../epidemic-parameters/extract/status` follows it and carries
+  its `result`; `?wait=true` for a script). A scenario with no such article is not a
   bug, and the tab says so with the counts;
 - **build in the language you will present in**: everything the search, the pin and
   the rebuild cache (cluster summaries, brief, variables and model, actions) is produced

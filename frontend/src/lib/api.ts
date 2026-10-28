@@ -1,5 +1,6 @@
 import type { SearchResult } from "../types/search";
 import { currentLang, tStandalone } from "../i18n/LanguageProvider";
+import { pollJob } from "./poll";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
@@ -4139,14 +4140,56 @@ export async function fetchEpidemicParameterCandidates(
   return r.json();
 }
 
+/** Le job d'extraction ciblée tel que le serveur le dit : `running`, `done` (avec
+ *  `result`), `error`, `stalled` ou `idle`. */
+export interface EpidemicParameterExtractionJob {
+  status: string;
+  scenario_id?: string;
+  result?: EpidemicParameterExtraction;
+  error?: string;
+  phase?: string;
+  batches_done?: number;
+  batches?: number;
+}
+
+export async function getEpidemicParameterExtractionStatus(
+  scenarioId: string,
+): Promise<EpidemicParameterExtractionJob> {
+  const r = await safeFetch(
+    `${API_BASE_URL}/scenarios/${scenarioId}/epidemic-parameters/extract/status`);
+  if (!r.ok) throw new Error(httpMessage(r.status));
+  return r.json();
+}
+
+/** Lance l'extraction ciblée (le serveur la mène en arrière-plan, une seule à la fois
+ *  par scénario) et la suit jusqu'à sa fin : la promesse rend la réponse de la passe,
+ *  comme quand elle tournait dans la requête. Elle tournait dans la requête, sans verrou,
+ *  et un délai HTTP tuait la lecture sans arrêter la dépense (audit A6-02). */
 export async function extractEpidemicParameters(
   scenarioId: string,
+  opts: { intervalMs?: number } = {},
 ): Promise<EpidemicParameterExtraction> {
   const r = await safeFetch(
     `${API_BASE_URL}/scenarios/${scenarioId}/epidemic-parameters/extract`,
     { method: 'POST', headers: authHeaders() });
   if (!r.ok) throw new Error(httpMessage(r.status));
-  return r.json();
+  const started: EpidemicParameterExtractionJob = await r.json();
+  // Un serveur qui aurait répondu avec le résultat lui-même (ou `wait=true`).
+  if (started.status === "done" && started.result) return started.result;
+  if (started.status === "error") throw new Error(started.error ?? httpMessage(500));
+  const job = pollJob<EpidemicParameterExtractionJob>({
+    intervalMs: opts.intervalMs ?? 3000,
+    firstDelayMs: opts.intervalMs ?? 3000,
+    read: () => getEpidemicParameterExtractionStatus(scenarioId),
+    running: (s) => s.status === "running",
+  });
+  const out = await job.promise;
+  // Several reads in a row failed: the pass may still run on the server, the screen lost it.
+  if (out.kind !== "done") throw new Error(httpMessage(503));
+  if (out.status.status === "done" && out.status.result) return out.status.result;
+  if (out.status.status === "error") throw new Error(out.status.error ?? httpMessage(500));
+  // `stalled` ou `idle` (serveur redémarré pendant la passe) : la passe n'a pas rendu.
+  return { status: out.status.status, scenario_id: scenarioId, message: out.status.error };
 }
 
 export async function getScenarioVariables(scenarioId: string): Promise<ScenarioVariables> {
