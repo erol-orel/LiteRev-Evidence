@@ -22,7 +22,8 @@ from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_updat
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
 from .scenario_store import (SCOPES, _get_scenario_threshold, _get_user_scenario_or_404,
-                             relevance_order_sql, relevant_gate_sql, scenario_scope_sql)
+                             has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
+                             scenario_scope_sql)
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import model_for as _model
 
@@ -605,8 +606,7 @@ def _scope_counts_sql() -> str:
     # texte intégral en base, la même question que pose scenario_counts_sql. Le drapeau
     # `has_fulltext` répondait « un lien d'accès ouvert existe », si bien que ce panneau
     # et l'onglet Corpus annonçaient deux nombres différents pour la même chose.
-    _ft_chunk = ("EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = ld.id"
-                 " AND c.chunk_type IN ('fulltext_section', 'full_text'))")
+    _ft_chunk = has_fulltext_chunk_sql("ld")
     done_ft = _ft_chunk
     # Le lot télécharge aussi sans DOI (PMID, PMCID, identifiant OpenAlex) : tout article
     # sans texte est à faire.
@@ -669,9 +669,8 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                     COUNT(*) FILTER (WHERE {pico_todo_sql('ld')}) as todo_pico,
                     COUNT(CASE WHEN ld.metadata_json IS NOT NULL AND ld.metadata_json != '{{}}'::jsonb THEN 1 END) as with_metadata,
                     COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata,
-                    COUNT(CASE WHEN ld.has_fulltext = true THEN 1 END) as with_fulltext,
-                    COUNT(*) FILTER (WHERE (ld.has_fulltext IS NULL OR ld.has_fulltext = false)
-                        AND ld.doi IS NOT NULL) as todo_fulltext
+                    COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('ld')}) as with_fulltext,
+                    COUNT(*) FILTER (WHERE NOT {has_fulltext_chunk_sql('ld')}) as todo_fulltext
                 FROM literature_document ld
                 WHERE ld.project_context = 'literev'
             """)).mappings().fetchone()
