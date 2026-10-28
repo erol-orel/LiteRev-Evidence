@@ -194,14 +194,22 @@ def test_the_anonymous_health_body_names_no_path_and_no_internals():
 
 def test_the_deploy_smoke_test_still_reads_what_it_needs_anonymously():
     """`scripts/check_health.py` runs on the server without a key: the public body has to
-    satisfy it."""
+    satisfy it. A suite-bootstrapped database (CI: no pgvector, tables created by the
+    fixtures as they go) may be degraded at this point: the verdict must then name that
+    degradation from the public body alone, and nothing else."""
     if not _engine_ok():
         pytest.skip("main.engine cannot reach the database")
     import os
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
     import check_health
-    assert check_health.problems(_client().get("/health").json()) == []
+    body = _client().get("/health").json()
+    found = check_health.problems(body)
+    if body["schema"]["ok"]:
+        assert found == []
+    else:
+        assert len(found) == 1 and found[0].startswith("SCHEMA DEGRADED"), found
+        assert "write key" in found[0]          # where the statements are, not the statements
 
 
 def test_a_degraded_schema_shows_its_statements_with_the_key_only():
@@ -209,7 +217,9 @@ def test_a_degraded_schema_shows_its_statements_with_the_key_only():
         pytest.skip("main.engine cannot reach the database")
     saved = list(main._SCHEMA_DDL_FAILURES)
     try:
-        main._SCHEMA_DDL_FAILURES.append("_ensure_x: ALTER TABLE nope ADD COLUMN y int")
+        # In place: the list object is shared with api.system. One failure, ours, whatever
+        # the boot recorded on this database.
+        main._SCHEMA_DDL_FAILURES[:] = ["_ensure_x: ALTER TABLE nope ADD COLUMN y int"]
         anonymous = _client().get("/health").json()
         assert anonymous["schema"]["ok"] is False and anonymous["schema"]["ddl_failures"] == 1
         assert "details" not in anonymous["schema"]
