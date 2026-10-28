@@ -3361,7 +3361,7 @@ def _run_user_scenario_populate(
         # ENSUITE en arrière-plan : l'utilisateur voit les résultats ordonnés par
         # cosinus immédiatement, puis la liste se réordonne quand le rerank arrive
         # (rerank_status). Plus d'attente synchrone sur l'API Cohere.
-        _cohere_enabled = bool(os.getenv("COHERE_API_KEY"))
+        _cohere_enabled = _cross_encoder_available()
         if _pipeline_callback is None:
             # L'instantané pris au gel, en COPIE : le dict vivant du job était publié tel
             # quel, et tout ce qui l'aurait encore modifié réécrivait le statut final.
@@ -3439,6 +3439,7 @@ def _run_user_scenario_populate(
         # voyait donc une étape de rerank réussir sans qu'un seul score soit produit.
         if True:
             def _post_done_bg(_sid, _query):
+                _ce = None
                 try:
                     # Après une recherche, la question n'a pas changé : seuls les articles
                     # que la recherche vient d'ajouter n'ont pas de note. Les renvoyer tous
@@ -3454,10 +3455,14 @@ def _run_user_scenario_populate(
                                     f" ({'complet' if _full else 'manques seulement'}).")
                 except Exception as _ece:
                     logger.warning(f"cross-encoder arrière-plan {_sid}: {_ece}")
+                    _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
                 finally:
                     _job = _user_scenario_populate_jobs.get(_sid)
                     if _job is not None:
-                        _job["rerank_status"] = "done"
+                        # « skipped » quand rien n'a pu être écrit (éteint, sans clé) : la
+                        # page de recherche lisait « done » pour un reclassement qui
+                        # n'avait rien écrit (audit A3-17).
+                        _job["rerank_status"] = _rerank_status_after(_ce)
                 try:
                     # clustering → cache DB, résumés dans la langue de l'interface qui a
                     # lancé la recherche (sinon la première ouverture attendait le LLM)
@@ -3500,6 +3505,24 @@ def _run_user_scenario_populate(
                 "ingested": _ingested_total[0],
             }
         return 0
+
+
+def _cross_encoder_available() -> bool:
+    """Le cross-encoder peut écrire des scores : l'interrupteur est allumé ET une clé est
+    là. Lu à l'exécution, comme l'interrupteur lui-même (cf. CROSS_ENCODER_ENABLED) : la
+    recherche annonçait un reclassement « en cours » sur la seule présence de la clé."""
+    from . import relevance as _rel_mod
+    return bool(_rel_mod.CROSS_ENCODER_ENABLED) and bool(os.getenv("COHERE_API_KEY"))
+
+
+def _rerank_status_after(ce: dict | None) -> str:
+    """Ce que le statut d'une recherche dit du cross-encoder une fois son passage fini :
+    « skipped » quand il n'a rien pu écrire (éteint, sans clé), « done » sinon. Il disait
+    « done » dans les deux cas, et la page lisait un reclassement qui n'existait pas."""
+    ce = ce or {}
+    if ce.get("skipped_disabled") or ce.get("skipped_no_key") or ce.get("stopped") == "disabled":
+        return "skipped"
+    return "done"
 
 
 def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict,

@@ -3124,12 +3124,16 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
         logger.warning(f"put_scoring_question {scenario_id} scores: {_e}")
     if scored and not payload.confirm:
         _s = "" if scored == 1 else "s"
+        from .scenario_store import cross_encoder_enabled
+        # Le cross-encoder n'est nommé que s'il est allumé : éteint, rien de payant ne
+        # repasse, et annoncer une dépense qui ne viendra pas fait hésiter pour rien.
+        _ce_note = ", cross-encoder payant compris" if cross_encoder_enabled() else ""
         raise HTTPException(
             status_code=409,
             detail=(f"Ce scénario porte déjà {scored:,} article{_s} scoré{_s}".replace(",", " ")
                     + ", dont les scores répondent au texte actuel. Changer la question les "
-                      "périme : le prochain passage rescorera le corpus entier, cross-encoder "
-                      "payant compris. Et le seuil de pertinence sera à REchoisir : un autre "
+                      f"périme : le prochain passage rescorera le corpus entier{_ce_note}. "
+                      "Et le seuil de pertinence sera à REchoisir : un autre "
                       "texte donne une autre échelle de scores, donc le seuil actuel ne "
                       "découpe plus le même sous-ensemble. Confirmez pour l'enregistrer "
                       "quand même."))

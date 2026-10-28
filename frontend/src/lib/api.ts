@@ -3841,6 +3841,9 @@ export interface RerankJob {
   rerank_batches_ok?: number;
   rerank_batches_failed?: number;
   rerank_skipped_no_key?: boolean;
+  /** L'interrupteur du cross-encoder est éteint : aucun score de rerank n'est attendu, et
+   *  le passage finit « done » sur le seul cosinus. */
+  rerank_disabled?: boolean;
   /** Le dernier refus du fournisseur, et pourquoi le balayage s'est arrêté avant la fin. */
   rerank_last_error?: string | null;
   rerank_stopped?: string | null;

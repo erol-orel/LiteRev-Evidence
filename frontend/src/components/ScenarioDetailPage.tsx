@@ -8071,11 +8071,15 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
       }
       const s = out.status;
       if (s.status === "done") {
-        let msg = t("scenarioDetail.seuil.scoringDone")
-          .replace("{reranked}", (s.reranked ?? 0).toLocaleString())
-          .replace("{candidates}", (s.rerank_candidates ?? 0).toLocaleString());
-        if ((s.updated ?? 0) > 0) {
-          msg += " · " + t("scenarioDetail.seuil.scoringDoneCosine").replace("{n}", (s.updated ?? 0).toLocaleString());
+        // Cross-encoder off: "0 of 0 reranked" means nothing; the cosine count is the pass.
+        const cosine = t("scenarioDetail.seuil.scoringDoneCosine").replace("{n}", (s.updated ?? 0).toLocaleString());
+        let msg = s.rerank_disabled
+          ? cosine
+          : t("scenarioDetail.seuil.scoringDone")
+              .replace("{reranked}", (s.reranked ?? 0).toLocaleString())
+              .replace("{candidates}", (s.rerank_candidates ?? 0).toLocaleString());
+        if (!s.rerank_disabled && (s.updated ?? 0) > 0) {
+          msg += " · " + cosine;
         }
         setRerankStatus(msg);
         setTimeout(() => setRerankStatus(null), 8000);
