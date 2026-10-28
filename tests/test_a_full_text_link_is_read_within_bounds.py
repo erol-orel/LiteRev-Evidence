@@ -13,6 +13,7 @@ import inspect
 import os
 import re
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -104,12 +105,131 @@ def test_an_endless_pdf_stream_stops_at_its_bound_and_leaves_no_file(monkeypatch
     assert made and all(not os.path.exists(p) for p in made), "the temporary file must be removed"
 
 
-def test_a_small_page_still_gives_its_text(monkeypatch):
-    body = ("<html><body>" + "<p>Avian influenza persists in the environment. </p>" * 20
-            + "</body></html>").encode("utf-8")
-    _serve(monkeypatch, _FakeResponse(headers={"content-type": "text/html"}, chunks=_fixed(body, 100)))
+_SECTIONS = ("Introduction", "Methods", "Results", "Discussion", "References")
+
+
+def _article_html(paragraphs: int = 30) -> bytes:
+    """A journal's full-text page: a script in the head, five sections, entities."""
+    parts = ["<html><head><title>Persistence of avian influenza</title><script>var x = 1;</script></head><body>"]
+    for name in _SECTIONS:
+        parts.append(f"<h2>{name}</h2>")
+        parts.append("".join("<p>Avian influenza persists in the environment &amp; in water. </p>"
+                             for _ in range(paragraphs)))
+    parts.append("</body></html>")
+    return "".join(parts).encode("utf-8")
+
+
+def _landing_html() -> bytes:
+    """A publisher's landing page: the title, a structured abstract, a purchase button, a
+    cookie banner. Long enough to pass a length check alone."""
+    abstract = ("<h3>Background</h3><p>Poultry workers are exposed. </p>"
+                "<h3>Methods</h3><p>A cohort was followed. </p>"
+                "<h3>Results</h3><p>Seroprevalence was low. </p>"
+                "<h3>Conclusions</h3><p>Exposure matters. </p>")
+    filler = "<p>We use cookies to improve your experience and to show you relevant advertising. </p>" * 80
+    return ("<html><body><h1>Avian influenza among poultry workers</h1>" + abstract
+            + "<button>Purchase PDF</button>" + filler + "</body></html>").encode("utf-8")
+
+
+def test_an_article_page_still_gives_its_text(monkeypatch):
+    body = _article_html()
+    _serve(monkeypatch, _FakeResponse(headers={"content-type": "text/html; charset=utf-8"},
+                                      chunks=_fixed(body, 100)))
     txt = P._extract_pdf_text_ft("https://example.org/article")
     assert txt and "Avian influenza persists" in txt and "<p>" not in txt
+    assert "var x" not in txt and "&amp;" not in txt and "& in water" in txt
+
+
+def test_a_landing_page_is_not_the_article(monkeypatch):
+    """A non-PDF body was stored as the article's full text whatever it was (A1-04): the
+    extraction then read a landing page as if it were the paper."""
+    body = _landing_html()
+    assert len(body) > P.ARTICLE_TEXT_MIN_CHARS
+    _serve(monkeypatch, _FakeResponse(headers={"content-type": "text/html"}, chunks=_fixed(body, 100)))
+    assert P._extract_pdf_text_ft("https://example.org/article/landing") is None
+
+
+def test_the_article_heuristic_reads_sections_and_length():
+    assert P.looks_like_article_text(" ".join(_SECTIONS) + " word" * 2000)
+    assert not P.looks_like_article_text("Introduction Methods Results Discussion References short")
+    assert not P.looks_like_article_text("Background Methods Results Conclusions" + " word" * 2000), \
+        "no references: a structured abstract, not the paper"
+    assert P.looks_like_article_text("Introduction Méthodes Résultats Discussion Références" + " mot" * 2000)
+    assert P.ARTICLE_TEXT_MIN_CHARS >= 2000 and P.ARTICLE_SECTION_MARKERS_MIN >= 3
+
+
+def test_a_pdf_served_as_an_octet_stream_is_read_as_a_pdf(monkeypatch):
+    import subprocess
+    made: list[str] = []
+    real = tempfile.NamedTemporaryFile
+
+    def _tracking(*a, **k):
+        f = real(*a, **k)
+        made.append(f.name)
+        return f
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", _tracking)
+    ran: list = []
+
+    def _pdftotext(cmd, **kw):
+        ran.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="Avian influenza persists in the environment. " * 20)
+    monkeypatch.setattr(subprocess, "run", _pdftotext)
+    body = b"%PDF-1.7\n" + b"x" * 5000
+    r = _serve(monkeypatch, _FakeResponse(headers={"content-type": "application/octet-stream"},
+                                          chunks=_fixed(body, 1000)))
+    txt = P._extract_pdf_text_ft("https://example.org/download?id=42")
+    assert txt and "Avian influenza persists" in txt
+    assert ran and ran[0][0] == "pdftotext" and r.closed
+    assert made and all(not os.path.exists(p) for p in made)
+
+
+def test_an_oversize_body_sniffed_as_a_pdf_leaves_no_file(monkeypatch):
+    made: list[str] = []
+    real = tempfile.NamedTemporaryFile
+
+    def _tracking(*a, **k):
+        f = real(*a, **k)
+        made.append(f.name)
+        return f
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", _tracking)
+    monkeypatch.setattr(P, "FULLTEXT_PDF_MAX_BYTES", 200_000)
+
+    def _gen():
+        yield b"%PDF-1.7\n" + b"x" * 65000
+        while True:
+            yield b"x" * 65536
+    r = _serve(monkeypatch, _FakeResponse(headers={"content-type": "application/octet-stream"}, chunks=_gen))
+    assert P._extract_pdf_text_ft("https://example.org/download?id=43") is None
+    assert r.iterated and r.closed
+    assert made and all(not os.path.exists(p) for p in made), "the temporary file must be removed"
+
+
+def test_a_body_that_is_neither_a_pdf_nor_a_page_is_not_read(monkeypatch):
+    r = _serve(monkeypatch, _FakeResponse(headers={"content-type": "video/mp4"}, chunks=_endless()))
+    assert P._extract_pdf_text_ft("https://example.org/talk.mp4") is None
+    assert r.closed
+
+
+def test_only_http_links_are_followed(monkeypatch):
+    called: list = []
+    monkeypatch.setattr(requests, "get",
+                        lambda *a, **k: called.append(a) or _FakeResponse(headers={}, chunks=_fixed(b"")))
+    assert P._extract_pdf_text_ft("ftp://example.org/paper.pdf") is None
+    assert P._extract_pdf_text_ft("file:///etc/passwd") is None
+    assert called == []
+
+
+def test_content_kind_reads_the_bytes_before_the_header():
+    assert P.content_kind("application/octet-stream", b"%PDF-1.4 ...") == "pdf"
+    assert P.content_kind("text/html", b"%PDF-1.4 ...") == "pdf"
+    assert P.content_kind("application/pdf", b"<html>") == "pdf"
+    assert P.content_kind("text/html; charset=utf-8", b"<!doctype html>") == "page"
+    assert P.content_kind("application/xml", b"<article>") == "page"
+    assert P.content_kind("application/jats+xml", b"<article>") == "page"
+    assert P.content_kind("", b"<html>") == "page"
+    assert P.content_kind("video/mp4", b"\x00\x00\x00 ftyp") == "other"
+    assert P.content_kind("text/plain", b"Avian influenza") == "other"
+    assert P.content_kind("application/zip", b"PK\x03\x04") == "other"
 
 
 def test_a_page_over_the_bound_is_abandoned_even_without_content_length(monkeypatch):

@@ -527,13 +527,20 @@ def fetch_fulltext_batch(
             progress(done, total)
 
     res = download_fulltext(rows, progress=_progress)
+    # Les erreurs RÉELLES du téléchargement (un service ou le serveur a failli), distinctes
+    # des articles sans accès ouvert : le lot disait `errors: 0` quoi qu'il arrive (A5-26).
+    _errors = int(res.get("errors") or 0)
+    _skipped = int(res.get("skipped_recent") or 0)
     return {
         "fetched": res["fetched"],
         "not_available": res["failed"],
-        "errors": 0,
+        "errors": _errors,
+        "skipped_recent": _skipped,
         "total": total,
         "message": f"{res['fetched']} textes intégraux téléchargés sur {total} articles sans texte, "
-                   f"{res['failed']} sans accès ouvert lisible",
+                   f"{res['failed']} sans accès ouvert lisible"
+                   + (f", {_errors} en erreur" if _errors else "")
+                   + (f", {_skipped} cherchés récemment et non redemandés" if _skipped else ""),
     }
 
 

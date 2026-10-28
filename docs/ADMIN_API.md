@@ -107,7 +107,7 @@ Each accepts `?scenario_id=<id>` (omit = whole library) and `?limit=<n>`.
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| POST | `/fulltext/fetch?scenario_id=…&scope=…&limit=…` (scope `relevant` or `all`) | ✅ | download the open-access full text (PMC, Europe PMC, Unpaywall, bioRxiv/medRxiv, Semantic Scholar, OpenAlex) of the articles that have none, with the pipeline's own code; an article that gains a text is read again by the next extraction |
+| POST | `/fulltext/fetch?scenario_id=…&scope=…&limit=…` (scope `relevant` or `all`) | ✅ | download the open-access full text (PMC, Europe PMC, Unpaywall, bioRxiv/medRxiv, Semantic Scholar, OpenAlex) of the articles that have none, with the pipeline's own code; an article that gains a text is read again by the next extraction. Every attempt is dated (`fulltext_checked_at`) and an article checked within `FULLTEXT_RECHECK_AFTER_S` (7 days) is not asked again (`skipped_recent` in the result); `errors` counts the downloads a service or the server failed, as opposed to `not_available` |
 | POST | `/pico/extract?scenario_id=…&limit=…` | ✅ | LLM PICO extraction |
 | POST | `/metadata/extract?scenario_id=…&limit=…` | ✅ | LLM metadata extraction; fills the design, sample size and quality score columns, as the pipeline step does |
 
