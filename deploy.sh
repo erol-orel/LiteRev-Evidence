@@ -138,9 +138,12 @@ systemctl restart literev-api
 # démarrage, contrôle du schéma). Six essais de deux secondes l'ont déclarée morte à 12 s
 # pendant qu'elle démarrait (déploiement de 9950b81) : le frontend a été rendu à sa
 # version précédente pour rien, et le déploiement s'est dit en échec avec une API saine.
-# Jusqu'à 90 s, en disant où l'on en est toutes les dix secondes.
+# Le 28 octobre 2026 (ffb6d26), le démarrage a attendu cinq minutes et demie : les DDL de
+# démarrage attendaient un verrou tenu par les instructions de l'ancien processus, que la
+# base distante finissait d'exécuter. Jusqu'à 180 s, en disant où l'on en est toutes les
+# dix secondes.
 HEALTH=""
-for i in $(seq 1 45); do
+for i in $(seq 1 90); do
   sleep 2
   HEALTH=$(curl -fsS --max-time 5 http://localhost:8000/health 2>/dev/null || true)
   [ -n "$HEALTH" ] && break
@@ -149,12 +152,13 @@ for i in $(seq 1 45); do
   fi
 done
 if [ -z "$HEALTH" ]; then
-  echo "  ÉCHEC - /health ne répond pas après 90 s. Rollback du frontend..."
-  if [ -d "$PREVIOUS" ]; then
-    rm -rf "$NGINX_ROOT"
-    mv "$PREVIOUS" "$NGINX_ROOT"
-    echo "  Frontend restauré depuis $PREVIOUS."
-  fi
+  # Le frontend N'EST PLUS rendu à sa version précédente : il a été construit pour le code
+  # qui démarre, et une API lente finit par répondre avec ce code. Le rendre à l'ancienne
+  # version servait un frontend d'une version derrière l'API (le cas du 28 octobre 2026,
+  # réparé à la main), et ne sauvait rien quand l'API ne revenait pas. L'ancienne version
+  # reste dans $PREVIOUS pour un retour à la main.
+  echo "  ÉCHEC - /health ne répond pas après 180 s. Le frontend déployé reste en place"
+  echo "  (version précédente : $PREVIOUS). Lire le journal du service sur le serveur."
   echo "  Service : $(systemctl is-active literev-api || true)"
   exit 1
 fi

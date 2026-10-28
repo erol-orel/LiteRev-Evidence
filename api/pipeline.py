@@ -348,31 +348,66 @@ def _parse_pmc_xml_ft(xml_str):
     return _txt if len(_txt) > 50 else None
 
 
+#: Bornes de lecture d'un lien de texte intégral : au-delà, le lien est abandonné sans être
+#: lu. Un lien d'accès ouvert mène parfois à une page sans fin, une archive ou une vidéo ;
+#: lu en entier en mémoire (`.text`), par cinq fils à la fois, il a fait tuer l'API par le
+#: noyau (7,5 Go, le 28 octobre 2026). Un PDF va dans un fichier temporaire, jamais en
+#: mémoire, et s'arrête à sa borne ; une page se lit par morceaux jusqu'à la sienne.
+FULLTEXT_PDF_MAX_BYTES = int(os.getenv("FULLTEXT_PDF_MAX_BYTES", "0") or 0) or 60 * 1024 * 1024
+FULLTEXT_PAGE_MAX_BYTES = int(os.getenv("FULLTEXT_PAGE_MAX_BYTES", "0") or 0) or 4 * 1024 * 1024
+
+
+def _announced_over(response, max_bytes: int) -> bool:
+    """Vrai quand l'en-tête Content-Length annonce plus que la borne : rien n'est lu."""
+    _cl = str(response.headers.get("content-length") or "").strip()
+    return _cl.isdigit() and int(_cl) > max_bytes
+
+
+def _read_bounded(response, max_bytes: int) -> bytes | None:
+    """Le corps d'une réponse, lu par morceaux ; None dès qu'il dépasse `max_bytes`."""
+    if _announced_over(response, max_bytes):
+        return None
+    _buf = bytearray()
+    for _chunk in response.iter_content(chunk_size=65536):
+        _buf.extend(_chunk)
+        if len(_buf) > max_bytes:
+            return None
+    return bytes(_buf)
+
+
 def _extract_pdf_text_ft(pdf_url):
     import subprocess as _subprocess
     import tempfile as _tempfile
     import requests as _requests
+    _tmp = None
     try:
         # 60 s pour le téléchargement, 120 s pour pdftotext : à 30 s chacun, les
         # gros PDF (suppléments, rapports) perdaient leur texte.
-        _r = _requests.get(pdf_url, timeout=60, stream=True,
-                           headers={"User-Agent": "LiteRev-Evidence/1.0"})
-        if _r.status_code != 200:
-            return None
-        _ct = _r.headers.get("content-type", "")
-        if "pdf" not in _ct.lower() and not pdf_url.lower().endswith(".pdf"):
-            _txt = re.sub(r"<[^>]+>", " ", _r.text)
-            _txt = sanitize_db_text(re.sub(r"\s+", " ", _txt)).strip()
-            return _txt if len(_txt) > 500 else None
-        with _tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as _f:
-            for _chunk in _r.iter_content(chunk_size=8192):
-                _f.write(_chunk)
-            _tmp = _f.name
-        try:
-            _res = _subprocess.run(["pdftotext", "-layout", _tmp, "-"],
-                                   capture_output=True, text=True, timeout=120)
-        finally:
-            os.unlink(_tmp)
+        with _requests.get(pdf_url, timeout=60, stream=True,
+                           headers={"User-Agent": "LiteRev-Evidence/1.0"}) as _r:
+            if _r.status_code != 200:
+                return None
+            _ct = _r.headers.get("content-type", "")
+            if "pdf" not in _ct.lower() and not pdf_url.lower().endswith(".pdf"):
+                # Une page, pas un PDF : lue par morceaux jusqu'à sa borne, jamais d'un bloc.
+                _body = _read_bounded(_r, FULLTEXT_PAGE_MAX_BYTES)
+                if _body is None:
+                    return None
+                _txt = re.sub(r"<[^>]+>", " ", _body.decode(_r.encoding or "utf-8", errors="replace"))
+                _txt = sanitize_db_text(re.sub(r"\s+", " ", _txt)).strip()
+                return _txt if len(_txt) > 500 else None
+            if _announced_over(_r, FULLTEXT_PDF_MAX_BYTES):
+                return None
+            _written = 0
+            with _tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as _f:
+                _tmp = _f.name
+                for _chunk in _r.iter_content(chunk_size=65536):
+                    _written += len(_chunk)
+                    if _written > FULLTEXT_PDF_MAX_BYTES:
+                        return None                      # trop gros : abandonné, fichier effacé
+                    _f.write(_chunk)
+        _res = _subprocess.run(["pdftotext", "-layout", _tmp, "-"],
+                               capture_output=True, text=True, timeout=120)
         if _res.returncode == 0 and _res.stdout.strip():
             # pdftotext émet des NUL sur certains PDF mal formés ; sans ce
             # nettoyage l'INSERT du chunk échoue et l'article perd son texte.
@@ -380,6 +415,12 @@ def _extract_pdf_text_ft(pdf_url):
             return _txt if len(_txt) > 500 else None
     except Exception:
         pass
+    finally:
+        if _tmp:
+            try:
+                os.unlink(_tmp)
+            except OSError:
+                pass
     return None
 
 
