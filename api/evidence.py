@@ -5,12 +5,13 @@ tools and tests.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import Depends, Query
 from sqlalchemy import text
 
-from .core import _job_is_active, _msg, app, engine, logger, require_api_key
+from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app, engine, logger,
+                   require_api_key)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql, relevant_gate_tail_sql,
@@ -822,15 +823,26 @@ _BRIEF_GENERATION_JOBS: dict[str, dict] = {}
 BRIEF_CONTEXT_VERSION = "brief-v4-full-corpus-digest"
 
 
-def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: str | None = None) -> dict[str, Any]:
+def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: str | None = None,
+                                 progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """
     Génère un Evidence Brief narratif complet via LLM à partir des articles
     au-dessus du seuil de similarité (ou validés humainement).
     Sauvegarde le résultat dans scenario_settings.evidence_brief_json.
+
+    `progress(phase)` : le signe de vie du job qui héberge la génération (audit A5-05).
     """
     import json as _json
     from datetime import datetime, timezone
     from llm_usage import MeteredOpenAI as _OAI
+
+    def _beat(phase: str) -> None:
+        if progress is None:
+            return
+        try:
+            progress(phase)
+        except Exception as _pe:                             # noqa: BLE001 - un suivi ne casse rien
+            logger.warning(f"Evidence brief {scenario_id}: progress callback: {_pe}")
 
     threshold = _get_scenario_threshold(scenario_id)
     # Résumés/PICO/texte intégral pour les 30 articles du contexte seulement ; les
@@ -872,6 +884,7 @@ def _generate_evidence_brief_llm(scenario_id: str, force: bool = False, lang: st
             _confirm_brief_is_current(scenario_id)
             return _cached
 
+    _beat("context")
     scenario_name = _get_scenario_name(scenario_id)
 
     # Préparer le contexte : top 30 articles. Trois niveaux de texte, du plus
@@ -1041,7 +1054,8 @@ Retourne UNIQUEMENT le JSON valide."""
         # minute de génération, et un dépassement remplacerait simplement une erreur par
         # une autre. La génération tourne dans un thread de fond avec un statut interrogé
         # par l'interface, donc la latence ne bloque personne.
-        client = _OAI(timeout=300.0)
+        client = _OAI(timeout=300.0, purpose="evidence_brief")
+        _beat("llm")
 
         def _ask(messages):
             return client.chat.completions.create(
@@ -1141,14 +1155,21 @@ def generate_evidence_brief(scenario_id: str, force: bool = False, lang: str | N
     """
     import threading, time
 
-    if _job_is_active(_BRIEF_GENERATION_JOBS.get(scenario_id)):
+    # Le job bat entre ses phases et n'est tenu pour mort qu'après GENERATION_JOB_STALE_S de
+    # silence : avec les 180 s communes comptées depuis le départ, un brief de trois minutes
+    # laissait un second clic lancer une seconde génération à côté de la première
+    # (audit A5-05).
+    if _job_is_active(_BRIEF_GENERATION_JOBS.get(scenario_id), stale_after=GENERATION_JOB_STALE_S):
         return {"status": "already_running", "scenario_id": scenario_id}
 
-    _BRIEF_GENERATION_JOBS[scenario_id] = {"status": "running", "started_at": time.time()}
+    _BRIEF_GENERATION_JOBS[scenario_id] = {"status": "running", "started_at": time.time(),
+                                           "heartbeat": time.time()}
 
     def _run():
         try:
-            result = _generate_evidence_brief_llm(scenario_id, force=force, lang=lang)
+            result = _generate_evidence_brief_llm(
+                scenario_id, force=force, lang=lang,
+                progress=lambda phase: _job_beat(_BRIEF_GENERATION_JOBS, scenario_id, phase=phase))
             if "error" in result:
                 _BRIEF_GENERATION_JOBS[scenario_id] = {"status": "error", "error": result["error"]}
             else:

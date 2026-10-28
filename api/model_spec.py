@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query
 from sqlalchemy import text
 
-from .core import _job_is_active, app, engine, logger, require_api_key
+from .core import GENERATION_JOB_STALE_S, _job_beat, _job_is_active, app, engine, logger, require_api_key
 from .variables import (
     MODEL_SPEC_SCHEMA,
     _DTYPES,
@@ -322,14 +322,18 @@ def propose_scenario_spec(scenario_id: str, lang: str | None = Query(None), _: N
     if not scenario_can(scenario_id, CAP_MODEL):
         return {"status": "not_applicable", **capability_refusal(scenario_id, CAP_MODEL)}
 
-    if _job_is_active(_SPEC_PROPOSAL_JOBS.get(scenario_id)):
+    if _job_is_active(_SPEC_PROPOSAL_JOBS.get(scenario_id), stale_after=GENERATION_JOB_STALE_S):
         return {"status": "already_running", "scenario_id": scenario_id}
 
-    _SPEC_PROPOSAL_JOBS[scenario_id] = {"status": "running", "started_at": time.time()}
+    _SPEC_PROPOSAL_JOBS[scenario_id] = {"status": "running", "started_at": time.time(),
+                                        "heartbeat": time.time()}
 
     def _run():
         try:
-            result = _generate_variables_from_pico(scenario_id, persist="proposal", lang=lang)
+            # Le job bat entre les phases de la génération (audit A6-01).
+            result = _generate_variables_from_pico(
+                scenario_id, persist="proposal", lang=lang,
+                progress=lambda phase: _job_beat(_SPEC_PROPOSAL_JOBS, scenario_id, phase=phase))
             if "error" in result:
                 _SPEC_PROPOSAL_JOBS[scenario_id] = {"status": "error", "error": result["error"]}
             else:

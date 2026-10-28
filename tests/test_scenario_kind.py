@@ -244,7 +244,7 @@ def test_a_review_can_pool_its_parameters_without_a_model_being_built(scenario, 
     main.patch_user_scenario(SID, main.UserScenarioPatch(kind=KIND_REVIEW))
     # La forme que rend vraiment l'extraction ciblée : une observation PAR ARTICLE,
     # d'où la mise en commun pondérée tire ensuite sa valeur et son intervalle.
-    patch_app(monkeypatch, "extract_epidemic_observations", lambda sid, disease_hint=None, max_articles=0: {
+    patch_app(monkeypatch, "extract_epidemic_observations", lambda sid, disease_hint=None, max_articles=0, **kw: {
         "params": {"r0": {"observations": [{"article_id": 1, "value": 2.4},
                                            {"article_id": 2, "value": 2.0}]}},
         "articles": [{"id": 1, "quality_score": 0.7, "title": "A"},
@@ -253,7 +253,11 @@ def test_a_review_can_pool_its_parameters_without_a_model_being_built(scenario, 
     })
     patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0: [])
 
-    out = main.extract_scenario_epidemic_parameters(SID)
+    # The route runs the pass in the background and answers `started`; `wait=True` is the
+    # synchronous form kept for scripts and tests, and carries the pass's answer as `result`.
+    job = main.extract_scenario_epidemic_parameters(SID, wait=True)
+    assert job["status"] == "done"
+    out = job["result"]
     assert out["status"] == "ok"
     assert "r0" in out["parameters"]
     assert out["n_candidates"] == 7
