@@ -1319,6 +1319,10 @@ def _ensure_bibliographic_columns():
         #   metadata_attempts : la passe de métadonnées n'avait pas de compteur, un échec
         #     déterministe était repayé à chaque passage, pour toujours (audit A5-02).
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS metadata_attempts INTEGER DEFAULT 0",
+        #   fulltext_checked_at : la date de la dernière tentative de texte intégral, succès
+        #     ou non ; sans elle, chaque passage redemandait jusqu'à sept services pour un
+        #     article sans accès ouvert (audit A1-09, `pipeline.FULLTEXT_RECHECK_AFTER_S`).
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS fulltext_checked_at TIMESTAMP",
     ]
     # Une instruction par transaction : une seule qui échoue ne doit pas faire annuler
     # les précédentes (cf. _exec_ddl_isolated).
