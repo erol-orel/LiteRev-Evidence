@@ -49,7 +49,7 @@ from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
 from .pipeline import _chunk_text_ft, _insert_fulltext_chunks_ft
 from .relevance import score_new_links
-from .scenario_store import _get_user_scenario_or_404
+from .scenario_store import _get_user_scenario_or_404, mark_corpus_moved
 from .sources import _ingest_doc_direct
 
 #: Files in one request, and bytes per file. A review's reference export is one file of
@@ -625,66 +625,82 @@ def records_from_file(kind: str, data: bytes) -> list[dict]:
 def add_records(scenario_id: str, records: list[dict], filename: str, include: bool) -> list[dict]:
     """Ingest each record (one row per work), link it to the scenario, remember the
     addition, include it by hand when asked, keep a PDF's text. Returns one report per
-    record."""
+    record. The move of the relevant subset is marked once, after the loop, when an
+    inclusion changed it (one upsert per record before, audit A4-34)."""
     digest = hashlib.sha1(f"{scenario_id}|{filename}".encode()).hexdigest()[:12]
     out = []
-    for i, rec in enumerate(records):
-        pmid, doi = rec.get("pmid"), rec.get("doi")
-        ext_id = f"pmid:{pmid}" if pmid else (doi if doi else f"upload:{digest}:{i}")
-        try:
-            doc_id, is_new = _ingest_doc_direct(
-                source="upload", title=rec["title"], abstract=rec.get("abstract"), year=rec.get("year"),
-                url=rec.get("url"), external_id=ext_id, doi=doi, authors=rec.get("authors"),
-                journal=rec.get("journal"))
-        except Exception as e:                               # noqa: BLE001 - one record, said
-            logger.warning(f"add_records {scenario_id}: {e}")
-            out.append({"title": rec["title"], "status": "failed", "error": str(e)[:200], "file": filename})
-            continue
-        if doc_id is None:
-            out.append({"title": rec["title"], "status": "failed", "error": "not ingested", "file": filename})
-            continue
-        included, kept_decision, fulltext_stored = False, False, False
-        with engine.begin() as c:
-            linked = c.execute(text("""
-                INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
-                VALUES (:d, :s, NULL)
-                ON CONFLICT (document_id, scenario_id) DO NOTHING
-                RETURNING document_id
-            """), {"d": doc_id, "s": scenario_id}).scalar()
-            c.execute(text("""
-                INSERT INTO scenario_additions (scenario_id, document_id, filename)
-                VALUES (:s, :d, :f)
-                ON CONFLICT (scenario_id, document_id) DO UPDATE
-                    SET filename = EXCLUDED.filename, added_at = NOW()
-            """), {"s": scenario_id, "d": doc_id, "f": filename[:200]})
-            if include:
-                status = c.execute(text("SELECT screening_status FROM article_scenarios "
-                                        "WHERE scenario_id = :s AND document_id = :d"),
-                                   {"s": scenario_id, "d": doc_id}).scalar()
-                if status in ("included", "excluded"):
-                    kept_decision = True
-                else:
-                    _write_ars_screening(c, scenario_id, doc_id, "included", None,
-                                         f"Added by hand from {filename[:120]}")
-                    included = True
-        if rec.get("fulltext"):
-            try:
-                with engine.connect() as c:
-                    has_ft = c.execute(text("SELECT has_fulltext FROM literature_document WHERE id = :d"),
-                                       {"d": doc_id}).scalar()
-                if is_new or not has_ft:
-                    chunks = _chunk_text_ft(rec["fulltext"])
-                    if chunks:
-                        _insert_fulltext_chunks_ft(doc_id, chunks, "upload")
-                        fulltext_stored = True
-            except Exception as e:                           # noqa: BLE001 - the record is in
-                logger.warning(f"add_records {scenario_id} full text of {doc_id}: {e}")
-        out.append({"id": int(doc_id), "title": rec["title"], "year": rec.get("year"), "doi": doi, "pmid": pmid,
-                    "status": "added" if linked is not None else "already_in_corpus",
-                    "new_document": bool(is_new), "included": included, "kept_decision": kept_decision,
-                    "fulltext_stored": fulltext_stored, "metadata_from": rec.get("metadata_from"),
-                    "file": filename})
+    moved = False
+    try:
+        for i, rec in enumerate(records):
+            moved |= _add_one_record(scenario_id, rec, i, digest, filename, include, out)
+    finally:
+        if moved:
+            with engine.begin() as c:
+                mark_corpus_moved(c, scenario_id)
     return out
+
+
+def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: str,
+                    include: bool, out: list) -> bool:
+    """One record of `add_records`, its report appended to `out`. Returns whether its
+    inclusion moved the relevant subset."""
+    moved = False
+    pmid, doi = rec.get("pmid"), rec.get("doi")
+    ext_id = f"pmid:{pmid}" if pmid else (doi if doi else f"upload:{digest}:{i}")
+    try:
+        doc_id, is_new = _ingest_doc_direct(
+            source="upload", title=rec["title"], abstract=rec.get("abstract"), year=rec.get("year"),
+            url=rec.get("url"), external_id=ext_id, doi=doi, authors=rec.get("authors"),
+            journal=rec.get("journal"))
+    except Exception as e:                                   # noqa: BLE001 - one record, said
+        logger.warning(f"add_records {scenario_id}: {e}")
+        out.append({"title": rec["title"], "status": "failed", "error": str(e)[:200], "file": filename})
+        return False
+    if doc_id is None:
+        out.append({"title": rec["title"], "status": "failed", "error": "not ingested", "file": filename})
+        return False
+    included, kept_decision, fulltext_stored = False, False, False
+    with engine.begin() as c:
+        linked = c.execute(text("""
+            INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
+            VALUES (:d, :s, NULL)
+            ON CONFLICT (document_id, scenario_id) DO NOTHING
+            RETURNING document_id
+        """), {"d": doc_id, "s": scenario_id}).scalar()
+        c.execute(text("""
+            INSERT INTO scenario_additions (scenario_id, document_id, filename)
+            VALUES (:s, :d, :f)
+            ON CONFLICT (scenario_id, document_id) DO UPDATE
+                SET filename = EXCLUDED.filename, added_at = NOW()
+        """), {"s": scenario_id, "d": doc_id, "f": filename[:200]})
+        if include:
+            status = c.execute(text("SELECT screening_status FROM article_scenarios "
+                                    "WHERE scenario_id = :s AND document_id = :d"),
+                               {"s": scenario_id, "d": doc_id}).scalar()
+            if status in ("included", "excluded"):
+                kept_decision = True
+            else:
+                moved = _write_ars_screening(c, scenario_id, doc_id, "included", None,
+                                             f"Added by hand from {filename[:120]}", mark_moved=False)
+                included = True
+    if rec.get("fulltext"):
+        try:
+            with engine.connect() as c:
+                has_ft = c.execute(text("SELECT has_fulltext FROM literature_document WHERE id = :d"),
+                                   {"d": doc_id}).scalar()
+            if is_new or not has_ft:
+                chunks = _chunk_text_ft(rec["fulltext"])
+                if chunks:
+                    _insert_fulltext_chunks_ft(doc_id, chunks, "upload")
+                    fulltext_stored = True
+        except Exception as e:                               # noqa: BLE001 - the record is in
+            logger.warning(f"add_records {scenario_id} full text of {doc_id}: {e}")
+    out.append({"id": int(doc_id), "title": rec["title"], "year": rec.get("year"), "doi": doi, "pmid": pmid,
+                "status": "added" if linked is not None else "already_in_corpus",
+                "new_document": bool(is_new), "included": included, "kept_decision": kept_decision,
+                "fulltext_stored": fulltext_stored, "metadata_from": rec.get("metadata_from"),
+                "file": filename})
+    return moved
 
 
 def _process_upload(scenario_id: str, files: list[tuple[str, bytes]], include: bool) -> dict[str, Any]:

@@ -23,9 +23,10 @@ from .documents import (
     _truncate_to_tokens,
     sanitize_db_text,
 )
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, has_abstract_sql,
-                             mark_corpus_moved, pipeline_enrich_scope, scenario_scope_sql,
-                             scenario_threshold_info)
+from .scenario_store import (ScenarioDeleted, _get_scenario_threshold, _get_user_scenario_or_404,
+                             clean_after_deleted_scenario, has_abstract_sql, mark_corpus_moved,
+                             pipeline_enrich_scope, scenario_deleted, scenario_row_exists,
+                             scenario_scope_sql, scenario_threshold_info)
 from .search import (
     DOAJ_MAX_QUERY_CHARS,
     EXHAUSTIVE_MAX_PER_SOURCE,
@@ -1419,8 +1420,8 @@ def _save_source_cache(fetcher: str, query_hash: str, query: str, links: list,
                    "t": json.dumps(dict(totals or {})), "m": json.dumps(dict(meta or {}))})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"_save_source_cache {fetcher}: {_e}")
-from .scenarios import (_pipeline_job_active, _scenario_counts, _user_scenario_pipeline_jobs,
-                        _user_scenario_populate_jobs)
+from .scenarios import (_pipeline_job_active, _pipeline_jobs_lock, _scenario_counts,
+                        _user_scenario_pipeline_jobs, _user_scenario_populate_jobs)
 
 def _run_user_scenario_populate(
     scenario_id: str,
@@ -1643,8 +1644,12 @@ def _run_user_scenario_populate(
         `as_completed` ne débordait pas lui-même, donc le corpus était autorisé à se
         VIDER sur une fédération pourtant partielle. Une fédération incomplète ne retire
         plus aucun lien d'avant la recherche, vide ou non (cf. l'assemblage final).
+
+        Un scénario supprimé pendant la recherche épuise le budget : chaque source cesse de
+        paginer à sa page suivante au lieu de lire jusqu'à 45 minutes pour personne (audit
+        A4-19).
         """
-        if _time.time() < _fed_deadline[0]:
+        if _time.time() < _fed_deadline[0] and not scenario_deleted(scenario_id):
             return False
         _fed_incomplete[0] = True       # fetch partiel : le corpus ne peut pas se VIDER
         _f = getattr(_tls, "fetcher", None)
@@ -1809,9 +1814,34 @@ def _run_user_scenario_populate(
 
     def _link_to_scenario(doc_id, boolean_native=False, source=None):
         with _corpus_lock:
-            if _corpus_frozen[0]:
-                return None            # arrivé après l'assemblage : pas dans cette recherche
+            if _corpus_frozen[0] or scenario_deleted(scenario_id):
+                return None            # arrivé après l'assemblage, ou scénario supprimé
             return _link_to_scenario_unlocked(doc_id, boolean_native, source)
+
+    def _scenario_gone() -> bool:
+        """Le scénario a-t-il été supprimé pendant cette recherche ? Le drapeau de ce
+        processus d'abord, puis la base, qu'une autre instance de l'API a pu modifier."""
+        return scenario_deleted(scenario_id) or not scenario_row_exists(scenario_id)
+
+    def _stop_for_deleted_scenario(where: str) -> int:
+        """La recherche d'un scénario supprimé s'arrête : plus aucun lien, même d'une page
+        tardive d'une source lente, ce qu'elle a écrit entre-temps est effacé, et son job
+        le dit (audit A4-19)."""
+        with _corpus_lock:
+            # Ce qui attendait d'être lié ne l'est pas : il n'y a plus de scénario.
+            _pending_links.clear()
+            _corpus_frozen[0] = True
+        _removed = clean_after_deleted_scenario(scenario_id)
+        if _pipeline_callback is None:
+            _user_scenario_populate_jobs[scenario_id] = {
+                **(_user_scenario_populate_jobs.get(scenario_id) or {}),
+                "cancelled": True,
+                "message": "Scénario supprimé pendant la recherche : arrêtée.",
+                "status": "cancelled", "phase": "cancelled",
+            }
+        logger.info(f"Populate {scenario_id}: scénario supprimé ({where}), recherche arrêtée ; "
+                    f"lignes effacées : {sum(_removed.values()) if _removed else 0}")
+        return 0
 
     def _link_to_scenario_unlocked(doc_id, boolean_native=False, source=None):
         # Comptabilité PRISMA : un enregistrement par source qui a renvoyé l'article,
@@ -3462,6 +3492,10 @@ def _run_user_scenario_populate(
     ingested = _ingested_total[0]
     errors = _errors_total[0]
 
+    # Supprimé pendant la fédération : rien à assembler pour personne (audit A4-19).
+    if _scenario_gone():
+        return _stop_for_deleted_scenario("après la fédération")
+
     # ── Corpus = correspondance BOOLÉENNE (ou multi-sous-requêtes) sur base enrichie ─
     # Après ingestion des articles live, on recalcule l'appartenance au corpus via
     # EXACTEMENT le même helper que la recherche : _boolean_corpus_ids en mono-requête,
@@ -3819,6 +3853,11 @@ def _run_user_scenario_populate(
                                    f"(corpus construit, non classé).")
         except Exception as _e_st:
             logger.warning(f"populate_status update {scenario_id}: {_e_st}")
+
+        # Supprimé pendant l'assemblage ou le scoring : ce qu'ils ont écrit est effacé, et
+        # ni statut final ni travail d'arrière-plan ne part pour un scénario disparu.
+        if _scenario_gone():
+            return _stop_for_deleted_scenario("après l'assemblage")
 
         # ── Le corpus est scoré (cosinus) → on le publie MAINTENANT ──────────
         # Le cross-encoder Cohere (plus lent) et les visualisations tournent
@@ -4365,6 +4404,20 @@ def _budget_refusal_of_this_run(scope, job: dict | None) -> float | None:
     return None
 
 
+def _stop_pipeline_for_deleted_scenario(scenario_id: str) -> None:
+    """Le pipeline d'un scénario supprimé pendant qu'il tournait : arrêté à l'étape où il en
+    était, ce que cette étape a écrit depuis la suppression est effacé, et rien n'est écrit
+    en base pour un scénario qui n'existe plus ; le job le dit (audit A4-19)."""
+    _removed = clean_after_deleted_scenario(scenario_id)
+    with _pipeline_jobs_lock:
+        _job = _user_scenario_pipeline_jobs.setdefault(scenario_id, {})
+        _stopped_at = _job.get("current_step")
+        _end_pipeline_job(_job, "cancelled", cancelled=True,
+                          message=f"Scénario supprimé pendant le pipeline : arrêté à l'étape « {_stopped_at} ».")
+    logger.info(f"Pipeline {scenario_id}: scénario supprimé, arrêté à l'étape {_stopped_at} "
+                f"({sum(_removed.values()) if _removed else 0} ligne(s) réécrite(s) effacée(s)).")
+
+
 def _end_pipeline_job(job: dict, status: str, **fields) -> None:
     """L'état final du job en mémoire : les champs d'abord (message, compteurs, erreur),
     puis `overall_status`, en dernier, pour qu'un lecteur qui voit « done » lise aussi le
@@ -4564,13 +4617,23 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
 
     def update_step(step: str, status: str, **kwargs):
         import time as _hb
-        job = _user_scenario_pipeline_jobs.get(scenario_id, {})
-        job["current_step"] = step
-        job["heartbeat"] = _hb.time()               # signe de vie : lu par le garde « already_running »
-        job["steps"] = job.get("steps", {})
-        job["steps"][step] = {"status": status, **kwargs}
-        job["overall_status"] = "running"
-        _user_scenario_pipeline_jobs[scenario_id] = job
+        # Un scénario supprimé pendant le pipeline : on s'arrête ICI, avant d'écrire quoi
+        # que ce soit, et le gestionnaire de fin efface ce que l'étape en cours a écrit. Le
+        # pipeline continuait d'écrire liens, réglages et scores pour un scénario disparu
+        # (audit A4-19). Chaque étape commence par cet appel : il s'arrête au plus tard à
+        # l'étape suivante.
+        if scenario_deleted(scenario_id):
+            raise ScenarioDeleted(scenario_id)
+        # Sous le verrou des jobs : la route de statut en prend une copie sous le même
+        # verrou (audit A3-14).
+        with _pipeline_jobs_lock:
+            job = _user_scenario_pipeline_jobs.get(scenario_id, {})
+            job["current_step"] = step
+            job["heartbeat"] = _hb.time()           # signe de vie : lu par le garde « already_running »
+            job["steps"] = job.get("steps", {})
+            job["steps"][step] = {"status": status, **kwargs}
+            job["overall_status"] = "running"
+            _user_scenario_pipeline_jobs[scenario_id] = job
         # La base et le journal à chaque transition, sinon toutes les
         # PIPELINE_STEP_WRITE_EVERY_S secondes au plus (`step_write_due`, audit A1-22) ;
         # l'état en mémoire ci-dessus suit chaque tic.
@@ -4579,18 +4642,22 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             return
         step_idx = STEP_ORDER.index(step) if step in STEP_ORDER else 0
         progress = int((step_idx / len(STEP_ORDER)) * 100)
+        _written = None
         try:
             with engine.begin() as _conn:
-                _conn.execute(text("""
+                _written = _conn.execute(text("""
                     UPDATE user_scenarios
                     SET pipeline_status = 'running',
                         pipeline_step = :step,
                         pipeline_progress = :progress,
                         pipeline_started_at = COALESCE(pipeline_started_at, NOW())
                     WHERE id = :sid
-                """), {"step": step, "progress": progress, "sid": scenario_id})
+                """), {"step": step, "progress": progress, "sid": scenario_id}).rowcount
         except Exception as _e:
             logger.warning(f"update_step DB write failed: {_e}")
+        if _written == 0:
+            # La ligne du scénario n'existe plus : supprimé, par ce processus ou un autre.
+            raise ScenarioDeleted(scenario_id)
         logger.info(f"Pipeline {scenario_id} [{step}]: {status} {kwargs}")
 
     def ingest_callback(event: str, value):
@@ -5204,6 +5271,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 logger.warning(f"Actions recommandées pipeline {scenario_id}: {_e_act}")
                 update_step("actions", "error", error=str(_e_act))
 
+        # Supprimé pendant la dernière étape : pas de « done » pour un scénario disparu.
+        if scenario_deleted(scenario_id) or not scenario_row_exists(scenario_id):
+            raise ScenarioDeleted(scenario_id)
+
         # ── Fin du pipeline ───────────────────────────────────────────────────
         # L'ordre compte (audit A1-19) : le compte final, l'état EN BASE, les compteurs de
         # cohérence, puis le message et, en dernier, `overall_status = "done"`. Il était
@@ -5348,7 +5419,15 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         except Exception as _e_relaunch:                     # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: relance après changement de seuil: {_e_relaunch}")
 
+    except ScenarioDeleted:
+        _stop_pipeline_for_deleted_scenario(scenario_id)
+
     except Exception as e:
+        # Une étape qui échoue PARCE QUE la ligne a disparu (une lecture qui ne trouve plus
+        # le scénario) : c'est une suppression, pas une panne.
+        if scenario_deleted(scenario_id) or not scenario_row_exists(scenario_id):
+            _stop_pipeline_for_deleted_scenario(scenario_id)
+            return
         logger.error(f"Pipeline user_scenario {scenario_id} fatal: {e}", exc_info=True)
         # Persister l'échec en DB (symétrique du succès) : sinon la carte lit
         # pipeline_status='running' indéfiniment et le scénario est relancé comme
