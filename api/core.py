@@ -641,6 +641,26 @@ def _job_is_active(job: dict | None, stale_after: float = 180.0) -> bool:
     return (time.time() - last) < stale_after
 
 
+#: Silence tolerated from a generation job (brief, spec, variables) before it reads as
+#: stale: a single model answer can take five minutes, and the job beats between its
+#: phases. The common 180 s, counted from the start, let a second generation start
+#: beside a first one that was merely long (audit A5-05).
+GENERATION_JOB_STALE_S = 900.0
+
+
+def _job_beat(jobs: dict, key: str, **fields) -> None:
+    """A sign of life from a running background job: its `heartbeat` is refreshed and
+    `fields` (a phase, a count) are written on it. Only an entry still `running` is
+    touched, so a job that finished or was replaced is never revived. The brief, spec and
+    variables jobs carried no heartbeat: after 180 s of a single long model call they read
+    as stale and a second generation could start beside the first (audit A5-05)."""
+    import time
+    job = jobs.get(key)
+    if job is not None and job.get("status") == "running":
+        job.update(fields)
+        job["heartbeat"] = time.time()
+
+
 # ─── Localisation NON DESTRUCTIVE des Variables/Modèle (affichage FR/EN) ──────
 # variables_json est FONCTIONNEL (machine_name, dtype, model_spec, data_template) :
 # on ne le régénère pas au changement de langue. On traduit UNIQUEMENT les champs

@@ -3361,10 +3361,20 @@ def _run_user_scenario_populate(
         _n_scored = 0
         _scoring_failed = False
         _auto_ok = [False]           # corpus scoré → le pipeline complet peut enchaîner
+        _cos_rep: dict = {}
         try:
             _backfill_title_abstract_chunks(scenario_id)  # docs liés sans chunk résumé
-            _n_scored = _run_semantic_rerank_inline(scenario_id, query)
+            # Chaque lot du passage donne signe de vie à la recherche (et au pipeline qui
+            # l'héberge) : un long passage se lisait mort au bout du délai (audit A3-05).
+            _n_scored = _run_semantic_rerank_inline(
+                scenario_id, query, report=_cos_rep,
+                progress=lambda p: _populate_heartbeat(scenario_id, _pipeline_callback, p))
             logger.info(f"Post-populate scoring {scenario_id}: {_n_scored} articles scorés (cosinus, aucune suppression).")
+            # Un passage COMPLET qui est allé au bout est enregistré : le pipeline qui suit
+            # ne comble alors que les manques au lieu de rebalayer le corpus (audit A3-07).
+            if not _cos_rep.get("partial") and not _cos_rep.get("error"):
+                from .relevance import note_full_score_pass
+                note_full_score_pass(scenario_id, query, "semantic")
         except Exception as _e_rr:
             _scoring_failed = True
             logger.warning(f"scoring post-populate {scenario_id}: {_e_rr}")
@@ -3488,57 +3498,17 @@ def _run_user_scenario_populate(
         # « rerank », est un cosinus qui n'écrit jamais rerank_score : l'utilisateur
         # voyait donc une étape de rerank réussir sans qu'un seul score soit produit.
         if True:
-            def _post_done_bg(_sid, _query):
-                _ce = None
-                try:
-                    # Après une recherche, la question n'a pas changé : seuls les articles
-                    # que la recherche vient d'ajouter n'ont pas de note. Les renvoyer tous
-                    # à Cohere coûtait un corpus entier d'appels payants par recherche.
-                    from .relevance import needs_full_score_pass, note_full_score_pass
-                    _full = needs_full_score_pass(_sid, _query, "rerank")
-                    _ce = _run_cross_encoder_rerank(_sid, _query, only_missing=not _full)
-                    if _full and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
-                        note_full_score_pass(_sid, _query, "rerank")
-                    if _ce.get("scored"):
-                        logger.info(f"Post-populate cross-encoder {_sid}: {_ce['scored']}/"
-                                    f"{_ce['candidates']} notés, {_ce['batches_failed']} lots en échec"
-                                    f" ({'complet' if _full else 'manques seulement'}).")
-                except Exception as _ece:
-                    logger.warning(f"cross-encoder arrière-plan {_sid}: {_ece}")
-                    _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
-                finally:
-                    _job = _user_scenario_populate_jobs.get(_sid)
-                    if _job is not None:
-                        # « skipped » quand rien n'a pu être écrit (éteint, sans clé) : la
-                        # page de recherche lisait « done » pour un reclassement qui
-                        # n'avait rien écrit (audit A3-17).
-                        _job["rerank_status"] = _rerank_status_after(_ce)
-                try:
-                    # clustering → cache DB, résumés dans la langue de l'interface qui a
-                    # lancé la recherche (sinon la première ouverture attendait le LLM)
-                    _run_clustering_background(_sid, True, lang)
-                except Exception as _e1:
-                    logger.warning(f"Précalcul clustering {_sid}: {_e1}")
-                try:
-                    _precompute_user_kg(_sid)                # knowledge graph → cache DB
-                except Exception as _e2:
-                    logger.warning(f"Précalcul KG {_sid}: {_e2}")
-                # Enrichissement COMPLET automatique (embeddings, PICO, métadonnées, résumés,
-                # brief, variables et modèle, actions, carte des concepts) dès que le corpus
-                # est construit et scoré : un scénario est prêt sans qu'on ait à l'épingler.
-                # AUTO_PIPELINE_AFTER_SEARCH=0 pour s'en tenir à la recherche seule ;
-                # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
-                # enrichit soi-même le sous-ensemble pertinent, par exemple).
-                if _auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline:
-                    try:
-                        from .scenarios import _launch_full_pipeline
-                        _st = _launch_full_pipeline(_sid, lang=lang)
-                        logger.info(f"Auto full-pipeline après recherche {_sid}: {_st}")
-                    except Exception as _e3:
-                        logger.warning(f"Auto full-pipeline {_sid}: {_e3}")
+            # Enrichissement COMPLET automatique (embeddings, PICO, métadonnées, résumés,
+            # brief, variables et modèle, actions, carte des concepts) dès que le corpus
+            # est construit et scoré : un scénario est prêt sans qu'on ait à l'épingler.
+            # AUTO_PIPELINE_AFTER_SEARCH=0 pour s'en tenir à la recherche seule ;
+            # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
+            # enrichit soi-même le sous-ensemble pertinent, par exemple).
+            _follow = bool(_auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline)
             try:
                 import threading as _vth
-                _vth.Thread(target=_post_done_bg, args=(scenario_id, query), daemon=True).start()
+                _vth.Thread(target=_post_search_background, args=(scenario_id, query, lang, _follow),
+                            daemon=True).start()
             except Exception as _e_viz:
                 logger.warning(f"Tâches arrière-plan {scenario_id}: {_e_viz}")
 
@@ -3564,6 +3534,86 @@ def _run_user_scenario_populate(
         except Exception as _e2:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"populate_status=error {scenario_id}: {_e2}")
         return 0
+
+
+def _populate_heartbeat(scenario_id: str, pipeline_callback, progress: dict | None = None) -> None:
+    """Le signe de vie d'une recherche pendant son passage de scoring : l'entrée du job
+    (lue par le garde « already_running ») et, sous un pipeline, l'étape d'ingestion."""
+    import time as _t
+    job = _user_scenario_populate_jobs.get(scenario_id)
+    if job is not None:
+        job["heartbeat"] = _t.time()
+        if progress:
+            job["scoring"] = dict(progress)
+    if pipeline_callback is not None:
+        try:
+            pipeline_callback("scoring", dict(progress or {}))
+        except Exception as _e:                              # noqa: BLE001 - un suivi ne casse rien
+            logger.warning(f"populate heartbeat {scenario_id}: {_e}")
+
+
+def post_search_plan(follow_with_pipeline: bool) -> dict[str, bool]:
+    """Ce qu'une recherche finie calcule en arrière-plan. Le cross-encoder, toujours. Le
+    clustering, ses résumés payants et le graphe de connaissances SEULEMENT quand le
+    pipeline complet ne suit pas : il les recalcule tous les trois, avec d'autres paramètres,
+    si bien que chaque recherche les payait deux fois (audit A1-05). Pure."""
+    return {"cross_encoder": True,
+            "clustering": not follow_with_pipeline,
+            "knowledge_graph": not follow_with_pipeline,
+            "pipeline": bool(follow_with_pipeline)}
+
+
+def _post_search_background(scenario_id: str, query: str, lang: str | None,
+                            follow_with_pipeline: bool) -> None:
+    """Après une recherche : le cross-encoder (réordonne le sous-ensemble pertinent), puis,
+    si le pipeline complet ne suit pas, le clustering UMAP/HDBSCAN et le knowledge graph
+    (cache DB) ; sinon le pipeline complet, qui fait les deux."""
+    plan = post_search_plan(follow_with_pipeline)
+    _ce = None
+    try:
+        # Après une recherche, la question n'a pas changé : seuls les articles que la
+        # recherche vient d'ajouter n'ont pas de note. Les renvoyer tous à Cohere coûtait
+        # un corpus entier d'appels payants par recherche.
+        from .relevance import (_run_cross_encoder_rerank, needs_full_score_pass,  # lazy: relevance is loaded after this module
+                                note_full_score_pass)
+        _full = needs_full_score_pass(scenario_id, query, "rerank")
+        _ce = _run_cross_encoder_rerank(scenario_id, query, only_missing=not _full)
+        if _full and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
+            note_full_score_pass(scenario_id, query, "rerank")
+        if _ce.get("scored"):
+            logger.info(f"Post-populate cross-encoder {scenario_id}: {_ce['scored']}/"
+                        f"{_ce['candidates']} notés, {_ce['batches_failed']} lots en échec"
+                        f" ({'complet' if _full else 'manques seulement'}).")
+    except Exception as _ece:
+        logger.warning(f"cross-encoder arrière-plan {scenario_id}: {_ece}")
+        _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
+    finally:
+        _job = _user_scenario_populate_jobs.get(scenario_id)
+        if _job is not None:
+            # « skipped » quand rien n'a pu être écrit (éteint, sans clé) : la page de
+            # recherche lisait « done » pour un reclassement qui n'avait rien écrit
+            # (audit A3-17).
+            _job["rerank_status"] = _rerank_status_after(_ce)
+    if plan["clustering"]:
+        try:
+            # clustering → cache DB, résumés dans la langue de l'interface qui a lancé la
+            # recherche (sinon la première ouverture attendait le LLM)
+            _run_clustering_background(scenario_id, True, lang)
+        except Exception as _e1:
+            logger.warning(f"Précalcul clustering {scenario_id}: {_e1}")
+    if plan["knowledge_graph"]:
+        try:
+            _precompute_user_kg(scenario_id)                 # knowledge graph → cache DB
+        except Exception as _e2:
+            logger.warning(f"Précalcul KG {scenario_id}: {_e2}")
+    if plan["pipeline"]:
+        logger.info(f"Post-populate {scenario_id}: clustering et graphe laissés au pipeline complet.")
+        try:
+            from .scenarios import _launch_full_pipeline
+            _st = _launch_full_pipeline(scenario_id, lang=lang)
+            logger.info(f"Auto full-pipeline après recherche {scenario_id}: {_st}")
+        except Exception as _e3:
+            logger.warning(f"Auto full-pipeline {scenario_id}: {_e3}")
 
 
 def _corpus_already_built(row) -> bool:
@@ -3638,13 +3688,15 @@ def _ingest_under_the_search_slot(scenario_id: str, query: str, filters: dict, m
 
 
 def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = None,
-                          progress: int | None = None, article_count: int | None = None) -> None:
+                          progress: int | None = None, article_count: int | None = None,
+                          done_sha: str | None = None) -> None:
     """L'état final d'un pipeline, EN BASE, sur chacune de ses sorties : corpus vide, fin
     normale, handler fatal. Deux sorties ne l'écrivaient pas et laissaient `running` :
     l'indicateur global listait le scénario pour toujours et chaque redémarrage le
     relançait (audit A1-01). Un pipeline qui finit rend son budget de relances
     (`pipeline_restarts`), dans une instruction à part : une base sans la colonne garde
-    au moins l'état."""
+    au moins l'état. `done_sha` : l'empreinte de ce que le passage a lu (question, seuil,
+    langue), datée, pour qu'un épinglage sans changement ne le refasse pas (audit A4-22)."""
     sets = ["pipeline_status = :status", "updated_at = NOW()"]
     params: dict[str, Any] = {"status": status, "sid": scenario_id}
     if step is not None:
@@ -3668,6 +3720,14 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                               {"sid": scenario_id})
         except Exception as _e:                               # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: budget de relances non remis à zéro: {_e}")
+        if done_sha:
+            try:
+                with engine.begin() as _conn:
+                    _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
+                                       "pipeline_done_sha = :sha WHERE id = :sid"),
+                                  {"sid": scenario_id, "sha": done_sha})
+            except Exception as _e:                           # noqa: BLE001 - jamais bloquant
+                logger.warning(f"Pipeline {scenario_id}: empreinte du passage non écrite: {_e}")
 
 
 def _end_pipeline_job(job: dict, status: str, **fields) -> None:
@@ -3844,6 +3904,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     def ingest_callback(event: str, value):
         if event == "pubmed_found":
             update_step("ingest", "running", found=value)
+        elif event == "scoring":
+            # Le passage de scoring de la recherche hébergée : chaque lot est un signe de
+            # vie du pipeline (audit A3-05).
+            update_step("ingest", "running", scoring=value)
 
     # Le seuil AU DÉPART de ce passage : s'il a changé en route (quelqu'un a déplacé le
     # curseur pendant que le pipeline tournait), les étapes déjà faites l'ont été sur un
@@ -3954,8 +4018,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 # tout à chaque passage, et il repart à chaque redémarrage de l'API.
                 from .relevance import needs_full_score_pass, note_full_score_pass
                 _full_sem = needs_full_score_pass(scenario_id, query, "semantic")
-                n_reranked = _run_semantic_rerank_inline(scenario_id, query,
-                                                         missing_only=not _full_sem)
+                n_reranked = _run_semantic_rerank_inline(
+                    scenario_id, query, missing_only=not _full_sem,
+                    # Chaque lot du repli est un signe de vie de l'étape (audit A3-05).
+                    progress=lambda p: update_step("semantic_scoring", "running", **p))
                 if _full_sem:
                     note_full_score_pass(scenario_id, query, "semantic")
                 update_step("semantic_scoring", "done", updated=n_reranked, full_pass=_full_sem)
@@ -4326,31 +4392,41 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             update_step("knowledge_graph", "running")
             _precompute_user_kg(scenario_id)
             # Carte des concepts : annotation LLM (une fois par article) des articles
-            # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer.
+            # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer. Tant que
+            # le seuil n'est pas choisi, l'annotation attend comme le PICO : le sous-ensemble
+            # qu'elle paierait n'est pas celui qui sera retenu (audit A1-06) ; la carte se
+            # calcule sur ce qui est déjà en base.
             from .knowledge_graph import _precompute_concept_graph  # lazy: keeps the import list short
-            _cg = _precompute_concept_graph(scenario_id, extract=True) or {}
+            _cg = _precompute_concept_graph(scenario_id, extract=not _enrich_waits) or {}
+            _kg_note = {"concepts_waiting": True, "reason": _WAIT_REASON} if _enrich_waits else {}
             update_step("knowledge_graph", "done", concepts_articles=_cg.get("n_with_concepts"),
-                        concept_nodes=len(_cg.get("nodes") or []))
+                        concept_nodes=len(_cg.get("nodes") or []), **_kg_note)
         except Exception as _e_kg:
             logger.warning(f"Précalcul KG pipeline {scenario_id}: {_e_kg}")
             update_step("knowledge_graph", "error", error=str(_e_kg))
 
         # ── Evidence Brief (narratif LLM, mis en cache) - prêt sans clic ───────
-        try:
-            update_step("evidence", "running")
-            # Le portrait du corpus d'abord, et MIS EN CACHE : c'est lui que l'onglet
-            # Preuves attend pendant dix à quatorze secondes à chaque ouverture. Calculé
-            # ici, il est déjà là quand quelqu'un ouvre l'onglet.
+        # Les trois générateurs (brief, variables, actions) écrivent sur le sous-ensemble
+        # pertinent : tant que le seuil n'est pas choisi, ils attendent, comme le texte
+        # intégral, le PICO et les métadonnées (audit A1-06).
+        if _enrich_waits:
+            update_step("evidence", "skipped", reason=_WAIT_REASON)
+        else:
             try:
-                from .evidence import _build_evidence_brief, store_evidence_brief
-                store_evidence_brief(scenario_id, _build_evidence_brief(scenario_id))
-            except Exception as _e_bs:                       # noqa: BLE001
-                logger.warning(f"Evidence brief cache {scenario_id}: {_e_bs}")
-            _generate_evidence_brief_llm(scenario_id, lang=lang or "fr")
-            update_step("evidence", "done")
-        except Exception as _e_ev:
-            logger.warning(f"Evidence brief pipeline {scenario_id}: {_e_ev}")
-            update_step("evidence", "error", error=str(_e_ev))
+                update_step("evidence", "running")
+                # Le portrait du corpus d'abord, et MIS EN CACHE : c'est lui que l'onglet
+                # Preuves attend pendant dix à quatorze secondes à chaque ouverture. Calculé
+                # ici, il est déjà là quand quelqu'un ouvre l'onglet.
+                try:
+                    from .evidence import _build_evidence_brief, store_evidence_brief
+                    store_evidence_brief(scenario_id, _build_evidence_brief(scenario_id))
+                except Exception as _e_bs:                   # noqa: BLE001
+                    logger.warning(f"Evidence brief cache {scenario_id}: {_e_bs}")
+                _generate_evidence_brief_llm(scenario_id, lang=lang or "fr")
+                update_step("evidence", "done")
+            except Exception as _e_ev:
+                logger.warning(f"Evidence brief pipeline {scenario_id}: {_e_ev}")
+                update_step("evidence", "error", error=str(_e_ev))
 
         # ── Variables & Modèle (spec déterministe : outcome, features, algorithme,
         # data_template, paramètres SEIR) - le scénario est « modèle-prêt » d'emblée.
@@ -4376,32 +4452,41 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             update_step("variables", "skipped",
                         reason="Revue de littérature : pas de variables prédictives")
             logger.info(f"Variables & modèle ignorés pour {scenario_id} : revue de littérature")
+        elif _enrich_waits:
+            update_step("variables", "skipped", reason=_WAIT_REASON)
         else:
             try:
                 update_step("variables", "running")
-                _generate_variables_from_pico(scenario_id, lang=lang or "fr")
+                _vars = _generate_variables_from_pico(scenario_id, lang=lang or "fr")
+                # Un spec RÉUTILISÉ (évidence inchangée) garde sa projection : la recalculer
+                # redonnait les mêmes courbes (audit A6-06).
+                _spec_reused = bool(isinstance(_vars, dict)
+                                    and (_vars.get("_meta") or {}).get("reused"))
                 # Projection SEIR par défaut (365 j, 300 tirages) calculée et mise en cache ICI :
                 # l'onglet Modèle l'affiche sans simuler sous les yeux de l'utilisateur.
                 try:
-                    from .seir import _precompute_seir_projection  # lazy: seir is loaded after this module
-                    _precompute_seir_projection(scenario_id)
+                    from .seir import _default_seir_projection  # lazy: seir is loaded after this module
+                    _default_seir_projection(scenario_id, refresh=not _spec_reused)
                 except Exception as _e_seir:
                     logger.warning(f"Précalcul SEIR {scenario_id}: {_e_seir}")
-                update_step("variables", "done")
+                update_step("variables", "done", reused=_spec_reused)
             except Exception as _e_var:
                 logger.warning(f"Génération variables pipeline {scenario_id}: {_e_var}")
                 update_step("variables", "error", error=str(_e_var))
 
         # ── Actions recommandées (carte du tableau de bord) : générées ICI, dans la
         # langue de l'interface - elles l'étaient à la première ouverture de la carte.
-        try:
-            update_step("actions", "running")
-            from .actions import _generate_recommended_actions  # lazy: actions is loaded after this module
-            _generate_recommended_actions(scenario_id, lang=lang or "fr")
-            update_step("actions", "done")
-        except Exception as _e_act:
-            logger.warning(f"Actions recommandées pipeline {scenario_id}: {_e_act}")
-            update_step("actions", "error", error=str(_e_act))
+        if _enrich_waits:
+            update_step("actions", "skipped", reason=_WAIT_REASON)
+        else:
+            try:
+                update_step("actions", "running")
+                from .actions import _generate_recommended_actions  # lazy: actions is loaded after this module
+                _generate_recommended_actions(scenario_id, lang=lang or "fr")
+                update_step("actions", "done")
+            except Exception as _e_act:
+                logger.warning(f"Actions recommandées pipeline {scenario_id}: {_e_act}")
+                update_step("actions", "error", error=str(_e_act))
 
         # ── Fin du pipeline ───────────────────────────────────────────────────
         # L'ordre compte (audit A1-19) : le compte final, l'état EN BASE, les compteurs de
@@ -4419,8 +4504,17 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 """), {"sid": scenario_id}).scalar() or 0)
         except Exception as _e:
             logger.warning(f"Pipeline {scenario_id}: compte final non lu: {_e}")
-        # Persister pipeline_status = done et mettre à jour article_count (source de vérité = DB)
-        _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count)
+        # Persister pipeline_status = done et mettre à jour article_count (source de vérité = DB),
+        # avec l'empreinte de ce passage : un épinglage qui ne change rien ne relance pas
+        # un pipeline identique (audit A4-22).
+        try:
+            from .scenarios import pipeline_run_sha
+            _done_sha = pipeline_run_sha(scenario_id, query, lang)
+        except Exception as _e_sha:                           # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Pipeline {scenario_id}: empreinte du passage non calculée: {_e_sha}")
+            _done_sha = None
+        _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count,
+                              done_sha=_done_sha)
         # ── Vérification finale : liste = en-tête = PRISMA = étape sémantique ──
         # Pendant le pipeline ces lectures divergent (copie stockée, chiffres figés à
         # la recherche, base en direct) ; à la fin elles doivent coïncider. Exposé dans

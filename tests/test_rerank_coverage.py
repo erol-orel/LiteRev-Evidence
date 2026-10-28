@@ -57,11 +57,17 @@ def test_the_batch_size_is_small_enough_for_one_request():
 
 def test_the_pipeline_no_longer_hides_the_cross_encoder_behind_the_callback_guard():
     """La cause des 8 scénarios à zéro : le garde était vrai seulement sur /populate."""
-    src = open("api/pipeline.py", encoding="utf-8").read()
-    i = src.index("_post_done_bg")
-    before = src[max(0, i - 1200):i]
+    import inspect
+
+    from api import pipeline as P
+    # Le travail d'après-recherche vit dans `_post_search_background` ; le populate le lance
+    # sans condition sur le chemin (pipeline ou /populate).
+    populate = inspect.getsource(P._run_user_scenario_populate)
+    i = populate.index("_post_search_background")
+    before = populate[max(0, i - 1200):i]
     assert "if _pipeline_callback is None:" not in before, (
         "le garde qui rendait le cross-encoder inatteignable est revenu")
+    assert "_run_cross_encoder_rerank(" in inspect.getsource(P._post_search_background)
 
 
 # ─── Contre une vraie base, avec un Cohere simulé ────────────────────────────
