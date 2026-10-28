@@ -348,7 +348,9 @@ def test_a_truncated_stop_word_is_a_prefix_from_4_letters_and_named_below(corpus
 def test_health_reports_the_engine(corpus):
     from fastapi.testclient import TestClient
     lex.refresh_once()
-    body = TestClient(main.app).get("/health").json()
+    # The counters and the DDL failures are served with the key; the public body carries
+    # the engine, its readiness and the choice only.
+    body = TestClient(main.app).get("/health", headers={"X-API-Key": "test-write-key"}).json()
     ls = body["lexical_search"]
     assert ls["engine"] == "fts" and ls["ready"] is True and ls["missing"] == 0
     assert ls["choice"] == "auto" and ls["ddl_failures"] == []

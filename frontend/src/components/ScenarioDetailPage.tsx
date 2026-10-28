@@ -11,6 +11,7 @@ import { formatEpiInterval, formatEpiNumber } from "../lib/epiFormat";
 import { levelBadge, levelText } from "../lib/gradeLevels";
 import { useI18n } from "../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../theme/ThemeProvider";
+import { buildBriefHtml } from "../lib/briefPdf";
 import {
   ArrowLeft, Brain,
   ChevronDown, ChevronUp, Database, ExternalLink, FileText,
@@ -5977,26 +5978,11 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
       .finally(() => setLoading(false));
   }, [scenarioId, picoScope]);
 
-  const exportCsv = () => {
-    if (!data) return;
-    const headers = ['ID',t("scenarioDetail.pico.csvTitle"),t("scenarioDetail.pico.csvYear"),t("scenarioDetail.pico.csvJournal"),t("scenarioDetail.pico.csvStudyType"),t("scenarioDetail.pico.csvConfidence"),t("scenarioDetail.pico.csvPopulation"),t("scenarioDetail.pico.csvIntervention"),t("scenarioDetail.pico.csvComparator"),t("scenarioDetail.pico.csvOutcome"),t("scenarioDetail.pico.csvNotes")];
-    const rows = data.articles.filter(a => a.has_pico).map(a => [
-      a.id, `"${(a.title||'').replace(/"/g,'""')}"`, a.year||'',
-      `"${(a.journal||'').replace(/"/g,'""')}"`,
-      a.study_design||'', a.pico_confidence!=null?Math.round(a.pico_confidence*100)+'%':'',
-      `"${(a.P||'').replace(/"/g,'""')}"`,
-      `"${(a.I||'').replace(/"/g,'""')}"`,
-      `"${(a.C||'').replace(/"/g,'""')}"`,
-      `"${(a.O||'').replace(/"/g,'""')}"`,
-      `"${(a.pico_notes||'').replace(/"/g,'""')}"`,
-    ]);
-    const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-    const blob = new Blob([csv], {type:'text/csv;charset=utf-8'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = `pico_${scenarioId}.csv`; a.click();
-    URL.revokeObjectURL(url);
-  };
+  // The PICO table leaves through the server's export (six formats, the PICO columns and
+  // the study design included, formula-leading cells guarded): the CSV this page built
+  // itself had no such guard (audit A8-34).
+  const exportPico = (format: RelevantExportFormat) =>
+    exportArticleIds(scenarioId, (data?.articles ?? []).filter(a => a.has_pico).map(a => a.id), format, { label: "pico" });
 
   if (loading) return <LoadingSpinner text={t("scenarioDetail.pico.loadingData")} />;
   if (error || !data) return <ErrorBox message={error ?? t("scenarioDetail.common.errorPico")} />;
@@ -6094,11 +6080,7 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
           <option value="design">{t("scenarioDetail.pico.sortByDesign")}</option>
         </select>
         {data.with_pico > 0 && (
-          <button onClick={exportCsv}
-            className="flex items-center gap-1.5 rounded-xl border border-brand-500/30 bg-brand-500/10 px-3 py-1.5 text-[10px] text-brand-300 hover:bg-brand-500/20 transition"
-          >
-            <Download size={10}/>{t("scenarioDetail.pico.exportCsv")}
-          </button>
+          <SubsetExportMenu title={t("scenarioDetail.pico.exportCsv")} run={exportPico} />
         )}
       </div>
       {/* Table */}
@@ -8945,137 +8927,14 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
   };
 
   // ── PDF export ───────────────────────────────────────────────────────────────
+  // The document is built in `lib/briefPdf.ts`, every value escaped: the title, the
+  // labels and the brief's prose are data (database, model), and the document opens on
+  // this page's origin (audit A8-08).
   const handleExport = async () => {
     if (!briefData) return;
     setExporting(true);
     try {
-      const llm = llmData;
-      const b = briefData;
-      const dups_pdf = b.corpus_stats.duplicates ?? 0;
-      // `total` renvoyé par le backend EXCLUT déjà les doublons (COUNT FILTER
-      // is_duplicate IS NOT TRUE) - on l'affiche tel quel. Soustraire `dups` ici
-      // dédupliquait une SECONDE fois → chiffre plus bas que la carte scénario.
-      const uniqueTotal_pdf = b.corpus_stats.total;
-      // Le PDF reflète exactement les mêmes chiffres que le panneau Evidences à
-      // l'écran : stats clés ET distributions portent sur le SOUS-ENSEMBLE
-      // PERTINENT (≥ seuil sémantique), pas le corpus complet.
-      const relevant_pdf = b.corpus_stats.relevant ?? uniqueTotal_pdf;
-      const rTotal_pdf = relevant_pdf || 1;
-      const thr_pdf = b.corpus_stats.threshold ?? DEFAULT_SIMILARITY_THRESHOLD;
-      const picoRel_pdf = b.corpus_stats.relevant_with_pico ?? b.corpus_stats.with_pico ?? 0;
-      const ftRel_pdf = b.corpus_stats.relevant_with_fulltext ?? b.corpus_stats.with_fulltext ?? 0;
-      const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
-<title>${t("scenarioDetail.evidences.pdf.docTitlePrefix")} ${detail.title}</title>
-<style>
-  body{font-family:Georgia,serif;max-width:820px;margin:40px auto;color:#1a1a1a;line-height:1.65;font-size:13px}
-  h1{color:#0A3621;border-bottom:3px solid #E3AC3B;padding-bottom:8px;font-size:1.6em}
-  h2{color:#0A3621;margin-top:32px;font-size:1.05em;text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid #d0e8d8;padding-bottom:4px}
-  h3{color:#2d7a52;font-size:.95em;margin-top:16px}
-  .meta{color:#666;font-size:.82em;margin-bottom:24px}
-  .stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0}
-  .stat{background:#f0f7f3;border:1px solid #aed4bc;border-radius:8px;padding:10px;text-align:center}
-  .stat-val{font-size:1.6em;font-weight:700;color:#0A3621}
-  .stat-sub{font-size:.7em;color:#888;font-family:monospace}
-  .stat-label{font-size:.7em;color:#4d7461;margin-top:3px}
-  .dist-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:12px 0}
-  .dist-box{background:#f9fafb;border:1px solid #e0e8e3;border-radius:8px;padding:12px}
-  .dist-title{font-size:.72em;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#666;margin-bottom:8px}
-  .bar-row{display:flex;align-items:center;gap:6px;margin-bottom:4px;font-size:.75em}
-  .bar-label{width:110px;color:#555;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .bar-track{flex:1;background:#e0e8e3;border-radius:4px;height:6px}
-  .bar-fill-green{background:#2d7a52;border-radius:4px;height:6px}
-  .bar-fill-blue{background:#3b82f6;border-radius:4px;height:6px}
-  .bar-fill-gold{background:#d97706;border-radius:4px;height:6px}
-  .bar-count{width:28px;text-align:right;color:#888;font-family:monospace}
-  .article-card{border:1px solid #e0e8e3;border-radius:10px;padding:14px;margin-bottom:14px;page-break-inside:avoid}
-  .article-num{font-size:.75em;font-family:monospace;color:#2d7a52;font-weight:700}
-  .article-title{font-weight:700;color:#0A3621;font-size:.95em;margin:4px 0}
-  .article-meta{font-size:.75em;color:#666;margin-bottom:8px}
-  .badge{display:inline-block;background:#d6eade;color:#0A3621;border-radius:4px;padding:1px 5px;font-size:.72em;font-weight:600;margin-right:4px}
-  .badge-status-included{background:#d6eade;color:#0A3621}
-  .badge-status-pending{background:#f3f4f6;color:#555}
-  .badge-status-excluded{background:#fee2e2;color:#991b1b}
-  .badge-sim{background:#fef3c7;color:#92400e}
-  .pico-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}
-  .pico-cell{background:#f9fafb;border:1px solid #e0e8e3;border-radius:6px;padding:8px}
-  .pico-label{font-size:.65em;font-weight:700;text-transform:uppercase;color:#888;margin-bottom:3px}
-  .pico-val{font-size:.78em;color:#333;line-height:1.4}
-  .doi-link{font-size:.75em;color:#2d7a52;text-decoration:none}
-  .section-divider{border:none;border-top:2px solid #e3ac3b;margin:28px 0}
-  .llm-box{background:#f0f7f3;border:1px solid #aed4bc;border-radius:10px;padding:16px;margin-bottom:16px}
-  .llm-label{font-size:.72em;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#2d7a52;margin-bottom:6px}
-  .llm-text{font-size:.85em;color:#1a1a1a;line-height:1.6}
-  .llm-gold{background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:14px;margin-bottom:14px}
-  .llm-gold-label{font-size:.72em;font-weight:700;text-transform:uppercase;color:#92400e;margin-bottom:6px}
-  ul.llm-list{margin:0;padding-left:18px}
-  ul.llm-list li{font-size:.85em;color:#1a1a1a;line-height:1.6;margin-bottom:4px}
-  .pico-summary-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
-  .pico-summary-cell{background:#f9fafb;border:1px solid #e0e8e3;border-radius:6px;padding:10px}
-  .ref-card{border:1px solid #e0e8e3;border-radius:6px;padding:8px 10px;margin-bottom:6px}
-  .ref-title{font-size:.82em;font-weight:600;color:#0A3621}
-  .ref-meta{font-size:.73em;color:#666}
-  .ref-contrib{font-size:.73em;color:#555;font-style:italic}
-  footer{margin-top:40px;padding-top:14px;border-top:1px solid #e0e8e3;font-size:.72em;color:#999;text-align:center}
-  .level-badge-forte{background:#d6eade;color:#0A3621;border-radius:6px;padding:3px 10px;font-weight:700;font-size:.85em;display:inline-block}
-  .level-badge-mod{background:#fef3c7;color:#92400e;border-radius:6px;padding:3px 10px;font-weight:700;font-size:.85em;display:inline-block}
-  .level-badge-faible{background:#f3f4f6;color:#555;border-radius:6px;padding:3px 10px;font-weight:700;font-size:.85em;display:inline-block}
-  .grade-badge{background:#0A3621;color:#E3AC3B;border-radius:6px;padding:3px 10px;font-weight:700;font-size:.85em;display:inline-block;margin-left:6px}
-  @media print{.no-print{display:none}}
-</style></head><body>
-<h1>${t("scenarioDetail.evidences.pdf.heading")}</h1>
-<div class="meta">
-  <strong>${detail.title}</strong> · LiteRev Evidence<br>
-  ${t("scenarioDetail.evidences.pdf.subheadingGeneratedOn")} ${new Date().toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US",{year:'numeric',month:'long',day:'numeric'})}
-  ${llm?._meta ? ` · ${llm._meta.articles_used} ${t("scenarioDetail.evidences.pdf.subheadingArticles")} ${llm._meta.threshold?.toFixed(2)}` : ''}
-</div>
-
-<h2>${t("scenarioDetail.evidences.pdf.corpusStats")}</h2>
-<div class="stat-grid">
-  <div class="stat"><div class="stat-val">${uniqueTotal_pdf}</div><div class="stat-sub">${dups_pdf>0?`${t("scenarioDetail.evidences.pdf.statDuplicatesPrefix")} ${dups_pdf} ${t("scenarioDetail.evidences.pdf.statDuplicatesSuffix")}`:t("scenarioDetail.evidences.pdf.statUnique")}</div><div class="stat-label">${t("scenarioDetail.evidences.pdf.articlesCorpus")}</div></div>
-  <div class="stat"><div class="stat-val" style="color:#2d7a52">${relevant_pdf}</div><div class="stat-sub">${t("scenarioDetail.evidences.pdf.thresholdPrefix")} ${thr_pdf.toFixed(2)} · ${Math.round(relevant_pdf/(uniqueTotal_pdf||1)*100)}% ${t("scenarioDetail.evidences.pdf.ofCorpus")}</div><div class="stat-label">${t("scenarioDetail.evidences.pdf.relevantUsed")}</div></div>
-  <div class="stat"><div class="stat-val" style="color:#d97706">${picoRel_pdf}</div><div class="stat-sub">${Math.round(picoRel_pdf/rTotal_pdf*100)}% ${t("scenarioDetail.evidences.pdf.ofRelevant")}</div><div class="stat-label">${t("scenarioDetail.evidences.pdf.picoExtracted")}</div></div>
-  <div class="stat"><div class="stat-val" style="color:#3b82f6">${ftRel_pdf}</div><div class="stat-sub">${Math.round(ftRel_pdf/rTotal_pdf*100)}% ${t("scenarioDetail.evidences.pdf.ofRelevant")}</div><div class="stat-label">${t("scenarioDetail.evidences.pdf.fulltext")}</div></div>
-</div>
-${(b.corpus_stats.included||b.corpus_stats.excluded||(b.corpus_stats.pending??0)) ? `<p class="meta">${t("scenarioDetail.evidences.pdf.screeningPrefix")} <strong>${b.corpus_stats.included}</strong> ${t("scenarioDetail.evidences.pdf.screeningIncluded")} · <strong>${b.corpus_stats.excluded}</strong> ${t("scenarioDetail.evidences.pdf.screeningExcluded")} · <strong>${b.corpus_stats.pending ?? Math.max(0, uniqueTotal_pdf - b.corpus_stats.included - b.corpus_stats.excluded)}</strong> ${t("scenarioDetail.evidences.pdf.screeningPending")}</p>` : ''}
-${b.corpus_stats.year_min && b.corpus_stats.year_max ? `<p class="meta">${t("scenarioDetail.evidences.pdf.coveragePrefix")} <strong>${b.corpus_stats.year_min} – ${b.corpus_stats.year_max}</strong>${b.corpus_stats.avg_citations != null ? ` · ${t("scenarioDetail.evidences.pdf.avgCitations")} <strong>${b.corpus_stats.avg_citations.toFixed(1)}</strong>${b.corpus_stats.citations_known != null ? ` ${t("scenarioDetail.evidences.citationsOver").replace("{n}", String(b.corpus_stats.citations_known))}` : ''}` : ''}</p>` : ''}
-
-<div class="dist-grid">
-  <div class="dist-box">
-    <div class="dist-title">${t("scenarioDetail.evidences.pdf.studyTypes")}</div>
-    ${(()=>{const top=b.study_design_distribution;const rem=relevant_pdf-top.reduce((s,d)=>s+d.count,0);const rows=rem>0?[...top,{design:t("scenarioDetail.evidences.pdf.other"),count:rem}]:top;return rows.map(d=>`<div class="bar-row"><span class="bar-label">${(lang==="en"&&d.design_en)||d.design}</span><div class="bar-track"><div class="bar-fill-green" style="width:${Math.round(d.count/rTotal_pdf*100)}%"></div></div><span class="bar-count">${d.count}</span></div>`).join('');})()}
-  </div>
-  <div class="dist-box">
-    <div class="dist-title">${t("scenarioDetail.evidences.pdf.sources")}</div>
-    ${(()=>{const top=(b.source_distribution??[]);const rem=relevant_pdf-top.reduce((s,d)=>s+d.count,0);const rows=rem>0?[...top,{source:t("scenarioDetail.evidences.pdf.other"),count:rem}]:top;return rows.map(d=>`<div class="bar-row"><span class="bar-label">${d.source}</span><div class="bar-track"><div class="bar-fill-blue" style="width:${Math.round(d.count/rTotal_pdf*100)}%"></div></div><span class="bar-count">${d.count}</span></div>`).join('');})()}
-  </div>
-  <div class="dist-box">
-    <div class="dist-title">${t("scenarioDetail.evidences.pdf.evidenceLevels")}</div>
-    ${(b.evidence_level_distribution??[]).map(d=>`<div class="bar-row"><span class="bar-label">${(lang==="en"&&d.level_en)||d.level}</span><div class="bar-track"><div class="bar-fill-gold" style="width:${Math.round(d.count/rTotal_pdf*100)}%"></div></div><span class="bar-count">${d.count}</span></div>`).join('')}
-  </div>
-</div>
-
-${llm && (llm.executive_summary || (llm.key_findings?.length ?? 0) > 0) ? `
-<hr class="section-divider">
-<h2>${t("scenarioDetail.evidences.pdf.narrativeBrief")}</h2>
-${llm._meta ? `<p class="meta">${llm._meta.articles_used} ${t("scenarioDetail.evidences.pdf.articlesAnalyzed")} ${llm._meta.threshold?.toFixed(2)} · ${llm._meta.human_validated} ${t("scenarioDetail.evidences.pdf.humanValidated")} · ${llm._meta.year_range}</p>` : ''}
-${(llm.evidence_level||llm.grade_recommendation) ? `<p>${llm.evidence_level?`<span class="level-badge-${/fort|strong|élev|elev|high/.test(llm.evidence_level.toLowerCase())?'forte':/mod/.test(llm.evidence_level.toLowerCase())?'mod':'faible'}">${t("scenarioDetail.evidences.pdf.level")} ${llm.evidence_level}</span>`:''} ${llm.grade_recommendation?`<span class="grade-badge">${t("scenarioDetail.evidences.pdf.grade")} ${llm.grade_recommendation}</span>`:''}</p>` : ''}
-${llm.executive_summary ? `<div class="llm-box"><div class="llm-label">${t("scenarioDetail.evidences.pdf.executiveSummary")}</div><div class="llm-text">${llm.executive_summary}</div></div>` : ''}
-${llm.clinical_context ? `<h3>${t("scenarioDetail.evidences.pdf.clinicalContext")}</h3><p class="llm-text">${llm.clinical_context}</p>` : ''}
-${(llm.key_findings?.length??0)>0 ? `<h3>${t("scenarioDetail.evidences.pdf.keyFindings")}</h3><ul class="llm-list">${llm.key_findings!.map(f=>`<li>${f}</li>`).join('')}</ul>` : ''}
-${llm.evidence_synthesis ? `<h3>${t("scenarioDetail.evidences.pdf.evidenceSynthesis")}</h3><p class="llm-text">${llm.evidence_synthesis}</p>` : ''}
-${(llm.population_summary||llm.intervention_summary||llm.outcome_summary) ? `<div class="pico-summary-grid">${llm.population_summary?`<div class="pico-summary-cell"><div class="pico-label">${t("scenarioDetail.evidences.pdf.population")}</div><div class="llm-text">${llm.population_summary}</div></div>`:''} ${llm.intervention_summary?`<div class="pico-summary-cell"><div class="pico-label">${t("scenarioDetail.evidences.pdf.intervention")}</div><div class="llm-text">${llm.intervention_summary}</div></div>`:''} ${llm.outcome_summary?`<div class="pico-summary-cell"><div class="pico-label">${t("scenarioDetail.evidences.pdf.outcome")}</div><div class="llm-text">${llm.outcome_summary}</div></div>`:''}</div>` : ''}
-${(llm.recommended_actions?.length??0)>0 ? `<div class="llm-gold"><div class="llm-gold-label">${t("scenarioDetail.evidences.pdf.recommendedActions")}</div><ul class="llm-list">${llm.recommended_actions!.map(a=>`<li>${a}</li>`).join('')}</ul></div>` : ''}
-${llm.clinical_implications ? `<h3>${t("scenarioDetail.evidences.pdf.clinicalImplications")}</h3><p class="llm-text">${llm.clinical_implications}</p>` : ''}
-${(llm.implementation_recommendations?.length??0)>0 ? `<h3>${t("scenarioDetail.evidences.pdf.implementationRecommendations")}</h3><ul class="llm-list">${llm.implementation_recommendations!.map(r=>`<li>${r}</li>`).join('')}</ul>` : ''}
-${((llm.limitations?.length??0)>0||(llm.research_gaps?.length??0)>0) ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:12px">${(llm.limitations?.length??0)>0?`<div><h3>${t("scenarioDetail.evidences.pdf.limitations")}</h3><ul class="llm-list">${llm.limitations!.map(l=>`<li>${l}</li>`).join('')}</ul></div>`:''} ${(llm.research_gaps?.length??0)>0?`<div><h3>${t("scenarioDetail.evidences.pdf.researchGaps")}</h3><ul class="llm-list">${llm.research_gaps!.map(g=>`<li>${g}</li>`).join('')}</ul></div>`:''}</div>` : ''}
-${llm.future_research ? `<h3>${t("scenarioDetail.evidences.pdf.futureResearch")}</h3><p class="llm-text">${llm.future_research}</p>` : ''}
-
-` : ''}
-
-<footer>
-  LiteRev Evidence · ${new Date().getFullYear()} · ${t("scenarioDetail.evidences.pdf.footer")}
-</footer>
-</body></html>`;
+      const html = buildBriefHtml({ detail, brief: briefData, llm: llmData, t, lang });
       const blob = new Blob([html], {type:'text/html;charset=utf-8'});
       const url = URL.createObjectURL(blob);
       const win = window.open(url, '_blank');

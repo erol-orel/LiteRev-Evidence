@@ -380,7 +380,7 @@ def pubmed_esearch_by_years(esearch, render, *, total: int, cap: int,
     def _result(term: str, retstart: int, retmax: int) -> dict:
         res = esearch(term, retstart, retmax) or {}
         if res.get("ERROR"):
-            raise RuntimeError(f"esearch: {str(res['ERROR'])[:200]}")
+            raise RuntimeError(f"esearch: {redact_keys(res['ERROR'])[:200]}")
         return res
 
     def _needs_split(c: int) -> bool:
@@ -492,7 +492,7 @@ def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
         logger.warning(f"_live_fetch_pubmed error: {_e}")
         # Un échec APRÈS l'esearch laisse un vrai total et aucune notice : c'est un
         # fetch partiel, à dire comme tel. Avant l'esearch, il n'y a rien du tout.
-        raise PartialSourceFetch(results, total, str(_e)[:200]) from _e
+        raise PartialSourceFetch(results, total, redact_keys(_e)[:200]) from _e
     # L'esummary peut RÉUSSIR et rendre moins de notices qu'on lui a demandé d'identifiants
     # (sous charge, eutils renvoie `{"result": {"uids": []}}`). Rien ne lève alors, et une
     # recherche dont l'esearch avait trouvé 306 enregistrements s'affichait « aucun
@@ -557,7 +557,10 @@ def _live_fetch_openalex(query: str, max_results: int) -> list[dict]:
             })
     except Exception as _e:
         logger.warning(f"_live_fetch_openalex error: {_e}")
-        raise SourceFetchError(str(_e)[:200]) from _e
+        # Caviarder AVANT de couper : la clé est le premier paramètre de l'URL que requests
+        # cite, et une coupe à 200 caractères la gardait entière en perdant ce qui suivait
+        # (audit A2-02). Même ordre dans les trois fetchers suivants et la fédération.
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
     return results
 
 
@@ -586,7 +589,7 @@ def _live_fetch_crossref(query: str, max_results: int) -> list[dict]:
             })
     except Exception as _e:
         logger.warning(f"_live_fetch_crossref error: {_e}")
-        raise SourceFetchError(str(_e)[:200]) from _e
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
     return results
 
 
@@ -617,7 +620,7 @@ def _live_fetch_europepmc(query: str, max_results: int) -> list[dict]:
             })
     except Exception as _e:
         logger.warning(f"_live_fetch_europepmc error: {_e}")
-        raise SourceFetchError(str(_e)[:200]) from _e
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
     return results
 
 
@@ -648,7 +651,7 @@ def _live_fetch_preprints(query: str, max_results: int) -> list[dict]:
             })
     except Exception as _e:
         logger.warning(f"_live_fetch_preprints error: {_e}")
-        raise SourceFetchError(str(_e)[:200]) from _e
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
     return results
 
 
@@ -780,7 +783,7 @@ def _federated_live_search(
                     source_status[name] = {
                         "status": "partial", "count": raw_counts[name],
                         "fetched": len(_pe.items), "latency_ms": _ms,
-                        "error": _pe.reason,
+                        "error": redact_keys(_pe.reason)[:200],
                     }
                     sources_queried.append(name)
                 except Exception as _fe:
@@ -790,7 +793,7 @@ def _federated_live_search(
                     logger.warning(f"federated source {name} error: {_fe}")
                     source_status[name] = {
                         "status": "error", "count": 0, "latency_ms": _ms,
-                        "error": str(_fe)[:200],
+                        "error": redact_keys(_fe)[:200],
                     }
         except concurrent.futures.TimeoutError:
             logger.warning("federated search: certaines sources ont dépassé le délai")
@@ -1149,9 +1152,15 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
                     count = count_fn(r.json())
                 except Exception:
                     count = None
+            # Le corps du fournisseur n'est pas relayé : NCBI y répète la clé du serveur,
+            # et un corps est un texte tiers sans borne (audit A2-08). Le statut HTTP dit
+            # l'essentiel (429 : quota ; 400 : syntaxe refusée ; 403 : clé refusée) ; le
+            # corps se lit en appelant le fournisseur soi-même.
+            reason = str(getattr(r, "reason", "") or "").strip()
             return {"source": name, "ok": r.status_code == 200, "http": r.status_code,
                     "latency_ms": ms, "count": count,
-                    "error": None if r.status_code == 200 else redact_keys(r.text or "")[:200]}
+                    "error": None if r.status_code == 200 else
+                    f"HTTP {r.status_code}" + (f" {reason}" if reason else "") + " from the provider"}
         except Exception as e:
             return {"source": name, "ok": False, "http": None,
                     "latency_ms": round((_t.time() - t0) * 1000), "count": None,

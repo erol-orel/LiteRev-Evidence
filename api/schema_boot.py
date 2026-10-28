@@ -14,7 +14,15 @@ from sqlalchemy import text, bindparam
 import lexical_search as _lex
 import llm_usage as _llm_usage
 
-from .core import _is_openai_quota_error, _openai_in_cooldown, _trip_openai_cooldown, app, engine, logger
+from .core import (
+    _is_openai_quota_error,
+    _openai_in_cooldown,
+    _trip_openai_cooldown,
+    app,
+    engine,
+    install_log_redaction,
+    logger,
+)
 from .documents import _embed_chunks_resilient
 from llm_usage import model_for as _model
 
@@ -504,6 +512,9 @@ def startup_event() -> None:
     from .scenarios import _pipeline_jobs_lock, _user_scenario_pipeline_jobs  # lazy: scenarios is loaded after this module
     from .pipeline import _run_user_scenario_full_pipeline  # lazy: pipeline is loaded after this module
     from .model_training import _seed_demo_scenarios  # lazy: model_training is loaded after this module
+    # Les handlers du serveur (uvicorn) sont tous posés à cet instant : le caviardage des
+    # clés les couvre, traces comprises, et non plus le seul logger de l'API.
+    install_log_redaction()
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
     logger.info("Database connection OK")

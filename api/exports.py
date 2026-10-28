@@ -129,12 +129,29 @@ def export_rows(articles: list[dict], include_abstract: bool = True) -> list[dic
     return rows
 
 
+#: Ce qu'un tableur lit comme une formule en tête de cellule : `=`, `+`, `-`, `@`, ou une
+#: tabulation ou un retour chariot devant l'un d'eux. Un titre ou un champ PICO est un
+#: texte importé (sources publiques, modèle) : celui qui commençait ainsi s'exécutait à
+#: l'ouverture du fichier (audit A8-34). La cellule garde son texte, précédé d'une
+#: apostrophe, la convention des tableurs pour « ceci est du texte ».
+_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _formula_safe(value: Any) -> Any:
+    """`value` telle qu'une cellule CSV peut la porter sans devenir une formule : une
+    chaîne qui commence par un caractère de `_FORMULA_LEAD` reçoit une apostrophe devant ;
+    les nombres et le reste passent inchangés."""
+    if isinstance(value, str) and value.startswith(_FORMULA_LEAD):
+        return "'" + value
+    return value
+
+
 def to_csv(rows: list[dict]) -> str:
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=list(EXPORT_COLUMNS), extrasaction="ignore", lineterminator="\r\n")
     w.writeheader()
     for r in rows:
-        w.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in EXPORT_COLUMNS})
+        w.writerow({k: ("" if r.get(k) is None else _formula_safe(r.get(k))) for k in EXPORT_COLUMNS})
     return "﻿" + buf.getvalue()          # BOM: Excel opens UTF-8 accents correctly
 
 
@@ -331,6 +348,11 @@ def to_xlsx(rows: list[dict], sheet_title: str = "Relevant articles",
     ws.append(list(EXPORT_COLUMNS))
     for r in rows:
         ws.append([_xlsx_safe(r.get(k)) for k in EXPORT_COLUMNS])
+        # openpyxl enregistre une chaîne qui commence par « = » comme une FORMULE : la
+        # cellule reste du texte, affiché tel quel et jamais évalué (audit A8-34).
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                cell.data_type = "s"
     widths = {"title": 60, "authors": 40, "journal": 28, "abstract": 80, "url": 36, "doi": 24,
               "pico_population": 30, "pico_intervention": 30, "pico_comparator": 24, "pico_outcome": 30}
     for i, col in enumerate(EXPORT_COLUMNS, 1):

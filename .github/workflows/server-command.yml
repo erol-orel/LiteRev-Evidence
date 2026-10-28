@@ -12,13 +12,15 @@ on:
         required: true
         type: choice
         default: diagnose
+        # Le journal de ce workflow est PUBLIC (dépôt public) : aucune option n'affiche le
+        # journal du service ni un fichier de log du serveur (adresses des clients, texte
+        # des erreurs). Les anciennes options `logs` et `pipeline-status` le faisaient ;
+        # le journal se lit sur le serveur, par SSH (docs/ops-runbook.md).
         options:
-          - diagnose            # bash diagnose_502.sh
+          - diagnose            # bash diagnose_502.sh, en mode public (état et comptes, sans journal)
           - migrate             # alembic upgrade head
           - restart             # systemctl restart literev-api + health
-          - logs                # 100 dernières lignes du service
           - deploy              # bash deploy.sh (déploiement complet)
-          - pipeline-status     # état du pipeline fulltext + stats DB
           - set-s2-key          # écrit SEMANTIC_SCHOLAR_API_KEY s'il est visible ici (normalement installé par deploy.yml)
           - custom              # commande libre (champ custom_command)
       custom_command:
@@ -53,12 +55,12 @@ jobs:
           CUSTOM_CMD: ${{ inputs.custom_command }}
         run: |
           case "${{ inputs.command }}" in
-            diagnose) echo 'cmd=bash /opt/literev-api/diagnose_502.sh' >> "$GITHUB_OUTPUT" ;;
+            # LITEREV_DIAG_PUBLIC=1 : le script n'affiche ni le journal du service ni les
+            # lignes de commande des processus, cette sortie étant publique.
+            diagnose) echo 'cmd=LITEREV_DIAG_PUBLIC=1 bash /opt/literev-api/diagnose_502.sh' >> "$GITHUB_OUTPUT" ;;
             migrate)  echo 'cmd=cd /opt/literev-api && python3 -m alembic upgrade head' >> "$GITHUB_OUTPUT" ;;
             restart)  echo 'cmd=systemctl restart literev-api && sleep 3 && curl -fsS http://localhost:8000/health' >> "$GITHUB_OUTPUT" ;;
-            logs)     echo 'cmd=journalctl -u literev-api --no-pager -n 100' >> "$GITHUB_OUTPUT" ;;
             deploy)   echo 'cmd=cd /opt/literev-api && bash deploy.sh' >> "$GITHUB_OUTPUT" ;;
-            pipeline-status) echo "cmd=ps aux | grep -E 'fetch_fulltext|embed_corpus' | grep -v grep; echo '---reprocess log (last 20 lines)---'; tail -20 /tmp/fulltext_reprocess.log 2>/dev/null || echo 'not started'; echo '---new docs log (last 5 lines)---'; tail -5 /tmp/fulltext_new.log 2>/dev/null || echo 'not started'; echo '---embed log (last 5 lines)---'; tail -5 /tmp/embed_after_fulltext.log 2>/dev/null || echo 'not started'" >> "$GITHUB_OUTPUT" ;;
             # La clé Semantic Scholar arrive par STDIN depuis le secret du dépôt (comme la
             # clé NCBI), jamais dans la commande ni dans les journaux : la commande ne
             # manipule que le NOM de la variable, la valeur est développée sur le serveur.

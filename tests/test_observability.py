@@ -24,7 +24,8 @@ def test_health_reports_process_stats():
     if not _engine_ok():
         pytest.skip("main.engine cannot reach the database")
     from fastapi.testclient import TestClient
-    body = TestClient(main.app).get("/health").json()
+    # The process block is served with the key: it describes the server's insides.
+    body = TestClient(main.app).get("/health", headers={"X-API-Key": "test-write-key"}).json()
     proc = body["process"]
     assert proc["uptime_s"] >= 0
     assert proc["rss_mb"] > 0 and proc["rss_peak_mb"] >= proc["rss_mb"]

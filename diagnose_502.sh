@@ -6,21 +6,41 @@
 # Pas de `set -e` : un diagnostic doit continuer même quand une commande
 # échoue (c'est précisément le cas qu'on diagnostique - API down, port
 # fermé, grep sans correspondance qui renvoie un code non nul).
+#
+# LITEREV_DIAG_PUBLIC=1 : la sortie part dans un journal GitHub Actions PUBLIC (workflow
+# « Server command », dépôt public). Le journal du service (adresses des clients, texte des
+# erreurs) et les lignes de commande des processus n'y sont pas affichés : seuls l'état de
+# l'unité et des comptes. Par SSH, sans la variable, le script affiche tout.
+PUBLIC="${LITEREV_DIAG_PUBLIC:-}"
 echo "═══════════════════════════════════════════════════════"
 echo "  DIAGNOSTIC 502 - LiteRev API"
 echo "═══════════════════════════════════════════════════════"
 
 echo ""
 echo "1. État du service literev-api :"
-systemctl status literev-api --no-pager -l 2>&1 | tail -30
+if [ -n "$PUBLIC" ]; then
+  systemctl show literev-api --no-pager -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp 2>&1
+else
+  systemctl status literev-api --no-pager -l 2>&1 | tail -30
+fi
 
 echo ""
 echo "2. Dernières lignes de log du service :"
-journalctl -u literev-api --no-pager -n 50 2>&1
+if [ -n "$PUBLIC" ]; then
+  n_err=$(journalctl -u literev-api --no-pager -p err --since "10 min ago" 2>/dev/null | grep -c . || true)
+  echo "  (non affichées : sortie publique ; lignes de niveau erreur des 10 dernières minutes : ${n_err:-0})"
+else
+  journalctl -u literev-api --no-pager -n 50 2>&1
+fi
 
 echo ""
 echo "3. Processus Python actifs :"
-ps aux | grep -E "python|uvicorn|gunicorn" | grep -v grep || echo "  (aucun processus python/uvicorn/gunicorn - l'API est probablement arrêtée)"
+if [ -n "$PUBLIC" ]; then
+  n_proc=$(pgrep -fc "python|uvicorn|gunicorn" 2>/dev/null || true)
+  echo "  ${n_proc:-0} processus python/uvicorn/gunicorn"
+else
+  ps aux | grep -E "python|uvicorn|gunicorn" | grep -v grep || echo "  (aucun processus python/uvicorn/gunicorn - l'API est probablement arrêtée)"
+fi
 
 echo ""
 echo "4. Ports en écoute :"

@@ -769,8 +769,9 @@ def test_health_exposes_a_degraded_schema():
         cl = TestClient(main.app)
         # /health opens a connection, so with no database it RAISES rather than
         # returning a body - this file also runs in the conftest's no-database mode.
+        key = {"X-API-Key": "test-write-key"}       # the DDL text is served with the key
         try:
-            body = cl.get("/health").json()
+            body = cl.get("/health", headers=key).json()
         except Exception:
             pytest.skip("no reachable database")
         if body.get("database") != "ok":
@@ -778,7 +779,7 @@ def test_health_exposes_a_degraded_schema():
         assert body["schema"]["ok"] is True
 
         main._SCHEMA_DDL_FAILURES.append("_ensure_x: ALTER TABLE nope ADD COLUMN y int")
-        degraded = cl.get("/health").json()
+        degraded = cl.get("/health", headers=key).json()
         assert degraded["schema"]["ok"] is False
         assert degraded["schema"]["ddl_failures"] == 1
         assert degraded["schema"]["details"]

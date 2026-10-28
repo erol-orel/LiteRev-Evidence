@@ -74,7 +74,8 @@ graph TD
 - **OpenAI** - embeddings and chat. The names are not written here because they are
   not written in the code either: `llm_usage._MODEL_ROLES` maps four JOBS (`bulk`,
   `write`, `chat`, `embedding`) to models, overridable per job by environment
-  variable, and `/health → models` says what a deployment resolves them to. The same
+  variable, and `/health → models` (asked with the write key) says what a deployment
+  resolves them to. The same
   module translates each request into the shape the named model accepts, since the
   gpt-5 generation refuses the `max_tokens` and the free `temperature` that the gpt-4
   generation required; `POST /llm-selftest` (write key) proves the resolved models

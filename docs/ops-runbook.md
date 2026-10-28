@@ -136,6 +136,11 @@ curl -fsS -X POST http://localhost:8000/search -H 'Content-Type: application/jso
 journalctl -u literev-api -n 50 --no-pager        # recent service logs
 ```
 
+The journal is read HERE, over SSH. No GitHub workflow prints it: their logs are public
+(the `logs` and `pipeline-status` options of the manual server command are gone, and its
+`diagnose` runs in a public mode that prints states and counts). Every line the API
+writes, tracebacks included, passes `redact_keys` first (section 10).
+
 ---
 
 ## 7. Monitoring & alerting
@@ -168,7 +173,8 @@ required for the app to run - they're guardrails.
   ```bash
   journalctl -u literev-api --since "-1h" | grep "slow request"
   ```
-- `/health` carries a `process` block: `rss_mb`, `rss_peak_mb`, `threads`,
+- `/health`, asked with the write key (`-H "X-API-Key: $KEY"`; anonymously it serves the
+  pulse only), carries a `process` block: `rss_mb`, `rss_peak_mb`, `threads`,
   `uptime_s` and the DB pool line. A short `uptime_s` right after a "Failed to
   fetch" means the API restarted (deploy or crash); a `rss_peak_mb` close to the
   machine's RAM means the process is being killed for memory.
@@ -414,6 +420,14 @@ GitHub holds the keys that reach the server through a workflow:
 Checking a key without seeing it: `GET /sources/health` (`config.*_api_key`: true or
 false), or on the server `sudo python3 scripts/env_audit.py --live`. A workflow log shows
 a secret it can read as `***`, and an empty one as blank.
+
+Every line the API logs, and every traceback, passes `redact_keys` before it is written
+(`install_log_redaction` in `api/core.py`, on every handler, uvicorn's included): the
+values of the four source keys, of the write key and of the OpenAI and Cohere keys, any
+`api_key=` URL parameter and any `api-key` JSON field come out as `<redacted>`. The live
+panel and the PRISMA card store a source's failure reason after the same redaction, cut to
+200 characters AFTER it, and `GET /sources/health` reports a provider's HTTP status, never
+its body (NCBI repeats the key in the body of a 429).
 
 ## 11. The official NUTS list (regions of the whole of Europe)
 
