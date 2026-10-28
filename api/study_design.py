@@ -463,6 +463,14 @@ def _like(column: str, keywords) -> str:
     return " OR ".join(f"{column} LIKE {_sql_literal('%' + k + '%')}" for k in keywords)
 
 
+def synthesis_design_sql(column: str = "d") -> str:
+    """VRAI quand le devis brut `column` (en minuscules) se lit comme une SYNTHÈSE, par la
+    règle même de `classify`. Sert à retrouver les articles dont le palier de qualité a
+    changé quand il est passé par le niveau GRADE (audit A5-14). Pur."""
+    any_of = next(a for key, a, _n in _RULES if key == "synthesis")
+    return f"({_like(column, any_of)})"
+
+
 def design_case(column: str = "d") -> str:
     """CASE mapping a lowercased raw design to its French vocabulary label."""
     unknown = _sql_literal(STUDY_TYPES["not_stated"]["fr"])

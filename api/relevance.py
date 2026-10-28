@@ -106,6 +106,15 @@ def _scorable_text_sql(doc: str = "ld") -> str:
     return f"length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30"
 
 
+def semantic_scorable_sql(doc: str = "ld") -> str:
+    """Cet article peut-il porter un score de similarité ? Assez de texte (titre et résumé,
+    au moins 30 caractères) pour un chunk `title_abstract`, la règle même du scoring
+    (`_scorable_text_sql`). Le panneau de complétude la lit : il comptait comme un score
+    manquant une notice de dix caractères qu'aucun passage ne peut noter, et la ligne ne
+    pouvait jamais être prête sur un vrai corpus (audit A3-15). Pur."""
+    return _scorable_text_sql(doc)
+
+
 def rerank_scorable_sql(doc: str = "ld") -> str:
     """Cet article peut-il porter un score de cross-encoder ?
 

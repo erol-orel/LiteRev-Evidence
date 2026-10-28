@@ -16,7 +16,7 @@ from sqlalchemy import text
 
 from .core import app, engine, logger, require_api_key
 from .gesica import _get_scenario_name
-from .scenario_store import _get_scenario_threshold, relevant_gate_tail_sql
+from .scenario_store import _get_scenario_threshold, relevance_order_sql, relevant_gate_tail_sql
 
 # ─── ALERTES EMAIL ────────────────────────────────────────────────────────────
 
@@ -289,7 +289,8 @@ def _new_relevant_rows(conn, scenario_id: str, since, threshold: float) -> list[
         WHERE d.is_duplicate IS NOT TRUE
           AND {_IS_NEW}
           {_relevant_gate()}
-        ORDER BY COALESCE(a.rerank_score, a.similarity_score, 0) DESC NULLS LAST, d.id
+        -- L'ordre de pertinence de l'application, et non un quatrième écrit ici (A5-15).
+        ORDER BY {relevance_order_sql('d', 'a', ':thr')}
     """), {"sid": scenario_id, "since": since, "thr": float(threshold)}).mappings().all()]
 
 

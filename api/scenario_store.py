@@ -196,6 +196,24 @@ def has_abstract_sql(doc: str = "d") -> str:
     return f"({doc}.abstract IS NOT NULL AND length(TRIM({doc}.abstract)) >= {ABSTRACT_MIN_CHARS})"
 
 
+#: Les types de morceau qui portent un TEXTE INTÉGRAL : ce que l'ingestion du texte écrit
+#: (`fulltext_section`) et ce que les anciens chemins écrivaient (`full_text`).
+FULLTEXT_CHUNK_TYPES = ("fulltext_section", "full_text")
+
+
+def has_fulltext_chunk_sql(doc: str = "d") -> str:
+    """« On DÉTIENT le texte intégral de `doc` » : un morceau de texte intégral rangé en base.
+
+    Jamais le drapeau `has_fulltext`, que l'enrichissement pose dès qu'Unpaywall rend un
+    lien, sans un mot de texte derrière. La question s'écrivait de trois façons (le
+    drapeau, un seul type de morceau, les deux types), dans le digest, le panneau de
+    complétude, l'enrichissement, les compteurs, le portrait et l'extraction, et leurs
+    chiffres ne s'accordaient pas (audit A5-11). VRAI ou FAUX, jamais NULL. Pur."""
+    types = ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
+    return (f"EXISTS (SELECT 1 FROM document_chunk _ftc WHERE _ftc.document_id = {doc}.id"
+            f" AND _ftc.chunk_type IN ({types}))")
+
+
 def screening_status_sql(doc: str = "d", link: str = "ars") -> str:
     """Le statut de screening d'un article DANS CETTE REVUE.
 
@@ -529,8 +547,7 @@ def scenario_counts_sql() -> str:
     connexion, testable hors base. Paramètres liés : `sid`, et `thr` (seuil forcé,
     NULL → le seuil en vigueur du scénario, cf. scenario_threshold_sql)."""
     status = screening_status_sql("d", "ars")
-    fulltext = ("EXISTS (SELECT 1 FROM document_chunk c"
-                " WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section')")
+    fulltext = has_fulltext_chunk_sql("d")
     chunkless = "NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id)"
     in_range = "d.year BETWEEN 1800 AND EXTRACT(YEAR FROM CURRENT_DATE)::int"
     # Les notices sans résumé forment leur propre case : ni au-dessus, ni en dessous du
