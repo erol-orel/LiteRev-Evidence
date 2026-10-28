@@ -288,6 +288,10 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         {status.job?.paused && !status.running && (
           <p className="text-[10px] text-amber-300/80">{T("pausedProvider").replace("{reason}", status.job.paused)}</p>
         )}
+        {/* A restart cut the run: its start is recorded, its end never was, no job runs. */}
+        {status.interrupted && !status.running && (
+          <p className="text-[10px] text-amber-300/80">{T("interrupted")}</p>
+        )}
         {status.n_given_up > 0 && (
           <p className="text-[10px] text-white/40">
             {T("givenUp").replace("{n}", String(status.n_given_up))}

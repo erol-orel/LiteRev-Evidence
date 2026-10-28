@@ -71,11 +71,11 @@ def test_the_wait_budget_reads_the_environment_and_keeps_its_default(monkeypatch
 
 
 @pytest.mark.parametrize("module, name", [("api.scenarios", "_launch_full_pipeline"),
-                                          ("api.schema_boot", "startup_event")])
+                                          ("api.schema_boot", "_relaunch_orphans")])
 def test_every_seeded_step_list_carries_the_extraction(module, name):
-    """Three places seed the step map (the launcher, the restart after a deploy, the
-    documented list). A step missing from one of them shows as a blank row in the
-    interface while it runs."""
+    """Three places seed the step map (the launcher, the restart after a deploy, which
+    `_relaunch_orphans` does at startup, the documented list). A step missing from one of
+    them shows as a blank row in the interface while it runs."""
     import importlib
 
     mod = importlib.import_module(module)

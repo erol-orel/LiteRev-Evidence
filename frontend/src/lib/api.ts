@@ -1865,6 +1865,11 @@ export interface ExtractionStatus {
   /** `transient`: failures that cost no attempt (an outage); `skipped`: not tried once the run paused;
    *  `paused`: why the run stopped early (the provider looked down), or null. */
   job: { total: number; done: number; failed: number; transient?: number; skipped?: number; paused?: string | null } | null;
+  /** A run whose start is recorded and whose end never was, with no job in memory: an API
+   *  restart cut it. */
+  interrupted?: boolean;
+  started_at?: string | null;
+  finished_at?: string | null;
   version: number;
 }
 
