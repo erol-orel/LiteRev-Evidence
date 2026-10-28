@@ -71,6 +71,8 @@ from .search import (
     source_record_keys,
     _strip_field_tags,
     _tokenize_boolean,
+    _url_source_fits_whole,
+    _url_source_parts,
     _widen_boolean_for_or_facets,
 )
 from .sources import (
@@ -1727,10 +1729,11 @@ def _run_user_scenario_populate(
         # 60 opérateurs du scénario T2.4 exposition/transmission (400), quand ceux de 23 à 47
         # passaient. Ses morceaux sont donc bornés en longueur ET en opérateurs, et un booléen
         # qui tient dans l'URL mais dépasse OPENALEX_MAX_OPERATORS est découpé lui aussi.
-        if _bool_is_real and _clean_bool and (
-                not _send_bool or _count_operators(_clean_bool) > OPENALEX_MAX_OPERATORS):
-            _oa_parts = _split_boolean(_portable_bool, URL_QUERY_MAX_ENCODED, measure=_url_encoded_len,
-                                       max_operators=OPENALEX_MAX_OPERATORS, max_parts=OPENALEX_SPLIT_MAX_PARTS)
+        # Les bornes (URL, opérateurs, nombre de morceaux) sont celles que le plan lit
+        # aussi (`_url_source_limits`, audit A2-13) : la recherche et le panneau ne peuvent
+        # plus se contredire sur ce qu'OpenAlex reçoit.
+        if _bool_is_real and _clean_bool and not _url_source_fits_whole("openalex", _clean_bool):
+            _oa_parts = _url_source_parts("openalex", _portable_bool)
             if _oa_parts:
                 _openalex_parts[:] = _oa_parts
                 _split_queries["openalex"] = list(_oa_parts)

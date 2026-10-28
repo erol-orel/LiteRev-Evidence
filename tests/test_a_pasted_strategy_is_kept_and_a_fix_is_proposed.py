@@ -267,9 +267,11 @@ def test_the_check_reads_the_parentheses_as_the_search_does():
 
 def test_a_strategy_is_cached_under_its_exact_text_and_a_long_one_under_its_digest():
     assert S._strategy_cache_key("a AND b", True) != S._strategy_cache_key("A AND B", True)
-    assert S._strategy_cache_key("flu  Forecasting", False) == "flu forecasting"
+    # The key carries the prompt version, like the scoring question's (audit A2-17).
+    v = S._STRATEGY_PROMPT_VERSION
+    assert S._strategy_cache_key("flu  Forecasting", False) == f"n{v}:flu forecasting"
     long_key = S._strategy_cache_key(_long_strategy(6000), True)
-    assert long_key.startswith("b:sha256:") and len(long_key) < 100
+    assert long_key.startswith(f"b{v}:sha256:") and len(long_key) < 100
 
 
 def test_a_scenario_never_stores_a_pending_proposal(db_conn):
