@@ -10,18 +10,20 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from fastapi import Depends, HTTPException
 from sqlalchemy import text
 
-from .core import (_env_int, _is_openai_quota_error, _trip_openai_cooldown, app, engine, logger,
-                   require_api_key)
+from .core import (OPENAI_SHORT_COOLDOWN_S, _env_int, _is_openai_quota_error, _openai_in_cooldown,
+                   _trip_openai_cooldown, app, engine, logger, require_api_key)
 from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_update_params
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
 from .scenario_store import (SCOPES, _get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_sql, scenario_scope_sql)
+from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import model_for as _model
 
 
@@ -50,6 +52,256 @@ def pico_extractable_sql(doc: str = "d") -> str:
     return (f"COALESCE({doc}.abstract IS NOT NULL"
             f" AND LENGTH({doc}.abstract) > {PICO_MIN_ABSTRACT_CHARS}"
             f" AND COALESCE({doc}.pico_attempts, 0) < {PICO_MAX_ATTEMPTS}, FALSE)")
+
+
+def pico_todo_sql(doc: str = "ld") -> str:
+    """Les articles qu'un lot PICO PREND : sans PICO, ou d'un PICO de faible confiance, et
+    encore extractibles (`pico_extractable_sql`). LA règle, lue par le lot, par l'étape du
+    pipeline, par le panneau de complétude et par le statut global : chacun avait ses
+    littéraux, et le panneau annonçait un « à faire » que le lot ne prenait pas (audit
+    A5-10). VRAI ou FAUX, jamais NULL."""
+    return (f"(({doc}.pico_json IS NULL OR ({doc}.pico_json->>'pico_confidence')::float < 0.5)"
+            f" AND {pico_extractable_sql(doc)})")
+
+
+# ── Les métadonnées : la même règle, le même prompt, un compteur d'essais ────
+#: Essais après lesquels un article n'est plus redemandé de métadonnées. La passe n'avait pas
+#: de compteur : un échec déterministe (réponse illisible, coupée) était repayé à chaque
+#: passage, pour toujours (audit A5-02, A1-07). Une panne de l'API n'est comptée à personne.
+METADATA_MAX_ATTEMPTS = 3
+
+
+def metadata_extractable_sql(doc: str = "ld") -> str:
+    """Cet article peut-il encore recevoir des métadonnées ? Un titre à lire, et des essais
+    qui restent. MÊME prédicat pour le lot, l'étape du pipeline et le panneau. VRAI ou FAUX,
+    jamais NULL."""
+    return (f"COALESCE(LENGTH(TRIM(COALESCE({doc}.title, ''))) > 0"
+            f" AND COALESCE({doc}.metadata_attempts, 0) < {METADATA_MAX_ATTEMPTS}, FALSE)")
+
+
+def metadata_todo_sql(doc: str = "ld") -> str:
+    """Les articles qu'un lot de métadonnées PREND : sans métadonnées, et encore extractibles."""
+    return (f"(({doc}.metadata_json IS NULL OR {doc}.metadata_json = '{{}}'::jsonb)"
+            f" AND {metadata_extractable_sql(doc)})")
+
+
+_METADATA_SYSTEM_PROMPT = (
+    "You are a biomedical librarian. Extract metadata from this article and return ONLY valid JSON:\n"
+    '{"study_type":"RCT|Cohort|Case-control|Cross-sectional|Systematic review|Meta-analysis|Case report|Editorial|Other",'
+    '"sample_size":null,"country":"ISO2 or null","setting":"hospital|prehospital|community|other|null",'
+    '"primary_outcome":"brief description or null","funding":"public|industry|mixed|not reported",'
+    '"bias_risk":"low|moderate|high|unclear","metadata_confidence":0.0-1.0}\n'
+    "Return ONLY the JSON. Every field except \"primary_outcome\" is an identifier: keep it in "
+    "English, exactly from the lists above. Do not use the em dash character."
+)
+
+
+def metadata_system_prompt(lang: Optional[str] = None) -> str:
+    """UN prompt de métadonnées pour le lot et pour l'étape du pipeline, qui avaient chacun
+    le leur, déjà divergents (audit A1-07). Les champs sont des valeurs d'énumération que le
+    code compare et regroupe : ils restent en anglais ; seule `primary_outcome`, de la prose
+    affichée, suit la langue de l'interface quand elle est donnée."""
+    if lang:
+        return (_METADATA_SYSTEM_PROMPT + _llm_lang_directive(lang)
+                + " That language applies to \"primary_outcome\" only.")
+    return _METADATA_SYSTEM_PROMPT
+
+
+def _charge_metadata_attempt(article_id: int, spend_all: bool = False) -> None:
+    """Une tentative de plus ; `spend_all` les dépense toutes d'un coup (réponse coupée même
+    redemandée plus courte : elle ne tiendra jamais). Jamais bloquant."""
+    charge = (f"GREATEST(COALESCE(metadata_attempts, 0) + 1, {METADATA_MAX_ATTEMPTS})" if spend_all
+              else "COALESCE(metadata_attempts, 0) + 1")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f"UPDATE literature_document SET metadata_attempts = {charge} WHERE id = :id"),
+                         {"id": article_id})
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"metadata attempts {article_id}: {e}")
+
+
+def metadata_one(row, client, system_prompt: str, label: str = "metadata",
+                 watch: Optional[ProviderWatch] = None) -> str:
+    """Un article : ses métadonnées écrites (et le score de qualité qu'elles permettent), ou
+    sa tentative comptée. LE rédacteur du lot et de l'étape du pipeline.
+
+    Rend `done` ; `failed` (réponse inutilisable : la tentative est comptée, et toutes d'un
+    coup quand la réponse est coupée même redemandée plus courte) ; `transient` (panne,
+    quota, appel refusé, configuration : rien n'est compté) ; `skipped` (`watch` a arrêté la
+    passe)."""
+    aid = int(row["id"])
+    if watch is not None and watch.stopped():
+        return "skipped"
+
+    def _ask(messages):
+        return client.chat.completions.create(
+            model=_model("bulk"),
+            messages=messages,
+            temperature=0.1,
+            max_tokens=300,
+            response_format={"type": "json_object"},
+        )
+
+    try:
+        # Coupée au plafond, la réponse est redemandée une fois, plus courte, au lieu de
+        # remonter en erreur d'analyse JSON que seul le journal voyait.
+        metadata = json.loads(json_completion(
+            _ask, [{"role": "system", "content": system_prompt},
+                   {"role": "user", "content": f"Title: {row['title']}\n\nAbstract: {(row['abstract'] or '')[:2000]}"}],
+            f"{label} {aid}"))
+        if not isinstance(metadata, dict):
+            raise ValueError("the metadata answer is not a JSON object")
+        metadata["metadata_confidence"] = float(metadata.get("metadata_confidence", 0.5) or 0.5)
+    except Exception as e:                                   # noqa: BLE001 - un article n'arrête pas la passe
+        if is_transient_llm_error(e):
+            if _is_openai_quota_error(e):
+                _trip_openai_cooldown()
+            if watch is not None:
+                watch.failure(e)
+            logger.warning(f"{label} {aid}: {type(e).__name__}: {str(e)[:160]} (transient: no attempt charged)")
+            return "transient"
+        if watch is not None:
+            watch.success()                                  # le fournisseur a répondu
+        logger.warning(f"{label} {aid}: {type(e).__name__}: {str(e)[:160]}")
+        _charge_metadata_attempt(aid, spend_all=isinstance(e, LLMTruncated))
+        return "failed"
+    if watch is not None:
+        watch.success()
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(METADATA_UPDATE_SQL), _metadata_update_params(aid, metadata, row))
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"{label} {aid} write: {e}")
+        return "failed"
+    return "done"
+
+
+# ── Le PICO : un rédacteur, une réservation ──────────────────────────────────
+#: Les exécuteurs PICO parallèles d'une passe. Le lot et l'étape du pipeline traitaient les
+#: articles un par un (une pause de 50 ms entre deux) quand le worker de fond en traite cinq.
+PICO_WORKERS = 4
+#: Les articles qu'un exécuteur de CE processus est en train de traiter : le lot, l'étape du
+#: pipeline et le worker de fond tournent côte à côte et pouvaient payer deux fois le même
+#: article (audit A1-08).
+_pico_claim_lock = threading.Lock()
+_pico_in_flight: set[int] = set()
+
+
+def claim_pico_rows(rows) -> list:
+    """Les lignes qu'aucun autre exécuteur de ce processus ne traite, réservées ; une ligne
+    déjà réservée est laissée à qui la tient. À rendre par `release_pico_rows`."""
+    out = []
+    with _pico_claim_lock:
+        for r in rows:
+            aid = int(r["id"])
+            if aid not in _pico_in_flight:
+                _pico_in_flight.add(aid)
+                out.append(r)
+    return out
+
+
+def release_pico_rows(rows) -> None:
+    with _pico_claim_lock:
+        for r in rows:
+            _pico_in_flight.discard(int(r["id"]))
+
+
+def _charge_pico_attempt(article_id: int, has_fulltext: bool) -> None:
+    """Une tentative de plus (réponse inutilisable, déterministe à température 0) ; jamais
+    bloquant. `pico_fulltext_attempted` avec, quand le texte intégral a été lu."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE literature_document
+                SET pico_attempts = COALESCE(pico_attempts, 0) + 1,
+                    pico_fulltext_attempted = CASE WHEN :hf THEN TRUE ELSE pico_fulltext_attempted END
+                WHERE id = :id
+            """), {"hf": bool(has_fulltext), "id": article_id})
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"pico attempts {article_id}: {e}")
+
+
+def pico_one(row, client, lang_directive: str = "", label: str = "PICO",
+             watch: Optional[ProviderWatch] = None) -> str:
+    """Un article : son PICO écrit, ou sa tentative comptée. LE rédacteur unique du worker de
+    fond, de l'étape du pipeline et du lot, qui en avaient trois copies (audit A1-08, A5-10).
+
+    Rend `done` ; `failed` (réponse inutilisable : la tentative est comptée, elle se
+    répéterait) ; `transient` (panne, quota, appel refusé, configuration : rien n'est compté,
+    et une pause est posée pour que les appels déjà soumis la lisent au lieu d'essuyer le
+    même refus les uns après les autres, audit A4-03) ; `skipped` (une pause est en cours,
+    ou `watch` a arrêté la passe). La pause est lue ICI, avant chaque appel : le worker la
+    lisait une fois pour cinquante articles."""
+    aid = int(row["id"])
+    if _openai_in_cooldown() or (watch is not None and watch.stopped()):
+        return "skipped"
+    has_fulltext = bool(row.get("has_fulltext")) if hasattr(row, "get") else False
+    try:
+        with engine.connect() as conn:
+            chunks = pico_fulltext_chunks(conn, aid)
+        pico, _source = extract_pico(client, row.get("title") or "", row.get("abstract") or "",
+                                     chunks, lang_directive=lang_directive, label=f"{label} {aid}")
+    except PicoUnreadable as bad:
+        if watch is not None:
+            watch.success()                                  # le fournisseur a répondu
+        logger.warning(f"{label} {aid}: {bad}")
+        _charge_pico_attempt(aid, has_fulltext)
+        return "failed"
+    except Exception as e:                                   # noqa: BLE001 - un article n'arrête pas la passe
+        if is_transient_llm_error(e):
+            if _is_openai_quota_error(e):
+                _trip_openai_cooldown()
+            else:
+                _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S, reason=f"{type(e).__name__}: {str(e)[:120]}")
+            if watch is not None:
+                watch.failure(e)
+            logger.warning(f"{label} {aid}: {type(e).__name__}: {str(e)[:160]} (transient: no attempt charged)")
+            return "transient"
+        if watch is not None:
+            watch.success()
+        logger.warning(f"{label} {aid}: {type(e).__name__}: {str(e)[:160]}")
+        _charge_pico_attempt(aid, has_fulltext)
+        return "failed"
+    if watch is not None:
+        watch.success()
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE literature_document
+                SET pico_json = CAST(:pico AS jsonb), pico_extracted_at = :ts,
+                    pico_fulltext_attempted = CASE WHEN :hf THEN TRUE ELSE pico_fulltext_attempted END,
+                    pico_attempts = COALESCE(pico_attempts, 0) + 1
+                WHERE id = :id
+            """), {"pico": json.dumps(pico), "ts": datetime.now(timezone.utc),
+                   "hf": has_fulltext, "id": aid})
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"{label} {aid} write: {e}")
+        return "failed"
+    return "done"
+
+
+def run_pico_rows(rows, client, lang_directive: str = "", label: str = "PICO",
+                  watch: Optional[ProviderWatch] = None, workers: int = PICO_WORKERS,
+                  progress: Optional[Callable[[int, int], None]] = None) -> dict[str, int]:
+    """Les articles d'une passe, réservés puis traités en parallèle par `pico_one`. Rend le
+    compte par issue : `done`, `failed`, `transient`, `skipped`, et `busy` (réservés par un
+    autre exécuteur de ce processus, laissés à lui)."""
+    counts = {"done": 0, "failed": 0, "transient": 0, "skipped": 0, "busy": 0}
+    mine = claim_pico_rows(rows)
+    counts["busy"] = len(rows) - len(mine)
+    if not mine:
+        return counts
+    seen = 0
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+            for outcome in ex.map(lambda r: pico_one(r, client, lang_directive, label, watch), mine):
+                counts[outcome] = counts.get(outcome, 0) + 1
+                seen += 1
+                if progress:
+                    progress(seen, len(mine))
+    finally:
+        release_pico_rows(mine)
+    return counts
 
 
 def _scope(scope: Optional[str]) -> str:
@@ -96,97 +348,54 @@ def extract_pico_batch(
     if not openai_key:
         raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
 
-    # Récupérer les articles sans PICO
+    # Les articles que le lot prend : LA règle (`pico_todo_sql`), celle du panneau.
     with engine.connect() as conn:
         if scenario_id:
             rows = conn.execute(text(f"""
-                SELECT ld.id, ld.title, ld.abstract
+                SELECT ld.id, ld.title, ld.abstract, ld.has_fulltext
                 FROM literature_document ld
                 JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
                 WHERE ld.project_context = 'literev'
                   AND ({scenario_scope_sql(scope)})
-                  AND (ld.pico_json IS NULL OR (ld.pico_json->>'pico_confidence')::float < 0.5)
-                  AND {pico_extractable_sql('ld')}
+                  AND {pico_todo_sql('ld')}
                 ORDER BY ld.id
                 LIMIT :lim
             """), {"sid": scenario_id, "lim": limit}).mappings().fetchall()
         else:
             rows = conn.execute(text(f"""
-                SELECT id, title, abstract
-                FROM literature_document
-                WHERE project_context = 'literev'
-                  AND (pico_json IS NULL OR (pico_json->>'pico_confidence')::float < 0.5)
-                  AND {pico_extractable_sql('literature_document')}
-                ORDER BY id
+                SELECT ld.id, ld.title, ld.abstract, ld.has_fulltext
+                FROM literature_document ld
+                WHERE ld.project_context = 'literev'
+                  AND {pico_todo_sql('ld')}
+                ORDER BY ld.id
                 LIMIT :lim
             """), {"lim": limit}).mappings().fetchall()
 
-    extracted = 0
-    skipped = 0
-    errors = 0
-
+    # Le lot s'arrête quand le fournisseur ne répond plus (panne, quota, configuration) au
+    # lieu d'échouer sur chaque article qui reste (audit A5-04), et ne lance rien quand
+    # aucun appel ne peut être fait.
+    watch = ProviderWatch(cooldown=_openai_in_cooldown)
+    if watch.preflight("pico batch"):
+        return {"extracted": 0, "skipped": len(rows), "errors": 0, "transient": 0,
+                "paused": watch.reason, "message": f"aucun appel : {watch.reason}"}
     try:
         from llm_usage import MeteredOpenAI as _OAI
-        from datetime import datetime, timezone
-        _client = _OAI(api_key=openai_key, timeout=90.0)
-
-        for row in _tracked(rows, progress):
-            article_id = row["id"]
-            title = row["title"] or ""
-            abstract = row["abstract"] or ""
-            if not abstract or len(abstract) < 50:
-                skipped += 1
-                continue
-            # Le prompt, le texte lu (résumé + méthodes et résultats du texte intégral) et
-            # la normalisation sont ceux de tous les rédacteurs PICO (api/pico_map).
-            try:
-                with engine.connect() as conn:
-                    chunks = pico_fulltext_chunks(conn, article_id)
-                pico, _source = extract_pico(_client, title, abstract, chunks,
-                                             label=f"PICO batch {article_id}")
-            except PicoUnreadable as e:
-                # Une RÉPONSE inutilisable → on COMPTE la tentative (borne le token-bleed :
-                # une sortie déterministe malformée ne sera pas ré-extraite à l'infini).
-                logger.warning(f"PICO batch parse error article {article_id}: {e}")
-                try:
-                    with engine.begin() as conn:
-                        conn.execute(text(
-                            "UPDATE literature_document SET pico_attempts = COALESCE(pico_attempts, 0) + 1 WHERE id = :aid"
-                        ), {"aid": article_id})
-                except Exception:
-                    pass
-                errors += 1
-                continue
-            except Exception as e:
-                # Appel en échec (quota/réseau) : TRANSITOIRE → on ne compte PAS de
-                # tentative (réessai quand l'API est saine).
-                logger.warning(f"PICO batch API error article {article_id}: {e}")
-                errors += 1
-                continue
-            try:
-                with engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE literature_document
-                        SET pico_json = CAST(:pico AS jsonb), pico_extracted_at = :ts,
-                            pico_attempts = COALESCE(pico_attempts, 0) + 1
-                        WHERE id = :article_id
-                    """), {
-                        "pico": json.dumps(pico),
-                        "ts": datetime.now(timezone.utc),
-                        "article_id": article_id,
-                    })
-                extracted += 1
-            except Exception as e:
-                logger.warning(f"PICO batch write error article {article_id}: {e}")
-                errors += 1
+        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pico_batch")
+        counts = run_pico_rows(rows, _client, label="PICO batch", watch=watch, progress=progress)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}")
 
+    extracted = counts["done"]
+    skipped = counts["skipped"] + counts["busy"]
+    errors = counts["failed"] + counts["transient"]
     return {
         "extracted": extracted,
         "skipped": skipped,
         "errors": errors,
-        "message": f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs",
+        "transient": counts["transient"],
+        "paused": watch.reason,
+        "message": f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
+                   + (f" ; passe arrêtée : {watch.reason}" if watch.reason else ""),
     }
 
 
@@ -210,7 +419,8 @@ def extract_metadata_batch(
         raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
 
     # Ce que la ligne sait déjà entre dans le score : année, citations, accès ouvert, et
-    # le devis ou l'effectif qu'une extraction précédente aurait laissés.
+    # le devis ou l'effectif qu'une extraction précédente aurait laissés. Les articles pris :
+    # LA règle (`metadata_todo_sql`), celle du panneau et de l'étape du pipeline.
     with engine.connect() as conn:
         if scenario_id:
             rows = conn.execute(text(f"""
@@ -220,69 +430,48 @@ def extract_metadata_batch(
                 JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
                 WHERE ld.project_context = 'literev'
                   AND ({scenario_scope_sql(scope)})
-                  AND (ld.metadata_json IS NULL OR ld.metadata_json = '{{}}'::jsonb)
+                  AND {metadata_todo_sql('ld')}
                 ORDER BY ld.id
                 LIMIT :lim
             """), {"sid": scenario_id, "lim": limit}).mappings().fetchall()
         else:
-            rows = conn.execute(text("""
-                SELECT id, title, abstract, source, year, citation_count,
-                       open_access, study_design, sample_size
-                FROM literature_document
-                WHERE project_context = 'literev'
-                  AND (metadata_json IS NULL OR metadata_json = '{}'::jsonb)
-                  AND abstract IS NOT NULL AND length(abstract) > 30
-                ORDER BY id
+            rows = conn.execute(text(f"""
+                SELECT ld.id, ld.title, ld.abstract, ld.source, ld.year, ld.citation_count,
+                       ld.open_access, ld.study_design, ld.sample_size
+                FROM literature_document ld
+                WHERE ld.project_context = 'literev'
+                  AND {metadata_todo_sql('ld')}
+                  AND ld.abstract IS NOT NULL AND length(ld.abstract) > 30
+                ORDER BY ld.id
                 LIMIT :lim
             """), {"lim": limit}).mappings().fetchall()
 
     extracted = 0
     skipped = 0
     errors = 0
+    transient = 0
 
-    system_prompt = (
-        "You are a biomedical librarian. Extract metadata from this article and return ONLY valid JSON:\n"
-        '{"study_type":"RCT|Cohort|Case-control|Cross-sectional|Systematic review|Meta-analysis|Case report|Editorial|Other",'
-        '"sample_size":null,"country":"ISO2 or null","setting":"hospital|prehospital|community|other|null",'
-        '"primary_outcome":"brief description or null","funding":"public|industry|mixed|not reported",'
-        '"bias_risk":"low|moderate|high|unclear","metadata_confidence":0.0-1.0}\n'
-        "Do not use the em dash character. Return ONLY the JSON."
-    )
-
+    # Le lot s'arrête quand le fournisseur ne répond plus, au lieu d'échouer sur chaque
+    # article qui reste (audit A5-04), et ne lance rien quand aucun appel ne peut être fait.
+    watch = ProviderWatch(cooldown=_openai_in_cooldown)
+    if watch.preflight("metadata batch"):
+        return {"extracted": 0, "skipped": len(rows), "errors": 0, "transient": 0,
+                "paused": watch.reason, "message": f"aucun appel : {watch.reason}"}
+    system_prompt = metadata_system_prompt()
     try:
         from llm_usage import MeteredOpenAI as _OAI
-        _client = _OAI(api_key=openai_key, timeout=90.0)
+        _client = _OAI(api_key=openai_key, timeout=90.0, purpose="metadata_batch")
 
         for row in _tracked(rows, progress):
-            article_id = row["id"]
-            title = row["title"] or ""
-            abstract = row["abstract"] or ""
-            if not title:
-                skipped += 1
-                continue
-            try:
-                def _ask(messages):
-                    return _client.chat.completions.create(
-                        model=_model("bulk"),
-                        messages=messages,
-                        temperature=0.1,
-                        max_tokens=300,
-                        response_format={"type": "json_object"},
-                    )
-
-                # Une réponse coupée au plafond est redemandée une fois, plus courte, au
-                # lieu de remonter en erreur d'analyse JSON que seul le journal voyait.
-                metadata = json.loads(json_completion(
-                    _ask, [{"role": "system", "content": system_prompt},
-                           {"role": "user", "content": f"Title: {title}\n\nAbstract: {abstract[:2000]}"}],
-                    f"metadata batch {article_id}"))
-                metadata["metadata_confidence"] = float(metadata.get("metadata_confidence", 0.5))
-                with engine.begin() as conn:
-                    conn.execute(text(METADATA_UPDATE_SQL),
-                                 _metadata_update_params(article_id, metadata, row))
+            outcome = metadata_one(row, _client, system_prompt, label="metadata batch", watch=watch)
+            if outcome == "done":
                 extracted += 1
-            except Exception as e:
-                logger.warning(f"Metadata batch error article {article_id}: {e}")
+            elif outcome == "skipped":
+                skipped += 1
+            elif outcome == "transient":
+                transient += 1
+                errors += 1
+            else:
                 errors += 1
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}")
@@ -291,7 +480,10 @@ def extract_metadata_batch(
         "extracted": extracted,
         "skipped": skipped,
         "errors": errors,
-        "message": f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs",
+        "transient": transient,
+        "paused": watch.reason,
+        "message": f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
+                   + (f" ; passe arrêtée : {watch.reason}" if watch.reason else ""),
     }
 
 
@@ -359,10 +551,10 @@ def _scope_counts_sql() -> str:
     # bloqué, ce qui n'est ni un succès ni une dépense à venir.
     _weak_pico = "(ld.pico_json->>'pico_confidence')::float < 0.5"
     done_pico = f"ld.pico_json IS NOT NULL AND NOT ({_weak_pico})"
-    todo_pico = (f"(ld.pico_json IS NULL OR {_weak_pico})"
-                 " AND COALESCE(ld.pico_attempts, 0) < 3")
+    # « À faire » est ce que le lot PREND : la même règle que la sienne (audit A5-10, A5-02).
+    todo_pico = pico_todo_sql("ld")
     done_meta = "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb"
-    todo_meta = "ld.metadata_json IS NULL OR ld.metadata_json = '{}'::jsonb"
+    todo_meta = metadata_todo_sql("ld")
     # « Fait » pour le texte intégral veut dire qu'on DÉTIENT le texte : un morceau de
     # texte intégral en base, la même question que pose scenario_counts_sql. Le drapeau
     # `has_fulltext` répondait « un lien d'accès ouvert existe », si bien que ce panneau
@@ -424,22 +616,19 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                 "by_scope": by_scope,
             }
         else:
-            row = conn.execute(text("""
+            row = conn.execute(text(f"""
                 SELECT
                     COUNT(*) as total,
-                    COUNT(*) FILTER (WHERE pico_json IS NOT NULL
-                        AND NOT ((pico_json->>'pico_confidence')::float < 0.5)) as with_pico,
-                    COUNT(*) FILTER (WHERE (pico_json IS NULL
-                        OR (pico_json->>'pico_confidence')::float < 0.5)
-                        AND COALESCE(pico_attempts, 0) < 3) as todo_pico,
-                    COUNT(CASE WHEN metadata_json IS NOT NULL AND metadata_json != '{}'::jsonb THEN 1 END) as with_metadata,
-                    COUNT(*) FILTER (WHERE metadata_json IS NULL
-                        OR metadata_json = '{}'::jsonb) as todo_metadata,
-                    COUNT(CASE WHEN has_fulltext = true THEN 1 END) as with_fulltext,
-                    COUNT(*) FILTER (WHERE (has_fulltext IS NULL OR has_fulltext = false)
-                        AND doi IS NOT NULL) as todo_fulltext
-                FROM literature_document
-                WHERE project_context = 'literev'
+                    COUNT(*) FILTER (WHERE ld.pico_json IS NOT NULL
+                        AND NOT ((ld.pico_json->>'pico_confidence')::float < 0.5)) as with_pico,
+                    COUNT(*) FILTER (WHERE {pico_todo_sql('ld')}) as todo_pico,
+                    COUNT(CASE WHEN ld.metadata_json IS NOT NULL AND ld.metadata_json != '{{}}'::jsonb THEN 1 END) as with_metadata,
+                    COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata,
+                    COUNT(CASE WHEN ld.has_fulltext = true THEN 1 END) as with_fulltext,
+                    COUNT(*) FILTER (WHERE (ld.has_fulltext IS NULL OR ld.has_fulltext = false)
+                        AND ld.doi IS NOT NULL) as todo_fulltext
+                FROM literature_document ld
+                WHERE ld.project_context = 'literev'
             """)).mappings().fetchone()
 
     total = row["total"] or 1
@@ -528,16 +717,18 @@ def findings_status(scenario_id: str) -> dict[str, Any]:
         # le digest compte ces articles comme « pas encore lus pour leur résultat ».
         "n_without_pico": counts["n_relevant"] - counts["n_with_pico"],
         "running": bool(job.get("running")),
-        "job": {k: job.get(k, 0) for k in ("total", "done", "failed")} if job else None,
+        "job": ({**{k: job.get(k, 0) for k in ("total", "done", "failed", "transient", "skipped")},
+                 "paused": job.get("paused")} if job else None),
         "error": job.get("error"),
         "max_articles": FINDINGS_MAX_ARTICLES,
     }
 
 
 def _findings_client():
-    """Le client LLM de la passe, en un seul endroit que les tests remplacent."""
+    """Le client LLM de la passe, en un seul endroit que les tests remplacent. Mesuré sous le
+    nom de la passe, non sous celui de ce helper (audit A5-28)."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=90.0)
+    return _OAI(timeout=90.0, purpose="findings")
 
 
 def _count_finding_attempt(article_id: int) -> None:
@@ -560,13 +751,25 @@ def _fill_findings(scenario_id: str, max_articles: int = 0, lang_directive: str 
     if cap > 0:
         rows = rows[:cap]
     with _findings_lock:
-        _findings_jobs[scenario_id].update({"total": len(rows), "done": 0, "failed": 0})
+        _findings_jobs[scenario_id].update({"total": len(rows), "done": 0, "failed": 0,
+                                            "transient": 0, "skipped": 0, "paused": None})
     if not rows:
         return {"total": 0, "done": 0, "failed": 0}
+    # La passe s'arrête quand le fournisseur ne répond plus (panne, quota, configuration)
+    # au lieu d'échouer sur chaque article qui reste (audit A5-04).
+    watch = ProviderWatch(cooldown=_openai_in_cooldown)
+    if watch.preflight("findings"):
+        with _findings_lock:
+            _findings_jobs[scenario_id]["paused"] = watch.reason
+            _findings_jobs[scenario_id]["skipped"] = len(rows)
+        logger.warning(f"findings {scenario_id}: no call made, {watch.reason}")
+        return {"total": len(rows), "done": 0, "failed": 0}
     client = _findings_client()
 
-    def _work(row: dict) -> bool:
+    def _work(row: dict) -> str:
         aid = row["id"]
+        if watch.stopped():
+            return "skipped"
         try:
             body, label, source = (row.get("abstract") or "").strip(), "Abstract", "abstract"
             if len(body) < 50:
@@ -580,14 +783,22 @@ def _fill_findings(scenario_id: str, max_articles: int = 0, lang_directive: str 
                 client, row.get("title"), body, body_label=label,
                 lang_directive=lang_directive, label=f"finding {aid}")
         except PicoUnreadable as e:
+            watch.success()                                  # le fournisseur a répondu
             logger.warning(f"finding article {aid}: {e}")
             _count_finding_attempt(aid)
-            return False
-        except Exception as e:                               # noqa: BLE001 - appel en échec : transitoire
-            if _is_openai_quota_error(e):
-                _trip_openai_cooldown()
+            return "failed"
+        except Exception as e:                               # noqa: BLE001
+            if is_transient_llm_error(e):
+                if _is_openai_quota_error(e):
+                    _trip_openai_cooldown()
+                watch.failure(e)
+                logger.warning(f"finding article {aid}: {e} (transient: no attempt charged)")
+                return "transient"
+            watch.success()
             logger.warning(f"finding article {aid}: {e}")
-            return False
+            _count_finding_attempt(aid)
+            return "failed"
+        watch.success()
         try:
             with engine.begin() as conn:
                 conn.execute(text("""
@@ -599,14 +810,17 @@ def _fill_findings(scenario_id: str, max_articles: int = 0, lang_directive: str 
                                                     "finding_source": source}, ensure_ascii=False)})
         except Exception as e:                               # noqa: BLE001
             logger.warning(f"finding article {aid}: {e}")
-            return False
-        return True
+            return "failed"
+        return "done"
 
     with ThreadPoolExecutor(max_workers=_FINDINGS_WORKERS) as ex:
-        for ok in ex.map(_work, rows):
+        for outcome in ex.map(_work, rows):
             with _findings_lock:
-                _findings_jobs[scenario_id]["done" if ok else "failed"] += 1
+                _findings_jobs[scenario_id][outcome] += 1
     with _findings_lock:
+        if watch.reason:
+            _findings_jobs[scenario_id]["paused"] = watch.reason
+            logger.warning(f"findings {scenario_id} paused, provider unavailable: {watch.reason}")
         return {k: _findings_jobs[scenario_id][k] for k in ("total", "done", "failed")}
 
 
@@ -617,7 +831,8 @@ def _claim_findings(scenario_id: str) -> bool:
         if _findings_jobs.get(scenario_id, {}).get("running"):
             return False
         _findings_jobs[scenario_id] = {"running": True, "started_at": time.time(),
-                                       "total": 0, "done": 0, "failed": 0}
+                                       "total": 0, "done": 0, "failed": 0,
+                                       "transient": 0, "skipped": 0, "paused": None}
         return True
 
 

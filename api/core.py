@@ -539,12 +539,26 @@ def _openai_in_cooldown() -> bool:
     return time.time() < _OPENAI_QUOTA_COOLDOWN_UNTIL[0]
 
 
-def _trip_openai_cooldown(seconds: int = 300) -> None:
-    _OPENAI_QUOTA_COOLDOWN_UNTIL[0] = time.time() + seconds
-    logger.warning(
-        f"OpenAI quota épuisé (insufficient_quota) → pause des appels OpenAI "
-        f"d'arrière-plan pendant {seconds}s. Rechargez le crédit OpenAI."
-    )
+#: La pause courte après un refus qui n'est pas un quota (panne, délai, configuration) : les
+#: appels déjà soumis la lisent au lieu d'essuyer le même refus les uns après les autres.
+OPENAI_SHORT_COOLDOWN_S = 60
+
+
+def _trip_openai_cooldown(seconds: int = 300, reason: str | None = None) -> None:
+    """Suspend les appels OpenAI d'arrière-plan pendant `seconds`. Sans `reason`, c'est le
+    quota épuisé (le cas historique) ; avec, une autre panne, dite telle quelle. La pause ne
+    se raccourcit jamais : une pause longue en cours n'est pas remplacée par une courte."""
+    until = time.time() + seconds
+    if until <= _OPENAI_QUOTA_COOLDOWN_UNTIL[0]:
+        return
+    _OPENAI_QUOTA_COOLDOWN_UNTIL[0] = until
+    if reason:
+        logger.warning(f"OpenAI : {reason} → pause des appels OpenAI d'arrière-plan pendant {seconds}s.")
+    else:
+        logger.warning(
+            f"OpenAI quota épuisé (insufficient_quota) → pause des appels OpenAI "
+            f"d'arrière-plan pendant {seconds}s. Rechargez le crédit OpenAI."
+        )
 
 
 def _job_is_active(job: dict | None, stale_after: float = 180.0) -> bool:

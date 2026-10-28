@@ -219,9 +219,16 @@ def test_extract_pico_counts_an_unusable_answer_and_lets_an_outage_through():
 # ── Every writer goes through the map ────────────────────────────────────────
 def test_every_writer_goes_through_the_shared_map():
     from api import enrichment, pipeline, review, schema_boot
+    # The batch, the pipeline step and the background worker share one per-article
+    # function, `pico_one`, which is the only one of them to call the map.
     for name, fn in (("batch", enrichment.extract_pico_batch),
                      ("pipeline", pipeline._run_user_scenario_full_pipeline),
-                     ("worker", schema_boot.startup_event),
+                     ("worker", schema_boot.startup_event)):
+        src = inspect.getsource(fn)
+        assert "run_pico_rows(" in src or "pico_one(" in src, f"the {name} writer has its own PICO call again"
+        assert "extract_pico(" not in src, f"the {name} writer calls the map on its own again"
+        assert "[:14000]" not in src, f"the {name} writer reads the head of the full text again"
+    for name, fn in (("shared", enrichment.pico_one),
                      ("per-article", review.extract_user_scenario_article_pico)):
         src = inspect.getsource(fn)
         assert "extract_pico(" in src, f"the {name} writer has its own PICO call again"
@@ -236,8 +243,11 @@ def test_every_writer_goes_through_the_shared_map():
 
 def test_the_metadata_writers_ask_again_when_cut():
     from api import enrichment, pipeline
-    assert "json_completion(" in inspect.getsource(enrichment.extract_metadata_batch)
-    assert "json_completion(" in inspect.getsource(pipeline._run_user_scenario_full_pipeline)
+    # Both writers go through `metadata_one`, the one place that asks the model and asks
+    # again, shorter, when the answer is cut.
+    assert "metadata_one(" in inspect.getsource(enrichment.extract_metadata_batch)
+    assert "metadata_one(" in inspect.getsource(pipeline._run_user_scenario_full_pipeline)
+    assert "json_completion(" in inspect.getsource(enrichment.metadata_one)
 
 
 # ── Integration: the writers store the fields, the pass completes the rest ───

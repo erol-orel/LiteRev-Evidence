@@ -1007,7 +1007,8 @@ _CONCEPT_SYSTEM = (
     "'place' is the ISO 3166-1 alpha-2 code of the country studied (e.g. 'IT'), omit it when the "
     "article has no specific country. Give the French label too (for a place, repeat the code). "
     "Return ONLY JSON: {\"articles\": [{\"id\": <id>, \"concepts\": [{\"t\": <type>, \"en\": <label>, "
-    "\"fr\": <libellé>}]}]}, one entry per input article, same ids."
+    "\"fr\": <libellé>}]}]}, one entry per input article, same ids. "
+    "Do not use the em dash character in any label."
 )
 
 

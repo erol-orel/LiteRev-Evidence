@@ -6,6 +6,8 @@ tools and tests.
 from __future__ import annotations
 
 import re
+import threading
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Depends, Query
@@ -241,9 +243,11 @@ _EPI_EXTRACT_SYSTEM = (
 
 
 def _epi_llm_client():
-    """Client LLM de l'extraction (une seule couture, que les tests remplacent)."""
+    """Client LLM de l'extraction (une seule couture, que les tests remplacent). Mesuré sous
+    le nom de la passe : construit par un helper, il l'était sous le nom du helper (audit
+    A5-28)."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=120.0)
+    return _OAI(timeout=120.0, purpose="epidemic_parameters")
 
 
 def _epi_extract_batch(client, batch: list[dict], disease_hint: str | None) -> list[dict]:
@@ -1461,20 +1465,38 @@ def _translate_batch(client, texts: list, lang_name: str, may_split: bool = True
                      f"{len(items) if isinstance(items, list) else 'n/a'} vs {len(texts)})")
 
 
+#: La version du prompt de traduction. Une traduction que le modèle n'a pas su rendre (forme
+#: fausse, réponse coupée deux fois) est retenue avec elle dans `variables_i18n` : la
+#: redemander donnerait la même réponse (température 0), et elle l'était à chaque affichage
+#: (audit A2-20). Un prompt nouveau redemande une fois.
+_TRANSLATE_PROMPT_VERSION = 1
+#: Ce que le dernier appel de traduction de CE fil a laissé : `final` vrai quand l'échec est
+#: déterministe. Posé par `_llm_translate_strings`, lu par `_translate_variables` juste après,
+#: dans le même fil ; un remplaçant de test qui ne le pose pas vaut « transitoire ».
+_translate_outcome = threading.local()
+
+
+def _translation_marker_key(lang: str) -> str:
+    return f"{lang}:unusable"
+
+
 def _llm_translate_strings(texts: list, target_lang: str) -> list | None:
     """Traduit une liste de chaînes vers 'en'/'fr' (ordre + longueur conservés).
 
     Renvoie None en cas d'échec : il renvoyait les chaînes d'ORIGINE, que l'appelant
     mettait en cache COMME la traduction, si bien qu'une panne passagère figeait l'anglais
-    dans l'affichage français jusqu'à la prochaine régénération du spec."""
-    from llm_usage import MeteredOpenAI as _OAI
+    dans l'affichage français jusqu'à la prochaine régénération du spec. `_translate_outcome.final`
+    dit si l'échec se répétera (réponse de mauvaise forme, coupée deux fois) ou non (panne)."""
+    from llm_usage import MeteredOpenAI as _OAI, is_transient_llm_error
+    _translate_outcome.final = False
     if not texts:
         return texts
     lang_name = "English" if target_lang == "en" else "French"
     try:
-        return _translate_batch(_OAI(timeout=90.0), list(texts), lang_name)
+        return _translate_batch(_OAI(timeout=90.0, purpose="translate_strings"), list(texts), lang_name)
     except Exception as e:
-        logger.warning(f"translate_strings failed: {e}")
+        _translate_outcome.final = not is_transient_llm_error(e)
+        logger.warning(f"translate_strings failed ({'final' if _translate_outcome.final else 'transient'}): {e}")
         return None
 
 
@@ -1535,6 +1557,7 @@ def _translate_variables(variables: dict, target_lang: str) -> tuple[dict, bool]
 
     if not texts:
         return v, True
+    _translate_outcome.final = False
     translated = _llm_translate_strings(texts, target_lang)
     if not isinstance(translated, list) or len(translated) != len(texts):
         return v, False   # sécurité : ne jamais corrompre, et ne rien mettre en cache
@@ -1580,10 +1603,29 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
     cache = variables_i18n if isinstance(variables_i18n, dict) else {}
     if isinstance(cache.get(req), dict):
         return cache[req]
+    _marker = cache.get(_translation_marker_key(req))
+    if isinstance(_marker, dict) and _marker.get("v") == _TRANSLATE_PROMPT_VERSION:
+        # Le modèle n'a pas su traduire ce spec avec ce prompt : la même demande redonnerait
+        # la même réponse. L'original est servi, sans appel, jusqu'à un prompt nouveau ou
+        # une régénération (qui remet variables_i18n à NULL).
+        return base_variables
     translated, ok = _translate_variables(base_variables, req)
     if not ok:
         # Un échec n'est pas une traduction : servi tel quel, NON mis en cache, pour que le
-        # prochain affichage réessaie au lieu de resservir l'original pour toujours.
+        # prochain affichage réessaie au lieu de resservir l'original pour toujours. Un
+        # échec DÉTERMINISTE, lui, est retenu avec la version du prompt (audit A2-20).
+        if getattr(_translate_outcome, "final", False):
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text(
+                        "UPDATE scenario_settings SET variables_i18n = "
+                        "jsonb_set(COALESCE(variables_i18n, '{}'::jsonb), :path, CAST(:val AS jsonb), true) "
+                        "WHERE scenario_id = :sid"
+                    ), {"sid": scenario_id, "path": "{" + _translation_marker_key(req) + "}",
+                        "val": _json.dumps({"v": _TRANSLATE_PROMPT_VERSION,
+                                            "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})})
+            except Exception as e:
+                logger.warning(f"translation marker {scenario_id}/{req}: {e}")
         return translated
     try:  # cache best-effort ; l'affichage ne doit pas échouer si l'écriture échoue
         with engine.begin() as conn:

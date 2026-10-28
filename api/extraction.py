@@ -49,7 +49,7 @@ from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
 from .digest import _rows
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             has_abstract_sql, relevant_gate_sql, screening_status_sql)
+                             relevant_gate_sql, screening_status_sql)
 from .schema_boot import _exec_ddl_isolated
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import json_content as _json_content
@@ -92,9 +92,19 @@ def extraction_possible_sql(doc: str = "d") -> str:
     TRUE or FALSE, never NULL, because the completeness panel reads it under a `NOT (...)`:
     a predicate that returns NULL loses the article there, and it becomes a gap again."""
     return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
-            f" AND (LENGTH(TRIM(COALESCE({doc}.abstract, ''))) >= {_MIN_ABSTRACT_CHARS}"
+            f" AND {extraction_text_sql(doc)}, FALSE)")
+
+
+def extraction_text_sql(doc: str = "d") -> str:
+    """Does this article hold anything the extraction can read: a usable abstract (at least
+    `_MIN_ABSTRACT_CHARS` characters) or a stored full-text chunk? The text half of
+    `extraction_possible_sql`, without the attempts gate, and the ONE rule for "nothing to
+    read": the digest had its own (any abstract at all, one chunk type), so its "title only"
+    tile disagreed with the panel's "cannot be extracted" (audit A5-08). TRUE or FALSE, never
+    NULL. Pure."""
+    return (f"COALESCE(LENGTH(TRIM(COALESCE({doc}.abstract, ''))) >= {_MIN_ABSTRACT_CHARS}"
             f" OR EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = {doc}.id"
-            f" AND c.chunk_type IN ('fulltext_section', 'full_text'))), FALSE)")
+            f" AND c.chunk_type IN ('fulltext_section', 'full_text')), FALSE)")
 #: A row's verbatim quote and its description, in characters. They were 300 and 400: a serology
 #: table row or an adjusted odds ratio with its interval and covariates did not fit, and the
 #: quote, cut, no longer held the figures it was meant to prove. Rows extracted before keep
@@ -561,6 +571,11 @@ _RE_CEILING = re.compile(r"max_completion_tokens|max_tokens|max(?:imum)? (?:numb
                          re.I)
 
 
+class ExtractionCutTwice(LLMTruncated):
+    """The answer was cut at its ceiling, then cut again condensed. Deterministic: the paper
+    will not fit, and its remaining attempts are spent at once instead of one per run."""
+
+
 def _refuses_ceiling(exc: BaseException) -> bool:
     """A 400 invalid request about the token ceiling itself (too large for this model), and
     not the rename of `max_tokens` that llm_usage already repairs."""
@@ -604,6 +619,10 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
             ceiling[0] = _FALLBACK_MAX_TOKENS
             return call(ceiling[0])
 
+    # The prompt's fingerprint, taken BEFORE the condensed rule below is appended: a condensed
+    # paper carried a different `prompt_sha`, so one register showed two prompts for one
+    # prompt (audit A5-30). `condensed` already says which papers took the second road.
+    prompt_sha = hashlib.sha256(system.encode("utf-8")).hexdigest()[:10]
     # An answer cut at its ceiling is no answer (json_content raises), and asking the same
     # question again gives the same cut. The paper is asked once more for a condensed answer,
     # and the extraction says so: fewer rows were kept than the paper reports.
@@ -613,14 +632,20 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
     except LLMTruncated:
         system = system + _CONDENSED_RULE
         condensed = True
-        content = _json_content(_ask(system), f"extraction {row.get('id')} (condensed)")
+        try:
+            content = _json_content(_ask(system), f"extraction {row.get('id')} (condensed)")
+        except LLMTruncated as cut:
+            # Cut even condensed: the same two calls give the same two cuts at temperature 0,
+            # and the next two runs asked them again identically (audit A5-06). The caller
+            # spends the article's remaining attempts at once.
+            raise ExtractionCutTwice(str(cut)) from None
     parsed = parse_extraction(json.loads(content), source_text)
     # The record of how this was made: the model, the prompt, and when. An extraction that
     # cannot say which model and prompt produced it cannot be reproduced or compared.
     parsed.update({"v": EXTRACTION_VERSION, "source": source, "truncated": truncated,
                    "condensed": condensed,
                    "n_chars": len(source_text), "model": model, "max_tokens": ceiling[0],
-                   "prompt_sha": hashlib.sha256(system.encode("utf-8")).hexdigest()[:10],
+                   "prompt_sha": prompt_sha,
                    "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
     # How much of the paper that text is, and under which limit: a paper cut under a smaller
     # limit than the current one is read again (`_needs_extraction`).
@@ -730,6 +755,20 @@ def _needs_extraction(row: dict) -> bool:
     time, with 60 000 characters of model budget per article."""
     if int(row.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS:
         return False
+    return _would_need_extraction(row)
+
+
+def _given_up(row: dict) -> bool:
+    """The run would read this article, and has stopped trying: `_MAX_ATTEMPTS` failures.
+    Defined through `_would_need_extraction`, not through "holds no extraction": a paper read
+    from its abstract, whose re-read from the full text then failed three times, was in no
+    counter at all, neither pending nor given up (audit A5-07)."""
+    return int(row.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS and _would_need_extraction(row)
+
+
+def _would_need_extraction(row: dict) -> bool:
+    """`_needs_extraction` without the attempts gate: what the run WOULD read if the article
+    had attempts left. The attempts gate is the only difference, so the two cannot drift."""
     has_chunk = bool(row.get("has_fulltext_chunk"))
     has_text = has_chunk or len((row.get("abstract") or "").strip()) >= _MIN_ABSTRACT_CHARS
     if not has_text:
@@ -780,9 +819,10 @@ _jobs: dict[str, dict[str, Any]] = {}
 
 
 def _llm_client():
-    """The LLM client, in one place that the tests replace."""
+    """The LLM client, in one place that the tests replace. Metered under the pass's name:
+    a client built through a helper was metered under the helper's (audit A5-28)."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=_LLM_TIMEOUT_S)
+    return _OAI(timeout=_LLM_TIMEOUT_S, purpose="extraction")
 
 
 #: The per-job counters: `transient` failures cost no attempt, `skipped` articles were not
@@ -853,11 +893,14 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                 return "transient"
             watch.success()                                  # the provider answered; the article failed
             logger.warning(f"extraction article {row.get('id')}: {e}")
+            # Cut twice (plain, then condensed): the paper does not fit, and asking again
+            # gives the same two cuts. Its attempts are spent at once (audit A5-06).
+            _charge = ("GREATEST(COALESCE(extraction_attempts, 0) + 1, :max)"
+                       if isinstance(e, ExtractionCutTwice) else "COALESCE(extraction_attempts, 0) + 1")
             try:
                 with engine.begin() as conn:
-                    conn.execute(text("UPDATE literature_document SET extraction_attempts = "
-                                      "COALESCE(extraction_attempts, 0) + 1 WHERE id = :id"),
-                                 {"id": row["id"]})
+                    conn.execute(text(f"UPDATE literature_document SET extraction_attempts = {_charge} "
+                                      "WHERE id = :id"), {"id": row["id"], "max": _MAX_ATTEMPTS})
             except Exception as e2:                          # noqa: BLE001
                 logger.warning(f"extraction attempts {row.get('id')}: {e2}")
             return "failed"
@@ -939,10 +982,9 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
 
 def reset_given_up(scenario_id: str) -> int:
     """Give back their attempts to the scenario's relevant articles that failed three times
-    and hold no extraction. Returns how many."""
-    ids = [int(r["id"]) for r in _relevant_rows(scenario_id)
-           if int(r.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS
-           and not isinstance(r.get("extraction_json"), dict)]
+    and that a run would still read (`_given_up`): never read, or read from the abstract and
+    not yet from the full text that arrived since. Returns how many."""
+    ids = [int(r["id"]) for r in _relevant_rows(scenario_id) if _given_up(r)]
     if not ids:
         return 0
     with engine.begin() as conn:
@@ -970,8 +1012,13 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
         # text arrived, or their text was cut under a smaller limit than today's.
         "n_to_reread": sum(1 for r in pending if isinstance(r.get("extraction_json"), dict)),
         "n_observations": sum(len(r["extraction_json"].get("observations") or []) for r in done),
-        "n_given_up": sum(1 for r in rows if int(r.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS
-                          and not isinstance(r.get("extraction_json"), dict)),
+        # Left alone after `_MAX_ATTEMPTS` failures, split between the never read and the
+        # read from the abstract whose re-read from the full text failed (audit A5-07).
+        "n_given_up": sum(1 for r in rows if _given_up(r)),
+        "n_given_up_unread": sum(1 for r in rows if _given_up(r)
+                                 and not isinstance(r.get("extraction_json"), dict)),
+        "n_given_up_reread": sum(1 for r in rows if _given_up(r)
+                                 and isinstance(r.get("extraction_json"), dict)),
         # Read through the condensed retry: at most _CONDENSED_MAX_OBSERVATIONS rows kept.
         "n_condensed": sum(1 for r in done if r["extraction_json"].get("condensed") is True),
         # Read from a text cut at the size limit: the end of the paper was not read.
@@ -1055,10 +1102,10 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
                        COUNT(*) FILTER (WHERE d.extraction_json->>'truncated' = 'true') AS n_truncated,
                        COUNT(*) FILTER (WHERE d.extraction_json->>'condensed' = 'true') AS n_condensed,
                        COUNT(*) FILTER (WHERE jsonb_typeof(d.extraction_json) IS DISTINCT FROM 'object'
-                           AND NOT {has_abstract_sql('d')}
-                           AND NOT EXISTS (SELECT 1 FROM document_chunk c
-                               WHERE c.document_id = d.id
-                                 AND c.chunk_type = 'fulltext_section')) AS n_title_only,
+                           AND NOT ({extraction_text_sql('d')})) AS n_title_only,
+                       COUNT(*) FILTER (WHERE jsonb_typeof(d.extraction_json) IS DISTINCT FROM 'object'
+                           AND {extraction_text_sql('d')}
+                           AND COALESCE(d.extraction_attempts, 0) >= {_MAX_ATTEMPTS}) AS n_given_up,
                        {cov_sql}
                 FROM literature_document d
                 JOIN article_scenarios ars ON ars.document_id = d.id
@@ -1078,9 +1125,12 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
             # tuiles ne tombaient pas juste : « 1 011 pertinents, 539 extraits, 338 texte
             # intégral, 201 résumé » se lisait comme quatre nombres qui devaient faire une
             # somme. Ils en font deux : extraits = intégral + résumé, et pertinents =
-            # extraits + rien à lire (titre seul) + en attente.
+            # extraits + rien à lire (titre seul) + laissés de côté + en attente. « Rien à
+            # lire » est la règle de l'extraction elle-même (`extraction_text_sql`) : la
+            # tuile avait la sienne et contredisait le panneau (audit A5-08).
             out["n_title_only"] = min(int(head["n_title_only"] or 0), out["n_unread"])
-            out["n_waiting"] = out["n_unread"] - out["n_title_only"]
+            out["n_given_up"] = min(int(head["n_given_up"] or 0), out["n_unread"] - out["n_title_only"])
+            out["n_waiting"] = out["n_unread"] - out["n_title_only"] - out["n_given_up"]
             out["coverage"] = {k: int(head[f"c_{k}"] or 0) for k in COVERAGE_KEYS}
             out["coverage_fulltext"] = {k: int(head[f"f_{k}"] or 0) for k in COVERAGE_KEYS}
             # Coverage CROSSED with place. The digest already said how many articles report

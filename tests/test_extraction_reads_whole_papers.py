@@ -333,7 +333,9 @@ def test_a_cut_answer_after_the_condensed_retry_still_charges(seeded, monkeypatc
     patch_app(monkeypatch, "_llm_client",
               lambda: types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
     assert _run(None)["failed"] == 4
-    assert _stored(seeded, 9701)[1] == 1
+    # An answer cut even when asked shorter would be cut again at every pass: the article
+    # spends all its attempts at once and leaves the queue (audit A5-06).
+    assert _stored(seeded, 9701)[1] == extraction._MAX_ATTEMPTS
 
 
 # ── C14: the stored quotes checked again, no model call ─────────────────────

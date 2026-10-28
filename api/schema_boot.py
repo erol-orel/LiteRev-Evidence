@@ -5,7 +5,6 @@ tools and tests.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 
@@ -15,7 +14,6 @@ import lexical_search as _lex
 import llm_usage as _llm_usage
 
 from .core import (
-    _is_openai_quota_error,
     _openai_in_cooldown,
     _trip_openai_cooldown,
     app,
@@ -741,7 +739,6 @@ def startup_event() -> None:
         import time as _time
         from llm_usage import MeteredOpenAI as _OAI_bg
         from concurrent.futures import ThreadPoolExecutor as _TPE
-        from datetime import datetime, timezone
 
         _EMBED_BATCH   = 100   # chunks par appel OpenAI embeddings
         _PICO_WORKERS  = 5     # threads parallèles pour extraction PICO
@@ -750,71 +747,16 @@ def startup_event() -> None:
         _ABS_BATCH     = 50    # notices sans résumé traitées par cycle (backfill)
 
         def _extract_pico_one(row, client):
-            from .pico_map import PicoUnreadable, extract_pico, pico_fulltext_chunks
+            # LE rédacteur partagé (api/enrichment.pico_one), le même que l'étape du
+            # pipeline et le lot : il lit la pause AVANT chaque appel (le worker la lisait
+            # une fois pour cinquante articles), compte la tentative d'une réponse
+            # inutilisable, et pose une pause courte sur un refus qui n'est pas un quota au
+            # lieu de le réessayer toutes les trente secondes (audit A4-03, A1-08).
+            from .enrichment import pico_one
             try:
-                title    = row["title"] or ""
-                abstract = row["abstract"] or ""
-                # Le texte lu : TOUJOURS le résumé, plus, quand le texte intégral existe,
-                # ses méthodes et ses résultats (api/pico_map.pico_source_text). Il
-                # remplaçait le résumé et n'en lisait que les 14 000 premiers caractères :
-                # l'en-tête, l'introduction, le début des méthodes. On marque la source
-                # (`pico_source`) pour ré-extraire plus tard les articles dont le PICO
-                # venait du résumé seul.
-                chunks = []
-                if row.get("has_fulltext"):
-                    with engine.connect() as _ftc:
-                        chunks = pico_fulltext_chunks(_ftc, row["id"])
-                # Appel LLM isolé : une erreur d'API (quota/réseau) est TRANSITOIRE
-                # → on ne compte PAS de tentative (le cooldown s'en charge) et on
-                # réessaiera quand l'API sera saine.
-                #
-                # Une RÉPONSE inutilisable (coupée deux fois, JSON invalide), elle, COMPTE
-                # la tentative : un article dont la sortie est malformée de façon
-                # déterministe (temperature=0/seed=42) serait sinon ré-extrait à l'infini.
-                # pico_attempts (plafonné par PICO_MAX_ATTEMPTS dans le sélecteur) borne
-                # ces échecs. Les clés manquantes, elles, sont complétées (TOLÉRANT).
-                try:
-                    # `pico_source` (fulltext ou abstract) est porté par le PICO lui-même.
-                    _pico, _src = extract_pico(client, title, abstract, chunks,
-                                               label=f"BG PICO {row['id']}")
-                except PicoUnreadable as _bad:
-                    logger.debug(f"BG PICO doc {row['id']}: {_bad}")
-                    _pico = None
-                except Exception as _api_e:
-                    if _is_openai_quota_error(_api_e):
-                        _trip_openai_cooldown()
-                    logger.debug(f"BG PICO API doc {row['id']}: {_api_e}")
-                    return None
-
-                with engine.begin() as _c:
-                    if isinstance(_pico, dict):
-                        _c.execute(text("""
-                            UPDATE literature_document
-                            SET pico_json = CAST(:pico AS jsonb),
-                                pico_extracted_at = :ts,
-                                pico_fulltext_attempted = CASE WHEN :hf THEN TRUE
-                                                               ELSE pico_fulltext_attempted END,
-                                pico_attempts = COALESCE(pico_attempts, 0) + 1
-                            WHERE id = :doc_id
-                        """), {
-                            "pico":   json.dumps(_pico),
-                            "ts":     datetime.now(timezone.utc),
-                            "hf":     bool(row.get("has_fulltext")),
-                            "doc_id": row["id"],
-                        })
-                        return row["id"]
-                    # JSON invalide : on compte la tentative (+ fulltext_attempted)
-                    # pour borner les ré-essais → fin de la boucle de tokens.
-                    _c.execute(text("""
-                        UPDATE literature_document
-                        SET pico_attempts = COALESCE(pico_attempts, 0) + 1,
-                            pico_fulltext_attempted = CASE WHEN :hf THEN TRUE
-                                                           ELSE pico_fulltext_attempted END
-                        WHERE id = :doc_id
-                    """), {"hf": bool(row.get("has_fulltext")), "doc_id": row["id"]})
-                    return None
-            except Exception as _pe:
-                logger.debug(f"BG PICO doc {row['id']}: {_pe}")
+                return row["id"] if pico_one(row, client, label="BG PICO") == "done" else None
+            except Exception as _pe:                        # noqa: BLE001 - un article n'arrête pas le cycle
+                logger.warning(f"BG PICO doc {row['id']}: {_pe}")
                 return None
 
         # Les trois colonnes que ce bloc créait (abstract_backfill_attempted,
@@ -897,12 +839,19 @@ def startup_event() -> None:
                 # toucher au code - utile pour stopper net la dépense OpenAI.
                 _pico_enabled = os.getenv("PICO_AUTOEXTRACT_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
                 if _pico_rows and _pico_enabled and not _openai_in_cooldown():
+                    # Réservés le temps du cycle : l'étape PICO d'un pipeline qui tourne en
+                    # même temps laisse ces articles au worker, et réciproquement.
+                    from .enrichment import claim_pico_rows, release_pico_rows
+                    _mine = claim_pico_rows(_pico_rows)
                     _pico_done = 0
-                    with _TPE(max_workers=_PICO_WORKERS) as _pool:
-                        _futs = {_pool.submit(_extract_pico_one, r, _client): r["id"] for r in _pico_rows}
-                        for _f in _futs:
-                            if _f.result() is not None:
-                                _pico_done += 1
+                    try:
+                        with _TPE(max_workers=_PICO_WORKERS) as _pool:
+                            _futs = {_pool.submit(_extract_pico_one, r, _client): r["id"] for r in _mine}
+                            for _f in _futs:
+                                if _f.result() is not None:
+                                    _pico_done += 1
+                    finally:
+                        release_pico_rows(_mine)
                     if _pico_done:
                         logger.info(f"BG worker: {_pico_done} PICO extracted.")
 
@@ -1108,6 +1057,9 @@ def _ensure_bibliographic_columns():
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS abstract_backfill_attempted BOOLEAN DEFAULT FALSE",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pico_fulltext_attempted BOOLEAN DEFAULT FALSE",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pico_attempts INTEGER DEFAULT 0",
+        #   metadata_attempts : la passe de métadonnées n'avait pas de compteur, un échec
+        #     déterministe était repayé à chaque passage, pour toujours (audit A5-02).
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS metadata_attempts INTEGER DEFAULT 0",
     ]
     # Une instruction par transaction : une seule qui échoue ne doit pas faire annuler
     # les précédentes (cf. _exec_ddl_isolated).

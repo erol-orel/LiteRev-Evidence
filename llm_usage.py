@@ -376,15 +376,35 @@ _TRANSIENT_CLASSES = frozenset({
 _TRANSIENT_STATUSES = frozenset({408, 409, 429})
 _RE_TRANSIENT_TEXT = re.compile(
     r"insufficient_quota|exceeded your current quota|rate limit|error code: (?:429|5\d\d)\b"
-    r"|connection error|timed out", re.I)
+    r"|connection error|timed out|timeout", re.I)
+
+
+#: A call refused for a reason that belongs to the configuration, not to the item: a bad or
+#: revoked key (401), a key without the right (403), a model or endpoint that does not exist
+#: (404). The SDK's classes for the same three. Every next call is refused the same way.
+_CONFIG_CLASSES = frozenset({"AuthenticationError", "PermissionDeniedError", "NotFoundError"})
+_CONFIG_STATUSES = frozenset({401, 403, 404})
+
+
+def is_configuration_llm_error(exc: BaseException) -> bool:
+    """True when the provider refused the call because of the configuration (the key, its
+    rights, the model name): a 401, 403 or 404, or the SDK class that carries one. Such a
+    failure says nothing about the item, so it is never charged to it, and it repeats on every
+    call until someone fixes the configuration, so a batch job stops at the first one instead
+    of failing through its whole queue (audit A5-01)."""
+    if any(c.__name__ in _CONFIG_CLASSES for c in type(exc).__mro__):
+        return True
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and status in _CONFIG_STATUSES
 
 
 def is_transient_llm_error(exc: BaseException) -> bool:
     """True when a failed call says nothing about the item it was about: refused here
     (`LLMCallBlocked`: the master switch or the budget), refused by the provider (quota, rate
-    limit), or never answered (timeout, connection, 5xx). The same call may well succeed later,
-    so a per-item attempt counter must NOT be charged for it: three outages used to give up
-    every article still in the queue.
+    limit, or the configuration: a bad key, a missing right, an unknown model), or never
+    answered (timeout, connection, 5xx). The same call may well succeed later, or once the
+    configuration is fixed, so a per-item attempt counter must NOT be charged for it: three
+    outages used to give up every article still in the queue.
 
     False for what repeats identically at temperature 0 and fixed seed: an answer cut at its
     ceiling (`LLMTruncated`), an unreadable answer, a refused parameter. Those are charged."""
@@ -392,6 +412,8 @@ def is_transient_llm_error(exc: BaseException) -> bool:
         return True
     if isinstance(exc, LLMTruncated):
         return False
+    if is_configuration_llm_error(exc):
+        return True
     if any(c.__name__ in _TRANSIENT_CLASSES for c in type(exc).__mro__):
         return True
     status = getattr(exc, "status_code", None)
@@ -442,6 +464,10 @@ class ProviderWatch:
             self._streak += 1
             if self.reason is None and isinstance(exc, LLMCallBlocked):
                 self.reason = f"calls refused: {str(exc)[:200]}"
+            elif self.reason is None and is_configuration_llm_error(exc):
+                # The key, its rights or the model name: the next call is refused the same
+                # way, so the job stops here rather than after `limit` identical refusals.
+                self.reason = f"calls refused by the provider (configuration): {str(exc)[:200]}"
             elif self.reason is None and self._streak >= self.limit:
                 self.reason = f"{self._streak} failures in a row, the last: {str(exc)[:200]}"
 

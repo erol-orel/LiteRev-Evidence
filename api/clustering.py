@@ -499,10 +499,29 @@ def _summarize_clusters_in_lang(scenario_id: str, payload: dict, lang: str) -> d
     out["from_cache"] = False
     out["summaries_failed"] = _failed
     out["summaries_total"] = len(dense)
+    # Les passes qui ont laissé des résumés manquants dans cette langue, d'affilée : au-delà
+    # de SUMMARIES_MAX_ATTEMPTS, l'affichage ne relance plus une passe payante (audit A7-15).
+    _attempts = dict(out.get("summaries_attempts") or {})
+    _attempts[want] = int(_attempts.get(want) or 0) + 1 if _failed else 0
+    out["summaries_attempts"] = _attempts
     if _failed:
         logger.warning(f"Résumés de clusters {scenario_id} ({want}) : {_failed}/{len(dense)} "
-                       f"non générés ; ils seront retentés au prochain affichage.")
+                       f"non générés (passe {_attempts[want]}/{SUMMARIES_MAX_ATTEMPTS}) ; "
+                       + ("ils ne seront plus retentés à l'affichage." if _summaries_given_up(out, want)
+                          else "ils seront retentés au prochain affichage."))
     return out
+
+
+#: Passes de résumé laissant des manques, d'affilée, après lesquelles l'affichage cesse de
+#: relancer la relocalisation (un rafraîchissement forcé repart de zéro).
+SUMMARIES_MAX_ATTEMPTS = 3
+
+
+def _summaries_given_up(payload: dict | None, lang: str) -> bool:
+    """Vrai quand les résumés dans `lang` ont manqué SUMMARIES_MAX_ATTEMPTS passes de suite."""
+    if not isinstance(payload, dict):
+        return False
+    return int((payload.get("summaries_attempts") or {}).get(lang) or 0) >= SUMMARIES_MAX_ATTEMPTS
 
 
 def _persist_clustering_result(scenario_id: str, result: dict) -> None:
@@ -740,13 +759,21 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
             cached = _served_from_memory(_clustering_jobs.get(scenario_id))
         if cached:
             if (_clusters_have_lang(cached, want) or not cached.get("clusters")
-                    or not os.getenv("OPENAI_API_KEY")):
-                return _localize_clusters_payload(cached, want)
-            job = _clustering_jobs.get(scenario_id)
-            if not job or job.get("status") != "running":
-                _clustering_jobs[scenario_id] = {"status": "running"}
-                threading.Thread(target=_relocalize_clustering_background,
-                                 args=(scenario_id, cached, want), daemon=True).start()
+                    or not os.getenv("OPENAI_API_KEY") or _summaries_given_up(cached, want)):
+                # Servi tel quel, y compris quand les résumés ont manqué trois passes de
+                # suite : l'affichage ne relance plus une passe payante (audit A7-15) ; le
+                # payload le dit, et un rafraîchissement forcé repart de zéro.
+                out = _localize_clusters_payload(cached, want)
+                out["summaries_given_up"] = _summaries_given_up(cached, want)
+                return out
+            # La relance sous le verrou des calculs : testée hors du verrou, deux lectures
+            # simultanées démarraient deux relocalisations payantes du même scénario.
+            with _clustering_start_lock:
+                job = _clustering_jobs.get(scenario_id)
+                if not job or job.get("status") != "running":
+                    _clustering_jobs[scenario_id] = {"status": "running"}
+                    threading.Thread(target=_relocalize_clustering_background,
+                                     args=(scenario_id, cached, want), daemon=True).start()
             return _clustering_running_payload(scenario_id, want)
     # ── UN seul calcul à la fois, `force_refresh` compris ───────────────────
     # `or force_refresh` passait OUTRE le verrou : chaque appel avec

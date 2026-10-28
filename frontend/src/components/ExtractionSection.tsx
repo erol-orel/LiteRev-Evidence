@@ -295,6 +295,9 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         {status.n_given_up > 0 && (
           <p className="text-[10px] text-white/40">
             {T("givenUp").replace("{n}", String(status.n_given_up))}
+            {(status.n_given_up_reread ?? 0) > 0 && (
+              " " + T("givenUpReread").replace("{n}", String(status.n_given_up_reread))
+            )}
             {/* Once the cause of the failures is fixed, they can be tried again. */}
             {!status.running && hasApiKey() && (
               <button onClick={() => run(true)} className="ml-2 underline text-brand-300 hover:text-brand-200">
