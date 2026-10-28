@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from fastapi import Depends, Query
+from fastapi import Depends, Header, Query
 from sqlalchemy import text
 
 import lexical_search as _lex
@@ -21,6 +21,7 @@ from .core import (
     _process_stats,
     app,
     engine,
+    key_is_valid,
     logger,
     require_api_key,
 )
@@ -73,7 +74,7 @@ def _config_state() -> dict[str, Any]:
 # Health
 # ─────────────────────────────────────────────────────────────────────────────
 @app.get("/health")
-def health() -> dict[str, Any]:
+def health(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
     """Santé du service - connexion À LA BASE *et* intégrité du schéma.
 
     `SELECT 1` seul mentait : sur une base incomplète, /health répondait « ok » pendant
@@ -82,9 +83,18 @@ def health() -> dict[str, Any]:
     schéma : `schema.ok` à false nomme les tables manquantes et le nombre d'instructions
     DDL écartées au démarrage.
 
+    Deux corps. Sans clé, le pouls : `status`, `database`, `schema` (ok, tables manquantes,
+    nombre de DDL écartées) et le moteur de la recherche booléenne ; c'est ce que lisent le
+    smoke test du déploiement (scripts/check_health.py) et une sonde externe. Avec la clé
+    d'écriture, le tableau complet : processus (mémoire, threads, uptime, pool), limites de
+    débit, modèles, forme des requêtes, fichiers de configuration et texte des DDL écartées.
+    Ces blocs nommaient les fichiers du serveur et l'intérieur du processus à quiconque
+    (audit A4-11, A11-17).
+
     Le statut HTTP reste 200 même en mode dégradé : le smoke test de déploiement
     l'interroge, et faire échouer le déploiement sur une dégradation préexistante
     aggraverait la panne au lieu de la révéler. C'est `schema.ok` qu'il faut alerter."""
+    full = key_is_valid(x_api_key)
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
         missing: list[str] = []
@@ -104,11 +114,29 @@ def health() -> dict[str, Any]:
         },
     }
     # Moteur de la recherche booléenne (plein texte une fois document_search
-    # rempli, LIKE avant / en repli) : informatif, jamais bloquant.
+    # rempli, LIKE avant / en repli) : informatif, jamais bloquant. Sans clé, le moteur et
+    # son état ; avec, les compteurs, la dernière erreur et les DDL écartées.
     try:
-        out["lexical_search"] = _lex.state()
+        lex = _lex.state()
+        out["lexical_search"] = lex if full else {k: lex.get(k) for k in ("engine", "ready", "choice")}
     except Exception as _e:                          # noqa: BLE001
-        out["lexical_search"] = {"error": str(_e)[:200]}
+        out["lexical_search"] = {"error": str(_e)[:200] if full else "unavailable"}
+    if not schema_ok:
+        # Visible dans le journal quel que soit le lecteur ; dans la réponse, le détail
+        # des DDL écartées est servi avec la clé (plus bas).
+        # NB : `status` reste volontairement "ok" même ici. Ce n'est plus un aveu
+        # d'impuissance : `schema.ok` EST désormais bloquant au déploiement (cf.
+        # scripts/check_health.py, appelé par le smoke test de deploy.yml, activé après
+        # confirmation que la production était saine - 39759fe : ok=true, 0 table
+        # manquante, 0 DDL écartée).
+        # La séparation est délibérée : `status` répond « le service tourne », et doit
+        # rester vrai pour que le déploiement PORTANT LE CORRECTIF puisse aboutir ;
+        # `schema.ok` répond « la base est complète », et c'est lui qui échoue le
+        # déploiement. Les inverser rendrait une dégradation irréparable par déploiement.
+        logger.warning(f"/health: schéma DÉGRADÉ - tables manquantes={missing}, "
+                       f"DDL écartées={len(_SCHEMA_DDL_FAILURES)}")
+    if not full:
+        return out
     # Mémoire / threads / uptime / pool DB du processus : un redémarrage récent
     # (uptime court) ou une mémoire proche de la limite se lisent ici.
     out["process"] = _process_stats()
@@ -143,17 +171,6 @@ def health() -> dict[str, Any]:
     if not schema_ok:
         # Visible dans la réponse, pas seulement dans les logs du serveur.
         out["schema"]["details"] = _SCHEMA_DDL_FAILURES[:10]
-        # NB : `status` reste volontairement "ok" même ici. Ce n'est plus un aveu
-        # d'impuissance : `schema.ok` EST désormais bloquant au déploiement (cf.
-        # scripts/check_health.py, appelé par le smoke test de deploy.yml, activé après
-        # confirmation que la production était saine - 39759fe : ok=true, 0 table
-        # manquante, 0 DDL écartée).
-        # La séparation est délibérée : `status` répond « le service tourne », et doit
-        # rester vrai pour que le déploiement PORTANT LE CORRECTIF puisse aboutir ;
-        # `schema.ok` répond « la base est complète », et c'est lui qui échoue le
-        # déploiement. Les inverser rendrait une dégradation irréparable par déploiement.
-        logger.warning(f"/health: schéma DÉGRADÉ - tables manquantes={missing}, "
-                       f"DDL écartées={len(_SCHEMA_DDL_FAILURES)}")
     return out
 
 

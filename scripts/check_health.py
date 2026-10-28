@@ -56,10 +56,15 @@ def problems(health) -> list[str]:
                    "schema integrity check?")
     elif schema.get("ok") is not True:
         missing = schema.get("missing_tables") or []
+        # The statements that failed are served with the write key only: the deploy smoke
+        # test reads /health anonymously, and its log is public.
+        details = schema.get("details")
         out.append(
             f"SCHEMA DEGRADED: missing_tables={missing} "
-            f"ddl_failures={schema.get('ddl_failures')} details={schema.get('details')}. "
-            "The startup DDL fails open, so the app answers /health while endpoints that "
+            f"ddl_failures={schema.get('ddl_failures')} "
+            + (f"details={details}. " if details else
+               "(the statements are in the /health body served with the write key). ")
+            + "The startup DDL fails open, so the app answers /health while endpoints that "
             "need those tables return 500.")
     return out
 

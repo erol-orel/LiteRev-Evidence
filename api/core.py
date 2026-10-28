@@ -29,20 +29,31 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("literev-api")
 
 # ─── Aucune clé d'API dans un message ────────────────────────────────────────────────
-#: Les réglages dont la clé voyage dans l'URL : OpenAlex la prend en paramètre `api_key`.
-#: Une erreur HTTP de requests cite son URL, et la raison d'échec d'une source est
-#: enregistrée avec la recherche puis servie par sa carte PRISMA, sans clé d'API.
-URL_KEY_SETTINGS = ("OPENALEX_API_KEY",)
-_URL_KEY_PARAM_RE = re.compile(r"(?i)\b(api_key=)[^&\s'\"<>]+")
+#: Les clés des sources mesurées, celles qu'un texte d'erreur peut citer : OpenAlex et NCBI
+#: les prennent en paramètre d'URL (`api_key`), et une erreur HTTP de requests cite l'URL
+#: appelée ; NCBI répète la sienne dans le corps d'un 429 ; Semantic Scholar et CORE les
+#: prennent en en-tête, et une trace peut les porter. La raison d'échec d'une source est
+#: enregistrée avec la recherche puis servie par sa carte PRISMA, sans clé d'API. Le nom
+#: date du temps où une seule clé voyageait dans l'URL (audit A2-08 : trois noms manquaient).
+URL_KEY_SETTINGS = ("OPENALEX_API_KEY", "NCBI_API_KEY", "SEMANTIC_SCHOLAR_API_KEY", "CORE_API_KEY")
+#: Les autres secrets du processus : jamais dans une URL, mais une ligne de journal qui en
+#: porterait un par accident sort caviardée elle aussi.
+_OTHER_KEY_SETTINGS = ("WRITE_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY")
+_URL_KEY_PARAM_RE = re.compile(r"(?i)\b(api[_-]?key=)[^&\s'\"<>]+")
+#: Le champ `api-key` (ou `api_key`, `apiKey`) d'un corps JSON : NCBI répond à un dépassement
+#: de quota par `{"error": "API rate limit exceeded", "api-key": "<valeur>", ...}`.
+_KEY_FIELD_RE = re.compile(r"(?i)(\"api[_-]?key\"\s*:\s*\")[^\"]*(\")")
 
 
 def redact_keys(text: object) -> str:
-    """`text` sans aucune valeur de clé : le paramètre `api_key` d'une URL, et la valeur de
-    chaque réglage de URL_KEY_SETTINGS où qu'elle apparaisse, brute ou encodée pour une
-    URL. À appliquer AVANT de tronquer : une clé coupée en deux ne se reconnaît plus."""
+    """`text` sans aucune valeur de clé : le paramètre `api_key` d'une URL, le champ
+    `api-key` d'un corps JSON, et la valeur de chaque réglage de URL_KEY_SETTINGS et
+    _OTHER_KEY_SETTINGS où qu'elle apparaisse, brute ou encodée pour une URL. À appliquer
+    AVANT de tronquer : une clé coupée en deux ne se reconnaît plus."""
     from urllib.parse import quote, quote_plus
     out = _URL_KEY_PARAM_RE.sub(r"\1<redacted>", "" if text is None else str(text))
-    for name in URL_KEY_SETTINGS:
+    out = _KEY_FIELD_RE.sub(r"\1<redacted>\2", out)
+    for name in URL_KEY_SETTINGS + _OTHER_KEY_SETTINGS:
         value = (os.getenv(name) or "").strip()
         if len(value) >= 8:
             for form in {value, quote(value, safe=""), quote_plus(value)}:
@@ -51,21 +62,58 @@ def redact_keys(text: object) -> str:
 
 
 class _RedactKeysFilter(logging.Filter):
-    """Les lignes du journal de l'API passent par `redact_keys` : un message d'exception de
-    requests cite l'URL appelée, clé comprise."""
+    """Tout enregistrement qui passe ici sort sans valeur de clé : le message, la trace
+    (`exc_info`, rendue une fois et gardée dans `exc_text`, que le formateur reprend telle
+    quelle au lieu de la rendre lui-même) et la pile (`stack_info`).
+
+    Posé sur le logger de l'API, et par `install_log_redaction` sur chaque handler en
+    place : la trace « Exception in ASGI application » passe par le logger d'uvicorn, pas
+    par celui de l'API, et le filtre d'un logger ne voit que ses propres enregistrements.
+    Un filtre de handler voit tout ce que ce handler écrit, d'où qu'il vienne (audit
+    A11-06, A4-09)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             message = record.getMessage()
+            clean = redact_keys(message)
+            if clean != message:
+                record.msg, record.args = clean, None
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = redact_keys(record.exc_text)
+            if record.stack_info:
+                record.stack_info = redact_keys(record.stack_info)
         except Exception:                                   # noqa: BLE001 - jamais bloquant
-            return True
-        clean = redact_keys(message)
-        if clean != message:
-            record.msg, record.args = clean, None
+            pass
         return True
 
 
 logger.addFilter(_RedactKeysFilter())
+
+#: Les loggers dont les handlers écrivent le journal du serveur. uvicorn pose les siens sur
+#: `uvicorn` et `uvicorn.access` (sans propagation vers la racine) et y fait remonter
+#: `uvicorn.error` ; gunicorn fait de même avec les siens ; tout le reste remonte à la racine.
+_LOG_ROOTS = ("", "uvicorn", "uvicorn.error", "uvicorn.access",
+              "gunicorn", "gunicorn.error", "gunicorn.access")
+
+
+def install_log_redaction() -> int:
+    """Pose le filtre de caviardage sur chaque handler des loggers de `_LOG_ROOTS`, une fois
+    par handler. Appelé à l'import, et de nouveau au démarrage de l'application : uvicorn
+    configure ses handlers avant d'importer l'application, mais un handler posé plus tard
+    (un outil, un test) est couvert par l'appel suivant. Renvoie le nombre de handlers
+    couverts."""
+    covered = 0
+    for name in _LOG_ROOTS:
+        for handler in logging.getLogger(name).handlers:
+            if not any(isinstance(f, _RedactKeysFilter) for f in handler.filters):
+                handler.addFilter(_RedactKeysFilter())
+            covered += 1
+    return covered
+
+
+install_log_redaction()
 
 # ─── Chargement .env ─────────────────────────────────────────────────────────────────
 # La liste des fichiers, leur ordre et leur analyse vivent dans env_files, et c'est le SEUL
@@ -397,7 +445,10 @@ app.add_middleware(
 def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     if not WRITE_API_KEY:
         raise HTTPException(status_code=503, detail="Server not configured for authenticated writes")
-    if not x_api_key or not _secrets.compare_digest(x_api_key, WRITE_API_KEY):
+    # Comparaison en octets (`key_is_valid`) : `compare_digest` lève TypeError sur une
+    # chaîne qui porte un caractère non ASCII, et un en-tête `X-API-Key` mal formé
+    # répondait 500 avec sa trace au lieu de 401 (audit A11-16).
+    if not key_is_valid(x_api_key):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 

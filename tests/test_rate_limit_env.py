@@ -34,6 +34,6 @@ def test_health_reports_the_limits_in_force():
             pass
     except Exception:
         pytest.skip("main.engine cannot reach the database")
-    body = TestClient(main.app).get("/health").json()
+    body = TestClient(main.app).get("/health", headers={"X-API-Key": "test-write-key"}).json()
     assert body["rate_limit"] == {"general_per_min": 600, "expensive_per_min": 30,
                                   "expensive_global_per_min": 120}
