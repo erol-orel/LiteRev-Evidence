@@ -15,7 +15,7 @@ from gesica_i18n import localize_gesica as _localize_gesica
 from .core import _msg, app, engine, logger
 from .documents import _extract_gesica_evidence
 from .corpus import _canonical_source
-from .scenario_store import screening_status_sql
+from .scenario_store import CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, screening_status_sql
 
 # GESICA_ENRICHED et GESICA_SCENARIO_METADATA sont désormais stockés en base de données (user_scenarios is_system=TRUE)
 # Les imports statiques ci-dessous sont conservés pour compatibilité ascendante uniquement
@@ -740,8 +740,10 @@ def get_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dic
 @app.get("/gesica/scenarios/{scenario_id}/corpus")
 def get_scenario_corpus(
     scenario_id: str,
-    limit: int = 100000,
-    offset: int = 0,
+    # Les MÊMES bornes que la route déléguée : sans elles, ce jumeau servait le corpus
+    # entier à qui omettait `limit` (cf. CORPUS_PAGE_MAX dans scenario_store).
+    limit: int = Query(CORPUS_PAGE_DEFAULT, ge=1, le=CORPUS_PAGE_MAX),
+    offset: int = Query(0, ge=0),
     year_from: int | None = None,
     year_to: int | None = None,
     fulltext_only: bool = False,

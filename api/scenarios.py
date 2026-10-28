@@ -18,6 +18,8 @@ from .core import (_msg, _norm_lang, app, client_ip, engine, logger,
                    require_api_key)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
+    CORPUS_PAGE_DEFAULT,
+    CORPUS_PAGE_MAX,
     KINDS,
     _get_scenario_threshold,
     _get_user_scenario_or_404,
@@ -1012,8 +1014,8 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -
 @app.get("/user-scenarios/{scenario_id}/corpus")
 def get_user_scenario_corpus(
     scenario_id: str,
-    limit: int = 100000,
-    offset: int = 0,
+    limit: int = Query(CORPUS_PAGE_DEFAULT, ge=1, le=CORPUS_PAGE_MAX),
+    offset: int = Query(0, ge=0),
     year_from: int | None = None,
     year_to: int | None = None,
     fulltext_only: bool = False,
@@ -1059,17 +1061,30 @@ def get_user_scenario_corpus(
         raise HTTPException(status_code=422,
                             detail="sort doit valoir relevance, year_desc ou year_asc")
     row = _get_user_scenario_or_404(scenario_id)
-    # Endpoint ouvert : borne limit/offset (un ?limit=100000000 matérialiserait toute
-    # la jointure en RAM/JSON). 100000 couvre largement le plus gros corpus.
-    limit = max(1, min(int(limit), 100000))
+    # Endpoint ouvert : la page est bornée par `Query(..., le=CORPUS_PAGE_MAX)`, donc un
+    # `?limit=100000` répond 422 avant d'arriver ici. L'ancienne borne (100 000, « couvre
+    # largement le plus gros corpus ») ÉTAIT le corpus entier : 109 Mo pour 41 000
+    # articles, et le processus tué pour mémoire le 28 octobre 2026.
+    # Un appelant DIRECT (une autre route qui délègue ici, un test) ne passe pas par
+    # FastAPI : les valeurs par défaut sont alors les objets `Query(...)` eux-mêmes. Ce
+    # qui n'est pas un entier vaut la valeur par défaut, et la borne tient aussi pour lui.
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        limit = CORPUS_PAGE_DEFAULT
+    if not isinstance(offset, int) or isinstance(offset, bool):
+        offset = 0
+    limit = max(1, min(int(limit), CORPUS_PAGE_MAX))
     offset = max(0, int(offset))
-    # Un appelant DIRECT (une autre route qui délègue ici) ne passe pas par FastAPI, et la
-    # valeur par défaut d'`abstract_chars` est alors l'objet `Query(...)` lui-même, qui
-    # n'est pas None : la requête partait tronquée sur un paramètre impossible à lier.
-    # Ce qui n'est pas un entier ne tronque rien, comme l'absence du paramètre.
+    # Même protection pour `abstract_chars` : l'objet `Query(None, ...)` n'est pas None, et
+    # la requête partait tronquée sur un paramètre impossible à lier. Ce qui n'est pas un
+    # entier ne tronque rien, comme l'absence du paramètre.
     if not isinstance(abstract_chars, int) or isinstance(abstract_chars, bool):
         abstract_chars = None
     _abstract_sql = "d.abstract" if abstract_chars is None else "LEFT(d.abstract, :abstract_chars)"
+    # Par article : son résumé a-t-il été coupé par `abstract_chars` ? L'écran affiche
+    # l'extrait et va chercher le résumé entier (/documents/{id}) au dépliage, seulement
+    # quand il manque quelque chose.
+    _abstract_cut_sql = ("FALSE" if abstract_chars is None
+                         else "(length(d.abstract) > :abstract_chars)")
     _year_order = {"year_desc": "d.year DESC NULLS LAST, ",
                    "year_asc": "d.year ASC NULLS LAST, "}.get(sort, "")
     # Seuil effectif : paramètre explicite (curseur en direct) > seuil EN VIGUEUR du
@@ -1150,7 +1165,8 @@ def get_user_scenario_corpus(
             """), {k: v for k, v in params.items() if k not in ('limit', 'offset')}).scalar() or 0)
         articles = conn.execute(text(f"""
             SELECT
-                d.id, d.title, {_abstract_sql} AS abstract, d.year, d.source, d.url,
+                d.id, d.title, {_abstract_sql} AS abstract, {_abstract_cut_sql} AS abstract_cut,
+                d.year, d.source, d.url,
                 d.authors, d.doi, d.journal, d.keywords, d.language,
                 d.study_design, d.sample_size, d.country, d.citation_count,
                 d.open_access, d.pmid, d.publication_type, d.quality_score,
