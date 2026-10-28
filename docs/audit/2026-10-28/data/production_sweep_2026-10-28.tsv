@@ -1,0 +1,207 @@
+status	seconds	bytes	route	scenario	error
+200	1.26	72	/activity		
+422	0.74	91	/alerts/subscriptions		{"detail":[{"type":"missing","loc":["query","email"],"msg":"Field required","input":null}]}
+200	0.85	902	/codebook/templates		
+200	44.27	29245941	/corpus/fulltext-stats		
+200	4.28	2629	/corpus/stats		
+200	4.39	77406	/corpus/stats/by-year		
+200	40.25	58872	/corpus/stats/by-year/named		
+200	0.74	73	/enrichment/jobs		
+200	2.98	221	/enrichment/status		
+200	13.02	141679	/filters-options		
+200	0.48	79	/geo/nuts/status		
+200	0.48	192	/geo/resolve		
+200	2.11	68051	/geoai4ei/stats		
+200	5.47	373	/gesica/deduplication/status		
+200	0.49	2	/gesica/scenarios		
+200	1.0	160	/gesica/stats		
+200	0.49	1185	/health		
+200	0.47	1233	/living-review/status		
+401	0.46	28	/llm-usage		{"detail":"Invalid API key"}
+401	0.45	28	/model/connectors		{"detail":"Invalid API key"}
+200	0.46	2622	/model/outcome-templates		
+200	0.47	92	/reliefweb/reports		
+200	0.51	229	/reliefweb/status		
+200	0.44	62	/search/limits		
+200	1.84	1257	/sources/health		
+200	0.53	4082	/study-design-vocabulary		
+200	0.82	812	/terrain/climate		
+200	0.45	441	/terrain/demographics		
+200	0.95	1597	/terrain/epidemic		
+200	0.62	636	/terrain/geo		
+200	0.45	1198	/terrain/informal-signals		
+200	0.63	572	/terrain/meteo		
+200	0.51	1307	/terrain/pharmacies		
+200	0.46	1679	/user-scenario-folders		
+200	7.32	264394	/user-scenarios		
+401	0.46	28	/user-scenarios/by-owner		{"detail":"Invalid API key"}
+404	0.46	53	/gesica/scenarios/{scenario_id}	COVID susceptibility (41k)	{"detail":"Scénario 'usr-30e319447093' non trouvé"}
+404	0.49	53	/gesica/scenarios/{scenario_id}	HPAI exposure (8k)	{"detail":"Scénario 'usr-be61e0ad490a' non trouvé"}
+200	0.53	154	/gesica/scenarios/{scenario_id}/clustering	COVID susceptibility (41k)	
+200	0.93	200226	/gesica/scenarios/{scenario_id}/clustering	HPAI exposure (8k)	
+200	0.51	103	/gesica/scenarios/{scenario_id}/clustering/status	COVID susceptibility (41k)	
+200	0.85	200242	/gesica/scenarios/{scenario_id}/clustering/status	HPAI exposure (8k)	
+200	0.71	56518	/gesica/scenarios/{scenario_id}/concept-graph	COVID susceptibility (41k)	
+200	0.89	192545	/gesica/scenarios/{scenario_id}/concept-graph	HPAI exposure (8k)	
+502	65.56	166	/gesica/scenarios/{scenario_id}/corpus	COVID susceptibility (41k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.56	166	/gesica/scenarios/{scenario_id}/corpus	HPAI exposure (8k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.57	166	/gesica/scenarios/{scenario_id}/detail	COVID susceptibility (41k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.45	166	/gesica/scenarios/{scenario_id}/detail	HPAI exposure (8k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.47	166	/gesica/scenarios/{scenario_id}/double-blind/conflicts	COVID susceptibility (41k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.46	166	/gesica/scenarios/{scenario_id}/double-blind/conflicts	HPAI exposure (8k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.52	166	/gesica/scenarios/{scenario_id}/double-blind/kappa	COVID susceptibility (41k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.48	166	/gesica/scenarios/{scenario_id}/double-blind/kappa	HPAI exposure (8k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.45	166	/gesica/scenarios/{scenario_id}/evidence-brief	COVID susceptibility (41k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.51	166	/gesica/scenarios/{scenario_id}/evidence-brief	HPAI exposure (8k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.45	166	/gesica/scenarios/{scenario_id}/evidence-brief/pdf	COVID susceptibility (41k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.45	166	/gesica/scenarios/{scenario_id}/evidence-brief/pdf	HPAI exposure (8k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.46	166	/gesica/scenarios/{scenario_id}/knowledge-graph	COVID susceptibility (41k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.45	166	/gesica/scenarios/{scenario_id}/knowledge-graph	HPAI exposure (8k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+502	0.46	166	/gesica/scenarios/{scenario_id}/pico	COVID susceptibility (41k)	<html> <head><title>502 Bad Gateway</title></head> <body> <center><h1>502 Bad Gateway</h1></center> <hr><center>nginx/1.18.0 (Ubuntu)</center> </body> </h
+200	1.86	1028961	/gesica/scenarios/{scenario_id}/pico	HPAI exposure (8k)	
+200	2.44	1232567	/gesica/scenarios/{scenario_id}/pico-bulk	COVID susceptibility (41k)	
+200	1.37	1028961	/gesica/scenarios/{scenario_id}/pico-bulk	HPAI exposure (8k)	
+200	1.34	174113	/gesica/scenarios/{scenario_id}/pico-stats	COVID susceptibility (41k)	
+200	1.01	103536	/gesica/scenarios/{scenario_id}/pico-stats	HPAI exposure (8k)	
+200	2.11	8153	/gesica/scenarios/{scenario_id}/prisma	COVID susceptibility (41k)	
+200	3.1	15765	/gesica/scenarios/{scenario_id}/prisma	HPAI exposure (8k)	
+200	0.63	225	/gesica/scenarios/{scenario_id}/screening	COVID susceptibility (41k)	
+200	0.52	226	/gesica/scenarios/{scenario_id}/screening	HPAI exposure (8k)	
+200	0.87	225	/gesica/scenarios/{scenario_id}/screening-progress	COVID susceptibility (41k)	
+200	0.52	226	/gesica/scenarios/{scenario_id}/screening-progress	HPAI exposure (8k)	
+200	0.55	172	/scenarios/{scenario_id}/change-report	COVID susceptibility (41k)	
+200	0.45	172	/scenarios/{scenario_id}/change-report	HPAI exposure (8k)	
+200	4.9	44294	/scenarios/{scenario_id}/epidemic-parameters/candidates	COVID susceptibility (41k)	
+200	5.36	56165	/scenarios/{scenario_id}/epidemic-parameters/candidates	HPAI exposure (8k)	
+200	0.57	17	/scenarios/{scenario_id}/evidence-brief/generate/status	COVID susceptibility (41k)	
+200	0.46	17	/scenarios/{scenario_id}/evidence-brief/generate/status	HPAI exposure (8k)	
+200	0.85	38077	/scenarios/{scenario_id}/evidence-brief/llm	COVID susceptibility (41k)	
+200	1.09	39374	/scenarios/{scenario_id}/evidence-brief/llm	HPAI exposure (8k)	
+401	0.6	28	/scenarios/{scenario_id}/model/data	COVID susceptibility (41k)	{"detail":"Invalid API key"}
+401	0.48	28	/scenarios/{scenario_id}/model/data	HPAI exposure (8k)	{"detail":"Invalid API key"}
+200	0.48	163	/scenarios/{scenario_id}/model/monitor	COVID susceptibility (41k)	
+200	0.46	163	/scenarios/{scenario_id}/model/monitor	HPAI exposure (8k)	
+200	0.47	115	/scenarios/{scenario_id}/model/run	COVID susceptibility (41k)	
+200	0.45	115	/scenarios/{scenario_id}/model/run	HPAI exposure (8k)	
+200	0.58	20531	/scenarios/{scenario_id}/model/spec	COVID susceptibility (41k)	
+200	0.58	21021	/scenarios/{scenario_id}/model/spec	HPAI exposure (8k)	
+200	0.45	78	/scenarios/{scenario_id}/model/spec/proposal	COVID susceptibility (41k)	
+200	0.48	78	/scenarios/{scenario_id}/model/spec/proposal	HPAI exposure (8k)	
+200	0.48	17	/scenarios/{scenario_id}/model/train/status	COVID susceptibility (41k)	
+200	0.45	17	/scenarios/{scenario_id}/model/train/status	HPAI exposure (8k)	
+200	0.47	1970	/scenarios/{scenario_id}/recommended-actions	COVID susceptibility (41k)	
+200	0.47	36	/scenarios/{scenario_id}/recommended-actions	HPAI exposure (8k)	
+200	2.57	206	/scenarios/{scenario_id}/rerank/status	COVID susceptibility (41k)	
+200	0.67	204	/scenarios/{scenario_id}/rerank/status	HPAI exposure (8k)	
+200	4.26	542	/scenarios/{scenario_id}/seir/projection	COVID susceptibility (41k)	
+200	4.29	119962	/scenarios/{scenario_id}/seir/projection	HPAI exposure (8k)	
+200	0.62	1167	/scenarios/{scenario_id}/settings	COVID susceptibility (41k)	
+200	0.68	1165	/scenarios/{scenario_id}/settings	HPAI exposure (8k)	
+200	3.47	3321	/scenarios/{scenario_id}/threshold-curve	COVID susceptibility (41k)	
+200	1.09	2806	/scenarios/{scenario_id}/threshold-curve	HPAI exposure (8k)	
+200	0.58	30428	/scenarios/{scenario_id}/variables	COVID susceptibility (41k)	
+200	0.7	79588	/scenarios/{scenario_id}/variables	HPAI exposure (8k)	
+200	0.46	17	/scenarios/{scenario_id}/variables/generate/status	COVID susceptibility (41k)	
+200	0.47	17	/scenarios/{scenario_id}/variables/generate/status	HPAI exposure (8k)	
+200	0.79	50	/user-scenarios/{scenario_id}/abstracts/missing	COVID susceptibility (41k)	
+200	0.61	49	/user-scenarios/{scenario_id}/abstracts/missing	HPAI exposure (8k)	
+200	0.48	58	/user-scenarios/{scenario_id}/articles/added	COVID susceptibility (41k)	
+200	0.5	5096	/user-scenarios/{scenario_id}/articles/added	HPAI exposure (8k)	
+200	0.61	40488	/user-scenarios/{scenario_id}/clustering	COVID susceptibility (41k)	
+200	1.05	200226	/user-scenarios/{scenario_id}/clustering	HPAI exposure (8k)	
+200	0.59	40504	/user-scenarios/{scenario_id}/clustering/status	COVID susceptibility (41k)	
+200	0.92	200242	/user-scenarios/{scenario_id}/clustering/status	HPAI exposure (8k)	
+200	0.56	15836	/user-scenarios/{scenario_id}/codebook	COVID susceptibility (41k)	
+200	0.56	15836	/user-scenarios/{scenario_id}/codebook	HPAI exposure (8k)	
+200	0.64	5810	/user-scenarios/{scenario_id}/codebook/unmapped	COVID susceptibility (41k)	
+200	1.22	5475	/user-scenarios/{scenario_id}/codebook/unmapped	HPAI exposure (8k)	
+200	0.72	56518	/user-scenarios/{scenario_id}/concept-graph	COVID susceptibility (41k)	
+200	0.91	192545	/user-scenarios/{scenario_id}/concept-graph	HPAI exposure (8k)	
+200	17.07	108992894	/user-scenarios/{scenario_id}/corpus	COVID susceptibility (41k)	
+200	4.57	18857796	/user-scenarios/{scenario_id}/corpus	HPAI exposure (8k)	
+200	2.49	836	/user-scenarios/{scenario_id}/counts	COVID susceptibility (41k)	
+200	0.92	820	/user-scenarios/{scenario_id}/counts	HPAI exposure (8k)	
+200	0.48	47	/user-scenarios/{scenario_id}/decisions/imports	COVID susceptibility (41k)	
+200	0.49	429	/user-scenarios/{scenario_id}/decisions/imports	HPAI exposure (8k)	
+200	2.19	9493	/user-scenarios/{scenario_id}/detail	COVID susceptibility (41k)	
+200	1.28	18679	/user-scenarios/{scenario_id}/detail	HPAI exposure (8k)	
+200	0.55	2	/user-scenarios/{scenario_id}/double-blind/conflicts	COVID susceptibility (41k)	
+200	0.5	2	/user-scenarios/{scenario_id}/double-blind/conflicts	HPAI exposure (8k)	
+422	0.44	99	/user-scenarios/{scenario_id}/double-blind/decisions	COVID susceptibility (41k)	{"detail":[{"type":"missing","loc":["query","reviewer_code"],"msg":"Field required","input":null}]}
+422	0.54	99	/user-scenarios/{scenario_id}/double-blind/decisions	HPAI exposure (8k)	{"detail":[{"type":"missing","loc":["query","reviewer_code"],"msg":"Field required","input":null}]}
+200	0.49	1054	/user-scenarios/{scenario_id}/double-blind/kappa	COVID susceptibility (41k)	
+200	0.48	1054	/user-scenarios/{scenario_id}/double-blind/kappa	HPAI exposure (8k)	
+422	0.47	99	/user-scenarios/{scenario_id}/double-blind/queue	COVID susceptibility (41k)	{"detail":[{"type":"missing","loc":["query","reviewer_code"],"msg":"Field required","input":null}]}
+422	0.46	99	/user-scenarios/{scenario_id}/double-blind/queue	HPAI exposure (8k)	{"detail":[{"type":"missing","loc":["query","reviewer_code"],"msg":"Field required","input":null}]}
+200	10.01	1175	/user-scenarios/{scenario_id}/embedding-status	COVID susceptibility (41k)	
+200	2.31	1153	/user-scenarios/{scenario_id}/embedding-status	HPAI exposure (8k)	
+200	2.05	48898	/user-scenarios/{scenario_id}/evidence-brief	COVID susceptibility (41k)	
+200	0.71	51739	/user-scenarios/{scenario_id}/evidence-brief	HPAI exposure (8k)	
+200	1.79	195218	/user-scenarios/{scenario_id}/evidence-brief/pdf	COVID susceptibility (41k)	
+200	1.45	178580	/user-scenarios/{scenario_id}/evidence-brief/pdf	HPAI exposure (8k)	
+200	0.78	8277	/user-scenarios/{scenario_id}/evidence-gaps	COVID susceptibility (41k)	
+200	0.69	10471	/user-scenarios/{scenario_id}/evidence-gaps	HPAI exposure (8k)	
+200	2.47	28956	/user-scenarios/{scenario_id}/evidence-report	COVID susceptibility (41k)	
+200	1.95	35418	/user-scenarios/{scenario_id}/evidence-report	HPAI exposure (8k)	
+200	1.2	432355	/user-scenarios/{scenario_id}/extraction/articles	COVID susceptibility (41k)	
+200	1.24	479740	/user-scenarios/{scenario_id}/extraction/articles	HPAI exposure (8k)	
+200	1.04	3653	/user-scenarios/{scenario_id}/extraction/coverage	COVID susceptibility (41k)	
+200	1.0	3691	/user-scenarios/{scenario_id}/extraction/coverage	HPAI exposure (8k)	
+200	0.65	0	/user-scenarios/{scenario_id}/extraction/dataset	COVID susceptibility (41k)	
+200	0.84	1926	/user-scenarios/{scenario_id}/extraction/dataset	HPAI exposure (8k)	
+200	0.54	4868	/user-scenarios/{scenario_id}/extraction/geography	COVID susceptibility (41k)	
+200	0.58	7239	/user-scenarios/{scenario_id}/extraction/geography	HPAI exposure (8k)	
+200	1.1	158749	/user-scenarios/{scenario_id}/extraction/pooled	COVID susceptibility (41k)	
+200	2.45	215727	/user-scenarios/{scenario_id}/extraction/pooled	HPAI exposure (8k)	
+200	1.89	50996	/user-scenarios/{scenario_id}/extraction/report	COVID susceptibility (41k)	
+200	4.85	83302	/user-scenarios/{scenario_id}/extraction/report	HPAI exposure (8k)	
+200	0.6	266	/user-scenarios/{scenario_id}/extraction/review/summary	COVID susceptibility (41k)	
+200	0.77	414	/user-scenarios/{scenario_id}/extraction/review/summary	HPAI exposure (8k)	
+200	0.62	292	/user-scenarios/{scenario_id}/extraction/status	COVID susceptibility (41k)	
+200	0.69	293	/user-scenarios/{scenario_id}/extraction/status	HPAI exposure (8k)	
+200	0.6	897	/user-scenarios/{scenario_id}/extraction/variable-gap	COVID susceptibility (41k)	
+200	0.66	587	/user-scenarios/{scenario_id}/extraction/variable-gap	HPAI exposure (8k)	
+200	0.53	198	/user-scenarios/{scenario_id}/findings/status	COVID susceptibility (41k)	
+200	0.54	195	/user-scenarios/{scenario_id}/findings/status	HPAI exposure (8k)	
+200	3.18	3969388	/user-scenarios/{scenario_id}/knowledge-graph	COVID susceptibility (41k)	
+200	1.64	3982973	/user-scenarios/{scenario_id}/knowledge-graph	HPAI exposure (8k)	
+200	0.91	258	/user-scenarios/{scenario_id}/learned-ranking	COVID susceptibility (41k)	
+200	0.61	2998	/user-scenarios/{scenario_id}/learned-ranking	HPAI exposure (8k)	
+200	0.6	458	/user-scenarios/{scenario_id}/model-status	COVID susceptibility (41k)	
+200	0.54	457	/user-scenarios/{scenario_id}/model-status	HPAI exposure (8k)	
+200	1.83	4910	/user-scenarios/{scenario_id}/outputs	COVID susceptibility (41k)	
+200	0.88	4762	/user-scenarios/{scenario_id}/outputs	HPAI exposure (8k)	
+200	0.45	68	/user-scenarios/{scenario_id}/outputs/rebuild/status	COVID susceptibility (41k)	
+200	0.48	68	/user-scenarios/{scenario_id}/outputs/rebuild/status	HPAI exposure (8k)	
+200	1.44	1232567	/user-scenarios/{scenario_id}/pico	COVID susceptibility (41k)	
+200	1.34	1028961	/user-scenarios/{scenario_id}/pico	HPAI exposure (8k)	
+200	1.44	1232567	/user-scenarios/{scenario_id}/pico-bulk	COVID susceptibility (41k)	
+200	1.26	1028961	/user-scenarios/{scenario_id}/pico-bulk	HPAI exposure (8k)	
+200	1.2	174113	/user-scenarios/{scenario_id}/pico-stats	COVID susceptibility (41k)	
+200	0.94	103573	/user-scenarios/{scenario_id}/pico-stats	HPAI exposure (8k)	
+200	0.47	155	/user-scenarios/{scenario_id}/pipeline/status	COVID susceptibility (41k)	
+200	0.49	155	/user-scenarios/{scenario_id}/pipeline/status	HPAI exposure (8k)	
+200	0.45	139	/user-scenarios/{scenario_id}/populate/status	COVID susceptibility (41k)	
+200	0.49	139	/user-scenarios/{scenario_id}/populate/status	HPAI exposure (8k)	
+200	1.8	8153	/user-scenarios/{scenario_id}/prisma	COVID susceptibility (41k)	
+200	1.01	15765	/user-scenarios/{scenario_id}/prisma	HPAI exposure (8k)	
+200	0.49	55	/user-scenarios/{scenario_id}/questions	COVID susceptibility (41k)	
+200	0.46	55	/user-scenarios/{scenario_id}/questions	HPAI exposure (8k)	
+200	0.6	225	/user-scenarios/{scenario_id}/screening	COVID susceptibility (41k)	
+200	0.56	226	/user-scenarios/{scenario_id}/screening	HPAI exposure (8k)	
+200	0.62	225	/user-scenarios/{scenario_id}/screening-progress	COVID susceptibility (41k)	
+200	0.51	226	/user-scenarios/{scenario_id}/screening-progress	HPAI exposure (8k)	
+200	0.47	4379	/user-scenarios/{scenario_id}/search-strategy	COVID susceptibility (41k)	
+200	0.46	8952	/user-scenarios/{scenario_id}/search-strategy	HPAI exposure (8k)	
+200	0.58	12935	/user-scenarios/{scenario_id}/source-query-plan	COVID susceptibility (41k)	
+200	0.65	31278	/user-scenarios/{scenario_id}/source-query-plan	HPAI exposure (8k)	
+200	0.77	160	/user-scenarios/{scenario_id}/sources/failed	COVID susceptibility (41k)	
+200	0.51	160	/user-scenarios/{scenario_id}/sources/failed	HPAI exposure (8k)	
+200	0.5	114	/user-scenarios/{scenario_id}/subset	COVID susceptibility (41k)	
+200	0.51	114	/user-scenarios/{scenario_id}/subset	HPAI exposure (8k)	
+200	7.69	45706	/user-scenarios/{scenario_id}/variables-of-interest	COVID susceptibility (41k)	
+200	2.6	63750	/user-scenarios/{scenario_id}/variables-of-interest	HPAI exposure (8k)	
+422	0.56	168	/user-scenarios/{scenario_id}/variables-of-interest/crosstab	COVID susceptibility (41k)	{"detail":[{"type":"missing","loc":["query","rows"],"msg":"Field required","input":null},{"type":"missing","loc":["query","cols"],"msg":"Field required","input"
+422	0.47	168	/user-scenarios/{scenario_id}/variables-of-interest/crosstab	HPAI exposure (8k)	{"detail":[{"type":"missing","loc":["query","rows"],"msg":"Field required","input":null},{"type":"missing","loc":["query","cols"],"msg":"Field required","input"
+200	0.73	4946	/user-scenarios/{scenario_id}/variables-of-interest/model-evidence	COVID susceptibility (41k)	
+200	1.29	9288	/user-scenarios/{scenario_id}/variables-of-interest/model-evidence	HPAI exposure (8k)	
