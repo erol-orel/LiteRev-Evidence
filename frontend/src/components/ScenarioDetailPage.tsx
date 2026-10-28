@@ -25,6 +25,7 @@ import {
   fetchScenarioDetail,
   patchUserScenario,
   fetchScenarioCorpus,
+  fetchDocumentDetail,
   fetchScenarioClustering,
   fetchScenarioClusteringStatus,
   askScenarioRagStreamFiltered,
@@ -2691,6 +2692,14 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
 // délai dépassé). Les compteurs et distributions restent calculés sur le corpus
 // ENTIER par le serveur ; seule la liste est paginée (« Charger plus »).
 const CORPUS_PAGE_SIZE = 200;
+// La plus grande page que le serveur sert (CORPUS_PAGE_MAX, api/scenario_store.py) :
+// au-dessus il répond 422. Les relectures « des pages déjà affichées » s'y arrêtent.
+const CORPUS_PAGE_MAX = 1000;
+// La liste n'affiche qu'un extrait du résumé ; le résumé entier est lu au dépliage
+// (/documents/{id}) quand l'extrait a été coupé. 200 résumés entiers pesaient 650 Ko
+// à chaque ouverture de la page, pour un texte que personne ne lisait replié.
+const ABSTRACT_EXCERPT_CHARS = 600;
+const pageOf = (shownRows: number) => Math.min(CORPUS_PAGE_MAX, Math.max(CORPUS_PAGE_SIZE, shownRows));
 
 /** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md. */
 /** Le MÊME sélecteur de format partout où l'on peut sortir une liste d'articles :
@@ -3152,7 +3161,8 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
     setSearching(true);
     const tid = setTimeout(() => {
       fetchScenarioCorpus(scenarioId, {
-        limit: CORPUS_PAGE_SIZE, ...(threshold != null ? { threshold } : {}), ...search,
+        limit: CORPUS_PAGE_SIZE, abstractChars: ABSTRACT_EXCERPT_CHARS,
+        ...(threshold != null ? { threshold } : {}), ...search,
       })
         .then(d => { if (!cancelled) setData(d); })
         .catch(() => {})
@@ -3165,7 +3175,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   useEffect(() => {
     setLoading(true);
     setError(null);
-    fetchScenarioCorpus(scenarioId, { limit: CORPUS_PAGE_SIZE })
+    fetchScenarioCorpus(scenarioId, { limit: CORPUS_PAGE_SIZE, abstractChars: ABSTRACT_EXCERPT_CHARS })
       .then(setData)
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
@@ -3181,9 +3191,10 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   // On recharge exactement les pages déjà affichées (même longueur de liste).
   useEffect(() => {
     if (!data?.rerank_running) return;
-    const shown = Math.max(CORPUS_PAGE_SIZE, data.articles.length);
+    const shown = pageOf(data.articles.length);
     const id = setTimeout(() => {
-      fetchScenarioCorpus(scenarioId, { limit: shown, ...(threshold != null ? { threshold } : {}), ...search })
+      fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
+                                        ...(threshold != null ? { threshold } : {}), ...search })
         .then(setData)
         .catch(() => {});
     }, 4000);
@@ -3196,9 +3207,10 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   const firstNonce = useRef(true);
   useEffect(() => {
     if (firstNonce.current) { firstNonce.current = false; return; }
-    const shown = Math.max(CORPUS_PAGE_SIZE, data?.articles.length ?? 0);
+    const shown = pageOf(data?.articles.length ?? 0);
     fetchScenarioCorpus(scenarioId, {
-      limit: shown, ...(threshold != null ? { threshold } : {}), ...search,
+      limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
+      ...(threshold != null ? { threshold } : {}), ...search,
     }).then(setData).catch(() => {});
     fetchUserScenarioEmbeddingStatus(scenarioId).then(setEmbeddingStatus).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3208,7 +3220,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
     if (!data || loadingMore) return;
     setLoadingMore(true);
     fetchScenarioCorpus(scenarioId, {
-      limit: CORPUS_PAGE_SIZE, offset: data.articles.length,
+      limit: CORPUS_PAGE_SIZE, offset: data.articles.length, abstractChars: ABSTRACT_EXCERPT_CHARS,
       ...(threshold != null ? { threshold } : {}), ...search,
     })
       .then((next) => setData((prev) => (prev ? { ...next, articles: [...prev.articles, ...next.articles] } : next)))
@@ -3438,8 +3450,9 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
             scenarioId={scenarioId}
             onClose={() => setShowImport(false)}
             onApplied={() => {
-              const shown = Math.max(CORPUS_PAGE_SIZE, data.articles.length);
-              fetchScenarioCorpus(scenarioId, { limit: shown, ...(threshold != null ? { threshold } : {}), ...search })
+              const shown = pageOf(data.articles.length);
+              fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
+                                                ...(threshold != null ? { threshold } : {}), ...search })
                 .then(setData)
                 .catch(() => {});
               onCorpusChanged?.();
@@ -3455,8 +3468,9 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
             scenarioId={scenarioId}
             onClose={() => setShowAdd(false)}
             onAdded={() => {
-              const shown = Math.max(CORPUS_PAGE_SIZE, data.articles.length);
-              fetchScenarioCorpus(scenarioId, { limit: shown, ...(threshold != null ? { threshold } : {}), ...search })
+              const shown = pageOf(data.articles.length);
+              fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
+                                                ...(threshold != null ? { threshold } : {}), ...search })
                 .then(setData)
                 .catch(() => {});
               fetchUserScenarioEmbeddingStatus(scenarioId).then(setEmbeddingStatus).catch(() => {});
@@ -3633,6 +3647,19 @@ function ArticleRow({
   const [pico, setPico] = React.useState<PicoData | null>(null);
   const [picoLoading, setPicoLoading] = React.useState(false);
   const [picoLoaded, setPicoLoaded] = React.useState(false);
+  // La liste ne porte qu'un extrait du résumé (abstract_cut) : le résumé entier est lu
+  // au dépliage, une fois, et seulement s'il manque quelque chose.
+  const [fullAbstract, setFullAbstract] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (!isExpanded || !article.abstract_cut || fullAbstract != null) return;
+    let alive = true;
+    fetchDocumentDetail(article.id)
+      .then((d) => { if (alive && d.document.abstract) setFullAbstract(d.document.abstract); })
+      .catch(() => { /* l'extrait reste affiché */ });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isExpanded, article.id, article.abstract_cut]);
+  const abstractShown = fullAbstract ?? article.abstract;
 
   const handleScreen = async (status: 'included' | 'excluded' | 'pending') => {
     if (status === 'excluded' && !exclusionReason) return;
@@ -3854,10 +3881,10 @@ function ArticleRow({
             <p className="text-[10px] text-white/25 italic">{t("scenarioDetail.articleRow.picoNotExtracted")}</p>
           ) : null}
 
-          {article.abstract && (
+          {abstractShown && (
             <div>
               <p className="font-semibold text-white/50 mb-1">{t("scenarioDetail.articleRow.abstract")}</p>
-              <p className="text-white/70 leading-5">{article.abstract}</p>
+              <p className="text-white/70 leading-5">{abstractShown}</p>
             </div>
           )}
           <div className="flex items-center gap-4 flex-wrap text-white/50 font-mono text-[10px] pt-1">

@@ -171,6 +171,15 @@ def scenario_rerank_threshold_sql(sid: str = ":sid") -> str:
 #: La longueur sous laquelle un résumé n'en est pas un (« [No abstract available] »).
 ABSTRACT_MIN_CHARS = 30
 
+#: Bornes d'une page du corpus (`GET .../corpus`). L'interface lit 200 lignes à la fois
+#: et pagine par `offset`. Sans `limit`, la route servait le corpus ENTIER (100 000
+#: lignes, 109 Mo sur un scénario de 41 000 articles) : le 28 octobre 2026, deux de ces
+#: lectures ont suffi à faire tuer le processus pour mémoire sur une machine de 3 Go.
+#: Au-dessus du plafond la route répond 422, elle ne rabote plus en silence : un client
+#: qui demande tout doit apprendre à paginer, pas recevoir une autre page sans un mot.
+CORPUS_PAGE_DEFAULT = 200
+CORPUS_PAGE_MAX = 1000
+
 
 def has_abstract_sql(doc: str = "d") -> str:
     """Le prédicat « cette notice a un résumé », lu sur `doc` (literature_document).

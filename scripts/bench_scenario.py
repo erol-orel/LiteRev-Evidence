@@ -39,7 +39,8 @@ ENDPOINTS: list[tuple[str, str, bool]] = [
     ("detail (header)", "/user-scenarios/{sid}/detail", False),
     ("counts (banner poll)", "/user-scenarios/{sid}/counts", False),
     ("corpus page (Corpus tab)", "/user-scenarios/{sid}/corpus?limit=200", True),
-    ("corpus 10k (search results page)", "/user-scenarios/{sid}/corpus?limit=10000&abstract_chars=600", True),
+    # The largest page the route serves: above CORPUS_PAGE_MAX (1000) it answers 422.
+    ("corpus 1k (largest page)", "/user-scenarios/{sid}/corpus?limit=1000&abstract_chars=600", True),
     ("embedding status", "/user-scenarios/{sid}/embedding-status", False),
     ("prisma", "/user-scenarios/{sid}/prisma", False),
     ("pipeline status", "/user-scenarios/{sid}/pipeline/status", False),

@@ -1011,6 +1011,9 @@ export interface CorpusArticle {
   quality_score?: number | null;
   /** False for a record kept without an abstract: screened on its title, by hand. */
   has_abstract?: boolean;
+  /** True when `abstract` is an excerpt (the list asked for `abstract_chars`): the full
+   *  text is read through /documents/{id} when the row is expanded. */
+  abstract_cut?: boolean;
 }
 
 export interface ScenarioCorpus {
