@@ -2852,13 +2852,18 @@ export async function fetchMyDoubleBlindDecisions(
   return r.json();
 }
 
-/** Revenir sur sa propre décision. `undecided` la retire et remet l'article dans la file. */
+/** Revenir sur sa propre décision. `undecided` la retire et remet l'article dans la file.
+ *  La paire est réglée de nouveau aussitôt : `agreement` et `final_status` disent ce
+ *  qu'elle décide maintenant (null tant qu'il manque un vote), `screening_status` le
+ *  statut de la revue qui en découle (`pending` pour un conflit à arbitrer). */
 export async function changeDoubleBlindDecision(
   scenarioId: string,
   payload: { article_id: number; status: "included" | "excluded" | "pending" | "undecided";
              reason?: string | null; reviewer_code: string },
 ): Promise<{ was: string | null; now: string | null; changes: number;
-             arbitration_cleared: boolean; agreement_recomputed: boolean }> {
+             arbitration_cleared: boolean; agreement_recomputed: boolean;
+             agreement?: boolean | null; final_status?: string | null;
+             screening_status?: string | null }> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/double-blind/decision/change`, {
     method: "POST",
