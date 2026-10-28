@@ -43,14 +43,14 @@ KEY=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^WRITE_API_KEY=//p')
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | GET | `/health` | open | liveness (`{"status":"ok"}`) |
-| GET | `/sources/health?query=cardiac%20arrest&timeout=12` | open | per-source live probe (status, latency, count) - diagnose slow/broken sources |
+| GET | `/sources/health?query=cardiac%20arrest&timeout=12` | key | per-source live probe (status, latency, count; `timeout` 1 to 30 s) - diagnose slow/broken sources. Seven outbound requests per call, two under the server's keys, hence the key |
 | GET | `/search/limits` | open | the per-source caps this server applies (standard, exhaustive, relevance-ranked passes), as the search screen states them |
 | GET | `/corpus/stats` | open | global corpus counts |
 | GET | `/corpus/fulltext-stats` | open | full-text vs abstract-only breakdown |
 | GET | `/enrichment/status` | open | PICO / metadata / full-text backfill progress |
 
 ```bash
-curl -s "$BASE/sources/health" | jq .
+curl -s -H "X-API-Key: $KEY" "$BASE/sources/health" | jq .
 ```
 
 ---

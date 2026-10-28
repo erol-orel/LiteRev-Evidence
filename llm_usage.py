@@ -33,12 +33,14 @@ A refusal raises `LLMCallBlocked`. Call sites already wrap their LLM calls in
 `try/except Exception`, so a blocked call degrades to "this feature is unavailable"
 rather than a 500 - the same shape as an API outage, which is what a spend freeze is.
 
-NOT metered: the two streaming chat calls (`stream=True`). The API only reports usage
-for a stream when asked via `stream_options`, which appends a final chunk with empty
-`choices` - enough to break a consumer that assumes every chunk has one. Adding that
-needs a test against the live API, which is exactly what this environment cannot do.
-They are counted as calls with zero tokens, so they show up in the table as a known
-blind spot rather than silently missing. The master switch and budget DO apply to them.
+Streams are metered too. The API reports the usage of a stream only when asked
+(`stream_options={"include_usage": True}`), in one final chunk that carries `usage` and
+an empty `choices`. A streamed request is sent with that option, the iterator handed back
+passes every chunk through and records the usage once the stream ends (consumed or
+abandoned), and the consumers skip a chunk without choices (`_answer_events`,
+api/assistant.py). A stream the API answered without a usage chunk is still a row at zero
+tokens, so the gap is visible in the table rather than absent from it. The assistant's
+streamed answers were the one spender the daily budget could not see.
 """
 from __future__ import annotations
 
@@ -608,24 +610,90 @@ def _create_with_repair(create, args: tuple, kwargs: dict):
     raise AssertionError("unreachable: the last attempt re-raises")  # pragma: no cover
 
 
+def _ask_for_stream_usage(kwargs: dict) -> dict:
+    """A streamed request asks the API to append its usage: without `stream_options` a
+    stream carries no usage at all (see the module docstring). The caller's own
+    `stream_options` are kept. Pure, and a copy."""
+    if not kwargs.get("stream") or "stream_options" in kwargs:
+        return kwargs
+    return {**kwargs, "stream_options": {"include_usage": True}}
+
+
+def _record_quietly(purpose: str, model: str, usage) -> None:
+    try:
+        record(purpose, model, usage)
+    except Exception as e:
+        logger.debug(f"llm_usage stream metering failed ({purpose}): {e}")
+
+
+class _MeteredStream:
+    """A stream passed through chunk by chunk. The usage sits in the chunk that carries
+    it (the last one when the API was asked for it); it is recorded when the iteration
+    ends, however it ends: a client that goes away after the first token still leaves a
+    row, at what was seen, and nothing invented. The SDK stream's other surface stays
+    reachable through attribute access."""
+
+    def __init__(self, inner, purpose: str, model: str):
+        self._inner, self._purpose, self._model = inner, purpose, model
+
+    def __iter__(self):
+        usage = None
+        try:
+            for chunk in self._inner:
+                seen = getattr(chunk, "usage", None)
+                if seen is not None:
+                    usage = seen
+                yield chunk
+        finally:
+            _record_quietly(self._purpose, self._model, usage)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
+class _MeteredAsyncStream:
+    """Async twin of `_MeteredStream`."""
+
+    def __init__(self, inner, purpose: str, model: str):
+        self._inner, self._purpose, self._model = inner, purpose, model
+
+    async def __aiter__(self):
+        usage = None
+        try:
+            async for chunk in self._inner:
+                seen = getattr(chunk, "usage", None)
+                if seen is not None:
+                    usage = seen
+                yield chunk
+        finally:
+            _record_quietly(self._purpose, self._model, usage)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
 def _wrap(create, purpose: str, kind: str):
     def metered(*args, **kwargs):
         check_allowed(purpose)
+        kwargs = _ask_for_stream_usage(kwargs)
         resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
                 else create(*args, **kwargs))
         try:
             model = kwargs.get("model") or getattr(resp, "model", "") or "unknown"
-            # A stream is an iterator, not a response object: it has no usage to read
-            # (see the module docstring). Record the call at zero tokens so the blind
-            # spot is visible in the table instead of being invisible.
-            usage = None if kwargs.get("stream") else getattr(resp, "usage", None)
-            record(f"{purpose}:{kind}", model, usage)
+            if kwargs.get("stream"):
+                # A stream is an iterator, not a response object: its usage comes with its
+                # last chunk, so the wrapper handed back records it when the stream ends.
+                return _MeteredStream(resp, f"{purpose}:{kind}", model)
+            record(f"{purpose}:{kind}", model, getattr(resp, "usage", None))
             # A truncated answer, named at the moment it happens. Every call site here is
             # wrapped in `except Exception`, so a completion cut off at the ceiling used to
             # surface as whatever the caller then failed to do with it - a JSONDecodeError
             # about an unterminated string, pointing at the parser instead of the ceiling.
-            if not kwargs.get("stream"):
-                _warn_if_truncated(resp, f"{purpose}:{kind}", model, kwargs)
+            _warn_if_truncated(resp, f"{purpose}:{kind}", model, kwargs)
         except Exception as e:
             logger.debug(f"llm_usage metering failed ({purpose}/{kind}): {e}")
         return resp
@@ -667,40 +735,39 @@ def MeteredOpenAI(*args, purpose: str | None = None, **kwargs):
     return instrument(OpenAI(*args, **kwargs), purpose or _caller_name())
 
 
-def MeteredAsyncOpenAI(*args, purpose: str | None = None, **kwargs):
-    """Async counterpart. Both current async call sites stream, so see the docstring:
-    the switch and the budget apply, the token counts do not."""
-    from openai import AsyncOpenAI
-    client = AsyncOpenAI(*args, **kwargs)
-    name = purpose or _caller_name()
+async def _acreate_with_repair(create, a: tuple, kw: dict):
+    """Async twin of `_create_with_repair`; same bound, same reasoning."""
+    kw = shape_chat_kwargs(kw)
+    for attempt in range(_MAX_REPAIRS_PER_CALL + 1):
+        try:
+            return await create(*a, **kw)
+        except Exception as exc:
+            repair = (None if attempt == _MAX_REPAIRS_PER_CALL
+                      else _repair_from_error(exc, kw))
+            if repair is None:
+                raise
+            param, replacement = repair
+            _remember_repair(kw.get("model") or "", param, replacement)
+            kw = _apply_repair(kw, param, replacement)
+    raise AssertionError("unreachable: the last attempt re-raises")  # pragma: no cover
 
-    async def _acreate_with_repair(create, a: tuple, kw: dict):
-        """Async twin of `_create_with_repair`; same bound, same reasoning."""
-        kw = shape_chat_kwargs(kw)
-        for attempt in range(_MAX_REPAIRS_PER_CALL + 1):
-            try:
-                return await create(*a, **kw)
-            except Exception as exc:
-                repair = (None if attempt == _MAX_REPAIRS_PER_CALL
-                          else _repair_from_error(exc, kw))
-                if repair is None:
-                    raise
-                param, replacement = repair
-                _remember_repair(kw.get("model") or "", param, replacement)
-                kw = _apply_repair(kw, param, replacement)
-        raise AssertionError("unreachable: the last attempt re-raises")  # pragma: no cover
 
+def instrument_async(client, purpose: str):
+    """Async twin of `instrument`: the same two surfaces, awaited, and a streamed call
+    handed back as a metered async iterator (see `_MeteredAsyncStream`)."""
     def _wrap_async(create, kind: str):
         async def metered(*a, **kw):
-            check_allowed(name)
+            check_allowed(purpose)
+            kw = _ask_for_stream_usage(kw)
             resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"
                     else await create(*a, **kw))
             try:
                 model = kw.get("model") or getattr(resp, "model", "") or "unknown"
-                record(f"{name}:{kind}", model,
-                       None if kw.get("stream") else getattr(resp, "usage", None))
+                if kw.get("stream"):
+                    return _MeteredAsyncStream(resp, f"{purpose}:{kind}", model)
+                record(f"{purpose}:{kind}", model, getattr(resp, "usage", None))
             except Exception as e:
-                logger.debug(f"llm_usage async metering failed ({name}/{kind}): {e}")
+                logger.debug(f"llm_usage async metering failed ({purpose}/{kind}): {e}")
             return resp
         return metered
 
@@ -711,6 +778,13 @@ def MeteredAsyncOpenAI(*args, purpose: str | None = None, **kwargs):
         except Exception as e:
             logger.warning(f"llm_usage could not instrument async {attr}: {e}")
     return client
+
+
+def MeteredAsyncOpenAI(*args, purpose: str | None = None, **kwargs):
+    """Async counterpart of `MeteredOpenAI`. Both current async call sites stream: the
+    switch, the budget and, since the stream asks for its usage, the token counts apply."""
+    from openai import AsyncOpenAI
+    return instrument_async(AsyncOpenAI(*args, **kwargs), purpose or _caller_name())
 
 
 # ── reporting ────────────────────────────────────────────────────────────────

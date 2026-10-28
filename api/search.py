@@ -136,14 +136,22 @@ def _build_where(filters: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
     # pour elle, et chaque recherche bornée en années perdait les notices dont la date
     # n'avait pas été lue (le MedlineDate de PubMed, « 1998 Spring »). Elles restent, et
     # le corpus les compte à part (scenario_counts : `year_unknown`).
+    # Une borne qui n'est pas un entier est un 422, pas un 500 : `int("abc")` levait hors
+    # de tout garde, et la route ouverte de l'assistant répondait une trace pour une
+    # faute de frappe dans un filtre.
+    def _year(value, name: str) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail=f"{name} doit être une année (entier)")
     year_min = filters.get("year_min")
     year_max = filters.get("year_max")
     if year_min not in (None, ""):
         clauses.append("(d.year IS NULL OR d.year >= :year_min)")
-        params["year_min"] = int(year_min)
+        params["year_min"] = _year(year_min, "year_min")
     if year_max not in (None, ""):
         clauses.append("(d.year IS NULL OR d.year <= :year_max)")
-        params["year_max"] = int(year_max)
+        params["year_max"] = _year(year_max, "year_max")
 
     # Recherche « sans préprints » : la bibliothèque locale n'en apparie plus aucun.
     if excludes_preprints(filters):

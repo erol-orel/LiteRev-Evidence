@@ -15,6 +15,7 @@ import lexical_search as _lex
 import llm_usage as _llm_usage
 
 from .core import (
+    RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN,
     RATE_LIMIT_EXPENSIVE_PER_MIN,
     RATE_LIMIT_GENERAL_PER_MIN,
     _process_stats,
@@ -111,9 +112,11 @@ def health() -> dict[str, Any]:
     # Mémoire / threads / uptime / pool DB du processus : un redémarrage récent
     # (uptime court) ou une mémoire proche de la limite se lisent ici.
     out["process"] = _process_stats()
-    # Per-IP limits in force (RATE_LIMIT_*_PER_MIN): what a room sharing one IP gets.
+    # Per-IP limits in force (RATE_LIMIT_*_PER_MIN): what a room sharing one IP gets; and
+    # the one ceiling the whole process puts on the expensive routes, whatever the address.
     out["rate_limit"] = {"general_per_min": RATE_LIMIT_GENERAL_PER_MIN,
-                         "expensive_per_min": RATE_LIMIT_EXPENSIVE_PER_MIN}
+                         "expensive_per_min": RATE_LIMIT_EXPENSIVE_PER_MIN,
+                         "expensive_global_per_min": RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN}
     # Which model is doing which job RIGHT NOW. The names are environment-overridable, so
     # the only way to know what a deployment is running is to ask it, and any measurement
     # of extraction quality is a measurement of these exact models.

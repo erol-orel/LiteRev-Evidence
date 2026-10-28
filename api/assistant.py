@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import RAG_MIN_SIMILARITY, app, engine, logger
+from .core import RAG_MIN_SIMILARITY, _msg, app, engine, logger
 from .documents import _llm_lang_directive
 from .scenario_store import (
     DEFAULT_SIMILARITY_THRESHOLD,
@@ -66,6 +66,48 @@ class AskIn(BaseModel):
     project_context: str | None = None
     filters: dict[str, Any] | None = None
     lang: str | None = None
+
+
+class StreamAskIn(AskIn):
+    """Le corps des deux routes en flux : la question bornée d'`AskIn`, le scénario, et un
+    `top_k` borné.
+
+    Les deux routes prenaient un `dict` nu et ne coupaient que l'entrée de l'embedding à
+    2 000 caractères : la question entière partait dans le prompt du chat en jetons
+    d'entrée, et chaque route bornait `top_k` à la main. Un seul contrat, dit une fois,
+    refusé par un 422 avant tout appel de modèle."""
+    scenario_id: str | None = Field(None, max_length=80)
+    top_k: int | None = Field(None, ge=1, le=40)
+
+
+_ERROR_TEXT = {
+    "budget_exhausted": ("Le budget quotidien de l'assistant est atteint : réessayez demain.",
+                         "The assistant's daily budget is spent: try again tomorrow."),
+    "llm_disabled": ("L'assistant est désactivé sur ce serveur.",
+                     "The assistant is switched off on this server."),
+    "model_unavailable": ("Le modèle est momentanément indisponible : réessayez dans un instant.",
+                          "The model is temporarily unavailable: try again in a moment."),
+}
+
+
+def _error_payload(e: BaseException) -> dict[str, str]:
+    """Ce qu'un client apprend d'un appel de modèle en échec : un code fixe, jamais le texte
+    du fournisseur.
+
+    Ses erreurs portent l'organisation, le modèle, des identifiants de requête et le libellé
+    de sa page de quota ; `LLMCallBlocked` porte les chiffres du budget. Tout cela partait à
+    n'importe quel client, dans la réponse ou dans l'événement SSE d'erreur. Le détail va
+    dans le journal, où il a sa place."""
+    from llm_usage import LLMCallBlocked
+    if isinstance(e, LLMCallBlocked):
+        return {"error": "budget_exhausted" if "budget" in str(e).lower() else "llm_disabled"}
+    return {"error": "model_unavailable"}
+
+
+def _error_text(e: BaseException, lang: str | None) -> str:
+    """Le même échec en une phrase, pour les réponses sans flux, dans la langue de l'interface."""
+    fr, en = _ERROR_TEXT[_error_payload(e)["error"]]
+    return _msg(lang, fr, en)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # RAG Assistant /ask
@@ -270,32 +312,34 @@ def ask_assistant(payload: AskIn) -> dict[str, Any]:
     except Exception as e:
         logger.error(f"Erreur OpenAI API: {e}")
         return {
-            "answer": f"Une erreur est survenue lors de la génération de la réponse via l'IA : {str(e)}\n\nNéanmoins, voici les sources scientifiques trouvées dans la base :",
+            "answer": (f"{_error_text(e, payload.lang)}\n\n"
+                       "Néanmoins, voici les sources scientifiques trouvées dans la base :"),
+            **_error_payload(e),
             "sources": sources
         }
 
 @app.post("/ask/stream")
-async def ask_stream(payload: dict[str, Any]) -> StreamingResponse:
+async def ask_stream(payload: StreamAskIn) -> StreamingResponse:
     """
     Version streaming (SSE) de l'endpoint /ask.
     Retourne les tokens au fur et à mesure via Server-Sent Events.
     """
     from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI
 
-    question = payload.get("question", "")
-    project_context = payload.get("project_context", "literev")
-    scenario_id = payload.get("scenario_id", None)
-    # Public endpoint : borne top_k pour éviter un débordement de contexte (LIMIT
-    # géant → prompt hors-limite) ou un LIMIT négatif (crash Postgres). Plafond
-    # généreux (qualité préservée), plancher à 1.
-    try:
-        top_k = max(1, min(int(payload.get("top_k", 8)), 40))
-    except (TypeError, ValueError):
-        top_k = 8
-    lang = payload.get("lang")
+    question = payload.question.strip()
+    project_context = payload.project_context or "literev"
+    scenario_id = payload.scenario_id or None
+    # Borné par le modèle du corps (1 à 40) : un LIMIT géant débordait le contexte, un
+    # LIMIT négatif plantait Postgres. 8 par défaut sur cette route.
+    top_k = payload.top_k or 8
+    lang = payload.lang
 
     if not question:
         raise HTTPException(status_code=422, detail="question est requis")
+    # Le scénario est vérifié AVANT l'appel d'embedding : une faute de frappe dans son
+    # identifiant payait l'embedding et répondait « abaissez le seuil ».
+    if scenario_id:
+        _get_user_scenario_or_404(scenario_id)
 
     # Récupérer le contexte RAG (chunks pertinents)
     try:
@@ -426,19 +470,19 @@ Réponds de manière structurée et cite les sources pertinentes du contexte."""
                 temperature=0.2,
                 max_tokens=1200,
             )
-            async for chunk in stream:
-                delta = chunk.choices[0].delta
-                if delta.content:
-                    token_event = f"data: {_json.dumps({'token': delta.content})}\n\n"
-                    yield token_event
+            # Le dernier morceau d'un flux dont on demande l'usage (llm_usage) n'a pas de
+            # `choices` : `_answer_events` le saute, et dit `cut` quand la réponse a
+            # atteint son plafond.
+            async for event in _answer_events(stream, 1200, "RAG stream"):
+                yield event
         except Exception as e:
             # `return`, PAS une continuation : `event: done` suivait l'erreur, et le
             # client archive sur `done`. Une réponse en échec était donc enregistrée
             # dans l'historique comme une réponse terminée, avec les compteurs du corpus
             # attachés, et se relisait comme une réponse établie sur N articles.
-            logger.error(f"RAG stream {scenario_id if 'scenario_id' in dir() else ''}: {e}",
-                         exc_info=True)
-            yield f"event: error\ndata: {_json.dumps({'error': str(e)})}\n\n"
+            logger.error(f"RAG stream {scenario_id or ''}: {e}", exc_info=True)
+            # Un code fixe pour le client, le détail dans le journal (cf. _error_payload).
+            yield f"event: error\ndata: {_json.dumps(_error_payload(e))}\n\n"
             return
 
         yield "event: done\ndata: {}\n\n"
@@ -626,34 +670,36 @@ def user_scenario_rag_assistant(scenario_id: str, payload: AskIn) -> dict[str, A
         }
     except Exception as e:
         logger.error(f"Erreur OpenAI RAG user_scenario {scenario_id}: {e}")
-        return {"answer": f"Erreur : {str(e)}", "sources": sources, "scenario_id": scenario_id}
+        return {"answer": _error_text(e, payload.lang), **_error_payload(e),
+                "sources": sources, "scenario_id": scenario_id}
 
 
 # ─── ASSISTANT IA FILTRÉ PAR SEUIL ───────────────────────────────────────────
 
 @app.post("/ask/stream/filtered")
-async def ask_stream_filtered(payload: dict[str, Any]):
+async def ask_stream_filtered(payload: StreamAskIn):
     """
     Version de /ask/stream qui filtre les chunks par seuil de similarité
     et priorise les articles validés humainement.
     """
     from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI, MeteredOpenAI as SyncOpenAI
 
-    question = payload.get("question", "")
-    scenario_id = payload.get("scenario_id", None)
-    # Public endpoint : borne top_k (débordement de contexte / LIMIT négatif). Plafond
-    # généreux. Depuis que la requête renvoie UN extrait par article, top_k est un nombre
-    # d'ARTICLES cités, pas de morceaux : 24 par défaut au lieu de 12. L'interface ne
-    # l'envoie plus (elle envoyait 12) : c'est ce défaut qui s'applique.
-    try:
-        top_k = max(1, min(int(payload.get("top_k", 24)), 40))
-    except (TypeError, ValueError):
-        top_k = 24
-    project_context = payload.get("project_context", "literev")
-    lang = payload.get("lang")
+    question = payload.question.strip()
+    scenario_id = payload.scenario_id or None
+    # Borné par le modèle du corps (1 à 40). Depuis que la requête renvoie UN extrait par
+    # article, top_k est un nombre d'ARTICLES cités, pas de morceaux : 24 par défaut au
+    # lieu de 12. L'interface ne l'envoie plus (elle envoyait 12) : c'est ce défaut qui
+    # s'applique.
+    top_k = payload.top_k or 24
+    project_context = payload.project_context or "literev"
+    lang = payload.lang
 
     if not question:
         raise HTTPException(status_code=422, detail="question est requis")
+    # Le scénario est vérifié AVANT l'appel d'embedding (cf. ask_stream) : une faute de
+    # frappe dans son identifiant payait l'embedding et répondait « abaissez le seuil ».
+    if scenario_id:
+        _get_user_scenario_or_404(scenario_id)
 
     threshold = _get_scenario_threshold(scenario_id) if scenario_id else DEFAULT_SIMILARITY_THRESHOLD
 
@@ -927,9 +973,10 @@ Reponds de maniere structuree et cite les sources pertinentes du contexte."""
                 yield event
         except Exception as e:
             # Même raison : une erreur n'est pas suivie de `done`, sans quoi le client
-            # archive l'échec comme une réponse complète.
+            # archive l'échec comme une réponse complète. Un code fixe pour le client,
+            # le détail dans le journal (cf. _error_payload).
             logger.error(f"RAG stream (filtered): {e}", exc_info=True)
-            yield f"event: error\ndata: {_json2.dumps({'error': str(e)})}\n\n"
+            yield f"event: error\ndata: {_json2.dumps(_error_payload(e))}\n\n"
             return
 
         yield "event: done\ndata: {}\n\n"

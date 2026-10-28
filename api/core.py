@@ -173,6 +173,15 @@ RATE_LIMIT_GENERAL_PER_MIN = _env_int("RATE_LIMIT_GENERAL_PER_MIN", 600, minimum
 RATE_LIMIT_EXPENSIVE_PER_MIN = _env_int("RATE_LIMIT_EXPENSIVE_PER_MIN", 30, minimum=1)
 general_limiter = InMemoryRateLimiter(requests_limit=RATE_LIMIT_GENERAL_PER_MIN, window_seconds=60)
 expensive_limiter = InMemoryRateLimiter(requests_limit=RATE_LIMIT_EXPENSIVE_PER_MIN, window_seconds=60)
+# Un plafond pour TOUT le processus sur les routes coûteuses, en plus de la limite par
+# adresse : celle-ci borne une salle, pas ce qu'une journée peut coûter quand les adresses
+# changent (les routes de l'assistant paient un appel de modèle chacune). Un seul compteur,
+# sans clé d'adresse ; une requête qui porte la clé d'écriture n'y est pas comptée (c'est
+# le travail de l'exploitant : pipeline, diagnostic), la limite par adresse continue de
+# s'y appliquer. Réglable par RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN ; /health le rapporte.
+RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN = _env_int("RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN", 120, minimum=1)
+global_expensive_limiter = InMemoryRateLimiter(requests_limit=RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN,
+                                               window_seconds=60)
 _PROCESS_STARTED_AT = _time_mod.time()
 try:
     _SLOW_REQUEST_MS = max(0, int(os.getenv("SLOW_REQUEST_MS", "2000")))
@@ -233,10 +242,19 @@ EXPENSIVE_PATHS = {
     # un appel par stratégie distincte, et une ligne de cache persistée.
     "/user-scenarios/{scenario_id}/scoring-question",
     "/scoring-question",
-    # Les actions recommandées et la carte des concepts : un GET y déclenche une
-    # génération payante (cf. leurs commentaires respectifs).
+    # Les actions recommandées : un GET y déclenche une génération payante (cf. son
+    # commentaire). La carte des concepts n'y est PLUS : sa lecture est un cache, la passe
+    # payante vit derrière POST .../concept-graph/annotate, qui porte la clé, et un
+    # rafraîchissement demande la clé aussi ; la laisser ici faisait partager à un onglet
+    # gratuit le budget de l'assistant (429 pour une salle sur une seule adresse).
     "/scenarios/{scenario_id}/recommended-actions",
-    "/user-scenarios/{scenario_id}/concept-graph",
+    # Les exports d'articles : jusqu'à 20 000 identifiants rendus avec leurs résumés, en
+    # xlsx par openpyxl, et l'export d'une sélection recompose tout le plan (groupes,
+    # concepts, devis, pays) à chaque appel. Des secondes de CPU et des dizaines de Mo par
+    # requête anonyme, sur l'unique processus qui sert tout le reste.
+    "/user-scenarios/{scenario_id}/articles/export",
+    "/gesica/scenarios/{scenario_id}/articles/export",
+    "/user-scenarios/{scenario_id}/subset/export",
 }
 
 def _compile_expensive_patterns(paths: set[str]) -> list[re.Pattern]:
@@ -309,6 +327,20 @@ async def rate_limit_middleware(request: Request, call_next):
             status_code=429,
             content={"detail": "Too many requests. Please try again later."},
             headers={"Retry-After": str(limiter.window_seconds)},
+        )
+
+    # Le plafond du processus sur les routes coûteuses : une adresse qui change ne le remet
+    # pas à zéro. La clé d'écriture en dispense (le travail de l'exploitant n'attend pas
+    # derrière le trafic anonyme).
+    if is_expensive and not key_is_valid(request.headers.get("x-api-key")) \
+            and not global_expensive_limiter.is_allowed("*"):
+        logger.warning(f"Global ceiling on expensive routes reached: {path} (ip {client_ip_value})")
+        from starlette.responses import JSONResponse as _JSONResponse
+        return _JSONResponse(
+            status_code=429,
+            content={"detail": "The server's ceiling on expensive requests is reached for this "
+                               "minute. Please try again later."},
+            headers={"Retry-After": str(global_expensive_limiter.window_seconds)},
         )
 
     # Observabilité : loguer toute exception NON gérée avec son contexte

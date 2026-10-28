@@ -107,13 +107,94 @@ def test_accounting_never_breaks_the_call_it_measures(monkeypatch):
     assert cl.chat.completions.create(model="m") is sentinel
 
 
-def test_a_stream_is_counted_as_a_call_with_no_tokens(monkeypatch):
-    """The blind spot must be VISIBLE in the table, not absent from it."""
+class _Chunk:
+    def __init__(self, usage=None, choices=("x",)):
+        self.usage, self.choices = usage, list(choices)
+
+
+def test_a_stream_records_what_its_last_chunk_says_it_spent(monkeypatch):
+    """The API appends its usage to a stream only when asked (`stream_options`), in a final
+    chunk with empty `choices`. The wrapper asks, passes every chunk through, and records
+    the usage once the stream is consumed: the assistant was the one spender the budget
+    could not see."""
+    rec = _Recorder()
+    monkeypatch.setattr(llm_usage, "record", rec)
+    sent = {}
+
+    def _create(**kw):
+        sent.update(kw)
+        return iter([_Chunk(), _Chunk(), _Chunk(usage=_Usage(300, 120), choices=())])
+    cl = _client(_create, rec)
+    stream = cl.chat.completions.create(model="gpt-4.1-mini", stream=True)
+    assert sent["stream_options"] == {"include_usage": True}
+    chunks = list(stream)
+    assert len(chunks) == 3, "every chunk reaches the consumer, the usage one included"
+    assert rec.rows == [{"purpose": "test_purpose:chat", "model": "gpt-4.1-mini",
+                         "prompt": 300, "completion": 120, "total": 420}]
+
+
+def test_a_stream_without_a_usage_chunk_is_still_counted_as_a_call(monkeypatch):
+    """The blind spot stays VISIBLE in the table (a row at zero), never absent from it."""
     rec = _Recorder()
     monkeypatch.setattr(llm_usage, "record", rec)
     cl = _client(lambda **kw: iter(["chunk"]), rec)
-    cl.chat.completions.create(model="gpt-4.1-mini", stream=True)
+    assert rec.rows == []
+    list(cl.chat.completions.create(model="gpt-4.1-mini", stream=True))
     assert len(rec.rows) == 1 and rec.rows[0]["total"] == 0
+
+
+def test_a_stream_abandoned_half_way_is_recorded_too(monkeypatch):
+    rec = _Recorder()
+    monkeypatch.setattr(llm_usage, "record", rec)
+    cl = _client(lambda **kw: iter([_Chunk(), _Chunk(), _Chunk(usage=_Usage(5, 5), choices=())]), rec)
+    stream = cl.chat.completions.create(model="m", stream=True)
+    it = iter(stream)
+    next(it)
+    it.close()                       # the client went away after the first token
+    assert len(rec.rows) == 1 and rec.rows[0]["total"] == 0, "what was seen, and nothing invented"
+
+
+def test_the_callers_own_stream_options_are_kept(monkeypatch):
+    rec = _Recorder()
+    monkeypatch.setattr(llm_usage, "record", rec)
+    sent = {}
+
+    def _create(**kw):
+        sent.update(kw)
+        return iter([])
+    cl = _client(_create, rec)
+    list(cl.chat.completions.create(model="m", stream=True, stream_options={"include_usage": False}))
+    assert sent["stream_options"] == {"include_usage": False}
+
+
+def test_an_async_stream_is_metered_the_same_way(monkeypatch):
+    import asyncio
+
+    rec = _Recorder()
+    monkeypatch.setattr(llm_usage, "record", rec)
+    sent = {}
+
+    async def _agen():
+        yield _Chunk()
+        yield _Chunk(usage=_Usage(40, 10), choices=())
+
+    async def _create(**kw):
+        sent.update(kw)
+        return _agen()
+
+    completions = types.SimpleNamespace(create=_create)
+    c = types.SimpleNamespace(chat=types.SimpleNamespace(completions=completions),
+                              embeddings=types.SimpleNamespace(create=_create))
+    llm_usage.instrument_async(c, "async_purpose")
+
+    async def _run():
+        stream = await c.chat.completions.create(model="gpt-4.1-mini", stream=True)
+        return [ch async for ch in stream]
+    chunks = asyncio.run(_run())
+    assert len(chunks) == 2
+    assert sent["stream_options"] == {"include_usage": True}
+    assert rec.rows == [{"purpose": "async_purpose:chat", "model": "gpt-4.1-mini",
+                         "prompt": 40, "completion": 10, "total": 50}]
 
 
 def test_the_model_falls_back_to_the_response_when_the_caller_omitted_it(monkeypatch):

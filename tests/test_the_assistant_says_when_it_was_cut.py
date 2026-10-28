@@ -62,8 +62,9 @@ def test_the_filtered_stream_allows_3000_tokens_and_says_cut_before_done():
     src = inspect.getsource(assistant.ask_stream_filtered)
     assert "max_tokens=_ANSWER_MAX_TOKENS" in src and "max_tokens=1500" not in src
     assert src.index("_answer_events(") < src.rindex("event: done")
-    # The server's default applies: 24 articles, one excerpt each.
-    assert 'payload.get("top_k", 24)' in src
+    # The server's default applies: 24 articles, one excerpt each (the body model bounds
+    # `top_k` to 1..40 and leaves it unset by default).
+    assert "payload.top_k or 24" in src
 
 
 def _engine_ok() -> bool:
