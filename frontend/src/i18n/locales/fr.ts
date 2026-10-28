@@ -50,6 +50,10 @@ export const fr = {
     fileTooLarge: "Fichier refusé avant d'arriver : trop volumineux. Découpez-le, ou envoyez un export plus léger.",
     serverError: "Erreur serveur - réessayez plus tard.",
     genericPrefix: "Erreur",
+    assistantEmbedding: "Le service de recherche est momentanément indisponible (erreur d'embedding). Réessayez dans un instant.",
+    assistantBudget: "Le budget quotidien de l'assistant est atteint : réessayez demain.",
+    assistantOff: "L'assistant est désactivé sur ce serveur.",
+    assistantModel: "Le modèle est momentanément indisponible : réessayez dans un instant.",
   },
   evidenceStrength: {
     strong: {

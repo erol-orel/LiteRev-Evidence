@@ -116,6 +116,18 @@ export function httpMessage(status: number): string {
   return `${tStandalone("errors.genericPrefix")} ${status}.`;
 }
 
+/** A failed model call reaches the assistant's stream as a fixed code, never as the
+ *  provider's text (it carried request ids and the budget line): the sentence is ours. */
+export function assistantErrorMessage(code: string): string {
+  switch (code) {
+    case "embedding_unavailable": return tStandalone("errors.assistantEmbedding");
+    case "budget_exhausted": return tStandalone("errors.assistantBudget");
+    case "llm_disabled": return tStandalone("errors.assistantOff");
+    case "model_unavailable": return tStandalone("errors.assistantModel");
+    default: return code;
+  }
+}
+
 /** Why a call failed, in one readable sentence. The API answers JSON with a `detail`; a
  *  proxy that refuses the request answers its own HTML page, which carries nothing worth
  *  showing, so the status speaks instead. */
@@ -4986,7 +4998,7 @@ export function askScenarioRagStreamFiltered(
               } else if (parsed.cut === true) {
                 callbacks.onCut?.();
               } else if (parsed.error) {
-                callbacks.onError(parsed.error);
+                callbacks.onError(assistantErrorMessage(String(parsed.error)));
               }
             } catch {}
           }

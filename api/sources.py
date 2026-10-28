@@ -456,7 +456,9 @@ def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
     try:
         base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
         r = _ncbi_get(f"{base}/esearch.fcgi", {
-            "db": "pubmed", "term": query, "retmax": max_results,
+            # Le même plafond que les quatre autres sources du panneau (`min(max_results,
+            # 50)`) : il compare des nombres par source, ils doivent compter la même chose.
+            "db": "pubmed", "term": query, "retmax": min(max_results, 50),
             # Le même ordre que le populate : le panneau montrait les plus récents pendant
             # que le corpus gardait les plus pertinents, deux listes pour une requête.
             "sort": "relevance",
@@ -944,7 +946,9 @@ def _federated_live_search(
 @app.post("/user-scenarios/{scenario_id}/search/live")
 def search_live(
     scenario_id: str,
-    max_per_source: int = 50,
+    # Borné : sans borne, un `max_per_source=5000` faisait rapatrier 5 000 identifiants
+    # à PubMed et un esummary de 5 000, pendant que les autres sources en gardaient 50.
+    max_per_source: int = Query(50, ge=1, le=200),
     lang: str | None = Query(None),
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
@@ -1040,7 +1044,9 @@ def search_limits() -> dict[str, Any]:
 
 
 @app.get("/sources/health")
-def sources_health(query: str = "cardiac arrest", timeout: int = 12, raw: bool = False) -> dict[str, Any]:
+def sources_health(query: str = Query("cardiac arrest", max_length=300),
+                   timeout: int = Query(12, ge=1, le=30), raw: bool = False,
+                   _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Diagnostic des sources externes (live search).
 
     Interroge en parallèle les SEPT sondes (PubMed, OpenAlex, Crossref, Europe PMC,
@@ -1061,7 +1067,11 @@ def sources_health(query: str = "cardiac arrest", timeout: int = 12, raw: bool =
     est sondée de la même façon. C'est le mode qui permet de bissecter, depuis la
     production et sans créer de scénario, ce qu'une de ces deux API refuse d'un booléen :
     sur HPAI_last, toutes deux ont répondu 400 au booléen portable brut.
-    Lecture seule, aucune écriture, aucune clé requise.
+    Lecture seule, aucune écriture ; mais sept requêtes sortantes à chaque appel, dont deux
+    sous les clés du serveur (NCBI, et OpenAlex dont le budget quotidien est celui du
+    populate) : la clé d'écriture est demandée, comme pour tout diagnostic d'exploitation,
+    et `timeout` est borné (une sonde tenait un fil de l'API aussi longtemps qu'un hôte
+    gardait la connexion ouverte).
     """
     import concurrent.futures
     import time as _t
@@ -1069,11 +1079,10 @@ def sources_health(query: str = "cardiac arrest", timeout: int = 12, raw: bool =
     import requests as _req
 
     ua = {"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}
-    ncbi_key = os.getenv("NCBI_API_KEY")
+    # La clé NCBI n'est plus posée ici : la sonde PubMed passe par `_ncbi_get`, qui la
+    # porte et espace les départs comme le reste du trafic NCBI.
     eutils_params = {"db": "pubmed", "term": query, "retmax": 1, "retmode": "json",
                      "tool": "literev", "email": "api@literev.app"}
-    if ncbi_key:
-        eutils_params["api_key"] = ncbi_key
 
     # (nom, url, params, headers, extracteur de compteur depuis le JSON)
     probes = [
@@ -1126,7 +1135,13 @@ def sources_health(query: str = "cardiac arrest", timeout: int = 12, raw: bool =
     def _probe(name: str, url: str, params, headers, count_fn) -> dict[str, Any]:
         t0 = _t.time()
         try:
-            r = _req.get(url, params=params, headers=headers, timeout=timeout)
+            # La sonde PubMed passe par `_ncbi_get` : la clé NCBI et l'espacement du verrou
+            # global, sans quoi une sonde pouvait provoquer le 429 qui arrête l'esearch
+            # d'un populate en cours.
+            if url.startswith("https://eutils.ncbi.nlm.nih.gov/"):
+                r = _ncbi_get(url, params, timeout=timeout)
+            else:
+                r = _req.get(url, params=params, headers=headers, timeout=timeout)
             ms = round((_t.time() - t0) * 1000)
             count = None
             if r.status_code == 200:
@@ -1176,7 +1191,7 @@ def sources_health(query: str = "cardiac arrest", timeout: int = 12, raw: bool =
             f"{', '.join(not_probed) or 'aucune'}."
         ),
         "config": {
-            "ncbi_api_key": bool(ncbi_key),
+            "ncbi_api_key": bool(os.getenv("NCBI_API_KEY")),
             "openai_api_key": bool(os.getenv("OPENAI_API_KEY")),
             # Présence seulement, jamais la valeur : « Semantic Scholar : 429 après 3
             # tentatives » ne dit pas si la clé est configurée, et c'est la première

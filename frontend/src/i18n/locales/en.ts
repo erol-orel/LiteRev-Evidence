@@ -52,6 +52,10 @@ export const en: Translations = {
     fileTooLarge: "File refused before it arrived: too large. Split it, or send a lighter export.",
     serverError: "Server error - try again later.",
     genericPrefix: "Error",
+    assistantEmbedding: "The search service is temporarily unavailable (embedding error). Try again in a moment.",
+    assistantBudget: "The assistant's daily budget is spent: try again tomorrow.",
+    assistantOff: "The assistant is switched off on this server.",
+    assistantModel: "The model is temporarily unavailable: try again in a moment.",
   },
   evidenceStrength: {
     strong: {

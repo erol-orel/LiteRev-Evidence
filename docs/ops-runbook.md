@@ -360,6 +360,12 @@ Then:
   limits: raise `RATE_LIMIT_GENERAL_PER_MIN` (600) and `RATE_LIMIT_EXPENSIVE_PER_MIN`
   (30: `/ask*`, scenario RAG, full pipeline) in `/etc/literev-api.env` for the day and
   restart the service; `/health` shows the values in force;
+- **the ceiling for the whole process on the expensive paths**
+  (`RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN`, 120/min by default, not counted for a request
+  carrying the write key) and the daily token budget (`LLM_DAILY_TOKEN_BUDGET`, 0 = none;
+  the assistant's streamed answers now count in it) are the brakes on what a day of
+  anonymous use can cost: raise the first for an event, and set the second from
+  `/llm-usage?hours=24` (about three times a normal day is a starting point);
 - hard-reload the browser once before presenting when a deploy happened since the
   last visit, and record a short screen capture of the flows as a network fallback.
 
