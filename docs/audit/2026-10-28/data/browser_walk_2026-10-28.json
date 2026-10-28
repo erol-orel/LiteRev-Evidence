@@ -1,0 +1,406 @@
+{
+ "pages": [
+  {
+   "label": "home_dark",
+   "url": "https://literev-scenario.com/",
+   "theme": "dark",
+   "width": 1440,
+   "console_errors": [],
+   "failed": [],
+   "requests": 11,
+   "bytes": 1484900,
+   "api_calls": [
+    {
+     "path": "/search/limits",
+     "status": 200,
+     "ms": 226,
+     "bytes": 62
+    },
+    {
+     "path": "/activity",
+     "status": 200,
+     "ms": 235,
+     "bytes": 72
+    },
+    {
+     "path": "/filters-options",
+     "status": 200,
+     "ms": 16575,
+     "bytes": 141679
+    }
+   ],
+   "timings": {
+    "domcontentloaded_ms": 2501,
+    "networkidle_ms": 20165
+   },
+   "horizontal_overflow": false,
+   "unnamed_buttons": 0,
+   "inputs_without_label": 3
+  },
+  {
+   "label": "home_light",
+   "url": "https://literev-scenario.com/",
+   "theme": "light",
+   "width": 1440,
+   "console_errors": [],
+   "failed": [],
+   "requests": 11,
+   "bytes": 1484900,
+   "api_calls": [
+    {
+     "path": "/search/limits",
+     "status": 200,
+     "ms": 185,
+     "bytes": 62
+    },
+    {
+     "path": "/activity",
+     "status": 200,
+     "ms": 207,
+     "bytes": 72
+    },
+    {
+     "path": "/filters-options",
+     "status": 200,
+     "ms": 5760,
+     "bytes": 141679
+    }
+   ],
+   "timings": {
+    "domcontentloaded_ms": 2205,
+    "networkidle_ms": 8767
+   },
+   "horizontal_overflow": false,
+   "unnamed_buttons": 0,
+   "inputs_without_label": 3
+  },
+  {
+   "label": "home_phone",
+   "url": "https://literev-scenario.com/",
+   "theme": "dark",
+   "width": 390,
+   "console_errors": [],
+   "failed": [],
+   "requests": 11,
+   "bytes": 1484900,
+   "api_calls": [
+    {
+     "path": "/search/limits",
+     "status": 200,
+     "ms": 219,
+     "bytes": 62
+    },
+    {
+     "path": "/activity",
+     "status": 200,
+     "ms": 232,
+     "bytes": 72
+    },
+    {
+     "path": "/filters-options",
+     "status": 200,
+     "ms": 7006,
+     "bytes": 141679
+    }
+   ],
+   "timings": {
+    "domcontentloaded_ms": 1555,
+    "networkidle_ms": 9338
+   },
+   "horizontal_overflow": true,
+   "unnamed_buttons": 0,
+   "inputs_without_label": 3
+  },
+  {
+   "label": "scenario_dark",
+   "url": "https://literev-scenario.com/?scenario=usr-be61e0ad490a",
+   "theme": "dark",
+   "width": 1440,
+   "console_errors": [],
+   "failed": [],
+   "requests": 21,
+   "bytes": 2425002,
+   "api_calls": [
+    {
+     "path": "/search/limits",
+     "status": 200,
+     "ms": 199,
+     "bytes": 62
+    },
+    {
+     "path": "/activity",
+     "status": 200,
+     "ms": 202,
+     "bytes": 72
+    },
+    {
+     "path": "/gesica/scenarios?lang=en",
+     "status": 200,
+     "ms": 237,
+     "bytes": 2
+    },
+    {
+     "path": "/user-scenario-folders",
+     "status": 200,
+     "ms": 404,
+     "bytes": 1679
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/counts",
+     "status": 200,
+     "ms": 2386,
+     "bytes": 820
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/detail?lang=en",
+     "status": 200,
+     "ms": 2387,
+     "bytes": 18664
+    },
+    {
+     "path": "/scenarios/usr-be61e0ad490a/settings",
+     "status": 200,
+     "ms": 514,
+     "bytes": 1142
+    },
+    {
+     "path": "/scenarios/usr-be61e0ad490a/rerank/status",
+     "status": 200,
+     "ms": 595,
+     "bytes": 204
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/outputs?lang=en",
+     "status": 200,
+     "ms": 1389,
+     "bytes": 4762
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/corpus?limit=200",
+     "status": 200,
+     "ms": 1430,
+     "bytes": 647282
+    },
+    {
+     "path": "/user-scenarios",
+     "status": 200,
+     "ms": 4279,
+     "bytes": 264394
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/embedding-status",
+     "status": 200,
+     "ms": 5072,
+     "bytes": 1153
+    },
+    {
+     "path": "/filters-options",
+     "status": 200,
+     "ms": 10840,
+     "bytes": 141679
+    }
+   ],
+   "timings": {
+    "domcontentloaded_ms": 1628,
+    "networkidle_ms": 13267
+   },
+   "horizontal_overflow": false,
+   "unnamed_buttons": 200,
+   "inputs_without_label": 2
+  },
+  {
+   "label": "scenario_light",
+   "url": "https://literev-scenario.com/?scenario=usr-be61e0ad490a",
+   "theme": "light",
+   "width": 1440,
+   "console_errors": [],
+   "failed": [],
+   "requests": 21,
+   "bytes": 2425002,
+   "api_calls": [
+    {
+     "path": "/search/limits",
+     "status": 200,
+     "ms": 186,
+     "bytes": 62
+    },
+    {
+     "path": "/activity",
+     "status": 200,
+     "ms": 209,
+     "bytes": 72
+    },
+    {
+     "path": "/gesica/scenarios?lang=en",
+     "status": 200,
+     "ms": 245,
+     "bytes": 2
+    },
+    {
+     "path": "/user-scenario-folders",
+     "status": 200,
+     "ms": 407,
+     "bytes": 1679
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/counts",
+     "status": 200,
+     "ms": 1298,
+     "bytes": 820
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/detail?lang=en",
+     "status": 200,
+     "ms": 1525,
+     "bytes": 18664
+    },
+    {
+     "path": "/scenarios/usr-be61e0ad490a/settings",
+     "status": 200,
+     "ms": 414,
+     "bytes": 1142
+    },
+    {
+     "path": "/scenarios/usr-be61e0ad490a/rerank/status",
+     "status": 200,
+     "ms": 707,
+     "bytes": 204
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/corpus?limit=200",
+     "status": 200,
+     "ms": 1331,
+     "bytes": 647282
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/outputs?lang=en",
+     "status": 200,
+     "ms": 1345,
+     "bytes": 4762
+    },
+    {
+     "path": "/user-scenarios",
+     "status": 200,
+     "ms": 5288,
+     "bytes": 264394
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/embedding-status",
+     "status": 200,
+     "ms": 7048,
+     "bytes": 1153
+    },
+    {
+     "path": "/filters-options",
+     "status": 200,
+     "ms": 13410,
+     "bytes": 141679
+    }
+   ],
+   "timings": {
+    "domcontentloaded_ms": 1410,
+    "networkidle_ms": 15585
+   },
+   "horizontal_overflow": false,
+   "unnamed_buttons": 200,
+   "inputs_without_label": 2
+  },
+  {
+   "label": "scenario_phone",
+   "url": "https://literev-scenario.com/?scenario=usr-be61e0ad490a",
+   "theme": "dark",
+   "width": 390,
+   "console_errors": [],
+   "failed": [],
+   "requests": 21,
+   "bytes": 2425002,
+   "api_calls": [
+    {
+     "path": "/search/limits",
+     "status": 200,
+     "ms": 171,
+     "bytes": 62
+    },
+    {
+     "path": "/activity",
+     "status": 200,
+     "ms": 182,
+     "bytes": 72
+    },
+    {
+     "path": "/gesica/scenarios?lang=en",
+     "status": 200,
+     "ms": 211,
+     "bytes": 2
+    },
+    {
+     "path": "/user-scenario-folders",
+     "status": 200,
+     "ms": 394,
+     "bytes": 1679
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/counts",
+     "status": 200,
+     "ms": 1573,
+     "bytes": 820
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/detail?lang=en",
+     "status": 200,
+     "ms": 1621,
+     "bytes": 18664
+    },
+    {
+     "path": "/scenarios/usr-be61e0ad490a/settings",
+     "status": 200,
+     "ms": 445,
+     "bytes": 1142
+    },
+    {
+     "path": "/scenarios/usr-be61e0ad490a/rerank/status",
+     "status": 200,
+     "ms": 519,
+     "bytes": 204
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/outputs?lang=en",
+     "status": 200,
+     "ms": 1130,
+     "bytes": 4762
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/corpus?limit=200",
+     "status": 200,
+     "ms": 1586,
+     "bytes": 647282
+    },
+    {
+     "path": "/user-scenarios",
+     "status": 200,
+     "ms": 4859,
+     "bytes": 264394
+    },
+    {
+     "path": "/user-scenarios/usr-be61e0ad490a/embedding-status",
+     "status": 200,
+     "ms": 8808,
+     "bytes": 1153
+    },
+    {
+     "path": "/filters-options",
+     "status": 200,
+     "ms": 12499,
+     "bytes": 141679
+    }
+   ],
+   "timings": {
+    "domcontentloaded_ms": 2245,
+    "networkidle_ms": 15512
+   },
+   "horizontal_overflow": true,
+   "unnamed_buttons": 200,
+   "inputs_without_label": 2
+  }
+ ]
+}
