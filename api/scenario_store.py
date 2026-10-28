@@ -851,3 +851,103 @@ def is_stale(built_at, moved_at) -> bool:
 
     b, m = _n(built_at), _n(moved_at)
     return bool(b and m and b < m)
+
+
+# ── Ce qu'un scénario laisse derrière lui, et le travail qui tourne encore pour lui ──
+#: Chaque table qui garde des lignes pour UN scénario, par sa colonne `scenario_id`. La
+#: suppression d'un scénario et la purge des recherches en double lisent cette liste, et
+#: elle seule : la route DELETE nettoyait quatre tables, la purge cinq, et dix autres
+#: gardaient des lignes sans parent pour toujours, réglages du scoring, curseurs de
+#: reprise, relecteurs, échantillon d'audit, imports de décisions, abonnements aux
+#: alertes (audit A4-19). Une table nouvelle qui porte un `scenario_id` s'ajoute ici :
+#: `tests/test_a_deleted_scenario_leaves_nothing.py` compare la liste aux CREATE TABLE
+#: du paquet.
+SCENARIO_CHILD_TABLES = (
+    "article_scenarios",
+    "scenario_settings",
+    "scenario_question",
+    "scenario_model_dataset",
+    "scenario_model_run",
+    "scenario_score_pass",
+    "source_fetch_cursor",
+    "scenario_additions",
+    "scenario_decision_import",
+    "scenario_learning",
+    "scenario_reviewer",
+    "double_blind_audit",
+    "alert_subscriptions",
+    "situation_report_scenarios",
+)
+
+
+def delete_scenario_children(conn, scenario_ids) -> dict[str, int]:
+    """Supprime, dans la transaction de l'appelant, les lignes de ces scénarios dans chaque
+    table de SCENARIO_CHILD_TABLES. Chaque table dans son point de sauvegarde : une table
+    absente de cette base (une version plus ancienne, une base de test) est passée sans
+    annuler les autres. Renvoie {table: lignes supprimées}."""
+    ids = sorted({str(s) for s in (scenario_ids or []) if s})
+    out: dict[str, int] = {}
+    if not ids:
+        return out
+    for table in SCENARIO_CHILD_TABLES:
+        try:
+            with conn.begin_nested():
+                n = conn.execute(text(f"DELETE FROM {table} WHERE scenario_id = ANY(CAST(:ids AS text[]))"),
+                                 {"ids": ids}).rowcount
+            out[table] = int(n or 0)
+        except Exception as e:                               # noqa: BLE001 - table absente selon la version
+            logger.debug(f"delete_scenario_children {table}: {e}")
+    return out
+
+
+class ScenarioDeleted(Exception):
+    """Le scénario a été supprimé pendant que ce travail tournait pour lui : le travail
+    s'arrête à sa prochaine étape au lieu d'écrire pour un scénario qui n'existe plus."""
+
+
+#: Les scénarios supprimés par CE processus, et quand. Le pipeline et la recherche le
+#: lisent à chaque étape (`scenario_deleted`) et s'arrêtent ; ils continuaient d'écrire
+#: des liens, des réglages et des scores pour un scénario disparu (audit A4-19). Un autre
+#: processus de l'API le voit par la base : la ligne du scénario n'existe plus. Les
+#: identifiants sont tirés au hasard et jamais réutilisés : rien n'a à effacer l'entrée.
+_DELETED_SCENARIOS: dict[str, float] = {}
+
+
+def mark_scenario_deleted(scenario_id: str) -> None:
+    import time
+    _DELETED_SCENARIOS[str(scenario_id)] = time.time()
+
+
+def scenario_deleted(scenario_id: str) -> bool:
+    """Ce processus a supprimé ce scénario. Une lecture de dict, assez légère pour être
+    faite à chaque page d'une source et à chaque tic du pipeline."""
+    return str(scenario_id) in _DELETED_SCENARIOS
+
+
+def scenario_row_exists(scenario_id: str, conn=None) -> bool:
+    """La ligne du scénario existe encore. Une panne de la base répond « oui » : on ne
+    déclare pas un scénario supprimé sur une erreur de connexion."""
+    try:
+        if conn is not None:
+            return conn.execute(text("SELECT 1 FROM user_scenarios WHERE id = :sid"),
+                                {"sid": scenario_id}).first() is not None
+        with engine.connect() as c:
+            return c.execute(text("SELECT 1 FROM user_scenarios WHERE id = :sid"),
+                             {"sid": scenario_id}).first() is not None
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"scenario_row_exists {scenario_id}: {e}")
+        return True
+
+
+def clean_after_deleted_scenario(scenario_id: str) -> dict[str, int]:
+    """Ce qu'un travail encore en cours a réécrit après la suppression (un réglage qu'un
+    mouvement du corpus recrée, un lien, un score), supprimé à son tour. Seulement quand la
+    ligne du scénario n'existe plus : jamais les lignes d'un scénario vivant."""
+    try:
+        with engine.begin() as conn:
+            if scenario_row_exists(scenario_id, conn=conn):
+                return {}
+            return delete_scenario_children(conn, [scenario_id])
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"clean_after_deleted_scenario {scenario_id}: {e}")
+        return {}
