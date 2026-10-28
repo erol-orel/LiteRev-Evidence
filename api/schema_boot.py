@@ -186,6 +186,11 @@ def _ensure_performance_indexes() -> None:
         "WHERE pmid IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS ix_litdoc_external_id ON literature_document (external_id) "
         "WHERE external_id IS NOT NULL",
+        # La recherche en direct demande « ces notices sont-elles déjà en bibliothèque ? »
+        # par leur DOI replié en minuscules : sans index sur l'expression, chaque aperçu
+        # balayait la table entière (audit A2-06).
+        "CREATE INDEX IF NOT EXISTS ix_litdoc_doi_lower ON literature_document (LOWER(doi)) "
+        "WHERE doi IS NOT NULL",
         # La cible que l'INSERT de la living review nomme : `ON CONFLICT (external_id,
         # source)`. Aucun index unique n'y correspondait, donc Postgres rejetait CHAQUE
         # insertion (« there is no unique or exclusion constraint matching the ON

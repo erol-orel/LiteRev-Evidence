@@ -138,11 +138,17 @@ def test_the_plan_sends_what_the_search_derives_and_cannot_drift_from_it():
     assert plan["europepmc"]["sent"] == [epmc_query(LONG)]
     # CORE: the clean boolean in a POST body, whatever its length.
     assert plan["core"]["sent"] == [clean]
-    # OpenAlex and ClinicalTrials.gov: split on the URL limit with the generic renderer.
+    # ClinicalTrials.gov: split on the URL limit with the generic renderer.
     assert plan["clinicaltrials"]["sent"] == S._split_boolean(
         portable, S.URL_QUERY_MAX_ENCODED, measure=S._url_encoded_len)
+    # OpenAlex: split on the URL limit AND its operator cap, as the search does (it
+    # refuses a query of too many operators even when it fits the URL). The plan used to
+    # split it on the URL alone, and this test pinned that wrong side (audit A2-13).
     assert plan["openalex"]["sent"] == S._split_boolean(
-        portable, S.URL_QUERY_MAX_ENCODED, measure=S._url_encoded_len)
+        portable, S.URL_QUERY_MAX_ENCODED, measure=S._url_encoded_len,
+        max_operators=S.OPENALEX_MAX_OPERATORS, max_parts=S.OPENALEX_SPLIT_MAX_PARTS)
+    assert plan["openalex"]["sent"] == S._url_source_parts("openalex", portable)
+    assert all(S._count_operators(p) <= S.OPENALEX_MAX_OPERATORS for p in plan["openalex"]["sent"])
     # Semantic Scholar and arXiv: their own compilers, their own split.
     assert plan["semantic_scholar"]["sent"] == S._split_boolean(
         portable, S.S2_MAX_QUERY_ENCODED, render=S._boolean_to_s2, measure=S._url_encoded_len)
