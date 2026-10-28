@@ -1198,6 +1198,12 @@ def _ensure_scenario_settings_table():
         # La taille de l'échantillon d'audit du double aveugle, pris sous le seuil (0 = éteint).
         conn.execute(text(
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS double_blind_below_sample INTEGER DEFAULT 0"))
+        # Le dernier passage d'extraction : son départ et sa fin. Un départ sans fin, sans
+        # job en mémoire, dit qu'un redémarrage l'a coupé (cf. api/extraction.py).
+        conn.execute(text(
+            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_started_at TIMESTAMP"))
+        conn.execute(text(
+            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_finished_at TIMESTAMP"))
     logger.info("Table scenario_settings vérifiée/créée.")
 
 try:

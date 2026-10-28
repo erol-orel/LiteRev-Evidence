@@ -184,6 +184,23 @@ def _seed_demo_scenarios() -> None:
         logger.warning(f"seed demo scenario skipped: {_e}")
 
 
+def _open_model_run(scenario_id: str, dataset_id) -> int | None:
+    """Ouvre la ligne de l'entraînement à `running` AVANT d'entraîner : un entraînement
+    coupé par un redémarrage ne laissait rien en base, et le panneau montrait le modèle
+    précédent comme l'actuel (audit A6-14). Le démarrage marque `interrupted` les lignes
+    restées à `running` (schema_boot._mark_interrupted_runs). None si la ligne n'a pas pu
+    être ouverte : l'entraînement écrit alors sa ligne à la fin, comme avant."""
+    try:
+        with engine.begin() as conn:
+            return conn.execute(text("""
+                INSERT INTO scenario_model_run (scenario_id, dataset_id, status, is_active)
+                VALUES (:sid, :did, 'running', FALSE) RETURNING id
+            """), {"sid": scenario_id, "did": dataset_id}).scalar()
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"model run open {scenario_id}: {e}")
+        return None
+
+
 def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = False) -> None:
     """Job d'entraînement (thread) : charge le dataset actif, entraîne, persiste.
     compare=True entraîne PLUSIEURS familles (lightgbm/xgboost/GB/RF/linéaire),
@@ -193,6 +210,7 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
     from datetime import datetime, timezone
     import model_trainer
 
+    run_id = None
     try:
         spec = _get_model_spec(scenario_id)
         if not spec:
@@ -206,6 +224,7 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
             """), {"sid": scenario_id}).mappings().first()
         if not ds or not ds["stored_path"]:
             raise ValueError("Aucun dataset branché. Uploadez d'abord un CSV/XLSX.")
+        run_id = _open_model_run(scenario_id, ds["id"])
 
         df = pd.read_csv(ds["stored_path"])
         if compare:
@@ -236,11 +255,30 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
             logger.error(f"Sérialisation artefact {scenario_id}: {e}", exc_info=True)
             artifact_path = None
 
-        with engine.begin() as conn:
-            conn.execute(text(
-                "UPDATE scenario_model_run SET is_active = FALSE WHERE scenario_id = :sid AND is_active = TRUE"
-            ), {"sid": scenario_id})
-            run_id = conn.execute(text("""
+        _run_params = {
+            "sid": scenario_id, "did": ds["id"], "fam": result["family"],
+            "tt": result["task_type"], "met": result["metric"],
+            "mj": _json.dumps(result["metrics"]),
+            "bp": _json.dumps(result["best_params"]),
+            "fi": _json.dumps(result["feature_importances"]),
+            "sj": _json.dumps({k: v for k, v in result.items()
+                               if k not in ("metrics", "best_params", "feature_importances")}),
+            "ap": artifact_path,
+        }
+        if run_id:
+            # La ligne ouverte à `running` au départ est FERMÉE ici (A6-14).
+            _run_params["rid"] = run_id
+            _close_sql = """
+                UPDATE scenario_model_run
+                SET status = 'done', dataset_id = :did, family = :fam, task_type = :tt, metric = :met,
+                    metrics_json = CAST(:mj AS jsonb), best_params_json = CAST(:bp AS jsonb),
+                    feature_importance_json = CAST(:fi AS jsonb), summary_json = CAST(:sj AS jsonb),
+                    artifact_path = :ap, is_active = TRUE
+                WHERE id = :rid AND scenario_id = :sid
+                RETURNING id
+            """
+        else:
+            _close_sql = """
                 INSERT INTO scenario_model_run
                     (scenario_id, dataset_id, status, family, task_type, metric,
                      metrics_json, best_params_json, feature_importance_json, summary_json,
@@ -249,16 +287,12 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
                      CAST(:mj AS jsonb), CAST(:bp AS jsonb), CAST(:fi AS jsonb), CAST(:sj AS jsonb),
                      :ap, TRUE)
                 RETURNING id
-            """), {
-                "sid": scenario_id, "did": ds["id"], "fam": result["family"],
-                "tt": result["task_type"], "met": result["metric"],
-                "mj": _json.dumps(result["metrics"]),
-                "bp": _json.dumps(result["best_params"]),
-                "fi": _json.dumps(result["feature_importances"]),
-                "sj": _json.dumps({k: v for k, v in result.items()
-                                   if k not in ("metrics", "best_params", "feature_importances")}),
-                "ap": artifact_path,
-            }).scalar()
+            """
+        with engine.begin() as conn:
+            conn.execute(text(
+                "UPDATE scenario_model_run SET is_active = FALSE WHERE scenario_id = :sid AND is_active = TRUE"
+            ), {"sid": scenario_id})
+            run_id = conn.execute(text(_close_sql), _run_params).scalar()
 
         _MODEL_TRAIN_JOBS[scenario_id] = {
             "status": "done", "run_id": run_id, "metrics": result["metrics"],
@@ -270,10 +304,14 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
         _MODEL_TRAIN_JOBS[scenario_id] = {"status": "error", "error": str(e)}
         try:
             with engine.begin() as conn:
-                conn.execute(text("""
-                    INSERT INTO scenario_model_run (scenario_id, status, error, is_active)
-                    VALUES (:sid, 'error', :err, FALSE)
-                """), {"sid": scenario_id, "err": str(e)[:2000]})
+                if run_id:
+                    conn.execute(text("UPDATE scenario_model_run SET status = 'error', error = :err "
+                                      "WHERE id = :rid"), {"rid": run_id, "err": str(e)[:2000]})
+                else:
+                    conn.execute(text("""
+                        INSERT INTO scenario_model_run (scenario_id, status, error, is_active)
+                        VALUES (:sid, 'error', :err, FALSE)
+                    """), {"sid": scenario_id, "err": str(e)[:2000]})
         except Exception:
             pass
 
@@ -336,8 +374,21 @@ def compare_scenario_models(scenario_id: str, n_trials: int = 15,
 
 @app.get("/scenarios/{scenario_id}/model/train/status")
 def get_model_train_status(scenario_id: str) -> dict[str, Any]:
-    """Statut du job d'entraînement."""
-    return _MODEL_TRAIN_JOBS.get(scenario_id, {"status": "idle"})
+    """Statut du job d'entraînement. Sans job en mémoire, la dernière ligne de
+    `scenario_model_run` dit si un redémarrage a coupé un entraînement (`interrupted`)."""
+    job = _MODEL_TRAIN_JOBS.get(scenario_id)
+    if job:
+        return job
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT id, status FROM scenario_model_run WHERE scenario_id = :sid "
+                "ORDER BY created_at DESC, id DESC LIMIT 1"), {"sid": scenario_id}).first()
+        if row and row[1] == "interrupted":
+            return {"status": "interrupted", "run_id": row[0]}
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"model train status {scenario_id}: {e}")
+    return {"status": "idle"}
 
 
 @app.get("/scenarios/{scenario_id}/model/run")

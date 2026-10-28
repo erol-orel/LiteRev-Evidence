@@ -146,6 +146,10 @@ def _ensure_user_scenarios_table() -> None:
             # Langue de l'interface qui a lancé le dernier populate/pipeline : un job
             # interrompu par un redémarrage est relancé dans la même langue.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_lang VARCHAR(8)",
+            # Combien de fois le démarrage a relancé un pipeline ou une recherche interrompus :
+            # au-delà de PIPELINE_RESTART_BUDGET le scénario est marqué failed au lieu d'être
+            # relancé encore (audit A4-05). Remis à zéro par un pipeline qui finit.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_restarts INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
             # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
@@ -1294,6 +1298,27 @@ _pipeline_jobs_lock = threading.Lock()
 _user_scenario_populate_jobs: dict[str, dict] = {}
 _user_scenario_pipeline_jobs: dict[str, dict] = {}
 
+#: Silence au-delà duquel une entrée « en cours » est tenue pour morte : un fil tué ou
+#: pendu sur une socket répondait « already_running » jusqu'au redémarrage suivant (audit
+#: A4-21). La recherche donne signe de vie à chaque résultat de source (son budget de
+#: fédération est de 2 700 s au plus), le pipeline à chaque étape (une étape peut durer
+#: des heures).
+POPULATE_STALE_S = 3600.0
+PIPELINE_STALE_S = 3 * 3600.0
+#: Relances d'un pipeline ou d'une recherche interrompus que le démarrage accorde avant de
+#: marquer le scénario failed (audit A4-05).
+PIPELINE_RESTART_BUDGET = 3
+
+
+def _pipeline_job_active(job: dict | None) -> bool:
+    """Un pipeline en mémoire qui donne encore signe de vie. `_job_is_active` lit `status` ;
+    le pipeline porte `overall_status`, et ses étapes durent plus longtemps."""
+    import time as _t
+    if not job or job.get("overall_status") not in ("running", "starting"):
+        return False
+    last = job.get("heartbeat") or job.get("started_at") or 0
+    return (_t.time() - float(last)) < PIPELINE_STALE_S
+
 
 def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_results: int,
                          include_live: bool = True, lang: str | None = None,
@@ -1305,13 +1330,20 @@ def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_result
     deux ne lance un populate concurrent sur le même scénario.
     """
     from .pipeline import _run_user_scenario_populate  # lazy: pipeline is loaded after this module
+    from .core import _job_is_active
     import threading
+    import time as _t
     with _populate_jobs_lock:
         job = _user_scenario_populate_jobs.get(scenario_id)
-        if job and job.get("status") == "running":
+        if _job_is_active(job, stale_after=POPULATE_STALE_S):
             return "already_running"
+        if job and job.get("status") == "running":
+            logger.warning(f"Populate {scenario_id}: entrée « en cours » sans signe de vie depuis "
+                           f"{POPULATE_STALE_S:.0f} s, remplacée.")
+        _now = _t.time()
         _user_scenario_populate_jobs[scenario_id] = {
-            "status": "running", "ingested": 0, "errors": 0, "total_found": 0,
+            "status": "running", "started_at": _now, "heartbeat": _now,
+            "ingested": 0, "errors": 0, "total_found": 0,
             "sources": {"db_cache": 0, "pubmed": 0, "openalex": 0, "crossref": 0,
                         "europepmc": 0, "preprint": 0, "semantic_scholar": 0, "doaj": 0,
                         "clinicaltrials": 0, "core": 0, "arxiv": 0, "openaire": 0},
@@ -1623,13 +1655,19 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
     query = row.get("query")
     if not query:
         return "no_query"
+    import time as _t
     with _pipeline_jobs_lock:
         job = _user_scenario_pipeline_jobs.get(scenario_id)
-        if job and job.get("overall_status") in ("running", "starting"):
+        if _pipeline_job_active(job):
             return "already_running"
+        if job and job.get("overall_status") in ("running", "starting"):
+            logger.warning(f"Pipeline {scenario_id}: entrée « en cours » sans signe de vie depuis "
+                           f"{PIPELINE_STALE_S:.0f} s, remplacée.")
+        _now = _t.time()
         _user_scenario_pipeline_jobs[scenario_id] = {
             "overall_status": "starting",
             "current_step": "ingest",
+            "started_at": _now, "heartbeat": _now,
             "steps": {k: {"status": "pending"} for k in (
                 "ingest", "fulltext", "embed", "rerank", "pico", "metadata",
                 "extraction", "clustering", "knowledge_graph", "evidence", "variables",

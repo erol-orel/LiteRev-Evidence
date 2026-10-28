@@ -9926,6 +9926,8 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The training job's last word: "interrupted" after an API restart cut it.
+  const [trainState, setTrainState] = useState<{ status: string } | null>(null);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -9936,8 +9938,9 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
       hasApiKey() ? getModelMonitor(scenarioId).catch(() => null) : Promise.resolve(null),
       getSpecProposal(scenarioId).catch(() => null),
       getScenarioModelSpec(scenarioId).catch(() => null),
-    ]).then(([r, m, p, s]) => {
-      setRun(r); setMonitor(m); setProposal(p); setSpec(s);
+      getModelTrainStatus(scenarioId).catch(() => null),
+    ]).then(([r, m, p, s, ts]) => {
+      setRun(r); setMonitor(m); setProposal(p); setSpec(s); setTrainState(ts);
     }).catch((e) => setError(e.message)).finally(() => setLoading(false));
   }, [scenarioId, lang]);   // les libellés du moniteur sont rendus dans la langue de l'interface
 
@@ -10047,6 +10050,10 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
   return (
     <div className="space-y-6">
       {error && <ErrorBox message={error} />}
+      {/* A restart cut the last training: the row it opened reads "interrupted". */}
+      {trainState?.status === "interrupted" && !busy && (
+        <p className="text-[11px] text-amber-300/80">{t("scenarioDetail.model.interrupted")}</p>
+      )}
 
       {/* Tableau de bord clinicien - dès qu'un modèle est entraîné : prédiction + bande
           d'alerte (couleur), performance, dates d'entraînement/calcul, facteurs clés. */}

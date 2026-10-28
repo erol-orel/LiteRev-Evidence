@@ -873,6 +873,38 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
         return {k: _jobs[scenario_id][k] for k in ("total", "done", "failed")}
 
 
+def _mark_extraction(scenario_id: str, moment: str) -> None:
+    """`extraction_started_at` au départ d'un passage, `extraction_finished_at` à sa fin,
+    dans scenario_settings. Un passage coupé par un redémarrage ne laissait rien : son job
+    vivait en mémoire, et le panneau ne pouvait pas dire qu'il avait été interrompu (audit
+    A5-27). Jamais bloquant."""
+    if moment == "start":
+        sql = ("INSERT INTO scenario_settings (scenario_id, extraction_started_at) VALUES (:sid, NOW()) "
+               "ON CONFLICT (scenario_id) DO UPDATE SET extraction_started_at = NOW(), "
+               "extraction_finished_at = NULL")
+    else:
+        sql = ("INSERT INTO scenario_settings (scenario_id, extraction_finished_at) VALUES (:sid, NOW()) "
+               "ON CONFLICT (scenario_id) DO UPDATE SET extraction_finished_at = NOW()")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(sql), {"sid": scenario_id})
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"extraction mark {moment} {scenario_id}: {e}")
+
+
+def _extraction_marks(scenario_id: str) -> tuple:
+    """(started_at, finished_at) du dernier passage, ou (None, None)."""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT extraction_started_at, extraction_finished_at FROM scenario_settings "
+                "WHERE scenario_id = :sid"), {"sid": scenario_id}).first()
+        return (row[0], row[1]) if row else (None, None)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"extraction marks {scenario_id}: {e}")
+        return (None, None)
+
+
 def start_extraction(scenario_id: str, disease_hint: str | None = None, max_articles: int = 0,
                      new_variables: bool = False) -> dict[str, Any]:
     """Start the extraction in the background, one run per scenario at a time. Nothing is
@@ -889,6 +921,7 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
         _jobs[scenario_id] = {"running": True, "started_at": time.time(), "total": 0, "done": 0, "failed": 0}
 
     def _run():
+        _mark_extraction(scenario_id, "start")
         try:
             _extract_scenario(scenario_id, disease_hint, max_articles, new_variables)
         except Exception as e:                               # noqa: BLE001
@@ -898,6 +931,7 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
         finally:
             with _jobs_lock:
                 _jobs[scenario_id]["running"] = False
+            _mark_extraction(scenario_id, "finish")
 
     threading.Thread(target=_run, daemon=True, name=f"extraction-{scenario_id}").start()
     return {"status": "started"}
@@ -924,6 +958,7 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
     pending = [r for r in rows if _needs_extraction(r)]
     with _jobs_lock:
         job = dict(_jobs.get(scenario_id) or {})
+    _started, _finished = _extraction_marks(scenario_id)
     return {
         "scenario_id": scenario_id,
         "n_relevant": len(rows),
@@ -947,6 +982,10 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
         "running": bool(job.get("running")),
         "job": ({**{k: job.get(k, 0) for k in _JOB_COUNTS}, "paused": job.get("paused")}
                 if job else None),
+        # A start without an end, and no job in memory: an API restart cut the run (A5-27).
+        "interrupted": bool(_started and not _finished and not job.get("running")),
+        "started_at": _started.isoformat() if _started else None,
+        "finished_at": _finished.isoformat() if _finished else None,
         "version": EXTRACTION_VERSION,
     }
 

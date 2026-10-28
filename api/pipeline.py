@@ -1130,8 +1130,14 @@ def _run_user_scenario_populate(
     _fed_deadline = [float("inf")]
 
     if _pipeline_callback is None:
+        # L'horodatage que le lanceur a posé survit à cette réinitialisation : la garde
+        # d'inactivité (POPULATE_STALE_S, api/scenarios.py) lit `started_at` et `heartbeat`
+        # sur cette entrée. Remplacée sans eux, une recherche figée avant son premier
+        # signe de vie restait « en cours » pour toujours (audit A1-19).
+        _launched_at = (_user_scenario_populate_jobs.get(scenario_id) or {}).get("started_at")
         _user_scenario_populate_jobs[scenario_id] = {
             "status": "running", "ingested": 0, "errors": 0, "total_found": 0,
+            "started_at": _launched_at or _time.time(), "heartbeat": _time.time(),
             # `phase` reflète l'ÉTAPE RÉELLE du backend (et non un minuteur côté
             # client) : local → federation → scoring → rerank → done. `rerank_status`
             # suit le cross-encoder qui tourne en arrière-plan après l'affichage.
@@ -1454,6 +1460,7 @@ def _run_user_scenario_populate(
             # grande que le total qu'elle détaille (relecture adversariale, reproduit).
             if _pipeline_callback is None and not _corpus_frozen[0]:
                 job = _user_scenario_populate_jobs[scenario_id]
+                job["heartbeat"] = _time.time()     # signe de vie : lu par le garde « already_running »
                 job["ingested"] = _ingested_total[0]
                 # Remonter les erreurs dans l'état du job : sans cela, errors=0
                 # masquait toute perte de données par source (échec silencieux).
@@ -3370,6 +3377,9 @@ def _run_user_scenario_populate(
             _src_parts = [f"{src}: {cnt}" for src, cnt in _sources_final.items() if cnt > 0]
             _src_summary = " | ".join(_src_parts) if _src_parts else "aucune source"
             _user_scenario_populate_jobs[scenario_id] = {
+                # L'entrée est COMPLÉTÉE, pas remplacée : started_at, heartbeat et ce que
+                # d'autres y ont écrit survivent à l'état final (audit A1-19).
+                **(_user_scenario_populate_jobs.get(scenario_id) or {}),
                 # Le statut SERVI à l'interface dit la même chose que celui écrit en base.
                 # Il laissait « done » quand le scoring n'avait produit aucun score : la
                 # page affichait une recherche terminée dont tous les scores sont NULL
@@ -3500,11 +3510,134 @@ def _run_user_scenario_populate(
         logger.error(f"Populate user_scenario {scenario_id} fatal: {e}", exc_info=True)
         if _pipeline_callback is None:
             _user_scenario_populate_jobs[scenario_id] = {
+                **(_user_scenario_populate_jobs.get(scenario_id) or {}),   # complétée, pas remplacée
                 "status": "error",
-                "error": str(e),
+                "error": redact_keys(e)[:500],
                 "ingested": _ingested_total[0],
             }
+        # En base aussi : le statut persistant restait « running », l'indicateur global
+        # listait la recherche pour toujours et chaque redémarrage la relançait (audit A1-03).
+        try:
+            with engine.begin() as _c_err:
+                _c_err.execute(text("UPDATE user_scenarios SET populate_status = 'error', updated_at = NOW() "
+                                    "WHERE id = :sid"), {"sid": scenario_id})
+        except Exception as _e2:                              # noqa: BLE001 - jamais bloquant
+            logger.warning(f"populate_status=error {scenario_id}: {_e2}")
         return 0
+
+
+def _corpus_already_built(row) -> bool:
+    """Le corpus de la recherche est là : construit (`done`), ou construit mais non classé
+    (`unranked`, le scoring n'a rien produit), avec au moins un lien. Le pipeline le lisait
+    sur le seul `done`, et re-fédérait un corpus `unranked` (audit A1-18)."""
+    if not row:
+        return False
+    return str(row.get("populate_status") or "") in ("done", "unranked") and int(row.get("n") or 0) > 0
+
+
+#: Cadence de l'attente d'une recherche déjà en cours sur le scénario (secondes).
+_INGEST_WAIT_POLL_S = 10.0
+
+
+def _ingest_under_the_search_slot(scenario_id: str, query: str, filters: dict, max_results: int,
+                                  ingest_callback) -> int:
+    """La fédération du pipeline, sous le créneau de recherche du scénario.
+
+    Le pipeline fédérait à côté d'une recherche déjà en cours sur le même scénario : deux
+    fédérations, deux corpus qui se recouvrent (audit A1-10). Il attend maintenant la fin
+    de celle-ci (jusqu'au budget de fédération), relit ce qu'elle a construit, et ne fédère
+    lui-même que s'il manque encore un corpus ; pendant sa propre fédération il tient le
+    créneau (`by: "pipeline"`), donc /populate et /search/live répondent « already_running »
+    au lieu d'en lancer une seconde."""
+    import time as _t
+    from .core import _job_is_active
+    from .scenarios import POPULATE_STALE_S, _populate_jobs_lock
+
+    def _claim() -> None:
+        now = _t.time()
+        _user_scenario_populate_jobs[scenario_id] = {
+            "status": "running", "by": "pipeline", "started_at": now, "heartbeat": now,
+            "ingested": 0, "errors": 0, "total_found": 0, "sources": {},
+        }
+
+    deadline = _t.monotonic() + max(POPULATE_FEDERATION_BUDGET, EXHAUSTIVE_FEDERATION_BUDGET)
+    waited = False
+    while True:
+        with _populate_jobs_lock:
+            if not _job_is_active(_user_scenario_populate_jobs.get(scenario_id), stale_after=POPULATE_STALE_S):
+                _claim()
+                break
+        if _t.monotonic() >= deadline:
+            logger.warning(f"Pipeline {scenario_id}: une recherche tourne encore après le budget de "
+                           f"fédération ; le pipeline fédère quand même.")
+            with _populate_jobs_lock:
+                _claim()
+            break
+        waited = True
+        _t.sleep(_INGEST_WAIT_POLL_S)
+    try:
+        if waited:
+            # La recherche attendue a peut-être construit le corpus : le relire avant de fédérer.
+            with engine.connect() as _c:
+                row = _c.execute(text(
+                    "SELECT populate_status, "
+                    "(SELECT COUNT(DISTINCT document_id) FROM article_scenarios WHERE scenario_id = :sid) AS n "
+                    "FROM user_scenarios WHERE id = :sid"), {"sid": scenario_id}).mappings().first()
+            if _corpus_already_built(row):
+                logger.info(f"Pipeline {scenario_id}: corpus construit par la recherche attendue "
+                            f"({row['n']} docs), fédération sautée.")
+                return int(row["n"])
+        return _run_user_scenario_populate(scenario_id, query, filters, max_results,
+                                           _pipeline_callback=ingest_callback)
+    finally:
+        with _populate_jobs_lock:
+            job = _user_scenario_populate_jobs.get(scenario_id)
+            if job is not None and job.get("by") == "pipeline" and job.get("status") == "running":
+                job["status"] = "done"
+                job["heartbeat"] = _t.time()
+
+
+def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = None,
+                          progress: int | None = None, article_count: int | None = None) -> None:
+    """L'état final d'un pipeline, EN BASE, sur chacune de ses sorties : corpus vide, fin
+    normale, handler fatal. Deux sorties ne l'écrivaient pas et laissaient `running` :
+    l'indicateur global listait le scénario pour toujours et chaque redémarrage le
+    relançait (audit A1-01). Un pipeline qui finit rend son budget de relances
+    (`pipeline_restarts`), dans une instruction à part : une base sans la colonne garde
+    au moins l'état."""
+    sets = ["pipeline_status = :status", "updated_at = NOW()"]
+    params: dict[str, Any] = {"status": status, "sid": scenario_id}
+    if step is not None:
+        sets.append("pipeline_step = :step")
+        params["step"] = step
+    if progress is not None:
+        sets.append("pipeline_progress = :progress")
+        params["progress"] = int(progress)
+    if article_count is not None:
+        sets.append("article_count = :cnt")
+        params["cnt"] = int(article_count)
+    try:
+        with engine.begin() as _conn:
+            _conn.execute(text(f"UPDATE user_scenarios SET {', '.join(sets)} WHERE id = :sid"), params)
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: état final '{status}' non écrit en base: {_e}")
+    if status == "done":
+        try:
+            with engine.begin() as _conn:
+                _conn.execute(text("UPDATE user_scenarios SET pipeline_restarts = 0 WHERE id = :sid"),
+                              {"sid": scenario_id})
+        except Exception as _e:                               # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Pipeline {scenario_id}: budget de relances non remis à zéro: {_e}")
+
+
+def _end_pipeline_job(job: dict, status: str, **fields) -> None:
+    """L'état final du job en mémoire : les champs d'abord (message, compteurs, erreur),
+    puis `overall_status`, en dernier, pour qu'un lecteur qui voit « done » lise aussi le
+    message de ce passage et non celui d'avant (audit A1-19). Le dict est complété, jamais
+    remplacé : started_at, heartbeat et les étapes restent."""
+    for k, v in fields.items():
+        job[k] = v
+    job["overall_status"] = status
 
 
 def _cross_encoder_available() -> bool:
@@ -3566,8 +3699,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                   "evidence", "variables", "actions"]
 
     def update_step(step: str, status: str, **kwargs):
+        import time as _hb
         job = _user_scenario_pipeline_jobs.get(scenario_id, {})
         job["current_step"] = step
+        job["heartbeat"] = _hb.time()               # signe de vie : lu par le garde « already_running »
         job["steps"] = job.get("steps", {})
         job["steps"][step] = {"status": status, **kwargs}
         job["overall_status"] = "running"
@@ -3623,15 +3758,16 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 "(SELECT COUNT(DISTINCT document_id) FROM article_scenarios WHERE scenario_id = :sid) AS n "
                 "FROM user_scenarios WHERE id = :sid"
             ), {"sid": scenario_id}).mappings().first()
-        _corpus_ready = bool(_ps_row and _ps_row.get("populate_status") == "done" and (_ps_row.get("n") or 0) > 0)
+        _corpus_ready = _corpus_already_built(_ps_row)
         if _corpus_ready:
             ingested = int(_ps_row["n"])
-            logger.info(f"Pipeline {scenario_id}: corpus déjà construit ({ingested} docs, populate=done) - "
-                        f"fédération sautée pour éviter la dérive du compteur.")
+            logger.info(f"Pipeline {scenario_id}: corpus déjà construit ({ingested} docs, "
+                        f"populate={_ps_row.get('populate_status')}) - fédération sautée pour "
+                        f"éviter la dérive du compteur.")
         else:
-            ingested = _run_user_scenario_populate(
-                scenario_id, query, filters, max_results, _pipeline_callback=ingest_callback
-            )
+            # Sous le créneau de recherche du scénario : une recherche déjà en cours est
+            # attendue, pas doublée (cf. _ingest_under_the_search_slot).
+            ingested = _ingest_under_the_search_slot(scenario_id, query, filters, max_results, ingest_callback)
         # `ingested` from populate is a raw cumulative counter (includes ON CONFLICT duplicates
         # and DB-cache articles). Get the real unique count from DB as the source of truth.
         with engine.connect() as _ic:
@@ -3641,12 +3777,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         update_step("ingest", "done", ingested=_real_ingested, api_results_raw=ingested)
 
         if _real_ingested == 0:
-            _user_scenario_pipeline_jobs[scenario_id]["overall_status"] = "done"
             # Le détail de ce que chaque source a fait est sur la carte PRISMA : un nombre de
             # sources écrit ici en dur était faux dès qu'une source échouait ou n'était pas
-            # lancée (recherche sans préprints).
-            _user_scenario_pipeline_jobs[scenario_id]["message"] = (
-                "Aucun article trouvé (le détail par source est sur la carte PRISMA).")
+            # lancée (recherche sans préprints). En base aussi : cette sortie laissait
+            # `running`, donc un scénario listé pour toujours par /activity et relancé à
+            # chaque redémarrage (audit A1-01).
+            _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=0)
+            _end_pipeline_job(_user_scenario_pipeline_jobs[scenario_id], "done",
+                              message="Aucun article trouvé (le détail par source est sur la carte PRISMA).")
             return
 
 
@@ -4233,40 +4371,30 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             update_step("actions", "error", error=str(_e_act))
 
         # ── Fin du pipeline ───────────────────────────────────────────────────
-        _user_scenario_pipeline_jobs[scenario_id]["overall_status"] = "done"
-        _user_scenario_pipeline_jobs[scenario_id]["message"] = (
-            "Pipeline terminé, sauf le texte intégral, le PICO et les métadonnées, qui attendent "
-            "le seuil de pertinence : réglez-le, puis relancez." if _enrich_waits else "Pipeline terminé."
-        )
-        # Persister pipeline_status = done et mettre à jour article_count (source de vérité = DB)
+        # L'ordre compte (audit A1-19) : le compte final, l'état EN BASE, les compteurs de
+        # cohérence, puis le message et, en dernier, `overall_status = "done"`. Il était
+        # écrit en premier : un lecteur qui voyait « done » lisait encore le message et
+        # les compteurs du passage d'avant, et le message d'attente du seuil était écrasé
+        # par le compte.
+        _final_count: int | None = None
         try:
-            with engine.begin() as _conn:
-                _final_count = _conn.execute(text("""
+            with engine.connect() as _conn:
+                _final_count = int(_conn.execute(text("""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
                     WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-                """), {"sid": scenario_id}).scalar() or 0
-                _conn.execute(text("""
-                    UPDATE user_scenarios
-                    SET pipeline_status = 'done',
-                        pipeline_step = 'done',
-                        pipeline_progress = 100,
-                        article_count = :cnt,
-                        updated_at = NOW()
-                    WHERE id = :sid
-                """), {"sid": scenario_id, "cnt": _final_count})
-            _user_scenario_pipeline_jobs[scenario_id]["message"] = (
-                f"{_final_count} articles dans le corpus."
-            )
+                """), {"sid": scenario_id}).scalar() or 0)
         except Exception as _e:
-            logger.warning(f"Pipeline final DB update failed: {_e}")
+            logger.warning(f"Pipeline {scenario_id}: compte final non lu: {_e}")
+        # Persister pipeline_status = done et mettre à jour article_count (source de vérité = DB)
+        _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count)
         # ── Vérification finale : liste = en-tête = PRISMA = étape sémantique ──
         # Pendant le pipeline ces lectures divergent (copie stockée, chiffres figés à
         # la recherche, base en direct) ; à la fin elles doivent coïncider. Exposé dans
         # le statut du pipeline (bannière de la page) et journalisé.
+        _cc = None
         try:
             _cc = _scenario_counts(scenario_id)
-            _user_scenario_pipeline_jobs[scenario_id]["counts"] = _cc
             if _cc["consistent"]:
                 logger.info(f"Pipeline complet {scenario_id}: compteurs cohérents - "
                             f"{_cc['corpus_links']} articles (liste, en-tête, PRISMA, étape 2).")
@@ -4274,6 +4402,13 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 logger.warning(f"Pipeline complet {scenario_id}: compteurs INCOHÉRENTS - {_cc['mismatches']}")
         except Exception as _e_cc:
             logger.warning(f"Pipeline {scenario_id}: vérification des compteurs impossible: {_e_cc}")
+        _message = (f"{_final_count} articles dans le corpus." if _final_count is not None
+                    else "Pipeline terminé.")
+        if _enrich_waits:
+            _message += (" Le texte intégral, le PICO et les métadonnées attendent le seuil de "
+                         "pertinence : réglez-le, puis relancez.")
+        _end_pipeline_job(_user_scenario_pipeline_jobs[scenario_id], "done", message=_message,
+                          **({"counts": _cc} if _cc is not None else {}))
         logger.info(f"Pipeline complet {scenario_id}: terminé.")
 
         # Le seuil a-t-il bougé pendant ce passage ? Alors ce qui vient d'être calculé
@@ -4293,20 +4428,12 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
 
     except Exception as e:
         logger.error(f"Pipeline user_scenario {scenario_id} fatal: {e}", exc_info=True)
-        _user_scenario_pipeline_jobs[scenario_id]["overall_status"] = "error"
-        _user_scenario_pipeline_jobs[scenario_id]["error"] = str(e)
         # Persister l'échec en DB (symétrique du succès) : sinon la carte lit
         # pipeline_status='running' indéfiniment et le scénario est relancé comme
-        # « orphelin » au redémarrage.
-        try:
-            with engine.begin() as _conn:
-                _conn.execute(text("""
-                    UPDATE user_scenarios
-                    SET pipeline_status = 'failed', updated_at = NOW()
-                    WHERE id = :sid
-                """), {"sid": scenario_id})
-        except Exception as _e2:
-            logger.warning(f"Pipeline failure DB update {scenario_id}: {_e2}")
+        # « orphelin » au redémarrage. L'étape qui a échoué reste écrite.
+        _persist_pipeline_end(scenario_id, "failed")
+        _end_pipeline_job(_user_scenario_pipeline_jobs.setdefault(scenario_id, {}), "error",
+                          error=redact_keys(e)[:500])
 
 
 # ─── PIPELINE COMPLET AVEC BRIEF LLM ─────────────────────────────────────────
