@@ -356,3 +356,113 @@ def test_a_table_it_cannot_read_is_a_sentence_not_a_500(seeded):
     assert body["counts"]["records"] == 0 and body["plan"] == []
     r = c.post(f"/user-scenarios/{SID}/decisions/import", headers=KEY, files=_file(monstrous, "huge.csv"))
     assert r.status_code == 422 and "CSV" in r.json()["detail"]
+
+
+# ── A4-34: one mark for the whole import, and the undo puts the dates back ───
+# An import of N decisions ran N upserts of the scenario's settings row in its one
+# transaction (one `mark_corpus_moved` per decision), and the undo stamped `screened_at`
+# with today's date on an article it put back to "never screened".
+
+FOUR_DECISIONS = (
+    "Title,DOI,Decision\n"
+    "Seroprevalence among poultry cullers in Lombardy,10.5555/imp.1,Included\n"
+    "A recombinant vaccine candidate in mice,10.5555/imp.2,Excluded\n"
+    "Environmental persistence of H5N8 in manure,10.5555/imp.3,Included\n"
+    "A row with no decision at all,10.5555/imp.5,Excluded\n"
+)
+
+THREE_ADDITIONS = (
+    "Title,DOI,Decision\n"
+    "A first paper this corpus never had,10.5555/imp.41,Included\n"
+    "A second paper this corpus never had,10.5555/imp.42,Included\n"
+    "A third paper this corpus never had,10.5555/imp.43,Included\n"
+)
+
+
+def _count_marks(monkeypatch) -> list[str]:
+    from conftest import patch_app
+    from api import scenario_store
+    real = scenario_store.mark_corpus_moved
+    calls: list[str] = []
+
+    def _counting(conn, scenario_id):
+        calls.append(scenario_id)
+        return real(conn, scenario_id)
+
+    patch_app(monkeypatch, "mark_corpus_moved", _counting)
+    return calls
+
+
+def _screened(conn, doc_id: int):
+    with conn.cursor() as cur:
+        cur.execute("SELECT screening_status, screened_at FROM article_scenarios"
+                    " WHERE scenario_id = %s AND document_id = %s", (SID, doc_id))
+        return cur.fetchone()
+
+
+def test_an_import_of_four_decisions_marks_the_corpus_moved_once(seeded, monkeypatch):
+    conn, _retrained = seeded
+    calls = _count_marks(monkeypatch)
+    body = _client().post(f"/user-scenarios/{SID}/decisions/import", headers=KEY,
+                          files=_file(FOUR_DECISIONS)).json()
+    assert body["applied"] == 4
+    assert calls == [SID], f"one mark for the import, not one per decision: {calls}"
+    calls.clear()
+    assert _client().post(f"/user-scenarios/{SID}/decisions/undo", headers=KEY).status_code == 200
+    assert calls == [SID], f"one mark for the undo too: {calls}"
+
+
+def test_an_import_that_moves_nothing_marks_nothing(seeded, monkeypatch):
+    conn, _retrained = seeded
+    with conn.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET screening_status = 'included'"
+                    " WHERE scenario_id = %s AND document_id = 970001", (SID,))
+    calls = _count_marks(monkeypatch)
+    only_one = "Title,DOI,Decision\nSeroprevalence among poultry cullers in Lombardy,10.5555/imp.1,Included\n"
+    _client().post(f"/user-scenarios/{SID}/decisions/import?overwrite=true", headers=KEY,
+                   files=_file(only_one))
+    assert calls == [], "a decision that was already this one moves no article"
+
+
+def test_three_additions_mark_the_corpus_moved_once(seeded, monkeypatch):
+    calls = _count_marks(monkeypatch)
+    body = _client().post(f"/user-scenarios/{SID}/decisions/import", headers=KEY,
+                          files=_file(THREE_ADDITIONS)).json()
+    assert body["added"] == 3
+    assert calls == [SID], f"one mark for the additions, not one per paper: {calls}"
+
+
+def test_the_undo_puts_back_the_date_and_a_never_screened_article_gets_none(seeded):
+    conn, _retrained = seeded
+    with conn.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET screening_status = 'excluded',"
+                    " screened_at = '2024-03-01 10:00:00'"
+                    " WHERE scenario_id = %s AND document_id = 970001", (SID,))
+    c = _client()
+    done = c.post(f"/user-scenarios/{SID}/decisions/import?overwrite=true", headers=KEY,
+                  files=_file(FOUR_DECISIONS)).json()
+    assert done["applied"] == 4
+    assert _screened(conn, 970001)[0] == "included"
+    assert _screened(conn, 970002)[1] is not None
+    assert c.post(f"/user-scenarios/{SID}/decisions/undo", headers=KEY).status_code == 200
+    status, when = _screened(conn, 970001)
+    assert status == "excluded" and str(when) == "2024-03-01 10:00:00", "the old date comes back"
+    assert _screened(conn, 970002) == (None, None), "never screened again, so no date"
+
+
+def test_an_undo_entry_written_before_the_date_was_kept_still_undoes(seeded):
+    """Imports made before this change stored four fields per entry: they undo as before,
+    and a status put back to NULL gets no date."""
+    conn, _retrained = seeded
+    c = _client()
+    done = c.post(f"/user-scenarios/{SID}/decisions/import", headers=KEY,
+                  files=_file(FOUR_DECISIONS)).json()
+    with conn.cursor() as cur:
+        cur.execute("SELECT undo FROM scenario_decision_import WHERE id = %s", (done["import_id"],))
+        (undo,) = cur.fetchone()
+        undo = undo if isinstance(undo, list) else json.loads(undo)
+        assert all(len(e) == 5 for e in undo)
+        cur.execute("UPDATE scenario_decision_import SET undo = %s WHERE id = %s",
+                    (json.dumps([e[:4] for e in undo]), done["import_id"]))
+    assert c.post(f"/user-scenarios/{SID}/decisions/undo", headers=KEY).status_code == 200
+    assert _screened(conn, 970001) == (None, None)

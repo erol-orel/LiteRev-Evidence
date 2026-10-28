@@ -54,13 +54,42 @@ def pico_extractable_sql(doc: str = "d") -> str:
             f" AND COALESCE({doc}.pico_attempts, 0) < {PICO_MAX_ATTEMPTS}, FALSE)")
 
 
+#: Une extraction PICO dont la confiance est sous ce seuil est reprise par le lot. Le 0.5
+#: était recopié dans six requêtes (audit A4-29) : il vit ici, et les trois prédicats
+#: ci-dessous sont les seuls à le lire.
+PICO_WEAK_CONFIDENCE = 0.5
+
+
+def pico_confidence_sql(doc: str = "ld") -> str:
+    """La confiance du PICO de `doc`, en nombre, ou NULL quand elle manque ou n'est pas un
+    nombre. Le cast direct (`(pico_json->>'pico_confidence')::float`) levait sur une valeur
+    comme "high", et la route qui comptait répondait 500. Pur."""
+    return (f"(CASE WHEN jsonb_typeof({doc}.pico_json->'pico_confidence') = 'number'"
+            f" THEN ({doc}.pico_json->>'pico_confidence')::float END)")
+
+
+def weak_pico_sql(doc: str = "ld") -> str:
+    """VRAI quand le PICO de `doc` a une confiance chiffrée sous PICO_WEAK_CONFIDENCE ;
+    FAUX sinon, jamais NULL. Un PICO sans confiance lisible n'est pas faible : le rédacteur
+    en écrit toujours une (pico_map), une ligne qui n'en a pas date d'avant cette règle, et
+    la repayer n'est pas une décision qu'un prédicat de comptage peut prendre. NULL faisait
+    disparaître l'article des « faits » ET des « à faire » (audit A4-29). Pur."""
+    return f"COALESCE({pico_confidence_sql(doc)} < {PICO_WEAK_CONFIDENCE}, FALSE)"
+
+
+def pico_done_sql(doc: str = "ld") -> str:
+    """Un PICO fait : présent, et pas faible. Le contraire exact de la première moitié de
+    `pico_todo_sql`. VRAI ou FAUX, jamais NULL. Pur."""
+    return f"({doc}.pico_json IS NOT NULL AND NOT {weak_pico_sql(doc)})"
+
+
 def pico_todo_sql(doc: str = "ld") -> str:
     """Les articles qu'un lot PICO PREND : sans PICO, ou d'un PICO de faible confiance, et
     encore extractibles (`pico_extractable_sql`). LA règle, lue par le lot, par l'étape du
     pipeline, par le panneau de complétude et par le statut global : chacun avait ses
     littéraux, et le panneau annonçait un « à faire » que le lot ne prenait pas (audit
     A5-10). VRAI ou FAUX, jamais NULL."""
-    return (f"(({doc}.pico_json IS NULL OR ({doc}.pico_json->>'pico_confidence')::float < 0.5)"
+    return (f"(({doc}.pico_json IS NULL OR {weak_pico_sql(doc)})"
             f" AND {pico_extractable_sql(doc)})")
 
 
@@ -556,8 +585,7 @@ def _scope_counts_sql() -> str:
     # le lot, elle comptait pourtant comme faite, et fait + à faire dépassait le total.
     # Un article épuisé (trois tentatives) n'est dans ni l'un ni l'autre : il est
     # bloqué, ce qui n'est ni un succès ni une dépense à venir.
-    _weak_pico = "(ld.pico_json->>'pico_confidence')::float < 0.5"
-    done_pico = f"ld.pico_json IS NOT NULL AND NOT ({_weak_pico})"
+    done_pico = pico_done_sql("ld")
     # « À faire » est ce que le lot PREND : la même règle que la sienne (audit A5-10, A5-02).
     todo_pico = pico_todo_sql("ld")
     done_meta = "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb"
@@ -626,8 +654,7 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
             row = conn.execute(text(f"""
                 SELECT
                     COUNT(*) as total,
-                    COUNT(*) FILTER (WHERE ld.pico_json IS NOT NULL
-                        AND NOT ((ld.pico_json->>'pico_confidence')::float < 0.5)) as with_pico,
+                    COUNT(*) FILTER (WHERE {pico_done_sql('ld')}) as with_pico,
                     COUNT(*) FILTER (WHERE {pico_todo_sql('ld')}) as todo_pico,
                     COUNT(CASE WHEN ld.metadata_json IS NOT NULL AND ld.metadata_json != '{{}}'::jsonb THEN 1 END) as with_metadata,
                     COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata,

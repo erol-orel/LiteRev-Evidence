@@ -43,7 +43,7 @@ from .core import app, engine, logger, require_api_key
 from .documents import _normalize_doi, _normalize_title
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
-from .scenario_store import _get_user_scenario_or_404
+from .scenario_store import _get_user_scenario_or_404, mark_corpus_moved
 
 #: Column names that carry the decision and its reason, folded (lower case, no punctuation).
 DECISION_COLUMNS = ("decision", "decisions", "included", "include", "inclusion", "screening",
@@ -60,6 +60,16 @@ EXCLUDED_WORDS = {"excluded", "exclude", "exclu", "escluso", "no", "non", "n", "
                   "reject", "rejected", "drop", "dropped", "ineligible", "out", "irrelevant"}
 UNDECIDED_WORDS = {"maybe", "unsure", "undecided", "pending", "conflict", "unclear", "peut-etre",
                    "peutetre", "forse", "tbd", ""}
+#: The words that decide on their own at the HEAD of a longer cell, the one that carries
+#: its reason with it ("Included (full text)", "Exclude: wrong population"). The short
+#: words of the lists above ("in", "no", "yes", "1", "si", "non", "out") are not among
+#: them: they begin ordinary prose, and the first-word rule turned "In vitro study" into
+#: an inclusion and "No abstract available" or "Non-target population" into exclusions
+#: (audit A4-31). A cell that is exactly one of them is still read.
+LEADING_INCLUDED_WORDS = {"included", "include", "inclus", "incluse", "incluso", "inclusa",
+                          "accepted", "accept", "eligible"}
+LEADING_EXCLUDED_WORDS = {"excluded", "exclude", "exclu", "exclue", "escluso", "esclusa",
+                          "rejected", "reject", "ineligible"}
 
 #: Rows read from one file. A review of more than this is split; the report says so.
 MAX_ROWS = MAX_RECORDS_PER_FILE
@@ -104,14 +114,16 @@ def decision_of(value: Any) -> str | None:
     if raw in EXCLUDED_WORDS:
         return "excluded"
     # The first WORD of a cell that carries its reason with it: "Included (full text)",
-    # "Exclude: wrong population", "excluded - no abstract", "Included/eligible".
+    # "Exclude: wrong population", "excluded - no abstract", "Included/eligible". Only a
+    # word that is a verdict on its own counts there (LEADING_*_WORDS): "In vitro study"
+    # is a design, not an inclusion.
     words = [w for w in re.split(r"[^a-z0-9]+", raw) if w]
     if words:
         if words[0] in UNDECIDED_WORDS:
             return None
-        if words[0] in INCLUDED_WORDS:
+        if words[0] in LEADING_INCLUDED_WORDS:
             return "included"
-        if words[0] in EXCLUDED_WORDS:
+        if words[0] in LEADING_EXCLUDED_WORDS:
             return "excluded"
     return None
 
@@ -253,13 +265,43 @@ def records_with_decisions(data: bytes, kind: str, mapping: dict | None = None) 
     return recs, [], {}
 
 
+#: What a cell of the sample rows may carry to the model that maps the columns: its first
+#: MAPPING_SAMPLE_CELL_CHARS characters, with e-mail addresses and the reviewers' names of a
+#: Rayyan note replaced by placeholders. A mapping needs to see what a column looks like,
+#: not who screened the review or how to reach them.
+MAPPING_SAMPLE_ROWS = 5
+MAPPING_SAMPLE_CELL_CHARS = 160
+_EMAIL_IN_TEXT = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_RAYYAN_VOTER = re.compile(r'"[^"]*"(\s*=>)')
+
+
+def scrub_sample_rows(rows: list[dict], n: int = MAPPING_SAMPLE_ROWS,
+                      cell_chars: int = MAPPING_SAMPLE_CELL_CHARS) -> list[dict]:
+    """The first `n` rows of a screening export as the column-mapping model may read them:
+    every cell a string of at most `cell_chars` characters, e-mail addresses masked, and
+    the voters' names of a Rayyan note (`{"Claudia"=>"Excluded"}`) replaced. Pure."""
+    out: list[dict] = []
+    for row in (rows or [])[:n]:
+        clean: dict[str, str] = {}
+        for k, v in (row or {}).items():
+            s = "" if v is None else str(v)
+            s = _EMAIL_IN_TEXT.sub("<email>", s)
+            s = _RAYYAN_VOTER.sub(r'"<reviewer>"\1', s)
+            if len(s) > cell_chars:
+                s = s[:cell_chars] + "..."
+            clean[str(k)] = s
+        out.append(clean)
+    return out
+
+
 def suggest_mapping(header: list, sample_rows: list[dict], lang: str | None = None) -> dict[str, Any]:
     """Ask a model WHICH COLUMN IS WHICH, and nothing else.
 
     Only reached when the header names are not recognised. The model never sees a decision
     to make: it reads the column names and a few rows and answers with a mapping, which the
-    caller shows to a person before anything is applied. Returns {} when no model is
-    configured or the answer is unusable, and the caller then asks for a mapping by hand."""
+    caller shows to a person before anything is applied. The rows it reads are scrubbed
+    first (`scrub_sample_rows`). Returns {} when no model is configured or the answer is
+    unusable, and the caller then asks for a mapping by hand."""
     from .pico_map import json_completion
     from llm_usage import MeteredOpenAI as _OAI, model_for as _model
     fields = "title, abstract, doi, pmid, year, authors, journal, url, decision, reason"
@@ -267,7 +309,8 @@ def suggest_mapping(header: list, sample_rows: list[dict], lang: str | None = No
               "You never judge the articles and never invent a decision. Answer with JSON only. "
               "No em dash.")
     user = ("Columns of the file:\n" + json.dumps([str(h) for h in header], ensure_ascii=False)
-            + "\n\nFirst rows:\n" + json.dumps(sample_rows[:5], ensure_ascii=False, default=str)[:4000]
+            + "\n\nFirst rows:\n"
+            + json.dumps(scrub_sample_rows(sample_rows), ensure_ascii=False, default=str)[:4000]
             + f"\n\nReturn {{\"mapping\": {{field: column}}}} where field is one of: {fields}. "
               "Use a column name exactly as given. Leave a field out when no column carries it. "
               "`decision` is the column that says whether the article was included or excluded; "
@@ -328,17 +371,28 @@ def match_record(rec: dict, idx: dict[str, dict[str, int]]) -> tuple[int | None,
     return None, None
 
 
+def _parse_when(value: Any) -> datetime | None:
+    """A date written into an undo entry (ISO 8601), back as a datetime; None otherwise."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
 def _current_decisions(scenario_id: str, doc_ids: list[int]) -> dict[int, tuple]:
-    """What this scenario already says about those articles: status, reason, notes."""
+    """What this scenario already says about those articles: status, reason, notes, and
+    when it was screened (the undo puts that date back too)."""
     if not doc_ids:
         return {}
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT document_id, screening_status, screening_reason, screening_notes
+            SELECT document_id, screening_status, screening_reason, screening_notes, screened_at
             FROM article_scenarios
             WHERE scenario_id = :sid AND document_id = ANY(CAST(:ids AS bigint[]))
         """), {"sid": scenario_id, "ids": [int(i) for i in doc_ids]}).all()
-    return {int(r[0]): (r[1], r[2], r[3]) for r in rows}
+    return {int(r[0]): (r[1], r[2], r[3], r[4]) for r in rows}
 
 
 def plan_import(scenario_id: str, records: list[dict], overwrite: bool, add_missing: bool) -> list[dict]:
@@ -384,19 +438,27 @@ def _counts(plan: list[dict]) -> dict[str, int]:
 
 
 def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str) -> dict[str, Any]:
-    """Write the decisions the plan calls for, remembering what each row said before."""
+    """Write the decisions the plan calls for, remembering what each row said before.
+
+    One `mark_corpus_moved` for the whole import, after the loop, when anything changed
+    side: it was one upsert of the settings row per decision, in the same transaction
+    (audit A4-34)."""
     undo: list[list] = []
     applied = 0
     to_apply = [r for r in plan if r["action"] in ("apply", "overwrite_conflict")]
     if to_apply:
         before = _current_decisions(scenario_id, [r["id"] for r in to_apply])
         with engine.begin() as conn:
+            moved = False
             for row in to_apply:
-                was = before.get(row["id"]) or (None, None, None)
-                undo.append([row["id"], was[0], was[1], was[2]])
-                _write_ars_screening(conn, scenario_id, row["id"], row["decision"],
-                                     row.get("reason"), note)
+                was = before.get(row["id"]) or (None, None, None, None)
+                undo.append([row["id"], was[0], was[1], was[2],
+                             was[3].isoformat() if hasattr(was[3], "isoformat") else None])
+                moved |= _write_ars_screening(conn, scenario_id, row["id"], row["decision"],
+                                              row.get("reason"), note, mark_moved=False)
                 applied += 1
+            if moved:
+                mark_corpus_moved(conn, scenario_id)
     # An inclusion their file holds and this corpus does not: added by hand, included.
     added = []
     to_add = [r for r in plan if r["action"] == "add_and_include"]
@@ -571,8 +633,17 @@ def undo_decision_import(scenario_id: str, import_id: int | None = None,
         raise HTTPException(status_code=409, detail="That import has already been undone.")
     entries = row["undo"] if isinstance(row["undo"], list) else json.loads(row["undo"] or "[]")
     with engine.begin() as conn:
-        for doc_id, status, reason, notes in entries:
-            _write_ars_screening(conn, scenario_id, int(doc_id), status, reason, notes)
+        moved = False
+        for entry in entries:
+            doc_id, status, reason, notes = entry[:4]
+            # The date the article was screened before the import comes back with its
+            # status. An entry written before the date was kept has four fields: a status
+            # put back to "never screened" then gets no date, instead of today's (A4-34).
+            when = {"screened_at": _parse_when(entry[4])} if len(entry) > 4 else {}
+            moved |= _write_ars_screening(conn, scenario_id, int(doc_id), status, reason, notes,
+                                          mark_moved=False, **when)
+        if moved:
+            mark_corpus_moved(conn, scenario_id)
         conn.execute(text("UPDATE scenario_decision_import SET undone_at = NOW() WHERE id = :i"),
                      {"i": int(row["id"])})
     if entries:

@@ -356,8 +356,14 @@ def test_an_exhaustive_search_takes_every_record_the_strategy_matches(federation
     assert any(p.get("search") and p.get("page") == 1 and p.get("sort") == "relevance_score:desc"
                for _, p in oa), oa
     assert by.get("openalex") == 3, by
-    # Its total is the title and abstract pass's: the full-text pass is an addition.
-    assert (fig.get("source_totals") or {}).get("openalex") == 2
+    # Its total is the title and abstract pass's: the full-text pass is an addition. A
+    # boolean that OpenAlex receives in parts (too many operators for one request) has no
+    # total: the parts overlap, so their sum is not the search's, and none is announced.
+    oa_total = (fig.get("source_totals") or {}).get("openalex")
+    if (fig.get("split_queries") or {}).get("openalex"):
+        assert oa_total is None, oa_total
+    else:
+        assert oa_total == 2, oa_total
     assert "openalex" not in (fig.get("sources_capped") or [])
     # DOAJ: the whole strategy in several queries, a record found by two of them counted once.
     doaj_queries = {u for u, p in fake.urls("doaj.org")}

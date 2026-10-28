@@ -937,7 +937,37 @@ except Exception as _e:
     logger.warning(f"_ensure_prior_screening_columns: {_e}")
 
 
-def _backfill_ars_screening_from_document() -> None:
+#: Les migrations de données à passer UNE fois par base, et la date où elles l'ont été.
+SCHEMA_MIGRATION_DDL = """CREATE TABLE IF NOT EXISTS schema_migration (
+    name       TEXT PRIMARY KEY,
+    applied_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    detail     TEXT
+)"""
+
+
+def run_once(name: str, fn) -> bool:
+    """Passe `fn(conn)` UNE fois par base, puis l'inscrit dans `schema_migration`, dans la
+    même transaction : une migration qui échoue n'est pas inscrite et repasse au démarrage
+    suivant. Un verrou consultatif empêche deux processus de la passer ensemble. Renvoie si
+    elle vient de passer."""
+    import zlib
+    _exec_ddl_isolated([SCHEMA_MIGRATION_DDL], "run_once")
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"),
+                     {"k": zlib.crc32(f"schema_migration:{name}".encode())})
+        if conn.execute(text("SELECT 1 FROM schema_migration WHERE name = :n"), {"n": name}).first():
+            return False
+        detail = fn(conn)
+        conn.execute(text("INSERT INTO schema_migration (name, detail) VALUES (:n, :d)"),
+                     {"n": name, "d": None if detail is None else str(detail)[:500]})
+    return True
+
+
+#: Le nom sous lequel la recopie des décisions globales est inscrite une fois passée.
+ARS_SCREENING_MIGRATION = "ars_screening_from_document"
+
+
+def _backfill_ars_screening_from_document(conn=None) -> int:
     """Recopie UNE FOIS, sur les liens, les décisions qui ne vivaient que globalement.
 
     Le statut de screening se lisait `COALESCE(ars.screening_status,
@@ -953,19 +983,26 @@ def _backfill_ars_screening_from_document() -> None:
     affiché aujourd'hui, et on arrête là : un scénario créé après ce démarrage part de
     liens vierges, donc d'une revue qui n'hérite de rien.
 
-    Idempotent (ne touche que les liens sans statut) et sans effet sur une base neuve."""
-    with engine.begin() as conn:
-        if not conn.execute(text("SELECT to_regclass('public.article_scenarios')")).scalar():
-            return
-        n = conn.execute(text("""
-            UPDATE article_scenarios ars
-            SET screening_status = d.screening_status,
-                screening_reason = COALESCE(ars.screening_reason, d.screening_reason)
-            FROM literature_document d
-            WHERE d.id = ars.document_id
-              AND ars.screening_status IS NULL
-              AND d.screening_status IN ('included', 'excluded')
-        """)).rowcount or 0
+    « On arrête là » n'était pas tenu : la recopie passait à CHAQUE démarrage, et recopiait
+    donc les décisions globales, figées depuis, sur les liens des scénarios créés entre deux
+    démarrages, qui ne les avaient jamais vues (audit A4-02). Elle passe désormais une fois
+    par base, par `run_once` (ARS_SCREENING_MIGRATION). Sans effet sur une base neuve.
+    `conn` : la transaction de `run_once` ; sans elle, une transaction à soi. Renvoie le
+    nombre de liens recopiés."""
+    if conn is None:
+        with engine.begin() as _own:
+            return _backfill_ars_screening_from_document(_own)
+    if not conn.execute(text("SELECT to_regclass('public.article_scenarios')")).scalar():
+        return 0
+    n = conn.execute(text("""
+        UPDATE article_scenarios ars
+        SET screening_status = d.screening_status,
+            screening_reason = COALESCE(ars.screening_reason, d.screening_reason)
+        FROM literature_document d
+        WHERE d.id = ars.document_id
+          AND ars.screening_status IS NULL
+          AND d.screening_status IN ('included', 'excluded')
+    """)).rowcount or 0
     if n:
         logger.warning(
             f"Screening par revue : {n} décision(s) recopiée(s) depuis la ligne globale "
@@ -973,6 +1010,7 @@ def _backfill_ars_screening_from_document() -> None:
             f"donc une décision prise dans une revue ne déplace plus le corpus d'une autre.")
     else:
         logger.info("Screening par revue : aucune décision globale à recopier.")
+    return int(n)
 
 
 # L'APPEL est plus bas, après `_ensure_bibliographic_columns`, qui est la fonction qui
@@ -1108,7 +1146,8 @@ except Exception as _e:
 
 # Après la création de `literature_document.screening_status` : la recopie des décisions
 # qui ne vivaient que sur la ligne globale (cf. sa docstring) a besoin de cette colonne.
+# UNE fois par base (audit A4-02) : elle passait à chaque démarrage.
 try:
-    _backfill_ars_screening_from_document()
+    run_once(ARS_SCREENING_MIGRATION, _backfill_ars_screening_from_document)
 except Exception as _e:
     logger.warning(f"_backfill_ars_screening_from_document: {_e}")
