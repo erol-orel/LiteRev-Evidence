@@ -165,6 +165,10 @@ def _reviewer_index_lookup(conn, scenario_id: str, code: str) -> int:
     return int(row[0])
 
 
+#: `screened_at` par défaut : maintenant pour une décision, NULL pour un statut effacé.
+_STAMP = object()
+
+
 def _write_ars_screening(
     conn,
     scenario_id: str,
@@ -172,39 +176,89 @@ def _write_ars_screening(
     status: str | None,
     reason: str | None = None,
     notes: str | None = None,
-) -> None:
-    """Migration 2 (per-scenario screening) dual-write: record the screening
-    decision on the (scenario_id, document_id) article_scenarios row. Callers
-    also keep the global literature_document.screening_status updated, which
-    remains authoritative until the Phase 5 cutover. No-op for rows that are not
-    members of the scenario (UPDATE matches nothing).
+    *,
+    mark_moved: bool = True,
+    screened_at: Any = _STAMP,
+) -> bool:
+    """La décision de screening de CETTE revue, écrite sur son lien (scenario_id,
+    document_id) et nulle part ailleurs. Sans effet sur un article qui n'est pas dans le
+    scénario (l'UPDATE ne touche rien).
 
     Toutes les décisions de screening passent par ici (le bouton d'un article, l'accord
-    de deux relecteurs, un arbitrage). Quand le statut CHANGE, le sous-ensemble pertinent
-    a bougé : les cartes calculées dessus sont périmées dans la même transaction
-    (mark_corpus_moved). Elles ne l'étaient pas, et une inclusion à la main
-    restait absente des thèmes, du graphe et de la carte des concepts pendant 30 jours."""
+    de deux relecteurs, un arbitrage, un import). Quand le statut CHANGE de côté, le
+    sous-ensemble pertinent a bougé : les cartes calculées dessus sont périmées dans la
+    même transaction (mark_corpus_moved). Elles ne l'étaient pas, et une inclusion à la
+    main restait absente des thèmes, du graphe et de la carte des concepts pendant 30 jours.
+
+    `mark_moved=False` : l'appelant écrit plusieurs décisions dans une boucle et marque le
+    mouvement UNE fois après elle, s'il y en a eu un ; un import de N décisions faisait N
+    écritures de `scenario_settings` dans sa transaction (audit A4-34). `screened_at` : la
+    date à écrire telle quelle (un retour en arrière remet celle d'avant) ; par défaut
+    maintenant, et NULL quand le statut est effacé, au lieu de dater « jugé » un article
+    qu'un retour en arrière rend à « jamais jugé ». Renvoie si l'article a changé de côté."""
     before = conn.execute(text("""
         SELECT screening_status FROM article_scenarios
         WHERE scenario_id = :sid AND document_id = :doc_id
         FOR UPDATE
     """), {"sid": scenario_id, "doc_id": document_id}).first()
-    conn.execute(text("""
+    if screened_at is _STAMP:
+        when_sql, when = "CASE WHEN CAST(:status AS text) IS NULL THEN NULL ELSE NOW() END", {}
+    else:
+        when_sql, when = ":screened_at", {"screened_at": screened_at}
+    conn.execute(text(f"""
         UPDATE article_scenarios
         SET screening_status = :status,
             screening_reason = :reason,
             screening_notes  = :notes,
-            screened_at      = NOW()
+            screened_at      = {when_sql}
         WHERE scenario_id = :sid AND document_id = :doc_id
     """), {"status": status, "reason": reason, "notes": notes,
-           "sid": scenario_id, "doc_id": document_id})
+           "sid": scenario_id, "doc_id": document_id, **when})
     # « En attente » et « jamais jugé » se lisent pareil à la porte : passer de l'un à
     # l'autre ne change aucun article de côté.
     def _side(s):
         return s if s in ("included", "excluded") else None
 
-    if before is not None and _side(before[0]) != _side(status):
+    moved = before is not None and _side(before[0]) != _side(status)
+    if moved and mark_moved:
         mark_corpus_moved(conn, scenario_id)
+    return moved
+
+
+def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: str | None,
+                 was_settled: bool = False) -> tuple[bool | None, str | None]:
+    """Ce que les deux votes d'un article décident, écrit dans la transaction de l'appelant.
+
+    Deux votes : leur accord (le statut commun) ou leur désaccord (`conflict`), et le
+    statut de screening de la revue, le statut commun ou `pending` tant qu'un arbitre n'a
+    pas tranché. Un vote ou aucun : rien n'est décidé, et une décision que la paire avait
+    prise (`was_settled`) ne tient plus, l'article revient `pending`.
+
+    Le vote l'écrivait, le changement de vote non : après « inclus, inclus », un relecteur
+    qui passait à « exclu » laissait la revue sur « inclus », sans conflit à arbitrer (audit
+    A3-21). Les deux routes passent par ici. Renvoie (accord, statut final)."""
+    params = {"sid": scenario_id, "article_id": article_id}
+    if r1 and r2:
+        agreement = r1 == r2
+        final_status = r1 if agreement else "conflict"
+        conn.execute(text("""
+            UPDATE article_scenarios
+            SET kappa_resolved = :resolved,
+                kappa_final_status = :final
+            WHERE scenario_id = :sid AND document_id = :article_id
+        """), {**params, "resolved": agreement, "final": final_status})
+        # Le statut final d'un désaccord arbitré dans CETTE revue n'a pas à décider du sort
+        # de l'article dans les autres : il s'écrit sur le lien, par scénario.
+        _write_ars_screening(conn, scenario_id, article_id, final_status if agreement else "pending")
+        return agreement, final_status
+    conn.execute(text("""
+        UPDATE article_scenarios
+        SET kappa_resolved = FALSE, kappa_final_status = NULL
+        WHERE scenario_id = :sid AND document_id = :article_id
+    """), params)
+    if was_settled:
+        _write_ars_screening(conn, scenario_id, article_id, "pending")
+    return None, None
 
 
 # ── L'échantillon d'audit : ce que la machine a écarté, jugé lui aussi ───────
@@ -249,7 +303,8 @@ def _audit_sample_size(scenario_id: str) -> int:
 
 
 def _audit_recorded_sql(link: str = "ars") -> str:
-    """L'article a été jugé comme échantillon d'audit dans ce scénario."""
+    """L'article fait partie de l'échantillon d'audit de ce scénario : la file l'a servi
+    comme tel (ou, avant cette règle, il a été jugé comme tel)."""
     return (f"EXISTS (SELECT 1 FROM double_blind_audit dba"
             f" WHERE dba.scenario_id = {link}.scenario_id AND dba.document_id = {link}.document_id)")
 
@@ -257,10 +312,12 @@ def _audit_recorded_sql(link: str = "ars") -> str:
 def _audit_pool_sql() -> str:
     """Les `:n_audit` articles de l'échantillon d'audit de `:sid`, au seuil `:thr`.
 
-    Le vivier : les articles avec un résumé que la machine a écartés et que personne n'a
-    encore tranchés ni jugés, plus ceux déjà jugés comme échantillon tant qu'ils portent
-    un vote. C'est la règle du vote (un premier vote sur un article non retenu l'inscrit
-    à l'audit), lue dans l'autre sens. `IS NOT TRUE`, et non `NOT` : la porte vaut NULL
+    Le vivier : les articles déjà servis comme échantillon d'abord (`double_blind_audit`),
+    puis, tirés au hasard (un hachage stable de scénario et article), ceux avec un résumé
+    que la machine a écartés et que personne n'a encore tranchés ni jugés. Un article servi
+    reste dans l'échantillon quoi que les votes ou un relecteur en fassent ensuite : sans
+    cela, chaque article tranché sortait du vivier, le hachage en faisait entrer un autre,
+    et l'échantillon ne finissait jamais. `IS NOT TRUE`, et non `NOT` : la porte vaut NULL
     pour un article sous le seuil jamais jugé (`NULL = 'included' OR faux`), et `NOT NULL`
     l'aurait laissé dehors."""
     status = screening_status_sql("d", "ars")
@@ -271,13 +328,12 @@ def _audit_pool_sql() -> str:
         WHERE ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE
           AND d.abstract IS NOT NULL AND length(d.abstract) > 30
-          AND (({_audit_recorded_sql('ars')}
-                AND (ars.reviewer_1_status IS NOT NULL OR ars.reviewer_2_status IS NOT NULL))
+          AND ({_audit_recorded_sql('ars')}
                OR (({status} IS NULL OR {status} = 'pending')
                    AND ars.reviewer_1_status IS NULL AND ars.reviewer_2_status IS NULL
                    AND ({relevant_gate_sql('d', 'ars', ':thr')}) IS NOT TRUE))
-        -- Ceux qu'un relecteur a déjà jugés d'abord : un article lié plus tard ne doit
-        -- pas chasser de l'échantillon un article qui attend son second vote.
+        -- Ceux déjà servis d'abord : un article lié plus tard ne doit pas chasser de
+        -- l'échantillon un article qu'un relecteur a déjà sous les yeux.
         ORDER BY {_audit_recorded_sql('ars')} DESC,
                  md5(ars.scenario_id || ':' || ars.document_id::text)
         LIMIT :n_audit
@@ -298,7 +354,6 @@ def submit_double_blind_decision(
         raise HTTPException(status_code=422, detail="status invalide")
     _ensure_decision_columns()
     code = _normalise_reviewer_code(payload.reviewer_code)
-    thr = _get_scenario_threshold(scenario_id)
 
     with engine.begin() as conn:
         # Vérifier que l'article appartient bien au scénario (via article_scenarios)
@@ -317,20 +372,11 @@ def submit_double_blind_decision(
         col_status = f"reviewer_{reviewer}_status"
         col_reason = f"reviewer_{reviewer}_reason"
 
-        # PREMIER vote sur un article que la revue ne retient pas : il est jugé comme
-        # échantillon d'audit, et le reste pour le kappa, quoi que l'accord en fasse
-        # ensuite. Décidé par le serveur au moment du vote, jamais par le client. Annulé
-        # avec le reste si ce relecteur avait déjà voté (409 plus bas).
-        conn.execute(text(f"""
-            INSERT INTO double_blind_audit (scenario_id, document_id)
-            SELECT ars.scenario_id, ars.document_id
-            FROM article_scenarios ars
-            JOIN literature_document d ON d.id = ars.document_id
-            WHERE ars.scenario_id = :sid AND ars.document_id = :article_id
-              AND ars.reviewer_1_status IS NULL AND ars.reviewer_2_status IS NULL
-              AND ({relevant_gate_sql('d', 'ars', ':thr')}) IS NOT TRUE
-            ON CONFLICT DO NOTHING
-        """), {"sid": scenario_id, "article_id": payload.article_id, "thr": thr})
+        # L'appartenance à l'échantillon d'audit n'est PLUS décidée ici. Tout premier vote
+        # sous la porte l'y inscrivait, une suggestion du modèle comprise, si bien que la
+        # strate « tirée au hasard » mêlait ce que le modèle avait choisi de montrer (audit
+        # A3-24). Elle est notée quand la file SERT l'article comme échantillon d'audit
+        # (cf. la file), c'est-à-dire tel que les relecteurs l'ont vu.
 
         # Décision reviewer PAR SCÉNARIO (article_scenarios) - autoritative pour le
         # kappa : un document partagé entre scénarios porte des votes distincts. On
@@ -378,34 +424,10 @@ def submit_double_blind_decision(
 
         r1 = ars_row["reviewer_1_status"]
         r2 = ars_row["reviewer_2_status"]
-        agreement = None
-        final_status = None
-
-        # Si les deux reviewers ont statué DANS CE SCÉNARIO → concordance + résolution
-        if r1 and r2:
-            agreement = r1 == r2
-            if agreement:
-                final_status = r1
-            else:
-                # Désaccord → statut "conflict" (à résoudre manuellement)
-                final_status = "conflict"
-
-            conn.execute(text("""
-                UPDATE article_scenarios
-                SET kappa_resolved = :resolved,
-                    kappa_final_status = :final
-                WHERE scenario_id = :sid AND document_id = :article_id
-            """), {
-                "resolved": agreement,
-                "final": final_status,
-                "sid": scenario_id,
-                "article_id": payload.article_id,
-            })
-            # Même raison : le statut final d'un désaccord arbitré dans CETTE revue
-            # n'a pas à décider du sort de l'article dans les autres.
-            # Statut de screening final, par scénario
-            _write_ars_screening(conn, scenario_id, payload.article_id,
-                                 final_status if agreement else "pending")
+        # Les deux relecteurs ont statué DANS CE SCÉNARIO : concordance et statut de la
+        # revue, par la règle que le changement de vote partage (`_settle_pair`).
+        agreement, final_status = (_settle_pair(conn, scenario_id, payload.article_id, r1, r2)
+                                   if (r1 and r2) else (None, None))
 
     # Every decision teaches the queue (api/learning.py), once it is committed.
     _learning().schedule_retrain(scenario_id)
@@ -644,6 +666,19 @@ def get_user_scenario_double_blind_queue(
             ORDER BY (rn - 0.5) / n_part, audit_sample, id
             LIMIT :lim
         """), {**params, "lim": max(1, min(int(limit), 200))}).mappings().all()
+        # L'échantillon d'audit est ce que la file SERT comme tel : les articles d'audit de
+        # cette page y sont notés, une fois (idempotent). C'est la seule écriture de cette
+        # lecture, et elle ne fait que figer un tirage déjà déterminé ; elle ne vaut que
+        # pour un code enregistré (un code inconnu a reçu 404 plus haut). Le vote, lui,
+        # n'inscrit plus personne : il y faisait entrer les suggestions du modèle (audit
+        # A3-24).
+        _served_audit = [int(r["id"]) for r in rows if r["audit_sample"]]
+        if _served_audit:
+            conn.execute(text("""
+                INSERT INTO double_blind_audit (scenario_id, document_id)
+                SELECT :sid, unnest(CAST(:ids AS bigint[]))
+                ON CONFLICT DO NOTHING
+            """), {"sid": scenario_id, "ids": _served_audit})
         counts = conn.execute(text(f"""
             {pending}
             SELECT COUNT(*) FILTER (WHERE NOT audit_sample AND NOT below_threshold) AS relevant,
@@ -707,11 +742,14 @@ def change_user_scenario_double_blind_decision(
     cette garde, un arbitrage réécrivait le vote d'un relecteur et le kappa comptait une
     concordance que personne n'avait exprimée. Mais un relecteur doit pouvoir se
     corriger, sinon la première erreur est définitive. Le changement passe donc par ici,
-    explicitement, et il remet en cause ce qui avait été déduit de l'ancien vote :
-    l'accord entre les deux relecteurs est recalculé au prochain passage, et un arbitrage
-    rendu sur l'ancienne paire est annulé, puisqu'il portait sur des votes qui n'existent
-    plus. Le compteur de changements reste sur la ligne : un historique de screening doit
-    dire qu'une décision a bougé."""
+    explicitement, et il remet en cause ce qui avait été déduit de l'ancien vote : un
+    arbitrage rendu sur l'ancienne paire est annulé, puisqu'il portait sur des votes qui
+    n'existent plus, et l'accord est recalculé AUSSITÔT, par la règle du vote
+    (`_settle_pair`) : après « inclus, inclus », un relecteur qui passe à « exclu » met la
+    revue en `pending` et ouvre un conflit à arbitrer. La revue restait sur « inclus », sans
+    conflit, et le modèle de la file n'était pas réentraîné (audit A3-21). Le compteur de
+    changements reste sur la ligne : un historique de screening doit dire qu'une décision a
+    bougé."""
     _get_user_scenario_or_404(scenario_id)
     _ensure_decision_columns()
     if payload.status not in ("included", "excluded", "pending", "undecided"):
@@ -747,17 +785,26 @@ def change_user_scenario_double_blind_decision(
             RETURNING reviewer_1_status, reviewer_2_status, {col}_changes AS changes
         """), {"status": new_status, "reason": payload.reason,
                "sid": scenario_id, "article_id": payload.article_id}).mappings().first()
-        # Dans la MÊME transaction : ce que le sous-ensemble pertinent avait produit sur
-        # l'ancienne décision est périmé (une inclusion à la main entre et sort du corpus
-        # pertinent, donc les cartes et le clustering avec).
-        mark_corpus_moved(conn, scenario_id)
+        # Dans la MÊME transaction : la paire est réglée de nouveau, et le statut de la revue
+        # avec elle ; quand il change de côté, `_write_ars_screening` périme ce que le
+        # sous-ensemble pertinent avait produit (cartes, clustering).
+        agreement, final_status = _settle_pair(
+            conn, scenario_id, payload.article_id, row["reviewer_1_status"], row["reviewer_2_status"],
+            was_settled=bool(before["kappa_final_status"]))
+        status_now = conn.execute(text(
+            "SELECT screening_status FROM article_scenarios WHERE scenario_id = :sid AND document_id = :aid"),
+            {"sid": scenario_id, "aid": payload.article_id}).scalar()
+    # Un vote changé enseigne la file comme un vote nouveau (api/learning.py).
+    _learning().schedule_retrain(scenario_id)
     return {
         "scenario_id": scenario_id, "article_id": payload.article_id, "reviewer": reviewer,
         "was": before["my_status"], "now": row["reviewer_1_status"] if reviewer == 1 else row["reviewer_2_status"],
         "changes": int(row["changes"] or 0),
         # Ce que ce changement a annulé, dit plutôt que fait en silence.
         "arbitration_cleared": bool(before["kappa_final_status"]),
-        "agreement_recomputed": bool(before["kappa_resolved"]),
+        "agreement_recomputed": bool(before["kappa_resolved"]) or agreement is not None,
+        # Et ce que la paire décide maintenant.
+        "agreement": agreement, "final_status": final_status, "screening_status": status_now,
     }
 
 
