@@ -212,37 +212,6 @@ import {
  *  affichait encore ses articles comme « pertinents » à partir de 0.45. */
 const DEFAULT_SIMILARITY_THRESHOLD = 0.45;
 
-const STATUS_COLORS = {
-  green: {
-    bg: "bg-brand-500/10",
-    border: "border-brand-500/30",
-    text: "text-brand-300",
-    dot: "bg-brand-400",
-    badge: "bg-brand-500/20 text-brand-300 border-brand-500/30",
-  },
-  orange: {
-    bg: "bg-gold-500/10",
-    border: "border-gold-500/30",
-    text: "text-gold-300",
-    dot: "bg-gold-400",
-    badge: "bg-gold-500/20 text-gold-300 border-gold-500/30",
-  },
-  red: {
-    bg: "bg-rose-500/10",
-    border: "border-rose-500/30",
-    text: "text-rose-300",
-    dot: "bg-rose-400",
-    badge: "bg-rose-500/20 text-rose-300 border-rose-500/30",
-  },
-  unavailable: {
-    bg: "bg-white/3",
-    border: "border-white/15",
-    text: "text-white/50",
-    dot: "bg-white/40",
-    badge: "bg-white/10 text-white/50 border-white/15",
-  },
-};
-
 function SectionHeader({ icon, title, subtitle }: { icon: React.ReactNode; title: string; subtitle?: string }) {
   return (
     <div className="flex items-center gap-3 mb-4">
@@ -1779,6 +1748,12 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
 
   return (
     <div className="space-y-4">
+      {proj.is_demo === true && (
+        <div className="rounded-xl border border-gold-400/25 bg-gold-400/5 px-3 py-2 flex items-start gap-2">
+          <AlertTriangle size={13} className="mt-0.5 shrink-0 text-gold-300" />
+          <p className="text-[11px] text-gold-100/80 leading-relaxed">{t("scenarioDetail.seirTab.demoParameters")}</p>
+        </div>
+      )}
       {notSourced && (
         <div className="rounded-xl border border-gold-400/25 bg-gold-400/5 px-3 py-2 flex items-start gap-2">
           <AlertTriangle size={13} className="mt-0.5 shrink-0 text-gold-300" />
@@ -2612,8 +2587,12 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
 
           {/* Éditeur de spec : choisir l'algorithme (candidats de l'évidence),
               le type de tâche, ajouter/supprimer des variables, puis ré-entraîner. */}
+          {/* Keyed on the spec's version: the editor seeds its selects from the spec
+              once, at mount, and kept showing the previous family and task after a
+              template, a proposal or another edit changed them (audit A8-33). */}
           {modelSpec?.status === "ready" && (
-            <SpecEditor scenarioId={scenarioId} spec={modelSpec} onApplied={reloadModelState} />
+            <SpecEditor key={`spec-${modelSpec.version ?? 0}-${modelSpec.algorithm?.family ?? ""}-${modelSpec.outcome?.task_type ?? ""}`}
+              scenarioId={scenarioId} spec={modelSpec} onApplied={reloadModelState} />
           )}
         </div>
       )}
@@ -9771,13 +9750,21 @@ function VariablesModelTab({ scenarioId, detail, initialSub }: { scenarioId: str
 
 // ─── Tableau de bord du modèle (vue clinicien) ────────────────────────────────
 // Statut clair (pastille + libellé + couleur - jamais la couleur seule, accessibilité).
-const _DASH_STATUS = {
+/** The model's alert status, one table for every card that shows it. The model tab had
+ *  its own table, which read an unknown status as green, while the dashboard read it as
+ *  unavailable (audit A8-20). `modelStatus` is the only way in: what is not a known
+ *  status is "unavailable", never green. */
+const MODEL_STATUS = {
   green:  { dot: "bg-emerald-400", text: "text-emerald-300", bg: "bg-emerald-500/10", border: "border-emerald-500/30", ring: "ring-emerald-400/40" },
   orange: { dot: "bg-amber-400",   text: "text-amber-300",   bg: "bg-amber-500/10",   border: "border-amber-500/30",   ring: "ring-amber-400/40" },
   red:    { dot: "bg-rose-400",    text: "text-rose-300",     bg: "bg-rose-500/10",    border: "border-rose-500/30",    ring: "ring-rose-400/40" },
   unavailable: { dot: "bg-white/30", text: "text-white/60", bg: "bg-white/5", border: "border-white/10", ring: "ring-white/20" },
 } as const;
-type DashStatus = keyof typeof _DASH_STATUS;
+type ModelStatus = keyof typeof MODEL_STATUS;
+function modelStatus(color: unknown): ModelStatus {
+  return typeof color === "string" && Object.prototype.hasOwnProperty.call(MODEL_STATUS, color)
+    ? (color as ModelStatus) : "unavailable";
+}
 
 function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string; run: ModelRun; monitor: ModelMonitor | null; spec: ModelSpecResponse | null }) {
   const { t, lang } = useI18n();
@@ -9820,8 +9807,8 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
     finally { setExportingXlsx(false); }
   };
 
-  const sc: DashStatus = (monitor?.status_color as DashStatus) in _DASH_STATUS ? (monitor!.status_color as DashStatus) : "unavailable";
-  const cfg = _DASH_STATUS[sc];
+  const sc: ModelStatus = modelStatus(monitor?.status_color);
+  const cfg = MODEL_STATUS[sc];
   const outcomeName = spec?.outcome?.name || monitor?.outcome || t("scenarioDetail.model.dashboard.outcome");
   const unit = monitor?.unit || spec?.outcome?.unit || "";
   const hasPrediction = monitor?.status === "ready" && typeof monitor?.value === "number";
@@ -9905,7 +9892,7 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
       {bands.length > 0 && (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           {bands.map(b => {
-            const bc = _DASH_STATUS[b.lvl];
+            const bc = MODEL_STATUS[b.lvl];
             const active = b.lvl === sc && hasPrediction;
             return (
               <div key={b.lvl} title={b.rationale || undefined}
@@ -10078,7 +10065,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
 
   if (loading) return <LoadingSpinner text={t("scenarioDetail.model.loadingTrained")} />;
 
-  const mcolors = STATUS_COLORS[monitor?.status_color ?? "unavailable"] || STATUS_COLORS.green;
+  const mcolors = MODEL_STATUS[modelStatus(monitor?.status_color)];
   const diff = proposal?.diff;
 
   // Importances par VARIABLE (mêmes noms que l'onglet Variables), repliées et
@@ -10265,8 +10252,12 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                   données insuffisantes) sont listées à part avec leur raison. */}
               {(((run.summary as any)?.leaderboard?.length ?? 0) > 0) && (() => {
                 const board: any[] = (run.summary as any).leaderboard;
-                const scored = board.filter((e) => e.value != null);
-                const failed = board.filter((e) => e.value == null);
+                // Ranked on the cross-validation score when the run carries it (A6-11);
+                // the holdout score, the one reported, is shown beside it.
+                const onCv = board.some((e) => typeof e.cv_value === "number");
+                const ranked = (e: any) => (onCv ? e.cv_value : e.value) != null;
+                const scored = board.filter(ranked);
+                const failed = board.filter((e) => !ranked(e));
                 const lowerBetter = (run.summary as any).leaderboard_lower_is_better === true;
                 return (
                   <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2.5">
@@ -10274,6 +10265,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                       <TrendingUp size={11} /> {t("scenarioDetail.model.leaderboardTitle")}
                       <span className="text-white/25 normal-case tracking-normal">
                         · {run.metric} {lowerBetter ? t("scenarioDetail.model.leaderboardLower") : t("scenarioDetail.model.leaderboardHigher")}
+                        {onCv && <> · {t("scenarioDetail.model.leaderboardRankedOnCv")}</>}
                       </span>
                     </span>
                     <div className="mt-2 space-y-1">
@@ -10285,7 +10277,15 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                             {e.family}
                             {e.rank === 1 && <span className="ml-1.5 text-[9px] text-brand-300/70">{t("scenarioDetail.model.leaderboardActive")}</span>}
                           </span>
-                          <span className="font-mono text-white/70">{typeof e.value === "number" ? e.value.toFixed(3) : "-"}</span>
+                          {onCv && (
+                            <span className="font-mono text-white/70" title={t("scenarioDetail.model.leaderboardCv")}>
+                              {typeof e.cv_value === "number" ? e.cv_value.toFixed(3) : "-"}
+                            </span>
+                          )}
+                          <span className={`font-mono ${onCv ? "text-white/40" : "text-white/70"}`}
+                            title={onCv ? t("scenarioDetail.model.leaderboardHoldout") : undefined}>
+                            {typeof e.value === "number" ? e.value.toFixed(3) : "-"}
+                          </span>
                         </div>
                       ))}
                       {failed.map((e) => (

@@ -349,6 +349,19 @@ def _epi_cache_hit(row: dict, disease_hint: str | None) -> dict | None:
             "parameters": cached.get("parameters") or []}
 
 
+def epi_has_value_sql(doc: str = "d") -> str:
+    """L'article a DONNÉ au moins un paramètre épidémiologique : son extraction en cache
+    porte une liste `parameters` non vide. VRAI ou FAUX, jamais NULL. Pur.
+
+    `jsonb_typeof(epi_params_json) = 'object'` comptait aussi le résultat VIDE qu'on garde
+    en cache (« cet article mentionne un paramètre et n'en donne aucune valeur »), si bien
+    que le registre et le contrat des sorties annonçaient comme « avec une valeur » des
+    articles qui n'en ont aucune (audit A6-17)."""
+    return (f"COALESCE(jsonb_typeof({doc}.epi_params_json->'parameters') = 'array'"
+            f" AND jsonb_array_length(CASE WHEN jsonb_typeof({doc}.epi_params_json->'parameters')"
+            f" = 'array' THEN {doc}.epi_params_json->'parameters' ELSE '[]'::jsonb END) > 0, FALSE)")
+
+
 def _epi_cache_write(results: list[dict], sources: dict[int, str],
                      disease_hint: str | None) -> int:
     """Écrit sur la ligne de chaque article ce que le modèle en a dit. Une fois pour
@@ -638,7 +651,7 @@ _ALGO_FAMILIES = {
 # Familles de PRÉVISION de série temporelle (routées hors du flux tabulaire par
 # model_trainer). Une cible numérique s'impose → task_type ramené à 'regression'.
 _TS_ALGO_FAMILIES = {"prophet", "sarimax"}
-_METRICS = {"roc_auc", "average_precision", "rmse", "mae", "r2", "c_index"}
+_METRICS = {"roc_auc", "average_precision", "rmse", "mae", "r2", "c_index", "pinball"}
 _CV_STRATEGIES = {"stratified_kfold", "kfold", "timeseries"}
 
 
@@ -780,6 +793,63 @@ def _coerce_family_for_task(family: Any, task_type: str) -> str:
     return fam
 
 
+#: Clé de passage, retirée par l'appelant : ce que la lecture des paramètres a converti.
+EPI_NORMALISATION_KEY = "_epidemic_normalisation"
+#: La source d'un paramètre adopté à la main (une réponse de l'assistant acceptée) : une
+#: ré-extraction ne le remplace pas.
+_MANUAL_PARAM_SOURCES = {"assistant_answer", "user"}
+
+
+def _epi_normalisation_meta(variables: dict) -> dict[str, Any]:
+    """Retire la clé de passage et la rend sous les noms que `_meta` garde."""
+    n = variables.pop(EPI_NORMALISATION_KEY, None) or {}
+    return {"cfr_values_read_as_percent": int(n.get("cfr_read_as_percent") or 0),
+            "cfr_values_dropped": int(n.get("cfr_dropped") or 0)}
+
+
+def recompute_epidemic_block(variables: dict, prov_articles: list[dict]) -> dict:
+    """Recalcule le SEUL bloc `model_spec.epidemic_parameters` (et la provenance de ses
+    articles) à partir de `variables["epidemic_parameters"]`. Le reste du spec ne bouge
+    pas : outcome, variables, algorithme, data_template, version. Un paramètre adopté à
+    la main (`source` dans _MANUAL_PARAM_SOURCES) reste celui qui a été adopté.
+
+    La ré-extraction appelait `_attach_model_spec`, qui reconstruit le spec entier depuis
+    la sortie du modèle : une variable ajoutée, un algorithme choisi, un modèle d'outcome
+    appliqué disparaissaient, et la version revenait à 1 (audit A6-05). PUR (sauf
+    l'import du module SEIR)."""
+    import seir_model as _seir
+    spec = dict(variables.get("model_spec") or {})
+    valid_ids = {a["id"] for a in prov_articles if a.get("id") is not None}
+    prov_meta = {
+        a["id"]: {"title": (a.get("title") or "")[:160], "year": a.get("year"), "doi": a.get("doi")}
+        for a in prov_articles if a.get("id") is not None
+    }
+    quality_by_id = {a["id"]: a.get("quality_score") for a in prov_articles if a.get("id") is not None}
+    _epi = _seir.normalize_extracted_parameters(
+        variables.get("epidemic_parameters"), valid_ids, quality_by_id)
+    old_params = ((spec.get("epidemic_parameters") or {}).get("params") or {})
+    params = dict(_epi["params"])
+    kept = []
+    for name, blk in old_params.items():
+        if isinstance(blk, dict) and str(blk.get("source") or "") in _MANUAL_PARAM_SOURCES:
+            params[name] = blk
+            kept.append(name)
+    block = dict(spec.get("epidemic_parameters") or {})
+    block.update({"applicable": bool(_epi["applicable"] or kept), "disease": _epi["disease"]
+                  or block.get("disease"), "params": params})
+    spec["epidemic_parameters"] = block
+    variables["model_spec"] = spec
+    index = dict(variables.get("_provenance_index") or {})
+    for i in _epi["cited"]:
+        if i in prov_meta:
+            index[str(i)] = prov_meta[i]
+    variables["_provenance_index"] = index
+    variables[EPI_NORMALISATION_KEY] = dict(_epi.get("normalisation") or {})
+    if kept:
+        variables[EPI_NORMALISATION_KEY]["kept_manual"] = sorted(kept)
+    return variables
+
+
 def _attach_model_spec(variables: dict, prov_articles: list[dict]) -> dict:
     """
     Construit un `model_spec` déterministe (outcome, features, algorithme,
@@ -893,6 +963,9 @@ def _attach_model_spec(variables: dict, prov_articles: list[dict]) -> dict:
         variables.get("epidemic_parameters"), valid_ids, quality_by_id
     )
     cited.update(_epi["cited"])
+    # Les létalités lues en pour-cent ou écartées (audit A6-16) : l'appelant les range
+    # dans `_meta`, qu'il réécrit après cette fonction.
+    variables[EPI_NORMALISATION_KEY] = dict(_epi.get("normalisation") or {})
 
     # ── Le SEIR comme SOUS-MODÈLE : reclasser les variables qu'il DÉRIVE ─────────
     # Scénario épidémique (paramètres SEIR extraits) → une variable qui EST un paramètre
@@ -1377,6 +1450,7 @@ Retourne UNIQUEMENT le JSON valide."""
                 variables = _attach_model_spec(variables, _prov_pool)
             except Exception as spec_err:  # le spec machine ne doit jamais bloquer la génération
                 logger.error(f"model_spec build {scenario_id}: {spec_err}", exc_info=True)
+            _carried.update(_epi_normalisation_meta(variables))
 
             # Le compte de preuves de chaque variable, sur TOUT le corpus pertinent, en SQL :
             # il était demandé au modèle, qui comptait parmi ses 25 articles.
@@ -1809,20 +1883,20 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
         _nb = int(targeted.get("n_batches") or 0)
         _unexamined = int(targeted.get("n_not_examined") or 0)
         if _st == "no_key":
-            _msg = ("Aucune clé de modèle n'est configurée : l'extraction n'a pas eu "
+            _message = ("Aucune clé de modèle n'est configurée : l'extraction n'a pas eu "
                     "lieu. Ce n'est pas un constat sur les articles.")
         elif _st == "llm_unavailable":
-            _msg = (f"L'extraction n'a pas pu être faite : les {_nb} lots ont tous "
+            _message = (f"L'extraction n'a pas pu être faite : les {_nb} lots ont tous "
                     f"échoué et {_unexamined} articles n'ont pas été examinés. "
                     "Ce n'est pas un constat sur les articles.")
         elif _st == "llm_partial":
-            _msg = (f"Extraction partielle : {_failed} lots sur {_nb} ont échoué et "
+            _message = (f"Extraction partielle : {_failed} lots sur {_nb} ont échoué et "
                     f"{_unexamined} articles n'ont pas été examinés. Aucune valeur "
                     "exploitable dans ceux qui l'ont été.")
         elif targeted.get("n_candidates"):
-            _msg = "Aucune valeur exploitable dans les articles qui mentionnent un paramètre."
+            _message = "Aucune valeur exploitable dans les articles qui mentionnent un paramètre."
         else:
-            _msg = "Aucun article du corpus ne rapporte de paramètre épidémiologique."
+            _message = "Aucun article du corpus ne rapporte de paramètre épidémiologique."
         return {"status": ("llm_unavailable" if _st in ("llm_unavailable", "no_key")
                            else "partial" if _st == "llm_partial" else "no_parameters"),
                 "scenario_id": scenario_id,
@@ -1830,7 +1904,7 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
                 "n_articles_examined": targeted.get("n_articles_used", 0),
                 "n_batches": _nb, "n_batches_failed": _failed,
                 "n_not_examined": _unexamined,
-                "message": _msg}
+                "message": _message}
 
     variables["epidemic_parameters"] = merge_epidemic_observations(
         variables.get("epidemic_parameters"), targeted)
@@ -1843,7 +1917,12 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
             pool.append(a)
             seen.add(a.get("id"))
     from .scenario_store import CAP_MODEL, scenario_can
-    if scenario_can(scenario_id, CAP_MODEL):
+    if scenario_can(scenario_id, CAP_MODEL) and isinstance(variables.get("model_spec"), dict) \
+            and variables["model_spec"]:
+        # Le bloc épidémiologique SEUL : les modifications du spec (variables, algorithme,
+        # modèle d'outcome, version) restent (audit A6-05).
+        variables = recompute_epidemic_block(variables, pool)
+    elif scenario_can(scenario_id, CAP_MODEL):
         variables = _attach_model_spec(variables, pool)
     else:
         # Le regroupement pondéré par la qualité vit dans un module PUR : on l'appelle
@@ -1856,9 +1935,11 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
         _pooled = _seir.normalize_extracted_parameters(
             variables.get("epidemic_parameters"), _ids, _q)
         variables["epidemic_parameters_pooled"] = {
-            k: v for k, v in _pooled.items() if k != "cited"}
+            k: v for k, v in _pooled.items() if k not in ("cited", "normalisation")}
+        variables[EPI_NORMALISATION_KEY] = dict(_pooled.get("normalisation") or {})
     meta = dict(variables.get("_meta") or {})
     meta.update(_epi_meta(targeted))
+    meta.update(_epi_normalisation_meta(variables))
     variables["_meta"] = meta
 
     with engine.begin() as conn:

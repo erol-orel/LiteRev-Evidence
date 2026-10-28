@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import Depends, HTTPException
+import math
+
+from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text
 
@@ -118,6 +120,41 @@ def _seir_observed_overlay(scenario_id: str, eff_params: dict, pop: float, i0: f
     }
 
 
+#: Bornes d'une population de projection : au-delà de la planète, ce n'est pas une saisie.
+SEIR_POPULATION_MAX = 1e10
+
+
+def _finite(name: str, value, *, low: float = 0.0, high: float | None = None,
+            strict_low: bool = False) -> float | None:
+    """`value` en nombre fini dans [low, high], ou un 422 qui nomme le champ. None reste
+    None. `?population=nan` passait jusqu'au simulateur, qui levait, et la route répondait
+    500 (audit A6-07). PUR."""
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail=f"{name} : nombre attendu.")
+    if not math.isfinite(v) or v < low or (strict_low and v == low) or (high is not None and v > high):
+        _range = f"]{low:g}" if strict_low else f"[{low:g}"
+        _range += f", {high:g}]" if high is not None else ", +inf["
+        raise HTTPException(status_code=422, detail=f"{name} : nombre fini dans {_range} attendu.")
+    return v
+
+
+def _check_projection_inputs(population, initial_infected, overrides) -> None:
+    """Les nombres saisis d'une projection, vérifiés avant de simuler."""
+    pop = _finite("population", population, low=0.0, high=SEIR_POPULATION_MAX, strict_low=True)
+    i0 = _finite("initial_infected", initial_infected, low=0.0, high=SEIR_POPULATION_MAX)
+    if pop is not None and i0 is not None and i0 > pop:
+        raise HTTPException(status_code=422, detail="initial_infected : au plus la population.")
+    for name, ov in (overrides or {}).items():
+        if isinstance(ov, dict):
+            for k in ("value", "ci_low", "ci_high"):
+                if ov.get(k) is not None:
+                    _finite(f"overrides.{name}.{k}", ov.get(k), low=0.0)
+
+
 def _seir_projection_payload(
     scenario_id: str, days: int = 365, start_date: str | None = None,
     population: float | None = None, initial_infected: float | None = None,
@@ -131,9 +168,15 @@ def _seir_projection_payload(
     aussi (`effective_parameters`). Déterministe (seed fixe)."""
     import seir_model
     from datetime import date, timedelta
+    _check_projection_inputs(population, initial_infected, overrides)
     spec = _get_model_spec(scenario_id) or {}
     epi = spec.get("epidemic_parameters") or {}
     src_params = dict(epi.get("params") or {})
+    # Les paramètres du scénario de démonstration sont des ordres de grandeur écrits à la
+    # main, pas une extraction : la réponse le dit, et leur source se lit « demo », jamais
+    # « literature » (audit A6-13).
+    is_demo = bool(epi.get("is_demo") or spec.get("is_demo"))
+    _lit = "demo" if is_demo else "literature"
 
     # Overrides utilisateur : coercés numériquement, marqués `overridden` pour l'UI.
     eff_params = {k: dict(v) for k, v in src_params.items() if isinstance(v, dict)}
@@ -203,6 +246,7 @@ def _seir_projection_payload(
         return {
             "applicable": False,
             "scenario_id": scenario_id,
+            "is_demo": is_demo,
             "reason_code": "no_parameters",
             "reason": ("Aucun paramètre épidémiologique extrait de la littérature "
                        "(scénario non transmissible, ou paramètres non rapportés). "
@@ -221,6 +265,7 @@ def _seir_projection_payload(
         return {
             "applicable": False,
             "scenario_id": scenario_id,
+            "is_demo": is_demo,
             "reason_code": "not_transmissible",
             "reason": "Scénario marqué NON transmissible à l'extraction : pas de "
                       "modèle compartimental applicable.",
@@ -233,6 +278,7 @@ def _seir_projection_payload(
         return {
             "applicable": False,
             "scenario_id": scenario_id,
+            "is_demo": is_demo,
             "reason_code": "no_transmission_parameter",
             "reason": ("Paramètre de transmission manquant : ni R₀ ni β n'a été extrait "
                        f"(disponibles : {_have}). Une projection reposerait sur une "
@@ -253,7 +299,12 @@ def _seir_projection_payload(
         dists["initial_infected"] = _i0_default
     days = max(1, min(int(days or 365), 3650))
     n_samples = max(1, min(int(n_samples or 300), 1000))
-    ens = seir_model.simulate_ensemble(dists, days=days, n_samples=n_samples)
+    try:
+        ens = seir_model.simulate_ensemble(dists, days=days, n_samples=n_samples)
+    except (ValueError, ArithmeticError) as e:
+        # Des paramètres que le simulateur refuse (un intervalle inversé, une durée nulle) :
+        # la saisie est en cause, pas le serveur. C'était un 500 (audit A6-07).
+        raise HTTPException(status_code=422, detail=f"Projection impossible avec ces paramètres : {e}")
 
     d0 = None
     if start_date:
@@ -274,6 +325,7 @@ def _seir_projection_payload(
     return {
         "applicable": True,
         "scenario_id": scenario_id,
+        "is_demo": is_demo,
         "model": ens["model"],
         "disease": epi.get("disease"),
         # `forced` : projection obtenue grâce à des paramètres SAISIS, pas extraits -
@@ -282,7 +334,8 @@ def _seir_projection_payload(
         # "literature" (extrait) | "user" (saisi dans l'UI) | "assumed" (repli du moteur).
         # Un R0 tapé à la main ne doit pas être annoncé comme sourcé.
         "r0_source": ("user" if ({"r0", "beta"} & set(applied))
-                      else ens["summary"].get("r0_source", "literature")),
+                      else _lit if ens["summary"].get("r0_source", "literature") == "literature"
+                      else ens["summary"].get("r0_source")),
         # ── La provenance de CHAQUE paramètre qui pilote la trajectoire ──────
         # Seul le R0 portait la sienne. La période infectieuse fixe gamma, donc le jour
         # du pic, sa hauteur, le taux de croissance et la durée de l'épidémie : elle
@@ -291,10 +344,11 @@ def _seir_projection_payload(
         "infectious_period_days": ens["summary"].get("infectious_period_days"),
         "infectious_period_source": (
             "user" if "infectious_period_days" in applied
-            else ens["summary"].get("infectious_period_source", "literature")),
+            else _lit if ens["summary"].get("infectious_period_source", "literature") == "literature"
+            else ens["summary"].get("infectious_period_source")),
         "parameter_sources": {
             name: ("user" if name in applied
-                   else "literature" if isinstance(src_params.get(name), dict)
+                   else _lit if isinstance(src_params.get(name), dict)
                    else "assumed")
             for name in ("r0", "beta", "infectious_period_days", "incubation_period_days",
                          "cfr", "immunity_duration_days")
@@ -398,6 +452,7 @@ def get_seir_projection(
     initial_infected: float | None = None,
     n_samples: int = 300,
     refresh: bool = False,
+    x_api_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Projection compartimentale (famille SEIR) d'un scénario, paramétrée par la
     littérature EXTRAITE (model_spec.epidemic_parameters). Séries incidence / prévalence
@@ -405,10 +460,17 @@ def get_seir_projection(
     provenance). Population + cas initiaux DÉRIVÉS de la géographie du scénario sauf
     override en query. `applicable=false` si non transmissible. Lecture seule.
     Aux paramètres par défaut, la projection vient du cache rempli par le pipeline
-    (`from_cache`) ; `refresh=true` force le recalcul."""
+    (`from_cache`) ; `refresh=true` force le recalcul.
+
+    La projection par défaut reste ouverte. Toute autre (une population, un horizon, un
+    nombre de tirages saisis, ou `refresh`, qui réécrit le cache servi à tous) calcule à
+    la demande jusqu'à 1 000 tirages sur dix ans : elle demande la clé (audit A6-07)."""
     if (days == 365 and start_date is None and population is None
             and initial_infected is None and n_samples == 300):
+        if refresh:
+            require_api_key(x_api_key)
         return _default_seir_projection(scenario_id, refresh=refresh)
+    require_api_key(x_api_key)
     return _seir_projection_payload(scenario_id, days, start_date, population,
                                     initial_infected, n_samples, overrides=None)
 
@@ -424,7 +486,8 @@ class SeirProjectionIn(BaseModel):
 
 
 @app.post("/scenarios/{scenario_id}/seir/projection")
-def post_seir_projection(scenario_id: str, payload: SeirProjectionIn) -> dict[str, Any]:
+def post_seir_projection(scenario_id: str, payload: SeirProjectionIn,
+                         _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Même projection, mais AVEC des paramètres modifiés par l'utilisateur (onglet SEIR) :
     `overrides` remplace/ajoute value (± IC) par paramètre pour explorer des variantes du
     modèle, sans altérer les paramètres source extraits de la littérature."""

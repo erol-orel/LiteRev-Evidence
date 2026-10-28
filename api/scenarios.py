@@ -38,7 +38,7 @@ from .scenario_store import (
     screening_status_sql,
     set_scenario_exclude_preprints,
 )
-from .schema_boot import _exec_ddl_isolated
+from .schema_boot import _exec_ddl_isolated, record_tombstone
 from .search import (
     LIVE_MAX_PER_SOURCE,
     _combined_query_text,
@@ -534,6 +534,15 @@ def _remove_scenario_files(scenario_id: str, paths: list[str]) -> int:
     return removed
 
 
+def _seeded_scenario_ids() -> set[str]:
+    """Les scénarios que le démarrage sème (la démonstration)."""
+    try:
+        import demo_seed
+        return {str(demo_seed.DEMO_SCENARIO_ID)}
+    except Exception:                                        # noqa: BLE001
+        return set()
+
+
 def _scenario_job_active(scenario_id: str) -> bool:
     """Une recherche ou un pipeline tourne pour ce scénario dans ce processus."""
     from .core import _job_is_active
@@ -909,6 +918,10 @@ def delete_user_scenario(scenario_id: str, _: None = Depends(require_api_key)) -
         files = _scenario_files(conn, scenario_id)
         removed = delete_scenario_children(conn, [scenario_id])
         conn.execute(text("DELETE FROM user_scenarios WHERE id = :id"), {"id": scenario_id})
+        # Le scénario de démonstration que le démarrage sème : supprimé, il le reste
+        # (audit A6-13, décision 6). Il revenait à chaque redémarrage.
+        if scenario_id in _seeded_scenario_ids():
+            record_tombstone(conn, scenario_id)
     n_files = _remove_scenario_files(scenario_id, files)
     return {"deleted": True, "id": scenario_id, "jobs_cancelled": cancelled,
             "rows_removed": {k: v for k, v in removed.items() if v}, "files_removed": n_files}
