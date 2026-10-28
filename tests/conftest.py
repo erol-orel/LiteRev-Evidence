@@ -109,7 +109,8 @@ def ensure_document_columns(cur) -> bool:
                      ("epi_params_json", "JSONB"), ("epi_params_at", "TIMESTAMP"),
                      ("oa_url", "TEXT"), ("oa_url_found_at", "TIMESTAMP"),
                      # The date of the last full-text attempt (WP-10), read by the full-text
-                     # batch's selection and by the enrichment panel's `todo`.
+                     # batch's selection, by the enrichment panel's `todo` and by the
+                     # readiness panel's full-text row (WP-13).
                      ("fulltext_checked_at", "TIMESTAMP"),
                      ("concepts_attempts", "INTEGER DEFAULT 0"),
                      ("has_fulltext", "BOOLEAN"),

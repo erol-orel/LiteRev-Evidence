@@ -118,7 +118,7 @@ def seeded(db_conn, monkeypatch):
         cur.execute(
             "CREATE TABLE literature_document ("
             "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL,"
-            "abstract text, doi text, year int, journal text, external_id text,"
+            "abstract text, doi text, year int, citation_count int, journal text, external_id text,"
             "title_norm text, is_duplicate boolean DEFAULT false, screening_status text,"
             "project_context text DEFAULT 'literev')")
         cur.execute(

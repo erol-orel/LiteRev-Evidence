@@ -13,7 +13,7 @@ from sqlalchemy import text
 
 from .core import app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, mark_corpus_moved,
+                             relevance_order_sql, relevant_gate_sql, mark_corpus_moved,
                              screening_status_sql)
 
 def _learning():
@@ -664,6 +664,10 @@ def get_user_scenario_double_blind_queue(
                        ars.reviewer_1_status, ars.reviewer_2_status,
                        (au.document_id IS NOT NULL) AS audit_sample,
                        (sg.document_id IS NOT NULL) AS below_threshold,
+                       -- L'ordre de pertinence de l'application, porté jusqu'à la
+                       -- fenêtre : elle triait par son propre COALESCE (audit A5-15).
+                       ROW_NUMBER() OVER (ORDER BY {relevance_order_sql('d', 'ars', ':thr')})
+                           AS relevance_rank,
                        CASE WHEN au.document_id IS NOT NULL
                             THEN md5(ars.scenario_id || ':' || ars.document_id::text) END AS audit_key
                 FROM article_scenarios ars
@@ -688,8 +692,7 @@ def get_user_scenario_double_blind_queue(
                        ROW_NUMBER() OVER (PARTITION BY audit_sample
                            ORDER BY audit_key,
                                     learned_score DESC NULLS LAST,
-                                    COALESCE(rerank_score, similarity_score, 0) DESC NULLS LAST,
-                                    id) AS rn,
+                                    relevance_rank) AS rn,
                        COUNT(*) OVER (PARTITION BY audit_sample) AS n_part
                 FROM q
             ) ranked

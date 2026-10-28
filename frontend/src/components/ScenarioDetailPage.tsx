@@ -8943,15 +8943,18 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
   // Extrait en callback parce que restreindre le corpus par devis ou par niveau change
   // les deux distributions : l'écran doit se recharger sur le corpus qui vient d'être
   // réduit, pas rester sur celui d'avant.
-  const loadBrief = React.useCallback(() => {
+  const loadBrief = React.useCallback((refresh: boolean = false) => {
     setBriefLoading(true);
-    fetchEvidenceBrief(scenarioId)
+    // `refresh` recounts the portrait now: a PICO or a full text that arrived outside
+    // the pipeline left the cached figures behind, and the tab could not recount them
+    // (audit A5-25).
+    fetchEvidenceBrief(scenarioId, { refresh })
       .then(setBriefData)
       .catch(e => setBriefError(e.message))
       .finally(() => setBriefLoading(false));
   }, [scenarioId]);
 
-  React.useEffect(() => { loadBrief(); }, [loadBrief]);
+  React.useEffect(() => { loadBrief(false); }, [loadBrief]);
 
   const loadLlm = React.useCallback(() => {
     setLlmLoading(true);
@@ -9059,6 +9062,13 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           {!meta && briefData && (
             <p className="text-[10px] text-white/35 mt-1">
               {t("scenarioDetail.evidences.generatedOn")} {new Date(briefData.generated_at).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US",{year:'numeric',month:'long',day:'numeric'})}
+              {" · "}
+              <button type="button" onClick={() => loadBrief(true)} disabled={briefLoading}
+                title={t("scenarioDetail.evidences.recountPortraitHint")}
+                className="inline-flex items-center gap-1 text-brand-300 hover:text-brand-200 disabled:opacity-50">
+                {briefLoading ? <Loader2 size={9} className="animate-spin" /> : <RefreshCw size={9} />}
+                {t("scenarioDetail.evidences.recountPortrait")}
+              </button>
             </p>
           )}
         </div>
