@@ -1712,14 +1712,15 @@ export interface ModelDataUploadResponse {
 export async function uploadModelData(scenarioId: string, file: File): Promise<ModelDataUploadResponse> {
   const formData = new FormData();
   formData.append('file', file);
-  const response = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/data`, {
+  // The server's own sentence, in the interface's language: the raw JSON body used to be
+  // thrown as the message, in French whatever the interface said.
+  const response = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/data?lang=${currentLang()}`, {
     method: 'POST',
     headers: authHeaders(),
     body: formData,
   });
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Upload failed with status ${response.status}`);
+    throw new Error((await _detail(response)) || httpMessage(response.status));
   }
   return response.json();
 }
@@ -4443,14 +4444,17 @@ export interface SeirProjection {
   /** true = projection obtenue via des paramètres SAISIS, pas extraits de la littérature. */
   forced?: boolean;
   /** Provenance du R₀ effectivement simulé - l'UI ne doit pas présenter "assumed"/"user" comme sourcé. */
-  r0_source?: "literature" | "user" | "assumed";
+  r0_source?: "literature" | "user" | "assumed" | "demo";
+  /** The parameters of the built-in demonstration scenario: written by hand, not extracted
+   *  from a corpus. Their sources read "demo". */
+  is_demo?: boolean;
   /** The infectious period decides gamma, hence the peak day, the peak height, the
    *  growth rate and the epidemic duration. It was silently set to 7 days on any corpus
    *  that does not report one, and the resulting curve was labelled "from the
    *  literature". Its provenance now travels with it. */
   infectious_period_days?: number | null;
-  infectious_period_source?: "literature" | "user" | "assumed";
-  parameter_sources?: Record<string, "literature" | "user" | "assumed">;
+  infectious_period_source?: "literature" | "user" | "assumed" | "demo";
+  parameter_sources?: Record<string, "literature" | "user" | "assumed" | "demo">;
   assumed_parameters?: string[];
   /** Paramètres extraits mais inexploitables (le backend nomme ce qui manque). */
   missing?: string[];
@@ -4509,7 +4513,9 @@ export async function fetchSeirProjection(
   const q = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => { if (v != null) q.set(k, String(v)); });
   const qs = q.toString();
-  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/projection${qs ? `?${qs}` : ""}`);
+  // A projection other than the default one asks for the key: it is computed on demand.
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/projection${qs ? `?${qs}` : ""}`,
+    { headers: authHeaders() });
   if (!r.ok) throw new Error(httpMessage(r.status));
   return r.json();
 }
@@ -4825,7 +4831,7 @@ export async function postSeirProjection(
 ): Promise<SeirProjection> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/projection`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
   if (!r.ok) throw new Error(httpMessage(r.status));
@@ -4895,6 +4901,8 @@ export interface ModelSpecResponse {
   provenance_index?: Record<string, ProvArticle>;
   validated?: boolean;
   message?: string;
+  /** Incremented by every change of the spec: the spec editor is keyed on it. */
+  version?: number | null;
 }
 
 export async function getScenarioModelSpec(scenarioId: string): Promise<ModelSpecResponse> {
@@ -4943,7 +4951,8 @@ export interface OutcomeTemplate {
   features: { name: string; machine_name: string; dtype: string }[];
 }
 export async function listOutcomeTemplates(): Promise<OutcomeTemplate[]> {
-  const r = await safeFetch(`${API_BASE_URL}/model/outcome-templates`);
+  // Names and descriptions in the interface's language.
+  const r = await safeFetch(`${API_BASE_URL}/model/outcome-templates?lang=${currentLang()}`);
   if (!r.ok) throw new Error(httpMessage(r.status));
   return (await r.json()).templates ?? [];
 }

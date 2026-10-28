@@ -705,6 +705,7 @@ def startup_event() -> None:
     # Scénario de démonstration intégré (dataset RÉEL grippe + modèle entraîné) : rend
     # l'essai « données réelles » visible dans la liste. Idempotent (id stable) et
     # best-effort - en arrière-plan pour ne jamais retarder/casser le démarrage.
+    # SEED_DEMO_SCENARIO=0 l'éteint ; supprimé par un utilisateur, il ne revient pas.
     try:
         import threading as _seed_threading
         _seed_threading.Thread(
@@ -957,6 +958,38 @@ def run_once(name: str, fn) -> bool:
         conn.execute(text("INSERT INTO schema_migration (name, detail) VALUES (:n, :d)"),
                      {"n": name, "d": None if detail is None else str(detail)[:500]})
     return True
+
+
+#: Une suppression qui doit rester définitive : un scénario que le démarrage sème (la
+#: démonstration) et qu'un utilisateur a supprimé. Gardée dans le même registre que les
+#: migrations, sous ce préfixe.
+TOMBSTONE_PREFIX = "deleted_seeded_scenario:"
+
+
+def record_tombstone(conn, scenario_id: str) -> None:
+    """Note, dans la transaction de l'appelant, qu'un scénario semé a été supprimé : le
+    démarrage ne le sème plus (audit A6-13)."""
+    conn.execute(text(SCHEMA_MIGRATION_DDL))
+    conn.execute(text("INSERT INTO schema_migration (name, detail) VALUES (:n, 'deleted')"
+                      " ON CONFLICT (name) DO NOTHING"), {"n": TOMBSTONE_PREFIX + str(scenario_id)})
+
+
+def has_tombstone(scenario_id: str, conn=None) -> bool:
+    """Ce scénario semé a été supprimé par un utilisateur. Sans registre, non."""
+    sql = text("SELECT 1 FROM schema_migration WHERE name = :n")
+    params = {"n": TOMBSTONE_PREFIX + str(scenario_id)}
+    try:
+        if conn is not None:
+            if not conn.execute(text("SELECT to_regclass('public.schema_migration')")).scalar():
+                return False
+            return conn.execute(sql, params).first() is not None
+        with engine.connect() as c:
+            if not c.execute(text("SELECT to_regclass('public.schema_migration')")).scalar():
+                return False
+            return c.execute(sql, params).first() is not None
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"has_tombstone {scenario_id}: {e}")
+        return False
 
 
 #: Le nom sous lequel la recopie des décisions globales est inscrite une fois passée.

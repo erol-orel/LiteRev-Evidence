@@ -775,6 +775,72 @@ def _is_percent_unit(unit) -> bool:
     return u in _PERCENT_UNITS
 
 
+#: Au-delà, une létalité n'a de lecture ni comme proportion ni comme pourcentage.
+CFR_PERCENT_MAX = 100.0
+
+
+def cfr_as_fraction(value, percent_unit: bool = False) -> tuple[float | None, str | None]:
+    """Une létalité lue en PROPORTION, et comment : (valeur, « fraction » | « percent » |
+    « dropped »), ou (None, None) sans valeur. Dans [0, 1], une proportion ; dans
+    ]1, 100], un pourcentage (2.5 vaut 0.025) ; au-delà, ou négative, écartée. Une unité
+    déclarée en pour-cent divise toute valeur de [0, 100]. PUR.
+
+    Une valeur au-dessus de 1 était bornée à 1.0, c'est-à-dire 100 % de décès : une
+    létalité de 2.5 % rapportée « 2.5 » sans unité devenait une mort certaine (audit
+    A6-16)."""
+    v = _num_or_none(value)
+    if v is None:
+        return None, None
+    if v < 0.0 or v > CFR_PERCENT_MAX:
+        return None, "dropped"
+    if percent_unit:
+        return v / 100.0, "percent"
+    if v <= 1.0:
+        return v, "fraction"
+    return v / 100.0, "percent"
+
+
+def _normalise_cfr_block(blk: dict, notes: dict) -> dict:
+    """Le bloc `cfr` d'une extraction, chaque nombre ramené en proportion par
+    `cfr_as_fraction` : la valeur narrative et son intervalle selon l'unité déclarée,
+    chaque observation par étude selon sa valeur. Ce qui est lu en pour-cent et ce qui
+    est écarté est compté dans `notes`. PUR."""
+    out = dict(blk)
+    pct = _is_percent_unit(blk.get("unit"))
+    val, how = cfr_as_fraction(blk.get("value"), pct)
+    if how in ("percent", "dropped"):
+        notes["cfr_read_as_percent" if how == "percent" else "cfr_dropped"] += 1
+    out["value"] = val
+    # L'intervalle suit la lecture de la valeur : un pourcentage l'est des deux côtés.
+    _pct_ci = pct or how == "percent"
+    for k in ("ci_low", "ci_high"):
+        b, _h = cfr_as_fraction(blk.get(k), _pct_ci)
+        out[k] = b if val is not None else None
+    if isinstance(blk.get("observations"), list):
+        obs = []
+        for o in blk["observations"]:
+            if not isinstance(o, dict):
+                continue
+            ov, ohow = cfr_as_fraction(o.get("value"))
+            if ohow == "dropped":
+                notes["cfr_dropped"] += 1
+                continue
+            if ov is None:
+                continue
+            if ohow == "percent":
+                notes["cfr_read_as_percent"] += 1
+            o2 = {**o, "value": ov}
+            for k in ("ci_low", "ci_high"):
+                if k in o:
+                    o2[k], _h = cfr_as_fraction(o.get(k), ohow == "percent")
+            obs.append(o2)
+        out["observations"] = obs
+    # Tout est désormais une proportion : l'unité le dit, et la conversion d'unité plus
+    # bas ne s'applique plus une seconde fois.
+    out["unit"] = "proportion"
+    return out
+
+
 def _coerce_ids(prov) -> list[int]:
     """Ids d'articles coercés en int et dédupliqués, dans l'ordre - sans filtrage."""
     out: list[int] = []
@@ -838,13 +904,17 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
     params: dict = {}
     params_context: dict = {}
     cited: list[int] = []
+    # Ce que la lecture des létalités a converti ou écarté : le spec le garde dans `_meta`.
+    notes = {"cfr_read_as_percent": 0, "cfr_dropped": 0}
     if not isinstance(raw, dict):
         return {"applicable": False, "disease": None, "params": {},
-                "params_context": {}, "cited": []}
+                "params_context": {}, "cited": [], "normalisation": notes}
     for name in _EXTRACTED_FIELDS:
         blk = raw.get(name)
         if not isinstance(blk, dict):
             continue
+        if name == "cfr":
+            blk = _normalise_cfr_block(blk, notes)
         val = _num_or_none(blk.get("value"))         # estimation LLM (peut être None)
         value_source = "narrative" if val is not None else None
         lo = _num_or_none(blk.get("ci_low"))
@@ -922,12 +992,10 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
             continue  # ni valeur LLM ni pool numérique → paramètre ignoré
         unit = str(blk.get("unit") or "")[:32]
         if name == "cfr":
-            # Le champ `unit` était stocké mais jamais lu : une létalité extraite en
-            # POUR-CENT (« 40 » pour 40 %) était écrasée à 1.0, c.-à-d. 100 % de décès.
-            # On convertit quand l'unité le dit, avant de borner.
-            if _is_percent_unit(unit):
-                val, lo, hi = (v / 100.0 if v is not None else None for v in (val, lo, hi))
-            val = min(max(val, 0.0), 1.0)  # létalité = proportion 0..1
+            # Déjà ramenée en proportion (`_normalise_cfr_block`, avant le pooling) : une
+            # valeur au-dessus de 1 n'arrive plus ici, et rien n'est borné à 1.0, qui
+            # voulait dire 100 % de décès (audit A6-16). La borne reste une garde.
+            val = min(max(val, 0.0), 1.0)
             lo = min(max(lo, 0.0), 1.0) if lo is not None else None
             hi = min(max(hi, 0.0), 1.0) if hi is not None else None
         for i in prov:
@@ -950,7 +1018,7 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
     # `params_context` n'est JAMAIS passé à params_to_distributions : c'est du contexte
     # de terrain à afficher, pas une entrée de simulation.
     return {"applicable": applicable, "disease": disease, "params": params,
-            "params_context": params_context, "cited": cited}
+            "params_context": params_context, "cited": cited, "normalisation": notes}
 
 
 def params_to_distributions(params) -> dict:
