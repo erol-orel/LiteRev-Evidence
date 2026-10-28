@@ -539,17 +539,27 @@ def pdf_text(data: bytes, first_pages: int | None = None) -> str:
             pass
 
 
-def crossref_by_doi(doi: str) -> dict[str, Any] | None:
+class SourceRateLimited(RuntimeError):
+    """A source answered 429: the work stops there and says so, instead of insisting."""
+
+
+def crossref_by_doi(doi: str, strict_429: bool = False) -> dict[str, Any] | None:
     """The record Crossref holds for a DOI: title, abstract (JATS tags removed), year,
-    authors, journal. None when Crossref does not answer or does not know it."""
+    authors, journal. None when Crossref does not answer or does not know it; with
+    `strict_429`, a 429 raises `SourceRateLimited` so that a batch stops instead of
+    knocking again for every record."""
     import requests
     from urllib.parse import quote
     try:
         r = requests.get(f"https://api.crossref.org/works/{quote(doi, safe='')}",
                          headers={"User-Agent": USER_AGENT}, timeout=CROSSREF_TIMEOUT_S)
+        if r.status_code == 429 and strict_429:
+            raise SourceRateLimited("Crossref: 429")
         if r.status_code != 200:
             return None
         m = r.json().get("message") or {}
+    except SourceRateLimited:
+        raise
     except Exception as e:                                   # noqa: BLE001 - never fatal
         logger.info(f"crossref_by_doi {doi}: {e}")
         return None
@@ -585,8 +595,9 @@ def records_from_pdf(data: bytes) -> list[dict]:
             meta["crossref"] = True
     if not meta.get("title"):
         return []
-    if not meta.get("abstract") and full:
-        meta["abstract"] = " ".join(full.split())[:1500]
+    # No abstract recognised, none invented: the first 1,500 characters of the text (title
+    # block, authors, affiliations) used to stand in for it, and were scored and shown as
+    # the abstract (audit A4-36). The whole text is kept as full text either way.
     rec = make_record(meta["title"], meta.get("abstract"), meta.get("doi"), meta.get("pmid"), meta.get("year"),
                       meta.get("authors"), meta.get("journal"), None, fulltext=full if len(full) > 500 else None)
     if rec:
@@ -796,31 +807,63 @@ def list_scenario_additions(scenario_id: str, limit: int = 500) -> dict[str, Any
 _abstract_jobs: dict[str, dict[str, Any]] = {}
 #: Pause entre deux appels, pour rester poli avec des API publiques et gratuites.
 ABSTRACT_FETCH_PAUSE_S = 0.2
+#: Les notices par PAGE de travail : Crossref une par une, puis UN appel OpenAlex pour ce
+#: qui manque encore (`filter=doi:a|b|c`), et non un appel par notice. Le budget quotidien
+#: d'OpenAlex est partagé par tout le serveur, et ce travail le dépensait une notice à la
+#: fois, sans borne, jusqu'au bout de la liste (audit A4-37).
+ABSTRACT_FETCH_PAGE = 50
 
 
-def _openalex_abstract_by_doi(doi: str) -> str | None:
-    """Le résumé qu'OpenAlex garde pour ce DOI, reconstruit depuis son index inversé."""
-    import requests
-    from urllib.parse import quote
-    from .sources import openalex_params
-    try:
-        r = requests.get(f"https://api.openalex.org/works/doi:{quote(doi, safe='')}",
-                         params=openalex_params({"select": "abstract_inverted_index"}),
-                         headers={"User-Agent": USER_AGENT}, timeout=20)
-        if r.status_code != 200:
-            return None
-        inv = (r.json() or {}).get("abstract_inverted_index")
-    except Exception as e:                                   # noqa: BLE001 - jamais fatal
-        from .core import redact_keys
-        logger.info(f"openalex abstract {doi}: {redact_keys(str(e))}")
-        return None
-    if not inv:
+def abstract_from_inverted_index(inv) -> str | None:
+    """Le résumé qu'OpenAlex sert en index inversé, remis dans l'ordre. PUR."""
+    if not isinstance(inv, dict) or not inv:
         return None
     words: dict[int, str] = {}
     for w, positions in inv.items():
-        for pos in positions:
-            words[int(pos)] = w
+        for pos in (positions or []):
+            try:
+                words[int(pos)] = str(w)
+            except (TypeError, ValueError):
+                continue
     return _clean(" ".join(words[i] for i in sorted(words))) or None
+
+
+def _openalex_abstracts_by_dois(dois: list[str]) -> dict[str, str]:
+    """Les résumés qu'OpenAlex garde pour ces DOI (ABSTRACT_FETCH_PAGE au plus), par DOI en
+    minuscules, en UN appel. Lève `SourceRateLimited` sur un 429 ; {} sur toute autre
+    défaillance. Un DOI qui porte un séparateur de filtre (`,` ou `|`) n'est pas demandé."""
+    import requests
+    from .sources import openalex_params
+    _dois = sorted({d.strip().lower() for d in (dois or []) if d and d.strip()
+                    and "," not in d and "|" not in d})
+    if not _dois:
+        return {}
+    try:
+        r = requests.get("https://api.openalex.org/works",
+                         params=openalex_params({"filter": "doi:" + "|".join(_dois),
+                                                 "select": "doi,abstract_inverted_index",
+                                                 "per-page": max(1, min(200, len(_dois)))}),
+                         headers={"User-Agent": USER_AGENT}, timeout=30)
+    except Exception as e:                                   # noqa: BLE001 - jamais fatal
+        from .core import redact_keys
+        logger.info(f"openalex abstracts: {redact_keys(str(e))}")
+        return {}
+    if r.status_code == 429:
+        raise SourceRateLimited("OpenAlex: 429")
+    if r.status_code != 200:
+        return {}
+    out: dict[str, str] = {}
+    try:
+        results = (r.json() or {}).get("results") or []
+    except ValueError:
+        return {}
+    for w in results:
+        _doi = str((w or {}).get("doi") or "").strip().lower()
+        _doi = _doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
+        _abs = abstract_from_inverted_index((w or {}).get("abstract_inverted_index"))
+        if _doi and _abs:
+            out[_doi] = _abs
+    return out
 
 
 def _articles_missing_an_abstract(scenario_id: str) -> list[dict[str, Any]]:
@@ -839,54 +882,95 @@ def _articles_missing_an_abstract(scenario_id: str) -> list[dict[str, Any]]:
         """), {"sid": scenario_id}).mappings().all()]
 
 
-def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
-    """Compléter les résumés manquants depuis Crossref, puis OpenAlex. Renvoie le compte.
+def _after_abstracts_filled(scenario_id: str, ids: list[int]) -> list[int]:
+    """Un résumé arrivé rend l'article scorable : son chunk titre+résumé est RÉÉCRIT, son
+    vecteur effacé et le score de ses liens remis à NULL (`_refresh_title_abstract_chunks`,
+    celui de la dédup et du backfill Europe PMC) ; un article qui n'avait aucun chunk en
+    reçoit un (`_backfill_title_abstract_chunks`) ; le scoring automatique fait le reste.
+    Le créateur seul était appelé : un article dont le chunk de titre existait déjà gardait
+    ce chunk et son score de titre, et le résumé n'atteignait jamais le score (audit A4-32).
+    Renvoie les documents dont le chunk a été réécrit."""
+    changed: list[int] = []
+    try:
+        from .sources import _refresh_title_abstract_chunks
+        with engine.begin() as conn:
+            changed = list(_refresh_title_abstract_chunks(conn, ids))
+    except Exception as e:                                   # noqa: BLE001 - jamais fatal
+        logger.warning(f"refresh chunks after abstracts {scenario_id}: {e}")
+    try:
+        from .relevance import _backfill_title_abstract_chunks, _maybe_autorerank
+        _backfill_title_abstract_chunks(scenario_id)
+        _maybe_autorerank(scenario_id)
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"after abstracts {scenario_id}: {e}")
+    return changed
 
-    Écrit UNIQUEMENT le résumé : rien d'autre de la notice n'est touché, et un article
-    qui en reçoit un redevient scorable (son chunk est reconstruit, le scoring
-    automatique le reprendra)."""
+
+def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
+    """Compléter les résumés manquants depuis Crossref (une notice à la fois), puis OpenAlex
+    (un appel par page de ABSTRACT_FETCH_PAGE notices). Renvoie le compte.
+
+    Le travail avance par pages et S'ARRÊTE au premier 429 de l'une ou l'autre source
+    (`stopped`), au lieu d'insister jusqu'au bout de la liste sur le budget OpenAlex que
+    tout le serveur partage (audit A4-37). Écrit UNIQUEMENT le résumé : rien d'autre de la
+    notice n'est touché, et un article qui en reçoit un redevient scorable : son chunk est
+    réécrit et son score remis à NULL (`_after_abstracts_filled`, audit A4-32)."""
     import time as _t
     rows = _articles_missing_an_abstract(scenario_id)
     if limit and limit > 0:
         rows = rows[:limit]
     job = _abstract_jobs.setdefault(scenario_id, {})
-    job.update({"running": True, "candidates": len(rows), "done": 0, "filled": 0,
+    job.update({"running": True, "candidates": len(rows), "done": 0, "filled": 0, "stopped": None,
                 "started_at": datetime.now(timezone.utc).isoformat(), "finished_at": None})
-    filled = 0
-    for r in rows:
-        doi = (r.get("doi") or "").strip()
-        abstract = None
-        try:
-            got = crossref_by_doi(doi)
-            abstract = (got or {}).get("abstract") or None
-            if not abstract:
-                abstract = _openalex_abstract_by_doi(doi)
-        except Exception as e:                               # noqa: BLE001 - jamais fatal
-            logger.info(f"abstract {doi}: {e}")
-        if abstract and len(abstract) > 30:
-            try:
-                with engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE literature_document SET abstract = :a
-                        WHERE id = :id AND (abstract IS NULL OR length(trim(abstract)) <= 30)
-                    """), {"a": abstract, "id": int(r["id"])})
-                filled += 1
-            except Exception as e:                           # noqa: BLE001
-                logger.warning(f"abstract write {r['id']}: {e}")
-        job["done"] = job.get("done", 0) + 1
-        job["filled"] = filled
-        _t.sleep(ABSTRACT_FETCH_PAUSE_S)
-    # Un résumé arrivé rend l'article scorable : son chunk est reconstruit, puis le
-    # scoring automatique s'en occupe (il ne note que ce qui n'a pas de note).
-    if filled:
-        try:
-            from .relevance import _backfill_title_abstract_chunks, _maybe_autorerank
-            _backfill_title_abstract_chunks(scenario_id)
-            _maybe_autorerank(scenario_id)
-        except Exception as e:                               # noqa: BLE001
-            logger.warning(f"after abstracts {scenario_id}: {e}")
+    filled_ids: list[int] = []
+    stopped: str | None = None
+    try:
+        for _start in range(0, len(rows), ABSTRACT_FETCH_PAGE):
+            page = rows[_start:_start + ABSTRACT_FETCH_PAGE]
+            found: dict[int, str] = {}
+            # Crossref d'abord, une notice à la fois : pas de budget partagé de ce côté.
+            for r in page:
+                doi = (r.get("doi") or "").strip()
+                got = crossref_by_doi(doi, strict_429=True)
+                abstract = (got or {}).get("abstract") or None
+                if abstract and len(abstract) > 30:
+                    found[int(r["id"])] = abstract
+                _t.sleep(ABSTRACT_FETCH_PAUSE_S)
+            # OpenAlex ensuite, UN appel pour ce qui manque encore dans la page.
+            rest = [r for r in page if int(r["id"]) not in found]
+            if rest:
+                by_doi = _openalex_abstracts_by_dois([(r.get("doi") or "") for r in rest])
+                for r in rest:
+                    abstract = by_doi.get((r.get("doi") or "").strip().lower())
+                    if abstract and len(abstract) > 30:
+                        found[int(r["id"])] = abstract
+            for r in page:
+                abstract = found.get(int(r["id"]))
+                if abstract:
+                    try:
+                        with engine.begin() as conn:
+                            n = conn.execute(text("""
+                                UPDATE literature_document SET abstract = :a
+                                WHERE id = :id AND (abstract IS NULL OR length(trim(abstract)) <= 30)
+                            """), {"a": abstract, "id": int(r["id"])}).rowcount
+                        if n:
+                            filled_ids.append(int(r["id"]))
+                    except Exception as e:                   # noqa: BLE001
+                        logger.warning(f"abstract write {r['id']}: {e}")
+                job["done"] = job.get("done", 0) + 1
+                job["filled"] = len(filled_ids)
+    except SourceRateLimited as e:
+        stopped = str(e)
+        logger.warning(f"abstracts {scenario_id}: arrêt après {job.get('done', 0)} notices, {e}")
+    except Exception as e:                                   # noqa: BLE001 - jamais fatal
+        stopped = f"error: {e}"
+        logger.warning(f"abstracts {scenario_id}: {e}")
+    job["stopped"] = stopped
+    if filled_ids:
+        _after_abstracts_filled(scenario_id, filled_ids)
     job.update({"running": False, "finished_at": datetime.now(timezone.utc).isoformat()})
-    return {"candidates": len(rows), "filled": filled, "scenario_id": scenario_id}
+    return {"candidates": len(rows), "filled": len(filled_ids), "stopped": stopped,
+            "scenario_id": scenario_id}
 
 
 @app.get("/user-scenarios/{scenario_id}/abstracts/missing")

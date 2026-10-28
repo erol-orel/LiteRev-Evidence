@@ -81,6 +81,10 @@ REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "p
 # the question's vector between passes.
 REQUIRED_SCORE_PASS_COLUMNS = {"scenario_id", "kind", "query_sha", "query_vector"}
 
+# The date of the last full-text attempt, read by the full-text step to skip what it tried
+# recently (api/pipeline.py); created by the startup DDL of api/schema_boot.py.
+REQUIRED_FULLTEXT_COLUMNS = {"fulltext_checked_at"}
+
 
 def _admin_url():
     """A libpq URL for creating/dropping throwaway databases, or None to skip."""
@@ -225,6 +229,8 @@ print("RESULT " + json.dumps(out))
     columns = set(got.pop("_doc_columns"))
     lacking = REQUIRED_ATTEMPT_COLUMNS - columns
     assert not lacking, f"a fresh database is missing attempt counters: {sorted(lacking)}"
+    lacking = REQUIRED_FULLTEXT_COLUMNS - columns
+    assert not lacking, f"a fresh database is missing the full-text attempt stamp: {sorted(lacking)}"
 
     # What a restart, the daily cost ceiling and the pin read: the list of scenarios selects
     # them, so a missing one would fail the whole list.

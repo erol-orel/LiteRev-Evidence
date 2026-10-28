@@ -24,12 +24,13 @@ def test_an_article_without_a_text_is_one_without_a_full_text_chunk():
 
 def test_the_download_counts_texts_and_reports_progress(monkeypatch):
     monkeypatch.setattr(P, "_fetch_and_store_fulltext", lambda row, emb_client=None: (row["id"] % 2 == 1, None))
+    monkeypatch.setattr(P, "_recently_checked_ids", lambda ids: set())
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     seen = []
     out = P.download_fulltext([{"id": i} for i in range(1, 22)], progress=lambda d, t, f: seen.append((d, t, f)))
-    assert out == {"total": 21, "fetched": 11, "failed": 10}
+    assert out == {"total": 21, "fetched": 11, "failed": 10, "errors": 0, "skipped_recent": 0}
     assert seen[-1] == (21, 21, 10) and all(t == 21 for _d, t, _f in seen)
-    assert P.download_fulltext([]) == {"total": 0, "fetched": 0, "failed": 0}
+    assert P.download_fulltext([]) == {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "skipped_recent": 0}
 
 
 def test_the_pipeline_downloads_after_the_scores_and_waits_for_a_chosen_threshold():
