@@ -20,7 +20,9 @@ TEMPLATES: list[dict[str, Any]] = [
     {
         "id": "ed_overload",
         "name": "Surcharge des urgences",
+        "name_en": "Emergency department overload",
         "description": "Prédire si le service d'urgence sera en surcharge (lits disponibles sous le seuil critique).",
+        "description_en": "Predict whether the emergency department will be overloaded (available beds under the critical threshold).",
         "outcome": {"name": "Surcharge urgences", "machine_name": "ed_overload",
                     "task_type": "classification", "unit": "", "positive_class": "surcharge"},
         "algorithm": {"family": "gradient_boosting", "metric": "average_precision"},
@@ -35,7 +37,9 @@ TEMPLATES: list[dict[str, Any]] = [
     {
         "id": "bed_occupancy",
         "name": "Taux d'occupation des lits",
+        "name_en": "Bed occupancy rate",
         "description": "Prédire le taux de remplissage des lits (0–100 %).",
+        "description_en": "Predict the bed occupancy rate (0–100 %).",
         "outcome": {"name": "Taux d'occupation", "machine_name": "occupancy_rate",
                     "task_type": "regression", "unit": "%", "positive_class": None},
         "algorithm": {"family": "gradient_boosting", "metric": "rmse"},
@@ -53,7 +57,9 @@ TEMPLATES: list[dict[str, Any]] = [
     {
         "id": "call_volume",
         "name": "Volume d'appels entrants",
+        "name_en": "Incoming call volume",
         "description": "Prédire le nombre d'appels entrants au centre de régulation médicale.",
+        "description_en": "Predict the number of incoming calls at the emergency dispatch centre.",
         "outcome": {"name": "Appels entrants", "machine_name": "incoming_calls",
                     "task_type": "count", "unit": "appels/jour", "positive_class": None},
         "algorithm": {"family": "gradient_boosting", "metric": "mae"},
@@ -68,7 +74,9 @@ TEMPLATES: list[dict[str, Any]] = [
     {
         "id": "call_surge",
         "name": "Pic d'appels (surcharge de la centrale)",
+        "name_en": "Call surge (dispatch centre overload)",
         "description": "Anticiper les PICS d'appels (quantile haut), pas la moyenne - via la forêt extrémale (extremal_rf).",
+        "description_en": "Anticipate call PEAKS (a high quantile), not the mean, with the extremal forest (extremal_rf).",
         "outcome": {"name": "Pic d'appels", "machine_name": "incoming_calls",
                     "task_type": "regression", "unit": "appels/jour", "positive_class": None},
         "algorithm": {"family": "extremal_rf", "metric": "pinball", "quantile": 0.9},
@@ -85,11 +93,23 @@ TEMPLATES: list[dict[str, Any]] = [
 _BY_ID = {t["id"]: t for t in TEMPLATES}
 
 
-def as_list() -> list[dict]:
-    """JSON-safe catalogue for the picker (id, name, description, outcome, algorithm, feature names)."""
+def _english(lang: str | None) -> bool:
+    return str(lang or "").strip().lower().startswith("en")
+
+
+def as_list(lang: str | None = None) -> list[dict]:
+    """JSON-safe catalogue for the picker (id, name, description, outcome, algorithm,
+    feature names). `name` and `description` are in the requested language (French by
+    default); `name_en` and `description_en` are always there too. The English interface
+    showed the French names."""
+    en = _english(lang)
     return [
         {
-            "id": t["id"], "name": t["name"], "description": t["description"],
+            "id": t["id"],
+            "name": t["name_en"] if en else t["name"],
+            "description": t["description_en"] if en else t["description"],
+            "name_fr": t["name"], "name_en": t["name_en"],
+            "description_fr": t["description"], "description_en": t["description_en"],
             "outcome": dict(t["outcome"]), "algorithm": dict(t["algorithm"]),
             "features": [dict(f) for f in t["features"]],
         }

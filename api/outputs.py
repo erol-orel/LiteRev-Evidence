@@ -47,6 +47,7 @@ from .extraction import extraction_possible_sql
 from .knowledge_graph import concepts_annotatable_sql
 from . import relevance as _rel
 from .relevance import rerank_scorable_sql
+from .variables import epi_has_value_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
                              capabilities_for, normalise_kind, relevant_gate_sql)
@@ -249,7 +250,7 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # CHAQUE article pertinent qu'elle a examiné, celui qui ne mesure rien compris : sans
     # cela, 598 articles qui n'ont aucun terme de mesure dans leur texte restaient un
     # manque à combler, à un appel de modèle par article, pour toujours.
-    _coverage("epi_params", "jsonb_typeof(d.epi_params_json) = 'object'", OF_RELEVANT,
+    _coverage("epi_params", epi_has_value_sql("d"), OF_RELEVANT,
               "extraction", ONE_PASS,
               "Epidemiological parameters", "Paramètres épidémiologiques",
               "POST /scenarios/{id}/epidemic-parameters/extract", "evidence",

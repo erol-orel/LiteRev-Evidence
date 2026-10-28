@@ -11,12 +11,12 @@ import os as _os_mod
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Query
 from fastapi import UploadFile, File
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import _msg, app, engine, logger, require_api_key
 from .variables import _norm_col
 
 # HORS de l'arbre git. Le défaut était /opt/literev-api/uploads_datasets, c'est-à-dire
@@ -327,6 +327,7 @@ async def upload_model_dataset(
     scenario_id: str,
     file: UploadFile = File(...),
     auto_train: bool = True,
+    lang: str | None = Query(None),
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
@@ -340,18 +341,25 @@ async def upload_model_dataset(
     import pandas as pd
     from datetime import datetime, timezone
 
+    # Les messages d'erreur dans la langue de l'interface, qui les affiche tels quels :
+    # l'interface anglaise lisait du français (audit A6-26).
     spec = _get_model_spec(scenario_id)
     if not spec:
-        raise HTTPException(status_code=400,
-                            detail="Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.",
+            "No model specification. Generate then validate the Variables & Model first."))
     data_template = spec.get("data_template") or {}
     if not data_template.get("columns"):
-        raise HTTPException(status_code=400, detail="data_template absent du model_spec. Relancez la génération des variables.")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "data_template absent du model_spec. Relancez la génération des variables.",
+            "The model specification has no data template. Run the variables generation again."))
 
     filename = file.filename or ""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ("csv", "xlsx", "xls"):
-        raise HTTPException(status_code=400, detail="Seuls les fichiers CSV et Excel (.xlsx, .xls) sont acceptés.")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "Seuls les fichiers CSV et Excel (.xlsx, .xls) sont acceptés.",
+            "Only CSV and Excel files (.xlsx, .xls) are accepted."))
 
     # Plafond d'octets AVANT de tout charger en mémoire : lit au plus MAX+1 octets
     # (borne la RAM face à un upload démesuré / malveillant). 25 Mo couvrent largement
@@ -359,20 +367,24 @@ async def upload_model_dataset(
     _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
     content = await file.read(_MAX_UPLOAD_BYTES + 1)
     if len(content) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413,
-                            detail=f"Fichier trop volumineux (> {_MAX_UPLOAD_BYTES // (1024 * 1024)} Mo).")
+        _mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
+        raise HTTPException(status_code=413, detail=_msg(
+            lang, f"Fichier trop volumineux (> {_mb} Mo).", f"File too large (> {_mb} MB)."))
     try:
         if ext in ("xlsx", "xls"):
             df = pd.read_excel(io.BytesIO(content))
         else:
             df = pd.read_csv(io.BytesIO(content))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Lecture du fichier impossible : {e}")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, f"Lecture du fichier impossible : {e}", f"The file cannot be read: {e}"))
 
     if len(df) == 0:
-        raise HTTPException(status_code=400, detail="Le fichier ne contient aucune ligne.")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "Le fichier ne contient aucune ligne.", "The file has no row."))
     if len(df) > 500_000:
-        raise HTTPException(status_code=400, detail="Fichier trop volumineux (> 500 000 lignes).")
+        raise HTTPException(status_code=400, detail=_msg(
+            lang, "Fichier trop volumineux (> 500 000 lignes).", "File too large (> 500,000 rows)."))
 
     report = _validate_dataset_against_template(list(df.columns), data_template, _dataframe_dtype_kinds(df), n_rows=len(df))
 
@@ -390,8 +402,9 @@ async def upload_model_dataset(
     # Échec de stockage → NE PAS activer un dataset au chemin NULL (il paraîtrait
     # « prêt » mais tout entraînement/monitoring échouerait faute de fichier).
     if stored_path is None:
-        raise HTTPException(status_code=500,
-                            detail="Échec du stockage du dataset (espace disque ?). Réessayez.")
+        raise HTTPException(status_code=500, detail=_msg(
+            lang, "Échec du stockage du dataset (espace disque ?). Réessayez.",
+            "The dataset could not be stored (disk space?). Try again."))
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -428,13 +441,21 @@ class AutoFetchMapping(BaseModel):
     connector_variable: str         # variable fournie par le connecteur (ex. temp_mean)
 
 
+#: Les grilles de dates que l'assemblage des connecteurs sait produire.
+AUTO_FETCH_FREQUENCIES = ("D", "W", "MS")
+AUTO_FETCH_FREQUENCY_PATTERN = "^(" + "|".join(AUTO_FETCH_FREQUENCIES) + ")$"
+
+
 class AutoFetchIn(BaseModel):
     region: str | None = None       # alias Romandie OU lat+lon
     lat: float | None = None
     lon: float | None = None
     start_date: str = Field(..., min_length=8)
     end_date: str = Field(..., min_length=8)
-    frequency: str = Field(default="W")     # W (hebdo, défaut épidémio) | D | MS
+    # W (hebdo, défaut épidémio) | D | MS. Une autre valeur faisait échouer chaque
+    # rééchantillonnage en silence, et la réponse disait « aucune donnée » avec des
+    # `fetch_errors` vides (audit A6-25) : elle est refusée ici, nommée.
+    frequency: str = Field(default="W", pattern=AUTO_FETCH_FREQUENCY_PATTERN)
     # Pas de min_length : un scénario dont TOUTES les colonnes dérivent du sous-modèle
     # SEIR (source="seir") n'a aucun mapping à fournir - le code ci-dessous les ajoute
     # automatiquement. Exiger au moins un mapping rejetait à la porte le cas que la
@@ -553,6 +574,12 @@ def auto_fetch_model_dataset(
     # écrasent leurs homonymes (l'utilisateur vient de les demander), toutes les autres
     # colonnes du dataset précédent sont CONSERVÉES.
     merged_from, preserved_cols = None, []
+    # La clé de la fusion : la colonne de dates du data_template, sinon `date`, celle que
+    # l'assemblage des connecteurs écrit toujours. Sans colonne de dates au template, la
+    # fusion était sautée et le dataset de l'utilisateur, outcome compris, remplacé par
+    # les seules covariables (audit A6-25).
+    if not (_dt_col and _dt_col in assembled.columns) and "date" in assembled.columns:
+        _dt_col = "date"
     if _dt_col and _dt_col in assembled.columns:
         try:
             with engine.begin() as _c:
@@ -562,6 +589,11 @@ def auto_fetch_model_dataset(
                     {"sid": scenario_id}).mappings().first()
             if _prev and _prev["stored_path"] and os.path.exists(_prev["stored_path"]):
                 _pdf = pd.read_csv(_prev["stored_path"])
+                # La colonne de dates du dataset précédent, au nom près (« Date », « date ») :
+                # le même repli que l'appariement des en-têtes au data_template.
+                _pcol = next((c for c in _pdf.columns if _norm_col(c) == _norm_col(_dt_col)), None)
+                if _pcol is not None and _pcol != _dt_col:
+                    _pdf = _pdf.rename(columns={_pcol: _dt_col})
                 if _dt_col in _pdf.columns and not _pdf.empty:
                     _keep = [c for c in _pdf.columns
                              if c == _dt_col or c not in assembled.columns]

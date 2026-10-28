@@ -394,7 +394,9 @@ def test_a_paper_the_pass_never_reached_is_still_missing(seeded):
         cur.execute("UPDATE literature_document SET epi_params_json = %s::jsonb, "
                     "epi_params_at = NOW() WHERE id = 9951", (json.dumps({"v": 1}),))
     o = _by_key(scenario_outputs(SID, lang="en"))
-    assert (o["epi_params"]["n"], o["epi_params"]["n_done"]) == (1, 1)
+    # An empty cached extraction is a paper read, not a paper with a value (audit A6-17):
+    # it counts in `n_done`, never in `n`.
+    assert (o["epi_params"]["n"], o["epi_params"]["n_done"]) == (0, 1)
     assert o["epi_params"]["state"] == PARTIAL
     assert "epi_params" in scenario_outputs(SID, lang="en")["todo"]
 

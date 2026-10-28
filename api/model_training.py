@@ -88,10 +88,19 @@ def _seed_demo_scenarios() -> None:
     The four rows the dashboard/monitor need (user_scenarios + scenario_settings
     with a model_spec + an active dataset CSV + an active run with a joblib artifact)
     are written to mirror the app's own upload/train inserts. The scenario is pinned
-    (so the recent-search dedup never purges it) and left non-system."""
+    (so the recent-search dedup never purges it) and left non-system.
+
+    Behind a switch, and final once deleted (audit A6-13): `SEED_DEMO_SCENARIO=0` turns
+    the seed off, and a demo a user deleted leaves a tombstone (`record_tombstone`, written
+    by the DELETE route) that every later boot reads, instead of re-creating the scenario
+    at each start."""
     import os
     import joblib
     from datetime import datetime, timezone
+    from .schema_boot import _startup_flag, has_tombstone
+    if not _startup_flag("SEED_DEMO_SCENARIO"):
+        logger.info("seed demo: SEED_DEMO_SCENARIO is off, nothing seeded.")
+        return
     try:
         import demo_seed
     except Exception as _e:
@@ -102,6 +111,9 @@ def _seed_demo_scenarios() -> None:
         with engine.connect() as conn:
             if conn.execute(text("SELECT 1 FROM user_scenarios WHERE id = :id"), {"id": sid}).first():
                 return  # already seeded → idempotent no-op
+            if has_tombstone(sid, conn=conn):
+                logger.info(f"seed demo: {sid} was deleted by a user, not seeded again.")
+                return
         # Racine du DÉPÔT : ce module a été extrait de main.py, et le chemin est resté
         # relatif à api/. demo_seed cherchait scripts/trial_output/ sous api/, qui n'a pas
         # de sous-dossier scripts : le scénario de démonstration ne pouvait jamais être
@@ -719,7 +731,8 @@ def monitor_scenario_model(scenario_id: str, window: int = 7, lang: str | None =
             # qui renvoient 'unavailable'). Un point de prévision élevé ne doit pas
             # apparaître "Normal" faute de seuils.
             level = "unavailable"
-            label = _DEFAULT_ALERT_LABELS.get("unavailable", "Indisponible")
+            # Dans la langue demandée : le libellé était toujours le français (audit A6-26).
+            label = _alert_labels(lang)["unavailable"]
         return {
             "status": "ready", "scenario_id": scenario_id,
             "status_color": level, "status_label": label,
@@ -760,13 +773,20 @@ def monitor_scenario_model(scenario_id: str, window: int = 7, lang: str | None =
     target = summary.get("target")
 
     window = max(1, min(int(window or 7), 200))
-    recent = df.tail(window)
-    target_values = None
-    if task_type in ("regression", "count") and target and target in df.columns:
-        target_values = pd.to_numeric(df[target], errors="coerce").tolist()
-
     # Récupérer la classe positive + libellés d'alerte depuis le spec.
     spec = _get_model_spec(scenario_id) or {}
+    # Le fichier tel que l'entraînement l'a lu : colonnes ramenées à leur machine_name et
+    # restreintes aux variables du modèle (`frame_for_model`). Le CSV brut était scoré tel
+    # quel, et un en-tête accentué ou ponctué faisait échouer le scoring (audit A6-04).
+    _spec_for_frame = dict(spec)
+    if target and not (_spec_for_frame.get("outcome") or {}).get("machine_name"):
+        _spec_for_frame["outcome"] = {"machine_name": target}
+    X_all, y_all = model_trainer.frame_for_model(df, _spec_for_frame, summary.get("features_used"))
+    recent = X_all.tail(window)
+    target_values = None
+    if task_type in ("regression", "count") and y_all is not None:
+        target_values = pd.to_numeric(y_all, errors="coerce").tolist()
+
     positive_class = (spec.get("outcome") or {}).get("positive_class")
     with engine.connect() as conn:
         vj = conn.execute(text(

@@ -434,34 +434,52 @@ def decide_proposal(scenario_id: str, question_id: int, payload: ProposalDecisio
         # On écrit DANS le model_spec, à l'endroit que la projection SEIR lit. La
         # provenance accompagne la valeur : c'est ce qui distingue un paramètre d'un
         # nombre, et ce qui permet de défaire la décision en la relisant.
-        blob = _settings_variables(scenario_id)
-        spec = blob.get("model_spec")
-        if not isinstance(spec, dict):
-            raise HTTPException(
-                status_code=409,
-                detail="Ce scénario n'a pas encore de spécification de modèle : "
-                       "générez les variables avant d'adopter un paramètre.")
-        epi = spec.setdefault("epidemic_parameters", {"applicable": True, "disease": None,
-                                                      "params": {}})
-        if not isinstance(epi.get("params"), dict):
-            epi["params"] = {}
-        epi["applicable"] = True
-        epi["params"][payload.key] = {
+        #
+        # Lu et réécrit dans UNE transaction, la ligne verrouillée (`FOR UPDATE`) : le
+        # spec était lu, puis réécrit en entier un peu plus tard, si bien qu'une édition
+        # du spec ou une extraction validée entre les deux était effacée sans un mot
+        # (audit A7-33). La projection SEIR en cache est périmée par la même écriture.
+        value = {
             "value": target.get("value"), "low": target.get("low"),
-            "high": target.get("high"), "unit": target.get("unit") or None,
+            "high": target.get("high"),
+            # Les noms que le SEIR lit : sans eux, l'intervalle adopté était ignoré.
+            "ci_low": target.get("low"), "ci_high": target.get("high"),
+            "unit": target.get("unit") or None,
             "source": "assistant_answer", "question_id": question_id,
             "quote": target.get("quote"),
             "adopted_at": target["decided_at"],
         }
-        blob["model_spec"] = spec
         try:
             with engine.begin() as conn:
+                row = conn.execute(text(
+                    "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid FOR UPDATE"
+                ), {"sid": scenario_id}).mappings().first()
+                blob = row["variables_json"] if row else None
+                if isinstance(blob, str):
+                    blob = json.loads(blob)
+                blob = blob if isinstance(blob, dict) else {}
+                spec = blob.get("model_spec")
+                if not isinstance(spec, dict):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Ce scénario n'a pas encore de spécification de modèle : "
+                               "générez les variables avant d'adopter un paramètre.")
+                epi = spec.setdefault("epidemic_parameters", {"applicable": True, "disease": None,
+                                                              "params": {}})
+                if not isinstance(epi.get("params"), dict):
+                    epi["params"] = {}
+                epi["applicable"] = True
+                epi["params"][payload.key] = value
+                blob["model_spec"] = spec
                 conn.execute(text("""
-                    INSERT INTO scenario_settings (scenario_id, variables_json)
-                    VALUES (:sid, CAST(:blob AS jsonb))
-                    ON CONFLICT (scenario_id) DO UPDATE
-                        SET variables_json = CAST(:blob AS jsonb)
+                    UPDATE scenario_settings
+                    SET variables_json = CAST(:blob AS jsonb),
+                        seir_projection_json = NULL, seir_projection_generated_at = NULL,
+                        updated_at = NOW()
+                    WHERE scenario_id = :sid
                 """), {"sid": scenario_id, "blob": json.dumps(blob)})
+        except HTTPException:
+            raise
         except Exception as e:                                    # noqa: BLE001
             logger.warning(f"decide_proposal store {scenario_id}: {e}")
             raise HTTPException(status_code=500,
