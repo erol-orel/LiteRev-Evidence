@@ -157,3 +157,117 @@ def test_the_measurement_path_is_still_there():
     assert callable(R._cohere_rerank)
     assert any(getattr(r, "path", "") == "/scenarios/{scenario_id}/relevance-probe"
                for r in main.app.routes)
+
+
+# ── Audit du 28 octobre 2026, WP-05 : un rescore finit proprement, éteint ───────────
+# Le balayage désactivé rend `stopped = "disabled"`, et tout ce qui lisait `stopped` comme
+# un refus finissait en rouge : chaque « Recalculer les scores » se terminait par « scoring
+# arrêté : 0 sur 0, raison : disabled » (A3-01) ; `?missing_only=true` sautait la phase
+# cosinus et ne lançait que le cross-encoder, donc ne faisait rien (A3-02) ; la recherche
+# lisait « done » pour un reclassement qui n'avait rien écrit (A3-17) ; la ligne « scores »
+# du panneau de complétude, étiquetée FREE, pointait sur le rescore complet (A3-04).
+
+def test_a_rescore_with_the_cross_encoder_off_ends_done_not_error():
+    entry = R._rerank_final_entry(5, R._run_cross_encoder_rerank("usr-whatever", "a question"),
+                                  {"partial": False})
+    assert entry["status"] == "done", entry
+    assert "error" not in entry and entry["rerank_stopped"] is None
+    assert entry["rerank_disabled"] is True and entry["reranked"] == 0
+    # Un vrai refus finit toujours en erreur.
+    refused = R._rerank_final_entry(5, {"scored": 1, "candidates": 9, "stopped": "Cohere 429"})
+    assert refused["status"] == "error" and refused["error"] == "Cohere 429"
+    assert refused["rerank_disabled"] is False
+
+
+class _SyncThread:
+    """`threading.Thread` qui exécute sa cible à `start()` : le fil du job, dans le test."""
+
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None, name=None):
+        self.target, self.args, self.kwargs = target, args, kwargs or {}
+
+    def start(self):
+        self.target(*self.args, **self.kwargs)
+
+
+@pytest.fixture()
+def rescoring(monkeypatch):
+    """Un rescore branché sur des enregistreurs : ce que chaque branche de `trigger_rerank`
+    exécute, sans base ni fournisseur."""
+    import threading
+    calls: list = []
+    monkeypatch.setattr(R, "_RERANK_JOBS", {})
+    monkeypatch.setattr(R, "_get_user_scenario_or_404", lambda sid: {"id": sid, "query": "a question"})
+    monkeypatch.setattr(R, "_backfill_title_abstract_chunks", lambda sid=None: 0)
+    monkeypatch.setattr(R, "forget_score_passes", lambda sid: calls.append("forget"))
+    monkeypatch.setattr(R, "note_full_score_pass", lambda sid, q, kind: calls.append(("note", kind)))
+    monkeypatch.setattr(R, "_run_semantic_rerank_inline",
+                        lambda sid, q, report=None, missing_only=False: calls.append(("cosine", missing_only)) or 3)
+    monkeypatch.setattr(R, "_run_cross_encoder_rerank",
+                        lambda *a, **k: calls.append("cross-encoder") or {"scored": 0, "candidates": 0})
+    monkeypatch.setattr(R, "_maps_follow_rerank", lambda sid, ce: None)
+    monkeypatch.setattr(threading, "Thread", _SyncThread)
+    return calls
+
+
+def test_missing_only_fills_the_missing_cosine_scores_and_forgets_nothing(rescoring):
+    out = R.trigger_rerank("usr-missing-only", missing_only=True)
+    assert out["status"] == "started"
+    assert ("cosine", True) in rescoring
+    assert "forget" not in rescoring and ("note", "semantic") not in rescoring
+    job = R._RERANK_JOBS["usr-missing-only"]
+    assert job["status"] == "done" and job["updated"] == 3 and "error" not in job
+    assert job["rerank_disabled"] is True
+
+
+def test_a_full_rescore_still_forgets_and_renotes_its_passes(rescoring):
+    R.trigger_rerank("usr-full-rescore", missing_only=False)
+    assert ("cosine", False) in rescoring and "forget" in rescoring and ("note", "semantic") in rescoring
+    assert rescoring.index("forget") < rescoring.index(("cosine", False)) < rescoring.index(("note", "semantic"))
+
+
+def test_the_cross_encoder_is_not_even_called_while_it_is_off(rescoring):
+    R.trigger_rerank("usr-no-call", missing_only=False)
+    assert "cross-encoder" not in rescoring, "l'interrupteur est éteint : rien à balayer, rien à appeler"
+
+
+def test_the_rebuild_skips_the_cross_encoder_the_same_way():
+    import inspect
+    src = inspect.getsource(R.rebuild_corpus)
+    assert "if not CROSS_ENCODER_ENABLED:" in src
+    assert src.index("if not CROSS_ENCODER_ENABLED:") < src.index("_run_cross_encoder_rerank(")
+
+
+def test_the_scores_row_rebuild_fills_the_gaps_rather_than_rescoring_everything():
+    row = next(o for o in main.OUTPUTS if o["key"] == "scores")
+    assert row["rebuild"].endswith("?missing_only=true"), row["rebuild"]
+
+
+def test_a_search_says_its_rerank_was_skipped_when_the_switch_is_off(monkeypatch):
+    """La page de recherche lisait `rerank_status == "done"` pour un reclassement qui
+    n'avait rien écrit, et l'annonçait « en cours » sur la seule présence de la clé."""
+    import inspect
+
+    from api import pipeline as P
+    monkeypatch.setenv("COHERE_API_KEY", "co-test")
+    assert P._cross_encoder_available() is False          # éteint, clé ou pas
+    assert P._rerank_status_after({"skipped_disabled": 1, "stopped": "disabled"}) == "skipped"
+    assert P._rerank_status_after({"skipped_no_key": 1}) == "skipped"
+    assert P._rerank_status_after(None) == "done"
+    assert P._rerank_status_after({"scored": 12, "candidates": 12}) == "done"
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
+    assert P._cross_encoder_available() is True
+    monkeypatch.delenv("COHERE_API_KEY")
+    assert P._cross_encoder_available() is False
+    src = inspect.getsource(P._run_user_scenario_populate)
+    assert "_cohere_enabled = _cross_encoder_available()" in src
+    assert '_job["rerank_status"] = _rerank_status_after(_ce)' in src
+    assert '_job["rerank_status"] = "done"' not in src
+
+
+def test_the_question_change_warning_names_the_cross_encoder_only_when_it_is_on():
+    import inspect
+
+    from api import search as SE
+    src = inspect.getsource(SE.put_scoring_question)
+    assert "cross_encoder_enabled()" in src
+    assert '", cross-encoder payant compris" if cross_encoder_enabled() else ""' in src

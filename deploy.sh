@@ -134,14 +134,22 @@ fi
 # ── 8. Redémarrage API + health check bloquant ────────────────
 echo "[8/8] Redémarrage API..."
 systemctl restart literev-api
+# L'API met de dix à soixante secondes à répondre après un redémarrage (imports, DDL de
+# démarrage, contrôle du schéma). Six essais de deux secondes l'ont déclarée morte à 12 s
+# pendant qu'elle démarrait (déploiement de 9950b81) : le frontend a été rendu à sa
+# version précédente pour rien, et le déploiement s'est dit en échec avec une API saine.
+# Jusqu'à 90 s, en disant où l'on en est toutes les dix secondes.
 HEALTH=""
-for i in 1 2 3 4 5 6; do
+for i in $(seq 1 45); do
   sleep 2
   HEALTH=$(curl -fsS --max-time 5 http://localhost:8000/health 2>/dev/null || true)
   [ -n "$HEALTH" ] && break
+  if [ $((i % 5)) -eq 0 ]; then
+    echo "  ... en attente de /health ($((i * 2)) s, service $(systemctl is-active literev-api || true))"
+  fi
 done
 if [ -z "$HEALTH" ]; then
-  echo "  ÉCHEC - /health ne répond pas. Rollback du frontend..."
+  echo "  ÉCHEC - /health ne répond pas après 90 s. Rollback du frontend..."
   if [ -d "$PREVIOUS" ]; then
     rm -rf "$NGINX_ROOT"
     mv "$PREVIOUS" "$NGINX_ROOT"

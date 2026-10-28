@@ -168,10 +168,14 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               needs=CAP_MODEL),
 
     # ── Ce qui est mis en cache article par article ─────────────────────────
+    # Le bouton de la ligne note ce qui MANQUE (`missing_only`), ce que son étiquette FREE
+    # décrit : le rescore complet oublie les passages enregistrés et renvoie au plongement
+    # tout ce qui n'était pas vectorisé, ce qui n'est ni gratuit ni ce que demande une
+    # ligne « scores manquants » (audit A3-04).
     _coverage("scores", "ars.similarity_score IS NOT NULL", OF_CORPUS,
               "semantic_scoring", FREE,
               "Relevance scores", "Scores de pertinence",
-              "POST /scenarios/{id}/rerank", "review"),
+              "POST /scenarios/{id}/rerank?missing_only=true", "review"),
     # Le cross-encoder est de COHERE, et Cohere facture la requête et ses documents, par
     # lots d'une centaine d'articles : combler 9 772 scores manquants sur les quatre revues
     # des partenaires, c'est une centaine d'appels facturés, pas rien. L'annoncer gratuit

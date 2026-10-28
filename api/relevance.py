@@ -1129,9 +1129,16 @@ def _rerank_final_entry(n_cosine: int, ce: dict, cos: dict | None = None) -> dic
     finir en « done » avec 100 articles sur 15 660 se lisait comme un succès. Un cosinus
     PARTIEL (pause OpenAI, lots en échec) finit en « partial » : des articles restent hors
     de la porte faute de score, le statut le dit avec leur nombre, et un nouvel essai est
-    prévu."""
+    prévu.
+
+    Un interrupteur éteint n'est pas un refus : le balayage désactivé rend `stopped =
+    "disabled"`, et le lire comme un refus faisait finir CHAQUE « Recalculer les scores »
+    en rouge, « scoring arrêté : 0 sur 0, raison : disabled » (audit A3-01). Il finit en
+    « done », et le dit (`rerank_disabled`)."""
+    disabled = bool(ce.get("skipped_disabled")) or ce.get("stopped") == "disabled"
+    refused = bool(ce.get("stopped")) and not disabled
     entry = {
-        "status": ("error" if ce.get("stopped")
+        "status": ("error" if refused
                    else "partial" if _cosine_left_behind(cos) else "done"),
         "updated": n_cosine,
         "reranked": ce.get("scored", 0),
@@ -1139,11 +1146,12 @@ def _rerank_final_entry(n_cosine: int, ce: dict, cos: dict | None = None) -> dic
         "rerank_batches_ok": ce.get("batches_ok", 0),
         "rerank_batches_failed": ce.get("batches_failed", 0),
         "rerank_skipped_no_key": bool(ce.get("skipped_no_key")),
+        "rerank_disabled": disabled,
         "rerank_last_error": ce.get("last_error"),
-        "rerank_stopped": ce.get("stopped"),
+        "rerank_stopped": None if disabled else ce.get("stopped"),
         **_cosine_entry(cos),
     }
-    if ce.get("stopped"):
+    if refused:
         entry["error"] = ce["stopped"]
     return entry
 
@@ -1397,15 +1405,21 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
     def _run():
         try:
             n = 0
-            _cos: dict[str, Any] | None = None
-            if not missing_only:
+            _cos: dict[str, Any] = {}
+            _rerank_job_update(scenario_id, job_id, phase="cosine")
+            _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk -> searchable
+            if missing_only:
+                # Les articles encore sans score cosinus, et eux seuls : c'est le seul
+                # passage à la demande qui les note. Il sautait toute la phase cosinus et
+                # lançait le seul cross-encoder, donc ne faisait rien quand celui-ci est
+                # éteint (audit A3-02). Rien n'est oublié ni réenregistré : ce n'est pas un
+                # passage complet.
+                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, missing_only=True)
+            else:
                 # Un rescore demandé à la main refait TOUT, et le dit : les balayages
                 # enregistrés sont oubliés, puis réenregistrés à la fin, pour que les
                 # passages automatiques qui suivront ne recalculent plus que les manques.
                 forget_score_passes(scenario_id)
-                _rerank_job_update(scenario_id, job_id, phase="cosine")
-                _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk -> searchable
-                _cos = {}
                 n = _run_semantic_rerank_inline(scenario_id, query, report=_cos)
                 note_full_score_pass(scenario_id, query, "semantic")
             # Recalcul COMPLET : après le cosinus, relancer AUSSI le cross-encoder Cohere
@@ -1415,21 +1429,26 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                                **_cosine_entry(_cos))
             _ce: dict[str, Any] = {"scored": 0, "candidates": 0, "batches_failed": 0,
                                    "skipped_no_key": 0}
-            try:
-                _ce = _run_cross_encoder_rerank(
-                    scenario_id, query, only_missing=missing_only,
-                    progress=lambda p: _rerank_job_update(
-                        scenario_id, job_id, phase="rerank",
-                        reranked=p.get("scored", 0), rerank_candidates=p.get("candidates", 0),
-                        rerank_batches_ok=p.get("batches_ok", 0),
-                        rerank_batches_failed=p.get("batches_failed", 0),
-                        rerank_last_error=p.get("last_error")))
-                if not missing_only and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
-                    note_full_score_pass(scenario_id, query, "rerank")
-                logger.info(f"Rerank manuel {scenario_id}: {n} cosinus + {_ce['scored']} cross-encoder.")
-            except Exception as _ece:
-                logger.warning(f"cross-encoder (recalcul manuel) {scenario_id}: {_ece}")
-                _ce["stopped"] = f"{type(_ece).__name__}: {_ece}"
+            if not CROSS_ENCODER_ENABLED:
+                # Éteint : rien à balayer, rien à appeler, et le statut final le dit
+                # (`rerank_disabled`) au lieu de lire l'extinction comme un refus.
+                _ce["skipped_disabled"] = 1
+            else:
+                try:
+                    _ce = _run_cross_encoder_rerank(
+                        scenario_id, query, only_missing=missing_only,
+                        progress=lambda p: _rerank_job_update(
+                            scenario_id, job_id, phase="rerank",
+                            reranked=p.get("scored", 0), rerank_candidates=p.get("candidates", 0),
+                            rerank_batches_ok=p.get("batches_ok", 0),
+                            rerank_batches_failed=p.get("batches_failed", 0),
+                            rerank_last_error=p.get("last_error")))
+                    if not missing_only and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
+                        note_full_score_pass(scenario_id, query, "rerank")
+                    logger.info(f"Rerank manuel {scenario_id}: {n} cosinus + {_ce['scored']} cross-encoder.")
+                except Exception as _ece:
+                    logger.warning(f"cross-encoder (recalcul manuel) {scenario_id}: {_ece}")
+                    _ce["stopped"] = f"{type(_ece).__name__}: {_ece}"
             _maps_follow_rerank(scenario_id, _ce)
             # Le job disait « done » avec le seul compte du cosinus, quoi qu'ait fait le
             # cross-encoder : un échec total ressortait identique à un succès. Il porte
@@ -1756,17 +1775,20 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             n = _run_semantic_rerank_inline(scenario_id, query or boolean, report=_cos)
             _rerank_job_update(scenario_id, job_id, phase="rerank", updated=n, **_cosine_entry(_cos))
             _ce: dict[str, Any] = {}
-            try:
-                _ce = _run_cross_encoder_rerank(                             # Cohere (si clé)
-                    scenario_id, query or boolean,
-                    progress=lambda p: _rerank_job_update(
-                        scenario_id, job_id, reranked=p.get("scored", 0),
-                        rerank_candidates=p.get("candidates", 0),
-                        rerank_batches_failed=p.get("batches_failed", 0),
-                        rerank_last_error=p.get("last_error")))
-            except Exception as _ece:
-                logger.warning(f"rebuild-corpus cross-encoder {scenario_id}: {_ece}")
-                _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
+            if not CROSS_ENCODER_ENABLED:
+                _ce = {"skipped_disabled": 1}          # éteint : rien à balayer, rien à appeler
+            else:
+                try:
+                    _ce = _run_cross_encoder_rerank(                         # Cohere (si clé)
+                        scenario_id, query or boolean,
+                        progress=lambda p: _rerank_job_update(
+                            scenario_id, job_id, reranked=p.get("scored", 0),
+                            rerank_candidates=p.get("candidates", 0),
+                            rerank_batches_failed=p.get("batches_failed", 0),
+                            rerank_last_error=p.get("last_error")))
+                except Exception as _ece:
+                    logger.warning(f"rebuild-corpus cross-encoder {scenario_id}: {_ece}")
+                    _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
             _maps_follow_rerank(scenario_id, _ce)
             _rerank_job_finish(scenario_id, job_id,
                                {**_rerank_final_entry(n, _ce, _cos), "corpus": n_corpus})
