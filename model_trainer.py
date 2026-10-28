@@ -259,6 +259,33 @@ def resolve_columns(df, spec: dict):
     return X, y, used, target
 
 
+def frame_for_model(df, spec: dict, features_used: list[str] | None = None):
+    """Le cadre qu'un pipeline entraîné lit : les colonnes du fichier renommées en leur
+    machine_name comme `resolve_columns` l'a fait à l'entraînement (accents, casse et
+    ponctuation repliés), restreintes aux variables de l'entraînement (`features_used`),
+    une variable absente du fichier en NaN (l'imputeur du pipeline la remplit). Renvoie
+    (X, y) ; y vaut None quand le fichier n'a pas la cible. PUR.
+
+    Le moniteur scorait le CSV brut : un en-tête « Température max (J1) » restait tel quel,
+    le pipeline cherchait `temperature_max_j1`, et le scoring échouait (audit A6-04)."""
+    import numpy as np
+    import pandas as pd
+
+    norm_map: dict[str, Any] = {}
+    for c in df.columns:
+        norm_map.setdefault(_norm(c), c)
+    feats = [f for f in (spec.get("features") or []) if isinstance(f, dict) and f.get("machine_name")]
+    wanted = list(features_used) if features_used else [f["machine_name"] for f in feats]
+    X = pd.DataFrame(index=df.index)
+    for mn in wanted:
+        col = norm_map.get(_norm(mn))
+        X[mn] = df[col] if col is not None else np.nan
+    target = ((spec.get("outcome") or {}).get("machine_name"))
+    tcol = norm_map.get(_norm(target)) if target else None
+    y = df[tcol] if tcol is not None else None
+    return X, y
+
+
 def build_preprocessor(used: list[dict]):
     """ColumnTransformer : numériques (impute médiane + scale), catégorielles (impute + one-hot)."""
     from sklearn.compose import ColumnTransformer
@@ -637,7 +664,8 @@ def regression_diagnostics(pipe, X, y, used: list[dict]) -> dict:
 # ─── Garde-fous & explicabilité (Phase 4b) ───────────────────────────────────
 
 def _bootstrap_metric_ci(pipe, Xte, yte, task_type: str, scoring: str,
-                         classes: list | None, random_state: int = 42, n_boot: int = 300) -> dict | None:
+                         classes: list | None, random_state: int = 42, n_boot: int = 300,
+                         quantile: float | None = None) -> dict | None:
     """IC 95 % de la métrique de test par bootstrap des LIGNES de test (on
     rééchantillonne les prédictions déjà calculées → aucun réentraînement). Donne une
     fourchette d'incertitude honnête sur la métrique phare. None si test trop petit."""
@@ -663,6 +691,10 @@ def _bootstrap_metric_ci(pipe, Xte, yte, task_type: str, scoring: str,
                 if scoring == "average_precision" and proba is not None and proba.shape[1] == 2:
                     return M.average_precision_score(yt, proba[idx, 1])
                 return M.accuracy_score(yt, preds[idx])
+            if scoring == "neg_pinball" and quantile is not None:
+                # La forêt extrémale vise un quantile : son intervalle est celui de la perte
+                # pinball, pas un RMSE servi sous le nom du scorer (audit A6-03).
+                return M.mean_pinball_loss(yt, preds[idx], alpha=quantile)
             if scoring == "neg_mean_absolute_error":
                 return M.mean_absolute_error(yt, preds[idx])
             if scoring == "r2":
@@ -682,12 +714,13 @@ def _bootstrap_metric_ci(pipe, Xte, yte, task_type: str, scoring: str,
     lo, hi = np.percentile(vals, [2.5, 97.5])
     name = {"neg_root_mean_squared_error": "rmse", "neg_mean_absolute_error": "mae", "r2": "r2",
             "roc_auc": "roc_auc", "roc_auc_ovr": "roc_auc", "average_precision": "average_precision",
-            "accuracy": "accuracy"}.get(scoring, scoring)
+            "accuracy": "accuracy", "neg_pinball": "pinball"}.get(scoring, scoring)
     return {"metric": name, "low": round(float(lo), 4), "high": round(float(hi), 4), "n_boot": len(vals)}
 
 
 def model_guardrails(pipe, Xtr, ytr, Xte, yte, task_type: str, cv_scores,
-                     scoring: str, classes: list | None = None, random_state: int = 42) -> dict:
+                     scoring: str, classes: list | None = None, random_state: int = 42,
+                     quantile: float | None = None) -> dict:
     """Garde-fous POST-entraînement (informatif, n'altère pas le modèle) :
       - fuite de cible : variable à association quasi parfaite avec la cible ;
       - déséquilibre de classes (classification) ;
@@ -785,7 +818,8 @@ def model_guardrails(pipe, Xtr, ytr, Xte, yte, task_type: str, cv_scores,
     except Exception as e:
         logger.warning(f"guardrails cv: {e}")
 
-    ci = _bootstrap_metric_ci(pipe, Xte, yte, task_type, scoring, classes, random_state)
+    ci = _bootstrap_metric_ci(pipe, Xte, yte, task_type, scoring, classes, random_state,
+                              quantile=quantile)
     return {"checks": checks, "metric_ci": ci}
 
 
@@ -1106,7 +1140,14 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
         "family": family,
         "metric": display_metric,
         "requested_metric": metric,
-        "scoring": scoring,
+        # Le NOM du scorer, jamais l'objet : la forêt extrémale optimise un `make_scorer`
+        # (pinball), que `json.dumps` ne sait pas écrire, si bien que chaque entraînement
+        # extremal_rf échouait à la persistance (audit A6-03).
+        "scoring": scoring if isinstance(scoring, str) else scoring_label,
+        # Le score de validation croisée du meilleur modèle, sur le SEUL train, dans le sens
+        # de `metric` (positif pour rmse, mae, pinball) : c'est sur lui que la comparaison
+        # des familles classe, le holdout restant l'estimation qu'elle rapporte (A6-11).
+        "cv_score": float(cv_pretty),
         "cv_strategy": cv_strategy_effective,
         "cv_folds": folds,
         "n_total": int(len(X)),
@@ -1127,8 +1168,10 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
     # Garde-fous (fuite de cible, déséquilibre, stabilité CV, IC bootstrap) +
     # fond d'explication locale (pour /model/predict). Informatif, best-effort.
     try:
+        # Le NOM du scorer, pas l'objet (audit A6-03) : il sert d'étiquette et de signe.
         result["guardrails"] = model_guardrails(final, Xtr, ytr, Xte, yte, task_type,
-                                                cv_scores_arr, scoring, classes, random_state)
+                                                cv_scores_arr, scoring_label if not isinstance(scoring, str) else scoring,
+                                                classes, random_state, quantile=quantile)
     except Exception as _ge:
         logger.warning(f"model_guardrails: {_ge}")
     try:
@@ -1145,7 +1188,7 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
 
 
 def _lower_is_better(metric: str) -> bool:
-    return (metric or "").lower() in ("rmse", "mae")
+    return (metric or "").lower() in ("rmse", "mae", "pinball")
 
 
 def leaderboard_families(task_type: str) -> list[str]:
@@ -1162,10 +1205,16 @@ def leaderboard_families(task_type: str) -> list[str]:
 def compare_models(df, spec: dict, families: list[str] | None = None,
                    n_trials: int = 15, random_state: int = 42, test_size: float = 0.2) -> dict:
     """Entraîne PLUSIEURS familles sur le MÊME découpage (mêmes seeds → comparaison
-    équitable) et les classe par la métrique de holdout. Renvoie un tableau
-    comparatif + la meilleure famille (avec son pipeline entraîné). Pur/testable.
+    équitable) et les classe par leur score de VALIDATION CROISÉE sur le train
+    (`cv_score`). Renvoie un tableau comparatif + la meilleure famille (avec son pipeline
+    entraîné). Pur/testable.
 
-    Chaque entrée du classement : {family, metric, value, metrics, best_params}.
+    Le classement se faisait sur le holdout, puis ce même holdout était rapporté comme
+    la performance du gagnant : choisir sur l'échantillon qu'on publie le rend optimiste,
+    le biais que le chemin SARIMAX documente et évite (audit A6-11). Le holdout reste
+    la valeur rapportée (`value`) ; le choix se fait sur `cv_value`.
+
+    Chaque entrée du classement : {family, metric, value, cv_value, metrics, best_params}.
     Une famille qui échoue (données insuffisantes, paquet absent) apparaît avec
     `error` et n'est pas classée."""
     outcome = spec.get("outcome") or {}
@@ -1184,23 +1233,24 @@ def compare_models(df, spec: dict, families: list[str] | None = None,
             continue
         metric_key = r["metric"]
         val = r["metrics"].get(metric_key)
+        cv_val = r.get("cv_score")
         entries.append({
-            "family": r["family"], "metric": metric_key, "value": val,
+            "family": r["family"], "metric": metric_key, "value": val, "cv_value": cv_val,
             "metrics": r["metrics"], "best_params": r["best_params"],
             "n_train": r["n_train"], "n_test": r["n_test"],
         })
-        if val is not None:
+        if cv_val is not None:
             if best_result is None:
                 best_result = r
             else:
-                bv = best_result["metrics"].get(best_result["metric"])
-                better = (val < bv) if _lower_is_better(metric_key) else (val > bv)
+                bv = best_result.get("cv_score")
+                better = (cv_val < bv) if _lower_is_better(metric_key) else (cv_val > bv)
                 if bv is None or better:
                     best_result = r
 
-    scored = [e for e in entries if e.get("value") is not None]
-    scored.sort(key=lambda e: e["value"], reverse=not _lower_is_better(metric_key or ""))
-    failed = [e for e in entries if e.get("value") is None]
+    scored = [e for e in entries if e.get("cv_value") is not None]
+    scored.sort(key=lambda e: e["cv_value"], reverse=not _lower_is_better(metric_key or ""))
+    failed = [e for e in entries if e.get("cv_value") is None]
     for rank, e in enumerate(scored, 1):
         e["rank"] = rank
 
@@ -1208,6 +1258,7 @@ def compare_models(df, spec: dict, families: list[str] | None = None,
         "task_type": task_type,
         "metric": metric_key,
         "lower_is_better": _lower_is_better(metric_key or ""),
+        "ranked_on": "cv",
         "leaderboard": scored + failed,
         "families_tried": fams,
         "best_family": (best_result["family"] if best_result else None),

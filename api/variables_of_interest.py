@@ -51,6 +51,7 @@ from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql, screening_status_sql)
 from .study_design import design_label, level_label
 from .subsets import _cluster_membership, _design_membership
+from .variables import epi_has_value_sql
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The vocabulary of the register itself
@@ -188,7 +189,7 @@ def _head_counts(conn, scenario_id: str, thr: float) -> dict[str, int]:
                COUNT(*) FILTER (WHERE COALESCE(d.pico_json->>'key_finding', '') <> '') AS key_finding,
                COUNT(*) FILTER (WHERE COALESCE(d.pico_json->>'finding_direction', '') <> '') AS finding_direction,
                COUNT(*) FILTER (WHERE jsonb_typeof(d.concepts_json->'concepts') = 'array') AS concepts,
-               COUNT(*) FILTER (WHERE jsonb_typeof(d.epi_params_json) = 'object') AS epi_params,
+               COUNT(*) FILTER (WHERE {epi_has_value_sql('d')}) AS epi_params,
                COUNT(*) FILTER (WHERE jsonb_typeof(d.extraction_json) = 'object') AS n_extracted,
                COUNT(*) FILTER (WHERE d.extraction_json->>'source' IN ('fulltext', 'abstract')) AS read_from,
                COUNT(*) FILTER (WHERE d.extraction_json->'ref'->>'math_model' IS NOT NULL) AS math_model,
