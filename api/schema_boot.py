@@ -1069,6 +1069,30 @@ except Exception as _e:
     logger.warning(f"_ensure_bibliographic_columns: {_e}")
 
 
+def _ensure_scoring_tables():
+    """La table des balayages de score (`scenario_score_pass`) et le vecteur de la question
+    qu'elle garde (audit A3-11), créés AU DÉMARRAGE et non plus à la demande par
+    api/relevance.py, qui vient plus tard dans l'ordre d'import et garde la même DDL en
+    filet (`SCORE_PASS_DDL`, pinée identique par les tests)."""
+    stmts = [
+        """CREATE TABLE IF NOT EXISTS scenario_score_pass (
+            scenario_id VARCHAR(64) NOT NULL,
+            kind        VARCHAR(16) NOT NULL,
+            query_sha   VARCHAR(40) NOT NULL,
+            updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (scenario_id, kind)
+        )""",
+        "ALTER TABLE scenario_score_pass ADD COLUMN IF NOT EXISTS query_vector TEXT",
+    ]
+    _exec_ddl_isolated(stmts, "_ensure_scoring_tables")
+
+
+try:
+    _ensure_scoring_tables()
+except Exception as _e:
+    logger.warning(f"_ensure_scoring_tables: {_e}")
+
+
 # Après la création de `literature_document.screening_status` : la recopie des décisions
 # qui ne vivaient que sur la ligne globale (cf. sa docstring) a besoin de cette colonne.
 try:

@@ -8,12 +8,13 @@ from __future__ import annotations
 import re
 import threading
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import Depends, Query
 from sqlalchemy import text
 
-from .core import _env_int, _job_is_active, _msg, _norm_lang, app, engine, logger, require_api_key
+from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
+                   engine, logger, require_api_key)
 from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
 from .gesica import _get_scenario_name
@@ -314,6 +315,17 @@ def _epi_extract_resilient(client, batch: list[dict], disease_hint: str | None) 
 EPI_PARAM_VERSION = 1
 
 
+def _epi_hint_key(disease_hint: str | None) -> str | None:
+    """La clé sous laquelle l'indice de maladie d'une extraction est comparé : celle de la
+    maladie (api/diseases.disease_key), pas le nom du scénario tel quel. Le cache était
+    comparé au nom entier : renommer le scénario, ou en ouvrir un second sur la même
+    maladie, repayait toute l'extraction (audit A6-10). Pure."""
+    if not disease_hint or not str(disease_hint).strip():
+        return None
+    from .diseases import disease_key                     # lazy: diseases is loaded after this module
+    return disease_key(disease_hint) or None
+
+
 def _epi_cache_hit(row: dict, disease_hint: str | None) -> dict | None:
     """Le résultat en cache de cet article, s'il est utilisable.
 
@@ -326,7 +338,7 @@ def _epi_cache_hit(row: dict, disease_hint: str | None) -> dict | None:
         return None
     if int(cached.get("v") or 0) != EPI_PARAM_VERSION:
         return None
-    if (cached.get("hint") or None) != (disease_hint or None):
+    if _epi_hint_key(cached.get("hint")) != _epi_hint_key(disease_hint):
         return None
     # Ce que le modèle avait lu : un résultat tiré du seul résumé ne vaut plus quand des
     # passages du texte intégral sont arrivés depuis (la valeur est souvent là). Les
@@ -410,7 +422,8 @@ def _as_int(v) -> int | None:
 
 def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = None,
                                   threshold: float | None = None,
-                                  max_articles: int = 0) -> dict[str, Any]:
+                                  max_articles: int = 0,
+                                  progress: Callable[[dict], None] | None = None) -> dict[str, Any]:
     """Cherche dans TOUT le corpus pertinent les articles qui rapportent un paramètre
     épidémiologique et en extrait une observation par étude. Aucun échantillonnage :
     `max_articles <= 0` (le défaut) lit tous les articles qui en mesurent un.
@@ -466,8 +479,22 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
     fresh: list[list[dict]] = []
     runs: list[dict] = []
     if batches:
+        _done_batches = [0]
+
+        def _one_batch(b: list[dict]) -> dict[str, Any]:
+            run = _epi_extract_resilient(client, b, disease_hint)
+            _done_batches[0] += 1
+            if progress is not None:
+                # Un signe de vie par lot pour le job qui héberge la passe (audit A6-02).
+                try:
+                    progress({"phase": "epidemic_parameters", "batches_done": _done_batches[0],
+                              "batches": len(batches)})
+                except Exception as _pe:                     # noqa: BLE001 - un suivi ne casse rien
+                    logger.warning(f"Paramètres épidémiologiques {scenario_id}: progress callback: {_pe}")
+            return run
+
         with ThreadPoolExecutor(max_workers=_EPI_PARAM_WORKERS) as ex:
-            runs = list(ex.map(lambda b: _epi_extract_resilient(client, b, disease_hint), batches))
+            runs = list(ex.map(_one_batch, batches))
         fresh = [r["articles"] for r in runs]
     # ── Ce que les lots ont fait, compté ─────────────────────────────────────
     # Un lot en échec (quota, délai, clé invalide, réponse malformée) renvoyait [] et
@@ -1020,22 +1047,83 @@ def variable_evidence_counts(scenario_id: str, threshold: float,
     return {"denominator": denominator, "counted": sum(1 for ts in terms if ts)}
 
 
-def _generate_variables_from_pico(scenario_id: str, persist: str = "active", lang: str | None = None) -> dict[str, Any]:
+#: Version du contexte du spec, dans son empreinte. Le suffixe invalide UNE FOIS les specs
+#: générés avec un contexte plus pauvre, régénérés puis réutilisés à évidence constante.
+#: v6 : paramètres épidémiologiques par extraction CIBLÉE ; v8 : digest sans faux zéros et
+#: articles enrichis notés ; v9 : l'empreinte porte TOUS les articles pertinents, comme
+#: celle du brief, et le contexte compte les résultats et les preuves en SQL.
+VARIABLES_CONTEXT_VERSION = "ctx-v9-whole-corpus-fingerprint"
+
+
+def _reusable_spec(scenario_id: str, evidence_fingerprint: str) -> tuple[dict | None, str | None]:
+    """Le spec déjà construit sur la MÊME évidence, s'il existe : le spec validé
+    (`variables_json`) d'abord, sinon la dernière proposition. Rend (spec, emplacement)."""
+    with engine.connect() as _rc:
+        _row = _rc.execute(text(
+            "SELECT variables_json, variables_proposal_json FROM scenario_settings WHERE scenario_id = :sid"
+        ), {"sid": scenario_id}).mappings().first()
+    for _slot in ("variables_json", "variables_proposal_json"):
+        _cand = _row.get(_slot) if _row else None
+        if (isinstance(_cand, dict)
+                and _cand.get("model_spec")
+                and _cand.get("_meta", {}).get("evidence_fingerprint") == evidence_fingerprint):
+            return _cand, _slot
+    return None, None
+
+
+def _generate_variables_from_pico(scenario_id: str, persist: str = "active", lang: str | None = None,
+                                  progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """
     Génère automatiquement les variables du modèle et l'outcome à partir des articles
     pertinents (PICO structuré + titre/résumé + extrait de texte intégral quand
     disponible), et non des seuls PICO. Sauvegarde dans scenario_settings.variables_json.
+
+    `progress(phase)` : le signe de vie du job qui héberge la génération (audit A6-01).
     """
     import json as _json
     from datetime import datetime, timezone
     from llm_usage import MeteredOpenAI as _OAI
 
+    def _beat(phase: str) -> None:
+        if progress is None:
+            return
+        try:
+            progress(phase)
+        except Exception as _pe:                             # noqa: BLE001 - un suivi ne casse rien
+            logger.warning(f"Variables {scenario_id}: progress callback: {_pe}")
+
     threshold = _get_scenario_threshold(scenario_id)
-    # Résumés/PICO/texte intégral pour les 25 articles du contexte seulement.
-    articles = _get_above_threshold_articles(scenario_id, threshold, include_fulltext=True,
-                                             fulltext_query=_get_scenario_name(scenario_id),
-                                             fulltext_top_docs=25, fulltext_char_cap=2200,
-                                             full_rows=25)
+    scenario_name = _get_scenario_name(scenario_id)
+    # ── Déterminisme du recheck : l'empreinte D'ABORD, sur les lignes légères ────────
+    # Empreinte de l'évidence = ensemble des articles (au-dessus du seuil) qui alimentent
+    # le modèle. Si elle est INCHANGÉE depuis le dernier spec validé, on RÉUTILISE ce
+    # spec tel quel : « rechecker » sur la même évidence donne exactement le même
+    # résultat (plus d'appel LLM non déterministe). On ne régénère via le LLM QUE lorsque
+    # l'évidence change réellement. Empreinte partagée avec l'Evidence Brief
+    # (_evidence_fingerprint) : ensemble ORDONNÉ des IDs pertinents + seuil + langue +
+    # version de contexte. Seuil et langue inclus : un spec FR au seuil 0.45 ne doit pas
+    # être resservi pour une requête EN ni pour un autre seuil.
+    # Elle se lisait APRÈS le texte intégral (un appel d'embedding), les résumés des 25
+    # articles et le digest du corpus : la réutilisation les payait tous pour rien
+    # (audit A6-09). Les lignes légères suffisent à la prendre.
+    light = _get_above_threshold_articles(scenario_id, threshold, full_rows=0)
+    if not light:
+        return {"error": _msg(lang, "Aucun article au-dessus du seuil pour générer les variables.",
+                              "No article above the threshold to generate the variables.")}
+    evidence_fingerprint = _evidence_fingerprint(
+        [a.get("id") for a in light if a.get("id") is not None],
+        threshold, lang, VARIABLES_CONTEXT_VERSION)[:16]
+    _reused, _reused_slot = _reusable_spec(scenario_id, evidence_fingerprint)
+    _beat("context")
+
+    if _reused is None:
+        # Résumés/PICO/texte intégral pour les 25 articles du contexte seulement.
+        articles = _get_above_threshold_articles(scenario_id, threshold, include_fulltext=True,
+                                                 fulltext_query=scenario_name,
+                                                 fulltext_top_docs=25, fulltext_char_cap=2200,
+                                                 full_rows=25)
+    else:
+        articles = light
 
     # On n'EXIGE plus un PICO extrait : tout article pertinent contribue au choix des
     # variables/outcome/algorithme via son titre+abstract (+texte intégral si dispo).
@@ -1049,13 +1137,12 @@ def _generate_variables_from_pico(scenario_id: str, persist: str = "active", lan
                               "No article above the threshold to generate the variables.")}
     _n_with_pico = sum(1 for a in pico_articles if a.get("has_pico") or a.get("pico_json"))
 
-    scenario_name = _get_scenario_name(scenario_id)
-
     # Contexte à trois niveaux (PICO structuré → abstract → extrait de TEXTE
     # INTÉGRAL quand disponible) : le LLM choisit les prédicteurs/métriques sur le
-    # texte réel des articles, pas seulement sur la compression PICO.
+    # texte réel des articles, pas seulement sur la compression PICO. Un spec réutilisé
+    # n'en a pas besoin : rien n'est construit pour lui.
     pico_context = []
-    for a in pico_articles[:25]:
+    for a in (pico_articles[:25] if _reused is None else []):
         pj = a.get("pico_json") or {}
         _entry = {
             "id": a.get("id"),
@@ -1081,11 +1168,13 @@ def _generate_variables_from_pico(scenario_id: str, persist: str = "active", lan
 
     # Le spec engage le corpus ENTIER : le digest (agrégats sur TOUS les articles
     # pertinents, sans échantillonnage) précède les 25 articles reproduits, qui servent
-    # à choisir des variables concrètes et à citer.
-    from .digest import corpus_digest, digest_coverage_note, digest_to_prompt
-    _digest = corpus_digest(scenario_id, threshold)
-    _digest_block = digest_to_prompt(_digest)
-    _coverage = digest_coverage_note(_digest, len(pico_context))
+    # à choisir des variables concrètes et à citer. Pas de digest pour un spec réutilisé.
+    _digest_block, _coverage = "", ""
+    if _reused is None:
+        from .digest import corpus_digest, digest_coverage_note, digest_to_prompt
+        _digest = corpus_digest(scenario_id, threshold)
+        _digest_block = digest_to_prompt(_digest)
+        _coverage = digest_coverage_note(_digest, len(pico_context))
 
     system_prompt = """Tu es un expert en modélisation prédictive appliquée à la santé.
 A partir d'une revue systématique de la littérature, tu identifies les variables clés,
@@ -1210,50 +1299,6 @@ les "value" à null.
 Retourne UNIQUEMENT le JSON valide."""
 
     try:
-        # ── Déterminisme du recheck ──────────────────────────────────────────
-        # Empreinte de l'évidence = ensemble des articles (au-dessus du seuil) qui
-        # alimentent le modèle. Si elle est INCHANGÉE depuis le dernier spec validé,
-        # on RÉUTILISE ce spec tel quel : « rechecker » sur la même évidence donne
-        # exactement le même résultat (plus d'appel LLM non déterministe). On ne
-        # régénère via le LLM QUE lorsque l'évidence change réellement.
-        # Empreinte partagée avec l'Evidence Brief (_evidence_fingerprint) : ensemble
-        # ORDONNÉ des IDs pertinents + seuil + langue + version de contexte. Le suffixe
-        # de version invalide UNE FOIS les specs générés avec un contexte plus pauvre
-        # (PICO seul, ou sans texte intégral) : régénérés puis réutilisés à évidence
-        # constante. Seuil et langue inclus : un spec FR au seuil 0.45 ne doit pas être
-        # resservi pour une requête EN ni pour un autre seuil.
-        # v6 : les paramètres épidémiologiques viennent désormais d'une extraction CIBLÉE
-        # sur les articles qui les mesurent, pas des seuls 25 plus pertinents. Le suffixe
-        # invalide UNE FOIS les specs construits sans elle.
-        # v8 : le digest ne présente plus un score jamais calculé ni des citations
-        # inconnues comme des zéros, et les articles enrichis par le lot de métadonnées
-        # portent enfin un score : les paramètres poolés avec les anciens poids (un article
-        # non noté pesait 1.0, plus que tout article noté) sont recalculés une fois.
-        # v9 : l'empreinte porte TOUS les articles pertinents, comme celle du brief. Elle
-        # ne prenait que les 25 premiers : un article ajouté ou retiré plus bas réutilisait
-        # l'ancien spec et sautait l'extraction des paramètres épidémiologiques, qui lit,
-        # elle, tout le corpus. Et le contexte change : résultats comptés dans le digest,
-        # compte de preuves par variable calculé en SQL.
-        _CTX_VERSION = "ctx-v9-whole-corpus-fingerprint"
-        evidence_fingerprint = _evidence_fingerprint(
-            [a.get("id") for a in pico_articles if a.get("id") is not None],
-            threshold, lang, _CTX_VERSION)[:16]
-
-        _reused = None
-        with engine.connect() as _rc:
-            _row = _rc.execute(text(
-                "SELECT variables_json, variables_proposal_json FROM scenario_settings WHERE scenario_id = :sid"
-            ), {"sid": scenario_id}).mappings().first()
-        # On réutilise le spec validé (variables_json) en priorité, sinon la dernière
-        # proposition (variables_proposal_json), si construit sur la MÊME évidence.
-        for _slot in ("variables_json", "variables_proposal_json"):
-            _cand = _row.get(_slot) if _row else None
-            if (isinstance(_cand, dict)
-                    and _cand.get("model_spec")
-                    and _cand.get("_meta", {}).get("evidence_fingerprint") == evidence_fingerprint):
-                _reused = _cand
-                break
-
         _carried: dict[str, Any] = {}
         _parse: dict[str, Any] = {}
         _cut = False
@@ -1264,11 +1309,21 @@ Retourne UNIQUEMENT le JSON valide."""
                         if k.startswith(("epidemic_parameter_", "truncated", "evidence_count_"))}
             logger.info(f"Variables {scenario_id}: évidence inchangée (fingerprint {evidence_fingerprint}) "
                         f"→ spec réutilisé (déterministe, sans appel LLM).")
+            if persist == "active" and _reused_slot == "variables_json":
+                # Le spec ACTIF est déjà celui de cette évidence : rien à réécrire. La
+                # réécriture le rétrogradait « non validé », effaçait ses traductions et
+                # forçait la projection SEIR à se refaire pour les mêmes nombres
+                # (audit A6-06). Ce qui est rendu dit la réutilisation, la ligne ne bouge pas.
+                variables["_meta"] = {**(variables.get("_meta") or {}), "reused": True,
+                                      "reused_at": datetime.now(timezone.utc).isoformat()}
+                _beat("done")
+                return variables
         else:
             # 90 s pour une réponse de 8 000 jetons, qui en demande 40 à 80 : au bord, et un
             # dépassement relançait la requête entière dans le SDK. La génération tourne en
             # arrière-plan, la latence ne bloque personne.
-            client = _OAI(timeout=300.0)
+            client = _OAI(timeout=300.0, purpose="variables")
+            _beat("llm")
 
             def _ask(messages):
                 return client.chat.completions.create(
@@ -1296,10 +1351,12 @@ Retourne UNIQUEMENT le JSON valide."""
             # Paramètres épidémiologiques : extraction CIBLÉE sur les articles du corpus
             # qui les MESURENT (les 25 plus pertinents n'en rapportent presque jamais).
             # Sans candidat, aucun appel LLM : un scénario non transmissible ne coûte rien.
+            _beat("epidemic_parameters")
             _epi_targeted: dict[str, Any] = {}
             try:
                 _epi_targeted = extract_epidemic_observations(
-                    scenario_id, disease_hint=scenario_name, threshold=threshold)
+                    scenario_id, disease_hint=scenario_name, threshold=threshold,
+                    progress=lambda _p: _beat("epidemic_parameters"))
                 if _epi_targeted.get("params"):
                     variables["epidemic_parameters"] = merge_epidemic_observations(
                         variables.get("epidemic_parameters"), _epi_targeted)
@@ -1384,6 +1441,7 @@ Retourne UNIQUEMENT le JSON valide."""
 
         # Sauvegarder en DB. persist="proposal" (Phase 5) écrit dans un slot
         # de staging sans toucher le spec actif validé.
+        _beat("write")
         with engine.begin() as conn:
             if persist == "proposal":
                 conn.execute(text("""
@@ -1650,14 +1708,17 @@ def generate_scenario_variables(scenario_id: str, lang: str | None = Query(None)
     if not scenario_can(scenario_id, CAP_MODEL):
         return {"status": "not_applicable", **capability_refusal(scenario_id, CAP_MODEL)}
 
-    if _job_is_active(_VARIABLES_GENERATION_JOBS.get(scenario_id)):
+    if _job_is_active(_VARIABLES_GENERATION_JOBS.get(scenario_id), stale_after=GENERATION_JOB_STALE_S):
         return {"status": "already_running"}
 
-    _VARIABLES_GENERATION_JOBS[scenario_id] = {"status": "running", "started_at": time.time()}
+    _VARIABLES_GENERATION_JOBS[scenario_id] = {"status": "running", "started_at": time.time(),
+                                               "heartbeat": time.time()}
 
     def _run():
         try:
-            result = _generate_variables_from_pico(scenario_id, lang=lang)
+            result = _generate_variables_from_pico(
+                scenario_id, lang=lang,
+                progress=lambda phase: _job_beat(_VARIABLES_GENERATION_JOBS, scenario_id, phase=phase))
             if "error" in result:
                 _VARIABLES_GENERATION_JOBS[scenario_id] = {"status": "error", "error": result["error"]}
             else:
@@ -1708,14 +1769,21 @@ def get_epidemic_parameter_candidates(scenario_id: str, limit: int = 0) -> dict[
     }
 
 
-@app.post("/scenarios/{scenario_id}/epidemic-parameters/extract")
-def extract_scenario_epidemic_parameters(scenario_id: str, max_articles: int = 0,
-                                         _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Relance la seule extraction CIBLÉE des paramètres épidémiologiques et la fusionne
-    dans le spec déjà stocké (le reste du spec est inchangé et n'est PAS régénéré).
+#: Les extractions ciblées en cours, par scénario. L'endpoint tournait la passe entière
+#: (des dizaines de lots payants) DANS la requête, sans verrou : deux clics, deux passes
+#: en parallèle, et un délai HTTP qui tuait la lecture sans arrêter la dépense (audit A6-02).
+_EPI_EXTRACT_JOBS: dict[str, dict] = {}
+_epi_extract_lock = threading.Lock()
+#: Silence au-delà duquel une extraction « en cours » est tenue pour morte. Un lot donne
+#: signe de vie à chaque réponse ; dix minutes couvrent un lot scindé et repris.
+EPI_EXTRACT_STALE_S = 600.0
 
-    Utile quand le corpus a grandi, ou pour un scénario dont le spec a été construit
-    avant cette extraction. Le pooling pondéré par la qualité est refait ensuite."""
+
+def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
+                                       progress: Callable[[dict], None] | None = None) -> dict[str, Any]:
+    """L'extraction CIBLÉE des paramètres épidémiologiques, fusionnée dans le spec déjà
+    stocké (le reste du spec est inchangé et n'est PAS régénéré), puis le pooling pondéré
+    par la qualité. Le corps de l'endpoint, synchrone : le job l'héberge."""
     import json as _json
 
     with engine.connect() as conn:
@@ -1728,7 +1796,8 @@ def extract_scenario_epidemic_parameters(scenario_id: str, max_articles: int = 0
     # commun qui est pourtant un produit de revue à part entière.
     variables = dict(row["variables_json"]) if (row and row["variables_json"]) else {}
     name = _get_scenario_name(scenario_id)
-    targeted = extract_epidemic_observations(scenario_id, disease_hint=name, max_articles=max_articles)
+    targeted = extract_epidemic_observations(scenario_id, disease_hint=name, max_articles=max_articles,
+                                             progress=progress)
     if not targeted.get("params"):
         # ── Dire ce qui s'est passé, pas ce que dirait la littérature ────────
         # « Aucune valeur exploitable dans les articles qui mentionnent un paramètre »
@@ -1824,6 +1893,64 @@ def extract_scenario_epidemic_parameters(scenario_id: str, max_articles: int = 0
                            "n_studies": v.get("n_studies"), "unit": v.get("unit")}
                        for k, v in (_epi.get("params") or {}).items()},
     }
+
+
+def _epi_extract_job_view(scenario_id: str) -> dict[str, Any]:
+    """Le job d'extraction d'un scénario tel que l'interface le lit : `running`, `done`
+    (avec `result`, la réponse de la passe), `error`, `stalled` (en cours sans signe de vie
+    depuis EPI_EXTRACT_STALE_S) ou `idle`."""
+    job = dict(_EPI_EXTRACT_JOBS.get(scenario_id) or {"status": "idle"})
+    if job.get("status") == "running" and not _job_is_active(job, stale_after=EPI_EXTRACT_STALE_S):
+        job["status"] = "stalled"
+    return {"scenario_id": scenario_id, **job}
+
+
+@app.post("/scenarios/{scenario_id}/epidemic-parameters/extract")
+def extract_scenario_epidemic_parameters(scenario_id: str, max_articles: int = 0, wait: bool = False,
+                                         _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Relance la seule extraction CIBLÉE des paramètres épidémiologiques et la fusionne
+    dans le spec déjà stocké (le reste du spec est inchangé et n'est PAS régénéré).
+
+    Utile quand le corpus a grandi, ou pour un scénario dont le spec a été construit
+    avant cette extraction. Le pooling pondéré par la qualité est refait ensuite.
+
+    La passe tourne en arrière-plan, une seule à la fois par scénario : la réponse est
+    `started` (ou `already_running`), et `GET .../epidemic-parameters/extract/status` dit
+    où elle en est puis porte son `result`. Elle tournait DANS la requête, sans verrou
+    (audit A6-02). `wait=true` l'attend, pour les scripts."""
+    import time as _t
+
+    def _beat(p: dict) -> None:
+        _job_beat(_EPI_EXTRACT_JOBS, scenario_id, **p)
+
+    with _epi_extract_lock:
+        if _job_is_active(_EPI_EXTRACT_JOBS.get(scenario_id), stale_after=EPI_EXTRACT_STALE_S):
+            return {**_epi_extract_job_view(scenario_id), "status": "already_running"}
+        now = _t.time()
+        _EPI_EXTRACT_JOBS[scenario_id] = {"status": "running", "started_at": now, "heartbeat": now,
+                                          "max_articles": int(max_articles or 0)}
+
+    def _run() -> None:
+        try:
+            result = _run_epidemic_parameter_extraction(scenario_id, max_articles, progress=_beat)
+            _EPI_EXTRACT_JOBS[scenario_id] = {"status": "done", "result": result,
+                                              "finished_at": _t.time()}
+        except Exception as e:                               # noqa: BLE001 - l'état dit l'échec
+            logger.error(f"Extraction des paramètres épidémiologiques {scenario_id}: {e}", exc_info=True)
+            _EPI_EXTRACT_JOBS[scenario_id] = {"status": "error", "error": str(e)[:500],
+                                              "finished_at": _t.time()}
+
+    if wait:
+        _run()
+        return _epi_extract_job_view(scenario_id)
+    threading.Thread(target=_run, daemon=True).start()
+    return {"status": "started", "scenario_id": scenario_id}
+
+
+@app.get("/scenarios/{scenario_id}/epidemic-parameters/extract/status")
+def get_epidemic_parameter_extraction_status(scenario_id: str) -> dict[str, Any]:
+    """Où en est l'extraction ciblée lancée par le POST, et son résultat une fois finie."""
+    return _epi_extract_job_view(scenario_id)
 
 
 @app.get("/scenarios/{scenario_id}/variables")
