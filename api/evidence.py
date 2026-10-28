@@ -14,8 +14,8 @@ from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app,
                    require_api_key)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, relevant_gate_tail_sql,
-                             screening_status_sql)
+                             has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
+                             relevant_gate_tail_sql, screening_status_sql)
 from .gesica import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles
 from .pico_map import json_completion
@@ -276,22 +276,33 @@ def evidence_brief_stamp(scenario_id: str) -> str:
     sert les chiffres du corpus PRÉCÉDENT sous le corpus actuel. Une empreinte vide veut
     dire « je ne sais pas » et interdit de servir le cache. Ce que l'empreinte ne voit
     pas (un PICO, un texte intégral ou une extraction qui arrivent) est écrit par le
-    pipeline, qui recalcule le portrait à son étape Preuves, après ces enrichissements."""
+    pipeline, qui recalcule le portrait à son étape Preuves, après ces enrichissements.
+
+    Le PICO et le texte intégral, que le portrait compte, entrent désormais dans
+    l'empreinte : arrivés par le travail de fond ou un lot lancé à la main, hors du
+    pipeline, ils laissaient le portrait servir les comptes d'avant jusqu'au passage
+    suivant, et l'onglet n'avait aucun moyen de le recalculer (audit A5-25). Une jointure
+    sur les documents du scénario et une sonde d'index par article : quelques centaines
+    de millisecondes sur les plus gros corpus, contre dix secondes pour le portrait."""
     try:
         with engine.connect() as conn:
-            row = conn.execute(text("""
+            row = conn.execute(text(f"""
                 SELECT COUNT(*) AS n,
-                       COUNT(*) FILTER (WHERE screening_status IS NOT NULL) AS screened,
-                       COUNT(*) FILTER (WHERE reviewer_1_status IS NOT NULL) AS r1,
-                       COUNT(*) FILTER (WHERE reviewer_2_status IS NOT NULL) AS r2,
-                       MAX(screened_at) AS last_at
-                FROM article_scenarios WHERE scenario_id = :sid
+                       COUNT(*) FILTER (WHERE ars.screening_status IS NOT NULL) AS screened,
+                       COUNT(*) FILTER (WHERE ars.reviewer_1_status IS NOT NULL) AS r1,
+                       COUNT(*) FILTER (WHERE ars.reviewer_2_status IS NOT NULL) AS r2,
+                       MAX(ars.screened_at) AS last_at,
+                       COUNT(d.pico_json) AS n_pico,
+                       COUNT(*) FILTER (WHERE d.id IS NOT NULL AND {has_fulltext_chunk_sql('d')}) AS n_ft
+                FROM article_scenarios ars
+                LEFT JOIN literature_document d ON d.id = ars.document_id
+                WHERE ars.scenario_id = :sid
             """), {"sid": scenario_id}).mappings().fetchone()
         thr = _get_scenario_threshold(scenario_id)
         if not row:
             return ""
         return (f"{row['n']}|{row['screened']}|{row['r1']}|{row['r2']}|"
-                f"{row['last_at']}|{thr}")
+                f"{row['last_at']}|{thr}|{row['n_pico']}|{row['n_ft']}")
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"evidence_brief_stamp {scenario_id}: {_e}")
         return ""
@@ -462,16 +473,13 @@ def _build_evidence_brief(scenario_id: str) -> dict[str, Any]:
                 COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE AND {screening_status_sql('d', 'ars')} = 'included') AS included,
                 COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE AND {screening_status_sql('d', 'ars')} = 'excluded') AS excluded,
                 COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE AND ({screening_status_sql('d', 'ars')} = 'pending' OR {screening_status_sql('d', 'ars')} IS NULL)) AS pending,
-                COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE AND EXISTS (
-                    SELECT 1 FROM document_chunk c
-                    WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-                )) AS with_fulltext,
+                COUNT(*) FILTER (WHERE d.is_duplicate IS NOT TRUE
+                                 AND {has_fulltext_chunk_sql('d')}) AS with_fulltext,
                 COUNT(*) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}) AS relevant,
                 COUNT(*) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}
                     AND d.pico_json IS NOT NULL) AS relevant_with_pico,
                 COUNT(*) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}
-                    AND EXISTS (SELECT 1 FROM document_chunk c
-                        WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section')) AS relevant_with_fulltext,
+                    AND {has_fulltext_chunk_sql('d')}) AS relevant_with_fulltext,
                 -- Couverture & citations : calculées sur le SOUS-ENSEMBLE PERTINENT
                 -- (au-dessus du seuil), pas sur le corpus complet.
                 MIN(d.year) FILTER (WHERE {relevant_gate_sql('d', 'ars', ':thr')}
@@ -500,9 +508,11 @@ def _build_evidence_brief(scenario_id: str) -> dict[str, Any]:
             WHERE ars.scenario_id = :sid
               AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
               AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-            ORDER BY
-                CASE WHEN {screening_status_sql('d', 'ars')} = 'included' THEN 0 ELSE 1 END,
-                d.citation_count DESC NULLS LAST, d.year DESC NULLS LAST
+            -- L'ordre de pertinence de l'application (`relevance_order_sql`) : le
+            -- portrait citait « les articles les plus pertinents » dans un ordre à lui,
+            -- inclusions puis citations, que ni le PDF ni la carte des concepts ne
+            -- reproduisaient (audit A5-15).
+            ORDER BY {relevance_order_sql('d', 'ars', ':thr')}
             LIMIT 15
         """), {"sid": scenario_id, "thr": eff_thr}).mappings().fetchall()
 
@@ -675,6 +685,27 @@ def _pdf_text(value: Any, limit: int, fallback: str = "") -> str:
     return _esc(raw)
 
 
+def pdf_articles_sql() -> str:
+    """Les articles que le PDF du brief liste, dans l'ordre où il les liste. Construit à
+    l'appel : l'ordre lit l'interrupteur du cross-encoder.
+
+    « Articles les plus pertinents » : trier par qualité donnait une liste qui n'est pas
+    celle du tri par pertinence de l'application ; puis un COALESCE écrit à la main en
+    donnait une troisième. C'est l'ordre de l'application (`relevance_order_sql`), le même
+    que le brief et la carte des concepts (audit A5-15)."""
+    return f"""
+        SELECT d.id, d.title, d.year, d.journal, d.authors,
+               COALESCE((d.pico_json->>'study_design'), d.study_design, 'N/A') AS design
+        FROM article_scenarios ars
+        JOIN literature_document d ON d.id = ars.document_id
+        WHERE d.project_context = 'literev' AND ars.scenario_id = :sid
+          AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
+          AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+        ORDER BY {relevance_order_sql('d', 'ars', ':thr')}
+        LIMIT 100000
+    """
+
+
 @app.get("/user-scenarios/{scenario_id}/evidence-brief/pdf")
 def get_user_scenario_evidence_brief_pdf(scenario_id: str):
     """PDF Evidence Brief pour un scénario utilisateur."""
@@ -710,21 +741,8 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
             JOIN literature_document d ON d.id = ars.document_id
             WHERE d.project_context = 'literev' AND ars.scenario_id = :sid
         """), {"sid": scenario_id, "thr": eff_thr}).mappings().first()
-        top_articles = _conn.execute(text(f"""
-            SELECT d.title, d.year, d.journal, d.authors,
-                   COALESCE((d.pico_json->>'study_design'), d.study_design, 'N/A') AS design
-            FROM article_scenarios ars
-            JOIN literature_document d ON d.id = ars.document_id
-            WHERE d.project_context = 'literev' AND ars.scenario_id = :sid
-              AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
-              AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-            -- « Articles les plus pertinents » dans le PDF : trier par qualité donnait une
-            -- liste qui n'est pas celle du tri par pertinence de l'application.
-            ORDER BY ({screening_status_sql('d', 'ars')} = 'included') IS TRUE DESC,
-                     COALESCE(ars.rerank_score, ars.similarity_score, 0) DESC NULLS LAST,
-                     d.quality_score DESC NULLS LAST, d.year DESC NULLS LAST
-            LIMIT 100000
-        """), {"sid": scenario_id, "thr": eff_thr}).mappings().all()
+        top_articles = _conn.execute(text(pdf_articles_sql()),
+                                     {"sid": scenario_id, "thr": eff_thr}).mappings().all()
         # ── La MÊME distribution que l'écran ─────────────────────────────────
         # Celle-ci combinait les deux champs à la main, dans l'autre ordre, sans écarter
         # les marqueurs d'absence, et coupait à huit lignes : le PDF remis au partenaire

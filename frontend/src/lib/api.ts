@@ -2500,9 +2500,11 @@ export interface EvidenceBriefData {
   evidence_level_distribution: Array<{ level: string; level_en?: string; count: number }>;
 }
 
-export async function fetchEvidenceBrief(scenarioId: string): Promise<EvidenceBriefData> {
+/** The corpus portrait, from its cache when its fingerprint still holds. `refresh`
+ *  recounts it now: free SQL, a few seconds on the largest corpora. */
+export async function fetchEvidenceBrief(scenarioId: string, opts: { refresh?: boolean } = {}): Promise<EvidenceBriefData> {
   const base = scenarioBase(scenarioId);
-  const r = await safeFetch(`${base}/${scenarioId}/evidence-brief`);
+  const r = await safeFetch(`${base}/${scenarioId}/evidence-brief${opts.refresh ? "?refresh=true" : ""}`);
   if (!r.ok) throw new Error(httpMessage(r.status));
   return r.json();
 }

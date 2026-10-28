@@ -46,11 +46,12 @@ from .enrichment import pico_extractable_sql
 from .extraction import extraction_possible_sql
 from .knowledge_graph import concepts_annotatable_sql
 from . import relevance as _rel
-from .relevance import rerank_scorable_sql
+from .relevance import rerank_scorable_sql, semantic_scorable_sql
 from .variables import epi_has_value_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
-                             capabilities_for, normalise_kind, relevant_gate_sql)
+                             capabilities_for, has_fulltext_chunk_sql, normalise_kind,
+                             relevant_gate_sql)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The vocabulary of the contract
@@ -189,10 +190,14 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # décrit : le rescore complet oublie les passages enregistrés et renvoie au plongement
     # tout ce qui n'était pas vectorisé, ce qui n'est ni gratuit ni ce que demande une
     # ligne « scores manquants » (audit A3-04).
+    # `done` : ce que le scoring PEUT noter. Une notice sans assez de texte pour un chunk
+    # n'aura jamais de score, et la ligne ne pouvait pas être prête sur un vrai corpus
+    # (audit A3-15) ; `n` reste le fait, les articles notés.
     _coverage("scores", "ars.similarity_score IS NOT NULL", OF_CORPUS,
               "semantic_scoring", FREE,
               "Relevance scores", "Scores de pertinence",
-              "POST /scenarios/{id}/rerank?missing_only=true", "review"),
+              "POST /scenarios/{id}/rerank?missing_only=true", "review",
+              done=f"ars.similarity_score IS NOT NULL OR NOT ({semantic_scorable_sql('d')})"),
     # Le cross-encoder est de COHERE, et Cohere facture la requête et ses documents, par
     # lots d'une centaine d'articles : combler 9 772 scores manquants sur les quatre revues
     # des partenaires, c'est une centaine d'appels facturés, pas rien. L'annoncer gratuit
@@ -217,10 +222,15 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "POST /scenarios/{id}/rerank?missing_only=true", "review",
               done=f"ars.rerank_score IS NOT NULL OR NOT ({rerank_scorable_sql('d')})",
               off=lambda: not _rel.CROSS_ENCODER_ENABLED),
-    _coverage("fulltext", "d.has_fulltext IS TRUE", OF_RELEVANT,
+    # Le texte DÉTENU (un morceau de texte intégral en base), et non le drapeau d'un lien
+    # Unpaywall ; et le travail, c'est l'essai : un article que l'étape a déjà cherché
+    # (`fulltext_checked_at`, WP-10) sans trouver de texte en accès ouvert ne le trouvera
+    # pas en le redemandant demain (audit A3-16).
+    _coverage("fulltext", has_fulltext_chunk_sql("d"), OF_RELEVANT,
               "fulltext", FREE,
               "Full texts", "Textes intégraux",
-              "POST /fulltext/fetch", "enrichment"),
+              "POST /fulltext/fetch", "enrichment",
+              done=f"{has_fulltext_chunk_sql('d')} OR d.fulltext_checked_at IS NOT NULL"),
     # Les trois passes payantes qui LISENT un article. Chacune a sa règle pour « il n'y a
     # rien à lire » et son plafond d'essais, et chacune les écrit là où vit son worker : le
     # panneau les LIT (`done`) au lieu d'en tenir une quatrième copie. Sans cela il réclamait
@@ -451,12 +461,12 @@ def scenario_outputs(scenario_id: str, lang: str = "en",
                 else:
                     settings = got
 
-    # `corpus_moved_at` est la seule de ces dates qui bouge quand une passe de scoring
-    # écrit un score : ni le lien, ni la décision, ni le seuil ne changent alors, et un
-    # résultat payé construit avant serait annoncé « à jour ».
-    touched = max([t for t in (_naive(counts.get("last_arrival")),
-                               _naive(counts.get("last_decision")),
-                               _naive(settings.get("corpus_moved_at")),
+    # Ce qui périme un artefact : le sous-ensemble pertinent a BOUGÉ (`corpus_moved_at`,
+    # posé par chacun des chemins qui déplacent la porte, une décision qui change un
+    # article de côté comprise) ou le seuil a été réglé. Le dernier lien arrivé et la
+    # dernière décision en faisaient partie : un article hors de la porte, ou une décision
+    # réenregistrée telle quelle, datait « périmé » chaque résultat payé (audit A3-18).
+    touched = max([t for t in (_naive(settings.get("corpus_moved_at")),
                                _naive(settings.get("similarity_threshold_set_at"))) if t],
                   default=None)
     rows = []
