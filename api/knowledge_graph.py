@@ -14,8 +14,8 @@ from typing import Any
 from fastapi import Depends, Query
 from sqlalchemy import text
 
-from .core import (_is_openai_quota_error, _openai_in_cooldown, _trip_openai_cooldown, app, engine, logger,
-                   require_api_key, require_api_key_if_refresh)
+from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, logger, require_api_key,
+                   require_api_key_if_refresh)
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_tail_sql, screening_status_sql)
 from .clustering import _load_viz_cache, _save_viz_cache
@@ -1138,9 +1138,8 @@ def _concepts_ask(client, batch: list[dict], watch: ProviderWatch, split: bool =
         return {}, ids
     except Exception as e:                                       # noqa: BLE001 - one batch never stops the pass
         if is_transient_llm_error(e):
-            if _is_openai_quota_error(e):
-                _trip_openai_cooldown()
             watch.failure(e)
+            _pause_after_llm_error(e)
             logger.warning(f"concept extraction batch: {e} (transient: no attempt charged)")
             return {}, []
         watch.success()
@@ -1172,7 +1171,7 @@ def _extract_concepts_for_scenario(scenario_id: str, max_articles: int | None = 
         todo = todo[:_cap]
     if not todo:
         return 0
-    watch = ProviderWatch(cooldown=_openai_in_cooldown)
+    watch = ProviderWatch(cooldown=_openai_pause_reason)
     if watch.preflight("concepts"):
         _concept_pass_state[scenario_id] = {"status": "paused", "reason": watch.reason, "annotated": 0,
                                             "charged": 0, "pending": len(todo)}
@@ -1313,7 +1312,7 @@ def annotate_user_scenario_concepts(scenario_id: str, retry_given_up: bool = Fal
     if not os.getenv("OPENAI_API_KEY"):
         out: dict[str, Any] = {"status": "no_llm"}
     else:
-        probe = ProviderWatch(cooldown=_openai_in_cooldown)
+        probe = ProviderWatch(cooldown=_openai_pause_reason)
         if probe.preflight("concepts"):
             out = {"status": "paused", "reason": probe.reason}
         else:

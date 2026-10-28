@@ -51,6 +51,27 @@ def db_conn():
     conn.close()
 
 
+@pytest.fixture(autouse=True)
+def _no_openai_pause_carried_over():
+    """Each test starts with no OpenAI pause, and leaves none behind.
+
+    The pause is process-wide (`api.core`): a refused key or a blocked call met by one test
+    paused every paid pass of the tests after it for a minute, which production must do and a
+    test must not inherit. Cleared in place: other modules hold the same one-element list."""
+    try:
+        from api import core
+    except Exception:                                         # pragma: no cover - no fastapi
+        yield
+        return
+
+    def _clear():
+        core._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+        core._OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+    _clear()
+    yield
+    _clear()
+
+
 def ensure_document_columns(cur) -> bool:
     """Give a suite-bootstrapped database the document/link columns production has.
 

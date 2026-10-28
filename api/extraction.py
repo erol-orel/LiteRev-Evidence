@@ -43,8 +43,8 @@ from sqlalchemy import text
 from .codebook import (annotate, asked_variable_keys, asked_variables_prompt, get_codebook,
                        get_index, normalise, sheet_key, vocabulary_prompt)
 from .diseases import disease_key
-from .core import (_env_int, _is_openai_quota_error, _openai_in_cooldown, _trip_openai_cooldown, app,
-                   engine, logger, require_api_key)
+from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
+                   require_api_key)
 from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
 from .digest import _rows
@@ -861,7 +861,7 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
     # a timeout or a 5xx used to count as one of the article's three attempts, so one bad
     # night gave up the whole queue; now they cost nothing, and when the provider looks down
     # the job stops instead of failing through every article left.
-    watch = ProviderWatch(cooldown=_openai_in_cooldown)
+    watch = ProviderWatch(cooldown=_openai_pause_reason)
 
     def _work(row: dict) -> str:
         if watch.stopped():
@@ -886,9 +886,8 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
             return "done"
         except Exception as e:                               # noqa: BLE001 - one article never stops the run
             if is_transient_llm_error(e):
-                if _is_openai_quota_error(e):
-                    _trip_openai_cooldown()
                 watch.failure(e)
+                _pause_after_llm_error(e)
                 logger.warning(f"extraction article {row.get('id')}: {e} (transient: no attempt charged)")
                 return "transient"
             watch.success()                                  # the provider answered; the article failed
@@ -955,7 +954,7 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
     circuit breaker): `paused`, with the reason."""
     if not os.getenv("OPENAI_API_KEY"):
         return {"status": "no_llm"}
-    probe = ProviderWatch(cooldown=_openai_in_cooldown)
+    probe = ProviderWatch(cooldown=_openai_pause_reason)
     if probe.preflight("extraction"):
         return {"status": "paused", "reason": probe.reason}
     with _jobs_lock:
@@ -982,8 +981,9 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
 
 def reset_given_up(scenario_id: str) -> int:
     """Give back their attempts to the scenario's relevant articles that failed three times
-    and that a run would still read (`_given_up`): never read, or read from the abstract and
-    not yet from the full text that arrived since. Returns how many."""
+    and that a run would still read (`_given_up`): never read, or holding an extraction a run
+    would read again (the full text arrived since, a newer extraction version, a text cut under
+    a smaller limit). Returns how many."""
     ids = [int(r["id"]) for r in _relevant_rows(scenario_id) if _given_up(r)]
     if not ids:
         return 0
@@ -1012,8 +1012,10 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
         # text arrived, or their text was cut under a smaller limit than today's.
         "n_to_reread": sum(1 for r in pending if isinstance(r.get("extraction_json"), dict)),
         "n_observations": sum(len(r["extraction_json"].get("observations") or []) for r in done),
-        # Left alone after `_MAX_ATTEMPTS` failures, split between the never read and the
-        # read from the abstract whose re-read from the full text failed (audit A5-07).
+        # Left alone after `_MAX_ATTEMPTS` failures, split between the never read and those
+        # holding an earlier extraction (kept) whose re-read failed: from the full text that
+        # arrived since, under a newer extraction version, or from a text cut under a smaller
+        # limit than today's (audit A5-07).
         "n_given_up": sum(1 for r in rows if _given_up(r)),
         "n_given_up_unread": sum(1 for r in rows if _given_up(r)
                                  and not isinstance(r.get("extraction_json"), dict)),

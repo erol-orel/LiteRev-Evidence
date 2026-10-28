@@ -13,7 +13,8 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
-from .core import _is_openai_quota_error, app, engine, logger, require_api_key
+from .core import app, engine, logger, require_api_key
+from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
 
 # ── Embedding résilient (anti « lot empoisonné ») ────────────────────────────
@@ -99,10 +100,29 @@ def _embed_one_call(client, batch: list) -> None:
             )
 
 
+class EmbeddingStopped(Exception):
+    """Une passe d'embedding arrêtée par un refus qui ne dit rien de ses morceaux : quota,
+    panne, configuration (clé, droits, modèle), appel refusé ici (interrupteur, budget du
+    jour). Rien n'est compté aux morceaux. Porte la cause et ce qui avait été fait avant :
+    `embedded` morceaux écrits, `failed` morceaux refusés pour eux-mêmes, à compter."""
+
+    def __init__(self, cause: BaseException, embedded: int, failed: list):
+        super().__init__(str(cause))
+        self.cause = cause
+        self.embedded = embedded
+        self.failed = failed
+
+
 def _embed_chunks_resilient(client, rows: list, batch_size: int = 100) -> tuple[int, list]:
-    """Embède rows=[{id, content}] par lots ; si un lot échoue HORS quota, ré-essaie
-    chunk par chunk pour ne pas bloquer les chunks sains. Renvoie (nb_embeddés,
-    [ids_en_échec]). Propage l'erreur de quota pour que l'appelant déclenche le cooldown."""
+    """Embède rows=[{id, content}] par lots ; un lot refusé POUR SON CONTENU (un 400 : un
+    morceau illisible) est repris morceau par morceau, pour ne pas bloquer les sains. Renvoie
+    (nb_embeddés, [ids_en_échec]) ; les ids en échec sont à compter (`embedding_attempts`).
+
+    Un refus qui ne dit rien des morceaux (`is_transient_llm_error` : quota, panne,
+    configuration, appel refusé ici) lève `EmbeddingStopped` sans rien compter : il était
+    repris morceau par morceau, cent et un appels pour cent morceaux, tous refusés de même et
+    tous comptés, si bien que trois redémarrages pendant une panne sortaient de la file pour
+    toujours chaque morceau en attente."""
     embedded, failed = 0, []
     for i in range(0, len(rows), batch_size):
         batch = rows[i:i + batch_size]
@@ -110,15 +130,15 @@ def _embed_chunks_resilient(client, rows: list, batch_size: int = 100) -> tuple[
             _embed_one_call(client, batch)
             embedded += len(batch)
         except Exception as e:
-            if _is_openai_quota_error(e):
-                raise
+            if is_transient_llm_error(e):
+                raise EmbeddingStopped(e, embedded, failed) from e
             for r in batch:  # lot empoisonné → on isole le fautif
                 try:
                     _embed_one_call(client, [r])
                     embedded += 1
                 except Exception as e2:
-                    if _is_openai_quota_error(e2):
-                        raise
+                    if is_transient_llm_error(e2):
+                        raise EmbeddingStopped(e2, embedded, failed) from e2
                     failed.append(r["id"])
                     logger.warning(f"embed chunk {r['id']} échec définitif: {e2}")
     return embedded, failed

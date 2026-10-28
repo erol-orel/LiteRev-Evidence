@@ -14,7 +14,7 @@ from fastapi import Depends, Query
 from sqlalchemy import text, bindparam
 
 from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, _norm_lang,
-                   _openai_in_cooldown, _trip_openai_cooldown, app, engine, logger, redact_keys,
+                   _openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
                    require_api_key)
 from .documents import (
     _llm_lang_directive,
@@ -3833,15 +3833,20 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         try:
             openai_key = os.getenv("OPENAI_API_KEY")
             if openai_key:
-                from llm_usage import MeteredOpenAI as _OAI_emb
-                from .documents import _embed_chunks_resilient as _embed_resilient
-                _emb_client = _OAI_emb(api_key=openai_key, purpose="pipeline_embed")
+                from llm_usage import MeteredOpenAI as _OAI_emb, ProviderWatch as _EmbWatch
+                from .documents import EmbeddingStopped, _embed_chunks_resilient as _embed_resilient
+                # Un délai, comme les autres clients du pipeline : sans lui (600 s et deux
+                # reprises par défaut), une API pendue gelait l'étape.
+                _emb_client = _OAI_emb(api_key=openai_key, timeout=90.0, purpose="pipeline_embed")
                 # Les morceaux à vectoriser, lus PAR PAGE et non tous en mémoire (un corpus de
                 # 250 000 articles en met des centaines de milliers), par le rédacteur du
-                # worker de fond (`_embed_chunks_resilient`) : un lot refusé est repris
-                # morceau par morceau au lieu d'être perdu entier, et un morceau refusé trois
-                # fois sort de la file (`embedding_attempts`) au lieu d'être repayé à chaque
-                # passage (audit A1-14). Un quota épuisé arrête l'étape, qui le dit.
+                # worker de fond (`_embed_chunks_resilient`) : un lot refusé pour son contenu
+                # est repris morceau par morceau au lieu d'être perdu entier, et un morceau
+                # refusé trois fois sort de la file (`embedding_attempts`) au lieu d'être
+                # repayé à chaque passage (audit A1-14). Un refus qui ne dit rien des morceaux
+                # (quota, panne, configuration, appel refusé ici) ne leur est pas compté : la
+                # page reste pour le passage suivant, et l'étape s'arrête en disant pourquoi
+                # au premier refus de configuration, ou après plusieurs pannes d'affilée.
                 _EMB_TODO = ("c.embedding IS NULL AND c.chunk_type IN ('title_abstract', 'fulltext_section')"
                              " AND LENGTH(c.content) > 20 AND COALESCE(c.embedding_attempts, 0) < 3")
                 _EMB_PAGE = 500
@@ -3857,11 +3862,11 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 _emb_docs_done: set = set()
                 _emb_errors = 0
                 _emb_after = 0
-                _emb_stopped = None
-                while True:
-                    if _openai_in_cooldown():
-                        _emb_stopped = "pause OpenAI en cours"
-                        break
+                # La pause commune (`_openai_pause_reason`) est lue avant chaque page ; une
+                # étape qui ne peut faire aucun appel (interrupteur, budget) n'en tente aucun.
+                _emb_watch = _EmbWatch(cooldown=_openai_pause_reason)
+                _emb_watch.preflight("pipeline_embed")
+                while not _emb_watch.stopped():
                     with engine.connect() as _conn_emb:
                         _page = _conn_emb.execute(text(f"""
                             SELECT c.id, c.document_id, c.content
@@ -3876,15 +3881,20 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                     _emb_after = int(_page[-1]["id"])
                     try:
                         _n_ok, _failed_ids = _embed_resilient(_emb_client, [dict(r) for r in _page])
-                    except Exception as _emb_e:              # noqa: BLE001 - le quota, propagé par le rédacteur
-                        _trip_openai_cooldown()
-                        _emb_stopped = redact_keys(_emb_e)[:200]
-                        logger.warning(f"Embed {scenario_id}: étape arrêtée ({_emb_e})")
-                        break
+                        _emb_watch.success()
+                    except EmbeddingStopped as _stop:
+                        _emb_watch.failure(_stop.cause)
+                        _pause_after_llm_error(_stop.cause)
+                        _n_ok, _failed_ids = _stop.embedded, _stop.failed
+                        logger.warning(f"Embed {scenario_id}: page refusée, rien n'est compté aux morceaux"
+                                       f" ({redact_keys(_stop.cause)[:200]})")
                     _emb_done += _n_ok
                     _emb_errors += len(_failed_ids)
                     _failed_set = set(_failed_ids)
-                    _emb_docs_done.update(r["document_id"] for r in _page if r["id"] not in _failed_set)
+                    # Le rédacteur traite la page dans l'ordre : ce qu'il a écrit ou refusé en
+                    # est le début, le reste n'a pas été tenté.
+                    _handled = _page[:_n_ok + len(_failed_ids)]
+                    _emb_docs_done.update(r["document_id"] for r in _handled if r["id"] not in _failed_set)
                     if _failed_ids:
                         with engine.begin() as _conn_upd:
                             _conn_upd.execute(text(
@@ -3897,7 +3907,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 update_step("embed", "done",
                             docs_embedded=len(_emb_docs_done), docs_total=_emb_docs_total,
                             chunks_embedded=_emb_done, chunks_total=_emb_total,
-                            errors=_emb_errors, stopped=_emb_stopped)
+                            errors=_emb_errors, stopped=_emb_watch.reason)
             else:
                 update_step("embed", "skipped", reason="Clé OpenAI non configurée")
         except Exception as _emb_ex:
@@ -4052,7 +4062,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                         ORDER BY ld.id
                     """), {"sid": scenario_id}).mappings().fetchall()
 
-                _pico_watch = _PicoWatch(cooldown=_openai_in_cooldown)
+                _pico_watch = _PicoWatch(cooldown=_openai_pause_reason)
                 _pc = run_pico_rows(pico_rows, _client, lang_directive=_pico_lang, label="Pipeline PICO",
                                     watch=_pico_watch,
                                     progress=lambda d, t: update_step("pico", "running", done=d, total=t))
@@ -4128,11 +4138,16 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                         ORDER BY ld.id
                     """), {"sid": scenario_id}).mappings().fetchall()
 
-                _meta_watch = _MetaWatch(cooldown=_openai_in_cooldown)
+                _meta_watch = _MetaWatch(cooldown=_openai_pause_reason)
                 meta_extracted = 0
                 meta_errors = 0
                 meta_skipped = 0
-                for row in meta_rows:
+                for _k, row in enumerate(meta_rows):
+                    if _meta_watch.stopped():
+                        # Le reste est sauté d'un coup : il dormait 50 ms par article sans
+                        # rien demander, des heures sur un grand corpus.
+                        meta_skipped += len(meta_rows) - _k
+                        break
                     _mo = metadata_one(row, _client2, system_prompt_meta, label="Pipeline metadata",
                                        watch=_meta_watch)
                     if _mo == "done":

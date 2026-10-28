@@ -115,6 +115,7 @@ def seeded(db_conn):
             "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL DEFAULT 'pubmed',"
             "abstract text, year int, is_duplicate boolean DEFAULT false, screening_status text,"
             "doi text, has_fulltext boolean, pico_json jsonb, pico_attempts int DEFAULT 0,"
+            "pico_fulltext_attempted boolean DEFAULT false,"
             "metadata_json jsonb, metadata_attempts int DEFAULT 0, journal text,"
             "created_at timestamptz DEFAULT now(),"
             "project_context text DEFAULT 'literev')")

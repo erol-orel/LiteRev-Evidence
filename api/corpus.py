@@ -12,8 +12,8 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text, bindparam
 
-from .core import _openai_in_cooldown, _trip_openai_cooldown, app, engine, require_api_key
-from .documents import _embed_chunks_resilient
+from .core import _openai_in_cooldown, _pause_after_llm_error, app, engine, require_api_key
+from .documents import EmbeddingStopped, _embed_chunks_resilient
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -512,9 +512,9 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     embedded, failed, error = 0, [], None
     try:
         embedded, failed = _embed_chunks_resilient(client, list(rows))
-    except Exception as e:                        # quota → cooldown, on ne réessaie pas ici
-        _trip_openai_cooldown()
-        error = str(e)
+    except EmbeddingStopped as stop:              # quota, panne, configuration : rien n'est compté
+        _pause_after_llm_error(stop.cause)
+        embedded, failed, error = stop.embedded, stop.failed, str(stop.cause)
     if failed:
         with engine.begin() as cu:
             cu.execute(

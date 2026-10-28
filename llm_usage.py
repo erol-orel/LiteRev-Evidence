@@ -433,7 +433,8 @@ class ProviderWatch:
     `failure` records a transient failure (never charged to the item); `success` any answer.
     The job stops (`stopped()` true, `reason` says why) at the first refused call, since every
     next one would be refused the same way, after `limit` transient failures in a row, or while
-    `cooldown()` is true (the quota circuit breaker, which lives with the application)."""
+    `cooldown()` is true (the circuit breaker, which lives with the application). A probe that
+    returns a string gives the reason; a bare True reads as the quota breaker."""
 
     def __init__(self, limit: int = TRANSIENT_STREAK_LIMIT, cooldown=None):
         self.limit = max(1, int(limit))
@@ -475,8 +476,9 @@ class ProviderWatch:
         with self._lock:
             if self.reason is None and self._cooldown is not None:
                 try:
-                    if self._cooldown():
-                        self.reason = "the quota circuit breaker is open"
+                    paused = self._cooldown()
+                    if paused:
+                        self.reason = paused if isinstance(paused, str) else "the quota circuit breaker is open"
                 except Exception:                      # a broken probe must not stop a job
                     pass
             return self.reason is not None

@@ -528,6 +528,10 @@ except (TypeError, ValueError):
 # pause courte au lieu de marteler. (Le vrai correctif reste : recharger le
 # crédit OpenAI ; ceci rend juste la panne propre et non bloquante.)
 _OPENAI_QUOTA_COOLDOWN_UNTIL = [0.0]
+#: Ce qui a posé la pause en cours, avec l'échéance qu'elle a posée : (échéance, raison),
+#: la raison None pour le quota épuisé, le cas historique. Une échéance écrite sans elle
+#: (un test, une passe qui pose la sienne) se lit comme le quota.
+_OPENAI_COOLDOWN_REASON: list = [(0.0, None)]
 
 
 def _is_openai_quota_error(exc: object) -> bool:
@@ -539,8 +543,9 @@ def _openai_in_cooldown() -> bool:
     return time.time() < _OPENAI_QUOTA_COOLDOWN_UNTIL[0]
 
 
-#: La pause courte après un refus qui n'est pas un quota (panne, délai, configuration) : les
-#: appels déjà soumis la lisent au lieu d'essuyer le même refus les uns après les autres.
+#: La pause courte après un refus qui n'est pas un quota mais se répéterait à chaque appel
+#: (la configuration, un appel refusé ici, `_pause_after_llm_error`) : les appels déjà
+#: soumis la lisent au lieu d'essuyer le même refus les uns après les autres.
 OPENAI_SHORT_COOLDOWN_S = 60
 
 
@@ -552,6 +557,7 @@ def _trip_openai_cooldown(seconds: int = 300, reason: str | None = None) -> None
     if until <= _OPENAI_QUOTA_COOLDOWN_UNTIL[0]:
         return
     _OPENAI_QUOTA_COOLDOWN_UNTIL[0] = until
+    _OPENAI_COOLDOWN_REASON[0] = (until, reason)
     if reason:
         logger.warning(f"OpenAI : {reason} → pause des appels OpenAI d'arrière-plan pendant {seconds}s.")
     else:
@@ -559,6 +565,38 @@ def _trip_openai_cooldown(seconds: int = 300, reason: str | None = None) -> None
             f"OpenAI quota épuisé (insufficient_quota) → pause des appels OpenAI "
             f"d'arrière-plan pendant {seconds}s. Rechargez le crédit OpenAI."
         )
+
+
+def _openai_pause_reason() -> str | None:
+    """Pourquoi les appels OpenAI d'arrière-plan sont en pause, ou None s'ils ne le sont pas.
+    La sonde des `ProviderWatch` : un job arrêté par la pause dit laquelle, et une clé refusée
+    ne se lit plus « quota épuisé »."""
+    if not _openai_in_cooldown():
+        return None
+    until, why = _OPENAI_COOLDOWN_REASON[0]
+    return why if (why and until == _OPENAI_QUOTA_COOLDOWN_UNTIL[0]) else "the quota circuit breaker is open"
+
+
+def _pause_after_llm_error(exc: BaseException) -> None:
+    """La pause qu'un appel refusé pose sur les appels OpenAI d'arrière-plan de ce processus.
+
+    Longue pour un quota épuisé ; courte (`OPENAI_SHORT_COOLDOWN_S`) pour un refus que CHAQUE
+    appel suivant essuierait de même : la configuration (clé, droits, modèle) ou un appel
+    refusé ici (l'interrupteur, le budget du jour). Aucune pour un appel resté sans réponse
+    (délai, connexion, 5xx, 429 de débit) : la pause est commune à toutes les passes payantes
+    du processus, et un seul délai dépassé les arrêtait toutes. Ces échecs-là, c'est le
+    `ProviderWatch` de chaque job qui les compte, et qui s'arrête après plusieurs d'affilée.
+
+    La raison est écrite comme celle du `ProviderWatch`, puisque c'est elle que liront les
+    autres jobs arrêtés par la pause."""
+    from llm_usage import LLMCallBlocked, is_configuration_llm_error
+    if _is_openai_quota_error(exc):
+        _trip_openai_cooldown()
+    elif isinstance(exc, LLMCallBlocked):
+        _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S, reason=f"calls refused: {str(exc)[:200]}")
+    elif is_configuration_llm_error(exc):
+        _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S,
+                              reason=f"calls refused by the provider (configuration): {str(exc)[:200]}")
 
 
 def _job_is_active(job: dict | None, stale_after: float = 180.0) -> bool:

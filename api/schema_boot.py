@@ -15,13 +15,13 @@ import llm_usage as _llm_usage
 
 from .core import (
     _openai_in_cooldown,
-    _trip_openai_cooldown,
+    _pause_after_llm_error,
     app,
     engine,
     install_log_redaction,
     logger,
 )
-from .documents import _embed_chunks_resilient
+from .documents import EmbeddingStopped, _embed_chunks_resilient
 from llm_usage import model_for as _model
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -476,29 +476,23 @@ def background_pico_sql() -> str:
     (seuil abaissé, inclusion à la main) entre au cycle suivant ; un lot explicite
     (POST /pico/extract, portée « all ») reste possible pour tout le corpus.
 
-    On extrait le PICO des articles sans PICO, PUIS on ré-extrait ceux dont le PICO venait
-    du résumé alors que le texte intégral est désormais disponible (pico_source !=
-    'fulltext'). Les articles jamais traités passent en premier. Pur : aucune connexion."""
+    Les articles pris sont ceux de LA règle (`enrichment.pico_todo_sql`), celle du lot, de
+    l'étape du pipeline et du panneau : sans PICO, d'un PICO faible, ou d'un PICO lu dans le
+    résumé alors que le texte intégral est disponible depuis. Le worker en avait une autre,
+    et le panneau annonçait un « à faire » qui n'était pas ce qu'il prenait (audit A1-08).
+    Les articles jamais traités passent en premier. Pur : aucune connexion."""
     from .scenario_store import scenario_scope_sql   # lazy: une seule définition de la porte
-    from .enrichment import pico_extractable_sql     # lazy: une seule définition du lisible
+    from .enrichment import pico_todo_sql            # lazy: une seule définition de l'« à faire »
     gate = scenario_scope_sql("relevant", doc="literature_document", link="ars", sid="ars.scenario_id")
     return f"""
         SELECT id, title, abstract, has_fulltext
         FROM literature_document
         WHERE project_context = 'literev'
-          AND {pico_extractable_sql('literature_document')}
+          AND {pico_todo_sql('literature_document')}
           AND EXISTS (
               SELECT 1 FROM article_scenarios ars
               WHERE ars.document_id = literature_document.id
                 AND {gate}
-          )
-          AND (
-            pico_json IS NULL
-            OR (
-                has_fulltext IS TRUE
-                AND (pico_json->>'pico_source') IS DISTINCT FROM 'fulltext'
-                AND pico_fulltext_attempted IS NOT TRUE  -- une seule tentative
-            )
           )
         ORDER BY (pico_json IS NULL) DESC, id
         LIMIT :lim
@@ -811,9 +805,11 @@ def startup_event() -> None:
                 if _chunks and not _openai_in_cooldown():
                     try:
                         _emb_done, _failed = _embed_chunks_resilient(_client, list(_chunks))
-                    except Exception:               # quota propagé → pause + réessai après cooldown
-                        _trip_openai_cooldown()
-                        _emb_done, _failed = 0, []
+                    except EmbeddingStopped as _stop:
+                        # Quota, panne, configuration : rien n'est compté aux morceaux ; la
+                        # pause est celle de la règle commune, et le cycle suivant réessaie.
+                        _pause_after_llm_error(_stop.cause)
+                        _emb_done, _failed = _stop.embedded, _stop.failed
                     if _failed:
                         # Chunks refusés par l'API (hors quota) : incrémenter le compteur
                         # pour les sortir de la file après 3 essais (sinon « en attente »

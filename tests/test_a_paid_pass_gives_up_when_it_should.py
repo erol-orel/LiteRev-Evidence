@@ -77,6 +77,7 @@ def _raising(exc):
 
 def _cooldown_off(monkeypatch):
     monkeypatch.setattr(C, "_OPENAI_QUOTA_COOLDOWN_UNTIL", [0.0])
+    monkeypatch.setattr(C, "_OPENAI_COOLDOWN_REASON", [(0.0, None)])
 
 
 # ── A5-01: a configuration failure is uncharged, and stops the job at once ───
@@ -102,9 +103,56 @@ def test_a_short_cooldown_never_shortens_a_longer_one(monkeypatch):
     _cooldown_off(monkeypatch)
     C._trip_openai_cooldown(300)
     long_until = C._OPENAI_QUOTA_COOLDOWN_UNTIL[0]
-    C._trip_openai_cooldown(C.OPENAI_SHORT_COOLDOWN_S, reason="a timeout")
+    C._trip_openai_cooldown(C.OPENAI_SHORT_COOLDOWN_S, reason="a refused key")
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] == long_until
     assert C._openai_in_cooldown()
+    assert C._openai_pause_reason() == "the quota circuit breaker is open", "the pause in force says why"
+
+
+# ── A4-03: which refusal pauses every paid pass of the process, and which does not ──
+
+def test_only_a_refusal_every_next_call_would_meet_pauses_the_process(monkeypatch):
+    """The pause is shared by every paid pass of the process, and a watch that reads it stops
+    for good: one timeout used to halt the PICO, the metadata, the findings, the extraction
+    and the concepts at once (review of WP-07)."""
+    for outage in (APITimeoutError("Request timed out"), _Http(503), _Http(429, "Rate limit reached"),
+                   TimeoutError("timed out")):
+        _cooldown_off(monkeypatch)
+        C._pause_after_llm_error(outage)
+        assert not C._openai_in_cooldown(), outage
+        assert C._openai_pause_reason() is None
+    _cooldown_off(monkeypatch)
+    before = time.time()
+    C._pause_after_llm_error(_Http(401, "Error code: 401 - invalid api key"))
+    assert C._openai_in_cooldown()
+    assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] <= before + C.OPENAI_SHORT_COOLDOWN_S + 5
+    assert "configuration" in C._openai_pause_reason()
+    _cooldown_off(monkeypatch)
+    C._pause_after_llm_error(llm_usage.LLMCallBlocked("daily LLM budget reached"))
+    assert C._openai_in_cooldown() and "budget" in C._openai_pause_reason()
+    _cooldown_off(monkeypatch)
+    C._pause_after_llm_error(_Http(429, "insufficient_quota: You exceeded your current quota"))
+    assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] > time.time() + C.OPENAI_SHORT_COOLDOWN_S
+    assert C._openai_pause_reason() == "the quota circuit breaker is open"
+
+
+def test_a_watch_stopped_by_the_pause_says_which_pause(monkeypatch):
+    _cooldown_off(monkeypatch)
+    C._pause_after_llm_error(AuthenticationError("Incorrect API key provided"))
+    watch = llm_usage.ProviderWatch(cooldown=C._openai_pause_reason)
+    assert watch.stopped() and "configuration" in watch.reason, "a refused key does not read as a quota"
+    assert llm_usage.ProviderWatch(cooldown=lambda: True).stopped()
+    # A deadline written without its reason (a test, a pass that sets its own) reads as the quota.
+    _cooldown_off(monkeypatch)
+    C._pause_after_llm_error(_Http(401))
+    C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = time.time() + 120
+    assert C._openai_pause_reason() == "the quota circuit breaker is open"
+    for mod in (E, X, KG):
+        src = inspect.getsource(mod)
+        assert "cooldown=_openai_in_cooldown" not in src and "cooldown=_openai_pause_reason" in src, mod
+        assert "_pause_after_llm_error(e)" in src, mod
+    pipeline = inspect.getsource(P._run_user_scenario_full_pipeline)
+    assert pipeline.count("cooldown=_openai_pause_reason") == 3, "embed, PICO and metadata steps"
 
 
 # ── The database fixture: one relevant scenario, four articles ───────────────
@@ -275,6 +323,21 @@ def test_the_panel_splits_the_given_up_and_the_reset_gives_them_back(seeded):
     assert X.extraction_status(SID)["n_given_up"] == 0
 
 
+def test_the_reread_count_is_worded_for_every_reason_a_run_reads_again():
+    """`n_given_up_reread` counts every given-up article holding an extraction: a full text
+    arrived since, but also a newer extraction version or a text cut under a smaller limit.
+    The panel said all of them were extracted from their abstract (review of WP-07)."""
+    import pathlib
+    locales = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "src" / "i18n" / "locales"
+    for lang, words in (("en", ("abstract", "full text")), ("fr", ("résumé", "texte intégral"))):
+        line = next(ln for ln in (locales / f"{lang}.ts").read_text(encoding="utf-8").splitlines()
+                    if "givenUpReread:" in ln)
+        assert "{n}" in line and not any(w in line for w in words), line
+    reread = {"abstract": ABSTRACT, "has_fulltext_chunk": False, "extraction_attempts": X._MAX_ATTEMPTS,
+              "extraction_json": {"v": X.EXTRACTION_VERSION - 1, "source": "fulltext"}}
+    assert X._given_up(reread), "an older version, re-read and failed: counted as a re-read"
+
+
 # ── A5-08: the digest's "nothing to read" is the extraction's own rule ────────
 
 def test_the_digest_reads_nothing_to_read_from_the_extractions_rule(seeded):
@@ -374,6 +437,46 @@ def test_the_pico_rule_is_written_once_and_the_panel_counts_what_the_batch_takes
     assert "pico_one(" in worker and "claim_pico_rows(" in worker and "release_pico_rows(" in worker
     assert "_openai_in_cooldown()" in inspect.getsource(E.pico_one), "the pause is read before every call"
     assert "run_pico_rows(" in batch and "ProviderWatch(" in batch
+    # The worker's selection is the same rule (A1-08): it had its own, which re-read a PICO
+    # once the full text arrived but never a weak one, while the batch did the reverse.
+    assert E.pico_todo_sql("literature_document") in SB.background_pico_sql()
+    rule = E.pico_todo_sql("ld")
+    assert "pico_confidence" in rule and "pico_fulltext_attempted IS NOT TRUE" in rule
+    assert rule.startswith("COALESCE(") and rule.endswith(", FALSE)"), "true or false, never NULL"
+
+
+def test_the_worker_the_batch_and_the_panel_take_the_same_articles(seeded):
+    from sqlalchemy import text
+    with seeded.cursor() as cur:
+        # 9801: a weak PICO. 9802: a confident PICO read from the abstract, whose full text has
+        # arrived since. 9804: attempts spent.
+        cur.execute("UPDATE literature_document SET pico_attempts = 1, pico_json ="
+                    " '{\"pico_confidence\": 0.3, \"pico_source\": \"abstract\"}' WHERE id = 9801")
+        cur.execute("UPDATE literature_document SET pico_attempts = 1, has_fulltext = TRUE, pico_json ="
+                    " '{\"pico_confidence\": 0.9, \"pico_source\": \"abstract\"}' WHERE id = 9802")
+        cur.execute("UPDATE literature_document SET pico_attempts = 3 WHERE id = 9804")
+
+    def _state():
+        with main.engine.connect() as c:
+            counts = c.execute(text(E._scope_counts_sql()), {"sid": SID}).mappings().first()
+            worker = {r["id"] for r in c.execute(text(SB.background_pico_sql()), {"lim": 1_000_000}).mappings()
+                      if r["id"] in IDS}
+            batch = {r[0] for r in c.execute(text(f"""
+                SELECT ld.id FROM literature_document ld
+                JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+                WHERE ld.project_context = 'literev' AND {E.pico_todo_sql('ld')}"""), {"sid": SID})}
+        return counts, worker, batch
+    counts, worker, batch = _state()
+    assert worker == batch == {9801, 9802}
+    assert counts["relevant_pico_todo"] == 2 and counts["relevant_pico_done"] == 0
+    # Read again from the full text: done for all of them, and no longer to do.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET pico_attempts = 2, pico_fulltext_attempted = TRUE, pico_json ="
+                    " '{\"pico_confidence\": 0.9, \"pico_source\": \"fulltext\"}' WHERE id = 9802")
+    counts, worker, batch = _state()
+    assert worker == batch == {9801}
+    assert counts["relevant_pico_todo"] == 1 and counts["relevant_pico_done"] == 1
+    assert counts["relevant_pico_done"] + counts["relevant_pico_todo"] <= counts["relevant_total"]
 
 
 def test_the_batch_takes_exactly_the_panels_todo(seeded, monkeypatch):
@@ -404,22 +507,33 @@ def test_a_claimed_article_is_left_to_whoever_holds_it():
     E.release_pico_rows(rows)
 
 
-def test_pico_one_pauses_shortly_on_a_refusal_that_is_not_a_quota_and_charges_nothing(seeded, monkeypatch):
+def test_pico_one_charges_no_outage_and_pauses_shortly_on_a_refused_key(seeded, monkeypatch):
     _cooldown_off(monkeypatch)
     row = {"id": 9801, "title": "t", "abstract": ABSTRACT, "has_fulltext": False}
 
-    def _timeout(*a, **k):
-        raise APITimeoutError("Request timed out")
-    monkeypatch.setattr(E, "extract_pico", _timeout)
+    def _raise(exc):
+        def extract(*a, **k):
+            raise exc
+        return extract
+    # One timeout: nobody's attempt, and no pause: the next article is asked.
+    monkeypatch.setattr(E, "extract_pico", _raise(APITimeoutError("Request timed out")))
+    assert E.pico_one(row, client=None, label="test") == "transient"
+    assert not C._openai_in_cooldown(), "one timeout halted every paid pass of the process"
+    assert _col(seeded, "literature_document", "pico_attempts", 9801) == 0
+    # A refused key: every next call would meet it, so a short pause is set (A4-03).
+    monkeypatch.setattr(E, "extract_pico", _raise(_Http(401, "Error code: 401 - invalid api key")))
     before = time.time()
     assert E.pico_one(row, client=None, label="test") == "transient"
     assert C._openai_in_cooldown()
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] <= before + C.OPENAI_SHORT_COOLDOWN_S + 5
     assert _col(seeded, "literature_document", "pico_attempts", 9801) == 0
-    # Inside the pause, the next article is skipped before any call.
+    # Inside the pause, the next article is skipped before any call, and a pass skipped by
+    # the pause says which one.
     calls: list = []
     monkeypatch.setattr(E, "extract_pico", lambda *a, **k: calls.append(1))
-    assert E.pico_one(dict(row, id=9802), client=None, label="test") == "skipped" and calls == []
+    watch = llm_usage.ProviderWatch(cooldown=C._openai_pause_reason)
+    assert E.pico_one(dict(row, id=9802), client=None, label="test", watch=watch) == "skipped" and calls == []
+    assert watch.reason and "configuration" in watch.reason
     _cooldown_off(monkeypatch)
     # An unreadable answer is the article's own: charged.
     monkeypatch.setattr(E, "extract_pico", lambda *a, **k: (_ for _ in ()).throw(PicoUnreadable("garbage")))
@@ -441,7 +555,107 @@ def test_the_embed_step_reuses_the_resilient_writer_and_charges_attempts():
     assert "embeddings.create(" not in step, "no second embedding loop in the pipeline"
     assert "embedding_attempts, 0) < 3" in step and "SET embedding_attempts" in step
     assert "LIMIT :n" in step, "the chunks are read by page, never all at once"
-    assert "_openai_in_cooldown()" in step
+    # A watch reads the shared pause before every page, and the client has a timeout.
+    assert "cooldown=_openai_pause_reason" in step and ".preflight(" in step
+    assert "while not _emb_watch.stopped()" in step and "stopped=_emb_watch.reason" in step
+    assert "timeout=90.0" in step
+    assert "except EmbeddingStopped" in step and "_pause_after_llm_error(_stop.cause)" in step
+
+
+# ── A1-14 (review): a refusal that is not the chunks' is never charged to them ──
+
+class _EmbedCalls:
+    """Stands for `_embed_one_call`: records each call, raises what `fail(ids)` returns."""
+
+    def __init__(self, fail):
+        self.calls: list = []
+        self.fail = fail
+
+    def __call__(self, client, batch):
+        ids = [r["id"] for r in batch]
+        self.calls.append(ids)
+        exc = self.fail(ids)
+        if exc is not None:
+            raise exc
+
+
+def test_a_refused_key_or_a_blocked_call_stops_the_embedding_with_one_call_and_no_charge(monkeypatch):
+    from api import documents as D
+    rows = [{"id": i, "content": f"chunk {i} " * 5} for i in range(1, 251)]
+    for refusal in (_Http(401), AuthenticationError("Incorrect API key provided"),
+                    llm_usage.LLMCallBlocked("OpenAI calls are disabled (OPENAI_ENABLED=0)"),
+                    APITimeoutError("Request timed out"), _Http(503)):
+        fake = _EmbedCalls(lambda ids, refusal=refusal: refusal)
+        monkeypatch.setattr(D, "_embed_one_call", fake)
+        with pytest.raises(D.EmbeddingStopped) as stop:
+            D._embed_chunks_resilient(object(), rows)
+        assert stop.value.cause is refusal and stop.value.failed == [] and stop.value.embedded == 0
+        assert len(fake.calls) == 1, f"{refusal!r}: retried chunk by chunk, {len(fake.calls)} calls"
+
+
+def test_a_chunk_refused_for_itself_is_isolated_and_a_later_outage_keeps_what_was_done(monkeypatch):
+    from api import documents as D
+    rows = [{"id": i, "content": f"chunk {i} " * 5} for i in range(1, 7)]
+
+    def fail(ids):
+        if 4 in ids:
+            return _Http(400, "Error code: 400 - invalid input")      # the poisoned chunk
+        if ids == [6]:
+            return APITimeoutError("Request timed out")              # then the provider hangs
+        return None
+    fake = _EmbedCalls(fail)
+    monkeypatch.setattr(D, "_embed_one_call", fake)
+    with pytest.raises(D.EmbeddingStopped) as stop:
+        D._embed_chunks_resilient(object(), rows, batch_size=3)
+    # Batch 1-3 embedded; batch 4-6 refused for its content, retried chunk by chunk: 4 is
+    # refused for itself (charged), 5 embedded, 6 meets the outage (not charged, not tried again).
+    assert stop.value.embedded == 4 and stop.value.failed == [4]
+    assert fake.calls == [[1, 2, 3], [4, 5, 6], [4], [5], [6]]
+    fake.calls.clear()
+    fake.fail = lambda ids: _Http(400) if 4 in ids else None
+    assert D._embed_chunks_resilient(object(), rows, batch_size=3) == (5, [4])
+
+
+def test_the_admin_route_charges_no_chunk_for_a_refused_key(seeded, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from api import corpus as CO
+    from api import documents as D
+    _cooldown_off(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    with seeded.cursor() as cur:
+        cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) VALUES "
+                    "(9801, 0, %s, 'title_abstract')", (ABSTRACT,))
+        cur.execute("SELECT id FROM document_chunk WHERE document_id = 9801")
+        chunk = cur.fetchone()[0]
+
+    def refused(client, rows, batch_size=100):
+        raise D.EmbeddingStopped(_Http(401, "Error code: 401 - invalid api key"), 0, [])
+    monkeypatch.setattr(CO, "_embed_chunks_resilient", refused)
+    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers={"X-API-Key": "test-write-key"}).json()
+    assert body["embedded"] == 0 and "401" in body["error"] and "quarantined" not in body
+    assert _col(seeded, "document_chunk", "embedding_attempts", chunk) == 0
+    assert "configuration" in C._openai_pause_reason(), "the refused key pauses the other passes shortly"
+    assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] <= time.time() + C.OPENAI_SHORT_COOLDOWN_S + 5
+    worker = inspect.getsource(SB.startup_event)
+    assert "except EmbeddingStopped as _stop:" in worker and "_pause_after_llm_error(_stop.cause)" in worker
+
+
+# ── A1-07 (review): a stopped metadata step stops, and the global batch takes the panel's rule ──
+
+def test_a_stopped_metadata_step_does_not_walk_the_rest_of_its_queue():
+    src = inspect.getsource(P._run_user_scenario_full_pipeline)
+    step = src[src.index("Étape 7 : Extraction métadonnées"):]
+    loop = step[step.index("for _k, row in enumerate(meta_rows):"):step.index("_time.sleep(0.05)")]
+    assert "if _meta_watch.stopped():" in loop and "break" in loop
+    assert loop.index("_meta_watch.stopped()") < loop.index("metadata_one(")
+
+
+def test_the_global_metadata_batch_takes_what_the_global_status_counts():
+    batch = inspect.getsource(E.extract_metadata_batch)
+    assert "length(ld.abstract) > 30" not in batch, "a filter the global status count did not have"
+    status = inspect.getsource(E.get_enrichment_status)
+    assert "{metadata_todo_sql('ld')}" in status and batch.count("metadata_todo_sql('ld')") == 2
 
 
 # ── A2-20: a refused scoring question and a failed translation are remembered ─
@@ -527,23 +741,56 @@ def test_a_final_translation_failure_writes_the_marker(seeded, monkeypatch):
 
 # ── A7-15: the cluster summaries stop being retried after three passes ───────
 
-def test_cluster_summaries_stop_being_retried_after_three_failed_passes(monkeypatch):
+def _clusters(*summaries):
+    return {"clusters": [{"cluster_id": k, "is_noise": False, "center_x": 0, "center_y": 0,
+                          "points": [{"id": 9801 + k, "x": 0, "y": 0}], "summaries": dict(s)}
+                         for k, s in enumerate(summaries)]}
+
+
+def test_cluster_summaries_stop_being_retried_after_three_failed_passes(seeded, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(llm_usage, "MeteredOpenAI", lambda *a, **k: object())
-    monkeypatch.setattr(CL, "_cluster_summary_llm", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    calls: list = []
+    # An empty answer: the cluster's own failure, which a next display would repeat.
+    monkeypatch.setattr(CL, "_cluster_summary_llm", lambda *a, **k: calls.append(1) or "")
     monkeypatch.setattr(CL, "_get_scenario_name", lambda sid: "WP-07")
-    payload = {"clusters": [{"cluster_id": 1, "is_noise": False, "center_x": 0, "center_y": 0,
-                             "points": [{"id": 9801, "x": 0, "y": 0}], "summaries": {}}]}
     monkeypatch.setattr(CL, "engine", main.engine)
+    payload = _clusters({})
     for n in (1, 2, 3):
         payload = CL._summarize_clusters_in_lang(SID, payload, "en")
         assert payload["summaries_attempts"]["en"] == n
         assert CL._summaries_given_up(payload, "en") is (n >= CL.SUMMARIES_MAX_ATTEMPTS)
+    assert len(calls) == 3
     src = inspect.getsource(CL)
     assert "_summaries_given_up(cached, want)" in src
     launch = src[src.index("def _relocalize_clustering_background"):]
     launch = launch[launch.index("_clusters_have_lang(cached, want)"):launch.index("_run_clustering_background,")]
     assert "with _clustering_start_lock:" in launch, "the relaunch is decided under the lock"
+
+
+def test_an_outage_or_a_refused_call_never_gives_the_summaries_up(seeded, monkeypatch):
+    """Three displays during a few minutes of outage, or with the day's budget spent, gave the
+    summaries in that language up for good (review of WP-07)."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", lambda *a, **k: object())
+    monkeypatch.setattr(CL, "_get_scenario_name", lambda sid: "WP-07")
+    monkeypatch.setattr(CL, "engine", main.engine)
+    payload = _clusters({"en": "Already written."}, {})
+    asked: list = []
+    for exc in (APITimeoutError("Request timed out"), _Http(503),
+                llm_usage.LLMCallBlocked("daily LLM budget reached"), _Http(401)) * 2:
+        def refuse(client, title, docs, lang, exc=exc):
+            asked.append(docs[0]["id"])
+            raise exc
+        monkeypatch.setattr(CL, "_cluster_summary_llm", refuse)
+        payload = CL._summarize_clusters_in_lang(SID, payload, "en")
+        assert payload["summaries_attempts"].get("en", 0) == 0, exc
+        assert not CL._summaries_given_up(payload, "en")
+    assert set(asked) == {9802}, "the summary already written in English is kept, not paid again"
+    assert payload["clusters"][0]["summaries"]["en"] == "Already written."
+    monkeypatch.setattr(CL, "_cluster_summary_llm", lambda *a, **k: "Now written.")
+    payload = CL._summarize_clusters_in_lang(SID, payload, "en")
+    assert CL._clusters_have_lang(payload, "en") and payload["summaries_attempts"]["en"] == 0
 
 
 # ── A5-28, A5-24: purposes and the concept prompt ───────────────────────────
