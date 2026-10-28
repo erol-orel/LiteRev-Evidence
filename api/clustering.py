@@ -702,9 +702,15 @@ def _run_clustering_background(scenario_id: str, force_refresh: bool = False, la
         texts = [f"{d['title']} {d['abstract'] or ''}" for d in docs]
 
         # ── Embeddings → UMAP → HDBSCAN (cœur partagé _cluster_core) ────────
+        # Les vecteurs stockés, sinon TF-IDF : jamais un plongement OpenAI de chaque
+        # article ici. Ce chemin est celui de la reconstruction, déclarée ONE_CALL (les
+        # résumés des groupes) ; il pouvait plonger tout le sous-ensemble pertinent quand
+        # aucun vecteur n'était en base (audit A3-19). Le pipeline appelait déjà le cœur
+        # sans clé.
+        _cc = _cluster_core(docs, texts, openai_key=None,
+                            allow_openai_embeddings=False, tfidf_min_df=2)
+        # La clé ne sert qu'aux résumés des groupes, un appel par groupe.
         openai_key = os.getenv("OPENAI_API_KEY")
-        _cc = _cluster_core(docs, texts, openai_key=openai_key,
-                            allow_openai_embeddings=True, tfidf_min_df=2)
         labels = _cc["labels"]
         embedding_2d = _cc["embedding_2d"]
         method_used = _cc["method"]

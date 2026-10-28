@@ -938,8 +938,7 @@ def _concept_rows_sql() -> str:
       AND d.is_duplicate IS NOT TRUE
       AND d.abstract IS NOT NULL
       AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-    ORDER BY ({screening_status_sql('d', 'ars')} = 'included') IS TRUE DESC,
-             ars.similarity_score DESC NULLS LAST, d.year DESC NULLS LAST, d.id
+    ORDER BY {relevance_order_sql('d', 'ars', ':thr')}
     LIMIT :cap
 """
 

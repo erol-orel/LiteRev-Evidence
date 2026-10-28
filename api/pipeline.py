@@ -24,7 +24,8 @@ from .documents import (
     sanitize_db_text,
 )
 from .scenario_store import (ScenarioDeleted, _get_scenario_threshold, _get_user_scenario_or_404,
-                             clean_after_deleted_scenario, has_abstract_sql, mark_corpus_moved,
+                             clean_after_deleted_scenario, has_abstract_sql,
+                             has_fulltext_chunk_sql, mark_corpus_moved,
                              pipeline_enrich_scope, scenario_deleted, scenario_row_exists,
                              scenario_scope_sql, scenario_threshold_info)
 from .search import (
@@ -133,6 +134,21 @@ def _extraction_wait_budget_s() -> float:
         return float(EXTRACTION_WAIT_S)
     return value if value >= 0 else float(EXTRACTION_WAIT_S)
 
+
+
+def _enrich_coverage(scenario_id: str, done_sql: str) -> tuple[int, int]:
+    """(articles du périmètre des étapes d'enrichissement, ceux qui portent le fait). Le
+    pourcentage d'une étape se calcule sur CE périmètre, celui qu'elle couvre : il l'était
+    sur tout le corpus, et une étape PICO finie sur les 1 075 articles pertinents de
+    HPAI_last affichait 6 % des 17 510 (audit A1-21)."""
+    with engine.connect() as _c:
+        row = _c.execute(text(f"""
+            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE {done_sql}) AS done
+            FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE {_enrich_gate()}
+        """), {"sid": scenario_id}).mappings().first() or {}
+    return int(row.get("total") or 0), int(row.get("done") or 0)
 
 
 def _enrich_gate() -> str:
@@ -945,8 +961,7 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
 #: même question que l'extraction se pose (`has_fulltext_chunk`). Le drapeau `has_fulltext`
 #: ne la tranche pas : un lien trouvé l'a longtemps posé sans qu'aucun texte soit rangé, et
 #: un article ainsi marqué n'était plus jamais téléchargé.
-NO_FULLTEXT_CHUNK_SQL = ("NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = ld.id"
-                         " AND c.chunk_type IN ('fulltext_section', 'full_text'))")
+NO_FULLTEXT_CHUNK_SQL = f"NOT {has_fulltext_chunk_sql('ld')}"
 
 
 def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None,
@@ -4495,20 +4510,15 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 except Exception as _fe:
                     logger.warning(f"Pipeline résultats principaux {scenario_id}: {_fe}")
                     _findings = {"status": "error", "error": str(_fe)[:300]}
-                # Total coverage from DB (includes previously extracted articles)
-                with engine.connect() as _pico_stat_conn:
-                    _pico_total_in_scenario = _pico_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = :sid
-                    """), {"sid": scenario_id}).scalar() or 0
-                    _pico_total_with = _pico_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM literature_document ld
-                        JOIN article_scenarios ars ON ars.document_id = ld.id
-                        WHERE ars.scenario_id = :sid AND ld.pico_json IS NOT NULL
-                    """), {"sid": scenario_id}).scalar() or 0
+                # La couverture sur le périmètre que l'étape couvre (A1-21), PICO de faible
+                # confiance compris comme « à reprendre » : la règle du lot.
+                from .enrichment import pico_done_sql
+                _pico_total_in_scenario, _pico_total_with = _enrich_coverage(
+                    scenario_id, pico_done_sql("ld"))
                 update_step("pico", "done",
                             extracted_this_run=pico_extracted,
                             total_with_pico=_pico_total_with,
-                            total_articles=_pico_total_in_scenario,
+                            total_articles=_pico_total_in_scenario, scope=_enrich_scope,
                             pct=round(_pico_total_with / _pico_total_in_scenario * 100, 1) if _pico_total_in_scenario > 0 else 0,
                             errors=pico_errors,
                             skipped=pico_skipped,
@@ -4567,20 +4577,12 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                         meta_errors += 1
                     _time.sleep(0.05)
                 # Total coverage from DB (includes previously extracted articles)
-                with engine.connect() as _meta_stat_conn:
-                    _meta_total_in_scenario = _meta_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = :sid
-                    """), {"sid": scenario_id}).scalar() or 0
-                    _meta_total_with = _meta_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM literature_document ld
-                        JOIN article_scenarios ars ON ars.document_id = ld.id
-                        WHERE ars.scenario_id = :sid
-                          AND ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb
-                    """), {"sid": scenario_id}).scalar() or 0
+                _meta_total_in_scenario, _meta_total_with = _enrich_coverage(
+                    scenario_id, "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb")
                 update_step("metadata", "done",
                             extracted_this_run=meta_extracted,
                             total_with_metadata=_meta_total_with,
-                            total_articles=_meta_total_in_scenario,
+                            total_articles=_meta_total_in_scenario, scope=_enrich_scope,
                             pct=round(_meta_total_with / _meta_total_in_scenario * 100, 1) if _meta_total_in_scenario > 0 else 0,
                             errors=meta_errors,
                             skipped=meta_skipped,
