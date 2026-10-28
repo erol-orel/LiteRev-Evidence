@@ -445,7 +445,10 @@ def _boolean_ast_to_sql(ast, params: dict, idx: list | None = None) -> str | Non
         key = f"bq_{idx[0]}"
         idx[0] += 1
         needle = ast[1].rstrip('*')
-        params[key] = f"%{needle}%"                   # troncature : déjà une sous-chaîne
+        # Troncature : déjà une sous-chaîne. Les jokers du terme lui-même sont échappés
+        # (`_like_escape`) : un « _ » dans un terme valait « n'importe quel caractère »
+        # (audit A2-16), et les trois LIKE disent leur caractère d'échappement.
+        params[key] = f"%{_like_escape(needle)}%"
         # Appartenance PAR DOCUMENT (pas par chunk) : un terme correspond si le
         # titre, le résumé OU N'IMPORTE QUEL chunk du document le contient (EXISTS
         # corrélé sur d.id). Indispensable pour NOT : compiler `NOT terme` en
@@ -454,21 +457,21 @@ def _boolean_ast_to_sql(ast, params: dict, idx: list | None = None) -> str | Non
         # terme (SELECT DISTINCT d.id) - fuite d'articles exclus dans le corpus.
         # Corrige aussi le AND inter-chunks (deux termes dans deux chunks distincts).
         if " " not in needle:
-            return (f"(LOWER(COALESCE(d.title,'')) LIKE :{key}"
-                    f" OR LOWER(COALESCE(d.abstract,'')) LIKE :{key}"
+            return (f"(LOWER(COALESCE(d.title,'')) LIKE :{key} {LIKE_ESCAPE_SQL}"
+                    f" OR LOWER(COALESCE(d.abstract,'')) LIKE :{key} {LIKE_ESCAPE_SQL}"
                     f" OR EXISTS (SELECT 1 FROM document_chunk c2"
-                    f" WHERE c2.document_id = d.id AND LOWER(COALESCE(c2.content,'')) LIKE :{key}))")
+                    f" WHERE c2.document_id = d.id AND LOWER(COALESCE(c2.content,'')) LIKE :{key} {LIKE_ESCAPE_SQL}))")
         # Plusieurs mots (une phrase, ou un terme que sa ponctuation sépare : « a h5n1 »
         # pour A(H5N1) comme pour A/H5N1) : le texte passe par la MÊME règle des
         # séparateurs que le terme, sinon « a h5n1 » ne trouve pas « A(H5N1) ». Les mots
         # dans l'ordre sur le texte brut sont une condition nécessaire, que l'index
         # trigramme sait servir ; la règle des séparateurs ne s'applique qu'à ce qui la passe.
         pre = f"{key}_w"
-        params[pre] = "%" + "%".join(needle.split()) + "%"
+        params[pre] = "%" + "%".join(_like_escape(w) for w in needle.split()) + "%"
 
         def _match(expr: str) -> str:
-            return (f"({expr} LIKE :{pre}"
-                    f" AND regexp_replace({expr}, {_lex.SEPARATOR_SQL}, ' ', 'g') LIKE :{key})")
+            return (f"({expr} LIKE :{pre} {LIKE_ESCAPE_SQL}"
+                    f" AND regexp_replace({expr}, {_lex.SEPARATOR_SQL}, ' ', 'g') LIKE :{key} {LIKE_ESCAPE_SQL})")
         in_title = _match("LOWER(COALESCE(d.title,''))")
         in_abstract = _match("LOWER(COALESCE(d.abstract,''))")
         in_chunk = _match("LOWER(COALESCE(c2.content,''))")
@@ -913,11 +916,11 @@ def _search_local_doc_ids(
         like_clauses: list[str] = []
         for i, term in enumerate(query_terms):
             key = f"lsd_term_{i}"
-            params[key] = f"%{term}%"
+            params[key] = f"%{_like_escape(term)}%"
             like_clauses.append(
-                f"(LOWER(COALESCE(d.title,'')) LIKE :{key}"
-                f" OR LOWER(COALESCE(d.abstract,'')) LIKE :{key}"
-                f" OR LOWER(COALESCE(c.content,'')) LIKE :{key})"
+                f"(LOWER(COALESCE(d.title,'')) LIKE :{key} {LIKE_ESCAPE_SQL}"
+                f" OR LOWER(COALESCE(d.abstract,'')) LIKE :{key} {LIKE_ESCAPE_SQL}"
+                f" OR LOWER(COALESCE(c.content,'')) LIKE :{key} {LIKE_ESCAPE_SQL})"
             )
         any_match_sql = " OR ".join(like_clauses) if like_clauses else "TRUE"
 
@@ -2656,18 +2659,43 @@ def _strategy_key(query: str) -> str:
     return re.sub(r"\s+", " ", (query or "").strip().lower())
 
 
+#: La VERSION du prompt de la stratégie, dans sa clé de cache, comme pour la question de
+#: scoring (`_SCORING_QUESTION_PROMPT_VERSION`) : sans elle, une stratégie écrite pour une
+#: phrase était resservie pour toujours, et améliorer le prompt n'atteignait que les
+#: phrases jamais vues (audit A2-17). À incrémenter à chaque changement du prompt qui doit
+#: produire une autre stratégie.
+#:   v1 : la première version portant un numéro (les clés d'avant, sans numéro, sont
+#:        laissées en place et ne sont plus lues).
+_STRATEGY_PROMPT_VERSION = 1
+
+
 def _strategy_cache_key(query: str, strict: bool) -> str:
     """La clé de cache d'une requête. Une phrase : sa forme normalisée (`_strategy_key`).
     Une stratégie écrite : son texte EXACT, espaces compactés, la casse d'un opérateur y
     ayant un sens (« and » n'est pas « AND » pour PubMed) et sa vérification ne valant que
-    pour elle. Au-delà de 2 000 caractères, l'empreinte du texte : `query_key` est la clé
+    pour elle. Le préfixe dit la nature (`b` écrite, `n` phrase) ET la version du prompt.
+    Au-delà de 2 000 caractères, l'empreinte du texte : `query_key` est la clé
     primaire d'un index btree, dont une entrée ne passe pas ~2 700 octets, et une stratégie
     de 8 000 caractères n'aurait jamais été enregistrée."""
-    key = ("b:" + re.sub(r"\s+", " ", (query or "").strip())) if strict else _strategy_key(query)
+    head = f"{'b' if strict else 'n'}{_STRATEGY_PROMPT_VERSION}:"
+    key = head + (re.sub(r"\s+", " ", (query or "").strip()) if strict else _strategy_key(query))
     if len(key) > 2000:
         import hashlib
-        key = f"{'b' if strict else 'n'}:sha256:{hashlib.sha256(key.encode('utf-8')).hexdigest()}"
+        key = f"{head}sha256:{hashlib.sha256(key.encode('utf-8')).hexdigest()}"
     return key
+
+
+#: Le caractère d'échappement des LIKE de la correspondance locale, dit dans chaque LIKE.
+#: Postgres l'applique par défaut, mais le dire protège d'un `standard_conforming_strings`
+#: différent et rend le motif lisible dans le journal.
+LIKE_ESCAPE_SQL = "ESCAPE '\\'"
+
+
+def _like_escape(needle: str) -> str:
+    """Un terme tel qu'un LIKE doit le recevoir : ses `\\`, `%` et `_` échappés, pour qu'ils
+    valent eux-mêmes. Un « _ » dans un terme (« sars_cov », un identifiant) valait
+    « n'importe quel caractère », et « % » tout (audit A2-16). Pure."""
+    return (needle or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _generate_search_strategy(query: str) -> dict:
@@ -3301,19 +3329,113 @@ FEDERATION_SOURCES = tuple(name for name, _c, _l in SOURCE_QUERY_CARRIAGE) + ("p
 #: limit is expressed in. Read by the plan AND by nothing else: the search holds the same
 #: pairing inline, and `test_every_database_shows_its_own_query` pins the two together, so
 #: a source cannot be shown a query it will not receive.
+def _url_source_limits(name: str) -> dict:
+    """What bounds the query of a source that travels in the URL: `render` (the compiler
+    the search SPLITS with), `measure` (the measure its limit is expressed in), `cap` (that
+    limit), and for OpenAlex `max_operators` and `max_parts` as well: it refuses a query of
+    too many logical operators even when it fits the URL, so its split is bounded in
+    operators too. The plan and the populate both read this one table (audit A2-13): the
+    plan used to split OpenAlex on the URL limit alone while the search also split it on
+    the operator cap, and the test pinned the plan's side."""
+    limits = {"render": _boolean_to_generic, "measure": _url_encoded_len, "cap": URL_QUERY_MAX_ENCODED,
+              "max_operators": None, "max_parts": SPLIT_MAX_PARTS}
+    if name == "semantic_scholar":
+        limits.update(render=_boolean_to_s2, cap=S2_MAX_QUERY_ENCODED)
+    elif name == "arxiv":
+        limits.update(render=_boolean_to_arxiv)
+    elif name == "doaj":
+        limits.update(measure=len, cap=DOAJ_MAX_QUERY_CHARS)
+    elif name == "openalex":
+        limits.update(max_operators=OPENALEX_MAX_OPERATORS, max_parts=OPENALEX_SPLIT_MAX_PARTS)
+    return limits
+
+
 def _url_source_render(name: str):
     """(render, measure, cap) for a source whose query travels in the URL: the compiler the
     search SPLITS with, the measure its limit is expressed in, and that limit. The three
     generic sources are split with `_boolean_to_generic`, the syntax `_clean_boolean`
     already writes, so their whole form and their parts speak the same language; Semantic
-    Scholar and arXiv have their own compilers for both."""
-    if name == "semantic_scholar":
-        return _boolean_to_s2, _url_encoded_len, S2_MAX_QUERY_ENCODED
-    if name == "arxiv":
-        return _boolean_to_arxiv, _url_encoded_len, URL_QUERY_MAX_ENCODED
-    if name == "doaj":
-        return _boolean_to_generic, len, DOAJ_MAX_QUERY_CHARS
-    return _boolean_to_generic, _url_encoded_len, URL_QUERY_MAX_ENCODED
+    Scholar and arXiv have their own compilers for both. See `_url_source_limits` for the
+    operator cap of OpenAlex."""
+    limits = _url_source_limits(name)
+    return limits["render"], limits["measure"], limits["cap"]
+
+
+def _url_source_parts(name: str, portable: str) -> list[str]:
+    """The parts a URL-carried source receives when the whole boolean does not fit its
+    limits: split with the source's own renderer, measure, cap, operator cap and part
+    cap. Empty when the boolean fits whole, or cannot be split within the caps (the
+    search then sends a reduced form). One function for the plan and the populate."""
+    limits = _url_source_limits(name)
+    return _split_boolean(portable, limits["cap"], render=limits["render"], measure=limits["measure"],
+                          max_operators=limits["max_operators"], max_parts=limits["max_parts"]) or []
+
+
+def _url_source_fits_whole(name: str, rendered: str) -> bool:
+    """Does the rendered boolean travel whole to this source: under its length limit and,
+    for OpenAlex, under its operator cap."""
+    limits = _url_source_limits(name)
+    if limits["measure"](rendered) > limits["cap"]:
+        return False
+    cap_ops = limits["max_operators"]
+    return cap_ops is None or _count_operators(rendered) <= cap_ops
+
+
+#: The live panel's five sources and the query each one receives, built with the SAME
+#: helpers as the populate (audit A2-04): the panel searched a different question than
+#: the search it previews (OpenAlex got eight keywords where the search sends the clean
+#: boolean; no year bounds nor preprint exclusion for PubMed; preprints searched although
+#: the filters excluded them).
+def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict | None = None) -> dict[str, dict]:
+    """For each live source: the query it receives (`query`), how it was derived (`how`:
+    `whole`, `reduced`, `keywords`, `skipped`), and `note`. PURE: no network, no database.
+
+    PubMed takes the union of the strategy's PubMed variant and the portable boolean (the
+    populate's recall fix), within the scenario's year bounds and without preprints when
+    the filters say so. OpenAlex takes the clean boolean when it fits its URL and operator
+    caps, else its reduced form (a preview runs one query per source, never a split).
+    Europe PMC takes the boolean without field tags, preprints excluded when asked.
+    Crossref reads free text only: the keyword bag. The preprint facet is not searched at
+    all when the filters exclude preprints."""
+    from .sources import epmc_query, pubmed_year_bounds, pubmed_years_term  # lazy: sources is loaded after this module
+    boolean = (boolean or "").strip()
+    pubmed = (pubmed or "").strip() or boolean
+    portable = " ".join(_strip_field_tags(boolean).split())
+    real = bool(portable) and _looks_boolean(portable)
+    clean = _clean_boolean(portable) if real else ""
+    plain = _plain_keywords(boolean) or boolean
+    no_preprints = excludes_preprints(filters)
+    lo, hi = pubmed_year_bounds(filters)
+    out: dict[str, dict] = {}
+    # PubMed: the union of the two variants (recall), then the year bounds and the
+    # preprint exclusion on the whole, as `_pubmed_term` does for every slice.
+    pm = f"({pubmed}) OR ({boolean})" if (pubmed and boolean and pubmed != boolean) else (boolean or pubmed)
+    pm = pubmed_years_term(pm, lo, hi)
+    if no_preprints:
+        pm = f"({pm}) NOT preprint[pt]"
+    out["PubMed"] = {"query": pm, "how": "whole", "years": [lo, hi], "preprints_excluded": no_preprints}
+    # OpenAlex: the clean boolean whole when it fits, else the reduced form under the same caps.
+    if real and clean and _url_source_fits_whole("openalex", clean):
+        out["OpenAlex"] = {"query": clean, "how": "whole"}
+    elif real and clean:
+        limits = _url_source_limits("openalex")
+        short = _shorten_boolean(portable, limits["cap"], max_operators=limits["max_operators"],
+                                 measure=limits["measure"])
+        out["OpenAlex"] = ({"query": short, "how": "reduced",
+                            "note": "the whole boolean exceeds the URL or operator limit; the search sends it in parts"}
+                           if short else {"query": plain, "how": "keywords"})
+    else:
+        out["OpenAlex"] = {"query": plain, "how": "keywords"}
+    out["Crossref"] = {"query": plain, "how": "keywords", "note": "this API reads free text, never a boolean"}
+    epmc = epmc_query(boolean) if boolean else plain
+    if no_preprints:
+        epmc = f"({epmc}) NOT SRC:PPR"
+    out["EuropePMC"] = {"query": epmc, "how": "whole", "preprints_excluded": no_preprints}
+    if no_preprints:
+        out["Preprints"] = {"query": "", "how": "skipped", "note": "the filters exclude preprints"}
+    else:
+        out["Preprints"] = {"query": f"({epmc_query(boolean) if boolean else plain}) AND (SRC:PPR)", "how": "whole"}
+    return out
 
 
 def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
@@ -3390,15 +3512,19 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
             if not rendered:
                 row.update(how="keywords", note="this API cannot express the query (a NOT it "
                                                 "has no syntax for)", sent=[plain])
-            elif measure(rendered) <= cap:
+            elif _url_source_fits_whole(name, rendered):
                 row.update(how="whole", encoded=measure(rendered), limit_value=cap,
                            sent=[rendered])
             else:
-                parts = _split_boolean(portable, cap, render=render, measure=measure)
+                # The split of the SEARCH: the same renderer, measure, caps and, for
+                # OpenAlex, the same operator cap (`_url_source_parts`, audit A2-13).
+                parts = _url_source_parts(name, portable)
+                _ops = _url_source_limits(name)["max_operators"]
                 row.update(how="parts" if parts else "reduced", encoded=measure(rendered),
+                           operators=_count_operators(rendered) if _ops is not None else None,
                            limit_value=cap, parts=len(parts) or None,
                            sent=parts or [_shorten_boolean(portable, cap, render=render,
-                                                           measure=measure) or plain])
+                                                           measure=measure, max_operators=_ops) or plain])
         # Never a null and never a blank: a row always names what that database receives.
         row["sent"] = [s for s in (row.get("sent") or []) if isinstance(s, str) and s.strip()]
         out.append(row)
