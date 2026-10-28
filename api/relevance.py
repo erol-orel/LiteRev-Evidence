@@ -1894,6 +1894,15 @@ def _openai_configured() -> bool:
         return True
 
 
+def _scenario_is_busy(meta: dict | None) -> bool:
+    """Vrai tant que le populate ou le pipeline du scénario tourne : ils scorent eux-mêmes
+    à leur fin, une passe lancée à côté refait leur travail sur un corpus à moitié ramené."""
+    if not meta:
+        return False
+    return (meta.get("populate_status") == "running"
+            or meta.get("pipeline_status") in ("running", "starting"))
+
+
 def _maybe_autorerank(scenario_id: str) -> bool:
     """
     Lance le scoring sémantique en arrière-plan quand des articles du scénario attendent
@@ -1914,13 +1923,19 @@ def _maybe_autorerank(scenario_id: str) -> bool:
         return False
     try:
         if scenario_id.startswith("usr-"):
-            row = _get_user_scenario_or_404(scenario_id)
-            query = row["query"]
+            meta = _get_user_scenario_or_404(scenario_id)
+            query = meta["query"]
         else:
             meta = _get_db_gesica_scenario_or_404(scenario_id)
             nl = meta.get("nl_queries") or []
             query = nl[0] if nl else _gesica_title(meta)
         if not query:
+            return False
+        # Une LECTURE (la page du corpus appelle ceci à chaque affichage) ne lance pas un
+        # scoring à côté d'un populate ou d'un pipeline en cours : la passe partait pendant
+        # la fédération, en concurrence avec eux pour la base et le quota, sur un corpus
+        # qui n'était pas encore là.
+        if _scenario_is_busy(meta):
             return False
         if _retryable_unscored(scenario_id) == 0:
             # Rien qu'un passage puisse scorer : pas de job, et pas de nouvelle lecture
@@ -2058,6 +2073,9 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     seuil cesse alors d'être « par défaut, non choisi » dans les rapports et les exports.
     `double_blind_below_sample` règle l'échantillon d'audit du double aveugle (0 l'éteint)."""
     from .double_blind import AUDIT_SAMPLE_MAX              # lazy: même ordre que les autres
+    # Un identifiant inconnu est un 404, pas une ligne de réglages créée pour rien : la
+    # route acceptait n'importe quel id, insérait sa ligne et répondait « updated ».
+    _get_user_scenario_or_404(scenario_id)
     allowed = {"similarity_threshold", "rerank_threshold", "variables_json", "variables_validated",
                "double_blind_below_sample"}
     updates = {k: v for k, v in payload.items() if k in allowed}
@@ -2083,6 +2101,11 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             raise HTTPException(status_code=422, detail=(
                 f"double_blind_below_sample doit être compris entre 0 et {AUDIT_SAMPLE_MAX}"))
         updates["double_blind_below_sample"] = _n
+
+    # Un champ DORMANT n'est pas un déplacement : le cross-encoder éteint, `rerank_threshold`
+    # ne découpe rien (cf. cross_encoder_enabled), donc l'enregistrer ne doit ni oublier les
+    # caches ni relancer le pipeline. La réponse le dit déjà (`rerank_threshold_dormant`).
+    moved = "similarity_threshold" in updates or ("rerank_threshold" in updates and CROSS_ENCODER_ENABLED)
 
     with engine.begin() as conn:
         # Upsert
@@ -2111,7 +2134,7 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
         # Le seuil de rerank découpe le corpus exactement comme celui de similarité, donc
         # il périme exactement les mêmes artefacts. L'oublier ici aurait servi un
         # clustering et des actions recommandées calculés sur le corpus d'avant.
-        if "similarity_threshold" in updates or "rerank_threshold" in updates:
+        if moved:
             # Les actions recommandées étaient les seules oubliées : elles sont générées
             # sur les articles pertinents ET sur le digest du corpus, mais leur cache
             # n'est indexé que par (scénario, langue). Déplacer le seuil de 0.45 à 0.60
@@ -2150,8 +2173,7 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
     # jamais déclencher. Le test de la règle est donc l'ingestion, pas le nom du
     # scénario.
     rebuild = None
-    if ("similarity_threshold" in updates or "rerank_threshold" in updates) \
-            and str(scenario_id).startswith("usr-"):
+    if moved and str(scenario_id).startswith("usr-"):
         try:
             if _corpus_already_ingested(scenario_id):
                 from .scenarios import _launch_full_pipeline  # lazy: ordre de chargement

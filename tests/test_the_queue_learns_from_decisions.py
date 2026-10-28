@@ -153,6 +153,10 @@ def seeded(db_conn, monkeypatch):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'The queue learns', 'avian influenza', 'boolean', '{}')", (SID,))
+        # Registered up front, as the panel does before its first read: reading the queue
+        # registers nobody any more, and the decided columns below belong to these two.
+        cur.executemany("INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index)"
+                        " VALUES (%s, %s, %s)", [(SID, R1, 1), (SID, R2, 2)])
         cur.executemany(
             "INSERT INTO literature_document (id, title, source, abstract, year) VALUES (%s, %s, 'pubmed', %s, 2024)",
             [(d, t, a) for d, t, a, _, _ in _docs()])

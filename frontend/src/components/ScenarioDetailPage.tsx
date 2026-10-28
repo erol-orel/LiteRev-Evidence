@@ -2284,6 +2284,17 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
         </div>
       )}
 
+      {/* Pas encore générés : un GET ne lance plus la génération (un appel de modèle que
+          personne n'authentifiait) ; le bouton ci-dessous est la voie, et il porte la clé. */}
+      {llmVars && llmVars.status === 'not_generated' && (
+        <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 px-4 py-3 flex items-start gap-3">
+          <Sparkles size={14} className="text-brand-300 shrink-0 mt-0.5" />
+          <div className="text-xs text-brand-100/80">
+            <strong className="text-brand-300">{t("scenarioDetail.variables.notGeneratedTitle")}</strong> : {(llmVars as any).message ?? t("scenarioDetail.variables.notGeneratedDefaultMsg")}
+          </div>
+        </div>
+      )}
+
       {/* Bouton generer + erreur */}
       <div className="flex items-center gap-3 flex-wrap">
         <button onClick={handleGenerateLlm} disabled={llmGenerating || llmLoading}
@@ -10056,8 +10067,10 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
   const load = useCallback(() => {
     setLoading(true);
     Promise.all([
-      getModelRun(scenarioId).catch(() => null),
-      getModelMonitor(scenarioId).catch(() => null),
+      // Le modèle entraîné et son statut live se lisent avec la clé, comme les données
+      // chargées dont ils sont tirés : sans clé, pas d'appel, et la carte dit pourquoi.
+      hasApiKey() ? getModelRun(scenarioId).catch(() => null) : Promise.resolve(null),
+      hasApiKey() ? getModelMonitor(scenarioId).catch(() => null) : Promise.resolve(null),
       getSpecProposal(scenarioId).catch(() => null),
       getScenarioModelSpec(scenarioId).catch(() => null),
     ]).then(([r, m, p, s]) => {
@@ -10070,6 +10083,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
   // Rafraîchissement live : le statut se met à jour seul (sans spinner).
   useEffect(() => {
     const id = setInterval(() => {
+      if (!hasApiKey()) return;
       getModelMonitor(scenarioId).then(setMonitor).catch(() => {});
       getModelRun(scenarioId).then(setRun).catch(() => {});
     }, 30000);
@@ -10367,7 +10381,9 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
               })()}
             </div>
           ) : (
-            <p className="text-xs text-white/50">{run?.message ?? t("scenarioDetail.model.noTrainedModel")}</p>
+            <p className="text-xs text-white/50">
+              {hasApiKey() ? (run?.message ?? t("scenarioDetail.model.noTrainedModel")) : t("scenarioDetail.model.needsKey")}
+            </p>
           )}
           <div className="flex flex-col gap-2 sm:flex-row">
             <button onClick={doTrain} disabled={busy !== null}

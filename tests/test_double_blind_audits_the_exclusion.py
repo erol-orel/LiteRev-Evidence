@@ -62,6 +62,10 @@ def seeded(db_conn):
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Audit', 'avian influenza', 'boolean', '{}')", (SID,))
+        # The two codes are registered up front, as the panel does before its first read:
+        # reading the queue registers nobody any more.
+        cur.executemany("INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index)"
+                        " VALUES (%s, %s, %s)", [(SID, R1, 1), (SID, R2, 2)])
         abstract = "an abstract long enough to be screened by two reviewers"
         rows = ([(i, abstract, 0.9 - k * 0.05, None, False) for k, i in enumerate(RELEVANT)]
                 + [(i, abstract, 0.1 + k * 0.03, None, False) for k, i in enumerate(BELOW)]

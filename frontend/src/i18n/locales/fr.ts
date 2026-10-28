@@ -658,6 +658,9 @@ copyQuery: "Copier",
       emptyTitle: "Aucun article disponible",
       emptyDefaultMsg:
         "Ajoutez des articles ou abaissez le seuil de similarité pour générer les variables.",
+      notGeneratedTitle: "Pas encore générés",
+      notGeneratedDefaultMsg:
+        "Les variables et le modèle ne sont pas encore générés pour ce corpus : utilisez le bouton ci-dessous.",
       generateFromPico: "Générer automatiquement depuis les articles pertinents",
       genStarting: "Lancement de la génération...",
       genInProgress: "Génération en cours...",
@@ -2206,6 +2209,7 @@ copyQuery: "Copier",
     },
     model: {
       loadingTrained: "Chargement du modèle entraîné...",
+      needsKey: "Lire le modèle entraîné et son statut live demande la clé admin : l'en-tête indique Lecture seule. Cliquez dessus pour saisir la clé.",
       jobFailed: "Le calcul a échoué sur le serveur : le modèle affiché est le précédent.",
       liveStatus: "Statut Live (modèle entraîné)",
       dashboard: {

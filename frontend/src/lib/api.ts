@@ -4242,7 +4242,9 @@ export interface SpecProposal {
 }
 
 export async function getModelRun(scenarioId: string): Promise<ModelRun> {
-  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/run`);
+  // Authentifié, comme getModelDataset : le modèle est entraîné sur les données chargées,
+  // et ses importances et son résumé en sont tirés.
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/run`, { headers: authHeaders() });
   if (!r.ok) throw new Error(httpMessage(r.status));
   return r.json();
 }
@@ -4338,7 +4340,8 @@ export async function getModelTrainStatus(scenarioId: string): Promise<{ status:
 }
 
 export async function getModelMonitor(scenarioId: string): Promise<ModelMonitor> {
-  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor?lang=${currentLang()}`);
+  // Authentifié : la valeur courante est calculée sur les dernières lignes des données chargées.
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor?lang=${currentLang()}`, { headers: authHeaders() });
   if (!r.ok) throw new Error(httpMessage(r.status));
   return r.json();
 }

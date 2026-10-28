@@ -145,6 +145,26 @@ def _reviewer_index_for_code(conn, scenario_id: str, code: str) -> int:
     return index
 
 
+def _reviewer_index_lookup(conn, scenario_id: str, code: str) -> int:
+    """Le rôle de ce code dans ce scénario, EN LECTURE : 404 s'il n'a jamais été enregistré.
+
+    Une lecture n'inscrit personne. La file et l'historique passaient par
+    `_reviewer_index_for_code`, qui enregistre un code inconnu : le premier GET avec un
+    code mal tapé prenait pour de bon la place du second relecteur, et le vrai second
+    était refusé. L'inscription reste au POST .../double-blind/register, qui porte la clé,
+    et au premier vote."""
+    row = conn.execute(text("""
+        SELECT reviewer_index FROM scenario_reviewer
+        WHERE scenario_id = :sid AND reviewer_code = :code
+    """), {"sid": scenario_id, "code": code}).first()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(f"Le code {code} n'est pas enregistré sur ce scénario : enregistrez-le "
+                    "d'abord (POST .../double-blind/register, avec la clé)."))
+    return int(row[0])
+
+
 def _write_ars_screening(
     conn,
     scenario_id: str,
@@ -560,7 +580,7 @@ def get_user_scenario_double_blind_queue(
     thr = _get_scenario_threshold(scenario_id)
     n_audit = _audit_sample_size(scenario_id)
     with engine.begin() as conn:
-        reviewer = _reviewer_index_for_code(conn, scenario_id, code)
+        reviewer = _reviewer_index_lookup(conn, scenario_id, code)     # lecture : n'inscrit pas
         col = f"reviewer_{reviewer}_status"
         # Ce que CE relecteur n'a pas encore jugé : le sous-ensemble pertinent, plus
         # l'échantillon d'audit (le même pour les deux relecteurs).
@@ -762,7 +782,7 @@ def get_user_scenario_my_decisions(
     thr = _get_scenario_threshold(scenario_id)
     gate = relevant_gate_sql("d", "ars", ":thr")
     with engine.begin() as conn:
-        reviewer = _reviewer_index_for_code(conn, scenario_id, code)
+        reviewer = _reviewer_index_lookup(conn, scenario_id, code)     # lecture : n'inscrit pas
         col, col_reason = f"reviewer_{reviewer}_status", f"reviewer_{reviewer}_reason"
         col_prefix = f"reviewer_{reviewer}"
         rows = conn.execute(text(f"""
