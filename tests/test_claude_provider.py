@@ -10,6 +10,7 @@ runs with and without the package.
 from __future__ import annotations
 
 import asyncio
+import math
 import pathlib
 import subprocess
 import sys
@@ -33,6 +34,11 @@ def _claude_models(monkeypatch):
     monkeypatch.setattr(cp, "_make_async_client", None)
 
 
+def _ceil(n: int) -> int:
+    """The ceiling a call site's `n` becomes before any thinking room: Claude's tokenizer margin."""
+    return math.ceil(n * cp.TOKENIZER_MARGIN)
+
+
 def _req(model=HAIKU, **kw):
     base = {"model": model, "messages": [{"role": "system", "content": "SYSTEM"},
                                          {"role": "user", "content": "USER"}], "max_tokens": 1000}
@@ -51,7 +57,7 @@ def test_the_system_messages_are_lifted_and_the_sampling_parameters_are_not_sent
         assert gone not in req, gone
     assert req["messages"] == [{"role": "user", "content": "USER"}]
     assert req["system"][0]["text"].startswith("SYSTEM\n\n")
-    assert req["max_tokens"] == 1000
+    assert req["max_tokens"] == _ceil(1000)
     assert (stream, json_object) == (False, False)
 
 
@@ -61,7 +67,7 @@ def test_every_shape_the_call_sites_send_is_translated():
         {"role": "system", "content": "FIRST"}, {"role": "system", "content": "SECOND"},
         {"role": "user", "content": "Q"}]})
     assert req["system"][0]["text"].index("FIRST") < req["system"][0]["text"].index("SECOND")
-    assert req["max_tokens"] == 300, "max_completion_tokens is the ceiling too"
+    assert req["max_tokens"] == _ceil(300), "max_completion_tokens is the ceiling too"
     # The cluster summary sends no system message at all: the house rule is still there.
     req, _, _ = cp.build_request({"model": HAIKU, "max_tokens": 200,
                                   "messages": [{"role": "user", "content": "Summarise"}]})
@@ -70,7 +76,7 @@ def test_every_shape_the_call_sites_send_is_translated():
     req, _, _ = cp.build_request({"model": HAIKU, "messages": [
         {"role": "user", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]}]})
     assert req["messages"][0]["content"] == [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]
-    assert req["max_tokens"] == cp.DEFAULT_MAX_TOKENS
+    assert req["max_tokens"] == _ceil(cp.DEFAULT_MAX_TOKENS)
 
 
 def test_a_prefill_or_a_conversation_that_does_not_start_with_the_user_is_refused_locally():
@@ -120,19 +126,19 @@ def test_each_role_gets_its_thinking_its_effort_and_its_fallback():
     assert haiku["thinking"] == {"type": "disabled"}
     assert haiku["output_config"]["effort"] == "medium"
     assert "betas" not in haiku and "fallbacks" not in haiku, "Haiku 5.5 has no server-side fallback"
-    assert haiku["max_tokens"] == 1000, "no room for a thinking that is off"
+    assert haiku["max_tokens"] == _ceil(1000), "no room for a thinking that is off"
 
     opus, _, _ = _req(OPUS)
     assert opus["thinking"] == {"type": "adaptive"}
     assert opus["output_config"]["effort"] == "medium"
     assert opus["betas"] == ["server-side-fallback-2026-07-01"] and opus["fallbacks"] == "default"
-    assert opus["max_tokens"] == 1000 + cp.THINKING_HEADROOM["write"]
+    assert opus["max_tokens"] == _ceil(1000) + cp.THINKING_HEADROOM["write"]
 
     sonnet, _, _ = _req(SONNET)
     assert sonnet["thinking"] == {"type": "adaptive"}
     assert sonnet["output_config"]["effort"] == "low"
     assert sonnet["betas"] == ["server-side-fallback-2026-07-01"] and sonnet["fallbacks"] == "default"
-    assert sonnet["max_tokens"] == 1000 + cp.THINKING_HEADROOM["chat"]
+    assert sonnet["max_tokens"] == _ceil(1000) + cp.THINKING_HEADROOM["chat"]
 
     other, _, _ = _req("claude-opus-5")
     for field in ("thinking", "output_config", "betas", "fallbacks"):
@@ -155,11 +161,20 @@ def test_the_stable_system_prompt_is_marked_for_the_cache_on_bulk_and_chat_only(
     assert "cache_control" not in _req(HAIKU)[0], "never the automatic marker on the unique user message"
 
 
+def test_the_ceiling_has_a_margin_for_claudes_tokenizer():
+    # The cluster summary: up to 120 words of French under 200 OpenAI tokens, cut silently when
+    # sent to Haiku as 200 (its finish_reason is not read).
+    req, _, _ = cp.build_request({"model": HAIKU, "max_tokens": 200,
+                                  "messages": [{"role": "user", "content": "Summarise"}]})
+    assert req["max_tokens"] == 300 and req["thinking"] == {"type": "disabled"}
+    assert cp.TOKENIZER_MARGIN >= 1.3, "at least the skill's 30% between tokenizer generations"
+
+
 def test_a_large_ceiling_is_streamed_and_read_whole():
-    _, stream, _ = _req(HAIKU, max_tokens=cp.STREAM_ABOVE_TOKENS)
-    assert stream is False
-    _, stream, _ = _req(HAIKU, max_tokens=cp.STREAM_ABOVE_TOKENS + 1)
-    assert stream is True
+    req, stream, _ = _req(HAIKU, max_tokens=10_666)
+    assert req["max_tokens"] <= cp.STREAM_ABOVE_TOKENS and stream is False
+    req, stream, _ = _req(HAIKU, max_tokens=10_667)
+    assert req["max_tokens"] > cp.STREAM_ABOVE_TOKENS and stream is True
     _, stream, _ = _req(OPUS, max_tokens=12000)
     assert stream is True, "the brief's 12,000 plus the thinking room"
     req, _, _ = _req(HAIKU, max_tokens=500_000)
@@ -403,3 +418,148 @@ def test_the_real_client_is_built_with_the_key_and_two_retries(monkeypatch):
     assert client.api_key == "sk-ant-test-0000000000"
     assert cp._client(10.0).timeout == 10.0, "one client per key, this call's timeout"
     assert len(cp._clients) == 1
+
+
+# ── An error inside a stream, read by its type ───────────────────────────────
+
+def _stream_error(error_type: str | None, body: dict | None = None):
+    """The plain `APIStatusError` the SDK raises for an `error` event inside a stream: the
+    stream's HTTP status, 200, and the event's body."""
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx2.Response(200, request=request)
+    if body is None:
+        body = {"type": "error", "error": {"type": error_type, "message": "x"}}
+    return anthropic.APIStatusError(str(body), response=response, body=body)
+
+
+@pytest.mark.parametrize("error_type,category", [
+    ("overloaded_error", "server"), ("api_error", "server"), ("rate_limit_error", "rate_limit"),
+    ("timeout_error", "timeout"), ("authentication_error", "key"), ("permission_error", "configuration"),
+    ("not_found_error", "configuration"), ("invalid_request_error", "bad_request"),
+    ("request_too_large", "bad_request"), ("some_new_error", "server"),
+])
+def test_an_error_event_inside_a_stream_is_read_by_its_type(error_type, category):
+    err = cp._translate(_stream_error(error_type), OPUS)
+    assert isinstance(err, llm_usage.LLMProviderError) and err.category == category
+    assert err.status_code is None, "never the stream's 200"
+    assert llm_usage.is_transient_llm_error(err) is (category != "bad_request")
+    assert error_type in str(err)
+
+
+def test_a_bare_error_body_and_a_billing_event_are_read_too():
+    assert cp._translate(_stream_error(None, body={"type": "overloaded_error"}), HAIKU).category == "server"
+    spent = cp._translate(_stream_error("billing_error"), HAIKU)
+    assert isinstance(spent, llm_usage.LLMProviderQuotaExhausted) and spent.status_code is None
+    assert "200" not in str(spent).split("(Anthropic", 1)[1].split(")", 1)[0]
+
+
+def test_a_connection_dropped_mid_stream_is_named_and_transient():
+    httpx2 = pytest.importorskip("httpx2")
+    pytest.importorskip("anthropic")
+    err = cp._translate(httpx2.ReadTimeout("read timed out"), HAIKU)
+    assert err.category == "timeout" and llm_usage.is_transient_llm_error(err)
+    err = cp._translate(httpx2.RemoteProtocolError("peer closed connection"), HAIKU)
+    assert err.category == "connection" and llm_usage.is_transient_llm_error(err)
+
+
+_SSE_START = ('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message",'
+              '"role":"assistant","model":"MODEL","content":[],"stop_reason":null,"stop_sequence":null,'
+              '"usage":{"input_tokens":1200,"output_tokens":1,"cache_read_input_tokens":800,'
+              '"cache_creation_input_tokens":0}}}\n\n'
+              'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
+              '"content_block":{"type":"text","text":""}}\n\n'
+              'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+              '"delta":{"type":"text_delta","text":"partial answer"}}\n\n')
+_SSE_OVERLOADED = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
+
+
+def _real_client(model: str, asynchronous: bool = False):
+    """The real SDK over a mocked transport: a stream that starts, writes, then breaks on an
+    overload. No network, no key but a fake one."""
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    body = (_SSE_START.replace("MODEL", model) + _SSE_OVERLOADED).encode("utf-8")
+
+    def handler(request):
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+    transport = httpx2.MockTransport(handler)
+    if asynchronous:
+        return anthropic.AsyncAnthropic(api_key="sk-ant-test-0000000000", max_retries=0,
+                                        http_client=httpx2.AsyncClient(transport=transport))
+    return anthropic.Anthropic(api_key="sk-ant-test-0000000000", max_retries=0,
+                               http_client=httpx2.Client(transport=transport))
+
+
+@pytest.mark.parametrize("model,ceiling", [(HAIKU, 24000), (OPUS, 12000)])
+def test_a_real_stream_cut_by_an_overload_is_transient_and_carries_what_it_cost(monkeypatch, model, ceiling):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-0000000000")
+    client = _real_client(model)
+    monkeypatch.setattr(cp, "_make_client", lambda timeout: client)
+    request = {"model": model, "max_tokens": ceiling, "messages": [{"role": "user", "content": "Q"}]}
+    assert cp.build_request(request)[1] is True, "streamed by the adapter"
+    with pytest.raises(llm_usage.LLMProviderError) as cut:
+        cp.create(request, timeout=60)
+    err = cut.value
+    assert err.category == "server" and err.status_code is None
+    assert llm_usage.is_transient_llm_error(err), "an overload is never charged to the article"
+    assert err.usage.prompt_tokens == 2000 and err.usage.cache_read_tokens == 800
+    assert err.streamed_chars == len("partial answer")
+
+    # The same through the async client, and through a stream the caller asked for.
+    aclient = _real_client(model, asynchronous=True)
+    monkeypatch.setattr(cp, "_make_async_client", lambda timeout: aclient)
+    with pytest.raises(llm_usage.LLMProviderError) as acut:
+        asyncio.run(cp.acreate(request, timeout=60))
+    assert acut.value.category == "server" and acut.value.usage.prompt_tokens == 2000
+    monkeypatch.setattr(cp, "_make_client", lambda timeout: _real_client(model))
+    stream = cp.create({**request, "stream": True}, timeout=60)
+    with pytest.raises(llm_usage.LLMProviderError) as scut:
+        list(stream)
+    assert scut.value.category == "server" and llm_usage.is_transient_llm_error(scut.value)
+
+
+# ── A refusal ────────────────────────────────────────────────────────────────
+
+def test_a_refusal_is_raised_named_with_its_usage(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-0000000000")
+    fake = FakeClient(reply=message("", stop="refusal", category="bio", model=OPUS, input_tokens=900,
+                                    output_tokens=0))
+    monkeypatch.setattr(cp, "_make_client", fake.factory)
+    with pytest.raises(llm_usage.LLMProviderDeclined) as refused:
+        cp.create({"model": OPUS, "max_tokens": 12000, "response_format": {"type": "json_object"},
+                   "messages": [{"role": "user", "content": "Brief"}]})
+    err = refused.value
+    assert "declined" in str(err) and "bio" in str(err) and OPUS in str(err)
+    assert err.refusal_category == "bio" and err.category == "bad_request"
+    assert not llm_usage.is_transient_llm_error(err), "the same request would be declined again: charged"
+    assert err.usage.prompt_tokens == 900, "the declined call is billed, so it is metered"
+
+
+def test_a_streamed_refusal_ends_in_an_error_after_its_usage_never_in_done(monkeypatch):
+    pytest.importorskip("fastapi")
+    from api.assistant import _answer_events, _error_payload, _error_text
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-0000000000")
+    fake = FakeAsyncClient(pieces=["Les mutations ", "PB2"],
+                           reply=message("Les mutations PB2", stop="refusal", category="bio", model=SONNET))
+    monkeypatch.setattr(cp, "_make_async_client", fake.factory)
+    seen: list = []
+
+    async def run():
+        stream = await cp.acreate({"model": SONNET, "stream": True, "max_tokens": 3000,
+                                   "messages": [{"role": "user", "content": "Q"}]}, timeout=90)
+
+        async def watched():
+            async for chunk in stream:
+                seen.append(chunk)
+                yield chunk
+        async for event in _answer_events(watched(), 3000, "test"):
+            seen.append(event)
+    with pytest.raises(llm_usage.LLMProviderDeclined) as refused:
+        asyncio.run(run())
+    assert any(getattr(c, "usage", None) is not None for c in seen), "the usage chunk came first, for the meter"
+    assert not any(isinstance(e, str) and e.startswith("event: cut") for e in seen)
+    assert refused.value.usage is None, "the stream's meter has it already: never counted twice"
+    assert _error_payload(refused.value) == {"error": "declined"}
+    assert "declined" in _error_text(refused.value, "en")

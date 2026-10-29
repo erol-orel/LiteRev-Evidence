@@ -87,6 +87,9 @@ _ERROR_TEXT = {
                      "The assistant is switched off on this server."),
     "model_unavailable": ("Le modèle est momentanément indisponible : réessayez dans un instant.",
                           "The model is temporarily unavailable: try again in a moment."),
+    "declined": ("Le modèle a décliné cette question (filtre de sécurité du fournisseur) : "
+                 "reformulez-la.",
+                 "The model declined this question (the provider's safety filter): rephrase it."),
 }
 
 
@@ -97,10 +100,17 @@ def _error_payload(e: BaseException) -> dict[str, str]:
     Ses erreurs portent l'organisation, le modèle, des identifiants de requête et le libellé
     de sa page de quota ; `LLMCallBlocked` porte les chiffres du budget. Tout cela partait à
     n'importe quel client, dans la réponse ou dans l'événement SSE d'erreur. Le détail va
-    dans le journal, où il a sa place."""
-    from llm_usage import LLMCallBlocked
+    dans le journal, où il a sa place.
+
+    Une réponse que le modèle a déclinée (Claude, `stop_reason` « refusal ») a son code :
+    « indisponible, réessayez » n'aurait pas été vrai, la même question serait déclinée de même.
+    En flux, l'erreur arrive après les morceaux déjà envoyés : `event: error` au lieu de `done`,
+    et le client n'archive pas ce début de réponse comme une réponse finie."""
+    from llm_usage import LLMCallBlocked, LLMProviderDeclined
     if isinstance(e, LLMCallBlocked):
         return {"error": "budget_exhausted" if "budget" in str(e).lower() else "llm_disabled"}
+    if isinstance(e, LLMProviderDeclined):
+        return {"error": "declined"}
     return {"error": "model_unavailable"}
 
 

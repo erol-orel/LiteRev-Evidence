@@ -187,6 +187,8 @@ export const en: Translations = {
       },
       confirmResetSame: "Back to the server value ({value}): nothing changes now, the panel just stops overriding it.",
       confirmProvider: "From the next call, the per-article, writing and assistant calls are answered by {provider}. Embeddings stay on OpenAI, and the daily ceiling and the brake count and hold the calls of both.",
+      confirmProviderPrices: "Price per million tokens, input / output: {changes}. Each provider bills its calls to its own account (Claude's to the Anthropic credit), and the thinking of Claude's writing and assistant models is billed as output.",
+      confirmProviderPrice: "{role} from {old} to {new}",
       choices: {
         LLM_PROVIDER: {
           openai: "OpenAI",
@@ -202,6 +204,7 @@ export const en: Translations = {
         embeddingsStay: "stays on OpenAI",
         noKey: "ANTHROPIC_API_KEY is not set on the server: Claude cannot be chosen.",
         noSdk: "The anthropic package is not installed on the server: Claude cannot be chosen.",
+        pricesNote: "Prices in dollars per million tokens, input / output, as the daily ceiling counts them.",
       },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
@@ -294,6 +297,7 @@ export const en: Translations = {
     assistantBudget: "The assistant's daily budget is spent: try again tomorrow.",
     assistantOff: "The assistant is switched off on this server.",
     assistantModel: "The model is temporarily unavailable: try again in a moment.",
+    assistantDeclined: "The model declined this question (the provider's safety filter): rephrase it.",
   },
   evidenceStrength: {
     strong: {
@@ -428,7 +432,7 @@ export const en: Translations = {
     forceIndexing: "Indexing…",
     forceIndexDone: "Indexed",
     forceIndexRemaining: "remaining",
-    forceIndexCooldown: "Paused (OpenAI quota) - try again later",
+    forceIndexCooldown: "Paused (model calls on hold: a quota, the daily ceiling or the brake) - try again later",
     chunkDetail: "Chunk breakdown",
     chunkFulltext: "Full-text chunks",
     chunkAbstract: "Abstract (title + abstract)",

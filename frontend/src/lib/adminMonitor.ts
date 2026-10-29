@@ -129,13 +129,26 @@ export interface RoleModels {
   anthropic: string | null;
 }
 
+/** A model's price in dollars per million tokens, from the server's price table. */
+export interface PriceCard {
+  input: number;
+  output: number;
+}
+
 /** What the provider row of the limits shows: the provider in force, whether the server can
- *  switch to Claude (its key by presence only, its SDK), and each role's models. */
+ *  switch to Claude (its key by presence only, its SDK), each role's models and what they cost
+ *  (absent on an older server). */
 export interface ProviderContext {
   current: string;
   anthropic_key: boolean;
   anthropic_sdk: boolean;
   models: Record<string, RoleModels>;
+  prices?: Record<string, { openai: PriceCard | null; anthropic: PriceCard | null }> | null;
+}
+
+/** "$0.20 / $1.20": a price card, input then output, per million tokens. */
+export function priceCardLabel(card: PriceCard | null | undefined): string {
+  return card ? `${formatUsd(card.input)} / ${formatUsd(card.output)}` : "-";
 }
 
 export interface MonitorPauses {
@@ -414,13 +427,18 @@ export function ripeLookupUrl(ip: string): string {
   return `https://apps.db.ripe.net/db-web-ui/query?searchtext=${encodeURIComponent(ip)}`;
 }
 
-/** A setting's value as the panel shows it. */
-export function formatSettingValue(s: Pick<LimitSetting, "kind" | "unit">, v: SettingValue | null | undefined,
-                                   onOff: { on: string; off: string } = { on: "on", off: "off" }): string {
+/** A setting's value as the panel shows it. A choice is named in the interface's words when a
+ *  translator is given (`choiceLabel`): the history, the reset button and its confirmation said
+ *  "openai -> anthropic" where the select said "OpenAI" and "Claude (Anthropic)". */
+export function formatSettingValue(s: Pick<LimitSetting, "kind" | "unit"> & { name?: string },
+                                   v: SettingValue | null | undefined,
+                                   onOff: { on: string; off: string } = { on: "on", off: "off" },
+                                   t?: Translate): string {
   if (v == null) return "-";
   if (s.kind === "bool") return v ? onOff.on : onOff.off;
   if (s.kind === "usd") return formatUsd(Number(v));
   if (s.kind === "int") return Number(v).toLocaleString("en-US").replace(/,/g, " ");
+  if (s.kind === "choice" && t && s.name) return choiceLabel(s.name, v, t);
   return String(v);
 }
 
@@ -516,8 +534,8 @@ export function choiceLabel(name: string, value: SettingValue, t: Translate): st
 export function confirmationText(s: LimitSetting, next: SettingValue, ctx: LimitsContext | null, t: Translate): string {
   const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
   const label = t(`admin.limits.settings.${s.name}.label`);
-  const oldText = formatSettingValue(s, s.value, onOff);
-  const newText = formatSettingValue(s, next, onOff);
+  const oldText = formatSettingValue(s, s.value, onOff, t);
+  const newText = formatSettingValue(s, next, onOff, t);
   if (s.name === "OPENAI_PAUSED") {
     if (next) return t("admin.limits.confirmBrakeOn");
     // Released while the ceiling lets calls through, the brake relaunches at once every
@@ -529,8 +547,11 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     return relaunch ? `${t("admin.limits.confirmBrakeOff")} ${relaunch}` : t("admin.limits.confirmBrakeOff");
   }
   if (s.name === "LLM_PROVIDER") {
-    // Who answers the chat roles from the next call; the ceiling and the brake hold both.
-    return t("admin.limits.confirmProvider").replace("{provider}", choiceLabel(s.name, next, t));
+    // Who answers the chat roles from the next call; the ceiling and the brake hold both. Then
+    // what it costs, role by role: the two providers' prices differ several times over, both ways.
+    const said = t("admin.limits.confirmProvider").replace("{provider}", choiceLabel(s.name, next, t));
+    const prices = providerPriceChanges(ctx?.provider, String(s.value), String(next), t);
+    return prices ? `${said} ${prices}` : said;
   }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next
@@ -573,6 +594,29 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
 }
 
+/** The sentence a switch of provider adds to its confirmation: for each role whose model
+ *  changes, its price per million tokens from the old provider's to the new one's, and who
+ *  bills it. Empty when the server sent no prices (an older one) or nothing changes. */
+export function providerPriceChanges(provider: ProviderContext | null | undefined, from: string, to: string,
+                                     t: Translate): string {
+  const prices = provider?.prices;
+  if (!prices || from === to) return "";
+  const pick = (row: { openai: PriceCard | null; anthropic: PriceCard | null }, p: string) =>
+    p === "anthropic" ? row.anthropic : p === "openai" ? row.openai : null;
+  const changes = Object.entries(prices).flatMap(([role, row]) => {
+    const before = pick(row, from);
+    const after = pick(row, to);
+    if (!before || !after) return [];                     // the embedding role: OpenAI's either way
+    const roleKey = `admin.pauses.roles.${role}`;
+    const roleSaid = t(roleKey);
+    return [t("admin.limits.confirmProviderPrice")
+      .replace("{role}", roleSaid === roleKey || roleSaid.startsWith("admin.") ? role : roleSaid)
+      .replace("{old}", priceCardLabel(before))
+      .replace("{new}", priceCardLabel(after))];
+  });
+  return changes.length ? t("admin.limits.confirmProviderPrices").replace("{changes}", changes.join("; ")) : "";
+}
+
 /** How many papers raising the extraction's text limit from `current` to `next` makes due
  *  again: those cut at a limit from `current` (included) up to `next` (excluded). Those cut
  *  below `current` are due already, whatever the change. Null when the server could not count
@@ -589,7 +633,7 @@ export function papersDueAgain(ctx: Pick<LimitsContext, "extraction_cut"> | null
 export function resetConfirmationText(s: LimitSetting, ctx: LimitsContext | null, t: Translate): string {
   if (s.fallback.value === s.value) {
     const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
-    return t("admin.limits.confirmResetSame").replace("{value}", formatSettingValue(s, s.value, onOff));
+    return t("admin.limits.confirmResetSame").replace("{value}", formatSettingValue(s, s.value, onOff, t));
   }
   return confirmationText(s, s.fallback.value, ctx, t);
 }

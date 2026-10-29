@@ -614,16 +614,23 @@ def _limits_context() -> dict[str, Any]:
 def _provider_context() -> dict[str, Any]:
     """What the provider row of the panel shows: the provider in force, whether the server could
     switch to Claude (its key, by presence only, never read; its SDK), and each role's model
-    under each provider (embeddings: OpenAI's only)."""
+    under each provider (embeddings: OpenAI's only), with its price per million tokens, so the
+    confirmation of a switch says what it costs."""
     import importlib.util
     try:
         sdk = importlib.util.find_spec("anthropic") is not None
     except Exception:                                        # noqa: BLE001
         sdk = False
+    try:
+        prices = _llm_usage.prices_by_provider()
+    except Exception as e:                                   # noqa: BLE001 - a panel never fails on a figure
+        logger.debug(f"admin provider prices: {e}")
+        prices = None
     return {"current": _provider_in_force(),
             "anthropic_key": bool((os.getenv("ANTHROPIC_API_KEY") or "").strip()),
             "anthropic_sdk": sdk,
-            "models": _llm_usage.models_by_provider()}
+            "models": _llm_usage.models_by_provider(),
+            "prices": prices}
 
 
 def _limits_payload() -> dict[str, Any]:

@@ -17,9 +17,9 @@ module translates the one into a Claude request and the other back:
   - the system messages become `system`, followed by two fixed rules: never the em dash (the
     house rule, kept whichever provider answers) and, for a JSON answer, one JSON object and
     nothing else. Fixed and last, so the prefix the prompt cache reads does not move;
-  - `max_tokens` is kept (plus room for the thinking of a model that cannot turn it off), and
-    a request whose ceiling the SDK would refuse to send unstreamed is streamed and read whole
-    (`get_final_message`);
+  - `max_tokens` is kept, with a margin for Claude's tokenizer (`TOKENIZER_MARGIN`) and room
+    for the thinking of a model that cannot turn it off, and a request whose ceiling the SDK
+    would refuse to send unstreamed is streamed and read whole (`get_final_message`);
   - the temperature, top_p and seed are dropped: the API version the SDK sends (2026-10-21)
     refuses all three on every model, so an answer is probable rather than reproducible;
   - `response_format` json_schema becomes structured outputs (`output_config.format`);
@@ -27,12 +27,18 @@ module translates the one into a Claude request and the other back:
     by an assistant prefill, which these models refuse), and a Markdown fence around the whole
     answer is removed;
   - the answer's `stop_reason` becomes a `finish_reason` (max_tokens is "length", so the cut
-    answer and condensed retry logic keeps working; a refusal is "content_filter" with no
-    text), and its usage OpenAI's three counts plus the cache reads and writes, per model
-    when a refusal fallback served the turn;
-  - the SDK's typed exceptions become `llm_usage.LLMProviderError` in the categories the
+    answer and condensed retry logic keeps working), and its usage OpenAI's three counts plus
+    the cache reads and writes, per model when a refusal fallback served the turn;
+  - a refusal no fallback recovered is not an answer: it is raised, once its usage is known, as
+    `llm_usage.LLMProviderDeclined` (named, with its category, charged to the item like a
+    malformed request), and a stream that declined raises it after its usage chunk, so the
+    assistant says "declined" instead of archiving the partial as a finished answer;
+  - the SDK's exceptions become `llm_usage.LLMProviderError` in the categories the
     application's pause and the batch jobs' watches already read (a credit exhausted, a key,
-    the configuration, a rate limit, a timeout, a connection, a server error, a bad request).
+    the configuration, a rate limit, a timeout, a connection, a server error, a bad request),
+    by the API's error type first (an error event inside a stream carries HTTP 200), and a
+    call that fails after the API began to answer carries what it was billed so far (`usage`,
+    `streamed_chars`), which llm_usage records and counts before re-raising.
 
 Per role (`llm_usage.claude_role_of`): bulk on Claude Haiku 5.5 with thinking off (its answer is
 the only output billed) at effort medium; write on Claude Opus 5.5 (thinking cannot be turned
@@ -43,6 +49,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import threading
 from types import SimpleNamespace
@@ -122,6 +129,26 @@ _FINISH = {"end_turn": "stop", "stop_sequence": "stop", "pause_turn": "stop", "c
 #: where the documented answer is a 402 billing_error. A 400 is charged to every article it
 #: meets, so without it the last dollars would cost each article of a queue its attempts.
 _CREDIT_BALANCE_TEXT = "credit balance"
+
+#: The API's error type (`APIStatusError.type`, shared/error-codes.md "Error .type Field") ->
+#: category, read before the class and the status. An `error` event inside a stream reaches the
+#: caller as a plain `APIStatusError` carrying the stream's HTTP status, 200: only its type says
+#: that the API was overloaded (and the call may succeed later) rather than that the request was
+#: malformed (and the article is to be charged). `billing_error` is read before these.
+_ERROR_TYPES = {
+    "invalid_request_error": "bad_request", "request_too_large": "bad_request",
+    "authentication_error": "key", "permission_error": "configuration", "not_found_error": "configuration",
+    "rate_limit_error": "rate_limit", "timeout_error": "timeout",
+    "overloaded_error": "server", "api_error": "server",
+}
+
+#: The ceiling of a Claude request is the call site's times this, before any thinking room. The
+#: call sites sized theirs on OpenAI's tokenizer, where the whole ceiling is answer; Claude's is
+#: another, which may count the same text in more tokens (the skill gives about 30% more for its
+#: newer tokenizer over the previous one; the French of these prompts was not measured), so a
+#: ceiling taken as it is could cut a 120-word cluster summary under 200 tokens, silently. A
+#: ceiling is not billed: the margin costs nothing unless the answer needs it.
+TOKENIZER_MARGIN = 1.5
 
 #: Test seams: a callable(timeout) -> client, sync and async. None means the SDK's.
 _make_client = None
@@ -235,6 +262,7 @@ def build_request(kwargs: dict) -> tuple[dict, bool, bool]:
         ceiling = max(1, int(ceiling))
     except (TypeError, ValueError):
         ceiling = DEFAULT_MAX_TOKENS
+    ceiling = math.ceil(ceiling * TOKENIZER_MARGIN)
     thinking = profile.get("thinking")
     effort = _effort(kwargs, role)
     if thinking and thinking["type"] == "disabled" and effort in ("xhigh", "max"):
@@ -356,18 +384,73 @@ def _chunk(model: str, content: str | None = None, finish_reason: str | None = N
 
 def _final_chunks(final: Any, model: str) -> list[SimpleNamespace]:
     stop = getattr(final, "stop_reason", None)
-    if stop == "refusal":
-        logger.warning(f"Claude ({model}) declined a streamed answer (category {_refusal_category(final)!r})")
     return [_chunk(model, finish_reason=_FINISH.get(stop or "", "stop")),
             _chunk(model, usage=usage_of(final, model), last=True)]
 
 
+def declined(message: Any, requested_model: str, *, with_usage: bool = True) -> llm_usage.LLMProviderDeclined | None:
+    """The error a refusal is raised as, or None for an answer. A refusal no fallback recovered
+    (Haiku 5.5 has none; Sonnet 5.5's and Opus 5.5's do not retry every category) has no answer
+    to hand over: an empty text failed the JSON call sites as "Expecting value: line 1 column 1",
+    and a streamed partial ended in `done`, archived as a finished answer, though the skill says
+    to discard it. The error names the model and the category, and carries the usage (the input
+    and any partial output are billed) for the meter (`with_usage`; a stream has already handed
+    its usage chunk to its meter, so it raises without)."""
+    if getattr(message, "stop_reason", None) != "refusal":
+        return None
+    model = str(getattr(message, "model", None) or requested_model)
+    category = _refusal_category(message)
+    logger.warning(f"Claude ({model}) declined the request (refusal, category {category!r})")
+    return llm_usage.LLMProviderDeclined(
+        f"Claude ({model}) declined the request (refusal, category {category or 'unspecified'}): "
+        "rephrase it, or switch the provider back to OpenAI from the admin panel",
+        refusal_category=category, usage=usage_of(message, requested_model) if with_usage else None)
+
+
+def _raise_if_declined(message: Any, requested_model: str, *, with_usage: bool = True) -> None:
+    refusal = declined(message, requested_model, with_usage=with_usage)
+    if refusal is not None:
+        raise refusal
+
+
 # ── The errors ───────────────────────────────────────────────────────────────
+
+def _error_type(exc: BaseException) -> str | None:
+    """The API's error type of an `APIStatusError`: its `.type`, which the SDK reads from the
+    documented body (`{"type": "error", "error": {"type": ...}}`), else a bare `{"type": ...}`
+    body's own."""
+    said = getattr(exc, "type", None)
+    if isinstance(said, str) and said:
+        return said
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error")
+        if isinstance(inner, dict) and isinstance(inner.get("type"), str):
+            return inner["type"]
+        if isinstance(body.get("type"), str) and body["type"] != "error":
+            return body["type"]
+    return None
+
+
+def _transport_category(exc: BaseException) -> str | None:
+    """A transport failure the SDK lets through unwrapped while a stream is read (its retries
+    wrap only the opening of the request): a read timeout, a connection dropped mid-answer.
+    Matched by class name along the MRO, as llm_usage does, so the SDK's HTTP package is never
+    imported here."""
+    names = {c.__name__ for c in type(exc).__mro__}
+    if "TimeoutException" in names:
+        return "timeout"
+    if "TransportError" in names:
+        return "connection"
+    return None
+
 
 def _translate(exc: BaseException, model: str) -> llm_usage.LLMProviderError | None:
     """The SDK's exception as an `LLMProviderError`, or None when it is not the SDK's (it then
-    propagates as it is). The typed classes decide, most specific first; the 402 the API
-    documents for a billing problem has no class and is read from its status and type."""
+    propagates as it is). An `APIStatusError` is read by its error type first (an error event in
+    a stream carries the stream's HTTP status, 200, and a plain `APIStatusError`), then by its
+    class and status; the 402 the API documents for a billing problem has no class and is read
+    from its status and type."""
     if isinstance(exc, llm_usage.LLMProviderError):
         return None
     try:
@@ -380,7 +463,10 @@ def _translate(exc: BaseException, model: str) -> llm_usage.LLMProviderError | N
         return _error(f"Claude ({model}): configuration: the installed anthropic package does not take "
                       f"this request ({str(exc)[:200]}); upgrade it", "configuration")
     if not isinstance(exc, anthropic.AnthropicError):
-        return None
+        transport = _transport_category(exc)
+        if transport is None:
+            return None
+        return _error(f"Claude ({model}): {transport}: {type(exc).__name__}: {str(exc)[:300]}", transport)
     status = getattr(exc, "status_code", None)
     request_id = getattr(exc, "request_id", None)
     detail = str(getattr(exc, "message", None) or exc)
@@ -392,14 +478,17 @@ def _translate(exc: BaseException, model: str) -> llm_usage.LLMProviderError | N
     elif isinstance(exc, anthropic.APIResponseValidationError):
         category = "server"
     elif isinstance(exc, anthropic.APIStatusError):
-        if status == 402 or getattr(exc, "type", None) == "billing_error" or (
+        kind = _error_type(exc)
+        if status == 402 or kind == "billing_error" or (
                 isinstance(exc, anthropic.BadRequestError) and _CREDIT_BALANCE_TEXT in detail.lower()):
-            said = " ".join(str(x) for x in (status, getattr(exc, "type", None)) if x)
+            said = " ".join(str(x) for x in (status if status != 200 else None, kind) if x)
             return llm_usage.LLMProviderQuotaExhausted(
                 f"{llm_usage.CREDIT_EXHAUSTED_MARKER} (Anthropic {said}): top up the Anthropic "
                 f"credit, or switch the provider back to OpenAI from the admin panel{where}",
-                status_code=status)
-        if isinstance(exc, anthropic.AuthenticationError):
+                status_code=status if isinstance(status, int) and status >= 400 else None)
+        if kind in _ERROR_TYPES:
+            category = _ERROR_TYPES[kind]
+        elif isinstance(exc, anthropic.AuthenticationError):
             category = "key"
         elif isinstance(exc, (anthropic.PermissionDeniedError, anthropic.NotFoundError)):
             category = "configuration"
@@ -409,16 +498,50 @@ def _translate(exc: BaseException, model: str) -> llm_usage.LLMProviderError | N
                               anthropic.ServiceUnavailableError, anthropic.DeadlineExceededError,
                               anthropic.ConflictError)) or (isinstance(status, int) and status >= 500):
             category = "server"
-        else:                                    # 400, 413, 422 and any other 4xx: the request
+        elif isinstance(status, int) and status >= 400:  # 400, 413, 422 and any other 4xx: the request
             category = "bad_request"
+        else:
+            # An error inside a stream the API had accepted (HTTP 200) whose type says nothing
+            # this module knows: the request was taken, so the failure is the provider's.
+            category = "server"
+        if kind and kind not in detail:
+            detail = f"{kind}: {detail}"
     else:                                        # credentials that could not be loaded, and the like
         category = "configuration"
     return _error(f"Claude ({model}): {category}: {detail[:300]}{where}", category,
-                  status if isinstance(status, int) else None)
+                  status if isinstance(status, int) and status >= 400 else None)
 
 
-def _raise_translated(exc: BaseException, model: str):
+def _seen(stream: Any, model: str) -> tuple[Any, int]:
+    """What a stream that failed after it opened had been billed, as far as the API said: the
+    usage of its message so far (from `message_start`: the whole prompt with its cache reads and
+    writes) and the characters of output (text and thinking) received since. (None, 0) when the
+    API had sent nothing yet."""
+    try:
+        snapshot = stream.current_message_snapshot
+    except Exception:                            # noqa: BLE001 - nothing yet (the SDK asserts), or no snapshot
+        return None, 0
+    if snapshot is None:
+        return None, 0
+    chars = 0
+    for block in getattr(snapshot, "content", None) or []:
+        for field in ("text", "thinking"):
+            piece = getattr(block, field, None)
+            if isinstance(piece, str):
+                chars += len(piece)
+    return usage_of(snapshot, model), chars
+
+
+def _raise_translated(exc: BaseException, model: str, seen: tuple[Any, int] = (None, 0)):
+    """Raise the exception translated (`_translate`), carrying what the call had been billed
+    when it failed after the API began to answer (`seen`, from `_seen`): llm_usage records it
+    before re-raising, so a stream cut by an error still counts toward the daily ceiling."""
     translated = _translate(exc, model)
+    target = translated if translated is not None else exc
+    usage, chars = seen
+    if (isinstance(target, llm_usage.LLMProviderError) and target.usage is None
+            and (usage is not None or chars)):
+        target.usage, target.streamed_chars = usage, chars
     if translated is None:
         raise exc
     raise translated from exc
@@ -477,7 +600,9 @@ def _async_client(timeout: float | None):
 class _Stream:
     """A Claude stream as OpenAI chunks: one per piece of text, then the finish (its
     finish_reason), then the usage. Opened before it is handed back, so a refused key, an
-    exhausted credit or a rate limit is raised by the call, as OpenAI raises it."""
+    exhausted credit or a rate limit is raised by the call, as OpenAI raises it. A refusal is
+    raised after the usage chunk (`declined`): the meter has the usage, and the consumer an
+    error instead of an end, so a declined partial is never taken for a finished answer."""
 
     def __init__(self, manager: Any, stream: Any, model: str):
         self._manager, self._stream, self._model = manager, stream, model
@@ -492,6 +617,7 @@ class _Stream:
             _raise_translated(exc, self._model)
         else:
             yield from _final_chunks(final, self._model)
+            _raise_if_declined(final, self._model, with_usage=False)
         finally:
             self.close()
 
@@ -521,6 +647,7 @@ class _AsyncStream:
         else:
             for chunk in _final_chunks(final, self._model):
                 yield chunk
+            _raise_if_declined(final, self._model, with_usage=False)
         finally:
             await self.aclose()
 
@@ -547,7 +674,9 @@ async def _close_async(client: Any) -> None:
 
 def create(kwargs: dict, timeout: float | None = None):
     """An OpenAI chat request answered by Claude: an OpenAI-shaped completion, or for a call
-    that asked to stream, an iterator of OpenAI-shaped chunks (`_Stream`)."""
+    that asked to stream, an iterator of OpenAI-shaped chunks (`_Stream`). A refusal is raised
+    (`declined`), with its usage; so is a stream read here that fails after it opened, with what
+    it had been billed (`_seen`)."""
     request, stream, json_object = build_request(kwargs)
     model = request["model"]
     client = _client(timeout)
@@ -557,11 +686,15 @@ def create(kwargs: dict, timeout: float | None = None):
             return _Stream(manager, manager.__enter__(), model)
         if stream:
             with client.beta.messages.stream(**request) as s:
-                message = s.get_final_message()
+                try:
+                    message = s.get_final_message()
+                except Exception as exc:         # noqa: BLE001 - translated, or re-raised as is
+                    _raise_translated(exc, model, _seen(s, model))
         else:
             message = client.beta.messages.create(**request)
     except Exception as exc:                     # noqa: BLE001 - translated, or re-raised as is
         _raise_translated(exc, model)
+    _raise_if_declined(message, model)
     return to_completion(message, model, json_object)
 
 
@@ -579,7 +712,10 @@ async def acreate(kwargs: dict, timeout: float | None = None):
             return _AsyncStream(manager, opened, model, client)
         if stream:
             async with client.beta.messages.stream(**request) as s:
-                message = await s.get_final_message()
+                try:
+                    message = await s.get_final_message()
+                except Exception as exc:         # noqa: BLE001 - translated, or re-raised as is
+                    _raise_translated(exc, model, _seen(s, model))
         else:
             message = await client.beta.messages.create(**request)
     except Exception as exc:                     # noqa: BLE001 - translated, or re-raised as is
@@ -590,4 +726,5 @@ async def acreate(kwargs: dict, timeout: float | None = None):
                 await _close_async(client)
             except Exception as e:               # noqa: BLE001 - closing never fails a call
                 logger.debug(f"Claude client close: {type(e).__name__}")
+    _raise_if_declined(message, model)
     return to_completion(message, model, json_object)

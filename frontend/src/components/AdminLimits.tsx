@@ -142,7 +142,7 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
           <button type="button" disabled={busy} onClick={() => setPending({ kind: "reset" })}
             className="flex items-center gap-1 rounded-lg border border-white/10 px-2 py-1 text-[11px] text-white/60 transition hover:bg-white/10 hover:text-white disabled:opacity-40">
             <RotateCcw size={11} />
-            {T("backToServer").replace("{value}", formatSettingValue(s, s.fallback.value, onOff))}
+            {T("backToServer").replace("{value}", formatSettingValue(s, s.fallback.value, onOff, t))}
           </button>
         )}
       </div>
@@ -189,7 +189,7 @@ function ChangeLine({ change, settings, timeZone }: { change: LimitChange; setti
   const { t, lang } = useI18n();
   const s = settings.find((x) => x.name === change.name);
   const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
-  const fmt = (v: SettingValue | null) => (s ? formatSettingValue(s, v, onOff) : String(v));
+  const fmt = (v: SettingValue | null) => (s ? formatSettingValue(s, v, onOff, t) : String(v));
   const label = s ? t(`admin.limits.settings.${change.name}.label`) : change.name;
   const text = change.action === "reset"
     ? t("admin.limits.historyReset").replace("{name}", label).replace("{new}", fmt(change.new))

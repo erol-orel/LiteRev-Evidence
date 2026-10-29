@@ -145,6 +145,26 @@ describe("the assistant stream", () => {
     expect(body.scenario_id).toBe("usr-abc");
   });
 
+  it("ends a declined answer on its error, never on done, so the partial is not archived", async () => {
+    localStorage.setItem("literev-lang", "en");
+    stubFetch(sseReply([
+      'data: {"token": "Les mutations "}\n\n',
+      'data: {"token": "PB2"}\n\n',
+      'event: error\ndata: {"error": "declined"}\n\n',
+    ]));
+    const order: string[] = [];
+    let text = "";
+    await new Promise<void>((resolve) => {
+      askScenarioRagStreamFiltered("usr-abc", "Q?", {
+        onSources: () => {}, onToken: (t) => { text += t; },
+        onDone: () => { order.push("done"); resolve(); },
+        onError: (e) => { order.push(`error:${e}`); setTimeout(resolve, 20); },
+      });
+    });
+    expect(text).toBe("Les mutations PB2");
+    expect(order).toEqual([`error:${en.errors.assistantDeclined}`]);
+  });
+
   it("does not report a cut for a complete answer", async () => {
     stubFetch(sseReply(['data: {"token": "Whole."}\n\n', "event: done\ndata: {}\n\n"]));
     let cut = false;

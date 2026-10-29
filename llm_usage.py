@@ -76,6 +76,7 @@ import re
 import threading
 import time
 from datetime import date, datetime, time as dtime, timedelta, timezone
+from typing import Any
 
 # The admin panel's overrides (PUT /admin/limits): the daily cost ceiling, the emergency brake
 # and the reasoning effort are read through it. A top-level module that imports nothing of the
@@ -138,6 +139,10 @@ _CLAUDE_MODEL_ROLES = {
     "chat": ("LLM_CLAUDE_MODEL_CHAT", "claude-sonnet-5-5"),
 }
 
+#: The roles Claude can answer: the ones a refusal of the Anthropic account (its credit, its key)
+#: concerns, and pauses (`api.core._pause_after_llm_error`). Never the embedding role.
+CLAUDE_ROLES = tuple(_CLAUDE_MODEL_ROLES)
+
 #: How hard a Claude model thinks for each role (`output_config.effort`), written out where the
 #: API's default would do the same, since a default can move with the next model: medium is
 #: Haiku 5.5's and Opus 5.5's default, low the level the skill gives for chat on Sonnet 5.5.
@@ -199,6 +204,21 @@ def models_by_provider() -> dict[str, dict[str, str | None]]:
     "anthropic": model or None}}; the embedding role has no Claude model."""
     return {role: {"openai": openai_model_for(role), "anthropic": claude_model_for(role)}
             for role in _MODEL_ROLES}
+
+
+def prices_by_provider() -> dict[str, dict[str, dict[str, float] | None]]:
+    """What each role's model costs under each provider, in dollars per million tokens, input and
+    output, from the price table the ceiling uses (`price_detail_of`, LLM_PRICES_JSON included):
+    {role: {"openai": {"input", "output"}, "anthropic": {...} or None}}. For the admin panel's
+    switch, whose confirmation says what a change of provider costs before it is made."""
+    out: dict[str, dict[str, dict[str, float] | None]] = {}
+    for role, models in models_by_provider().items():
+        out[role] = {}
+        for provider, model in models.items():
+            card = price_detail_of(model) if model else None
+            out[role][provider] = ({"input": float(card["input"]), "output": float(card["output"])}
+                                   if card else None)
+    return out
 
 
 def is_claude_model(model: str | None) -> bool:
@@ -583,14 +603,21 @@ class LLMProviderError(RuntimeError):
     """A call refused or left unanswered by a provider other than OpenAI (`claude_provider`
     raises it from the Anthropic SDK's typed exceptions), in the categories the readers below
     and the application's pause already know: `category` is one of PROVIDER_ERROR_CATEGORIES,
-    `status_code` the HTTP status when there was one."""
+    `status_code` the HTTP status when there was one.
+
+    A call that failed after the provider began to answer was billed anyway: `usage` is what
+    the provider had counted (an OpenAI-shaped usage, None when it counted nothing) and
+    `streamed_chars` the output received after that count. The metered client records them
+    before re-raising (`_end_of_failed_call`)."""
 
     def __init__(self, message: str, *, category: str, provider: str = "anthropic",
-                 status_code: int | None = None):
+                 status_code: int | None = None, usage: Any = None, streamed_chars: int = 0):
         super().__init__(message)
         self.category = category if category in PROVIDER_ERROR_CATEGORIES else "bad_request"
         self.provider = provider
         self.status_code = status_code
+        self.usage = usage
+        self.streamed_chars = streamed_chars
 
 
 class LLMProviderQuotaExhausted(LLMProviderError):
@@ -600,6 +627,18 @@ class LLMProviderQuotaExhausted(LLMProviderError):
 
     def __init__(self, message: str, *, provider: str = "anthropic", status_code: int | None = None):
         super().__init__(message, category="quota", provider=provider, status_code=status_code)
+
+
+class LLMProviderDeclined(LLMProviderError):
+    """The model declined the request (Claude's `stop_reason` "refusal", which no server-side
+    fallback recovered): no answer, and the same request would most likely be declined again,
+    so it is charged to the item like a malformed request. `refusal_category` is the policy
+    category the API gave (`bio`, `cyber`...), None when it gave none."""
+
+    def __init__(self, message: str, *, refusal_category: str | None = None, provider: str = "anthropic",
+                 usage: Any = None):
+        super().__init__(message, category="bad_request", provider=provider, usage=usage)
+        self.refusal_category = refusal_category
 
 
 def _provider_category(exc: BaseException) -> str | None:
@@ -1634,6 +1673,35 @@ def _end_of_stream(purpose: str, model: str, usage, request: dict | None, comple
         logger.debug(f"llm_usage stream estimate failed ({purpose}): {e}")
 
 
+def _end_of_failed_call(purpose: str, model: str, exc: BaseException) -> None:
+    """A call raised after the provider had begun to answer, and was billed for it: a Claude
+    request streamed by the adapter and cut by an error event or a dropped connection (every
+    write-role call and every extraction is one), or an answer the model declined. The error
+    carries what the provider had counted (`usage`) and the output received since
+    (`streamed_chars`); without this, nothing of it reached the table nor the ceiling, and an
+    overload during an extraction pass sent the whole queue unseen by the $10 ceiling. As for a
+    stream (`_end_of_stream`), the row is what was seen, and the ceiling counts in this process an
+    estimate of the output written after the provider's last count."""
+    if not isinstance(exc, LLMProviderError):
+        return
+    usage = exc.usage
+    chars = _int0(exc.streamed_chars)
+    if usage is None and not chars:
+        return
+    if usage is not None:
+        _record_quietly(purpose, model, usage)
+    try:
+        prompt, counted, _ = _usage_fields(usage)
+        unseen = max(0, math.ceil(chars / _CHARS_PER_TOKEN_ESTIMATE) - counted)
+        if unseen:
+            usd = cost_usd(model or "unknown", 0, unseen, long_prompt=prompt > LONG_PROMPT_TOKENS)
+            _add_cost(usd, recorded=False)
+            logger.info(f"llm_usage: {purpose} ({model}) failed after {chars} characters of output; "
+                        f"${usd:.4f} estimated for the daily ceiling")
+    except Exception as e:                               # noqa: BLE001 - accounting never breaks a call
+        logger.debug(f"llm_usage failed-call estimate failed ({purpose}): {e}")
+
+
 class _MeteredStream:
     """A stream passed through chunk by chunk. The usage sits in the chunk that carries
     it (the last one when the API was asked for it); it is recorded when the iteration
@@ -1748,8 +1816,13 @@ def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT
         _check_for(purpose, scope)
         if _routes_to_claude(kind, kwargs):
             # The same refusals first (above), the same metering after (below); the shaping and
-            # the repairs that follow are OpenAI's and do not apply.
-            resp = _claude().create(kwargs, timeout=_call_timeout(kwargs, timeout))
+            # the repairs that follow are OpenAI's and do not apply. A call that failed after
+            # Claude began to answer is metered too, then re-raised.
+            try:
+                resp = _claude().create(kwargs, timeout=_call_timeout(kwargs, timeout))
+            except Exception as exc:
+                _end_of_failed_call(f"{purpose}:{kind}", kwargs.get("model") or "unknown", exc)
+                raise
         else:
             kwargs = _ask_for_stream_usage(kwargs)
             resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
@@ -1836,7 +1909,11 @@ def instrument_async(client, purpose: str):
         async def metered(*a, **kw):
             _check_for(purpose, scope)
             if _routes_to_claude(kind, kw):
-                resp = await _claude().acreate(kw, timeout=_call_timeout(kw, timeout))
+                try:
+                    resp = await _claude().acreate(kw, timeout=_call_timeout(kw, timeout))
+                except Exception as exc:
+                    _end_of_failed_call(f"{purpose}:{kind}", kw.get("model") or "unknown", exc)
+                    raise
             else:
                 kw = _ask_for_stream_usage(kw)
                 resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"

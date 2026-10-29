@@ -3,9 +3,11 @@
 When the owner switches the chat roles to Claude (LLM_PROVIDER, the admin panel), every Claude
 call goes through llm_usage's metered client like an OpenAI call: refused first by the master
 switch, the brake and the daily dollar ceiling, then recorded in llm_usage with its model, its
-purpose and its tokens (cache reads and writes included), priced from the same table. An
-exhausted Claude credit takes the long common pause, with its own reason, and nothing is ever
-sent to the other provider instead. No network call, no key: a fake client answers.
+purpose and its tokens (cache reads and writes included), priced from the same table, and so is
+a call that failed after Claude began to answer. An exhausted Claude credit takes the long
+pause, with its own reason, on the roles Claude answers (never the OpenAI embeddings), and
+nothing is ever sent to the other provider instead. No network call, no key: a fake client
+answers.
 """
 from __future__ import annotations
 
@@ -130,6 +132,61 @@ def test_the_async_stream_is_metered_when_it_ends(claude):
     assert "temperature" not in claude["async"].requests[0]
 
 
+def test_a_write_call_cut_mid_stream_is_metered_before_it_is_raised(claude):
+    """Every write-role call is streamed by the adapter (its ceiling plus the thinking room): an
+    overload after the stream opened left no row and nothing on the ceiling."""
+    claude["sync"].fail_mid_stream = llm_usage.LLMProviderError(
+        "Claude (claude-opus-5-5): server: overloaded_error", category="server")
+    claude["sync"].snapshot = message("x" * 30_000, model=OPUS, input_tokens=40_000, output_tokens=1)
+    with pytest.raises(llm_usage.LLMProviderError) as cut:
+        _ask(llm_usage.instrument(FakeOpenAI(), "brief"), role="write")
+    assert claude["sync"].methods == ["stream"]
+    assert llm_usage.is_transient_llm_error(cut.value)
+    purpose, model, usage = claude["recorded"][0]
+    assert (purpose, model, usage.prompt_tokens, usage.completion_tokens) == ("brief:chat", OPUS, 40_000, 1)
+    seen = (40_000 * 4.0 + 1 * 20.0) / 1e6
+    unseen = (10_000 - 1) * 20.0 / 1e6                     # 30,000 characters at 3 per token
+    assert llm_usage.spend_today_usd() == pytest.approx(seen + unseen), "the ceiling counts what it cost"
+
+
+def test_a_stream_that_failed_before_any_answer_records_nothing(claude):
+    claude["sync"].fail_mid_stream = llm_usage.LLMProviderError("Claude: server: overloaded", category="server")
+    with pytest.raises(llm_usage.LLMProviderError):
+        _ask(llm_usage.instrument(FakeOpenAI(), "brief"), role="write")
+    assert claude["recorded"] == [] and llm_usage.spend_today_usd() == 0
+
+
+def test_a_declined_json_call_is_metered_and_named(claude):
+    claude["sync"].reply = message("", stop="refusal", category="bio", input_tokens=700, output_tokens=0)
+    with pytest.raises(llm_usage.LLMProviderDeclined) as refused:
+        _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
+    assert "declined" in str(refused.value) and "bio" in str(refused.value), "never 'Expecting value'"
+    purpose, model, usage = claude["recorded"][0]
+    assert (purpose, model, usage.prompt_tokens) == ("pico:chat", HAIKU, 700)
+    assert llm_usage.spend_today_usd() == pytest.approx(700 * 0.10 / 1e6)
+
+
+def test_the_async_stream_cut_by_an_error_is_metered_too(claude):
+    claude["async"].fail_mid_stream = llm_usage.LLMProviderError("Claude: server: overloaded", category="server")
+    claude["async"].snapshot = message("y" * 300, model=SONNET, input_tokens=5_000, output_tokens=1)
+    client = llm_usage.instrument_async(FakeAsyncOpenAI(), "digest")
+    with pytest.raises(llm_usage.LLMProviderError):
+        asyncio.run(client.chat.completions.create(
+            model=OPUS, max_tokens=12_000, messages=[{"role": "user", "content": "U"}]))
+    assert claude["recorded"][0][2].prompt_tokens == 5_000
+
+
+def test_each_roles_price_under_each_provider_is_the_ceilings(monkeypatch):
+    for var in ("LLM_CLAUDE_MODEL_WRITE", "LLM_MODEL_WRITE", "LLM_PRICES_JSON"):
+        monkeypatch.delenv(var, raising=False)
+    prices = llm_usage.prices_by_provider()
+    assert prices["write"]["anthropic"] == {"input": 4.0, "output": 20.0}
+    assert prices["bulk"]["anthropic"] == {"input": 0.10, "output": 0.50}
+    assert prices["embedding"]["anthropic"] is None
+    assert prices["write"]["openai"] == {"input": llm_usage.price_of("gpt-5.6-luna")[0],
+                                         "output": llm_usage.price_of("gpt-5.6-luna")[1]}
+
+
 # ── Prices ───────────────────────────────────────────────────────────────────
 
 def test_haikus_long_prompt_card_applies_per_call_and_per_group():
@@ -207,12 +264,43 @@ def test_a_spent_credit_stops_the_jobs_and_takes_the_long_pause_with_its_reason(
     assert llm_usage.is_transient_llm_error(err), "no article is charged for it"
     assert core._is_openai_quota_error(err)
     before = time.time()
-    core._pause_after_llm_error(err, role="bulk")
-    pause = core._openai_common_pause()
-    assert pause is not None and pause[1].startswith(llm_usage.CREDIT_EXHAUSTED_MARKER)
-    assert pause[0] >= before + 290, "the long pause, as for OpenAI's exhausted quota"
-    watch = llm_usage.ProviderWatch(cooldown=core._openai_pause_reason)
-    assert watch.stopped() and watch.reason.startswith(llm_usage.CREDIT_EXHAUSTED_MARKER)
+    try:
+        core._pause_after_llm_error(err, role="bulk")
+        # The long pause, as for OpenAI's exhausted quota, on every role Claude answers.
+        pauses = core._openai_role_pauses()
+        assert sorted(pauses) == sorted(llm_usage.CLAUDE_ROLES) == ["bulk", "chat", "write"]
+        for until, why in pauses.values():
+            assert why.startswith(llm_usage.CREDIT_EXHAUSTED_MARKER) and until >= before + 290
+        watch = llm_usage.ProviderWatch(cooldown=core._openai_pause_reason)
+        assert watch.stopped() and watch.reason.startswith(llm_usage.CREDIT_EXHAUSTED_MARKER)
+        # The embeddings are OpenAI's, whose key and quota are fine: they go on, and the "Force
+        # index" button no longer blames OpenAI's quota.
+        assert core._openai_common_pause() is None
+        assert core._openai_pause_reason("embedding") is None
+        assert core.lift_provider_pauses() is True, "a switch lifts it"
+        assert core._openai_role_pauses() == {}
+    finally:
+        core._OPENAI_ROLE_PAUSE.clear()
+
+
+def test_a_refused_anthropic_key_pauses_the_claude_roles_and_never_the_embeddings():
+    pytest.importorskip("fastapi")
+    from api import core
+    key = llm_usage.LLMProviderError("Claude (claude-haiku-5-5): key: authentication_error", category="key",
+                                     status_code=401)
+    try:
+        core._pause_after_llm_error(key, role="bulk")
+        assert core._openai_common_pause() is None and core._openai_pause_reason("embedding") is None
+        assert sorted(core._openai_role_pauses()) == ["bulk", "chat", "write"]
+    finally:
+        core._OPENAI_ROLE_PAUSE.clear()
+    # OpenAI's own key refused still holds every OpenAI call, the embeddings included.
+    openai_401 = type("AuthenticationError", (Exception,), {"status_code": 401})("bad key")
+    try:
+        core._pause_after_llm_error(openai_401, role="bulk")
+        assert core._openai_pause_reason("embedding") is not None
+    finally:
+        core._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
 
 
 def test_a_switch_lifts_a_providers_pause_never_the_ceilings_nor_the_brakes():

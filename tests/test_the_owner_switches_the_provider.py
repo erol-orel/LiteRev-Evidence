@@ -129,6 +129,10 @@ def test_the_panel_shows_each_roles_model_under_each_provider(admin, monkeypatch
     assert provider["current"] == "openai" and provider["anthropic_key"] is False
     assert provider["models"]["write"] == {"openai": "gpt-5.6-luna", "anthropic": "claude-opus-5-5"}
     assert provider["models"]["embedding"] == {"openai": "text-embedding-3-small", "anthropic": None}
+    # What each costs, so the confirmation of a switch can say it before it is made.
+    assert provider["prices"]["write"]["anthropic"] == {"input": 4.0, "output": 20.0}
+    assert provider["prices"]["chat"]["anthropic"] == {"input": 2.0, "output": 10.0}
+    assert provider["prices"]["embedding"]["anthropic"] is None
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_KEY)
     again = _client().get("/admin/limits", headers={"X-Admin-Key": KEY})
     assert again.json()["context"]["provider"]["anthropic_key"] is True, "by presence"

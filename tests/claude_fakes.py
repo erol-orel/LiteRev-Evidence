@@ -29,12 +29,24 @@ def block(kind: str, text: str = "") -> SimpleNamespace:
 
 
 class _SyncStream:
-    def __init__(self, pieces, final):
+    """`text_stream`, `get_final_message` and `current_message_snapshot`, as the SDK's stream
+    has them. With `fail`, the stream breaks after its pieces (an error event, a dropped
+    connection): `get_final_message` raises it, and the snapshot is what had arrived (`snapshot`;
+    None stands for nothing yet, where the SDK asserts)."""
+
+    def __init__(self, pieces, final, fail: BaseException | None = None, snapshot=None):
         self.text_stream = iter(pieces)
-        self._final = final
+        self._final, self._fail, self._snapshot = final, fail, snapshot
 
     def get_final_message(self):
+        if self._fail is not None:
+            raise self._fail
         return self._final
+
+    @property
+    def current_message_snapshot(self):
+        assert self._snapshot is not None
+        return self._snapshot
 
 
 class _SyncManager:
@@ -45,7 +57,7 @@ class _SyncManager:
     def __enter__(self):
         if self.fail is not None:
             raise self.fail
-        return _SyncStream(self.pieces, self.final)
+        return _SyncStream(self.pieces, self.final, self.owner.fail_mid_stream, self.owner.snapshot)
 
     def __exit__(self, *exc):
         self.exited = True
@@ -57,11 +69,14 @@ class FakeClient:
     """`client.beta.messages.create(**req)` and `client.beta.messages.stream(**req)`, recorded."""
 
     def __init__(self, reply: Any = None, pieces: list[str] | None = None, error: BaseException | None = None,
-                 fail_on_enter: BaseException | None = None):
+                 fail_on_enter: BaseException | None = None, fail_mid_stream: BaseException | None = None,
+                 snapshot: Any = None):
         self.reply = reply if reply is not None else message()
         self.pieces = pieces if pieces is not None else ['{"ok"', ': true}']
         self.error = error
         self.fail_on_enter = fail_on_enter
+        self.fail_mid_stream = fail_mid_stream
+        self.snapshot = snapshot
         self.requests: list[dict] = []
         self.methods: list[str] = []
         self.timeouts: list[Any] = []
@@ -93,12 +108,19 @@ async def _aiter(items):
 
 
 class _AsyncStream:
-    def __init__(self, pieces, final):
+    def __init__(self, pieces, final, fail: BaseException | None = None, snapshot=None):
         self.text_stream = _aiter(pieces)
-        self._final = final
+        self._final, self._fail, self._snapshot = final, fail, snapshot
 
     async def get_final_message(self):
+        if self._fail is not None:
+            raise self._fail
         return self._final
+
+    @property
+    def current_message_snapshot(self):
+        assert self._snapshot is not None
+        return self._snapshot
 
 
 class _AsyncManager:
@@ -108,7 +130,7 @@ class _AsyncManager:
     async def __aenter__(self):
         if self.fail is not None:
             raise self.fail
-        return _AsyncStream(self.pieces, self.final)
+        return _AsyncStream(self.pieces, self.final, self.owner.fail_mid_stream, self.owner.snapshot)
 
     async def __aexit__(self, *exc):
         self.owner.closed_streams += 1

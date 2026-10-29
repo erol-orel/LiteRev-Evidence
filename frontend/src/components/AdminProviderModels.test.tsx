@@ -24,6 +24,13 @@ const MODELS = {
   embedding: { openai: "text-embedding-3-small", anthropic: null },
 };
 
+const PRICES = {
+  bulk: { openai: { input: 0.2, output: 1.2 }, anthropic: { input: 0.1, output: 0.5 } },
+  write: { openai: { input: 0.2, output: 1.2 }, anthropic: { input: 4, output: 20 } },
+  chat: { openai: { input: 0.2, output: 1.2 }, anthropic: { input: 2, output: 10 } },
+  embedding: { openai: { input: 0.02, output: 0 }, anthropic: null },
+};
+
 function ctx(over: Partial<NonNullable<LimitsContext["provider"]>> = {}): LimitsContext {
   return {
     cost_today_usd: 1, daily_cost_budget_usd: 10, budget_resets_at: "", ceiling_refusing: false, brake_on: false,
@@ -52,10 +59,10 @@ describe("the provider of the chat calls", () => {
     const table = screen.getByTestId("provider-models");
     expect(table).toHaveTextContent(L.provider.title);
     const write = within(screen.getByTestId("provider-role-write"));
-    expect(write.getByText("claude-opus-5-5")).toHaveClass("font-medium");       // in use
-    expect(write.getByText("gpt-5.6-luna")).not.toHaveClass("font-medium");
+    expect(write.getByText("claude-opus-5-5").closest("td")).toHaveClass("font-medium");       // in use
+    expect(write.getByText("gpt-5.6-luna").closest("td")).not.toHaveClass("font-medium");
     const embedding = within(screen.getByTestId("provider-role-embedding"));
-    expect(embedding.getByText("text-embedding-3-small")).toHaveClass("font-medium");
+    expect(embedding.getByText("text-embedding-3-small").closest("td")).toHaveClass("font-medium");
     expect(embedding.getByText(L.provider.embeddingsStay)).toBeInTheDocument();
     expect(table).toHaveTextContent(`${L.provider.anthropic} · ${L.provider.inUse}`);
     // No warning when the server can switch.
@@ -74,6 +81,55 @@ describe("the provider of the chat calls", () => {
     expect(onSave).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: L.confirm }));
     await waitFor(() => expect(onSave).toHaveBeenCalledWith("LLM_PROVIDER", "anthropic"));
+  });
+
+  it("shows each model's price and says what a switch costs before it is sent", () => {
+    const context = ctx({ prices: PRICES });
+    const data: LimitsPayload = { settings: [PROVIDER], changes: [], context };
+    withLang(<LimitsSection data={data} context={context} busyName={null} errors={{}} generalError={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    const write = within(screen.getByTestId("provider-role-write"));
+    expect(write.getByText("$4.00 / $20.00")).toBeInTheDocument();
+    expect(write.getByText("$0.20 / $1.20")).toBeInTheDocument();
+    expect(within(screen.getByTestId("provider-role-embedding")).getAllByTestId("provider-price")).toHaveLength(1);
+    expect(screen.getByText(L.provider.pricesNote)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(L.settings.LLM_PROVIDER.label), { target: { value: "anthropic" } });
+    fireEvent.click(screen.getByRole("button", { name: L.save }));
+    const role = (r: string, old: string, next: string) => L.confirmProviderPrice
+      .replace("{role}", en.admin.pauses.roles[r as keyof typeof en.admin.pauses.roles])
+      .replace("{old}", old).replace("{new}", next);
+    const expected = `${L.confirmProvider.replace("{provider}", L.choices.LLM_PROVIDER.anthropic)} `
+      + L.confirmProviderPrices.replace("{changes}", [
+        role("bulk", "$0.20 / $1.20", "$0.10 / $0.50"),
+        role("write", "$0.20 / $1.20", "$4.00 / $20.00"),
+        role("chat", "$0.20 / $1.20", "$2.00 / $10.00"),
+      ].join("; "));
+    expect(screen.getByTestId("limit-confirmation")).toHaveTextContent(expected);
+  });
+
+  it("names the provider in the interface's words in the history, the reset button and its confirmation", () => {
+    const set: LimitSetting = { ...PROVIDER, value: "anthropic", source: "override" };
+    const data: LimitsPayload = {
+      settings: [set], context: ctx(),
+      changes: [{ name: "LLM_PROVIDER", action: "set", old: "openai", new: "anthropic", changed_at: "2026-10-29T10:00:00+00:00" }],
+    };
+    withLang(<LimitsSection data={data} context={ctx()} busyName={null} errors={{}} generalError={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    const back = screen.getByRole("button", { name: L.backToServer.replace("{value}", L.choices.LLM_PROVIDER.openai) });
+    expect(screen.getByText(L.historySet.replace("{name}", L.settings.LLM_PROVIDER.label)
+      .replace("{old}", L.choices.LLM_PROVIDER.openai).replace("{new}", L.choices.LLM_PROVIDER.anthropic))).toBeInTheDocument();
+    fireEvent.click(back);
+    expect(screen.getByTestId("limit-confirmation")).toHaveTextContent(L.confirmProvider.replace("{provider}", L.choices.LLM_PROVIDER.openai));
+  });
+
+  it("says a reset that changes only the source in the same words", () => {
+    // The server value is the one in force: the reset changes only the source.
+    const set: LimitSetting = { ...PROVIDER, value: "openai", source: "override" };
+    withLang(<SettingRow setting={set} context={ctx()} busy={false} error={null} onSave={vi.fn()} onReset={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: L.backToServer.replace("{value}", L.choices.LLM_PROVIDER.openai) }));
+    expect(screen.getByTestId("limit-confirmation"))
+      .toHaveTextContent(L.confirmResetSame.replace("{value}", L.choices.LLM_PROVIDER.openai));
   });
 
   it("shows the server's refusal in place, and says why Claude cannot be chosen", () => {

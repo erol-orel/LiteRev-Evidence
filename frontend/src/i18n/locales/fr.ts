@@ -185,6 +185,8 @@ export const fr = {
       },
       confirmResetSame: "Retour à la valeur du serveur ({value}) : rien ne change maintenant, le panneau cesse seulement de la remplacer.",
       confirmProvider: "Dès le prochain appel, les appels par article, de rédaction et de l'assistant sont servis par {provider}. Les embeddings restent chez OpenAI, et le plafond quotidien et le frein comptent et retiennent les appels des deux.",
+      confirmProviderPrices: "Prix par million de jetons, entrée / sortie : {changes}. Chaque fournisseur facture ses appels à son propre compte (ceux de Claude au crédit Anthropic), et la réflexion des modèles Claude de rédaction et de l'assistant est facturée en sortie.",
+      confirmProviderPrice: "{role} de {old} à {new}",
       choices: {
         LLM_PROVIDER: {
           openai: "OpenAI",
@@ -200,6 +202,7 @@ export const fr = {
         embeddingsStay: "reste chez OpenAI",
         noKey: "ANTHROPIC_API_KEY n'est pas définie sur le serveur : Claude ne peut pas être choisi.",
         noSdk: "Le paquet anthropic n'est pas installé sur le serveur : Claude ne peut pas être choisi.",
+        pricesNote: "Prix en dollars par million de jetons, entrée / sortie, tels que le plafond quotidien les compte.",
       },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
@@ -292,6 +295,7 @@ export const fr = {
     assistantBudget: "Le budget quotidien de l'assistant est atteint : réessayez demain.",
     assistantOff: "L'assistant est désactivé sur ce serveur.",
     assistantModel: "Le modèle est momentanément indisponible : réessayez dans un instant.",
+    assistantDeclined: "Le modèle a décliné cette question (filtre de sécurité du fournisseur) : reformulez-la.",
   },
   evidenceStrength: {
     strong: {
@@ -428,7 +432,7 @@ export const fr = {
     forceIndexing: "Indexation…",
     forceIndexDone: "Indexé",
     forceIndexRemaining: "restants",
-    forceIndexCooldown: "En pause (quota OpenAI) - réessayez plus tard",
+    forceIndexCooldown: "En pause (appels aux modèles suspendus : quota, plafond du jour ou frein) - réessayez plus tard",
     chunkDetail: "Détail des chunks",
     chunkFulltext: "Texte intégral (chunks)",
     chunkAbstract: "Résumé (titre + abstract)",

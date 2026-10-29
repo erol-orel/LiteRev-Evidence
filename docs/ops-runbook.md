@@ -597,8 +597,10 @@ model. The panel shows this table under the switch.
 
 Before switching the bulk role over a large corpus, check the Anthropic organisation's rate
 limits in the Console, and run one scenario (and `scripts/gold_standard.py`) on Claude: its
-safety classifiers can decline dual-use virology, a declined answer is empty, and the
-article is then charged an attempt. `LLM_CLAUDE_MODEL_BULK` set to an OpenAI model keeps bulk
+safety classifiers can decline dual-use virology. A declined answer raises a named error
+("Claude (model) declined the request (refusal, category bio)"): the article is charged an
+attempt, a job shows that reason, and the assistant says the question was declined instead of
+keeping the partial answer. `LLM_CLAUDE_MODEL_BULK` set to an OpenAI model keeps bulk
 on OpenAI while write and chat use Claude. Claude takes no temperature and no seed (API
 version 2026-10-21 refuses them), so a repeated call is probable rather than identical.
 
@@ -606,10 +608,14 @@ One meter, one ceiling, one brake. Every Claude call is recorded in `llm_usage` 
 purpose and tokens, with the cache reads and writes in `cache_read_tokens` and
 `cache_write_tokens`, parts of `prompt_tokens`), priced from `llm_usage.py`'s table
 (`LLM_PRICES_JSON` still overrides), counted by `LLM_DAILY_COST_BUDGET_USD` and refused by the
-brake and by `OPENAI_ENABLED=0`, before any request. The monitor shows today's spend per
-provider under the spend bar. An exhausted Anthropic credit (402 `billing_error`) takes the
-long common pause with the reason "Claude credit exhausted": top up the credit, or switch back
-to OpenAI, which lifts that pause at once. Nothing ever moves to the other provider by itself.
+brake and by `OPENAI_ENABLED=0`, before any request. A call that fails after Claude began to
+answer (an overload inside a stream, a dropped connection, a refusal) is recorded too, at what
+it had been billed. The monitor shows today's spend per provider under the spend bar, and the
+switch's confirmation says what each role costs under each provider. An exhausted Anthropic
+credit (402 `billing_error`) takes the long pause with the reason "Claude credit exhausted"
+on the roles Claude answers (bulk, write, chat), never on the embeddings, which stay on
+OpenAI: top up the credit, or switch back to OpenAI, which lifts that pause at once. Nothing
+ever moves to the other provider by itself.
 
 ## 11. The official NUTS list (regions of the whole of Europe)
 
