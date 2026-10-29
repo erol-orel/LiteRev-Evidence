@@ -5,10 +5,38 @@ import {
   effectiveKind,
   looksBoolean,
   scenarioDisplayName,
+  scenarioQueryText,
   yearBoundsFilter,
   yearRangeOf,
   yearSliderBounds,
 } from "./searchText";
+
+describe("scenarioQueryText", () => {
+  // The list of scenarios no longer sends the full expression ready-made: the card
+  // composes it from the row's query, facets and combinator, as the server did
+  // (api/search.py: _combined_query_text, pinned in tests/test_pure.py).
+  it("is the query of a single-query search, trimmed", () => {
+    expect(scenarioQueryText({ query: "  A AND B ", sub_queries: null, combinator: null })).toBe("A AND B");
+    expect(scenarioQueryText({ query: "flu" })).toBe("flu");
+    expect(scenarioQueryText({})).toBe("");
+  });
+
+  it("is the full expression of a multi-facet search, with its operators", () => {
+    const sub = [{ kind: "boolean" as const, text: "A AND B" }, { kind: "natural" as const, text: "C OR D" }];
+    expect(scenarioQueryText({ query: "A AND B", sub_queries: sub, combinator: "union" }))
+      .toBe("(A AND B) OR (C OR D)");
+    expect(scenarioQueryText({ query: "A AND B", sub_queries: sub, combinator: "intersection" }))
+      .toBe("(A AND B) AND (C OR D)");
+    const three = [{ kind: "auto" as const, text: "A" }, { kind: "auto" as const, text: "B" },
+                   { kind: "auto" as const, text: "C", op: "and" as const }];
+    expect(scenarioQueryText({ query: "A", sub_queries: three, combinator: "union" })).toBe("((A) OR (B)) AND (C)");
+  });
+
+  it("falls back to the query when fewer than two facets carry text", () => {
+    const sub = [{ kind: "auto" as const, text: "A" }, { kind: "auto" as const, text: "  " }];
+    expect(scenarioQueryText({ query: "A", sub_queries: sub, combinator: "intersection" })).toBe("A");
+  });
+});
 
 describe("combinedQueryText", () => {
   it("returns the only facet unchanged", () => {
