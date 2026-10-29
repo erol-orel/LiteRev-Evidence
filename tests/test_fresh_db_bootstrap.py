@@ -51,6 +51,11 @@ REQUIRED_TABLES = {
 # query on the production corpus) and /health merely reports engine="like".
 EXPECTED_TABLES = {"llm_usage", "document_search"}
 
+# The per-article attempt counters of the paid passes, all created by the startup DDL
+# (api/schema_boot.py and api/extraction.py), never by a worker thread.
+REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_attempts",
+                            "concepts_attempts"}
+
 
 def _admin_url():
     """A libpq URL for creating/dropping throwaway databases, or None to skip."""
@@ -155,6 +160,9 @@ with main.engine.begin() as c:
     from sqlalchemy import text
     out["_tables"] = sorted(r[0] for r in c.execute(text(
         "SELECT tablename FROM pg_tables WHERE schemaname='public'")))
+    out["_doc_columns"] = sorted(r[0] for r in c.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema='public' AND table_name='literature_document'")))
 print("RESULT " + json.dumps(out))
 """
     env = {**os.environ,
@@ -176,6 +184,13 @@ print("RESULT " + json.dumps(out))
     tables = set(got.pop("_tables"))
     missing = REQUIRED_TABLES - tables
     assert not missing, f"a fresh database is missing required tables: {sorted(missing)}"
+
+    # The attempt counters every paid pass reads from its selection: a missing one makes
+    # the whole selection fail, and the panel with it (a worker thread used to create
+    # them after the app had started serving).
+    columns = set(got.pop("_doc_columns"))
+    lacking = REQUIRED_ATTEMPT_COLUMNS - columns
+    assert not lacking, f"a fresh database is missing attempt counters: {sorted(lacking)}"
 
     unrecorded = EXPECTED_TABLES - tables
     assert not unrecorded, (

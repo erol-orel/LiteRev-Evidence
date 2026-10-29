@@ -60,8 +60,9 @@ def test_both_metadata_paths_share_the_one_write():
     import api.pipeline
 
     for fn in (api.enrichment.extract_metadata_batch, api.pipeline._run_user_scenario_full_pipeline):
-        src = inspect.getsource(fn)
-        assert "METADATA_UPDATE_SQL" in src and "_metadata_update_params(" in src, fn.__name__
+        assert "metadata_one(" in inspect.getsource(fn), fn.__name__
+    shared = inspect.getsource(api.enrichment.metadata_one)
+    assert "METADATA_UPDATE_SQL" in shared and "_metadata_update_params(" in shared
     api_dir = pathlib.Path(api.enrichment.__file__).resolve().parent
     writers = sorted(p.name for p in api_dir.glob("*.py")
                      if "SET metadata_json" in p.read_text(encoding="utf-8"))

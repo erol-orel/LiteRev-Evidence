@@ -13,12 +13,11 @@ from typing import Any
 from fastapi import Depends, Query
 from sqlalchemy import text, bindparam
 
-from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, _norm_lang, app,
-                   engine, logger, redact_keys, require_api_key)
+from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, _norm_lang,
+                   _openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
+                   require_api_key)
 from .documents import (
-    METADATA_UPDATE_SQL,
     _llm_lang_directive,
-    _metadata_update_params,
     _normalize_doi,
     _strategy_is_degraded,
     _truncate_to_tokens,
@@ -3834,47 +3833,73 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         try:
             openai_key = os.getenv("OPENAI_API_KEY")
             if openai_key:
-                from llm_usage import MeteredOpenAI as _OAI_emb
-                _emb_client = _OAI_emb(api_key=openai_key)
+                from llm_usage import MeteredOpenAI as _OAI_emb, ProviderWatch as _EmbWatch
+                from .documents import EmbeddingStopped, _embed_chunks_resilient as _embed_resilient
+                # Un délai, comme les autres clients du pipeline : sans lui (600 s et deux
+                # reprises par défaut), une API pendue gelait l'étape.
+                _emb_client = _OAI_emb(api_key=openai_key, timeout=90.0, purpose="pipeline_embed")
+                # Les morceaux à vectoriser, lus PAR PAGE et non tous en mémoire (un corpus de
+                # 250 000 articles en met des centaines de milliers), par le rédacteur du
+                # worker de fond (`_embed_chunks_resilient`) : un lot refusé pour son contenu
+                # est repris morceau par morceau au lieu d'être perdu entier, et un morceau
+                # refusé trois fois sort de la file (`embedding_attempts`) au lieu d'être
+                # repayé à chaque passage (audit A1-14). Un refus qui ne dit rien des morceaux
+                # (quota, panne, configuration, appel refusé ici) ne leur est pas compté : la
+                # page reste pour le passage suivant, et l'étape s'arrête en disant pourquoi
+                # au premier refus de configuration, ou après plusieurs pannes d'affilée.
+                _EMB_TODO = ("c.embedding IS NULL AND c.chunk_type IN ('title_abstract', 'fulltext_section')"
+                             " AND LENGTH(c.content) > 20 AND COALESCE(c.embedding_attempts, 0) < 3")
+                _EMB_PAGE = 500
                 with engine.connect() as _conn_emb:
-                    _chunks_to_embed = _conn_emb.execute(text("""
-                        SELECT c.id, c.document_id, c.content
+                    _emb_total, _emb_docs_total = _conn_emb.execute(text(f"""
+                        SELECT COUNT(*), COUNT(DISTINCT c.document_id)
                         FROM document_chunk c
                         JOIN article_scenarios ars ON ars.document_id = c.document_id
-                        WHERE ars.scenario_id = :sid
-                          AND c.embedding IS NULL
-                          AND c.chunk_type IN ('title_abstract', 'fulltext_section')
-                          AND LENGTH(c.content) > 20
-                        ORDER BY c.id
-                    """), {"sid": scenario_id}).mappings().fetchall()
-                _emb_total = len(_chunks_to_embed)
-                _emb_docs_total = len({r["document_id"] for r in _chunks_to_embed})
+                        WHERE ars.scenario_id = :sid AND {_EMB_TODO}
+                    """), {"sid": scenario_id}).one()
+                _emb_total, _emb_docs_total = int(_emb_total or 0), int(_emb_docs_total or 0)
                 _emb_done = 0
                 _emb_docs_done: set = set()
                 _emb_errors = 0
-                _emb_batch_size = 100
-                for _bi in range(0, _emb_total, _emb_batch_size):
-                    _batch = _chunks_to_embed[_bi:_bi + _emb_batch_size]
+                _emb_after = 0
+                # La pause commune (`_openai_pause_reason`) est lue avant chaque page ; une
+                # étape qui ne peut faire aucun appel (interrupteur, budget) n'en tente aucun.
+                _emb_watch = _EmbWatch(cooldown=_openai_pause_reason)
+                _emb_watch.preflight("pipeline_embed")
+                while not _emb_watch.stopped():
+                    with engine.connect() as _conn_emb:
+                        _page = _conn_emb.execute(text(f"""
+                            SELECT c.id, c.document_id, c.content
+                            FROM document_chunk c
+                            JOIN article_scenarios ars ON ars.document_id = c.document_id
+                            WHERE ars.scenario_id = :sid AND {_EMB_TODO} AND c.id > :after
+                            ORDER BY c.id
+                            LIMIT :n
+                        """), {"sid": scenario_id, "after": _emb_after, "n": _EMB_PAGE}).mappings().fetchall()
+                    if not _page:
+                        break
+                    _emb_after = int(_page[-1]["id"])
                     try:
-                        _texts = [_truncate_to_tokens(r["content"]) for r in _batch]
-                        _emb_resp = _emb_client.embeddings.create(
-                            model=_model("embedding"),
-                            input=_texts
-                        )
-                        # Batch all updates in a single transaction (not one per chunk)
+                        _n_ok, _failed_ids = _embed_resilient(_emb_client, [dict(r) for r in _page])
+                        _emb_watch.success()
+                    except EmbeddingStopped as _stop:
+                        _emb_watch.failure(_stop.cause)
+                        _pause_after_llm_error(_stop.cause)
+                        _n_ok, _failed_ids = _stop.embedded, _stop.failed
+                        logger.warning(f"Embed {scenario_id}: page refusée, rien n'est compté aux morceaux"
+                                       f" ({redact_keys(_stop.cause)[:200]})")
+                    _emb_done += _n_ok
+                    _emb_errors += len(_failed_ids)
+                    _failed_set = set(_failed_ids)
+                    # Le rédacteur traite la page dans l'ordre : ce qu'il a écrit ou refusé en
+                    # est le début, le reste n'a pas été tenté.
+                    _handled = _page[:_n_ok + len(_failed_ids)]
+                    _emb_docs_done.update(r["document_id"] for r in _handled if r["id"] not in _failed_set)
+                    if _failed_ids:
                         with engine.begin() as _conn_upd:
-                            for _k, _emb_data in enumerate(_emb_resp.data):
-                                _vec_str = "[" + ",".join(str(x) for x in _emb_data.embedding) + "]"
-                                _conn_upd.execute(text("""
-                                    UPDATE document_chunk
-                                    SET embedding = CAST(:vec AS vector)
-                                    WHERE id = :cid
-                                """), {"vec": _vec_str, "cid": _batch[_k]["id"]})
-                                _emb_done += 1
-                                _emb_docs_done.add(_batch[_k]["document_id"])
-                    except Exception as _emb_e:
-                        _emb_errors += len(_batch)
-                        logger.warning(f"Embed batch {_bi}: {_emb_e}")
+                            _conn_upd.execute(text(
+                                "UPDATE document_chunk SET embedding_attempts = COALESCE(embedding_attempts, 0) + 1 "
+                                "WHERE id = ANY(CAST(:ids AS bigint[]))"), {"ids": [int(i) for i in _failed_ids]})
                     update_step("embed", "running",
                                 docs_done=len(_emb_docs_done), docs_total=_emb_docs_total,
                                 chunks_done=_emb_done, chunks_total=_emb_total,
@@ -3882,7 +3907,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 update_step("embed", "done",
                             docs_embedded=len(_emb_docs_done), docs_total=_emb_docs_total,
                             chunks_embedded=_emb_done, chunks_total=_emb_total,
-                            errors=_emb_errors)
+                            errors=_emb_errors, stopped=_emb_watch.reason)
             else:
                 update_step("embed", "skipped", reason="Clé OpenAI non configurée")
         except Exception as _emb_ex:
@@ -4012,73 +4037,38 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         try:
             openai_key = os.getenv("OPENAI_API_KEY")
             if openai_key and not _enrich_waits:
-                from llm_usage import MeteredOpenAI as _OAI
-                from datetime import datetime, timezone
-                from .pico_map import PicoUnreadable, extract_pico, pico_fulltext_chunks
-                _client = _OAI(api_key=openai_key, timeout=90.0)
+                from llm_usage import MeteredOpenAI as _OAI, ProviderWatch as _PicoWatch
+                from .enrichment import pico_todo_sql, run_pico_rows
+                _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pipeline_pico")
                 # Le PICO est AFFICHÉ tel quel (onglet PICO, export CSV) : sa PROSE suit
                 # donc la langue de l'interface, comme le reste du pipeline. `study_design`
                 # et `finding_direction` restent en anglais : ce sont des identifiants que
                 # le code regroupe et compte (digest, carte des concepts), et les traduire
                 # scinderait « cohort » et « cohorte » en deux catégories pour le même devis.
-                # Le prompt, le texte lu et la normalisation sont ceux de tous les
-                # rédacteurs PICO (api/pico_map) : cette étape ne lisait que le résumé.
+                # La sélection (`pico_todo_sql`) et le rédacteur (`run_pico_rows`) sont ceux
+                # du lot et du worker de fond : cette étape avait ses propres littéraux, une
+                # boucle série, et pouvait payer un article que le worker traitait au même
+                # moment (audit A1-08, A5-10).
                 _pico_lang = _llm_lang_directive(lang)
                 with engine.connect() as conn:
-                    pico_rows = conn.execute(text("""
-                        SELECT ld.id, ld.title, ld.abstract
+                    pico_rows = conn.execute(text(f"""
+                        SELECT ld.id, ld.title, ld.abstract, ld.has_fulltext
                         FROM literature_document ld
                         JOIN article_scenarios asn ON asn.document_id = ld.id
                         WHERE asn.scenario_id = :sid
                           AND ld.project_context = 'literev'
-                          AND (""" + _enrich_gate() + """)
-                          AND (ld.pico_json IS NULL OR (ld.pico_json->>'pico_confidence')::float < 0.5)
-                          AND ld.abstract IS NOT NULL AND length(ld.abstract) > 50
-                          AND COALESCE(ld.pico_attempts, 0) < 3  -- borne les échecs déterministes (token-bleed)
+                          AND ({_enrich_gate()})
+                          AND {pico_todo_sql('ld')}
                         ORDER BY ld.id
                     """), {"sid": scenario_id}).mappings().fetchall()
 
-                pico_extracted = 0
-                pico_errors = 0
-                for row in pico_rows:
-                    try:
-                        with engine.connect() as _ftc:
-                            _chunks = pico_fulltext_chunks(_ftc, row["id"])
-                        pico, _pico_src = extract_pico(_client, row["title"], row["abstract"], _chunks,
-                                                       lang_directive=_pico_lang,
-                                                       label=f"Pipeline PICO {row['id']}")
-                    except PicoUnreadable as e:
-                        # Réponse reçue mais inutilisable → COMPTE la tentative (borne le
-                        # token-bleed d'une sortie déterministe malformée).
-                        logger.warning(f"Pipeline PICO parse article {row['id']}: {e}")
-                        try:
-                            with engine.begin() as conn:
-                                conn.execute(text(
-                                    "UPDATE literature_document SET pico_attempts = COALESCE(pico_attempts, 0) + 1 WHERE id = :aid"
-                                ), {"aid": row["id"]})
-                        except Exception:
-                            pass
-                        pico_errors += 1
-                        _time.sleep(0.05)
-                        continue
-                    except Exception as e:
-                        logger.warning(f"Pipeline PICO API article {row['id']}: {e}")
-                        pico_errors += 1
-                        _time.sleep(0.05)
-                        continue  # transitoire - ne PAS consommer une tentative
-                    try:
-                        with engine.begin() as conn:
-                            conn.execute(text("""
-                                UPDATE literature_document
-                                SET pico_json = CAST(:pico AS jsonb), pico_extracted_at = :ts,
-                                    pico_attempts = COALESCE(pico_attempts, 0) + 1
-                                WHERE id = :article_id
-                            """), {"pico": json.dumps(pico), "ts": datetime.now(timezone.utc), "article_id": row["id"]})
-                        pico_extracted += 1
-                    except Exception as e:
-                        logger.warning(f"Pipeline PICO write article {row['id']}: {e}")
-                        pico_errors += 1
-                    _time.sleep(0.05)
+                _pico_watch = _PicoWatch(cooldown=_openai_pause_reason)
+                _pc = run_pico_rows(pico_rows, _client, lang_directive=_pico_lang, label="Pipeline PICO",
+                                    watch=_pico_watch,
+                                    progress=lambda d, t: update_step("pico", "running", done=d, total=t))
+                pico_extracted = _pc["done"]
+                pico_errors = _pc["failed"] + _pc["transient"]
+                pico_skipped = _pc["skipped"] + _pc["busy"]
                 # Le résultat principal des articles PERTINENTS dont le PICO précède ce champ
                 # (écrit avant qu'un rédacteur ne le demande) : une passe courte, une fois
                 # par article et mise en cache, sur tous ceux qui en manquent. Le brief,
@@ -4107,6 +4097,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                             total_articles=_pico_total_in_scenario,
                             pct=round(_pico_total_with / _pico_total_in_scenario * 100, 1) if _pico_total_in_scenario > 0 else 0,
                             errors=pico_errors,
+                            skipped=pico_skipped,
+                            paused=_pico_watch.reason,
                             findings_status=_findings.get("status"),
                             findings_filled=_findings.get("done", 0),
                             findings_failed=_findings.get("failed", 0))
@@ -4121,30 +4113,19 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         try:
             openai_key = os.getenv("OPENAI_API_KEY")
             if openai_key and not _enrich_waits:
-                from llm_usage import MeteredOpenAI as _OAI2
-                from datetime import datetime, timezone
-                from .pico_map import json_completion
+                from llm_usage import MeteredOpenAI as _OAI2, ProviderWatch as _MetaWatch
+                from .enrichment import metadata_one, metadata_system_prompt, metadata_todo_sql
                 # Un délai, comme tous les autres appels : sans lui, une requête pendue
                 # bloquait l'étape, et le pipeline avec elle.
-                _client2 = _OAI2(api_key=openai_key, timeout=90.0)
+                _client2 = _OAI2(api_key=openai_key, timeout=90.0, purpose="pipeline_metadata")
+                # Le prompt, la sélection et le rédacteur sont ceux du lot /metadata/extract :
+                # l'étape avait les siens, déjà divergents, et sans compteur d'essais un
+                # échec déterministe était repayé à chaque passage (audit A1-07, A5-02).
                 # Seul `primary_outcome` est de la prose affichée : il suit la langue de
-                # l'interface. Tous les autres champs sont des VALEURS D'ÉNUMÉRATION que le
-                # code compare et regroupe (study_type → study_design, setting, funding,
-                # bias_risk, country en ISO2) : elles restent en anglais.
-                system_prompt_meta = (
-                    "You are a biomedical librarian. Extract metadata from this article and return ONLY valid JSON:\n"
-                    '{"study_type":"RCT|Cohort|Case-control|Cross-sectional|Systematic review|Meta-analysis|Case report|Editorial|Other",'
-                    '"sample_size":null,"country":"ISO2 or null","setting":"hospital|prehospital|community|other|null",'
-                    '"primary_outcome":"brief description or null","funding":"public|industry|mixed|not reported",'
-                    '"bias_risk":"low|moderate|high|unclear","metadata_confidence":0.0-1.0}\n'
-                    "Return ONLY the JSON. Every field except \"primary_outcome\" is an "
-                    "identifier: keep it in English, exactly from the lists above. Do not "
-                    "use the em dash character."
-                    + _llm_lang_directive(lang)
-                    + " That language applies to \"primary_outcome\" only."
-                )
+                # l'interface, les autres champs restent des identifiants anglais.
+                system_prompt_meta = metadata_system_prompt(lang)
                 with engine.connect() as conn:
-                    meta_rows = conn.execute(text("""
+                    meta_rows = conn.execute(text(f"""
                         SELECT ld.id, ld.title, ld.abstract, ld.source, ld.year,
                                ld.citation_count, ld.open_access,
                                ld.study_design, ld.sample_size
@@ -4152,40 +4133,28 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                         JOIN article_scenarios asn ON asn.document_id = ld.id
                         WHERE asn.scenario_id = :sid
                           AND ld.project_context = 'literev'
-                          AND (""" + _enrich_gate() + """)
-                          AND (ld.metadata_json IS NULL OR ld.metadata_json = '{}'::jsonb)
+                          AND ({_enrich_gate()})
+                          AND {metadata_todo_sql('ld')}
                         ORDER BY ld.id
                     """), {"sid": scenario_id}).mappings().fetchall()
 
+                _meta_watch = _MetaWatch(cooldown=_openai_pause_reason)
                 meta_extracted = 0
                 meta_errors = 0
-                for row in meta_rows:
-                    try:
-                        def _ask_meta(messages):
-                            return _client2.chat.completions.create(
-                                model=_model("bulk"),
-                                messages=messages,
-                                temperature=0.1,
-                                max_tokens=300,
-                                response_format={"type": "json_object"},
-                            )
-
-                        # Coupée au plafond, la réponse est redemandée une fois, plus courte,
-                        # au lieu de remonter en erreur d'analyse JSON.
-                        metadata = json.loads(json_completion(
-                            _ask_meta,
-                            [{"role": "system", "content": system_prompt_meta},
-                             {"role": "user", "content": f"Title: {row['title']}\n\nAbstract: {(row['abstract'] or '')[:2000]}"}],
-                            f"Pipeline metadata {row['id']}"))
-                        metadata["metadata_confidence"] = float(metadata.get("metadata_confidence", 0.5))
-                        # Colonnes structurées (study_design / sample_size) et quality_score
-                        # déterministe, par l'écriture commune au lot /metadata/extract.
-                        with engine.begin() as conn:
-                            conn.execute(text(METADATA_UPDATE_SQL),
-                                         _metadata_update_params(row["id"], metadata, row))
+                meta_skipped = 0
+                for _k, row in enumerate(meta_rows):
+                    if _meta_watch.stopped():
+                        # Le reste est sauté d'un coup : il dormait 50 ms par article sans
+                        # rien demander, des heures sur un grand corpus.
+                        meta_skipped += len(meta_rows) - _k
+                        break
+                    _mo = metadata_one(row, _client2, system_prompt_meta, label="Pipeline metadata",
+                                       watch=_meta_watch)
+                    if _mo == "done":
                         meta_extracted += 1
-                    except Exception as e:
-                        logger.warning(f"Pipeline metadata article {row['id']}: {e}")
+                    elif _mo == "skipped":
+                        meta_skipped += 1
+                    else:
                         meta_errors += 1
                     _time.sleep(0.05)
                 # Total coverage from DB (includes previously extracted articles)
@@ -4204,7 +4173,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                             total_with_metadata=_meta_total_with,
                             total_articles=_meta_total_in_scenario,
                             pct=round(_meta_total_with / _meta_total_in_scenario * 100, 1) if _meta_total_in_scenario > 0 else 0,
-                            errors=meta_errors)
+                            errors=meta_errors,
+                            skipped=meta_skipped,
+                            paused=_meta_watch.reason)
             else:
                 update_step("metadata", "skipped",
                             reason=_WAIT_REASON if _enrich_waits else "Clé OpenAI non configurée")

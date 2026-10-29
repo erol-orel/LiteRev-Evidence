@@ -1852,6 +1852,10 @@ export interface ExtractionStatus {
   n_pending: number;
   n_observations: number;
   n_given_up: number;
+  /** Of `n_given_up`: never extracted (`unread`), or extracted from the abstract and not from the
+   *  full text that arrived since (`reread`). */
+  n_given_up_unread?: number;
+  n_given_up_reread?: number;
   /** Read through the condensed retry: the answer was cut off, so fewer rows were kept. */
   n_condensed?: number;
   /** Read from a text cut at `max_chars` characters: the end of the paper was not read. */

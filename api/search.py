@@ -2854,6 +2854,20 @@ def _scoring_question_cache_key(query: str) -> str:
     return key
 
 
+def _remember_unusable_question(cache_key: str) -> None:
+    """La marque négative d'une stratégie dont le modèle n'a pas su faire une question : en
+    mémoire, et en base sous la clé versionnée du prompt. Jamais bloquant."""
+    _SCORING_QUESTION_CACHE[cache_key] = ""
+    try:
+        with engine.begin() as _qw:
+            _qw.execute(text(
+                "INSERT INTO search_strategy_cache (query_key, strategy) "
+                "VALUES (:k, CAST(:s AS jsonb)) ON CONFLICT (query_key) DO NOTHING"),
+                {"k": cache_key, "s": json.dumps({"question": "", "unusable": True})})
+    except Exception as _we:                                 # noqa: BLE001 - jamais bloquant
+        logger.warning(f"_generate_scoring_question negative cache write: {_we}")
+
+
 def _generate_scoring_question(query: str) -> str:
     """La question d'une stratégie booléenne, en une phrase, par le modèle `bulk`.
 
@@ -2877,6 +2891,13 @@ def _generate_scoring_question(query: str) -> str:
             if _stored:
                 _SCORING_QUESTION_CACHE[_cache_key] = _stored
                 return _stored
+            if _qrow["strategy"].get("unusable"):
+                # Le modèle a déjà répondu, et sa réponse ne faisait pas une question : la
+                # même stratégie lui redonnerait la même réponse (température 0). La
+                # marque porte la version du prompt (dans la clé) : un prompt nouveau
+                # redemande une fois (audit A2-20).
+                _SCORING_QUESTION_CACHE[_cache_key] = ""
+                return ""
     except Exception as _ce:                                 # noqa: BLE001 - jamais bloquant
         logger.warning(f"_generate_scoring_question DB cache read: {_ce}")
     openai_key = os.getenv("OPENAI_API_KEY")
@@ -2899,16 +2920,25 @@ def _generate_scoring_question(query: str) -> str:
         _parsed = json.loads(_json_content(_response, label="scoring question"))
         _question = " ".join(str((_parsed or {}).get("question") or "").split())
     except Exception as _e:                                  # noqa: BLE001
-        logger.warning(f"_generate_scoring_question failed: {_e}")
+        from llm_usage import is_transient_llm_error as _is_transient
+        if _is_transient(_e):
+            # Panne, quota, appel refusé : rien n'est retenu, le prochain passage redemande.
+            logger.warning(f"_generate_scoring_question failed (transient): {_e}")
+            return ""
+        # Réponse coupée ou illisible : déterministe, retenue comme inutilisable.
+        logger.warning(f"_generate_scoring_question: réponse inutilisable ({_e}), la requête est gardée.")
+        _remember_unusable_question(_cache_key)
         return ""
     # Ce que le modèle rend n'est une question que s'il a suivi la consigne : une stratégie
     # recopiée (opérateurs, tags de champ) serait exactement le texte qu'on cherche à
     # quitter, et une phrase vide ou tronquée n'ordonne rien. Dans ces cas : pas de
-    # question, la requête reste.
+    # question, la requête reste, et la réponse est retenue comme inutilisable pour que
+    # chaque populate ne la repaie pas (audit A2-20).
     if not _question or len(_question) < 40 or _is_boolean_strategy(_question):
         if _question:
             logger.warning(f"_generate_scoring_question: réponse inutilisable "
                            f"({len(_question)} caractères), la requête est gardée.")
+        _remember_unusable_question(_cache_key)
         return ""
     _question = _question[:SCORING_QUESTION_MAX_CHARS]
     try:

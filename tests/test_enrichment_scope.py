@@ -115,7 +115,9 @@ def seeded(db_conn):
             "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL DEFAULT 'pubmed',"
             "abstract text, year int, is_duplicate boolean DEFAULT false, screening_status text,"
             "doi text, has_fulltext boolean, pico_json jsonb, pico_attempts int DEFAULT 0,"
-            "metadata_json jsonb, journal text, created_at timestamptz DEFAULT now(),"
+            "pico_fulltext_attempted boolean DEFAULT false,"
+            "metadata_json jsonb, metadata_attempts int DEFAULT 0, journal text,"
+            "created_at timestamptz DEFAULT now(),"
             "project_context text DEFAULT 'literev')")
         cur.execute(
             "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
@@ -144,12 +146,14 @@ def seeded(db_conn):
         # relecteur bien qu'au-dessus ; 6 repêché à la main bien que dessous.
         cur.execute(
             "INSERT INTO literature_document (id, title, abstract, is_duplicate, doi) VALUES "
-            "(1, 'A', 'abstract one long enough to count', false, '10.1/a'),"
-            "(2, 'B', 'abstract two long enough to count', false, '10.1/b'),"
-            "(3, 'C', 'abstract three long enough to count', false, '10.1/c'),"
+            # Readable abstracts: longer than PICO_MIN_ABSTRACT_CHARS, the one rule the
+            # batch, the pipeline step and this panel now share.
+            "(1, 'A', 'abstract one, long enough for the PICO pass to read it and count it', false, '10.1/a'),"
+            "(2, 'B', 'abstract two, long enough for the PICO pass to read it and count it', false, '10.1/b'),"
+            "(3, 'C', 'abstract three, long enough for the PICO pass to read it and count it', false, '10.1/c'),"
             "(4, 'D', 'a flagged duplicate', true, '10.1/d'),"
             "(5, 'E', 'set aside by a reviewer', false, '10.1/e'),"
-            "(6, 'F', 'rescued by a reviewer', false, NULL)")
+            "(6, 'F', 'rescued by a reviewer, with an abstract long enough for the PICO pass to read', false, NULL)")
         cur.execute(
             "INSERT INTO article_scenarios (scenario_id, document_id, similarity_score, screening_status) VALUES "
             "(%s, 1, 0.90, NULL), (%s, 2, 0.60, NULL), (%s, 3, 0.10, NULL),"

@@ -204,8 +204,9 @@ def test_a_cut_answer_is_asked_again_condensed_and_says_so():
     assert "at most 50 observations" in second and chr(0x2014) not in second
     assert seen[0]["max_tokens"] == seen[1]["max_tokens"] == extraction._EXTRACTION_MAX_TOKENS
     assert out["condensed"] is True
-    # The record names the prompt that actually produced the rows.
-    assert out["prompt_sha"] != extraction.PROMPT_SHA
+    # One prompt, one fingerprint: `condensed` says which papers took the second road. The
+    # condensed rule used to change the sha, and one register showed two prompts (audit A5-30).
+    assert out["prompt_sha"] == extraction.PROMPT_SHA
 
 
 def test_an_answer_that_fits_is_not_condensed():
