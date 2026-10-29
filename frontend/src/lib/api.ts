@@ -3003,6 +3003,7 @@ export interface UserScenario extends GesicaScenario {
    *  "auto", a new scenario's pipeline resumes on its own the next day; "manual", an existing
    *  one waits to be relaunched. Set by the list of scenarios only. */
   pipeline_budget_paused_at?: string | null;
+  pipeline_budget_paused_by?: "ceiling" | "brake" | null;
   pipeline_budget_resume?: "auto" | "manual" | null;
 }
 
@@ -3093,6 +3094,9 @@ export interface UserScenarioPipelineStatus {
   // Des étapes payantes ont été refusées par le plafond quotidien de dépense OpenAI : « auto »,
   // le pipeline d'un scénario neuf reprend seul le lendemain ; « manual », on le relance.
   waiting_budget?: "auto" | "manual" | null;
+  /** What refused the paid steps: the daily ceiling (resumes after midnight) or the admin
+   *  panel's emergency brake (resumes once it is released). */
+  waiting_for?: "ceiling" | "brake" | null;
   // Coupé par un redémarrage du serveur et non relancé (scénario existant).
   interrupted?: boolean;
   message?: string;

@@ -196,7 +196,10 @@ required for the app to run - they're guardrails.
   sudo systemctl restart literev-api
   ```
   With no `SENTRY_DSN` (or no `sentry-sdk` installed) it's a no-op - errors still
-  hit journalctl via the middleware above.
+  hit journalctl via the middleware above. Every event and transaction goes through
+  `api/core.py` `_scrub_sentry_event` before it is sent: the `X-Admin-Key` and `X-API-Key`
+  headers are masked and every text runs through `redact_keys`, since Sentry reads the
+  request's headers itself and its own filter knows `X-Api-Key` but not `X-Admin-Key`.
 
 ### 7a′. Slow requests and process memory (in code, already shipped)
 - Every request slower than `SLOW_REQUEST_MS` (default 2000) is logged at
@@ -522,6 +525,14 @@ today's spend while it refuses calls lifts the refusal at once and relaunches th
 stopped today, by the rule of the next day (scenarios new at the refusal only).
 If the brake is on at that moment, it still holds every call: those pipelines are relaunched
 when the brake is released.
+
+A pipeline whose paid steps the brake refused does not end "done": it waits, like one the
+ceiling stopped (`pipeline_budget_paused_at`, with `pipeline_budget_paused_by = 'brake'`). A
+new scenario's is relaunched as soon as the brake is released (by the panel at once, or by
+the background worker's next cycle), the same day; an older scenario's card says to relaunch
+it once the brake is released. Raising `EXTRACTION_MAX_CHARS` makes the papers read from a text
+cut at a smaller limit due again, and paid for, at the next extraction run of their scenario:
+the confirmation says how many.
 
 The brake and a ceiling changed here reach every process that meters its OpenAI calls, not
 only the API: `llm_usage.configure(engine)` gives the overrides its engine, so the nightly

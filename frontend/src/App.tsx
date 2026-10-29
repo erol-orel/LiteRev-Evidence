@@ -1542,16 +1542,20 @@ function ScenariosView({
 
         {/* Le plafond quotidien de dépense OpenAI a refusé des étapes payantes : le pipeline
             d'un scénario neuf reprend seul le lendemain, celui d'un scénario existant attend
-            qu'on le relance. Lu dans le statut suivi pendant cette session, sinon dans la liste. */}
+            qu'on le relance. Le frein d'urgence du panneau d'administration de même, mais la
+            reprise vient quand il est desserré, pas à minuit. Lu dans le statut suivi pendant
+            cette session, sinon dans la liste. */}
         {isUser && (() => {
           const live = pipelineStatuses[scenario.id];
           const resume = live
             ? (live.overall_status === 'done' ? live.waiting_budget : null)
             : ((scenario as any).pipeline_budget_paused_at ? ((scenario as any).pipeline_budget_resume ?? 'manual') : null);
+          const brake = (live ? live.waiting_for : (scenario as any).pipeline_budget_paused_by) === 'brake';
+          const key = brake
+            ? (resume === 'auto' ? "scenarios.pipelineWaitingBrakeAuto" : "scenarios.pipelineWaitingBrakeManual")
+            : (resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual");
           return resume ? (
-            <div className="mt-2 pl-12 text-[11px] text-amber-300/90">
-              {t(resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual")}
-            </div>
+            <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t(key)}</div>
           ) : null;
         })()}
 

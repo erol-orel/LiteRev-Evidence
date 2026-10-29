@@ -166,7 +166,10 @@ export interface MonitorPayload {
     count: number;
     items: MonitorProcess[];
     worker: WorkerState;
-    budget_waiting: Array<{ scenario_id: string; scenario_name: string | null; paused_at: string | null; resumes_alone: boolean }>;
+    /** Pipelines whose paid steps were refused: by the daily ceiling (they resume after midnight)
+     *  or by the admin brake (they resume when it is released). */
+    budget_waiting: Array<{ scenario_id: string; scenario_name: string | null; paused_at: string | null;
+      resumes_alone: boolean; by?: "ceiling" | "brake" }>;
     interrupted: Array<{ scenario_id: string; scenario_name: string | null; what: "pipeline" | "search"; at: string | null }>;
   };
   system: {
@@ -207,6 +210,10 @@ export interface LimitsContext {
   budget_resets_at: string;
   ceiling_refusing: boolean;
   brake_on: boolean;
+  /** The papers read from a text cut at the size limit, by the limit they were cut at; null
+   *  when the server could not count them. Raising EXTRACTION_MAX_CHARS above a limit makes
+   *  those papers due again, and paid for, at the next extraction run of their scenario. */
+  extraction_cut?: Array<{ max_chars: number; papers: number }> | null;
 }
 
 export interface LimitsPayload {
@@ -272,6 +279,24 @@ export const TONE_TEXT: Record<ShareTone, string> = {
   danger: "text-rose-300",
 };
 
+/** A switch's hues, on and off. The danger hue only for the emergency brake pulled: the other
+ *  switches (the worker's PICO, the pipeline after a search) are on by default, and their
+ *  normal state drawn in the same alarm red hid which one was the alarm. The knob moves to the
+ *  right end of its track when on. Theme hues only. */
+export function switchTone(name: string, on: boolean): { track: string; knob: string } {
+  if (!on) return { track: "border-white/15 bg-white/5", knob: "translate-x-0 bg-white/40" };
+  return name === "OPENAI_PAUSED"
+    ? { track: "border-rose-500/40 bg-rose-500/20", knob: "translate-x-3 bg-rose-400" }
+    : { track: "border-emerald-500/40 bg-emerald-500/20", knob: "translate-x-3 bg-emerald-400" };
+}
+
+/** The Confirm of a limit's change: a tinted amber with its lightest shade as text, which the
+ *  light theme turns into the darkest (amber-100 becomes amber-900). White on a solid
+ *  amber-500 read at about 2.1:1 in both themes, since 500 is the one shade the light theme
+ *  keeps; a darker solid does not help either, as amber-700 or brand-600 turn into their pale
+ *  opposite there. */
+export const CONFIRM_BUTTON = "border-amber-500/60 bg-amber-500/25 text-amber-100 hover:bg-amber-500/35";
+
 /** The width of the bar, in percent of its track, 0 to 100. */
 export function barPercent(share: number | null | undefined): number {
   if (share == null || !Number.isFinite(share)) return 0;
@@ -305,12 +330,22 @@ export function ceilingHint(spend: Pick<MonitorSpend, "ceiling_reached_at" | "da
   return "spend.notBeforeReset";
 }
 
-/** A time of day in the interface's language, or "-". */
-export function formatClock(iso: string | null | undefined, lang: "fr" | "en" = "en"): string {
+/** A time of day in the interface's language, or "-". In `timeZone` when one is given (the
+ *  budget's, Europe/Zurich: the reset is midnight THERE, whatever the browser's zone), else in
+ *  the browser's own zone; a zone the browser does not know falls back to its own. */
+export function formatClock(iso: string | null | undefined, lang: "fr" | "en" = "en", timeZone?: string): string {
   if (!iso) return "-";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "-";
-  return d.toLocaleTimeString(lang === "fr" ? "fr-CH" : "en-GB", { hour: "2-digit", minute: "2-digit" });
+  const locale = lang === "fr" ? "fr-CH" : "en-GB";
+  if (timeZone) {
+    try {
+      return d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", timeZone });
+    } catch {
+      /* an unknown zone: the browser's own below */
+    }
+  }
+  return d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 }
 
 /** A setting's value as the panel shows it. */
@@ -412,6 +447,20 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
   if (s.name === "OPENAI_PAUSED") {
     return next ? t("admin.limits.confirmBrakeOn") : t("admin.limits.confirmBrakeOff");
   }
+  if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
+    // Raised: every paper cut at a smaller limit is due again, and paid for, at the next
+    // extraction run of its scenario (extraction._cut_under_smaller_limit).
+    const generic = t("admin.limits.confirmGeneric")
+      .replace("{name}", label).replace("{old}", oldText).replace("{new}", newText)
+      .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
+    const n = papersDueAgain(ctx, Number(s.value), Number(next));
+    if (n === 0) return generic;
+    const reread = n == null
+      ? t("admin.limits.confirmMaxCharsRereadUnknown").replace("{new}", newText)
+      : t("admin.limits.confirmMaxCharsReread").replace("{n}", n.toLocaleString("en-US").replace(/,/g, " "))
+        .replace("{new}", newText);
+    return `${generic} ${reread}`;
+  }
   if (s.name === "LLM_DAILY_COST_BUDGET_USD") {
     const spent = ctx?.cost_today_usd ?? null;
     const n = Number(next);
@@ -439,6 +488,17 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
 }
 
+/** How many papers raising the extraction's text limit from `current` to `next` makes due
+ *  again: those cut at a limit from `current` (included) up to `next` (excluded). Those cut
+ *  below `current` are due already, whatever the change. Null when the server could not count
+ *  them; 0 when the limit is not raised. */
+export function papersDueAgain(ctx: Pick<LimitsContext, "extraction_cut"> | null, current: number, next: number): number | null {
+  if (!(next > current)) return 0;
+  const groups = ctx?.extraction_cut;
+  if (!Array.isArray(groups)) return null;
+  return groups.filter((g) => g.max_chars >= current && g.max_chars < next).reduce((sum, g) => sum + g.papers, 0);
+}
+
 /** What going back to the server value will do: the change it makes, or, when the server value
  *  is the one in force already, that nothing changes but the source. */
 export function resetConfirmationText(s: LimitSetting, ctx: LimitsContext | null, t: Translate): string {
@@ -464,5 +524,10 @@ export function parseSettingInput(s: Pick<LimitSetting, "kind" | "min" | "max">,
   if (s.kind === "int" && !Number.isInteger(n)) return null;
   if (s.min != null && n < s.min) return null;
   if (s.max != null && n > s.max) return null;
-  return s.kind === "usd" ? Math.round(n * 100) / 100 : n;
+  if (s.kind !== "usd") return n;
+  // To the cent, as the server stores it. A positive amount below half a cent would become 0,
+  // which means NO ceiling: refused, as the server refuses it.
+  const cents = Math.round(n * 100) / 100;
+  if (n > 0 && cents === 0) return null;
+  return cents === 0 ? 0 : cents;
 }

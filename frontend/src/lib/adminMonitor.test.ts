@@ -15,9 +15,11 @@ import {
   createAdminPoller,
   fetchAdminMonitor,
   formatAge,
+  formatClock,
   formatUsd,
   getAdminKey,
   isRateLimited,
+  papersDueAgain,
   parseSettingInput,
   putAdminLimits,
   resetConfirmationText,
@@ -155,6 +157,28 @@ describe("formatting", () => {
     expect(parseSettingInput(int, "4.5")).toBeNull();
     expect(parseSettingInput(int, "0")).toBeNull();
   });
+
+  it("refuses a positive amount that would round to no ceiling, as the server does", () => {
+    const usd = { kind: "usd" as const, min: 0, max: 500 };
+    expect(parseSettingInput(usd, "0.004")).toBeNull();
+    expect(parseSettingInput(usd, "-0.004")).toBeNull();
+    expect(parseSettingInput(usd, "500.004")).toBeNull();
+    expect(parseSettingInput(usd, "0.006")).toBe(0.01);
+    expect(Object.is(parseSettingInput(usd, "-0"), 0)).toBe(true);
+    expect(parseSettingInput(usd, "0")).toBe(0);
+  });
+
+  it("writes the budget's times in the budget's zone, whatever the browser's", () => {
+    // Midnight in Geneva on 30 October 2026 (CET, UTC+1), the ceiling's reset.
+    const reset = "2026-10-29T23:00:00+00:00";
+    expect(formatClock(reset, "en", "Europe/Zurich")).toBe("00:00");
+    expect(formatClock(reset, "en", "America/New_York")).toBe("19:00");
+    // A zone the browser does not know: its own zone, never an error.
+    const own = new Date(reset).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+    expect(formatClock(reset, "en", "Not/AZone")).toBe(own);
+    expect(formatClock(reset, "en")).toBe(own);
+    expect(formatClock(null, "en", "Europe/Zurich")).toBe("-");
+  });
 });
 
 describe("polling", () => {
@@ -279,6 +303,27 @@ describe("the confirmation of a change", () => {
     expect(text).toContain(en.admin.limits.settings.EXTRACTION_WORKERS.label);
     expect(text).toContain("4 → 8");
     expect(text).toContain(en.admin.limits.applies.next_run);
+  });
+
+  it("says that a higher text limit reads again, and pays for, the papers cut below it", () => {
+    const maxChars: LimitSetting = { ...budget, name: "EXTRACTION_MAX_CHARS", kind: "int", value: 300000,
+                                     unit: "characters", min: 4000, max: 1000000, applies: "next_call" };
+    const cut = { ...ctx, extraction_cut: [{ max_chars: 60000, papers: 5 }, { max_chars: 300000, papers: 12 },
+                                           { max_chars: 450000, papers: 2 }, { max_chars: 600000, papers: 7 }] };
+    // Raised to 600,000: those cut at 300,000 and 450,000 are due again; those cut at 60,000
+    // were due already, those at 600,000 are not.
+    expect(papersDueAgain(cut, 300000, 600000)).toBe(14);
+    const up = confirmationText(maxChars, 600000, cut, t);
+    expect(up).toContain("300 000 → 600 000");
+    expect(up).toContain(en.admin.limits.confirmMaxCharsReread.replace("{n}", "14").replace("{new}", "600 000"));
+    // The count unknown: said without it.
+    expect(confirmationText(maxChars, 600000, { ...ctx, extraction_cut: null }, t))
+      .toContain(en.admin.limits.confirmMaxCharsRereadUnknown.replace("{new}", "600 000"));
+    // No paper cut in between, or the limit lowered: the plain sentence.
+    expect(confirmationText(maxChars, 400000, { ...ctx, extraction_cut: [{ max_chars: 60000, papers: 5 }] }, t))
+      .not.toContain("paid for");
+    expect(papersDueAgain(cut, 300000, 100000)).toBe(0);
+    expect(confirmationText(maxChars, 100000, cut, t)).not.toContain("paid for");
   });
 
   it("names each source of a value", () => {

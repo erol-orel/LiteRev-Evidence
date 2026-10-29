@@ -342,9 +342,12 @@ def _scenario_lists(ids: set[str]) -> tuple[dict[str, str], list[dict], list[dic
             if ids:
                 names = {str(r[0]): r[1] for r in c.execute(text(
                     "SELECT id, name FROM user_scenarios WHERE id = ANY(:ids)"), {"ids": sorted(ids)}).all()}
+            # `by`: the ceiling (resumes after midnight) or the admin brake (resumes when it is
+            # released): a pipeline the brake stopped waits too, it has not finished.
             waiting = [{"scenario_id": r[0], "scenario_name": r[1], "paused_at": _as_iso(r[2]),
-                        "resumes_alone": bool(r[3])} for r in c.execute(text(f"""
-                SELECT id, name, pipeline_budget_paused_at, {budget_resume_sql()}
+                        "resumes_alone": bool(r[3]), "by": r[4]} for r in c.execute(text(f"""
+                SELECT id, name, pipeline_budget_paused_at, {budget_resume_sql()},
+                       COALESCE(pipeline_budget_paused_by, 'ceiling')
                 FROM user_scenarios
                 WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
                 ORDER BY pipeline_budget_paused_at DESC LIMIT 30
@@ -449,6 +452,32 @@ def get_admin_monitor() -> dict[str, Any]:
 
 
 # ── Limits ───────────────────────────────────────────────────────────────────
+def _extraction_cut() -> list[dict[str, int]] | None:
+    """The papers whose structured extraction read a text cut at the size limit, grouped by the
+    limit they were cut at (`max_chars`, 60,000 for an extraction made before it was recorded,
+    as `extraction._cut_under_smaller_limit` reads it). Raising EXTRACTION_MAX_CHARS above that
+    limit makes each of them due again (`_needs_extraction`), and paid for, at the next
+    extraction run of its scenario: the confirmation of the change says how many. Admin only,
+    read when the panel opens and after a change, never polled; bounded to two seconds. None
+    when it cannot be read."""
+    from .extraction import _LEGACY_MAX_CHARS
+    try:
+        with engine.begin() as c:
+            c.execute(text("SET LOCAL statement_timeout = 2000"))
+            rows = c.execute(text("""
+                SELECT CASE WHEN (extraction_json->>'max_chars') ~ '^[1-9][0-9]{0,8}$'
+                            THEN CAST(extraction_json->>'max_chars' AS INTEGER) ELSE :legacy END AS cut_at,
+                       COUNT(*)
+                FROM literature_document
+                WHERE extraction_json IS NOT NULL AND extraction_json->>'truncated' = 'true'
+                GROUP BY 1 ORDER BY 1
+            """), {"legacy": _LEGACY_MAX_CHARS}).all()
+    except Exception as e:                                   # noqa: BLE001 - the confirmation says less
+        logger.debug(f"admin limits: papers cut at the size limit unreadable: {type(e).__name__}")
+        return None
+    return [{"max_chars": int(r[0]), "papers": int(r[1])} for r in rows]
+
+
 def _limits_context() -> dict[str, Any]:
     """What the confirmation of a change needs to say what it will do."""
     try:
@@ -460,7 +489,8 @@ def _limits_context() -> dict[str, Any]:
     return {"cost_today_usd": spent, "daily_cost_budget_usd": _llm_usage.daily_cost_budget_usd(),
             "budget_resets_at": _llm_usage.budget_resets_at().isoformat(),
             "ceiling_refusing": ceiling_refusing(),
-            "brake_on": bool(_llm_usage.openai_paused())}
+            "brake_on": bool(_llm_usage.openai_paused()),
+            "extraction_cut": _extraction_cut()}
 
 
 def _limits_payload() -> dict[str, Any]:
@@ -499,10 +529,13 @@ def _put_the_brake_pause_on() -> None:
 
 def _after_brake_change() -> dict[str, Any]:
     """The brake was set or released. Set: the application's pause is put on now. Released:
-    that pause is lifted at once, and the pipelines the ceiling stopped today are relaunched
-    when calls are allowed now. Such a pipeline with calls allowed means the ceiling was raised
-    while the brake held them (`_after_budget_change` could not relaunch it then), and the
-    panel sends one setting per request, so the release is the moment it can go on."""
+    that pause is lifted at once, and when calls are allowed now, the pipelines waiting are
+    relaunched by the rule of the next day (a scenario new at the refusal, once): those the
+    brake itself stopped (`pipeline_budget_paused_by = 'brake'`, their paid steps refused while
+    it was on), and those the ceiling stopped today. The latter with calls allowed means the
+    ceiling was raised while the brake held them (`_after_budget_change` could not relaunch
+    them then), and the panel sends one setting per request, so the release is the moment they
+    can go on."""
     if _llm_usage.openai_paused():
         _put_the_brake_pause_on()
         return {"on": True}

@@ -5,7 +5,7 @@ import { SettingRow, LimitsSection } from "./AdminLimits";
 import { AdminMonitor } from "./AdminMonitor";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
-import { clearAdminKey, setAdminKey, type LimitSetting, type LimitsPayload } from "../lib/adminMonitor";
+import { CONFIRM_BUTTON, clearAdminKey, setAdminKey, switchTone, type LimitSetting, type LimitsPayload } from "../lib/adminMonitor";
 
 const L = en.admin.limits;
 
@@ -124,6 +124,40 @@ describe("a limit's row", () => {
     expect(screen.getByTestId("limit-confirmation")).toBeInTheDocument();
   });
 
+  it("draws only the pulled brake in the alarm hue, and moves the knob of a switch that is on", () => {
+    const pico: LimitSetting = { ...BRAKE, name: "PICO_AUTOEXTRACT_ENABLED", value: true, default: true,
+                                 fallback: { value: true, source: "default" } };
+    const { rerender } = withLang(<SettingRow setting={pico} context={CTX} busy={false} error={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    const track = () => screen.getByTestId("switch-track").className;
+    const knob = () => screen.getByTestId("switch-knob").className;
+    expect(track()).toContain("emerald");
+    expect(track()).not.toContain("rose");
+    expect(knob()).toContain("translate-x-3");
+    rerender(<LanguageProvider><SettingRow setting={{ ...pico, value: false }} context={CTX} busy={false} error={null}
+      onSave={vi.fn()} onReset={vi.fn()} /></LanguageProvider>);
+    expect(knob()).toContain("translate-x-0");
+    expect(track()).not.toContain("emerald");
+    rerender(<LanguageProvider><SettingRow setting={{ ...BRAKE, value: true }} context={CTX} busy={false} error={null}
+      onSave={vi.fn()} onReset={vi.fn()} emphasis /></LanguageProvider>);
+    expect(track()).toContain("rose");
+    expect(knob()).toContain("translate-x-3");
+    // Every switch but the brake is calm when on.
+    for (const name of ["PICO_AUTOEXTRACT_ENABLED", "AUTO_PIPELINE_AFTER_SEARCH"]) {
+      expect(switchTone(name, true).track).not.toContain("rose");
+    }
+    expect(switchTone("OPENAI_PAUSED", true).track).toContain("rose");
+  });
+
+  it("confirms with text that reads in both themes, not white on a solid amber-500", async () => {
+    withLang(<SettingRow setting={BRAKE} context={CTX} busy={false} error={null} onSave={vi.fn()} onReset={vi.fn()} emphasis />);
+    fireEvent.click(screen.getByRole("switch"));
+    const confirm = screen.getByTestId("limit-confirm");
+    expect(confirm.className).toContain(CONFIRM_BUTTON);
+    expect(confirm.className).not.toContain("text-onsolid");
+    expect(confirm.className).not.toMatch(/(^|\s)bg-amber-500(\s|$)/);
+  });
+
   it("shows the server's error in place", () => {
     withLang(<SettingRow setting={BUDGET} context={CTX} busy={false} error="expected a value from 0 to 500"
       onSave={vi.fn()} onReset={vi.fn()} />);
@@ -224,6 +258,39 @@ describe("the admin monitor", () => {
       .toBeInTheDocument();
     expect(screen.getByText(en.admin.processes.lastCycle.replace("{start}", clock("2026-10-29T10:00:00+00:00"))
       .replace("{end}", clock("2026-10-29T10:04:00+00:00")))).toBeInTheDocument();
+  });
+
+  it("says the recent spend is unknown when it cannot be read, instead of zeros", async () => {
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const payload = {
+      generated_at: "2026-10-29T10:00:00+00:00",
+      spend: { cost_today_usd: 6.5, daily_cost_budget_usd: 10, budget_source: "env", share_used: 0.65,
+               budget_resets_at: "2026-10-29T23:00:00+00:00", budget_timezone: "Europe/Zurich",
+               cost_last_15m_usd: 0, cost_last_hour_usd: 0, hourly_rate_usd: 0, ceiling_reached_at: null,
+               calls_last_5m: 0, by_purpose: [], error: "OperationalError: statement timeout" },
+      pauses: { openai_pause: null, ceiling_refusing: false, brake_on: false, calls_allowed: true, refusal: null },
+      processes: { count: 0, items: [], worker: null, interrupted: [],
+                   budget_waiting: [{ scenario_id: "s1", scenario_name: "Braked one", paused_at: null,
+                                      resumes_alone: true, by: "brake" }] },
+      system: {},
+    };
+    vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve(url.endsWith("/admin/monitor")
+      ? { ok: true, status: 200, json: async () => payload }
+      : { ok: false, status: 503, json: async () => ({ detail: "later" }) })));
+    withLang(<AdminMonitor />);
+    expect(await screen.findByTestId("spend-unavailable"))
+      .toHaveTextContent(en.admin.spend.unavailable.replace("{error}", "OperationalError: statement timeout"));
+    expect(screen.queryByText(en.admin.spend.nothingLastHour)).toBeNull();
+    expect(screen.queryByText(en.admin.spend.none)).toBeNull();
+    expect(screen.getByText(en.admin.spend.byPurposeUnavailable)).toBeInTheDocument();
+    expect(screen.queryByText("$0.00")).toBeNull();
+    // The reset at midnight in Geneva, whatever the browser's zone.
+    const resets = screen.getByText(en.admin.spend.resetsAt).parentElement as HTMLElement;
+    expect(resets).toHaveTextContent("00:00");
+    expect(resets).toHaveTextContent("Europe/Zurich");
+    // A pipeline the brake stopped waits, and says so.
+    expect(screen.getByText(/Braked one/).textContent).toContain(en.admin.processes.waitingBrakeAuto);
   });
 
   it("shows today's spend against the ceiling and a distinct state while the brake is on", async () => {

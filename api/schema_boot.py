@@ -839,7 +839,12 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day
     `same_day` : le plafond vient d'être relevé depuis le panneau d'administration au-dessus
     de la dépense du jour (PUT /admin/limits). Les pipelines arrêtés AUJOURD'HUI par le
     plafond sont alors relancés tout de suite, par la même règle (scénario neuf au refus, une
-    fois, par le lanceur de l'application), au lieu d'attendre minuit."""
+    fois, par le lanceur de l'application), au lieu d'attendre minuit.
+
+    Un pipeline arrêté par le FREIN d'urgence du panneau (`pipeline_budget_paused_by =
+    'brake'`) n'attend pas minuit : il est relancé, par la même règle, dès que les appels sont
+    de nouveau permis, c'est-à-dire au premier cycle du worker après que le frein est relâché
+    (ou tout de suite, par le panneau qui le relâche). Ce n'est pas le budget qui manquait."""
     if _openai_pause_reason() is not None or not _llm_usage.calls_allowed():
         return []
     _only_sql = " AND id = :only" if only else ""
@@ -848,9 +853,11 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day
                      "new_hours": relaunch_new_scenario_hours(), **({"only": only} if only else {})}
     with engine.connect() as _c:
         rows = _c.execute(text(f"""
-            SELECT id, pipeline_lang FROM user_scenarios
+            SELECT id, pipeline_lang, COALESCE(pipeline_budget_paused_by, 'ceiling') AS paused_by
+            FROM user_scenarios
             WHERE pipeline_budget_paused_at IS NOT NULL
-              AND pipeline_budget_paused_at < :day_start
+              AND (pipeline_budget_paused_at < :day_start
+                   OR COALESCE(pipeline_budget_paused_by, 'ceiling') = 'brake')
               AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
               AND COALESCE(populate_status, '') <> 'running'
               AND COALESCE(is_system, FALSE) = FALSE
@@ -861,16 +868,20 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day
     for r in rows:
         with engine.begin() as _c:
             claimed = _c.execute(text(
-                "UPDATE user_scenarios SET pipeline_budget_paused_at = NULL "
+                "UPDATE user_scenarios SET pipeline_budget_paused_at = NULL, pipeline_budget_paused_by = NULL "
                 "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL RETURNING id"),
                 {"sid": r["id"]}).first()
         if not claimed:
             continue
         status = _start_full_pipeline(r["id"], r.get("pipeline_lang"))
-        _why = ("plafond relevé depuis le panneau d'administration" if same_day
-                else "journée de Genève passée")
-        logger.warning(f"Budget: pipeline {r['id']} (scénario neuf) arrêté par le plafond quotidien de "
-                       f"dépense OpenAI, {_why} → relancé ({status}).")
+        if r.get("paused_by") == "brake":
+            logger.warning(f"Budget: pipeline {r['id']} (scénario neuf) arrêté par le frein du panneau "
+                           f"d'administration, frein relâché → relancé ({status}).")
+        else:
+            _why = ("plafond relevé depuis le panneau d'administration" if same_day
+                    else "journée de Genève passée")
+            logger.warning(f"Budget: pipeline {r['id']} (scénario neuf) arrêté par le plafond quotidien de "
+                           f"dépense OpenAI, {_why} → relancé ({status}).")
         started.append(r["id"])
     return started
 

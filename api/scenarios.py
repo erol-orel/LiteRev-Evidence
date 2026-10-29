@@ -157,6 +157,11 @@ def _ensure_user_scenarios_table() -> None:
             # (schema_boot.relaunch_budget_paused_pipelines), celui d'un scénario existant
             # attend qu'on le relance. Effacée au lancement suivant et par un pipeline qui finit.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ",
+            # Ce qui a refusé ces étapes, lu avec la marque ci-dessus et seulement avec elle :
+            # `ceiling` (NULL avant cette colonne), le plafond, qui reprend le lendemain ;
+            # `brake`, le frein d'urgence du panneau d'administration (OPENAI_PAUSED), qui
+            # reprend dès qu'il est relâché, quel que soit le jour.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_by VARCHAR(16)",
             # Une recherche qu'un redémarrage a coupée et n'a pas relancée (scénario existant,
             # schema_boot._mark_orphan_stopped) : la carte le dit. Effacée par la recherche ou
             # le pipeline suivants. Le pipeline interrompu, lui, a `pipeline_step`.
@@ -577,6 +582,10 @@ def _user_scenario_to_gesica_format(
         "pipeline_budget_resume": ((("auto" if row["budget_resumes_alone"] else "manual")
                                     if "budget_resumes_alone" in row else None)
                                    if row.get("pipeline_budget_paused_at") else None),
+        # Ce qui l'a arrêté : `ceiling`, le plafond (reprise après minuit), ou `brake`, le
+        # frein du panneau d'administration (reprise quand il est relâché). La carte le dit.
+        "pipeline_budget_paused_by": ((row.get("pipeline_budget_paused_by") or "ceiling")
+                                      if row.get("pipeline_budget_paused_at") else None),
     }
 
 
@@ -645,7 +654,8 @@ def list_user_scenarios() -> list[dict[str, Any]]:
                 us.id, us.name, us.query, us.mode, us.kind, us.filters,
                 us.pinned, us.folder_id, us.created_at, us.created_ip, us.updated_at,
                 us.populate_status, us.pipeline_status, us.pipeline_step, us.pipeline_progress,
-                us.pipeline_done_at, us.pipeline_budget_paused_at, us.populate_interrupted_at,
+                us.pipeline_done_at, us.pipeline_budget_paused_at, us.pipeline_budget_paused_by,
+                us.populate_interrupted_at,
                 {budget_resume_sql('us')} AS budget_resumes_alone,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
@@ -1956,7 +1966,8 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
     # À part, pour qu'une base sans la colonne garde au moins l'état ci-dessus.
     try:
         with engine.begin() as _c:
-            _c.execute(text("UPDATE user_scenarios SET pipeline_budget_paused_at = NULL "
+            _c.execute(text("UPDATE user_scenarios SET pipeline_budget_paused_at = NULL, "
+                            "pipeline_budget_paused_by = NULL "
                             "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL"), {"sid": scenario_id})
     except Exception as _e:                              # noqa: BLE001 - jamais bloquant
         logger.warning(f"pipeline_budget_paused_at {scenario_id}: {_e}")

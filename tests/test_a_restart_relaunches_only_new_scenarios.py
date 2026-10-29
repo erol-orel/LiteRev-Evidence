@@ -43,9 +43,7 @@ class _NoThread:
 
 def _ensure_tables(cur):
     from conftest import ensure_document_columns
-    cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-    if cur.fetchone()[0]:
-        main._ensure_user_scenarios_table()
+    main._ensure_user_scenarios_table()      # idempotent: a column added since is there too
     cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
     cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
                 "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
@@ -427,6 +425,111 @@ def test_a_step_that_reports_the_ceiling_is_this_runs_refusal():
     assert P._budget_refusal_of_this_run(scope, {}) == scope.refused_at
 
 
+# ── The admin brake leaves a pipeline waiting, like the ceiling ─────────────
+# The brake (OPENAI_PAUSED, from the admin panel) refused a running pipeline's paid steps and
+# the pipeline went to its end: `pipeline_done_at` was written, the scenario stopped counting as
+# new, and nothing relaunched it, neither the release of the brake nor a restart. Its scope now
+# hears the brake as it hears the ceiling, and it waits for the brake to be released.
+
+BRAKE_REASON = ("calls refused: OpenAI calls paused from the admin panel [extraction]; "
+                "calls resume when the brake is released")
+
+
+def _pull_the_brake(monkeypatch):
+    """The brake on, as the server's file would set it (the panel's override is read through the
+    same layer, `runtime_settings.value`); no override can hide it in this process."""
+    import runtime_settings as RS
+    monkeypatch.setattr(RS, "overrides", lambda: {})
+    monkeypatch.setenv("OPENAI_PAUSED", "1")
+    assert llm_usage.openai_paused() is True
+
+
+def _release_the_brake(monkeypatch):
+    """What the panel does on release: the brake off, and the pause it put on lifted."""
+    monkeypatch.delenv("OPENAI_PAUSED")
+    C.lift_openai_pause(llm_usage.is_admin_pause_reason)
+    assert llm_usage.calls_allowed() is True
+
+
+def test_the_brake_is_heard_by_the_scope_of_the_work_it_refused(monkeypatch):
+    """A preflight, a check in the run's thread, and a client the run created and handed to a
+    worker thread: each tells the run that the brake refused it, which said nothing before."""
+    import types
+    _pull_the_brake(monkeypatch)
+    with llm_usage.ceiling_scope() as scope:
+        watch = llm_usage.ProviderWatch()
+        assert watch.preflight("extraction") and llm_usage.ADMIN_PAUSE_MARKER in watch.reason
+    assert scope.refused_at is not None and llm_usage.hold_kind(scope.reason) == "brake"
+
+    with llm_usage.ceiling_scope() as scope:
+        with pytest.raises(llm_usage.LLMAdminPaused):
+            llm_usage.check_allowed("brief")
+    assert llm_usage.hold_kind(scope.reason) == "brake"
+
+    sent: list = []
+    with llm_usage.ceiling_scope() as scope:
+        client = llm_usage.instrument(types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=lambda **kw: sent.append(kw))),
+            embeddings=types.SimpleNamespace(create=lambda **kw: sent.append(kw))), "concepts")
+
+    def _worker():
+        try:
+            client.embeddings.create(model="text-embedding-3-small", input="x")
+        except llm_usage.LLMCallBlocked:
+            pass
+    t = threading.Thread(target=_worker)
+    t.start()
+    t.join()
+    assert sent == [] and llm_usage.hold_kind(scope.reason) == "brake"
+    # A step that reports the brake, for work in another thread with its own client.
+    held = P._hold_of_this_run(None, {"steps": {"extraction": {"status": "done", "paused": BRAKE_REASON}}})
+    assert held is not None and held[1] == "brake"
+    assert P._budget_refusal_of_this_run(None, {"steps": {"extraction": {"paused": BRAKE_REASON}}})
+    assert llm_usage.is_hold_reason(BRAKE_REASON) and not llm_usage.is_cost_ceiling_reason(BRAKE_REASON)
+
+
+def test_a_pipeline_the_brake_refused_waits_for_its_release_not_for_midnight(scenarios, relaunched, monkeypatch):
+    """The owner pulls the brake for two minutes while a new scenario's pipeline runs: its paid
+    steps are refused, it ends waiting (not done), its card says the brake, and it is relaunched
+    as soon as the brake is released, the same day, once."""
+    _a_corpus(scenarios, NEW)
+    _stub_the_pipeline(monkeypatch, refuse=False)
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: llm_usage.check_allowed("concepts"))
+    _pull_the_brake(monkeypatch)
+    P._run_user_scenario_full_pipeline(NEW, "avian influenza", {}, lang="en")
+    status, done_at, paused_at, by = _row(
+        scenarios, NEW, "pipeline_status, pipeline_done_at, pipeline_budget_paused_at, pipeline_budget_paused_by")
+    assert status == "done" and done_at is None and paused_at is not None and by == "brake"
+    assert SB.scenario_is_new(NEW) is True, "still new: a restart or the release relaunches it"
+    job = SC._user_scenario_pipeline_jobs[NEW]
+    assert job["waiting_budget"] == "auto" and job["waiting_for"] == "brake"
+    assert "panneau d'administration" in job["message"] and "minuit" not in job["message"]
+    assert llm_usage.ADMIN_PAUSE_MARKER in job["steps"]["knowledge_graph"]["error"]
+    listed = _listed(NEW)
+    assert listed["pipeline_budget_resume"] == "auto" and listed["pipeline_budget_paused_by"] == "brake"
+
+    assert SB.relaunch_budget_paused_pipelines() == [] and relaunched == [], "not while the brake holds"
+    _release_the_brake(monkeypatch)
+    # The background worker's next cycle: the same day, no midnight needed.
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [NEW]
+    assert relaunched == [(NEW, "en")]
+    assert _row(scenarios, NEW, "pipeline_budget_paused_at, pipeline_budget_paused_by") == (None, None)
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [], "once"
+
+
+def test_an_existing_scenario_the_brake_stopped_waits_for_the_user(scenarios, relaunched, monkeypatch):
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    _set(scenarios, OLD, "pipeline_status = 'done', pipeline_budget_paused_at = NOW(), "
+                         "pipeline_budget_paused_by = 'brake'")
+    assert SB.relaunch_budget_paused_pipelines(only=OLD) == [] and relaunched == []
+    listed = _listed(OLD)
+    assert listed["pipeline_budget_resume"] == "manual" and listed["pipeline_budget_paused_by"] == "brake"
+    # The ceiling's mark keeps its own rule: today's pause waits for midnight.
+    _set(scenarios, NEW, "pipeline_status = 'done', pipeline_budget_paused_at = NOW()")
+    assert _listed(NEW)["pipeline_budget_paused_by"] == "ceiling"
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == []
+
+
 # ── A: an extraction the pipeline left running settles the run when it ends ──
 
 CEILING_REASON = ("calls refused: daily OpenAI budget reached ($10.04 of $10.00 today); "
@@ -512,6 +615,20 @@ def test_an_existing_scenarios_extraction_stopped_by_the_ceiling_waits_for_the_u
     assert _listed(OLD)["pipeline_budget_resume"] == "manual"
     _set(scenarios, OLD, "pipeline_budget_paused_at = %s", llm_usage.budget_day_start() - timedelta(hours=1))
     assert SB.relaunch_budget_paused_pipelines(only=OLD) == [] and relaunched == []
+
+
+def test_an_extraction_stopped_by_the_brake_after_the_pipeline_ended_waits_for_its_release(
+        scenarios, extraction_job, relaunched, monkeypatch):
+    EX, end = extraction_job
+    assert _the_pipeline_ends_with_its_extraction_running(scenarios, EX, NEW) is True
+    end(NEW, BRAKE_REASON)
+    done_at, paused_at, by = _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at, "
+                                                  "pipeline_budget_paused_by")
+    assert done_at is None and paused_at is not None and by == "brake"
+    job = SC._user_scenario_pipeline_jobs[NEW]
+    assert job["waiting_budget"] == "auto" and job["waiting_for"] == "brake"
+    # Released (calls allowed): relaunched the same day.
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [NEW] and relaunched == [(NEW, "en")]
 
 
 def test_a_newer_pipeline_reads_the_extraction_itself(scenarios, extraction_job):
