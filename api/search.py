@@ -18,8 +18,8 @@ import lexical_search as _lex
 
 from .core import _norm_lang, app, engine, key_is_valid, logger, require_api_key
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors
-from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, has_abstract_sql,
-                             reviewer_decision_sql)
+from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_if_moved,
+                             has_abstract_sql, reviewer_decision_sql)
 from llm_usage import model_for as _model
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1260,7 +1260,7 @@ def _multi_query_corpus_ids(sub_queries: list[dict], combinator: str, filters: d
 
 
 def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
-                         keep: list | None = None) -> int:
+                         keep: list | None = None, dated: list | None = None) -> int:
     """Fixe le corpus d'un scénario à `ids` (appartenance booléenne) : insère les liens
     manquants et supprime ceux qui n'en font plus partie, SAUF trois sortes de liens.
 
@@ -1283,7 +1283,12 @@ def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
     Si `ids` est vide on ne touche à rien (évite de vider le corpus sur un échec
     transitoire), SAUF si allow_empty=True - cas d'une intersection multi-requêtes
     légitimement vide (deux facettes sans document commun), où le corpus DOIT être
-    vidé, les deux sortes de liens ci-dessus exceptées."""
+    vidé, les deux sortes de liens ci-dessus exceptées.
+
+    `dated` : [l'empreinte du sous-ensemble pertinent la dernière fois qu'il a été daté].
+    Le mouvement que ce gel fait au sous-ensemble est daté DANS sa transaction
+    (`date_if_moved`) : daté après elle, il se perdait quand un redémarrage tombait entre
+    les deux (revue de WP-13)."""
     if not ids and not allow_empty:
         return 0
     with engine.begin() as _c:
@@ -1309,6 +1314,8 @@ def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
                 SELECT unnest(CAST(:ids AS bigint[])), :s, NULL
                 ON CONFLICT (document_id, scenario_id) DO NOTHING
             """), {"ids": list(ids), "s": scenario_id})
+        if dated is not None:
+            date_if_moved(_c, scenario_id, dated)
     return len(ids)
 
 
@@ -1393,7 +1400,7 @@ def _kept_link_counts(scenario_id: str, matched) -> dict[str, int]:
             "previous": int(row.get("previous") or 0)}
 
 
-def _dedup_scenario_links(scenario_id: str) -> int:
+def _dedup_scenario_links(scenario_id: str, dated: list | None = None) -> int:
     """Supprime les liens `article_scenarios` DOUBLONS d'un scénario : un seul lien
     par article distinct, pour que le « corpus » affiché soit stable entre écrans et
     dans le temps.
@@ -1436,7 +1443,11 @@ def _dedup_scenario_links(scenario_id: str) -> int:
     petit identifiant, comme la dédup globale. Les notices sans résumé ne sortent plus du
     corpus avant la dédup : quand le survivant n'a pas de
     résumé et qu'un de ses doublons en a un, le résumé est recopié sur le survivant (on
-    comble un champ vide, on ne remplace rien), et son chunk titre+résumé reconstruit."""
+    comble un champ vide, on ne remplace rien), et son chunk titre+résumé reconstruit.
+
+    Une fusion peut déplacer le sous-ensemble pertinent (un lien pertinent supprimé, un
+    résumé recopié qui fait entrer le survivant) : avec `dated`, le mouvement est daté
+    dans la transaction de la dédup, comme celui du gel (`_set_scenario_corpus`)."""
     from .sources import _refresh_title_abstract_chunks  # lazy: sources is loaded after this module
     _MERGED = ("similarity_score", "rerank_score", "screening_status", "screening_reason",
                "screening_notes", "screened_at", "reviewer_1_status", "reviewer_1_reason",
@@ -1514,6 +1525,8 @@ def _dedup_scenario_links(scenario_id: str) -> int:
                   AND a.document_id = r.document_id
                   AND r.document_id <> r.keep_id
             """), _p).rowcount
+            if dated is not None:
+                date_if_moved(_c, scenario_id, dated)
         if n:
             logger.info(f"Dédup intra-scénario {scenario_id}: {n} lien(s) doublon(s) "
                         f"supprimé(s) (même travail : DOI, PMID ou titre).")

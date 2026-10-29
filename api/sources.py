@@ -1074,14 +1074,15 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
     scénario sans score (le scoring automatique les note), incluses à la main si demandé.
     Jamais un populate. Rend un rapport par notice et les comptes."""
     from .double_blind import _write_ars_screening          # lazy: double_blind is loaded after this module
-    from .scenario_store import in_gate_sql, mark_corpus_moved
+    from .scenario_store import CORPUS_KEPT, corpus_change, in_gate_sql, mark_corpus_change
     out: list[dict] = []
     added = already = failed = 0
     # Le mouvement du sous-ensemble pertinent, marqué UNE fois après la boucle quand une
     # notice l'a changé (audit A4-34), et non une écriture de réglages par notice. Un lien
     # posé sans score reste hors de la porte, sauf sous un seuil nul : c'est elle qui le
-    # dit (`in_gate_sql`), et une notice arrivée dehors ne date rien (audit A3-18).
-    moved = False
+    # dit (`in_gate_sql`), et une notice arrivée dehors ne date rien (audit A3-18). Le plus
+    # fort de ce que chaque notice a fait (`corpus_change`) est marqué.
+    change = CORPUS_KEPT
     for i, rec in enumerate(records or []):
         if not isinstance(rec, dict):
             continue
@@ -1123,19 +1124,20 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                 RETURNING ars.document_id, {in_gate_sql('ars')} AS inside
             """), {"d": doc_id, "s": scenario_id}).first()
             linked = _link[0] if _link is not None else None
-            moved |= bool(_link is not None and _link[1])
+            change = max(change, corpus_change(_link is not None and _link[1]))
             if include and linked is not None:
-                moved |= _write_ars_screening(c, scenario_id, doc_id, "included", None,
-                                              "Added by hand from the live search panel", mark_moved=False)
+                change = max(change, _write_ars_screening(
+                    c, scenario_id, doc_id, "included", None,
+                    "Added by hand from the live search panel", mark_moved=False))
         if linked is not None:
             added += 1
         else:
             already += 1
         out.append({"id": int(doc_id), "title": title, "doi": doi, "status": "added" if linked is not None
                     else "already_in_corpus", "new_document": bool(is_new)})
-    if moved:
+    if change:
         with engine.begin() as c:
-            mark_corpus_moved(c, scenario_id)
+            mark_corpus_change(c, scenario_id, change)
     # Les liens nouveaux attendent un score : le scoring automatique les note sans délai.
     scored = False
     if added:

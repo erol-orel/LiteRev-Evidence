@@ -49,7 +49,8 @@ from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
 from .pipeline import _chunk_text_ft, _insert_fulltext_chunks_ft
 from .relevance import score_new_links
-from .scenario_store import _get_user_scenario_or_404, in_gate_sql, mark_corpus_moved
+from .scenario_store import (CORPUS_KEPT, _get_user_scenario_or_404, corpus_change, in_gate_sql,
+                             mark_corpus_change)
 from .sources import _ingest_doc_direct
 
 #: Files in one request, and bytes per file. A review's reference export is one file of
@@ -625,26 +626,28 @@ def records_from_file(kind: str, data: bytes) -> list[dict]:
 def add_records(scenario_id: str, records: list[dict], filename: str, include: bool) -> list[dict]:
     """Ingest each record (one row per work), link it to the scenario, remember the
     addition, include it by hand when asked, keep a PDF's text. Returns one report per
-    record. The move of the relevant subset is marked once, after the loop, when an
-    inclusion changed it (one upsert per record before, audit A4-34)."""
+    record. What the records did to the relevant subset is marked once, after the loop, the
+    strongest of them (`corpus_change`: one upsert per record before, audit A4-34)."""
     digest = hashlib.sha1(f"{scenario_id}|{filename}".encode()).hexdigest()[:12]
     out = []
-    moved = False
+    change = CORPUS_KEPT
     try:
         for i, rec in enumerate(records):
-            moved |= _add_one_record(scenario_id, rec, i, digest, filename, include, out)
+            change = max(change, _add_one_record(scenario_id, rec, i, digest, filename, include, out))
     finally:
-        if moved:
+        if change:
             with engine.begin() as c:
-                mark_corpus_moved(c, scenario_id)
+                mark_corpus_change(c, scenario_id, change)
     return out
 
 
 def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: str,
-                    include: bool, out: list) -> bool:
-    """One record of `add_records`, its report appended to `out`. Returns whether its
-    link or its inclusion moved the relevant subset (`in_gate_sql`)."""
-    moved = False
+                    include: bool, out: list) -> int:
+    """One record of `add_records`, its report appended to `out`. Returns what its link or
+    its inclusion did to the relevant subset (`corpus_change`): moved it (`in_gate_sql`),
+    or only reordered it (a paper already above the threshold, included by hand, leads the
+    relevance order)."""
+    change = CORPUS_KEPT
     pmid, doi = rec.get("pmid"), rec.get("doi")
     ext_id = f"pmid:{pmid}" if pmid else (doi if doi else f"upload:{digest}:{i}")
     try:
@@ -655,10 +658,10 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
     except Exception as e:                                   # noqa: BLE001 - one record, said
         logger.warning(f"add_records {scenario_id}: {e}")
         out.append({"title": rec["title"], "status": "failed", "error": str(e)[:200], "file": filename})
-        return False
+        return CORPUS_KEPT
     if doc_id is None:
         out.append({"title": rec["title"], "status": "failed", "error": "not ingested", "file": filename})
-        return False
+        return CORPUS_KEPT
     included, kept_decision, fulltext_stored = False, False, False
     with engine.begin() as c:
         # A link made without a score stays outside the gate, unless the threshold is zero:
@@ -670,7 +673,7 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
             RETURNING ars.document_id, {in_gate_sql('ars')} AS inside
         """), {"d": doc_id, "s": scenario_id}).first()
         linked = _link[0] if _link is not None else None
-        moved = bool(_link is not None and _link[1])
+        change = corpus_change(_link is not None and _link[1])
         c.execute(text("""
             INSERT INTO scenario_additions (scenario_id, document_id, filename)
             VALUES (:s, :d, :f)
@@ -684,8 +687,9 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
             if status in ("included", "excluded"):
                 kept_decision = True
             else:
-                moved |= _write_ars_screening(c, scenario_id, doc_id, "included", None,
-                                              f"Added by hand from {filename[:120]}", mark_moved=False)
+                change = max(change, _write_ars_screening(c, scenario_id, doc_id, "included", None,
+                                                          f"Added by hand from {filename[:120]}",
+                                                          mark_moved=False))
                 included = True
     if rec.get("fulltext"):
         try:
@@ -704,7 +708,7 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
                 "new_document": bool(is_new), "included": included, "kept_decision": kept_decision,
                 "fulltext_stored": fulltext_stored, "metadata_from": rec.get("metadata_from"),
                 "file": filename})
-    return moved
+    return change
 
 
 def _process_upload(scenario_id: str, files: list[tuple[str, bytes]], include: bool) -> dict[str, Any]:

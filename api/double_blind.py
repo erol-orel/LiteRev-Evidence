@@ -12,9 +12,9 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from .core import app, engine, logger, require_api_key
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, in_gate_sql,
-                             relevance_order_sql, relevant_gate_sql, mark_corpus_moved,
-                             screening_status_sql)
+from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
+                             corpus_change, in_gate_sql, mark_corpus_change,
+                             relevance_order_sql, relevant_gate_sql, screening_status_sql)
 
 def _learning():
     """api.learning, later in the import order (it reads the link table this module
@@ -179,7 +179,7 @@ def _write_ars_screening(
     *,
     mark_moved: bool = True,
     screened_at: Any = _STAMP,
-) -> bool:
+) -> int:
     """La décision de screening de CETTE revue, écrite sur son lien (scenario_id,
     document_id) et nulle part ailleurs. Sans effet sur un article qui n'est pas dans le
     scénario (l'UPDATE ne touche rien).
@@ -188,18 +188,22 @@ def _write_ars_screening(
     de deux relecteurs, un arbitrage, un import). Quand l'article CHANGE de côté de la
     porte (`in_gate_sql`, lu avant et après l'écriture), le sous-ensemble pertinent a
     bougé : les cartes calculées dessus sont périmées dans la même transaction
-    (mark_corpus_moved). Elles ne l'étaient pas, et une inclusion à la main restait
+    (`mark_corpus_moved`). Elles ne l'étaient pas, et une inclusion à la main restait
     absente des thèmes, du graphe et de la carte des concepts pendant 30 jours. Le côté
     est celui de la PORTE, et non du seul statut : l'exclusion d'un article sous le seuil,
     ou l'inclusion d'un article déjà au-dessus, ne déplace aucun article et ne date rien
-    (audit A3-18).
+    (audit A3-18). Mais l'inclusion d'un article déjà au-dessus, ou son retour à « en
+    attente », le déplace dans l'ORDRE de pertinence, où le graphe de similarité tire ses
+    400 nœuds : les caches gratuits sont alors effacés, sans rien dater
+    (`mark_corpus_reordered`, revue de WP-13).
 
     `mark_moved=False` : l'appelant écrit plusieurs décisions dans une boucle et marque le
     mouvement UNE fois après elle, s'il y en a eu un ; un import de N décisions faisait N
     écritures de `scenario_settings` dans sa transaction (audit A4-34). `screened_at` : la
     date à écrire telle quelle (un retour en arrière remet celle d'avant) ; par défaut
     maintenant, et NULL quand le statut est effacé, au lieu de dater « jugé » un article
-    qu'un retour en arrière rend à « jamais jugé ». Renvoie si l'article a changé de côté."""
+    qu'un retour en arrière rend à « jamais jugé ». Renvoie ce que l'écriture a fait au
+    sous-ensemble pertinent (`corpus_change`), pour la marque d'après la boucle."""
     before = conn.execute(text(f"""
         SELECT ars.screening_status, {in_gate_sql('ars')} AS inside
         FROM article_scenarios ars
@@ -222,11 +226,17 @@ def _write_ars_screening(
            "sid": scenario_id, "doc_id": document_id, **when}).first()
     # Le côté de la PORTE avant et après : « en attente » et « jamais jugé » s'y lisent
     # pareil, et un statut qui change sans faire entrer ni sortir l'article ne déplace
-    # rien.
-    moved = before is not None and after is not None and bool(before[1]) != bool(after[0])
-    if moved and mark_moved:
-        mark_corpus_moved(conn, scenario_id)
-    return moved
+    # rien. Resté dedans, il change de place quand son inclusion change : l'ordre de
+    # pertinence met les inclusions en tête (`relevance_order_sql`).
+    change = CORPUS_KEPT
+    if before is not None and after is not None:
+        inside_before, inside_after = bool(before[1]), bool(after[0])
+        change = corpus_change(inside_before != inside_after,
+                               inside_before and inside_after
+                               and (before[0] == "included") != (status == "included"))
+    if mark_moved:
+        mark_corpus_change(conn, scenario_id, change)
+    return change
 
 
 def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: str | None,
