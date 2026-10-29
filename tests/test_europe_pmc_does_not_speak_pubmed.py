@@ -93,7 +93,11 @@ def test_the_live_fetchers_both_go_through_the_helper():
 def test_the_populate_fetchers_both_go_through_the_helper():
     from api import pipeline as P
     src = inspect.getsource(P._run_user_scenario_populate)
-    assert "_epmc_q = epmc_query(_boolean)" in src
+    # The populate's query is written by the function the plan and the live panel read,
+    # which goes through the helper.
+    assert "_epmc_q = europepmc_source_query(_boolean)" in src
+    from api import search as SE
+    assert "epmc_query(boolean)" in inspect.getsource(SE.europepmc_source_query)
     # Europe PMC et les préprints lisent la variable préparée, pas `_boolean`.
     assert '"query": _epmc_q' in src, "le fetcher europepmc envoie encore `_boolean`"
     assert '_pp_query = f"({_epmc_q}) AND (SRC:PPR)"' in src, (
