@@ -373,6 +373,25 @@ describe("the admin monitor", () => {
     expect(screen.getByTestId("admin-refusal")).toHaveTextContent("The embeddings go through.");
   });
 
+  it("never says the embeddings go through while a pause of the embedding role holds them", async () => {
+    // The ceiling refuses chat and a 404 pauses the embedding role: the server sends
+    // `embeddings_allowed: false`, and the refusal reads in the general words, beside the pause.
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const payload = { ...BASE,
+      spend: { ...BASE.spend, cost_today_usd: 10.5, share_used: 1.05 },
+      pauses: { ...BASE.pauses, ceiling_refusing: true, calls_allowed: false, embeddings_allowed: false,
+        refusal: "daily OpenAI budget reached ($10.50 of $10.00 today); calls resume at midnight Geneva time",
+        role_pauses: [{ role: "embedding", reason: "calls refused by the provider (configuration): 404 model",
+                        until: "2026-10-29T10:01:00+00:00" }] } };
+    vi.stubGlobal("fetch", serve(payload));
+    withLang(<AdminMonitor />);
+    const refusal = await screen.findByTestId("admin-refusal");
+    expect(refusal).toHaveTextContent(en.admin.pauses.refusing.split("{reason}")[0].trim());
+    expect(refusal).not.toHaveTextContent("The embeddings go through.");
+    expect(screen.getByTestId("admin-role-pause")).toHaveTextContent(en.admin.pauses.roles.embedding);
+  });
+
   it("says there was no chat spend, never nothing spent, when the last hour was embeddings alone", async () => {
     // $50 of embeddings in the last minutes and no chat call: the last 15 minutes and the last
     // hour count every call ($50.00), the rate and the projection the chat models only ($0.00).

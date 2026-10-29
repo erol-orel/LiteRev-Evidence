@@ -593,8 +593,11 @@ cut at a smaller limit due again, and paid for, at the next extraction run of th
 the confirmation says how many.
 
 The brake and a ceiling changed here reach every process that meters its OpenAI calls, not
-only the API: `llm_usage.configure(engine)` gives the overrides its engine, so the nightly
-`embed_corpus.py` and a hand-run `scripts/extract_pico_batch.py` obey them too. A database that
+only the API: `llm_usage.configure(engine)` gives the overrides its engine. The brake stops
+every paid call of those processes, the nightly `embed_corpus.py` included. A ceiling applies
+only to their chat calls (a hand-run `scripts/extract_pico_batch.py` obeys it), never to
+`embed_corpus.py`, which makes nothing but embeddings, never capped: lowering the ceiling does
+not hold the nightly re-embed, only the brake or `OPENAI_ENABLED=0` does. A database that
 cannot be read keeps the overrides last read (the file's values only in a process that never
 read them), so a timed-out read does not release the brake.
 

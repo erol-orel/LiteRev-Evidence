@@ -136,7 +136,8 @@ export interface MonitorPauses {
   brake_on: boolean;
   /** Whether a chat call would go through now; `refusal` says why not. */
   calls_allowed: boolean;
-  /** Whether an embedding would go through now: the daily ceilings never refuse one. */
+  /** Whether an embedding would go through now: the daily ceilings never refuse one, but the
+   *  brake, the common pause (a quota, a refused key) and the embedding role's own pause do. */
   embeddings_allowed?: boolean;
   refusal: string | null;
 }
