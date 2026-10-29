@@ -142,8 +142,8 @@
       "corpus": {
         "step": "3",
         "title": "Score and select",
-        "body": "Each record gets a semantic score and a Cohere rerank against the question. The threshold picks those that feed the analyses: {relevant} here. The rest are kept.",
-        "narration": "Each record gets a semantic score and a Cohere rerank against the question. The threshold picks those that feed the analyses: {relevant} here. The rest are kept."
+        "body": "Each record gets a semantic score against the question. The threshold picks those that feed the analyses: {relevant} here. The rest are kept.",
+        "narration": "Each record gets a semantic score against the question. The threshold picks those that feed the analyses: {relevant} here. The rest are kept."
       },
       "sources": {
         "step": "3",
@@ -408,8 +408,8 @@
       "corpus": {
         "step": "3",
         "title": "Évaluer et sélectionner",
-        "body": "Chaque notice reçoit un score sémantique et un score Cohere face à la question. Le seuil retient celles qui alimentent les analyses : {relevant} ici. Les autres sont gardées.",
-        "narration": "Chaque notice reçoit un score sémantique et un score Cohere face à la question. Le seuil retient celles qui alimentent les analyses : {relevant} ici. Les autres sont gardées."
+        "body": "Chaque notice reçoit un score sémantique face à la question. Le seuil retient celles qui alimentent les analyses : {relevant} ici. Les autres sont gardées.",
+        "narration": "Chaque notice reçoit un score sémantique face à la question. Le seuil retient celles qui alimentent les analyses : {relevant} ici. Les autres sont gardées."
       },
       "sources": {
         "step": "3",

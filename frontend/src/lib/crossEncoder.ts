@@ -35,3 +35,15 @@ export function rerankStep<S>(on: boolean, step: () => S): S[] {
 export function searchScoreTooltip(on: boolean, t: (key: string) => string): string {
   return t(on ? "search.scoreTooltipRerank" : "search.scoreTooltipSemantic");
 }
+
+/** The completeness row of the cross-encoder's scores (api/outputs.py, key `rerank`). */
+export const CROSS_ENCODER_OUTPUT = "rerank";
+
+/** The completeness rows the scenario page shows (ReadinessStrip). While the cross-encoder
+ *  is off the server still lists its row, as `not_applicable`, and the strip's detail table
+ *  showed it: "Cross-encoder scores, not for this review", an "off" badge the interface must
+ *  not carry, under a reason that was not even the right one (the switch, not the review).
+ *  The row leaves the dots and the table alike; switched on, it is back as it was. */
+export function outputsShown<O extends { key: string }>(outputs: O[], on: boolean): O[] {
+  return on ? outputs : outputs.filter((o) => o.key !== CROSS_ENCODER_OUTPUT);
+}

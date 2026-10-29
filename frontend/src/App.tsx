@@ -2655,7 +2655,7 @@ export default function App() {
         // message d'échec serait faux : ils sont en base et lisibles.
         // La cause est celle que le serveur nomme (plafond du jour, pause, clé absente, rien
         // à noter), jamais une supposition.
-        if (status === 'unranked') { reachedDone = true; setSearchUnranked(unrankedWarning(scoring, t)); break; }
+        if (status === 'unranked') { reachedDone = true; setSearchUnranked(unrankedWarning(scoring, t, lang)); break; }
         if (status === 'error') throw new Error(t("search.corpusBuildFailed"));
         // `not_started` : le serveur ne connaît pas (ou plus) ce travail. Après un
         // redémarrage, il est relancé et repasse « en cours » ; s'il ne l'est pas en deux

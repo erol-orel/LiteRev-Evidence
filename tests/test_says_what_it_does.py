@@ -235,7 +235,7 @@ def test_the_interface_shows_an_unranked_corpus_instead_of_discarding_it():
     app_src = (root / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
     assert "status === 'unranked'" in app_src
     # The warning carries the cause the server names (frontend/src/lib/unranked.ts).
-    assert "setSearchUnranked(unrankedWarning(scoring, t))" in app_src
+    assert "setSearchUnranked(unrankedWarning(scoring, t, lang))" in app_src
     for loc in ("en", "fr"):
         text_loc = (root / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")
         assert "corpusUnranked:" in text_loc, f"{loc} is missing the warning string"
