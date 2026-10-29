@@ -288,6 +288,12 @@ def test_a_document_the_chunker_cannot_cut_is_not_pending(chunks):
     assert (st["chunkless"], st["chunkless_pending"], st["chunkless_uncuttable"]) == (3, 1, 2)
     assert st["status"] == "partial"                           # 9706 is still to cut
     assert st["counts"]["chunkless_uncuttable"] == 2
+    # Counted for the embedding status only: the other routes of a page open (/counts,
+    # the corpus first page) run the shared statement without it, and say nothing of it
+    # rather than a zero that was not counted.
+    from api.scenario_store import scenario_counts
+    assert "chunkless_uncuttable" not in scenario_counts(SID)
+    assert scenario_counts(SID, with_uncuttable=True)["chunkless_uncuttable"] == 2
 
     # The chunker's own rule agrees: it cuts 9706 and leaves the two others.
     assert R._backfill_title_abstract_chunks(SID) == 1
@@ -310,9 +316,26 @@ def test_the_chunker_rule_is_written_once():
     backfill = inspect.getsource(R._backfill_title_abstract_chunks)
     assert "WHERE {title_abstract_cuttable_sql('ld')}" in backfill and ">= 30" not in backfill
     assert "project_context = 'literev'" in rule and ">= 30" in rule and "is_duplicate IS NOT TRUE" in rule
-    # The cheap test on the row first, so the chunk lookup runs for the rare failure only.
+    # The chunk lookup first: an index probe, false for almost every document, so the row
+    # rule (a string built and measured, six times the cost) runs for the chunkless few.
+    # The other order cost a 41k scenario 17% more on every count.
+    sql = scenario_counts_sql(with_uncuttable=True)
+    probe = "NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id)"
+    assert f"{probe} AND {title_abstract_cuttable_sql('d')} IS NOT TRUE" in sql
+    assert "AS chunkless_uncuttable" in sql
+
+
+def test_the_shared_count_does_not_pay_for_the_uncuttable_documents():
+    """/counts and the corpus first page run scenario_counts on every page open, and only
+    /embedding-status reads `chunkless_uncuttable`: the shared statement leaves it out, so
+    the row rule never runs there (it cost a 41k scenario 0.2 s a count)."""
+    from api.scenario_store import scenario_counts_sql, title_abstract_cuttable_sql
     sql = scenario_counts_sql()
-    assert f"{title_abstract_cuttable_sql('d')} IS NOT TRUE AND NOT EXISTS" in sql
+    assert "chunkless_uncuttable" not in sql and title_abstract_cuttable_sql("d") not in sql
+    assert "AS chunkless," in sql                     # the chunkless count itself stays
+    for caller in (SC.get_user_scenario_corpus, SC._scenario_counts):
+        assert "with_uncuttable" not in inspect.getsource(caller)
+    assert "with_uncuttable=True" in inspect.getsource(SC.get_user_scenario_embedding_status)
 
 
 def _plan_nodes(node):

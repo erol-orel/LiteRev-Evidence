@@ -3356,7 +3356,8 @@ export interface CorpusCounts {
   pending: number;
   with_fulltext: number;
   chunkless: number;
-  /** Those of `chunkless` the chunker never cuts. Absent from older answers. */
+  /** Those of `chunkless` the chunker never cuts. Counted for /embedding-status only:
+   *  absent from /counts, from the corpus answer and from older answers. */
   chunkless_uncuttable?: number;
   newly_fetched: number;
   from_local: number;

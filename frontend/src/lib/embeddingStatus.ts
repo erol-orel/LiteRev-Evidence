@@ -10,7 +10,10 @@ import type { EmbeddingStatus } from "./api";
 export const EMBEDDING_STATUS_POLL_MS = 15_000;
 
 /** The relevance scores card of the corpus tab: articles still waiting for a score,
- *  those the embedding API keeps refusing set apart (a pass more will not save them). */
+ *  those the embedding API keeps refusing set apart (a pass more will not save them).
+ *  Waiting is not progressing: a pass paused by a quota, a key or the daily ceiling
+ *  leaves its articles unscored and not failed, until midnight or a relaunch. The card
+ *  polls through `scoresPendingWhile`, which also asks for a running pass. */
 export function scoresPending(s: EmbeddingStatus | null | undefined): boolean {
   if (!s) return false;
   const noAbstract = s.counts?.no_abstract ?? s.ranking?.no_abstract ?? 0;
@@ -20,6 +23,20 @@ export function scoresPending(s: EmbeddingStatus | null | undefined): boolean {
   const scored = s.counts?.scored ?? s.ranking?.scored ?? 0;
   const failed = s.ranking?.failed ?? 0;
   return total - scored - failed > 0;
+}
+
+function nothingPending(): boolean {
+  return false;
+}
+
+/** What the scores card waits for, given whether a scoring pass is running
+ *  (`rerank_running` of the corpus answer, read on the job's sign of life). Unscored
+ *  articles are worth a read every 15 s only while a pass is scoring them: with none
+ *  running (paused by the daily ceiling, or a budget-paused scenario), the card polled
+ *  the status, 0.4 to 2 s of database time a read, all day for figures that did not
+ *  move. Two stable functions, so the hook restarts only when the flag changes. */
+export function scoresPendingWhile(running: boolean): (s: EmbeddingStatus | null | undefined) => boolean {
+  return running ? scoresPending : nothingPending;
 }
 
 /** The documents without a chunk that the chunker will still cut. A document it never

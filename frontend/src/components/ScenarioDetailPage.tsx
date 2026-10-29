@@ -5,8 +5,8 @@ import { VariablesOfInterestPanel } from "./VariablesOfInterestPanel";
 import { ReadinessStrip } from "./ReadinessStrip";
 import { StaleNote } from "./StaleNote";
 import { ConceptAnnotationStatus } from "./ConceptAnnotationStatus";
-import { useEmbeddingStatus } from "./useEmbeddingStatus";
-import { indexingCoverage, indexingPending, scoresPending } from "../lib/embeddingStatus";
+import { useEmbeddingStatus, useScoresStatus } from "./useEmbeddingStatus";
+import { indexingCoverage, indexingPending } from "../lib/embeddingStatus";
 import { SourcePlanPanel } from "./SourcePlanPanel";
 import { SourceQueryTable } from "./SourceQueryTable";
 import { formatEpiInterval, formatEpiNumber } from "../lib/epiFormat";
@@ -3181,12 +3181,15 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
-  // La carte des scores : lue quand elle est à l'écran, puis toutes les 15 s tant que des
-  // articles attendent leur score ; relue quand un recalcul vient de finir (refreshNonce)
-  // ou que des articles ont été ajoutés à la main (scoresRefresh).
+  // La carte des scores : lue quand elle est à l'écran, puis toutes les 15 s tant qu'un
+  // scoring tourne (rerank_running) et que des articles attendent leur score ; relue quand
+  // ce scoring démarre ou finit, quand un recalcul vient de finir (refreshNonce) ou que des
+  // articles ont été ajoutés à la main (scoresRefresh). Sans scoring en cours (plafond du
+  // jour atteint, scénario en pause), des articles non scorés ne bougent pas : les relire
+  // toutes les 15 s coûtait 0,4 à 2 s de base par lecture, jusqu'à minuit.
   const [scoresRefresh, setScoresRefresh] = useState(0);
   const { status: embeddingStatus, anchorRef: scoresAnchorRef } =
-    useEmbeddingStatus(scenarioId, scoresPending, `${refreshNonce ?? 0}.${scoresRefresh}`);
+    useScoresStatus(scenarioId, data?.rerank_running === true, `${refreshNonce ?? 0}.${scoresRefresh}`);
   // Outside papers (PDF, RIS, BibTeX, nbib, CSV, Excel) added by hand to the corpus.
   const [showAdd, setShowAdd] = useState(false);
   // The decisions of a review already screened elsewhere.
