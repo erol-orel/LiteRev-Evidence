@@ -64,6 +64,9 @@ def _seed(db_conn):
         # only ask whether the column is NULL.
         cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT now()")
+        # The worker's refusal counter, which its "pending" rule reads (and /embedding-status
+        # with it): created by the boot DDL when the chunk table exists at import time.
+        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding_attempts INTEGER DEFAULT 0")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 8600 AND 8699")
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
