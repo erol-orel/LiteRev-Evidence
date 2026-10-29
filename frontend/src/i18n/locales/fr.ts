@@ -620,7 +620,7 @@ copyQuery: "Copier",
       newUnindexed: "nouveaux non-indexés",
       ingestingInProgress: " (ingestion en cours...)",
       addNewToCorpus: "Ajouter les {n} nouvelles références au corpus",
-      addNewToCorpusHint: "Ajoute ces références seulement, à la bibliothèque et à ce scénario ; elles sont notées ensuite. Aucune recherche n'est lancée.",
+      addNewToCorpusHint: "Ajoute ces références seulement, à la bibliothèque et à ce scénario, comme ajouts à la main : une recherche suivante les garde, comme un fichier que vous ajoutez. Elles sont notées ensuite. Aucune recherche n'est lancée.",
       addingToCorpus: "Ajout...",
       ingestedReport: "{added} ajoutées, {already} déjà dans le corpus, {failed} en échec.",
       corpusTooltip:

@@ -71,9 +71,11 @@ from .search import (
     source_record_keys,
     _strip_field_tags,
     _tokenize_boolean,
-    _url_source_fits_whole,
-    _url_source_parts,
     _widen_boolean_for_or_facets,
+    europepmc_source_query,
+    openalex_source_query,
+    pubmed_source_query,
+    pubmed_source_term,
 )
 from .sources import (
     EPMC_SEARCH_URL,
@@ -84,13 +86,11 @@ from .sources import (
     _NCBI_MIN_INTERVAL,
     _ingest_doc_direct,
     _ncbi_get,
-    epmc_query,
     openalex_params,
     pubmed_esearch_by_years,
     s2_headers_paced,
     s2_key,
     pubmed_year_bounds,
-    pubmed_years_term,
     _parse_arxiv,
     _parse_arxiv_total,
     _parse_clinicaltrials,
@@ -1409,9 +1409,13 @@ def _run_user_scenario_populate(
                 break
             _backoff = FETCH_RETRY_BACKOFF_S
             _wait = max(float(min_wait), float(_backoff[min(attempt, len(_backoff) - 1)]))
-            if resp is not None:
+            # Le refus que porte l'erreur, quand il y en a un : `_ncbi_get` lève son dernier
+            # 429 ou 5xx avec sa réponse, dont le Retry-After compte comme celui d'une
+            # réponse rendue.
+            _said = resp if resp is not None else getattr(last_exc, "response", None)
+            if _said is not None:
                 try:
-                    _after = float((getattr(resp, "headers", None) or {}).get("Retry-After") or 0)
+                    _after = float((getattr(_said, "headers", None) or {}).get("Retry-After") or 0)
                 except (TypeError, ValueError):
                     _after = 0.0
                 _wait = max(_wait, min(_after, FETCH_RETRY_AFTER_CAP_S))
@@ -1554,6 +1558,10 @@ def _run_user_scenario_populate(
     _doaj_parts: list[str] = []                 # DOAJ : le booléen découpé
     # Les autres bases que l'URL limite : le booléen découpé.
     _openalex_parts: list[str] = []
+    # Ce qu'OpenAlex reçoit et par quel paramètre (`openalex_source_query`, que le plan, le
+    # panneau en direct et la carte PRISMA lisent aussi). Mots-clés par défaut.
+    _oa_plan: dict = {"how": "keywords", "sent": [_plain_keywords(query) or query], "param": "search",
+                      "native": False}
     _ct_parts: list[str] = []
     _arxiv_parts: list[str] = []
     _openaire_parts: list[str] = []             # chaque morceau ≤ OPENAIRE_MAX_OPERATORS opérateurs
@@ -1579,9 +1587,9 @@ def _run_user_scenario_populate(
 
     def _pubmed_term(lo: int | None, hi: int | None) -> str:
         """La requête PubMed d'une tranche d'années (None, None : toutes les années du
-        scénario), l'exclusion des préprints en dernier sur CHAQUE tranche."""
-        _t = pubmed_years_term(_pubmed_base, lo, hi)
-        return f"({_t}) NOT preprint[pt]" if _no_preprints else _t
+        scénario), l'exclusion des préprints en dernier sur CHAQUE tranche. Écrite par
+        `pubmed_source_term`, que le panneau en direct lit aussi."""
+        return pubmed_source_term(_pubmed_base, lo, hi, _no_preprints)
 
     try:
         # Le corpus = résultat de la REQUÊTE BOOLÉENNE (générée par LLM). On
@@ -1660,8 +1668,9 @@ def _run_user_scenario_populate(
         # booléen (mode dégradé) ou si l'URL dépasse ~4 Ko (limite OpenAlex).
         # Europe PMC et ses preprints : SANS les tags de champ de PubMed, qu'elle apparie
         # comme du texte. 2 398 notices sans tags contre 3 avec, mesure faite sur la sonde
-        # de production : les tags coutaient 99,9 % du rappel de cette source.
-        _epmc_q = epmc_query(_boolean)
+        # de production : les tags coutaient 99,9 % du rappel de cette source. Écrite par
+        # `europepmc_source_query` (`epmc_query`), que le plan et le panneau lisent aussi.
+        _epmc_q = europepmc_source_query(_boolean)
         _portable_bool = " ".join(_strip_field_tags(_boolean).split())
         _bool_is_real = bool(_portable_bool) and _looks_boolean(_portable_bool)
         # La forme PROPRE du booléen entier pour les API qui le reçoivent dans une URL
@@ -1728,14 +1737,14 @@ def _run_user_scenario_populate(
         # 60 opérateurs du scénario T2.4 exposition/transmission (400), quand ceux de 23 à 47
         # passaient. Ses morceaux sont donc bornés en longueur ET en opérateurs, et un booléen
         # qui tient dans l'URL mais dépasse OPENALEX_MAX_OPERATORS est découpé lui aussi.
-        # Les bornes (URL, opérateurs, nombre de morceaux) sont celles que le plan lit
-        # aussi (`_url_source_limits`, audit A2-13) : la recherche et le panneau ne peuvent
-        # plus se contredire sur ce qu'OpenAlex reçoit.
-        if _bool_is_real and _clean_bool and not _url_source_fits_whole("openalex", _clean_bool):
-            _oa_parts = _url_source_parts("openalex", _portable_bool)
-            if _oa_parts:
-                _openalex_parts[:] = _oa_parts
-                _split_queries["openalex"] = list(_oa_parts)
+        # Ce qu'OpenAlex reçoit (entier, en morceaux, réduit ou en mots-clés) et par quel
+        # paramètre est écrit par UNE fonction, `openalex_source_query`, que le plan, le
+        # panneau en direct et la carte PRISMA lisent aussi (audit A2-04, A2-13) : le plan
+        # montrait une réduction bornée en opérateurs que la recherche n'envoyait jamais.
+        _oa_plan.update(openalex_source_query(_boolean, plain=_plain_q))
+        if _oa_plan["how"] == "parts":
+            _openalex_parts[:] = _oa_plan["sent"]
+            _split_queries["openalex"] = list(_oa_plan["sent"])
         # Les sources qui n'ont PAS reçu le booléen entier, à DIRE : PRISMA-S demande la
         # stratégie réellement soumise à chaque base, et le tableau d'identification
         # présentait leurs notices comme le produit d'une recherche booléenne. Un booléen
@@ -1774,7 +1783,7 @@ def _run_user_scenario_populate(
                 _doaj_native = True
                 _split_queries["doaj"] = list(_parts)
         # Les sources qui ont reçu une forme RÉDUITE (ou des mots-clés), source par source.
-        _kw_fallback = ([] if (_send_bool or _openalex_parts) else ["openalex"]) \
+        _kw_fallback = ([] if _oa_plan["native"] else ["openalex"]) \
             + ([] if _doaj_native else ["doaj"]) \
             + ([] if _core_native else ["core"]) \
             + ([] if (_send_bool or _ct_parts) else ["clinicaltrials"]) \
@@ -1833,12 +1842,14 @@ def _run_user_scenario_populate(
         # title_and_abstract.search, qui accepte le booléen), plus ses meilleures en texte
         # intégral. Sa recherche par défaut lit aussi le texte intégral, d'où 43 181 notices
         # sur HPAI.
-        if _send_bool or _openalex_parts:
+        if _oa_plan["param"] == "title_and_abstract":
             _title_abstract_sources.add("openalex")
         # La requête RÉELLEMENT soumise à chacune : la même pour les sources à la limite
         # d'URL, la syntaxe `all:` pour arXiv, la forme à quatre opérateurs pour OpenAIRE,
         # la forme courte pour DOAJ.
         _fallback_queries = {s: _fallback_q for s in _kw_fallback if s not in ("arxiv", "openaire", "doaj")}
+        if "openalex" in _kw_fallback:
+            _fallback_queries["openalex"] = _oa_plan["sent"][0]       # ce que le plan montre
         if "arxiv" in _kw_fallback:
             _fallback_queries["arxiv"] = _arxiv_q
         if "doaj" in _kw_fallback:
@@ -1857,9 +1868,9 @@ def _run_user_scenario_populate(
         # TOUJOURS, quelle que soit la longueur : `_ncbi_get` envoie en POST ce qui ne tient
         # pas dans une URL. La borne de 1 900 caractères qui protégeait l'URL laissait à
         # PubMed la seule requête MeSH dès qu'une stratégie était longue (35 contre 306).
-        if (_bool_is_real and _portable_bool and _pubmed_q
-                and _portable_bool not in _pubmed_q):
-            _pubmed_q = f"({_pubmed_q}) OR ({_portable_bool})"
+        # Écrite par `pubmed_source_query`, que le plan et le panneau en direct lisent
+        # aussi : le panneau unissait le booléen BRUT, tags compris (audit A2-04).
+        _pubmed_q = pubmed_source_query(_boolean, _pubmed_q)
         # Sans préprints : PubMed et Europe PMC les écartent dans la requête elle-même (le
         # type de publication « Preprint » de PubMed, la collection PPR d'Europe PMC), et le
         # total qu'elles annoncent est celui de la recherche réellement faite. Les autres
@@ -1873,7 +1884,7 @@ def _run_user_scenario_populate(
         _pubmed_base = _pubmed_q
         _pubmed_q = _pubmed_term(*_pubmed_years)
         if _no_preprints:
-            _epmc_q = f"({_epmc_q}) NOT SRC:PPR"
+            _epmc_q = europepmc_source_query(_boolean, no_preprints=True)
             _preprints_at_source[:] = ["pubmed", "europepmc"]
         # Le MÊME helper que l'assemblage final (ligne ~1290) et que la recherche :
         # ce bloc appelait `_search_local_doc_ids(..., limit=100_000)` là où
@@ -2145,10 +2156,11 @@ def _run_user_scenario_populate(
             _passes = ([("scoped", p, True, _cap_strategy) for p in _oa_split]
                        + [("fulltext_top", p, True, _top_each) for p in _oa_split])
         elif "openalex" in _title_abstract_sources:
-            _passes = [("scoped", _bool_query, True, _cap_strategy),
-                       ("fulltext_top", _bool_query, True, _cap_ranked)]
+            _passes = [("scoped", _oa_plan["sent"][0], True, _cap_strategy),
+                       ("fulltext_top", _oa_plan["sent"][0], True, _cap_ranked)]
         else:
-            _passes = [("fulltext_all", _bool_query, _send_bool, _cap_strategy)]
+            # La forme réduite, ou les mots-clés : ce que `openalex_source_query` a écrit.
+            _passes = [("fulltext_all", _oa_plan["sent"][0], _oa_plan["native"], _cap_strategy)]
         _seen: set = set()
         # Reprise : OpenAlex lit passage par passage (un par morceau du booléen découpé),
         # et sa liste de passages se réécrit en cours de route (un morceau refusé est coupé
