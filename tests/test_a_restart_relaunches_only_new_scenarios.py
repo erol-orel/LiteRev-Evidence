@@ -731,6 +731,129 @@ def test_new_is_decided_once_at_the_refusal_and_the_card_says_what_the_relaunch_
     assert relaunched == [(NEW, "en")]
 
 
+def test_the_decision_is_written_at_the_refusal_and_a_change_of_the_age_moves_nothing(scenarios, relaunched,
+                                                                                     monkeypatch):
+    """The age bound changed later (from the admin panel, through the same reader as the env)
+    was read again at every relaunch: raised to 720 hours, the worker's next cycle relaunched a
+    pipeline its card said to relaunch by hand, with its paid steps; lowered, it dropped one
+    whose card promised it resumes on its own. The pipeline's end writes the decision with the
+    mark, and every reader keeps it."""
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    # OLD: created 100 hours ago and never through a full pipeline; stopped 30 hours ago, it
+    # was 70 hours old: existing at the refusal. NEW: created after it, new.
+    _set(scenarios, OLD, "pipeline_done_at = NULL, created_at = LOCALTIMESTAMP - interval '100 hours'")
+    paused = time.time() - 30 * 3600
+    for sid in (NEW, OLD):
+        P._persist_pipeline_end(sid, "done", step="done", progress=100, budget_paused_at=paused)
+    assert _row(scenarios, NEW, "pipeline_budget_resumes_alone")[0] is True
+    assert _row(scenarios, OLD, "pipeline_budget_resumes_alone")[0] is False
+    assert _listed(OLD)["pipeline_budget_resume"] == "manual" and _listed(NEW)["pipeline_budget_resume"] == "auto"
+
+    monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "720")
+    assert SB.budget_pause_resumes_alone(OLD) is False
+    assert _listed(OLD)["pipeline_budget_resume"] == "manual", "the card still says what it said"
+    assert SB.relaunch_budget_paused_pipelines(only=OLD) == [] and relaunched == [], "nothing relaunched"
+
+    monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "0")
+    assert SB.budget_pause_resumes_alone(NEW) is True
+    assert _listed(NEW)["pipeline_budget_resume"] == "auto"
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [NEW], "what its card promised"
+    assert _row(scenarios, NEW, "pipeline_budget_paused_at, pipeline_budget_resumes_alone") == (None, None)
+    # The age in force at a refusal is the one written: two hours old under a bound of one hour,
+    # existing at that refusal, and still so once the bound is back to 48.
+    monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "1")
+    _set(scenarios, NEW, "created_at = LOCALTIMESTAMP - interval '2 hours'")
+    P._persist_pipeline_end(NEW, "done", step="done", progress=100, budget_paused_at=time.time())
+    assert _row(scenarios, NEW, "pipeline_budget_resumes_alone")[0] is False
+    monkeypatch.delenv("RELAUNCH_NEW_SCENARIO_HOURS")
+    assert SB.budget_pause_resumes_alone(NEW) is False
+    assert _listed(NEW)["pipeline_budget_resume"] == "manual"
+
+
+def test_the_decision_of_the_pipelines_waiting_already_is_backfilled_once(scenarios, monkeypatch):
+    """At the deploy that adds the column, the waiting pipelines' decision is written with the age
+    in force then: what their cards said. Once: a later run of the backfill would move it."""
+    _set(scenarios, OLD, "pipeline_done_at = NULL, created_at = LOCALTIMESTAMP - interval '100 hours', "
+                         "pipeline_budget_paused_at = NOW() - interval '30 hours'")
+    _set(scenarios, NEW, "pipeline_budget_paused_at = NOW() - interval '30 hours'")
+    with scenarios.cursor() as cur:
+        cur.execute("ALTER TABLE user_scenarios DROP COLUMN IF EXISTS pipeline_budget_resumes_alone")
+    assert SC._ensure_budget_resumes_alone() == "backfilled"
+    assert _row(scenarios, OLD, "pipeline_budget_resumes_alone")[0] is False
+    assert _row(scenarios, NEW, "pipeline_budget_resumes_alone")[0] is True
+    monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "720")
+    assert SC._ensure_budget_resumes_alone() == "present"
+    assert SB.budget_pause_resumes_alone(OLD) is False, "decided, not read again"
+    # A mark without a decision (written by hand, say) reads the rule with the age of the moment.
+    _set(scenarios, OLD, "pipeline_budget_resumes_alone = NULL")
+    assert SB.budget_pause_resumes_alone(OLD) is True
+
+
+def test_a_refusal_heard_only_by_a_step_is_dated_by_the_step_not_by_the_runs_end():
+    """The structured extraction runs in its own thread with its own client: the run's scope does
+    not hear its refusal, its step does. Dated by the run's end, a run refused before the panel
+    raised the ceiling and ended after it waited for midnight with calls allowed."""
+    reason = CEILING_REASON
+    # update_step writes the instant the extraction was stopped (its job's `paused_at`)...
+    step = P._step_record(None, "done", {"paused": reason, "held_at": 1000.0}, now=5000.0)
+    assert step == {"status": "done", "paused": reason, "held_at": 1000.0}
+    # ... or, without one, the instant it first heard the hold, kept when written again.
+    first = P._step_record(None, "done", {"paused": reason}, now=2000.0)
+    assert first["held_at"] == 2000.0
+    assert P._step_record(first, "done", {"paused": reason}, now=3000.0)["held_at"] == 2000.0
+    # No hold: no instant, and a `held_at` given for nothing is not kept.
+    assert P._step_record(None, "running", {"done": 3, "held_at": None}, now=1.0) == {"status": "running", "done": 3}
+    assert "held_at" not in P._step_record(None, "done", {"paused": "4 failures in a row", "held_at": 9.0}, now=1.0)
+
+    job = {"started_at": 500.0, "steps": {"pico": {"status": "done"}, "extraction": step}}
+    assert P._hold_of_this_run(llm_usage.CeilingScope(), job) == (1000.0, "ceiling")
+    # The earliest of the steps that report a hold.
+    job["steps"]["knowledge_graph"] = P._step_record(None, "error", {"error": BRAKE_REASON}, now=800.0)
+    assert P._hold_of_this_run(None, job) == (800.0, "brake")
+    # A step written without an instant: the run's start, never its end.
+    assert P._hold_of_this_run(None, {"started_at": 500.0, "steps": {"extraction": {"paused": reason}}}) \
+        == (500.0, "ceiling")
+    # The scope, when it heard one, still decides.
+    with llm_usage.ceiling_scope() as scope:
+        scope.note(reason)
+    assert P._hold_of_this_run(scope, job) == (scope.refused_at, "ceiling")
+    # The run's update_step writes the step through it, with the extraction's own instant.
+    src = inspect.getsource(P._run_user_scenario_full_pipeline)
+    assert "_step_record(job[\"steps\"].get(step), status, kwargs" in src
+    assert "held_at=(_ex.get(\"job\") or {}).get(\"paused_at\")" in src
+
+
+def test_a_watch_keeps_the_instant_it_was_stopped_and_the_extraction_hands_it_on():
+    watch = llm_usage.ProviderWatch(limit=2)
+    assert watch.reason is None and watch.reason_at is None
+    watch.failure(llm_usage.LLMCostCeilingReached(CEILING_REASON))
+    first = watch.reason_at
+    assert watch.reason and first is not None and abs(first - time.time()) < 5
+    watch.failure(RuntimeError("timeout"))
+    assert watch.reason_at == first, "the first stop, not the drain of the calls in flight"
+    from api import extraction as EX
+    src = inspect.getsource(EX._extract_scenario)
+    assert '["paused_at"] = watch.reason_at' in src and '"paused_at": None' in src
+
+
+def test_an_extraction_the_ceiling_stopped_marks_the_run_from_its_stop_not_its_end(scenarios, extraction_job):
+    """Its calls in flight drain before it ends: a ceiling raised in between left the mark after
+    the raise, and the run waited for midnight. The mark is the instant the extraction stopped."""
+    EX, end = extraction_job
+    assert EX.start_extraction(NEW)["status"] == "started"
+    P._persist_pipeline_end(NEW, "done", step="done", progress=100, extraction_left_running=True)
+    stopped = time.time() - 120
+    with EX._jobs_lock:
+        EX._jobs[NEW]["paused_at"] = stopped
+    assert EX.when_extraction_ends(NEW, lambda paused: P._close_pipeline_after_extraction(NEW, paused)) is True
+    end(NEW, CEILING_REASON)
+    with scenarios.cursor() as cur:
+        cur.execute("SELECT EXTRACT(EPOCH FROM pipeline_budget_paused_at) FROM user_scenarios WHERE id = %s", (NEW,))
+        marked = float(cur.fetchone()[0])
+    assert abs(marked - stopped) < 1
+    assert EX.extraction_paused_at(NEW) == stopped
+
+
 def test_the_relaunch_respects_a_running_job_and_the_launcher_clears_the_mark(scenarios, relaunched, monkeypatch):
     yesterday = llm_usage.budget_day_start() - timedelta(hours=1)
     monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)

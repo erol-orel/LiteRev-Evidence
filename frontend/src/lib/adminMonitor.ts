@@ -486,9 +486,12 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
   const newText = formatSettingValue(s, next, onOff);
   if (s.name === "OPENAI_PAUSED") {
     if (next) return t("admin.limits.confirmBrakeOn");
+    // Released while the ceiling refuses calls, the brake lets nothing through: the calls stay
+    // refused until midnight or a raise of the ceiling, and the waiting pipelines with them.
+    if (ctx?.ceiling_refusing) return t("admin.limits.confirmBrakeOffCeilingHolds");
     // Released while the ceiling lets calls through, the brake relaunches at once every
     // waiting pipeline of a new scenario, each with its paid steps: said, with how many.
-    const n = ctx && !ctx.ceiling_refusing ? ctx.relaunchable : 0;
+    const n = ctx ? ctx.relaunchable : 0;
     const relaunch = n == null
       ? t("admin.limits.confirmBrakeOffRelaunchUnknown")
       : n > 0 ? t("admin.limits.confirmBrakeOffRelaunch").replace("{n}", String(n)) : "";

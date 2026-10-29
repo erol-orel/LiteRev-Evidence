@@ -545,11 +545,24 @@ class ProviderWatch:
     def __init__(self, limit: int = TRANSIENT_STREAK_LIMIT, cooldown=None):
         self.limit = max(1, int(limit))
         self.n_transient = 0
-        self.reason: str | None = None
+        self._reason: str | None = None
+        #: The epoch second the job was stopped (`reason` first set), or None while it runs on.
+        #: A job that drains its calls in flight ends later: its end is not when it was refused.
+        self.reason_at: float | None = None
         self._streak = 0
         self._cooldown = cooldown
         self._lock = threading.Lock()
         self._scope = current_ceiling_scope()
+
+    @property
+    def reason(self) -> str | None:
+        return self._reason
+
+    @reason.setter
+    def reason(self, value: str | None) -> None:
+        if value is not None and self._reason is None:
+            self.reason_at = time.time()
+        self._reason = value
 
     def _tell_scope(self) -> None:
         """Called with the lock held, after `reason` was set. The ceiling's refusal and the

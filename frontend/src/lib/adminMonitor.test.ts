@@ -32,6 +32,7 @@ import {
 } from "./adminMonitor";
 import { getApiKey, setApiKey } from "./api";
 import { en } from "../i18n/locales/en";
+import { fr } from "../i18n/locales/fr";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -290,7 +291,8 @@ describe("the confirmation of a change", () => {
     expect(same).toBe(en.admin.limits.confirmResetSame.replace("{value}", en.admin.limits.off));
     expect(same).not.toContain(en.admin.limits.confirmBrakeOff);
     // A reset that does change the value says what the change does.
-    expect(resetConfirmationText({ ...brake, value: true }, ctx, t)).toBe(en.admin.limits.confirmBrakeOff);
+    expect(resetConfirmationText({ ...brake, value: true }, { ...ctx, ceiling_refusing: false, relaunchable: 0 }, t))
+      .toBe(en.admin.limits.confirmBrakeOff);
     expect(resetConfirmationText({ ...budget, value: 25, source: "override" }, ctx, t)).toContain("$25.00");
   });
 
@@ -298,7 +300,26 @@ describe("the confirmation of a change", () => {
     const brake: LimitSetting = { ...budget, name: "OPENAI_PAUSED", kind: "bool", value: false, unit: "",
                                   fallback: { value: false, source: "default" }, min: null, max: null };
     expect(confirmationText(brake, true, ctx, t)).toBe(en.admin.limits.confirmBrakeOn);
-    expect(confirmationText({ ...brake, value: true }, false, ctx, t)).toBe(en.admin.limits.confirmBrakeOff);
+    expect(confirmationText({ ...brake, value: true }, false, { ...ctx, ceiling_refusing: false, relaunchable: 0 }, t))
+      .toBe(en.admin.limits.confirmBrakeOff);
+  });
+
+  it("says the ceiling still holds the calls when the brake is released under it", () => {
+    // $10.20 of $10 spent with the brake on: released, the brake lets nothing through, and the
+    // confirmation must not promise that calls resume.
+    const pulled: LimitSetting = { ...budget, name: "OPENAI_PAUSED", kind: "bool", value: true, unit: "",
+                                   fallback: { value: false, source: "default" }, min: null, max: null };
+    const held = { ...ctx, cost_today_usd: 10.2, ceiling_refusing: true, brake_on: true, relaunchable: 3 };
+    const text = confirmationText(pulled, false, held, t);
+    expect(text).toBe(en.admin.limits.confirmBrakeOffCeilingHolds);
+    expect(text).not.toContain(en.admin.limits.confirmBrakeOff);
+    expect(text).not.toContain(en.admin.limits.confirmBrakeOffRelaunch.replace("{n}", "3"));
+    expect(text).toContain("midnight");
+    // The reset of an override "on" to a server value "off" says it too.
+    expect(resetConfirmationText({ ...pulled, source: "override" }, held, t))
+      .toBe(en.admin.limits.confirmBrakeOffCeilingHolds);
+    // In French as well, with no promise that calls resume.
+    expect(fr.admin.limits.confirmBrakeOffCeilingHolds).not.toContain("reprennent immédiatement");
   });
 
   it("says how many waiting pipelines a release of the brake relaunches, each with its paid steps", () => {
@@ -312,9 +333,9 @@ describe("the confirmation of a change", () => {
     expect(confirmationText(pulled, false, { ...open, relaunchable: 0 }, t)).toBe(en.admin.limits.confirmBrakeOff);
     expect(confirmationText(pulled, false, { ...open, relaunchable: null }, t))
       .toContain(en.admin.limits.confirmBrakeOffRelaunchUnknown);
-    // The ceiling still refuses: the release relaunches nothing.
+    // The ceiling still refuses: the release relaunches nothing, and lets no call through.
     expect(confirmationText(pulled, false, { ...open, ceiling_refusing: true, relaunchable: 5 }, t))
-      .toBe(en.admin.limits.confirmBrakeOff);
+      .toBe(en.admin.limits.confirmBrakeOffCeilingHolds);
     // The reset of an override "on" to a server value "off" says it too.
     expect(resetConfirmationText({ ...pulled, source: "override" }, { ...open, relaunchable: 2 }, t))
       .toContain(en.admin.limits.confirmBrakeOffRelaunch.replace("{n}", "2"));

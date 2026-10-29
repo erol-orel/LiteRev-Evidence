@@ -164,7 +164,7 @@ export const en: Translations = {
         next_cycle: "Applies at the background worker's next cycle.",
         next_search: "Applies when the next search ends.",
         next_run: "Applies to the next extraction run.",
-        next_restart: "Applies at the next restart and the next next-day relaunch.",
+        next_restart: "Applies at the next restart and to the pipelines the ceiling or the brake stops from now on; a pipeline waiting already keeps what its card says, and nothing is relaunched now.",
       },
       confirmGeneric: "{name}: {old} → {new}. {applies}",
       confirmBudget: "Today's spend {spent}. Ceiling {old} → {new}. {outcome}",
@@ -179,6 +179,7 @@ export const en: Translations = {
       confirmBrakeOff: "Release the brake: OpenAI calls resume at once (within the daily ceiling).",
       confirmBrakeOffRelaunch: "{n} waiting pipelines of new scenarios are relaunched now, and each one runs its paid steps.",
       confirmBrakeOffRelaunchUnknown: "The waiting pipelines of new scenarios are relaunched now, and each one runs its paid steps.",
+      confirmBrakeOffCeilingHolds: "Release the brake: the daily ceiling is reached, so OpenAI calls stay refused until midnight in Geneva, or until the ceiling is raised; the waiting pipelines of new scenarios are relaunched then, each one with its paid steps.",
       units: {
         workers: "articles",
         characters: "characters",
@@ -216,7 +217,7 @@ export const en: Translations = {
         },
         RELAUNCH_NEW_SCENARIO_HOURS: {
           label: "Age of a new scenario",
-          effect: "Only a younger scenario's pipeline is relaunched after a restart or, stopped by the ceiling, the next day.",
+          effect: "Only a younger scenario's pipeline is relaunched after a restart or, stopped by the ceiling, the next day (its age is read when the ceiling stops it).",
         },
       },
     },

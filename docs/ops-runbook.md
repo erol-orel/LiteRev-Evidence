@@ -531,15 +531,20 @@ emergency brake: every paid call refused until it is released), `PICO_AUTOEXTRAC
 (next worker cycle), `AUTO_PIPELINE_AFTER_SEARCH` (next search), `EXTRACTION_WORKERS` (1 to
 16, next extraction run), `EXTRACTION_MAX_CHARS` (4,000 to 1,000,000, next call),
 `LLM_REASONING_EFFORT` (next call) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
-or next-day relaunch). The article caps are deliberately not there. Raising the ceiling above
+and the next refusal by the ceiling or the brake: a pipeline already waiting keeps the decision
+written at its refusal, `pipeline_budget_resumes_alone`, so a change relaunches nothing and takes
+back nothing its card promised). The article caps are deliberately not there. Raising the ceiling above
 today's spend while it refuses calls lifts the refusal at once and relaunches the pipelines it
 stopped today, by the rule of the next day (scenarios new at the refusal only).
 If the brake is on at that moment, it still holds every call: those pipelines are relaunched
 when the brake is released. A pipeline the ceiling refused that was still running its free
 steps at the raise ends ceiling-held a moment later: the background worker relaunches it at
 its next cycle (the raise's instant is kept in memory; after a restart, it waits for midnight).
+Its mark is dated by the refusal, not by its end: a refusal heard only by a step (the structured
+extraction runs in its own thread) is dated when that extraction was stopped.
 The release of the brake relaunches every waiting pipeline of a new scenario at once, each with
-its paid steps: its confirmation says how many.
+its paid steps: its confirmation says how many. Released while the ceiling is reached, it lets
+no call through: the confirmation says the calls stay refused until midnight or a raise.
 
 A pipeline whose paid steps the brake refused does not end "done": it waits, like one the
 ceiling stopped (`pipeline_budget_paused_at`, with `pipeline_budget_paused_by = 'brake'`). A

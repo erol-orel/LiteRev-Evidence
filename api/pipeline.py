@@ -3866,22 +3866,42 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
         try:
             with engine.begin() as _conn:
                 if budget_paused_at:
-                    _conn.execute(text("UPDATE user_scenarios SET pipeline_budget_paused_at = to_timestamp(:t), "
-                                       "pipeline_budget_paused_by = :by WHERE id = :sid"),
+                    _conn.execute(text(_hold_mark_sql() + " WHERE id = :sid"),
                                   {"sid": scenario_id, "t": float(budget_paused_at),
-                                   "by": "brake" if budget_paused_by == "brake" else "ceiling"})
+                                   "by": "brake" if budget_paused_by == "brake" else "ceiling",
+                                   "new_hours": _relaunch_new_scenario_hours()})
                     _write_run_sha(_conn, scenario_id, None)
                 elif extraction_left_running:
                     _write_run_sha(_conn, scenario_id, None)
                 else:
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
-                                       "pipeline_budget_paused_at = NULL, pipeline_budget_paused_by = NULL "
+                                       "pipeline_budget_paused_at = NULL, pipeline_budget_paused_by = NULL, "
+                                       "pipeline_budget_resumes_alone = NULL "
                                        "WHERE id = :sid"), {"sid": scenario_id})
                     _write_run_sha(_conn, scenario_id,
                                    _sha_of_what_was_read(_conn, scenario_id, done_sha, read_from), read_from)
         except Exception as _e:                               # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: fin du pipeline (fini / en attente du budget) "
                            f"non écrite: {_e}")
+
+
+def _hold_mark_sql() -> str:
+    """La marque d'un passage que le plafond quotidien ou le frein du panneau a laissé en
+    attente, sans sa clause WHERE : l'instant du refus (`:t`, en secondes), ce qui l'a refusé
+    (`:by`), et la DÉCISION prise à cet instant, écrite avec elle : le scénario y était-il
+    neuf, donc reprendra-t-il seul (schema_boot.budget_resume_decision_sql, avec l'âge en
+    vigueur à ce refus, `:new_hours`) ? Écrite une fois, elle ne suit plus l'âge que le
+    panneau change ensuite : sa carte dit ce que la relance fera (schema_boot.budget_resume_sql)."""
+    from .schema_boot import budget_resume_decision_sql  # lazy: keeps the import list short
+    return ("UPDATE user_scenarios SET pipeline_budget_paused_at = to_timestamp(:t), "
+            "pipeline_budget_paused_by = :by, "
+            f"pipeline_budget_resumes_alone = {budget_resume_decision_sql('to_timestamp(:t)')}")
+
+
+def _relaunch_new_scenario_hours() -> int:
+    """L'âge d'un scénario neuf en vigueur maintenant (schema_boot.relaunch_new_scenario_hours)."""
+    from .schema_boot import relaunch_new_scenario_hours  # lazy: keeps the import list short
+    return relaunch_new_scenario_hours()
 
 
 def _sha_of_what_was_read(conn, scenario_id: str, sha: str | None, read_from) -> str | None:
@@ -3947,23 +3967,33 @@ def _close_pipeline_after_extraction(scenario_id: str, paused: str | None,
         l'empreinte de ce qu'il a lu (`done_sha`, depuis `read_from`, cf.
         `_persist_pipeline_end`).
     Seulement si ce pipeline est encore le dernier, fini « done » : un pipeline relancé
-    depuis attend la même extraction et lira sa fin lui-même. Jamais bloquant."""
+    depuis attend la même extraction et lira sa fin lui-même. Jamais bloquant.
+
+    La marque est datée de l'arrêt de l'extraction (`extraction_paused_at`), pas de sa fin :
+    entre les deux, ses appels en vol finissent, et un plafond relevé dans cet intervalle
+    laissait la marque postérieure au relèvement, donc attendre minuit (cf. `_hold_of_this_run`)."""
     import time as _t
     import llm_usage as _lu
     by = _lu.hold_kind(paused)
     refused = by is not None
+    _stopped_at = None
+    if refused:
+        try:
+            from .extraction import extraction_paused_at  # lazy, like the extraction step
+            _stopped_at = extraction_paused_at(scenario_id)
+        except Exception:                                     # noqa: BLE001 - then its end dates it
+            _stopped_at = None
     try:
         with engine.begin() as _conn:
             if refused:
                 hit = _conn.execute(text(
-                    "UPDATE user_scenarios SET pipeline_budget_paused_at = to_timestamp(:t), "
-                    "pipeline_budget_paused_by = :by "
-                    "WHERE id = :sid AND pipeline_status = 'done' RETURNING id"),
-                    {"sid": scenario_id, "t": _t.time(), "by": by}).first()
+                    _hold_mark_sql() + " WHERE id = :sid AND pipeline_status = 'done' RETURNING id"),
+                    {"sid": scenario_id, "t": _stopped_at if _stopped_at is not None else _t.time(),
+                     "by": by, "new_hours": _relaunch_new_scenario_hours()}).first()
             else:
                 hit = _conn.execute(text(
                     "UPDATE user_scenarios SET pipeline_done_at = NOW(), pipeline_budget_paused_at = NULL, "
-                    "pipeline_budget_paused_by = NULL "
+                    "pipeline_budget_paused_by = NULL, pipeline_budget_resumes_alone = NULL "
                     "WHERE id = :sid AND pipeline_status = 'done' RETURNING id"), {"sid": scenario_id}).first()
                 if hit:
                     _write_run_sha(_conn, scenario_id,
@@ -3986,26 +4016,71 @@ def _close_pipeline_after_extraction(scenario_id: str, paused: str | None,
                    f"en attente ({by}, {_resume}).")
 
 
+def _number_or_none(value: Any) -> float | None:
+    """`value` en secondes quand c'en est un nombre fini (pas un booléen), sinon None."""
+    import math
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _step_record(before: Any, status: str, fields: dict, now: float) -> dict:
+    """L'état d'une étape tel que l'écrit `update_step` : son statut et ses champs, et, quand
+    un champ porte la raison d'un refus du plafond quotidien ou du frein du panneau
+    (llm_usage.hold_kind), `held_at`, l'instant en secondes où ce refus a eu lieu : celui que
+    l'étape donne (`held_at`, l'instant où le job qu'elle attend a été arrêté, cf.
+    l'extraction structurée), celui que l'état précédent de l'étape portait déjà, le plus tôt
+    des deux, à défaut `now`. Lu par `_hold_of_this_run` pour dater le refus d'un travail
+    que la portée du passage n'entend pas (son propre fil, son propre client)."""
+    import llm_usage as _lu
+    record = {"status": status, **{k: v for k, v in fields.items() if k != "held_at"}}
+    try:
+        held = any(_lu.hold_kind(v) for k, v in record.items() if k != "status")
+    except Exception:                                         # noqa: BLE001 - jamais bloquant
+        held = False
+    if held:
+        known = [t for t in (_number_or_none(fields.get("held_at")),
+                             _number_or_none(before.get("held_at")) if isinstance(before, dict) else None)
+                 if t is not None]
+        record["held_at"] = min(known) if known else float(now)
+    return record
+
+
 def _hold_of_this_run(scope, job: dict | None) -> tuple[float, str] | None:
     """(l'instant en secondes, `ceiling` ou `brake`) du premier refus qui a laissé CE passage
     en attente, ou None : le plafond quotidien de dépense, ou le frein d'urgence du panneau
     d'administration (llm_usage.is_hold_reason). Les mêmes témoins que
-    `_budget_refusal_of_this_run`, qui en est la première moitié."""
+    `_budget_refusal_of_this_run`, qui en est la première moitié.
+
+    L'instant d'un refus que seule une étape rapporte (l'extraction structurée, dans son
+    propre fil avec son propre client, que la portée n'entend pas) est celui de l'étape
+    (`held_at`, cf. `_step_record`), le plus tôt de toutes ; à défaut le départ du passage
+    (`started_at`), jamais sa fin. Daté de la fin, un passage refusé par le plafond AVANT que
+    le panneau le relève, et fini APRÈS, passait pour refusé après : le worker, qui ne relance
+    le jour même que ce que le plafond a refusé avant le relèvement (`ceiling_lifted_at`),
+    le laissait attendre minuit alors que les appels étaient permis. Plus tôt que le refus,
+    l'instant ne relance rien de trop : la relance attend aussi que les appels soient permis."""
     import time as _t
     try:
         import llm_usage as _lu
         if scope is not None and scope.refused_at:
             return float(scope.refused_at), (_lu.hold_kind(scope.reason) or "ceiling")
+        found: tuple[float, str] | None = None
+        _start = _number_or_none((job or {}).get("started_at"))
         for _st in ((job or {}).get("steps") or {}).values():
             if not isinstance(_st, dict):
                 continue
             for _v in _st.values():
                 _kind = _lu.hold_kind(_v)
                 if _kind:
-                    return _t.time(), _kind
+                    _at = _number_or_none(_st.get("held_at"))
+                    _at = _at if _at is not None else (_start if _start is not None else _t.time())
+                    if found is None or _at < found[0]:
+                        found = (_at, _kind)
+                    break
+        return found
     except Exception:                                         # noqa: BLE001 - jamais bloquant
         return None
-    return None
 
 
 def _budget_refusal_of_this_run(scope, job: dict | None) -> float | None:
@@ -4234,7 +4309,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         job["current_step"] = step
         job["heartbeat"] = _hb.time()               # signe de vie : lu par le garde « already_running »
         job["steps"] = job.get("steps", {})
-        job["steps"][step] = {"status": status, **kwargs}
+        # `held_at` : l'instant d'un refus du plafond ou du frein que l'étape rapporte (cf.
+        # _step_record), qui date la marque d'attente du passage (_hold_of_this_run).
+        job["steps"][step] = _step_record(job["steps"].get(step), status, kwargs, job["heartbeat"])
         job["overall_status"] = "running"
         _user_scenario_pipeline_jobs[scenario_id] = job
         step_idx = STEP_ORDER.index(step) if step in STEP_ORDER else 0
@@ -4709,7 +4786,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                         if _time.time() - _ex_t0 > _ex_budget:
                             break
                     # `paused` : la raison qui a arrêté l'extraction avant la fin (son job tourne
-                    # dans son propre fil, avec son propre client), lue par la fin du passage.
+                    # dans son propre fil, avec son propre client), lue par la fin du passage ;
+                    # `held_at`, l'instant où elle a été arrêtée, qui date l'attente du passage.
                     update_step("extraction",
                                 "running" if _ex.get("running") else "done",
                                 relevant=_ex.get("n_relevant", 0),
@@ -4717,7 +4795,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                 pending=_ex.get("n_pending", 0),
                                 observations=_ex.get("n_observations", 0),
                                 still_running=bool(_ex.get("running")),
-                                paused=(_ex.get("job") or {}).get("paused"))
+                                paused=(_ex.get("job") or {}).get("paused"),
+                                held_at=(_ex.get("job") or {}).get("paused_at"))
         except Exception as e:
             update_step("extraction", "error", error=str(e))
 

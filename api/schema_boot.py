@@ -570,7 +570,10 @@ INTERRUPTED_STEP = "interrupted"
 def relaunch_new_scenario_hours() -> int:
     """L'âge, en heures, au-delà duquel un scénario n'est plus neuf (48 par défaut). Le
     panneau d'administration peut le changer (runtime_settings, 0 à 720) : lu à chaque
-    décision, il vaut pour le prochain redémarrage et la prochaine relance du lendemain."""
+    décision, il vaut pour le prochain redémarrage et pour les prochains refus du plafond ou
+    du frein. Un pipeline qui attend déjà garde la décision écrite à son refus
+    (`pipeline_budget_resumes_alone`, cf. `budget_resume_sql`) : changer l'âge ne relance
+    rien et ne retire rien de ce que sa carte a promis."""
     return int(_runtime_settings.value("RELAUNCH_NEW_SCENARIO_HOURS"))
 
 
@@ -594,21 +597,40 @@ def scenario_is_new(scenario_id: str) -> bool:
         return False
 
 
+def budget_resume_decision_sql(paused_at: str, alias: str = "") -> str:
+    """La règle « neuf à l'instant du refus » : aucun pipeline complet fini, et créé moins de
+    `:new_hours` heures avant `paused_at` (une expression SQL, l'instant du refus). La même
+    règle que `new_scenario_sql`, à cet instant-là. `created_at` est l'heure locale de la
+    session (DEFAULT NOW()), l'instant du refus est ramené à la même horloge."""
+    p = f"{alias}." if alias else ""
+    return (f"({p}pipeline_done_at IS NULL AND {p}created_at IS NOT NULL AND {p}created_at >= "
+            f"CAST({paused_at} - make_interval(hours => :new_hours) AS TIMESTAMP))")
+
+
 def budget_resume_sql(alias: str = "") -> str:
     """La condition SQL « ce pipeline arrêté par le plafond quotidien reprendra seul » :
     le scénario était NEUF À L'INSTANT DU REFUS (`pipeline_budget_paused_at`), paramètre
-    `:new_hours`. La même règle que `new_scenario_sql`, lue au refus et non à la relance.
+    `:new_hours`. La même règle que `new_scenario_sql`, décidée au refus et non à la relance.
 
     Lue à la relance, elle trahissait la promesse faite au refus : un scénario créé 45 heures
     avant le refus était dit « reprendra de lui-même après minuit », et à minuit, 49 heures
     après sa création, la relance le sautait ; il n'était plus jamais relancé. La décision
-    est prise une fois, au refus, et la fin du pipeline, la liste des scénarios et la relance
-    la lisent toutes trois ici. `created_at` est l'heure locale de la session (DEFAULT
-    NOW()), l'instant du refus est ramené à la même horloge."""
+    est prise une fois, au refus, et la fin du pipeline, la liste des scénarios, le panneau
+    d'administration et la relance la lisent tous ici.
+
+    Prise une fois, elle est aussi ÉCRITE une fois : la fin du pipeline l'enregistre avec la
+    marque (`pipeline_budget_resumes_alone`, `budget_resume_decision_sql` avec l'âge en
+    vigueur à ce refus). Recalculée à chaque lecture avec l'âge du moment, elle suivait le
+    panneau : RELAUNCH_NEW_SCENARIO_HOURS porté de 48 à 720 heures, le worker relançait à son
+    cycle suivant, chacun avec ses étapes payantes, tous les pipelines arrêtés par le plafond
+    depuis trente jours, que leurs cartes disaient « à relancer depuis le scénario » ;
+    abaissé, il laissait en plan ceux dont la carte promettait une reprise seule. Une marque
+    sans décision écrite (posée avant la colonne, que son ajout rattrape, cf.
+    scenarios._ensure_budget_resumes_alone) relit la règle avec l'âge du moment."""
     p = f"{alias}." if alias else ""
     return (f"({p}pipeline_budget_paused_at IS NOT NULL AND {p}pipeline_done_at IS NULL "
-            f"AND {p}created_at IS NOT NULL AND {p}created_at >= "
-            f"CAST({p}pipeline_budget_paused_at - make_interval(hours => :new_hours) AS TIMESTAMP))")
+            f"AND COALESCE({p}pipeline_budget_resumes_alone, "
+            f"{budget_resume_decision_sql(p + 'pipeline_budget_paused_at', alias)}))")
 
 
 def budget_pause_resumes_alone(scenario_id: str) -> bool:
@@ -888,7 +910,8 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day
     for r in rows:
         with engine.begin() as _c:
             claimed = _c.execute(text(
-                "UPDATE user_scenarios SET pipeline_budget_paused_at = NULL, pipeline_budget_paused_by = NULL "
+                "UPDATE user_scenarios SET pipeline_budget_paused_at = NULL, pipeline_budget_paused_by = NULL, "
+                "pipeline_budget_resumes_alone = NULL "
                 "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL RETURNING id"),
                 {"sid": r["id"]}).first()
         if not claimed:

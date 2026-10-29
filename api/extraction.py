@@ -860,7 +860,8 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
     if cap > 0:
         rows = rows[:cap]
     with _jobs_lock:
-        _jobs[scenario_id].update({**{k: 0 for k in _JOB_COUNTS}, "total": len(rows), "paused": None})
+        _jobs[scenario_id].update({**{k: 0 for k in _JOB_COUNTS}, "total": len(rows), "paused": None,
+                                   "paused_at": None})
     if not rows:
         return {"total": 0, "done": 0, "failed": 0}
     client = _llm_client()
@@ -926,7 +927,10 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                 _jobs[scenario_id][outcome] += 1
     with _jobs_lock:
         if watch.reason:
+            # `paused_at`: when the job was stopped, not when its calls in flight drained. The
+            # pipeline that waits for it dates its own wait from it (pipeline._step_record).
             _jobs[scenario_id]["paused"] = watch.reason
+            _jobs[scenario_id]["paused_at"] = watch.reason_at
             logger.warning(f"extraction {scenario_id} paused, provider unavailable: {watch.reason}")
         return {k: _jobs[scenario_id][k] for k in ("total", "done", "failed")}
 
@@ -1002,6 +1006,14 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
     return {"status": "started"}
 
 
+def extraction_paused_at(scenario_id: str) -> float | None:
+    """The epoch second the scenario's last extraction run was stopped early (its watch), or
+    None: not stopped, or no run in memory."""
+    with _jobs_lock:
+        value = (_jobs.get(scenario_id) or {}).get("paused_at")
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def when_extraction_ends(scenario_id: str, callback) -> bool:
     """Call `callback(paused)` once the scenario's running extraction ends, from its thread,
     with the reason it stopped early (`paused`, None when it went to the end). At once, from
@@ -1070,7 +1082,8 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
         # Rows of the answers that named no sheet the template has, or no covariate.
         "n_rows_dropped": sum(int(r["extraction_json"].get("n_rows_dropped") or 0) for r in done),
         "running": bool(job.get("running")),
-        "job": ({**{k: job.get(k, 0) for k in _JOB_COUNTS}, "paused": job.get("paused")}
+        "job": ({**{k: job.get(k, 0) for k in _JOB_COUNTS}, "paused": job.get("paused"),
+                 "paused_at": job.get("paused_at")}
                 if job else None),
         # A start without an end, and no job in memory: an API restart cut the run (A5-27).
         "interrupted": bool(_started and not _finished and not job.get("running")),

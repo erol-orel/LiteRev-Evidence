@@ -162,7 +162,7 @@ export const fr = {
         next_cycle: "S'applique au prochain cycle du worker de fond.",
         next_search: "S'applique à la fin de la prochaine recherche.",
         next_run: "S'applique à la prochaine extraction lancée.",
-        next_restart: "S'applique au prochain redémarrage et à la prochaine relance du lendemain.",
+        next_restart: "S'applique au prochain redémarrage et aux pipelines que le plafond ou le frein arrêteront désormais ; un pipeline qui attend déjà garde ce que dit sa carte, rien n'est relancé maintenant.",
       },
       confirmGeneric: "{name} : {old} → {new}. {applies}",
       confirmBudget: "Dépense du jour {spent}. Plafond {old} → {new}. {outcome}",
@@ -177,6 +177,7 @@ export const fr = {
       confirmBrakeOff: "Desserrer le frein : les appels OpenAI reprennent immédiatement (dans la limite du plafond quotidien).",
       confirmBrakeOffRelaunch: "{n} pipelines de scénarios neufs en attente sont relancés tout de suite, et chacun exécute ses étapes payantes.",
       confirmBrakeOffRelaunchUnknown: "Les pipelines de scénarios neufs en attente sont relancés tout de suite, et chacun exécute ses étapes payantes.",
+      confirmBrakeOffCeilingHolds: "Desserrer le frein : le plafond quotidien est atteint, les appels OpenAI restent donc refusés jusqu'à minuit, heure de Genève, ou jusqu'à ce que le plafond soit relevé ; les pipelines de scénarios neufs en attente seront relancés à ce moment-là, chacun avec ses étapes payantes.",
       units: {
         workers: "articles",
         characters: "caractères",
@@ -214,7 +215,7 @@ export const fr = {
         },
         RELAUNCH_NEW_SCENARIO_HOURS: {
           label: "Âge d'un scénario neuf",
-          effect: "Seul le pipeline d'un scénario plus jeune est relancé après un redémarrage ou, arrêté par le plafond, le lendemain.",
+          effect: "Seul le pipeline d'un scénario plus jeune est relancé après un redémarrage ou, arrêté par le plafond, le lendemain (son âge est lu à l'instant où le plafond l'arrête).",
         },
       },
     },

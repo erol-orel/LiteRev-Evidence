@@ -215,7 +215,8 @@ SETTINGS: dict[str, Setting] = {s.name: s for s in (
             "next_call", choices=REASONING_CHOICES),
     Setting("RELAUNCH_NEW_SCENARIO_HOURS", "int", 48, lambda: _env_int("RELAUNCH_NEW_SCENARIO_HOURS", 48, 0),
             "Age under which a scenario is new: only a new scenario's interrupted or ceiling-paused "
-            "pipeline is relaunched, at a restart or the next day.",
+            "pipeline is relaunched, at a restart or the next day. A ceiling-paused pipeline's age "
+            "is read when the ceiling stops it, so a change never relaunches one already waiting.",
             "next_restart", minimum=0, maximum=720, unit="hours"),
 )}
 
