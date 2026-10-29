@@ -1087,7 +1087,8 @@ def _save_source_cache(fetcher: str, query_hash: str, query: str, links: list,
                    "t": json.dumps(dict(totals or {})), "m": json.dumps(dict(meta or {}))})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"_save_source_cache {fetcher}: {_e}")
-from .scenarios import _scenario_counts, _user_scenario_pipeline_jobs, _user_scenario_populate_jobs
+from .scenarios import (_pipeline_job_active, _scenario_counts, _user_scenario_pipeline_jobs,
+                        _user_scenario_populate_jobs)
 
 def _run_user_scenario_populate(
     scenario_id: str,
@@ -3552,23 +3553,47 @@ def _populate_heartbeat(scenario_id: str, pipeline_callback, progress: dict | No
             logger.warning(f"populate heartbeat {scenario_id}: {_e}")
 
 
-def post_search_plan(follow_with_pipeline: bool) -> dict[str, bool]:
-    """Ce qu'une recherche finie calcule en arrière-plan. Le cross-encoder, toujours. Le
-    clustering, ses résumés payants et le graphe de connaissances SEULEMENT quand le
-    pipeline complet ne suit pas : il les recalcule tous les trois, avec d'autres paramètres,
-    si bien que chaque recherche les payait deux fois (audit A1-05). Pure."""
+#: Les cartes qu'une recherche finie calcule elle-même, sauf si un pipeline les calcule après.
+POST_SEARCH_MAPS = ("clustering", "knowledge_graph")
+
+
+def post_search_plan(left_to_pipeline=frozenset()) -> dict[str, bool]:
+    """Ce qu'une recherche finie calcule elle-même en arrière-plan. Le cross-encoder,
+    toujours. Le clustering, ses résumés payants et le graphe de connaissances SEULEMENT
+    quand aucun pipeline ne les calculera sur ce corpus (`left_to_pipeline`, cf.
+    `_maps_left_to_pipeline`) : le pipeline complet les recalcule, avec d'autres
+    paramètres, si bien que chaque recherche les payait deux fois (audit A1-05). Pure."""
     return {"cross_encoder": True,
-            "clustering": not follow_with_pipeline,
-            "knowledge_graph": not follow_with_pipeline,
-            "pipeline": bool(follow_with_pipeline)}
+            "clustering": "clustering" not in left_to_pipeline,
+            "knowledge_graph": "knowledge_graph" not in left_to_pipeline}
+
+
+def _maps_left_to_pipeline(scenario_id: str, launch_status: str | None) -> frozenset:
+    """Les cartes qu'un pipeline calculera APRÈS cette recherche, sur le corpus qu'elle
+    vient d'écrire : toutes quand la recherche vient d'en lancer un (`started`) ; sinon
+    celles dont l'étape attend encore dans un pipeline VIVANT, celui qui héberge la
+    recherche ou celui qui tournait déjà. Un pipeline déjà au-delà de son clustering, un
+    lancement qui a levé ou qui n'a rien lancé n'en calculeront aucune : la recherche les
+    calcule alors elle-même."""
+    if launch_status == "started":
+        return frozenset(POST_SEARCH_MAPS)
+    job = _user_scenario_pipeline_jobs.get(scenario_id)
+    if not _pipeline_job_active(job):
+        return frozenset()
+    steps = job.get("steps") or {}
+    return frozenset(k for k in POST_SEARCH_MAPS if (steps.get(k) or {}).get("status") == "pending")
 
 
 def _post_search_background(scenario_id: str, query: str, lang: str | None,
                             follow_with_pipeline: bool) -> None:
-    """Après une recherche : le cross-encoder (réordonne le sous-ensemble pertinent), puis,
-    si le pipeline complet ne suit pas, le clustering UMAP/HDBSCAN et le knowledge graph
-    (cache DB) ; sinon le pipeline complet, qui fait les deux."""
-    plan = post_search_plan(follow_with_pipeline)
+    """Après une recherche : le cross-encoder (réordonne le sous-ensemble pertinent), puis
+    le pipeline complet s'il suit, puis le clustering UMAP/HDBSCAN et le knowledge graph
+    (cache DB) qu'AUCUN pipeline ne calculera sur ce corpus.
+
+    Le lancement d'abord, la décision ensuite. Prise avant de savoir si le pipeline
+    partait, elle laissait les cartes à un pipeline qui ne partait pas : une recherche
+    lancée pendant un pipeline déjà au-delà de son clustering recevait `already_running`,
+    et les thèmes restaient ceux du corpus précédent (revue de WP-08)."""
     _ce = None
     try:
         # Après une recherche, la question n'a pas changé : seuls les articles que la
@@ -3594,6 +3619,18 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
             # recherche lisait « done » pour un reclassement qui n'avait rien écrit
             # (audit A3-17).
             _job["rerank_status"] = _rerank_status_after(_ce)
+    _st = None
+    if follow_with_pipeline:
+        try:
+            from .scenarios import _launch_full_pipeline
+            _st = _launch_full_pipeline(scenario_id, lang=lang)
+            logger.info(f"Auto full-pipeline après recherche {scenario_id}: {_st}")
+        except Exception as _e3:
+            logger.warning(f"Auto full-pipeline {scenario_id}: {_e3}")
+    _left = _maps_left_to_pipeline(scenario_id, _st)
+    plan = post_search_plan(_left)
+    if _left:
+        logger.info(f"Post-populate {scenario_id}: {', '.join(sorted(_left))} laissé(s) au pipeline complet.")
     if plan["clustering"]:
         try:
             # clustering → cache DB, résumés dans la langue de l'interface qui a lancé la
@@ -3606,14 +3643,6 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
             _precompute_user_kg(scenario_id)                 # knowledge graph → cache DB
         except Exception as _e2:
             logger.warning(f"Précalcul KG {scenario_id}: {_e2}")
-    if plan["pipeline"]:
-        logger.info(f"Post-populate {scenario_id}: clustering et graphe laissés au pipeline complet.")
-        try:
-            from .scenarios import _launch_full_pipeline
-            _st = _launch_full_pipeline(scenario_id, lang=lang)
-            logger.info(f"Auto full-pipeline après recherche {scenario_id}: {_st}")
-        except Exception as _e3:
-            logger.warning(f"Auto full-pipeline {scenario_id}: {_e3}")
 
 
 def _corpus_already_built(row) -> bool:
@@ -3720,14 +3749,20 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                               {"sid": scenario_id})
         except Exception as _e:                               # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: budget de relances non remis à zéro: {_e}")
-        if done_sha:
-            try:
-                with engine.begin() as _conn:
+        # Sans `done_sha` (un passage qui n'a pas produit toutes ses sorties, un corpus vide),
+        # l'empreinte d'un passage précédent est EFFACÉE : elle ne dit plus ce que les
+        # sorties portent, et un épinglage doit relancer.
+        try:
+            with engine.begin() as _conn:
+                if done_sha:
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
                                        "pipeline_done_sha = :sha WHERE id = :sid"),
                                   {"sid": scenario_id, "sha": done_sha})
-            except Exception as _e:                           # noqa: BLE001 - jamais bloquant
-                logger.warning(f"Pipeline {scenario_id}: empreinte du passage non écrite: {_e}")
+                else:
+                    _conn.execute(text("UPDATE user_scenarios SET pipeline_done_sha = NULL WHERE id = :sid"),
+                                  {"sid": scenario_id})
+        except Exception as _e:                               # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Pipeline {scenario_id}: empreinte du passage non écrite: {_e}")
 
 
 def _end_pipeline_job(job: dict, status: str, **fields) -> None:
@@ -3758,6 +3793,55 @@ def _rerank_status_after(ce: dict | None) -> str:
     return "done"
 
 
+def _evidence_step(scenario_id: str, lang: str, enrich_waits: bool, wait_reason: str, update_step) -> None:
+    """L'étape « evidence » du pipeline complet : le portrait du corpus, puis le rapport.
+
+    Le portrait est du SQL, il ne coûte rien, et il est MIS EN CACHE : c'est lui que
+    l'onglet Preuves attend pendant dix à quatorze secondes à chaque ouverture. Il se
+    calcule donc TOUJOURS, attente du seuil comprise ; seul le rapport narratif, un appel
+    de modèle sur le sous-ensemble pertinent, attend que le seuil soit choisi (audit
+    A1-06). L'attente sautait l'étape entière, portrait compris, et la première ouverture
+    de l'onglet repayait les quatorze secondes que ce calcul existe pour épargner.
+
+    Un rapport rendu en erreur (quota, délai, aucun article pertinent) met l'étape en
+    ERREUR : elle se lisait « done », et la fin du passage ne pouvait pas savoir qu'il
+    n'avait pas produit ce qu'il devait (cf. `pipeline_produced_its_outputs`)."""
+    from .evidence import (_build_evidence_brief, _generate_evidence_brief_llm,  # lazy: evidence is loaded after this module
+                           store_evidence_brief)
+    try:
+        update_step("evidence", "running")
+        _portrait = False
+        try:
+            _portrait = bool(store_evidence_brief(scenario_id, _build_evidence_brief(scenario_id)))
+        except Exception as _e_bs:                           # noqa: BLE001
+            logger.warning(f"Evidence brief cache {scenario_id}: {_e_bs}")
+        if enrich_waits:
+            update_step("evidence", "skipped", reason=wait_reason, portrait=_portrait)
+            return
+        _brief = _generate_evidence_brief_llm(scenario_id, lang=lang)
+        if isinstance(_brief, dict) and _brief.get("error"):
+            update_step("evidence", "error", error=str(_brief["error"])[:500])
+        else:
+            update_step("evidence", "done")
+    except Exception as _e_ev:
+        logger.warning(f"Evidence brief pipeline {scenario_id}: {_e_ev}")
+        update_step("evidence", "error", error=str(_e_ev))
+
+
+def pipeline_produced_its_outputs(steps: dict | None, waited_for_threshold: bool,
+                                  threshold_chosen_now: bool) -> bool:
+    """Le passage a produit ce qu'il devait : aucune étape en erreur, et aucun générateur
+    laissé à attendre un seuil qui est choisi depuis. Seul un tel passage écrit l'empreinte
+    de ce qu'il a lu (`pipeline_done_sha`), sur laquelle un épinglage répond « à jour » sans
+    rien relancer (audit A4-22) : elle s'écrivait pour TOUT passage fini, si bien qu'un
+    épinglage ne relançait plus un passage dont le brief, les variables et les actions
+    avaient échoué pendant une pause du quota, ni celui qui avait attendu un seuil appliqué
+    pendant qu'il tournait. Pure."""
+    if waited_for_threshold and threshold_chosen_now:
+        return False
+    return not any(isinstance(s, dict) and s.get("status") == "error" for s in (steps or {}).values())
+
+
 def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict,
                                      max_results: int = LIVE_MAX_PER_SOURCE, lang: str | None = None) -> None:
     # max_results : MÊME plafond par source que le populate appelé par l'API
@@ -3777,7 +3861,6 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     6. metadata  – Extraction métadonnées étude (LLM)
     7. clustering – K-means sur embeddings pgvector
     """
-    from .evidence import _generate_evidence_brief_llm  # lazy: evidence is loaded after this module
     from .variables import _generate_variables_from_pico  # lazy: variables is loaded after this module
     # Ces deux noms n'étaient importés nulle part dans ce module : l'étape cross-encoder
     # (depuis #322) et les étapes PICO et métadonnées (depuis #278) levaient un NameError à
@@ -4388,24 +4471,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # Les trois générateurs (brief, variables, actions) écrivent sur le sous-ensemble
         # pertinent : tant que le seuil n'est pas choisi, ils attendent, comme le texte
         # intégral, le PICO et les métadonnées (audit A1-06).
-        if _enrich_waits:
-            update_step("evidence", "skipped", reason=_WAIT_REASON)
-        else:
-            try:
-                update_step("evidence", "running")
-                # Le portrait du corpus d'abord, et MIS EN CACHE : c'est lui que l'onglet
-                # Preuves attend pendant dix à quatorze secondes à chaque ouverture. Calculé
-                # ici, il est déjà là quand quelqu'un ouvre l'onglet.
-                try:
-                    from .evidence import _build_evidence_brief, store_evidence_brief
-                    store_evidence_brief(scenario_id, _build_evidence_brief(scenario_id))
-                except Exception as _e_bs:                   # noqa: BLE001
-                    logger.warning(f"Evidence brief cache {scenario_id}: {_e_bs}")
-                _generate_evidence_brief_llm(scenario_id, lang=lang or "fr")
-                update_step("evidence", "done")
-            except Exception as _e_ev:
-                logger.warning(f"Evidence brief pipeline {scenario_id}: {_e_ev}")
-                update_step("evidence", "error", error=str(_e_ev))
+        # Le portrait du corpus, lui, est du SQL : il se calcule même pendant l'attente.
+        _evidence_step(scenario_id, lang or "fr", _enrich_waits, _WAIT_REASON, update_step)
 
         # ── Variables & Modèle (spec déterministe : outcome, features, algorithme,
         # data_template, paramètres SEIR) - le scénario est « modèle-prêt » d'emblée.
@@ -4448,7 +4515,12 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                     _default_seir_projection(scenario_id, refresh=not _spec_reused)
                 except Exception as _e_seir:
                     logger.warning(f"Précalcul SEIR {scenario_id}: {_e_seir}")
-                update_step("variables", "done", reused=_spec_reused)
+                # Un spec rendu en erreur est une étape en erreur : elle se lisait « done »
+                # (cf. `pipeline_produced_its_outputs`).
+                if isinstance(_vars, dict) and _vars.get("error"):
+                    update_step("variables", "error", error=str(_vars["error"])[:500])
+                else:
+                    update_step("variables", "done", reused=_spec_reused)
             except Exception as _e_var:
                 logger.warning(f"Génération variables pipeline {scenario_id}: {_e_var}")
                 update_step("variables", "error", error=str(_e_var))
@@ -4461,8 +4533,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             try:
                 update_step("actions", "running")
                 from .actions import _generate_recommended_actions  # lazy: actions is loaded after this module
-                _generate_recommended_actions(scenario_id, lang=lang or "fr")
-                update_step("actions", "done")
+                _acts = _generate_recommended_actions(scenario_id, lang=lang or "fr")
+                if _acts:
+                    update_step("actions", "done", count=len(_acts))
+                else:
+                    # Rien produit n'est pas un succès (cf. `_maybe_generate_actions`).
+                    update_step("actions", "error",
+                                error="La génération n'a produit aucune action (appel au modèle "
+                                      "en échec, ou corpus sans article pertinent).")
             except Exception as _e_act:
                 logger.warning(f"Actions recommandées pipeline {scenario_id}: {_e_act}")
                 update_step("actions", "error", error=str(_e_act))
@@ -4485,10 +4563,22 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             logger.warning(f"Pipeline {scenario_id}: compte final non lu: {_e}")
         # Persister pipeline_status = done et mettre à jour article_count (source de vérité = DB),
         # avec l'empreinte de ce passage : un épinglage qui ne change rien ne relance pas
-        # un pipeline identique (audit A4-22).
+        # un pipeline identique (audit A4-22). Seulement pour un passage qui a produit ce
+        # qu'il devait (`pipeline_produced_its_outputs`) : sans elle, l'épinglage relance.
+        _done_sha = None
         try:
-            from .scenarios import pipeline_run_sha
-            _done_sha = pipeline_run_sha(scenario_id, query, lang)
+            try:
+                _chosen_now = bool(scenario_threshold_info(scenario_id)["chosen"])
+            except Exception:                                 # noqa: BLE001 - dans le doute, pas à jour
+                _chosen_now = True
+            if pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),
+                                             _enrich_waits, _chosen_now):
+                from .scenarios import pipeline_run_sha
+                _done_sha = pipeline_run_sha(scenario_id, query, lang)
+            else:
+                logger.info(f"Pipeline {scenario_id}: passage fini sans toutes ses sorties (étape en "
+                            f"erreur, ou seuil choisi pendant l'attente) : pas d'empreinte, "
+                            f"l'épinglage relancera.")
         except Exception as _e_sha:                           # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: empreinte du passage non calculée: {_e_sha}")
             _done_sha = None
