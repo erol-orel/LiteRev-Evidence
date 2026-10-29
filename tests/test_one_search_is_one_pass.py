@@ -126,6 +126,7 @@ def seeded(db_conn, monkeypatch):
             cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
         for col, typ in (("pipeline_done_at", "TIMESTAMP"), ("pipeline_done_sha", "VARCHAR(40)")):
             cur.execute(f"ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
+        cur.execute("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_score_pass WHERE scenario_id = %s", (SID,))
@@ -615,12 +616,15 @@ def test_a_reused_spec_is_recognised_before_any_paid_fetch_and_keeps_its_validat
     assert phases == ["context", "done"]
     with seeded.cursor() as cur:
         cur.execute("SELECT variables_validated, variables_i18n IS NOT NULL, variables_generated_at,"
-                    " seir_projection_json IS NOT NULL FROM scenario_settings WHERE scenario_id = %s", (SID,))
-        validated, has_i18n, generated_at, has_projection = cur.fetchone()
+                    " seir_projection_json IS NOT NULL,"
+                    " variables_confirmed_at >= LOCALTIMESTAMP - interval '5 minutes'"
+                    " FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        validated, has_i18n, generated_at, has_projection, confirmed_now = cur.fetchone()
     assert validated is True and has_i18n and has_projection, "reusing the spec demoted it or wiped its caches"
-    # The row is DATED by the reuse (the panel reads that date), never rewritten: the
-    # spec's own writing date stays in its `_meta`.
-    assert generated_at.strftime("%Y-%m-%d") != "2026-10-01"
+    # The reuse is RECORDED (the panel reads it), in its own column: the spec's writing date,
+    # which the Variables tab prints as the date of the human validation, does not move.
+    assert generated_at.strftime("%Y-%m-%d") == "2026-10-01", "the reuse rewrote the date of the validation"
+    assert confirmed_now is True, "the reuse was not recorded"
     with seeded.cursor() as cur:
         cur.execute("SELECT variables_json FROM scenario_settings WHERE scenario_id = %s", (SID,))
         assert cur.fetchone()[0]["_meta"]["generated_at"] == "2026-10-01T00:00:00+00:00"
@@ -649,9 +653,9 @@ def test_the_pipeline_keeps_the_projection_of_a_reused_spec():
 def test_a_reused_spec_is_dated_so_the_panel_and_its_rebuild_converge(seeded, monkeypatch):
     """Reused without a date, the active spec read "older than the corpus" after any pass
     that dated the corpus without changing the relevant subset, and the panel's rebuild,
-    which falls back on the same reuse, left it so (review of WP-08). The reuse dates it,
-    and dates with it the projection that was current for it: the projection reads stale
-    when it is older than the spec, and recomputing it would give the same curves."""
+    which falls back on the same reuse, left it so (review of WP-08). The reuse records
+    that the spec is still current, and the projection that was current for it is current
+    with it: recomputing it would give the same curves."""
     import api.digest as DG
     from api.outputs import _rebuild_steps
     from api.seir import _seir_cache_read
@@ -676,14 +680,17 @@ def test_a_reused_spec_is_dated_so_the_panel_and_its_rebuild_converge(seeded, mo
     assert states["seir"] == "ready"
     assert _seir_cache_read(SID) is not None, "the projection of the reused spec reads stale"
     with seeded.cursor() as cur:
-        cur.execute("SELECT variables_validated, variables_i18n IS NOT NULL FROM scenario_settings"
-                    " WHERE scenario_id = %s", (SID,))
-        assert cur.fetchone() == (True, True)
+        cur.execute("SELECT variables_validated, variables_i18n IS NOT NULL, variables_generated_at,"
+                    " seir_projection_generated_at FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        validated, has_i18n, spec_at, seir_at = cur.fetchone()
+    assert (validated, has_i18n) == (True, True)
+    # Neither writing date moved: the confirmation is read beside them, never written in them.
+    assert spec_at.strftime("%Y-%m-%d") == "2026-10-01" and seir_at.strftime("%Y-%m-%d") == "2026-10-02"
 
     # A projection already older than its spec stays older: it is not revived.
     with seeded.cursor() as cur:
-        cur.execute("UPDATE scenario_settings SET variables_generated_at = '2026-10-01 00:00:00',"
-                    " seir_projection_generated_at = '2026-09-30 00:00:00' WHERE scenario_id = %s", (SID,))
+        cur.execute("UPDATE scenario_settings SET seir_projection_generated_at = '2026-09-30 00:00:00'"
+                    " WHERE scenario_id = %s", (SID,))
     assert V._confirm_spec_is_current(SID) is True
     with seeded.cursor() as cur:
         cur.execute("SELECT seir_projection_generated_at, variables_generated_at FROM scenario_settings"
@@ -691,6 +698,39 @@ def test_a_reused_spec_is_dated_so_the_panel_and_its_rebuild_converge(seeded, mo
         seir_at, spec_at = cur.fetchone()
     assert seir_at.strftime("%Y-%m-%d") == "2026-09-30" and spec_at > seir_at
     assert _seir_cache_read(SID) is None
+    states = _output_states("fr")
+    assert states["variables"] == "ready" and states["seir"] == "stale"
+
+
+def test_the_reuse_never_redates_the_human_validation(seeded, monkeypatch):
+    """`variables_generated_at` is not only a freshness date: the Variables tab prints it in
+    "Variables & Model validated by a human reviewer on <date>", and the model spec and the
+    proposal report serve it as the spec's date. Restamped by every reuse, a spec validated
+    on 1 October read "validated on" the day of the last pipeline run, a validation nobody
+    made (review of WP-08). The reuse is recorded in `variables_confirmed_at`."""
+    from fastapi.testclient import TestClient
+    import api.digest as DG
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET similarity_score = 0.9 WHERE scenario_id = %s", (SID,))
+    thr = V._get_scenario_threshold(SID)
+    ids = [a["id"] for a in V._get_above_threshold_articles(SID, thr, full_rows=0)]
+    _store_spec(seeded, R._evidence_fingerprint(ids, thr, "fr", V.VARIABLES_CONTEXT_VERSION)[:16])
+    monkeypatch.setattr(DG, "corpus_digest", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the digest was paid")))
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("the model was called")))
+    client = TestClient(main.app)
+    for _ in range(2):                                   # the pipeline, then a panel rebuild
+        assert V._generate_variables_from_pico(SID, lang="fr")["_meta"]["reused"] is True
+        body = client.get(f"/scenarios/{SID}/variables?lang=fr").json()
+        assert body["_validated"] is True
+        assert body["_generated_at"].startswith("2026-10-01"), "the banner dates a validation nobody made"
+    # The panel reads the confirmation; nothing else does.
+    body_src = inspect.getsource(V._confirm_spec_is_current).split('"""', 2)[2]   # past the docstring
+    assert "variables_confirmed_at = NOW()" in body_src and "variables_generated_at" not in body_src
+    from api import outputs as O
+    stamps = {o["key"]: o["stamp"] for o in O.OUTPUTS if o["shape"] == O.ARTEFACT}
+    assert stamps["variables"] == O.SPEC_CURRENT_AT and "variables_confirmed_at" in O.SPEC_CURRENT_AT
+    assert stamps["seir"] == O.SEIR_CURRENT_AT
 
 
 # ── A6-10: the per-article cache is keyed by the disease ──────────────────────
@@ -841,6 +881,162 @@ def test_only_a_run_that_produced_its_outputs_tells_the_pin_it_is_current(seeded
     assert 'scenario_threshold_info(scenario_id)["chosen"]' in src
     assert 'update_step("variables", "error", error=str(_vars["error"])[:500])' in src
     assert 'update_step("actions", "error",' in src
+
+
+def _light_pipeline(monkeypatch, *, during_evidence=None):
+    """The REAL full pipeline on the seeded scenario, every paid or heavy step faked: the
+    hosted search moves the corpus as a search does, the generators answer at once, and
+    `during_evidence` runs while the generators read the relevant subset. Returns the run
+    function, captured before any patch of its name."""
+    import api.extraction as EX
+    import api.knowledge_graph as KG
+    import api.seir as SEIR
+    from sqlalchemy import text
+    from api.scenario_store import mark_corpus_moved
+    run = P._run_user_scenario_full_pipeline
+    monkeypatch.delenv("COHERE_API_KEY", raising=False)
+    monkeypatch.delenv("PIPELINE_ENRICH_SCOPE", raising=False)
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", False)
+
+    def _hosted_search(sid, query, filters, max_results, callback):
+        # The run's OWN move of the corpus, before it reads anything.
+        with main.engine.begin() as c:
+            mark_corpus_moved(c, sid)
+            c.execute(text("UPDATE user_scenarios SET populate_status = 'done' WHERE id = :sid"), {"sid": sid})
+        return len(IDS)
+    monkeypatch.setattr(P, "_ingest_under_the_search_slot", _hosted_search)
+    monkeypatch.setattr(P, "rows_without_fulltext", lambda sid, scope: [])
+    monkeypatch.setattr(P, "download_fulltext", lambda rows, progress=None: {"fetched": 0, "total": 0, "failed": 0})
+    monkeypatch.setattr(EX, "extraction_status", lambda sid: {})
+    monkeypatch.setattr(P, "_clustering_docs", lambda sid, thr: ([], 0))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: None)
+    monkeypatch.setattr(KG, "_precompute_concept_graph", lambda sid, extract=True: {})
+
+    def _evidence(sid, lang, waits, reason, update_step):
+        if during_evidence:
+            during_evidence()
+        update_step("evidence", "skipped", reason=reason) if waits else update_step("evidence", "done")
+    monkeypatch.setattr(P, "_evidence_step", _evidence)
+    monkeypatch.setattr(V, "_generate_variables_from_pico", lambda sid, lang=None, **k: {"_meta": {}})
+    monkeypatch.setattr(SEIR, "_default_seir_projection", lambda sid, refresh=False: {})
+    monkeypatch.setattr(A, "_generate_recommended_actions", lambda sid, lang=None, **k: ["Test weekly"])
+    monkeypatch.setattr(P, "_scenario_counts", lambda sid: {"consistent": True, "corpus_links": len(IDS)})
+    return run
+
+
+def _wait_for(seen: list, n: int) -> None:
+    deadline = time.time() + 5
+    while time.time() < deadline and len(seen) < n:
+        time.sleep(0.02)
+
+
+def _choose_threshold(conn, value: float = 0.45) -> None:
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO scenario_settings (scenario_id, similarity_threshold, similarity_threshold_set_at,"
+                    " updated_at) VALUES (%s, %s, NOW(), NOW()) ON CONFLICT (scenario_id) DO UPDATE"
+                    " SET similarity_threshold = EXCLUDED.similarity_threshold, similarity_threshold_set_at = NOW()",
+                    (SID, value))
+
+
+def test_a_pass_is_dated_from_what_it_read_not_from_when_it_ended(seeded, monkeypatch):
+    """The sha was dated with the END of the run, so a move another actor made while it
+    ran, after the generators had read the relevant subset (a search run again, a
+    reviewer's decision), was dated before it, and the pin answered `up_to_date` on a
+    brief written before that move (review of WP-08). The pass is dated from the moment
+    it starts reading, its own moves of the corpus behind it."""
+    from api.scenario_store import mark_corpus_moved
+    _choose_threshold(seeded)
+    other_actor = {"move": False}
+
+    def _while_the_generators_read():
+        if other_actor["move"]:
+            with main.engine.begin() as c:
+                mark_corpus_moved(c, SID)
+    run = _light_pipeline(monkeypatch, during_evidence=_while_the_generators_read)
+    launched: list = []
+    patch_app(monkeypatch, "_run_user_scenario_full_pipeline", lambda *a, **k: launched.append(a))
+    S._user_scenario_pipeline_jobs.pop(SID, None)
+    try:
+        # The run's own move (its hosted search) is behind what it read: a pin skips it.
+        run(SID, QUERY, {}, lang="fr")
+        assert P._user_scenario_pipeline_jobs[SID]["overall_status"] == "done"
+        assert S._pipeline_is_current(SID, QUERY, "fr") is True
+        assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "up_to_date"
+
+        # Another actor moves the corpus while the generators read: the pin relaunches.
+        other_actor["move"] = True
+        run(SID, QUERY, {}, lang="fr")
+        with seeded.cursor() as cur:
+            cur.execute("SELECT pipeline_done_sha IS NOT NULL, pipeline_done_at < (SELECT corpus_moved_at"
+                        " FROM scenario_settings WHERE scenario_id = %s) FROM user_scenarios WHERE id = %s",
+                        (SID, SID))
+            has_sha, dated_before_the_move = cur.fetchone()
+        assert has_sha, "the run produced its outputs: its sha is written"
+        assert dated_before_the_move, "the pass was dated from its end, after the move it never read"
+        assert S._pipeline_is_current(SID, QUERY, "fr") is False
+        assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "started"
+        _wait_for(launched, 1)
+        assert len(launched) == 1
+    finally:
+        S._user_scenario_pipeline_jobs.pop(SID, None)
+        S._user_scenario_populate_jobs.pop(SID, None)
+
+
+def test_a_threshold_applied_during_the_wait_rebuilds_the_scenario_once(seeded, monkeypatch):
+    """A run that waited for the threshold, which the user then applied at its suggested
+    value (0.45 to 0.45): the PATCH found the run in progress (`already_running`), the
+    end-of-run relaunch only reacted to a changed VALUE, and the scenario stayed without
+    its full text, PICO, brief, spec and actions until a pin (review of WP-08). The end
+    of the run now starts one more pass, which reads the threshold as chosen."""
+    from fastapi.testclient import TestClient
+    client = TestClient(main.app)
+    patch_answers: list = []
+    apply = {"now": False}
+
+    def _the_user_applies_the_suggested_threshold():
+        if apply["now"]:
+            r = client.patch(f"/scenarios/{SID}/settings", json={"similarity_threshold": 0.45}, headers=HDR)
+            assert r.status_code == 200, r.text
+            patch_answers.append(r.json()["rebuild"])
+    run = _light_pipeline(monkeypatch, during_evidence=_the_user_applies_the_suggested_threshold)
+    relaunched: list = []
+    patch_app(monkeypatch, "_run_user_scenario_full_pipeline", lambda *a, **k: relaunched.append(a))
+    S._user_scenario_pipeline_jobs.pop(SID, None)
+    try:
+        # Nobody chooses while it waits: nothing to rebuild, and the pin may skip it.
+        run(SID, QUERY, {}, lang="fr")
+        job = P._user_scenario_pipeline_jobs[SID]
+        assert job.get("waiting_threshold") is True and job["steps"]["actions"]["status"] == "skipped"
+        time.sleep(0.1)
+        assert relaunched == []
+        assert S._pipeline_is_current(SID, QUERY, "fr") is True
+
+        # The user applies the suggested value while it waits: one more pass, once.
+        apply["now"] = True
+        run(SID, QUERY, {}, lang="fr")
+        assert patch_answers == ["already_running"]
+        _wait_for(relaunched, 1)
+        time.sleep(0.1)
+        assert len(relaunched) == 1, "the threshold applied during the wait rebuilt nothing"
+        with seeded.cursor() as cur:
+            cur.execute("SELECT pipeline_done_sha FROM user_scenarios WHERE id = %s", (SID,))
+            assert cur.fetchone()[0] is None
+    finally:
+        S._user_scenario_pipeline_jobs.pop(SID, None)
+        S._user_scenario_populate_jobs.pop(SID, None)
+
+    # The relaunch reads the threshold as chosen and does not wait: no further relaunch.
+    apply["now"] = False
+    relaunched.clear()
+    try:
+        run(SID, QUERY, {}, lang="fr")
+        job = P._user_scenario_pipeline_jobs[SID]
+        assert not job.get("waiting_threshold") and job["steps"]["actions"]["status"] == "done"
+        time.sleep(0.1)
+        assert relaunched == []
+    finally:
+        S._user_scenario_pipeline_jobs.pop(SID, None)
+        S._user_scenario_populate_jobs.pop(SID, None)
 
 
 # ── A5-05, A6-01: the generation jobs beat, and are not started twice ─────────

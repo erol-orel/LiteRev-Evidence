@@ -3716,16 +3716,34 @@ def _ingest_under_the_search_slot(scenario_id: str, query: str, filters: dict, m
                 job["heartbeat"] = _t.time()
 
 
+def _pipeline_read_mark(scenario_id: str):
+    """L'heure de la BASE, prise quand le passage commence à lire le sous-ensemble
+    pertinent, ou None si elle ne se lit pas. C'est la date de ce que le passage a lu
+    (`pipeline_done_at`), comparée par l'épinglage à `corpus_moved_at`, écrite elle aussi
+    par la base : une horloge de la base contre une autre, jamais celle du serveur d'API."""
+    try:
+        with engine.connect() as _c:
+            return _c.execute(text("SELECT NOW()")).scalar()
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: heure de lecture du corpus non prise: {_e}")
+        return None
+
+
 def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = None,
                           progress: int | None = None, article_count: int | None = None,
-                          done_sha: str | None = None) -> None:
+                          done_sha: str | None = None, done_at=None) -> None:
     """L'état final d'un pipeline, EN BASE, sur chacune de ses sorties : corpus vide, fin
     normale, handler fatal. Deux sorties ne l'écrivaient pas et laissaient `running` :
     l'indicateur global listait le scénario pour toujours et chaque redémarrage le
     relançait (audit A1-01). Un pipeline qui finit rend son budget de relances
     (`pipeline_restarts`), dans une instruction à part : une base sans la colonne garde
     au moins l'état. `done_sha` : l'empreinte de ce que le passage a lu (question, seuil,
-    langue), datée, pour qu'un épinglage sans changement ne le refasse pas (audit A4-22)."""
+    langue), datée, pour qu'un épinglage sans changement ne le refasse pas (audit A4-22).
+
+    `done_at` : l'heure à laquelle le passage a commencé à LIRE le sous-ensemble pertinent
+    (`_pipeline_read_mark`), et non celle de sa fin. Daté de sa fin, un passage cachait à
+    l'épinglage tout mouvement du corpus fait par un autre pendant qu'il tournait, après
+    que ses générateurs avaient lu le sous-ensemble (revue de WP-08). Sans elle, NOW()."""
     sets = ["pipeline_status = :status", "updated_at = NOW()"]
     params: dict[str, Any] = {"status": status, "sid": scenario_id}
     if step is not None:
@@ -3755,9 +3773,10 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
         try:
             with engine.begin() as _conn:
                 if done_sha:
-                    _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
-                                       "pipeline_done_sha = :sha WHERE id = :sid"),
-                                  {"sid": scenario_id, "sha": done_sha})
+                    _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = "
+                                       + ("CAST(:at AS TIMESTAMP)" if done_at is not None else "NOW()")
+                                       + ", pipeline_done_sha = :sha WHERE id = :sid"),
+                                  {"sid": scenario_id, "sha": done_sha, "at": done_at})
                 else:
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_done_sha = NULL WHERE id = :sid"),
                                   {"sid": scenario_id})
@@ -4183,6 +4202,17 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # ensemble pertinent est celui du seuil de départ (0,45), qui peut prendre un tiers
         # d'un corpus : le texte intégral, le PICO et les métadonnées l'ATTENDENT, et le
         # statut du pipeline le dit (`waiting_threshold`).
+        #
+        # ICI le passage commence à LIRE le sous-ensemble pertinent, et ses propres
+        # mouvements du corpus sont derrière lui : la recherche hébergée, le scoring et le
+        # cross-encoder, les seules étapes qui écrivent ce qui décide de la pertinence, sont
+        # faits ; aucune étape qui suit n'en écrit. Ce qui le date pour l'épinglage
+        # (`pipeline_done_at`) est donc cette heure-ci, et non celle de sa fin : un
+        # mouvement fait par un autre pendant qu'il tournait (une recherche relancée, une
+        # décision de relecture), après que les générateurs avaient lu le sous-ensemble,
+        # se datait AVANT la fin et l'épinglage répondait « à jour » sur un brief écrit
+        # avant lui, sans le texte intégral ni le PICO des nouveaux articles (revue de WP-08).
+        _read_from = _pipeline_read_mark(scenario_id)
         _enrich_scope = pipeline_enrich_scope()
         _enrich_waits = _enrich_scope == "relevant" and not scenario_threshold_info(scenario_id)["chosen"]
         _WAIT_REASON = ("Seuil de pertinence non choisi : réglez-le, puis relancez le pipeline "
@@ -4586,14 +4616,22 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # avec l'empreinte de ce passage : un épinglage qui ne change rien ne relance pas
         # un pipeline identique (audit A4-22). Seulement pour un passage qui a produit ce
         # qu'il devait (`pipeline_produced_its_outputs`) : sans elle, l'épinglage relance.
+        # Datée de l'heure où il a commencé à lire (`_read_from`) : un passage dont cette
+        # heure ne s'est pas lue n'écrit pas d'empreinte, faute de pouvoir dire de quand
+        # date ce qu'il a lu.
+        # Le seuil est-il choisi MAINTENANT ? None quand la lecture échoue : pas
+        # d'empreinte dans le doute.
+        try:
+            _chosen_now = bool(scenario_threshold_info(scenario_id)["chosen"])
+        except Exception:                                     # noqa: BLE001 - dans le doute, pas à jour
+            _chosen_now = None
         _done_sha = None
         try:
-            try:
-                _chosen_now = bool(scenario_threshold_info(scenario_id)["chosen"])
-            except Exception:                                 # noqa: BLE001 - dans le doute, pas à jour
-                _chosen_now = True
-            if pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),
-                                             _enrich_waits, _chosen_now):
+            if _read_from is None:
+                logger.info(f"Pipeline {scenario_id}: heure de lecture inconnue : pas d'empreinte, "
+                            f"l'épinglage relancera.")
+            elif pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),
+                                               _enrich_waits, _chosen_now is not False):
                 from .scenarios import pipeline_run_sha
                 _done_sha = pipeline_run_sha(scenario_id, query, lang)
             else:
@@ -4604,7 +4642,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             logger.warning(f"Pipeline {scenario_id}: empreinte du passage non calculée: {_e_sha}")
             _done_sha = None
         _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count,
-                              done_sha=_done_sha)
+                              done_sha=_done_sha, done_at=_read_from)
         # ── Vérification finale : liste = en-tête = PRISMA = étape sémantique ──
         # Pendant le pipeline ces lectures divergent (copie stockée, chiffres figés à
         # la recherche, base en direct) ; à la fin elles doivent coïncider. Exposé dans
@@ -4632,13 +4670,28 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # l'a été sur le sous-ensemble d'avant : on repasse UNE fois, sur le nouveau.
         # Le garde-fou contre la boucle est le seuil lui-même : la relance repart du
         # seuil courant, donc le passage suivant ne trouvera plus de différence.
+        #
+        # Et même à valeur égale : un seuil APPLIQUÉ pendant que ce passage attendait
+        # (`_enrich_waits`), au défaut de 0,45 que l'interface propose, ne change pas la
+        # valeur mais rend possible tout ce que le passage a sauté (texte intégral, PICO,
+        # brief, variables, actions). Le PATCH qui l'applique trouvait ce passage en cours
+        # (`already_running`) et rien ne reprenait ces étapes : le scénario restait sans
+        # brief jusqu'à un épinglage. La relance lit le seuil choisi et n'attend plus, donc
+        # elle ne relance pas à son tour. Le seuil est relu ICI, après `done` : un PATCH
+        # arrivé avant est vu par cette lecture, un PATCH arrivé après lance lui-même son
+        # passage, et l'un des deux lancements trouve l'autre en cours.
         try:
-            _thr_now = scenario_threshold_info(scenario_id)["threshold"]
-            if _thr_at_start is not None and _thr_now is not None \
-                    and abs(float(_thr_now) - float(_thr_at_start)) > 1e-9:
+            _thr_info = scenario_threshold_info(scenario_id)
+            _thr_now = _thr_info["threshold"]
+            _thr_moved = (_thr_at_start is not None and _thr_now is not None
+                          and abs(float(_thr_now) - float(_thr_at_start)) > 1e-9)
+            _chosen_since = bool(_enrich_waits and _thr_info["chosen"])
+            if _thr_moved or _chosen_since:
                 from .scenarios import _launch_full_pipeline  # lazy: ordre de chargement
-                logger.info(f"Pipeline {scenario_id}: seuil passé de {_thr_at_start} à {_thr_now} "
-                            f"pendant le passage, relance sur le nouveau sous-ensemble.")
+                logger.info(f"Pipeline {scenario_id}: "
+                            + (f"seuil passé de {_thr_at_start} à {_thr_now}" if _thr_moved
+                               else "seuil choisi pendant l'attente")
+                            + " pendant le passage, relance sur le sous-ensemble choisi.")
                 _launch_full_pipeline(scenario_id, lang=lang)
         except Exception as _e_relaunch:                     # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: relance après changement de seuil: {_e_relaunch}")

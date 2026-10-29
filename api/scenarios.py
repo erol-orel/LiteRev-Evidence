@@ -151,8 +151,9 @@ def _ensure_user_scenarios_table() -> None:
             # relancé encore (audit A4-05). Remis à zéro par un pipeline qui finit.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_restarts INTEGER DEFAULT 0",
             # Ce que le dernier pipeline FINI, et qui a produit ses sorties, a lu (question,
-            # seuil, langue, nature : `pipeline_run_sha`) et quand : un épinglage qui ne
-            # change rien n'en relance pas un identique (audit A4-22).
+            # seuil, langue, nature : `pipeline_run_sha`) et quand il a commencé à le lire
+            # (l'heure de la base, et non celle de sa fin) : un épinglage qui ne change rien
+            # n'en relance pas un identique (audit A4-22).
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_at TIMESTAMP",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_sha VARCHAR(40)",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
@@ -1672,7 +1673,11 @@ def _pipeline_is_current(scenario_id: str, query: str | None, lang: str | None) 
     depuis : le relancer réécrirait la même chose (audit A4-22). Faux au moindre doute : une
     base sans les colonnes, un passage jamais fini ou fini sans toutes ses sorties (son
     empreinte n'est alors pas écrite, cf. `pipeline.pipeline_produced_its_outputs`), un
-    corpus qui a bougé."""
+    corpus qui a bougé.
+
+    « Depuis » se lit à `pipeline_done_at`, l'heure à laquelle le passage a commencé à lire
+    le sous-ensemble pertinent, ses propres mouvements du corpus derrière lui : un
+    mouvement fait par un autre PENDANT le passage compte, comme un mouvement d'après."""
     try:
         from .scenario_store import corpus_moved_at, is_stale
         with engine.connect() as _c:

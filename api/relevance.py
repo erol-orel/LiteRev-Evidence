@@ -1349,6 +1349,13 @@ def _ensure_scenario_settings_table():
         # mouvement que personne n'a vu passer. Cf. `mark_corpus_moved`.
         conn.execute(text(
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS corpus_moved_at TIMESTAMP"))
+        # La date du dernier constat que le spec actif est TOUJOURS celui de ce corpus (son
+        # évidence n'a pas bougé, cf. `variables._confirm_spec_is_current`). À part de
+        # `variables_generated_at`, qui reste la date d'écriture ou de validation du spec :
+        # l'onglet Variables l'affiche comme « validé par un relecteur humain le », et la
+        # réécrire à chaque réutilisation datait une validation que personne n'avait faite.
+        conn.execute(text(
+            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP"))
         # La taille de l'échantillon d'audit du double aveugle, pris sous le seuil (0 = éteint).
         conn.execute(text(
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS double_blind_below_sample INTEGER DEFAULT 0"))
