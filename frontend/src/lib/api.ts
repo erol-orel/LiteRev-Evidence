@@ -1887,6 +1887,10 @@ export interface ExtractionStatus {
   /** Read from their abstract, a full text stored since: read again only on demand, at about `upgrade_estimate_usd`. */
   n_upgradable?: number;
   upgrade_estimate_usd?: number;
+  /** Given up because their calls timed out twice in a row (a timed-out answer is paid). */
+  n_given_up_timeout?: number;
+  /** The scoring question changed at this time and the corpus is not scored on it yet: nothing is paid. */
+  scores_stale_since?: string | null;
   /** Rows of the answers that named no sheet of the template, or no covariate. */
   n_rows_dropped?: number;
   running: boolean;
@@ -2047,11 +2051,12 @@ export async function fetchArticleExtraction(scenarioId: string, articleId: numb
   return r.json();
 }
 
-/** Starts the background extraction (needs the admin key). `status` is started, running, no_llm, or
- *  paused (no call can be made: the master switch, the budget, the quota breaker; `reason` says which).
+/** Starts the background extraction (needs the admin key). `status` is started, running, no_llm,
+ *  paused (no call can be made: the master switch, the budget, the quota breaker; `reason` says which),
+ *  or scores_stale (the scoring question changed and the corpus is not scored on it yet; `since`).
  *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures. */
 export async function startExtraction(scenarioId: string, retryGivenUp = false, rereadFulltext = false): Promise<{
-  status: string; n_reset?: number; reason?: string; n_reread?: number; estimate_usd?: number;
+  status: string; n_reset?: number; reason?: string; n_reread?: number; estimate_usd?: number; since?: string;
 }> {
   const q = rereadFulltext ? "?reread_fulltext=true" : retryGivenUp ? "?retry_given_up=true" : "";
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/run${q}`, {

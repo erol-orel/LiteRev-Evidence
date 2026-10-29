@@ -1092,21 +1092,34 @@ and settled that none will come. The outcome of each attempt is on the article:
 | none, never tried | | no: the paper waits |
 
 Until then the paper WAITS, and the extraction panel says how many ("waiting for their full
-text"). The pipeline's full-text step runs before its extraction step; the panel's button fetches
-the waiting texts first (phase `fulltext` in `job`), then reads. A paper read once from a
+text"). Nothing waits on nobody: every pass that fetches full texts ends by settling what it left
+in error (`pipeline.settle_waiting_fulltexts`, network only): the relevant papers whose outcome is
+not definitive are asked again at once, error delay (`FULLTEXT_ERROR_RETRY_S`, 6 h) or not, until
+each is settled. The pipeline's full-text step does it before its extraction step, so an
+unattended scenario reads every relevant paper in the same run; the panel's button fetches
+exactly the papers it counts as waiting, then reads (phase `fulltext` in `job`); a scenario's
+full-text batch (`POST /fulltext/fetch`, the readiness panel's action) asks its relevant errors
+again too (`retried_errors`). Before, one 429 left a paper in error, out of every batch for six
+hours, and never read: the extraction step said done. A paper read once from a
 definitive outcome is NOT read again by itself when a text appears later: that automatic re-read
 was the largest second call. The panel offers it instead, with its price: `n_upgradable` papers
 read from their abstract with a full text stored since, about `upgrade_estimate_usd` (the average
 cost of a full-text-sized `extraction:chat` call metered over 30 days, $0.0057 when fewer than 50
 were). `POST /user-scenarios/{id}/extraction/run?reread_fulltext=true` reads exactly those; its
-answer gives `n_reread` and `estimate_usd`. A newer `EXTRACTION_VERSION` or a text cut under a
-smaller `EXTRACTION_MAX_CHARS` still re-reads, as before: those are deliberate operator changes.
+answer gives `n_reread` and `estimate_usd`. Only a stored text the extraction would READ is
+offered: more than 500 characters in all its chunks (`FULLTEXT_READ_MIN_CHARS`, the rule of
+`_article_text_info` and of `fulltext_readable_sql`); a shorter one (an old stored scrap, a short
+upload) is read as the abstract, and offering it paid for the same abstract at every click. A newer
+`EXTRACTION_VERSION` or a text cut under a smaller `EXTRACTION_MAX_CHARS` still re-reads, as
+before: those are deliberate operator changes.
 
 **One article, one call at a time.** Right before each paid call, one statement claims the
 article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run
-holds it, it is STILL in the scenario's relevant subset at the threshold in force, and it STILL
-needs the read; otherwise no call and no charge, counted `stale` (left the subset, or written by
-another run) or `busy` (another run holds it) in `job`. A claim older than
+holds it, it is STILL in the scenario's relevant subset at the threshold in force, it STILL
+needs the read, and the scenario's scores answer its current scoring question (below); otherwise
+no call and no charge, counted `stale` (left the subset, or written by another run) or `busy`
+(another run holds it) in `job`. A job calls an article at most once, whatever came of the call:
+a later generation never lists it again. A claim older than
 `EXTRACTION_CLAIM_STALE_S` (1,800 s: twice the 600 s timeout, plus margin) is taken over. At
 startup the claims of an earlier process of this host are released (`release_claims_of_this_host`,
 in the background): this assumes ONE uvicorn worker, as production runs; with several, only the
@@ -1119,9 +1132,27 @@ of the same job: `running` never drops, so the pipeline's wait and its end hooks
 Newly relevant articles are read, dropped ones are never paid for. Past 20 generations the job ends
 with `stopped = corpus_kept_moving`, the panel says so, and the rest is left to the next run.
 
+**A scoring question changed.** `PUT /user-scenarios/{id}/scoring-question` rescores nothing and
+dates no move: until a full score pass answers the new question, the relevant subset is still the
+old question's, and a run paid for all of it (the bill's articles that no scenario counted as
+relevant afterwards came largely from such windows: the question was regenerated about 2 h before
+each rescan burst). Saving a non-empty question on a scored corpus now records its fingerprint
+(`scenario_settings.scores_question_sha`, `scores_stale_since`; `relevance.mark_scoring_question`,
+the answer's `extraction_waits_for_rescore`). While no full pass of the semantic score (and of the
+cross-encoder when it is on) is recorded for it in `scenario_score_pass`
+(`scenario_store.scores_stale_sql`), the claim pays nothing: a run in flight stops after its calls
+in flight (`stopped = scores_stale`), a new one is refused (`status = scores_stale`, `since`), the
+pipeline's extraction step is skipped with that reason, and the panel says why. The pipeline's
+own scoring step, or "Recompute scores", lifts it. A full pass that was already running when the
+question was saved counts as the rescore (`note_full_score_pass` resolves the question when it
+ends): rescore once more if the question changed during a pass.
+
 **No hidden retries.** The extraction client is built with `max_retries=0` (the openai SDK's
 default is 2: with a 600 s timeout, one metered call could hide three billed generations). A
-timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A rate-limit 429
+timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A timeout is
+billed all the same (the answer was being written): it is counted on the article
+(`extraction_timeouts`), and the second in a row spends its attempts at once, so it is never asked
+again by itself (`n_given_up_timeout` on the panel, `?retry_given_up=true` gives it back). A rate-limit 429
 that is not a quota is refused before any generation: it is asked again, at most twice, after its
 `Retry-After` (at most 30 s). A quota 429 pauses the run.
 
@@ -1134,7 +1165,9 @@ from the longest texts, and the rule would save 1 to 8 calls for 122 to 887 rows
 
 **One codebook block.** The system prompt carries the codebook once (`codebook.codebook_prompt`):
 the vocabulary and the asked variables were two blocks naming the same groups (about 900
-characters of the 6,067 of the one_health system prompt, on every call).
+characters of the 6,067 of the one_health system prompt, on every call). Past its 3,500 characters
+of full lines, a large custom codebook still names EVERY other group with up to eight value keys,
+with no cap, as the vocabulary did: nothing either block said is lost.
 
 **Reading calls per article after a deploy.** `job.calls` in
 `GET /user-scenarios/{id}/extraction/status` counts the answers a run paid; divided by `job.done`
@@ -1152,10 +1185,18 @@ WHERE extraction_at > now() - interval '2 days' GROUP BY 1 ORDER BY 1;
 
 **Landing pages stored as full texts.** A downloaded text is checked before it is stored
 (`api/fulltext_check.py`): too short, the abstract alone, a landing or login page, no article
-sections in a short text, or another paper's text are refused (`fulltext_outcome = refused`, the
-reason in `fulltext_refused_reason`), and the paper is read once from its abstract. A PMC or
-Europe PMC XML copy is only refused as the abstract alone; a reviewer's upload never. The texts
-stored before this check are flagged once, by hand, after reading the dry run:
+sections in a short text, or another paper's text are refused. Each source's text is checked as it
+comes, and a refused one sends the cascade on to the next source (`<source>:refused:<reason>`
+among the reasons logged): a landing page from Unpaywall never costs the paper the copy Semantic
+Scholar or CORE holds. Only when no source gave an accepted text and one was refused is the
+outcome `refused` (the first reason in `fulltext_refused_reason`), and the paper is read once from
+its abstract; a source that did not answer makes it an error instead, asked again. The evidence
+that the text IS the paper comes first: a bare "sign in" is clinical prose, not a login marker; the
+headings of the corpus's languages count (Metodos, Resultados, Ergebnisse, Literatur...); a text
+that holds the abstract and much more is never refused for its headings; and one with its abstract,
+title, sections and references only for markers that are dense. A PMC or Europe PMC XML copy is
+only refused as the abstract alone; a reviewer's upload never. The texts stored before this check
+are flagged once, by hand, after reading the dry run:
 
 ```bash
 cd /opt/literev-api && set -a; . /etc/literev-api.env; set +a

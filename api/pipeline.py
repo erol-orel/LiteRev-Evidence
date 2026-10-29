@@ -23,7 +23,8 @@ from .documents import (
     _truncate_to_tokens,
     sanitize_db_text,
 )
-from .scenario_store import (ScenarioDeleted, _get_scenario_threshold, _get_user_scenario_or_404,
+from .scenario_store import (FULLTEXT_SETTLE_ERRORS, ScenarioDeleted, _get_scenario_threshold,
+                             _get_user_scenario_or_404,
                              clean_after_deleted_scenario, date_left_undated, date_own_move,
                              fulltext_settled_sql, gate_rows_written, has_abstract_sql,
                              has_fulltext_chunk_sql,
@@ -797,11 +798,19 @@ def _core_fulltext(ext_id: str, doi: str) -> tuple[str | None, str | None]:
     return None, "core_api:no_text"
 
 
-def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
+def _fulltext_of(row, accept=None) -> tuple[str | None, str | None, list[str]]:
     """Le texte intégral en accès ouvert d'un article, sa provenance, et pourquoi chaque
     source a échoué : PMC (Europe PMC puis NCBI, en XML), Unpaywall, bioRxiv/medRxiv,
     Semantic Scholar, OpenAlex, puis la copie de CORE, son texte par son API ou son PDF (les
     PDF lus par pdftotext).
+
+    `accept(texte, source)` juge CHAQUE texte rapporté, source par source : il rend la raison
+    d'un refus (une page d'accueil, un mur de connexion, le résumé seul, un autre article :
+    api/fulltext_check.py) ou None. Un texte refusé est noté `<source>:refused:<raison>` et la
+    cascade passe à la source SUIVANTE : jugé seulement à la fin, le premier texte rapporté
+    arrêtait la cascade, et une page d'accueil d'Unpaywall faisait perdre la copie que
+    Semantic Scholar ou CORE tenait, pour toujours (l'issue `refused` est définitive). Sans
+    `accept`, tout texte est pris (les appelants qui jugent eux-mêmes).
 
     Un service qui n'a pas répondu (rien, un 429, un 5xx), ou l'hôte d'une copie en accès
     ouvert qu'une source désigne (`_link_text_ft`), est nommé par `_ft_failure`
@@ -817,6 +826,16 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
     _fail: list[str] = []
     _email = _unpaywall_email()
 
+    def _keep(txt, src) -> bool:
+        """Ce texte de cette source est-il pris ? Un refus est noté, et la cascade continue."""
+        if accept is None:
+            return True
+        why = accept(txt, src)
+        if why:
+            _fail.append(f"{src}:refused:{why}")
+            return False
+        return True
+
     # Source 1 : PMC (les appels NCBI par le helper throttlé, cf. _ft_ncbi_get)
     _pmcid = _ft_resolve_pmcid(_ext_id, _pmid, _doi, _email, fails=_fail)
     if _pmcid:
@@ -824,7 +843,10 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
         if _r_pmc is not None and _r_pmc.status_code == 200 and _r_pmc.text.strip().startswith("<"):
             _fulltext = _parse_pmc_xml_ft(_r_pmc.text)
             if _fulltext and len(_fulltext) > 500:
-                _source_used = f"europepmc:{_pmcid}"
+                if _keep(_fulltext, f"europepmc:{_pmcid}"):
+                    _source_used = f"europepmc:{_pmcid}"
+                else:
+                    _fulltext = None
             else:
                 _fulltext = None
                 _fail.append(f"europepmc:{_pmcid}:xml_parse_empty")
@@ -835,7 +857,10 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
             if _r_ncbi is not None and _r_ncbi.status_code == 200 and _r_ncbi.text.strip().startswith("<"):
                 _fulltext = _parse_pmc_xml_ft(_r_ncbi.text)
                 if _fulltext and len(_fulltext) > 500:
-                    _source_used = f"pmc:{_pmcid}"
+                    if _keep(_fulltext, f"pmc:{_pmcid}"):
+                        _source_used = f"pmc:{_pmcid}"
+                    else:
+                        _fulltext = None
                 else:
                     _fulltext = None
                     _fail.append(f"pmc:{_pmcid}:xml_parse_empty")
@@ -860,10 +885,12 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                 if _pdf_url:
                     _note_oa_link(row["id"], _pdf_url)
                     _fulltext, _why = _link_text_ft(_pdf_url, "unpaywall")
-                    if _fulltext:
+                    if not _fulltext:
+                        _fail.append(_why)
+                    elif _keep(_fulltext, "unpaywall"):
                         _source_used = "unpaywall"
                     else:
-                        _fail.append(_why)
+                        _fulltext = None
                 else:
                     _fail.append(f"unpaywall:not_oa(is_oa={_uw_data.get('is_oa')})")
             except Exception as _uw_e:
@@ -884,10 +911,12 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                     _coll = _r_bx.json().get("collection", [])
                     if _coll:
                         _fulltext, _why = _link_text_ft(f"https://www.{_srv}.org/content/{_doi}.full.pdf", _srv)
-                        if _fulltext:
+                        if _fulltext and _keep(_fulltext, _srv):
                             _source_used = _srv
                             break
-                        _fail.append(_why)
+                        if not _fulltext:
+                            _fail.append(_why)
+                        _fulltext = None
                     else:
                         _fail.append(f"{_srv}:not_found")
                 except Exception as _bx_e:
@@ -912,10 +941,12 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                     _oa_pdf = _r_ss.json().get("openAccessPdf")
                     if _oa_pdf and _oa_pdf.get("url"):
                         _fulltext, _why = _link_text_ft(_oa_pdf["url"], "semanticscholar")
-                        if _fulltext:
+                        if not _fulltext:
+                            _fail.append(_why)
+                        elif _keep(_fulltext, "semanticscholar"):
                             _source_used = "semanticscholar"
                         else:
-                            _fail.append(_why)
+                            _fulltext = None
                     else:
                         _fail.append("semanticscholar:no_oa_pdf")
                 except Exception as _ss_e:
@@ -936,10 +967,12 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                 _oa_url = _oa_info.get("oa_url")
                 if _oa_url:
                     _fulltext, _why = _link_text_ft(_oa_url, "openalex")
-                    if _fulltext:
+                    if not _fulltext:
+                        _fail.append(_why)
+                    elif _keep(_fulltext, "openalex_oa"):
                         _source_used = "openalex_oa"
                     else:
-                        _fail.append(_why)
+                        _fulltext = None
                 else:
                     _fail.append(f"openalex:not_oa(is_oa={_oa_info.get('is_oa')})")
             except Exception as _oa_e:
@@ -955,16 +988,19 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
     if not _fulltext and (_ext_id.startswith("core:") or _doi):
         _core_text, _core_why = _core_fulltext(_ext_id, _doi)
         if _core_text:
-            _fulltext, _source_used = _core_text, "core"
+            if _keep(_core_text, "core"):
+                _fulltext, _source_used = _core_text, "core"
         elif _core_why != "core_api:no_key":
             _fail.append(_core_why)
     _own_url = str((row.get("url") if hasattr(row, "get") else None) or "")
     if not _fulltext and _CORE_DOWNLOAD_RE.match(_own_url):
         _fulltext, _why = _link_text_ft(_own_url, "core")
-        if _fulltext:
+        if not _fulltext:
+            _fail.append(_why)
+        elif _keep(_fulltext, "core"):
             _source_used = "core"
         else:
-            _fail.append(_why)
+            _fulltext = None
     return (_fulltext if _source_used else None), _source_used, _fail
 
 
@@ -1098,17 +1134,34 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
     comptée comme telle et revient au bout de FULLTEXT_ERROR_RETRY_S, non d'une semaine :
     datée comme le reste, une panne d'un après-midi rangeait les articles en vol parmi les
     « sans accès ouvert » et les écartait une semaine (audit A5-26) ; non datée, elle était
-    redemandée à chaque passage, sans borne (audit A1-09)."""
+    redemandée à chaque passage, sans borne (audit A1-09).
+
+    Le texte de CHAQUE source est jugé à son arrivée (`_fulltext_of(row, accept=…)`) : un
+    refus fait passer à la source suivante. L'issue n'est `refused` que si aucune source n'a
+    rendu un texte pris et qu'au moins une a été refusée ; un service resté sans réponse
+    l'emporte alors (`error`, redemandé) : il tenait peut-être l'article."""
     _refused = None
+    _refusals: list[str] = []
+    _taken: dict[str, Any] = {"text": None}
+
+    def _accept(txt, src):
+        why, signals = _refusal_of(row, txt, src)
+        if why:
+            # Pas l'article : rien n'est rangé, l'extraction ne paiera pas le prix d'un texte
+            # intégral pour une page d'accueil, et la source suivante est essayée.
+            _refusals.append(why)
+            logger.info(f"Fulltext doc {row['id']}: {src} refused, {why} ({signals})")
+        else:
+            _taken["text"] = txt
+        return why
     try:
-        _fulltext, _source_used, _fail = _fulltext_of(row)
+        _fulltext, _source_used, _fail = _fulltext_of(row, accept=_accept)
         if _fulltext and _source_used:
-            _refused, _signals = _refusal_of(row, _fulltext, _source_used)
+            # Jugé dans la cascade, ou ici quand `_fulltext_of` ne l'a pas fait (un appelant
+            # qui la remplace) : aucun texte n'est rangé sans verdict.
+            _refused = None if _fulltext is _taken["text"] else _accept(_fulltext, _source_used)
             _chunks_ft = [] if _refused else _chunk_text_ft(_fulltext)
             if _refused:
-                # Pas l'article : rien n'est rangé, l'extraction ne paiera pas le prix d'un
-                # texte intégral pour une page d'accueil, et l'issue est définitive.
-                logger.info(f"Fulltext doc {row['id']}: refused, {_refused} (source={_source_used}, {_signals})")
                 ok, why = False, "refused"
             elif _chunks_ft:
                 _insert_fulltext_chunks_ft(row["id"], _chunks_ft, _source_used, emb_client)
@@ -1119,10 +1172,15 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
         else:
             _unanswered = fulltext_unanswered(_fail)
             _get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
-            logger.info(f"Fulltext {'unanswered' if _unanswered else 'unavailable'} doc {row['id']} "
-                        f"(ext_id={_get('external_id') or ''}, doi={_get('doi') or ''}): "
+            logger.info(f"Fulltext {'unanswered' if _unanswered else 'refused' if _refusals else 'unavailable'} "
+                        f"doc {row['id']} (ext_id={_get('external_id') or ''}, doi={_get('doi') or ''}): "
                         f"{' | '.join(_fail) or 'no_sources_tried'}")
-            ok, why = False, (FULLTEXT_UNANSWERED if _unanswered else "not_found")
+            if _unanswered:
+                ok, why = False, FULLTEXT_UNANSWERED
+            elif _refusals:
+                ok, why, _refused = False, "refused", _refusals[0]
+            else:
+                ok, why = False, "not_found"
     except Exception as _ft_e:
         logger.warning(f"Fulltext doc {row['id']}: {_ft_e}")
         ok, why = False, str(_ft_e) or "error"
@@ -1179,13 +1237,20 @@ def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None
         """), {"sid": scenario_id, "lim": limit}).mappings().fetchall()]
 
 
-def rows_waiting_for_fulltext(scenario_id: str) -> list[dict]:
-    """Les articles PERTINENTS d'un scénario que l'extraction attend : sans texte intégral
-    rangé, dont l'issue du texte n'est pas encore définitive (`fulltext_settled_sql`), et
-    que le lot reprendrait (`fulltext_todo_sql` : pas cherchés récemment). Ce que le bouton
-    d'extraction télécharge AVANT de lire, pour qu'un article jamais cherché soit lu une
-    fois, depuis son texte, et non dans son résumé puis de nouveau. Tous, jamais un
-    échantillon."""
+def rows_waiting_for_fulltext(scenario_id: str, ids: list[int] | None = None,
+                              errors_only: bool = False) -> list[dict]:
+    """Les articles PERTINENTS d'un scénario dont l'extraction attend le texte : sans texte
+    intégral rangé, et dont l'issue du texte n'est pas encore définitive
+    (`fulltext_settled_sql`), qu'ils aient été cherchés récemment ou non. Tous, jamais un
+    échantillon ; `ids` les restreint à ces articles, `errors_only` à ceux dont la dernière
+    tentative a fini en erreur.
+
+    Le délai de FULLTEXT_ERROR_RETRY_S ne s'y applique PAS : une erreur non tranchée retenait
+    l'article six heures hors de tout lot, pendant que l'extraction l'attendait et que le
+    bouton promettait de le chercher. `settle_waiting_fulltexts` les reprend ici."""
+    extra = " AND ld.id = ANY(CAST(:ids AS bigint[]))" if ids is not None else ""
+    if errors_only:
+        extra += " AND ld.fulltext_outcome = 'error'"
     with engine.connect() as conn:
         return [dict(r) for r in conn.execute(text(f"""
             SELECT {FULLTEXT_ROW_COLUMNS}
@@ -1193,10 +1258,38 @@ def rows_waiting_for_fulltext(scenario_id: str) -> list[dict]:
             JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
             WHERE ld.project_context = 'literev'
               AND ({scenario_scope_sql("relevant", doc="ld", link="asn")})
-              AND NOT ({fulltext_settled_sql('ld')})
-              AND {fulltext_todo_sql()}
+              AND NOT ({fulltext_settled_sql('ld')}){extra}
             ORDER BY ld.id
-        """), {"sid": scenario_id}).mappings().fetchall()]
+        """), {"sid": scenario_id, "ids": [int(i) for i in (ids or [])]}).mappings().fetchall()]
+
+
+def settle_waiting_fulltexts(scenario_id: str, ids: list[int] | None = None, errors_only: bool = False,
+                             progress=None) -> dict[str, int]:
+    """Que plus rien n'attende personne : les articles pertinents dont l'issue du texte
+    intégral n'est pas définitive (`rows_waiting_for_fulltext`) sont cherchés MAINTENANT,
+    fenêtre d'erreur comprise (`retry_recent`), au plus FULLTEXT_SETTLE_ERRORS passages, ce
+    qui les tranche tous : un texte rangé, aucun, une page refusée, ou des erreurs d'affilée.
+    Du réseau seulement, aucun appel payant.
+
+    Une seule erreur (un 429 de Semantic Scholar, un budget OpenAlex épuisé) laissait sinon
+    l'article EN ATTENTE : non tranché, l'extraction ne le lisait pas, et le délai
+    d'erreur l'écartait de tout lot pendant six heures ; aucune étape ne revenait le chercher,
+    si bien qu'un scénario sans surveillance n'était jamais complet. L'étape « texte
+    intégral » du pipeline, le bouton d'extraction et le lot d'un scénario finissent donc
+    par ce passage. `errors_only` : seulement les erreurs (le lot, dont la borne vaut pour
+    les articles jamais cherchés). Rend les comptes cumulés, et `passes`."""
+    out = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0}
+    for k in range(max(1, int(FULLTEXT_SETTLE_ERRORS))):
+        rows = rows_waiting_for_fulltext(scenario_id, ids=ids, errors_only=errors_only or k > 0)
+        if not rows:
+            break
+        res = download_fulltext(rows, progress=progress, retry_recent=True)
+        out["passes"] += 1
+        out["total"] += len(rows) if k == 0 else 0
+        out["fetched"] += int(res.get("fetched") or 0)
+        out["failed"] += int(res.get("failed") or 0)
+        out["errors"] = int(res.get("errors") or 0)
+    return out
 
 
 def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = False) -> dict[str, int]:
@@ -5198,8 +5291,18 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                     rows_without_fulltext(scenario_id, _enrich_scope),
                     progress=lambda d, t, f: update_step("fulltext", "running", done=d, total=t, paywall=f,
                                                          pct=round(d / t * 100, 1) if t else 0))
-                update_step("fulltext", "done", fetched=_ft["fetched"], total=_ft["total"],
+                # Ce que l'étape vient de laisser en erreur, et les erreurs d'avant encore dans
+                # leur délai, sont tranchés ICI (réseau seulement) : l'étape d'extraction qui
+                # suit lit alors chaque article pertinent, depuis son texte ou depuis son
+                # résumé, sans attendre une action que personne ne ferait.
+                try:
+                    _settle = settle_waiting_fulltexts(scenario_id)
+                except Exception as _st_e:                   # noqa: BLE001 - the batch stands
+                    logger.warning(f"fulltext {scenario_id}: settling the errors: {_st_e}")
+                    _settle = {"total": 0, "fetched": 0, "failed": 0, "errors": 0}
+                update_step("fulltext", "done", fetched=_ft["fetched"] + _settle["fetched"], total=_ft["total"],
                             paywall_or_failed=_ft["failed"], errors=_ft.get("errors", 0),
+                            retried=_settle["total"], still_errors=_settle["errors"],
                             skipped_recent=_ft.get("skipped_recent", 0), scope=_enrich_scope)
             except Exception as e:
                 update_step("fulltext", "error", error=str(e))
@@ -5373,7 +5476,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 except Exception:                            # noqa: BLE001
                     _ex_hint = None
                 _ex_out = start_extraction(scenario_id, _ex_hint, 0)
-                if _ex_out.get("status") in ("no_llm", "paused"):
+                # `scores_stale` : la question de scoring a changé et le corpus n'est pas
+                # encore rescoré sur elle (un balayage arrêté en route) : rien n'est payé
+                # sur le sous-ensemble de l'ancienne question.
+                if _ex_out.get("status") in ("no_llm", "paused", "scores_stale"):
                     update_step("extraction", "skipped",
                                 reason=_ex_out.get("reason") or _ex_out.get("status"))
                 else:

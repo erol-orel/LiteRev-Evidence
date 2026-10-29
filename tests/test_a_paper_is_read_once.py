@@ -194,6 +194,57 @@ def test_an_article_read_once_from_a_settled_abstract_is_not_read_again_by_itsel
     assert _run(reread_fulltext=True)["total"] == 0
 
 
+def test_a_stored_text_too_short_to_be_read_is_never_offered_nor_paid_again(seeded, monkeypatch):
+    """A 380-character stored text is not read as the full text (`_article_text_info` reads
+    the abstract): it counted as "has a full text now", priced at full-text cost, and every
+    click of the re-read paid for the same abstract again (review of Cost PR C)."""
+    calls: list = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_llm_client", lambda: _fake_client(calls))
+    short, long_ = IDS[0], IDS[1]
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found' WHERE id = ANY(%s)",
+                    ([short, long_],))
+    _run()
+    assert sorted(calls) == [(short, "abstract"), (long_, "abstract")]
+    with seeded.cursor() as cur:
+        _store_text(cur, short, "x" * 380)                    # an upload of 380 characters
+        _store_text(cur, long_)                               # a real full text
+    with main.engine.connect() as conn:
+        assert X._article_text_info(conn, {"id": short, "title": "t", "abstract": ABSTRACT})["source"] == "abstract"
+    rows = {r["id"]: r for r in X._relevant_rows(SID)}
+    assert rows[short]["has_fulltext_chunk"] and not rows[short]["fulltext_readable"]
+    assert rows[long_]["fulltext_readable"]
+    st = X.extraction_status(SID)
+    assert st["n_upgradable"] == 1, "only the text the extraction would read is offered"
+    assert st["upgrade_estimate_usd"] == round(X.fulltext_call_cost_usd(), 2)
+    calls.clear()
+    for _click in range(2):
+        _run(reread_fulltext=True)
+    assert calls == [(long_, "fulltext")], "the short one is never paid for, at any click"
+    assert X.extraction_status(SID)["n_upgradable"] == 0
+
+
+def test_the_readable_rule_is_the_same_in_sql_and_in_the_reader(seeded):
+    """`fulltext_readable_sql` (what is offered) and `_article_text_info` (what is read) say the
+    same thing, for one chunk or several, at the bound and around it."""
+    from sqlalchemy import text
+    bodies = {IDS[0]: ["a" * 380], IDS[1]: ["b" * 500], IDS[2]: ["c" * 501], IDS[3]: ["d" * 300, "e" * 300],
+              IDS[4]: ["f" * 4000]}
+    with seeded.cursor() as cur:
+        for doc, parts in bodies.items():
+            for k, body in enumerate(parts):
+                cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
+                            "VALUES (%s, %s, %s, 'fulltext_section')", (doc, k, body))
+    with main.engine.connect() as conn:
+        got = dict(conn.execute(text(f"SELECT d.id, {X.fulltext_readable_sql('d')} FROM literature_document d "
+                                     "WHERE d.id = ANY(:ids)"), {"ids": IDS}).all())
+        for doc in IDS:
+            read = X._article_text_info(conn, {"id": doc, "title": "t", "abstract": ABSTRACT})["source"]
+            assert got[doc] is (read == "fulltext"), (doc, got[doc], read)
+    assert [got[i] for i in IDS] == [False, False, True, True, True, False]
+
+
 def test_the_button_fetches_the_waiting_texts_before_it_reads(seeded, monkeypatch):
     events: list = []
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
@@ -230,6 +281,99 @@ def test_the_button_fetches_the_waiting_texts_before_it_reads(seeded, monkeypatc
     assert all(e[0] == "create" for e in events[1:]) and len(events) == 1 + len(IDS)
     assert sorted(calls) == sorted((i, "fulltext" if i % 2 else "abstract") for i in IDS), \
         "each article read once, from its text when one came"
+
+
+# ── An error is settled by the pass that made it ─────────────────────────────
+
+def _unanswered(asked: list):
+    def _fulltext_of(row, accept=None):
+        asked.append(int(row["id"]))
+        return None, None, ["semanticscholar:http_429"]      # a service that did not answer
+    return _fulltext_of
+
+
+def test_one_error_in_the_pipeline_step_is_settled_before_its_extraction_step(seeded, monkeypatch):
+    """The full-text step met a 429 for A: one error, not settled, and backdated so no batch
+    takes it for six hours. The extraction step read `n_pending`, which left A out, and said
+    done; nothing came back for A, and an unattended scenario never became complete (review
+    of Cost PR C). The step now settles what it erred on (network only), so the extraction
+    step reads A, once, from its abstract."""
+    import inspect
+    asked: list = []
+    monkeypatch.setattr(P, "_fulltext_of", _unanswered(asked))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    a = IDS[0]
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
+                    "WHERE id = ANY(%s)", (IDS[1:],))
+    # The step's batch: A errs once, and is then out of every batch for six hours.
+    P.download_fulltext(P.rows_without_fulltext(SID, "relevant"))
+    assert asked == [a] and P.rows_without_fulltext(SID, "relevant") == []
+    st = X.extraction_status(SID)
+    assert st["n_waiting_fulltext"] == 1 and st["n_pending"] == len(IDS) - 1
+    assert [r["id"] for r in P.rows_waiting_for_fulltext(SID)] == [a], "waiting, whatever the delay"
+    # The step's end: the errors are asked again until settled.
+    out = P.settle_waiting_fulltexts(SID)
+    assert out["total"] == 1 and asked == [a, a]
+    st = X.extraction_status(SID)
+    assert st["n_waiting_fulltext"] == 0 and st["n_pending"] == len(IDS), "A is read by this pipeline"
+    # Where the pipeline does it: right after its batch, before the PICO and the extraction.
+    src = inspect.getsource(P._run_user_scenario_full_pipeline)
+    batch = src.index("rows_without_fulltext(scenario_id, _enrich_scope)")
+    assert batch < src.index("settle_waiting_fulltexts(scenario_id)") < src.index('update_step("pico", "running")')
+    # And the extraction reads A once, from its abstract, with no other human action.
+    calls: list = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_llm_client", lambda: _fake_client(calls))
+    _run()
+    assert sorted(calls) == sorted((i, "abstract") for i in IDS)
+
+
+def test_the_button_fetches_an_error_inside_its_delay_and_reads_it_once(seeded, monkeypatch):
+    """The button said "Fetch the 1 waiting full texts, then extract" and fetched nothing for
+    six hours: its fetch applied the error's delay. It now fetches exactly what it counts,
+    errors included, until each is settled, then reads them."""
+    asked: list = []
+    monkeypatch.setattr(P, "_fulltext_of", _unanswered(asked))
+    a = IDS[0]
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
+                    "WHERE id = ANY(%s)", (IDS[1:],))
+    P._stamp_fulltext_check(a, error=True)                   # one error, a minute ago
+    assert P.rows_without_fulltext(SID, "relevant") == [], "inside the error's delay"
+    assert X.extraction_status(SID)["n_waiting_fulltext"] == 1
+    seen: list = []
+    real = P.download_fulltext
+
+    def download(rows, progress=None, retry_recent=False):
+        seen.append(([int(r["id"]) for r in rows], retry_recent))
+        return real(rows, progress=progress, retry_recent=retry_recent)
+    monkeypatch.setattr(P, "download_fulltext", download)
+    calls: list = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_llm_client", lambda: _fake_client(calls))
+    from fastapi.testclient import TestClient
+    r = TestClient(main.app).post(f"/user-scenarios/{SID}/extraction/run", headers=HDR)
+    assert r.status_code == 200 and r.json()["status"] == "started"
+    _wait_for_the_run()
+    assert seen == [([a], True)] and asked == [a], "the counted article was fetched, once more, and settled"
+    assert sorted(calls) == sorted((i, "abstract") for i in IDS), "each read once, A from its abstract"
+    assert X.extraction_status(SID)["n_waiting_fulltext"] == 0
+
+
+def test_the_enrichment_batch_settles_the_relevant_errors_it_finds(seeded, monkeypatch):
+    """The readiness panel counts an unsettled error as full text to do, and its action is
+    this batch: it now takes them, inside their delay, until settled."""
+    asked: list = []
+    monkeypatch.setattr(P, "_fulltext_of", _unanswered(asked))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
+                    "WHERE id = ANY(%s)", (IDS[1:],))
+    P._stamp_fulltext_check(IDS[0], error=True)
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="relevant", progress=None)
+    assert rep["total"] == 0 and rep["retried_errors"] == 1 and asked == [IDS[0]]
+    assert X.extraction_status(SID)["n_waiting_fulltext"] == 0
 
 
 def test_the_pipeline_step_starts_no_run_while_every_article_waits(seeded):
@@ -289,7 +433,8 @@ def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded):
 def test_the_panel_says_why_an_article_waits_and_what_a_re_read_costs():
     root = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "src"
     keys = {"waitingFulltext": {"{n}"}, "runWaiting": {"{n}"}, "fetchingFulltext": {"{done}", "{total}"},
-            "upgradeFulltext": {"{n}"}, "upgradeFulltextRun": {"{cost}"}, "rereadCount": {"{n}"}}
+            "upgradeFulltext": {"{n}"}, "upgradeFulltextRun": {"{cost}"}, "rereadCount": {"{n}"},
+            "confirmRunUpTo": {"{waiting}", "{n}"}, "runPendingAndWaiting": {"{total}", "{waiting}"}}
     for lang in ("en", "fr"):
         lines = (root / "i18n" / "locales" / f"{lang}.ts").read_text(encoding="utf-8").splitlines()
         for key, holders in keys.items():
@@ -301,4 +446,8 @@ def test_the_panel_says_why_an_article_waits_and_what_a_re_read_costs():
     for key in keys:
         assert f'T("{key}")' in panel, key
     assert "run(false, true)" in panel, "the re-read is the button's, at its stated price"
+    # A run started by the button fetches the waiting texts and reads them too: the number it
+    # confirms bounds every call it can make (it said "Extract 0 articles?" and read the waiting).
+    assert "status.n_pending + waiting" in panel
+    assert "status.n_pending + (status.n_waiting_fulltext ?? 0)" in panel
     assert "reread_fulltext=true" in (root / "lib" / "api.ts").read_text(encoding="utf-8")

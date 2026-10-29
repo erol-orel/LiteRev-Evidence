@@ -96,6 +96,7 @@ def seeded(db_conn, monkeypatch):
 
 
 def _clean(cur):
+    cur.execute("DELETE FROM scenario_score_pass WHERE scenario_id = ANY(%s)", ([S1, S2],))
     for sid in (S1, S2):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
@@ -315,11 +316,127 @@ def test_a_subset_that_keeps_moving_stops_the_run_and_says_so(seeded, monkeypatc
     assert X.extraction_status(S1)["n_pending"] == len(IDS) - 2, "the rest is left for the next run, not dropped"
 
 
+QUESTION = "Which poultry workers seroconverted after exposure to avian influenza A(H5N1)?"
+
+
+def test_a_scoring_question_saved_mid_run_stops_the_paid_calls_until_the_rescan(seeded, monkeypatch):
+    """Saving a new scoring question rescores nothing and dates no move: the claim's gate
+    passed every article relevant under the OLD question, and the job paid its whole list
+    (review of Cost PR C). Now no call is paid after the save until a full score pass answers
+    the new question; then one call per article of the new subset."""
+    from fastapi.testclient import TestClient
+    from api import relevance as R
+    from api.scenario_store import mark_corpus_moved
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", False)
+    R.note_full_score_pass(S1, "h5n1", "semantic")          # the corpus was scored on the query
+    calls: list = []
+    saved: list = []
+
+    def save_question(i):
+        if not saved:
+            r = TestClient(main.app).put(f"/user-scenarios/{S1}/scoring-question",
+                                         json={"question": QUESTION, "confirm": True},
+                                         headers={"X-API-Key": "test-write-key"})
+            saved.append(r.json())
+    patch_app(monkeypatch, "_llm_client", lambda: _client(calls, save_question))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    _run(S1)
+    assert saved[0]["extraction_waits_for_rescore"] is True and saved[0]["scores_stale"] is True
+    assert calls == [IDS[0]], "no call after the question was saved"
+    assert X._jobs[S1]["stopped"] == "scores_stale"
+    st = X.extraction_status(S1)
+    assert st["scores_stale_since"] and st["n_pending"] == len(IDS) - 1, "the rest is left, not dropped"
+    assert X.start_extraction(S1, "Avian influenza")["status"] == "scores_stale", "no run on the old subset"
+    assert _claims(seeded) == {i: None for i in IDS}
+    # The rescan on the new question: one article falls out, and the full pass is recorded.
+    _sql(seeded, "UPDATE article_scenarios SET similarity_score = 0.1 WHERE scenario_id = %s AND document_id = %s",
+         S1, IDS[4])
+    with main.engine.begin() as conn:
+        mark_corpus_moved(conn, S1)
+    R.note_full_score_pass(S1, "h5n1", "semantic")
+    assert X.extraction_status(S1)["scores_stale_since"] is None
+    _run(S1)
+    assert sorted(calls) == sorted(set(IDS) - {IDS[4]}) and len(calls) == len(set(calls)), calls
+    # A question saved on a corpus with no score yet, or an empty one (the strategy is read
+    # again), asks nothing of the extraction: no mark a score pass could not lift.
+    R.store_scoring_question(S2, QUESTION, by="reviewer")
+    assert R.mark_scoring_question(S2, "h5n1") is True and X.scores_stale_since(S2) is not None
+    R.store_scoring_question(S2, "", by="query")
+    assert R.mark_scoring_question(S2, "h5n1") is False and X.scores_stale_since(S2) is None
+    R.store_scoring_question(S2, QUESTION, by="reviewer")
+    _sql(seeded, "UPDATE article_scenarios SET similarity_score = NULL WHERE scenario_id = %s", S2)
+    assert R.mark_scoring_question(S2, "h5n1") is False and X.scores_stale_since(S2) is None
+
+
+class APITimeoutError(Exception):
+    """Named like the SDK's: `is_transient_llm_error` matches classes by name."""
+
+
+def test_a_timing_out_article_is_called_once_per_job_and_at_most_twice_in_all(seeded, monkeypatch):
+    """A timeout costs no attempt, so each generation of one job listed it again and paid it
+    again, and every later run once more (review of Cost PR C)."""
+    from api.scenario_store import mark_corpus_moved
+    slow = IDS[1]
+    calls: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        calls.append(i)
+        if i == slow:
+            with main.engine.begin() as conn:                  # the subset moves during its call
+                mark_corpus_moved(conn, S1)
+            raise APITimeoutError("Request timed out.")
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    _run(S1)
+    assert calls.count(slow) == 1 and X._jobs[S1]["generation"] >= 2, "a next generation, without it"
+    assert sorted(set(calls)) == sorted(IDS)
+
+    def state():
+        with seeded.cursor() as cur:
+            cur.execute("SELECT extraction_attempts, extraction_timeouts FROM literature_document WHERE id = %s",
+                        (slow,))
+            return cur.fetchone()
+    assert state() == (0, 1), "a timeout charges no attempt, it is counted"
+    _run(S1)
+    assert calls.count(slow) == 2 and state() == (X._MAX_ATTEMPTS, 2), "the second in a row spends the attempts"
+    _run(S1)
+    assert calls.count(slow) == 2, "never a third time by itself"
+    st = X.extraction_status(S1)
+    assert st["n_given_up"] == 1 and st["n_given_up_timeout"] == 1
+    assert X.reset_given_up(S1) == 1 and state() == (0, 0), "retry_given_up gives it back"
+    assert set(_claims(seeded).values()) == {None}
+
+
+def test_an_unreadable_answer_is_paid_once_per_job(seeded, monkeypatch):
+    from api.scenario_store import mark_corpus_moved
+    bad = IDS[2]
+    calls: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        calls.append(i)
+        if i == bad:
+            with main.engine.begin() as conn:
+                mark_corpus_moved(conn, S1)
+            msg = types.SimpleNamespace(content="not json at all")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    _run(S1)
+    assert calls.count(bad) == 1 and X._jobs[S1]["failed"] == 1
+
+
 def test_the_panel_says_what_was_not_paid_for_and_why():
     import pathlib
     import re
     root = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "src"
-    keys = {"corpusKeptMoving": set(), "staleOrBusy": {"{stale}", "{busy}"}, "salvagedCount": {"{n}"}}
+    keys = {"corpusKeptMoving": set(), "staleOrBusy": {"{stale}", "{busy}"}, "salvagedCount": {"{n}"},
+            "scoresStale": {"{date}"}, "givenUpTimeout": {"{n}"}}
     for lang in ("en", "fr"):
         lines = (root / "i18n" / "locales" / f"{lang}.ts").read_text(encoding="utf-8").splitlines()
         for key, holders in keys.items():
@@ -327,5 +444,6 @@ def test_the_panel_says_what_was_not_paid_for_and_why():
             assert set(re.findall(r"\{\w+\}", line)) == holders, (lang, key)
     panel = (root / "components" / "ExtractionSection.tsx").read_text(encoding="utf-8")
     assert 'status.job?.stopped === "corpus_kept_moving"' in panel
+    assert "status.scores_stale_since" in panel
     for key in keys:
         assert f'T("{key}")' in panel, key

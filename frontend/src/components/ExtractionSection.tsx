@@ -108,13 +108,20 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
 
   const run = async (retryGivenUp = false, rereadFulltext = false) => {
     if (!status) return;
-    const n = retryGivenUp ? status.n_given_up : rereadFulltext ? (status.n_upgradable ?? 0) : status.n_pending;
-    if (!window.confirm(T("confirmRun").replace("{n}", String(n)))) return;
+    // A run started here first fetches the full texts the waiting articles need, then reads
+    // them too: the confirmation names every article the run can pay for, an upper bound.
+    const waiting = retryGivenUp || rereadFulltext ? 0 : (status.n_waiting_fulltext ?? 0);
+    const n = retryGivenUp ? status.n_given_up : rereadFulltext ? (status.n_upgradable ?? 0) : status.n_pending + waiting;
+    const question = waiting > 0
+      ? T("confirmRunUpTo").replace("{waiting}", String(waiting)).replace("{n}", String(n))
+      : T("confirmRun").replace("{n}", String(n));
+    if (!window.confirm(question)) return;
     setNotice(null);
     try {
       const r = await startExtraction(scenarioId, retryGivenUp, rereadFulltext);
       if (r.status === "no_llm") setNotice(T("runNoLlm"));
       else if (r.status === "paused") setNotice(T("runPaused").replace("{reason}", pauseReasonText(r.reason, t)));
+      // `scores_stale` included: the refreshed status carries the date, and the panel says it.
       else setStatus(await fetchExtractionStatus(scenarioId));
     } catch (e) {
       setNotice(`${T("runFailed")} ${(e as Error).message}`);
@@ -256,13 +263,23 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                   .replace("{done}", String((status.job?.done ?? 0) + (status.job?.failed ?? 0)))
                   .replace("{total}", String(status.job?.total ?? status.n_pending))}
             </span>
+          ) : status.scores_stale_since ? (
+            // The scoring question changed: the subset is the previous question's until the
+            // corpus is scored again, and nothing is paid on it.
+            <span className="text-[10px] text-amber-300/80">
+              {T("scoresStale").replace("{date}", new Date(status.scores_stale_since).toLocaleString())}
+            </span>
           ) : (status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0) && hasApiKey() ? (
             <button onClick={() => run()}
               className="flex items-center gap-1.5 rounded-xl border border-brand-500/40 bg-brand-500/15 px-3 py-1.5 text-[11px] font-medium text-brand-300 hover:bg-brand-500/25 transition">
               <Sparkles size={12} />
-              {status.n_pending > 0
-                ? T("runPending").replace("{n}", String(status.n_pending))
-                : T("runWaiting").replace("{n}", String(status.n_waiting_fulltext ?? 0))}
+              {status.n_pending > 0 && (status.n_waiting_fulltext ?? 0) > 0
+                ? T("runPendingAndWaiting")
+                  .replace("{total}", String(status.n_pending + (status.n_waiting_fulltext ?? 0)))
+                  .replace("{waiting}", String(status.n_waiting_fulltext ?? 0))
+                : status.n_pending > 0
+                  ? T("runPending").replace("{n}", String(status.n_pending))
+                  : T("runWaiting").replace("{n}", String(status.n_waiting_fulltext ?? 0))}
             </button>
           ) : status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0 ? (
             <span className="text-[10px] text-white/40">{T("runNeedsKey")}</span>
@@ -308,6 +325,9 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
             {T("givenUp").replace("{n}", String(status.n_given_up))}
             {(status.n_given_up_reread ?? 0) > 0 && (
               " " + T("givenUpReread").replace("{n}", String(status.n_given_up_reread))
+            )}
+            {(status.n_given_up_timeout ?? 0) > 0 && (
+              " " + T("givenUpTimeout").replace("{n}", String(status.n_given_up_timeout))
             )}
             {/* Once the cause of the failures is fixed, they can be tried again. */}
             {!status.running && hasApiKey() && (

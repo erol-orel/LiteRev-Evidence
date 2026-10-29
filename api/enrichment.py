@@ -591,16 +591,32 @@ def fetch_fulltext_batch(
     # des articles sans accès ouvert : le lot disait `errors: 0` quoi qu'il arrive (A5-26).
     _errors = int(res.get("errors") or 0)
     _skipped = int(res.get("skipped_recent") or 0)
+    # Les articles PERTINENTS du scénario restés en erreur non tranchée (ce lot-ci, ou un
+    # passage d'avant encore dans son délai) sont redemandés tout de suite, jusqu'à ce que
+    # leur issue soit définitive : l'extraction les attend, et le panneau de complétude les
+    # comptait à faire quand ce lot n'en prenait aucun (`pipeline.settle_waiting_fulltexts`).
+    # Seulement les erreurs : la borne du lot vaut pour les articles jamais cherchés.
+    _retried = {"total": 0, "fetched": 0, "failed": 0, "errors": 0}
+    if scenario_id:
+        from .pipeline import settle_waiting_fulltexts  # lazy: pipeline imports this module's neighbours
+        try:
+            _retried = settle_waiting_fulltexts(scenario_id, errors_only=True)
+        except Exception as _e:                              # noqa: BLE001 - le lot a fait son travail
+            logger.warning(f"fetch_fulltext_batch {scenario_id}: settling the errors: {_e}")
     return {
         "fetched": res["fetched"],
         "not_available": res["failed"],
         "errors": _errors,
         "skipped_recent": _skipped,
         "total": total,
+        "retried_errors": int(_retried.get("total") or 0),
+        "retried_fetched": int(_retried.get("fetched") or 0),
         "message": f"{res['fetched']} textes intégraux téléchargés sur {total} articles sans texte, "
                    f"{res['failed']} sans accès ouvert lisible"
                    + (f", {_errors} en erreur" if _errors else "")
-                   + (f", {_skipped} cherchés récemment et non redemandés" if _skipped else ""),
+                   + (f", {_skipped} cherchés récemment et non redemandés" if _skipped else "")
+                   + (f" ; {_retried['total']} articles pertinents en erreur redemandés, "
+                      f"{_retried['fetched']} textes trouvés" if _retried.get("total") else ""),
     }
 
 

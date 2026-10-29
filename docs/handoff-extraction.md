@@ -168,7 +168,10 @@ failures, once their cause is fixed. An answer cut at the 24 000-token ceiling k
 (`salvaged`); only one cut before its coverage, or looping, is asked once more for a condensed answer
 (at most 50 rows, marked `condensed`). Each paid call first claims the article and checks it is still
 relevant and still needed, so two runs never pay for the same paper and a rescore during a run never
-pays for an article it dropped.
+pays for an article it dropped. A scoring question saved on a scored corpus rescores nothing: until a
+full score pass answers it, the subset is the old question's, so no call is paid (a run in flight
+stops, `stopped: scores_stale`; a new one answers `status: scores_stale`). A job calls an article at
+most once, and two timeouts in a row give it up (`n_given_up_timeout`).
 
 ## Not done yet
 

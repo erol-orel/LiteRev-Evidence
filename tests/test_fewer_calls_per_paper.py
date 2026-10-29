@@ -15,6 +15,7 @@ both, with nothing lost, and a large codebook still names every group.
 from __future__ import annotations
 
 import json
+import re
 import types
 
 import pytest
@@ -197,6 +198,32 @@ def test_a_large_codebook_still_names_every_group():
         assert f"group_{i:03d}" in block, i
     assert "more variables are not listed here in full" in block
     assert len(block) < 6000
+
+
+def test_a_large_custom_codebook_loses_no_group_and_no_value_the_vocabulary_named():
+    """150 groups of 10 values over the five sheets: the vocabulary named every group with up
+    to eight value keys, with no size cap. The merged block capped its tail too, and left 10
+    groups unnamed ("and N more") and 130 without their values (review of Cost PR C)."""
+    nodes = []
+    for sheet in codebook.CODEBOOK_SHEETS:
+        for g in range(30):
+            nodes.append({"sheet": sheet, "l1": f"{sheet}_grp_{g:02d}", "label_en": f"{sheet} group {g}"})
+            nodes += [{"sheet": sheet, "l1": f"{sheet}_grp_{g:02d}", "l2": f"val_{g:02d}_{v}",
+                       "label_en": f"value {v} of {g}"} for v in range(10)]
+    big = codebook.validate_nodes(nodes)
+    block = codebook.codebook_prompt(big)
+    vocab = _old_vocabulary_prompt(big)
+    folded = _norm(block)
+    keys = codebook.asked_variable_keys(big)
+    assert len(keys) == 150
+    for key in keys:
+        sheet, _, group = key.partition(".")
+        assert group in block, key
+    for n in big:
+        if n.get("l2") and n["l2"] in vocab:
+            assert n["l2"] in block or _norm(n.get("label_en") or "") in folded, n["l2"]
+    assert "more variables are not listed here in full" in block
+    assert not re.search(r"and \d+ more", block), "every group is named, never counted away"
 
 
 def test_the_old_names_still_import():

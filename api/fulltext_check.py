@@ -9,19 +9,29 @@ and repository copies included, with cheap signals that must agree:
 
 - `too_short`: under FT_MIN_CHARS characters, no paper;
 - `abstract_only`: the stored abstract is (almost all) there, and little else;
-- `landing_page`: boilerplate markers (cookies, enable JavaScript, sign in, access through
-  your institution, purchase or rent, captcha, page not found), several of them on a short
-  page, or dense on a long one;
+- `landing_page`: boilerplate markers (cookies, enable JavaScript, "sign in to your
+  account", access through your institution, purchase or rent, captcha, page not found),
+  several of them on a short page, or dense on a long one. A bare "sign in" is not one: a
+  case report writes "the first clinical sign in the flock". A text that is plainly the
+  paper (its abstract, its title, its sections, its references and thousands of characters
+  more) is only refused when the markers are dense, as on a long page: an open-access HTML
+  article carries its publisher's cookie banner and sign-in link;
 - `no_article_sections`: a short text with no methods, results or discussion heading and
-  no references;
+  no references, in any of the languages the corpus holds (Spanish, Portuguese, French,
+  German, Italian, Dutch, Russian, Chinese and Japanese headings are known), and in which
+  the abstract is not found either: a text that holds the abstract and much more is the
+  paper whatever its headings;
 - `not_the_paper`: a long abstract of which almost nothing is in the text, and the title is
   not there either.
 
-A refused text is not stored: the article's outcome is `refused`, with the reason, and it is
-settled (`scenario_store.fulltext_settled_sql`), so the extraction reads it once, from its
-abstract. A copy from PMC or Europe PMC (structured XML, the paper by construction) is only
-refused when it is the abstract alone; a reviewer's upload is never refused (the verdict is
-only logged).
+A refused text is not stored. The full-text step checks each source's text as it comes and
+goes on to the next source when one is refused (`pipeline._fulltext_of`): a landing page
+from one source never costs the paper the copy another source holds. Only when no source
+gave an accepted text and one was refused is the article's outcome `refused`, with the
+reason; it is settled (`scenario_store.fulltext_settled_sql`), so the extraction reads it
+once, from its abstract. A copy from PMC or Europe PMC (structured XML, the paper by
+construction) is only refused when it is the abstract alone; a reviewer's upload is never
+refused (the verdict is only logged).
 
 `flag_refused_fulltexts` is the one-off cleanup of the texts already stored: a dry run that
 counts by source and reason, with samples, then an apply that RELABELS the chunks
@@ -52,6 +62,11 @@ ABSTRACT_ONLY_REST_RATIO = 0.5
 LANDING_MARKERS = 3
 LANDING_SHORT_CHARS = 20000
 LANDING_DENSITY_CHARS = 5000
+#: A text that is plainly the paper (`_plainly_the_paper`: its abstract, its title, its
+#: sections and its references, and at least this many characters besides its abstract) is
+#: only refused for markers that are dense, never for three on a short page: an open-access
+#: HTML article carries its publisher's cookie banner and sign-in link.
+PAPER_REST_CHARS = 5000
 #: A text shorter than this with no methods, results or discussion heading and no references.
 SECTIONS_SHORT_CHARS = 12000
 #: Another paper's text: the stored abstract is at least this long, under this share of its
@@ -71,15 +86,41 @@ _XML_SOURCES = ("europepmc:", "pmc:")
 #: A reviewer's own file: never refused, only logged.
 UPLOAD_SOURCE = "upload"
 
+#: The markers of a page that is not the paper. "sign in" counts only next to account words
+#: ("sign in to your account", "sign in or register"): bare, it is clinical prose ("the first
+#: clinical sign in the flock", "no clinical sign in the two geese"), and three of them
+#: refused a real case report.
 _BOILERPLATE = re.compile(
     r"\b(?:we use cookies|cookies? (?:policy|settings|preferences|consent|notice)|accept (?:all )?cookies"
-    r"|enable javascript|javascript (?:is )?(?:disabled|required|must be enabled)|sign in|log in to"
+    r"|enable javascript|javascript (?:is )?(?:disabled|required|must be enabled)"
+    r"|sign in (?:to (?:your|my|the site|access|view|read|continue|download)|or (?:register|create|sign up)"
+    r"|with (?:your|google|orcid|facebook|apple|institutional)|via|through)"
+    r"|log in to|forgot (?:your )?password|create (?:an |a free )?account"
     r"|access through your institution|institutional (?:access|login|sign in)"
     r"|purchase (?:this )?(?:article|access|pdf)|buy (?:this )?article|rent (?:this )?article"
     r"|subscribe (?:now|to (?:this|the) journal)|captcha|are you a robot|not a robot"
     r"|page not found|404 not found|access denied)\b", re.I)
-_SECTION = re.compile(r"\b(?:materials and methods|methods?|methodology|results?|discussion|conclusions?)\b", re.I)
-_REFERENCES = re.compile(r"\b(?:references|bibliography|literature cited|works cited)\b", re.I)
+#: The headings of a paper, read on the FOLDED text (`fold_words`: accents off, case folded,
+#: one space between words), in the languages of the corpus: a Spanish short communication
+#: (Metodos, Resultados, Discusion, Bibliografia) or a German report (Methoden, Ergebnisse,
+#: Diskussion, Literatur) knew none of the English words and was refused for it. Chinese and
+#: Japanese headings have no word boundaries.
+_SECTION = re.compile(
+    r"\b(?:materials? and methods|methods?|methodology|results?|discussion|conclusions?"
+    r"|metodos|metodologia|materiale?s? y metodos|materiais e metodos|resultados|discusion|discussao"
+    r"|conclusion(?:es)?|conclusoes|conclusao"
+    r"|methodes|methodologie|resultats"
+    r"|methoden|methodik|material und methoden|ergebnisse|diskussion|schlussfolgerung(?:en)?|fazit"
+    r"|metodi|risultati|discussione|conclusioni"
+    r"|resultaten|discussie|conclusies?"
+    r"|методы|материалы и методы|результаты|обсуждение|выводы|заключение)\b"
+    r"|方法|结果|結果|讨论|討論|考察|结论|結論")
+_REFERENCES = re.compile(
+    r"\b(?:references|bibliography|literature cited|works cited"
+    r"|referencias|referencias bibliograficas|bibliografia|bibliographie"
+    r"|literatur|literaturverzeichnis|riferimenti bibliografici|literatuur"
+    r"|литература|список литературы)\b"
+    r"|参考文献|引用文献")
 _NON_WORD = re.compile(r"[^\w]+|_")
 _ACCENTS = re.compile("[\u0300-\u036f]")
 
@@ -107,38 +148,51 @@ def fulltext_verdict(text_: str | None, title: str | None, abstract: str | None,
     `reason` is None when kept, else one of `too_short`, `abstract_only`, `landing_page`,
     `no_article_sections`, `not_the_paper`. `signals` holds what was measured, for the log
     and the cleanup's counts. A PMC or Europe PMC XML copy is only refused as the abstract
-    alone; an upload is never refused here (the caller logs its verdict)."""
+    alone; an upload is never refused here (the caller logs its verdict).
+
+    The evidence that the text IS the paper is weighed before the rules that refuse: a text
+    that holds the stored abstract and much more is never refused for its headings (a paper
+    in another language), and one that holds its abstract, its title, its sections and its
+    references, with PAPER_REST_CHARS characters besides (`plainly_the_paper`), only for
+    markers that are dense."""
     t = text_ or ""
     n = len(t)
     xml = _is_xml_source(source)
     head = t[:COMPARE_CHARS]
-    words_t = fold_words(head).split()
+    folded_head = fold_words(head)
+    words_t = folded_head.split()
     abs_words = fold_words(abstract).split()
     abs_sh = _shingles(abs_words)
     share = (len(abs_sh & _shingles(words_t)) / len(abs_sh)) if abs_sh else None
     title_f = fold_words(title)
-    title_found = bool(title_f) and len(title_f) >= 20 and title_f in " ".join(words_t)
+    title_found = bool(title_f) and len(title_f) >= 20 and title_f in folded_head
     markers = len(_BOILERPLATE.findall(t))
-    sections = bool(_SECTION.search(head))
-    references = bool(_REFERENCES.search(t))
+    sections = bool(_SECTION.search(folded_head))
+    references = bool(_REFERENCES.search(folded_head if n <= COMPARE_CHARS else fold_words(t)))
     signals: dict[str, Any] = {"chars": n, "abstract_share": None if share is None else round(share, 3),
                                "title_found": title_found, "markers": markers, "sections": sections,
                                "references": references, "xml": xml}
 
     abs_chars = len(" ".join(abs_words))
-    if share is not None and share >= ABSTRACT_ONLY_SHARE:
+    holds_abstract = share is not None and share >= ABSTRACT_ONLY_SHARE
+    rest = 0
+    if holds_abstract:
         rest = max(0, len(" ".join(fold_words(t).split())) - abs_chars)
         signals["rest_chars"] = rest
         if rest < max(ABSTRACT_ONLY_REST_CHARS, ABSTRACT_ONLY_REST_RATIO * abs_chars):
             return False, "abstract_only", signals
+    # Its abstract, its title, its sections and its references, and thousands of characters
+    # more: the paper, whatever chrome its page carries.
+    plainly = holds_abstract and title_found and sections and references and rest >= PAPER_REST_CHARS
+    signals["plainly_the_paper"] = plainly
     if xml:
         return True, None, signals
     if n < FT_MIN_CHARS:
         return False, "too_short", signals
-    if (markers >= LANDING_MARKERS and n < LANDING_SHORT_CHARS) or \
-            markers >= LANDING_MARKERS * max(1.0, n / LANDING_DENSITY_CHARS):
+    dense = markers >= LANDING_MARKERS * max(1.0, n / LANDING_DENSITY_CHARS)
+    if dense or (markers >= LANDING_MARKERS and n < LANDING_SHORT_CHARS and not plainly):
         return False, "landing_page", signals
-    if n < SECTIONS_SHORT_CHARS and not sections and not references:
+    if n < SECTIONS_SHORT_CHARS and not sections and not references and not holds_abstract:
         return False, "no_article_sections", signals
     if (len(abstract or "") >= NOT_THE_PAPER_MIN_ABSTRACT and share is not None
             and share < NOT_THE_PAPER_SHARE and not title_found):

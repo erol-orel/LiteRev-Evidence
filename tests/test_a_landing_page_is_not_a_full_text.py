@@ -93,6 +93,83 @@ def test_a_real_paper_and_a_short_research_letter_are_kept():
     assert F.fulltext_verdict(paper, TITLE, None, "unpaywall")[:2] == (True, None)
 
 
+# Real papers the first verdict refused, a refusal being final (review of Cost PR C).
+CASE_TITLE = "Highly pathogenic avian influenza A(H5N1) in a backyard duck flock, Spain, 2025"
+CASE_ABSTRACT = ("We describe an outbreak of highly pathogenic avian influenza A(H5N1) clade 2.3.4.4b in a "
+                 "backyard flock of 40 Muscovy ducks in Spain in January 2025. Mortality reached 35% within "
+                 "six days. Neurological signs predominated. Whole genome sequencing showed close relation to "
+                 "viruses circulating in wild gulls. No human infection was detected among the five exposed "
+                 "household members.")
+CASE_REPORT = (f"{CASE_TITLE}\n\nAbstract\n{CASE_ABSTRACT}\n\nIntroduction\n" + _prose(12)
+               + "\n\nCase description\nThe first clinical sign in the flock was lethargy. " + _prose(10)
+               + " Corneal opacity was the most frequent sign in adult ducks, while no clinical sign in the "
+                 "two geese kept with them was observed.\n\nResults\n" + _prose(12)
+               + "\n\nDiscussion\n" + _prose(12) + "\n\nReferences\n"
+               + "1. Author A, Author B. Avian influenza in Europe. Euro Surveill. 2024;29:1-10.\n" * 10)
+HANTA_TITLE = "Hantavirus pulmonary syndrome in a rural worker from Neuquen, Argentina"
+HANTA_ABSTRACT = ("We report a case of hantavirus pulmonary syndrome caused by Andes virus in a 34-year-old "
+                  "rural worker from Neuquen province, Argentina. The patient had cleaned a storage shed with "
+                  "rodent droppings two weeks before symptom onset. Serology and RT-PCR confirmed infection. "
+                  "The patient recovered after intensive care. Contact tracing identified no secondary cases.")
+SPANISH = ("Síndrome pulmonar por hantavirus en un trabajador rural de Neuquén, Argentina\n\nResumen\n"
+           + "Presentamos un caso de síndrome pulmonar por hantavirus causado por virus Andes. " * 3
+           + "\n\nAbstract\n" + HANTA_ABSTRACT + "\n\nIntroducción\n"
+           + "El hantavirus Andes es endémico en la Patagonia y se transmite por roedores silvestres. " * 12
+           + "\n\nCaso clínico\n" + "El paciente consultó por fiebre, mialgias y disnea progresiva. " * 20
+           + "\n\nDiscusión\n" + "La exposición ocupacional a roedores sigue siendo el principal riesgo. " * 15
+           + "\n\nBibliografía\n" + "1. Martínez VP. Hantavirus en Argentina. Medicina. 2020;80:1-8.\n" * 8)
+FOX_TITLE = "Avian influenza H5N1 in a red fox in Lower Saxony"
+FOX_ABSTRACT = ("We describe the detection of highly pathogenic avian influenza virus H5N1 in a red fox found "
+                "with neurological signs near a wild bird mass mortality site in Lower Saxony in 2023. The "
+                "virus belonged to clade 2.3.4.4b and carried a PB2 mutation associated with mammalian "
+                "adaptation.")
+GERMAN = ("Aviäre Influenza H5N1 bei einem Rotfuchs in Niedersachsen\n\nZusammenfassung\n"
+          + "Wir beschreiben den Nachweis des hochpathogenen aviären Influenzavirus H5N1. " * 3
+          + "\n\nSummary\n" + FOX_ABSTRACT + "\n\nEinleitung\n" + "Seit 2021 zirkuliert das Virus in Wildvögeln. " * 25
+          + "\n\nMaterial und Methoden\n" + "Gehirnproben wurden mittels RT-qPCR untersucht. " * 20
+          + "\n\nErgebnisse\n" + "Alle Proben waren positiv mit Ct-Werten unter 25. " * 20
+          + "\n\nDiskussion\n" + "Füchse können sich durch das Fressen infizierter Vögel anstecken. " * 20
+          + "\n\nLiteratur\n" + "1. Autor A. Titel. Zeitschrift 2023;1:1-2.\n" * 10)
+
+
+def test_real_papers_in_any_shape_are_kept():
+    """A case report that writes "clinical sign in" three times, a Spanish short communication
+    holding its English abstract, a German report with English summary, and a short paper on
+    a publisher's HTML page with its cookie banner and sign-in link: all the paper."""
+    for body, title, abstract in ((CASE_REPORT, CASE_TITLE, CASE_ABSTRACT), (SPANISH, HANTA_TITLE, HANTA_ABSTRACT),
+                                  (GERMAN, FOX_TITLE, FOX_ABSTRACT)):
+        assert len(body) < F.SECTIONS_SHORT_CHARS
+        ok, why, signals = F.fulltext_verdict(body, title, abstract, "unpaywall")
+        assert (ok, why) == (True, None), signals
+    # "sign in" in clinical prose is no marker; next to account words it is one.
+    assert F.fulltext_verdict(CASE_REPORT, CASE_TITLE, CASE_ABSTRACT, "unpaywall")[2]["markers"] == 0
+    assert len(F._BOILERPLATE.findall("Sign in to your account. Sign in or register. Forgot your password?")) == 3
+    # The headings of the corpus's languages, accents and case folded.
+    for heading in ("Métodos", "Resultados", "Discusión", "Ergebnisse", "Diskussion", "Résultats",
+                    "Risultati", "Conclusões", "Результаты", "结果"):
+        assert F._SECTION.search(F.fold_words(heading)), heading
+    for heading in ("Referencias", "Bibliografía", "Literatur", "Referências", "Bibliographie", "参考文献"):
+        assert F._REFERENCES.search(F.fold_words(heading)), heading
+    # A short open-access article whose HTML page carries its publisher's chrome: kept.
+    chrome = ("We use cookies to improve your experience. Accept all cookies. Sign in to your account. "
+              + _article(n=25))
+    assert len(chrome) < F.LANDING_SHORT_CHARS
+    ok, why, signals = F.fulltext_verdict(chrome, TITLE, ABSTRACT, "openalex_oa")
+    assert (ok, why) == (True, None) and signals["markers"] >= 3 and signals["plainly_the_paper"], signals
+    # And the pages that are not the paper are still refused.
+    assert F.fulltext_verdict(LANDING, TITLE, ABSTRACT, "unpaywall")[:2] == (False, "landing_page")
+    wall = (f"{TITLE}. Sign in to your account to read this article. Forgot your password? Create an account. "
+            "Access through your institution. " + _prose(25))
+    assert F.fulltext_verdict(wall, TITLE, ABSTRACT, "unpaywall")[:2] == (False, "landing_page")
+
+
+def test_the_cleanup_does_not_count_these_real_papers():
+    """The dry run applies the same verdict: it no longer counts them as junk to relabel."""
+    for body, title, abstract in ((CASE_REPORT, CASE_TITLE, CASE_ABSTRACT), (SPANISH, HANTA_TITLE, HANTA_ABSTRACT),
+                                  (GERMAN, FOX_TITLE, FOX_ABSTRACT)):
+        assert F.fulltext_verdict(body, title, abstract, "unknown")[0] is True
+
+
 # ── At storage ───────────────────────────────────────────────────────────────
 
 IDS = list(range(98301, 98307))
@@ -140,21 +217,98 @@ def _state(conn, i):
 
 def test_a_landing_page_fetched_is_not_stored_and_settles_the_article(docs, monkeypatch):
     a, b = IDS[0], IDS[1]
-    monkeypatch.setattr(P, "_fulltext_of", lambda row: (LANDING, "unpaywall", []))
+    monkeypatch.setattr(P, "_fulltext_of", lambda row, accept=None: (LANDING, "unpaywall", []))
     assert P._fetch_and_store_fulltext({"id": a, "title": TITLE, "abstract": ABSTRACT}) == (False, "refused")
     (outcome, reason, held, settled), chunks = _state(docs, a)
     assert (outcome, reason, held, settled) == ("refused", "landing_page", False, True) and chunks == {}
     # A row that does not carry its title and abstract is judged on the stored ones.
-    monkeypatch.setattr(P, "_fulltext_of", lambda row: (ABSTRACT_PAGE, "openalex_oa", []))
+    monkeypatch.setattr(P, "_fulltext_of", lambda row, accept=None: (ABSTRACT_PAGE, "openalex_oa", []))
     assert P._fetch_and_store_fulltext({"id": b}) == (False, "refused")
     assert _state(docs, b)[0][:2] == ("refused", "abstract_only")
     # The paper itself is stored, and its outcome says so.
-    monkeypatch.setattr(P, "_fulltext_of", lambda row: (_article(), "unpaywall", []))
+    monkeypatch.setattr(P, "_fulltext_of", lambda row, accept=None: (_article(), "unpaywall", []))
     assert P._fetch_and_store_fulltext({"id": b, "title": TITLE, "abstract": ABSTRACT}) == (True, None)
     (outcome, reason, held, settled), chunks = _state(docs, b)
     assert (outcome, reason, held, settled) == ("stored", None, True, True) and chunks["fulltext_section"] > 1
     # The batch counts a refusal among the texts not found, never as an error.
     assert "refused" in P.FULLTEXT_NOT_FOUND_REASONS
+
+
+class _Answer:
+    def __init__(self, status, body=None):
+        self.status_code, self._body, self.text = status, body or {}, ""
+
+    def json(self):
+        return self._body
+
+    def __bool__(self):
+        return self.status_code < 400
+
+
+def _cascade(monkeypatch, links: dict, answers=None) -> list:
+    """The real cascade, its transport stubbed: Unpaywall's best location and Semantic
+    Scholar's open-access PDF are the links of `links` (`url -> text`, None for nothing
+    readable); every other service knows nothing. Returns the links read."""
+    read: list = []
+    answers = answers or {}
+
+    def _get(url, params=None, timeout=20, headers=None):
+        for key, ans in answers.items():
+            if key in str(url):
+                return ans
+        if "unpaywall" in str(url):
+            return _Answer(200, {"best_oa_location": {"url": "https://publisher.example/landing"}})
+        if "semanticscholar" in str(url):
+            return _Answer(200, {"openAccessPdf": {"url": "https://repository.example/paper.pdf"}})
+        return _Answer(404)
+
+    def _link(url, source):
+        read.append(source)
+        got = links.get(url)
+        return (got, None) if got else (None, f"{source}:pdf_empty")
+    monkeypatch.setattr(P, "_ft_get", _get)
+    monkeypatch.setattr(P, "_ft_ncbi_get", lambda url, params, timeout=20, use_key=True: _Answer(404))
+    monkeypatch.setattr(P, "s2_headers_paced", lambda: {})
+    monkeypatch.setattr(P, "_link_text_ft", _link)
+    monkeypatch.delenv("CORE_API_KEY", raising=False)
+    return read
+
+
+def test_a_refused_page_lets_the_next_source_give_the_paper(docs, monkeypatch):
+    """Unpaywall's best location is a landing page; Semantic Scholar holds the paper. The
+    first text refused ended the cascade, and the paper lost its full text for good."""
+    a = IDS[0]
+    read = _cascade(monkeypatch, {"https://publisher.example/landing": LANDING,
+                                  "https://repository.example/paper.pdf": _article()})
+    row = {"id": a, "external_id": "crossref:x", "doi": "10.5555/landing.one", "pmid": None,
+           "title": TITLE, "abstract": ABSTRACT}
+    assert P._fetch_and_store_fulltext(row) == (True, None)
+    assert read == ["unpaywall", "semanticscholar"], "the next source was asked"
+    (outcome, reason, held, settled), chunks = _state(docs, a)
+    assert (outcome, reason, held, settled) == ("stored", None, True, True) and chunks["fulltext_section"] > 1
+    with docs.cursor() as cur:
+        cur.execute("SELECT DISTINCT metadata_json->>'source' FROM document_chunk WHERE document_id = %s", (a,))
+        assert [r[0] for r in cur.fetchall()] == ["semanticscholar"]
+    # The refusal is named among the reasons the cascade gives.
+    _t, _s, fails = P._fulltext_of(row, accept=lambda txt, src: P._refusal_of(row, txt, src)[0])
+    assert "unpaywall:refused:landing_page" in fails and _s == "semanticscholar"
+
+
+def test_refused_everywhere_is_refused_and_a_silent_service_is_an_error(docs, monkeypatch):
+    b, c = IDS[1], IDS[2]
+    _cascade(monkeypatch, {"https://publisher.example/landing": LANDING,
+                           "https://repository.example/paper.pdf": ABSTRACT_PAGE})
+    row = {"id": b, "external_id": "crossref:y", "doi": "10.5555/landing.two", "pmid": None,
+           "title": TITLE, "abstract": ABSTRACT}
+    assert P._fetch_and_store_fulltext(row) == (False, "refused")
+    assert _state(docs, b)[0] == ("refused", "landing_page", False, True), "the first refusal is the reason"
+    # One page refused, and a service that did not answer: it may hold the paper, so the
+    # article is an error, asked again, never settled as refused.
+    _cascade(monkeypatch, {"https://publisher.example/landing": LANDING},
+             answers={"semanticscholar": _Answer(429)})
+    row = {**row, "id": c, "doi": "10.5555/landing.three"}
+    assert P._fetch_and_store_fulltext(row) == (False, P.FULLTEXT_UNANSWERED)
+    assert _state(docs, c)[0][:3] == ("error", None, False)
 
 
 # ── The one-off cleanup ──────────────────────────────────────────────────────
