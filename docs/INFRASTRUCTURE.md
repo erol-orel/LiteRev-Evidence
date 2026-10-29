@@ -118,27 +118,56 @@ le serveur :
 
 `client_ip` (`api/core.py`) lit l'adresse du client dans `X-Forwarded-For`, au
 `TRUSTED_PROXY_HOPS`-ième rang en partant de la fin (1 par défaut : nginx seul devant). La
-limite de débit et la provenance d'un scénario en dépendent. Ce que le code suppose :
+limite de débit et la provenance d'un scénario en dépendent.
 
-- nginx, dans le bloc `location /api/` : `proxy_pass http://127.0.0.1:8000/;`,
-  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` (nginx ajoute l'adresse
-  qu'il voit, la seule que le client ne peut pas écrire), `proxy_set_header Host $host;`,
-  `proxy_set_header X-Forwarded-Proto $scheme;`. Sans `X-Forwarded-For`, toute requête
-  arrive de 127.0.0.1 : une seule adresse pour toute la limite de débit ;
-- uvicorn n'écoute que sur `127.0.0.1:8000` : personne ne l'atteint sans passer par nginx,
-  donc personne n'écrit seul le dernier rang de `X-Forwarded-For` ;
-- uvicorn lancé avec `--forwarded-allow-ips 127.0.0.1` : il ne croit les en-têtes
-  `X-Forwarded-*` que de nginx (c'est sa valeur par défaut, écrite pour qu'aucune variable
-  `FORWARDED_ALLOW_IPS` ne l'élargisse).
+**Ce que le code attend.** Pas encore relevé sur le serveur au 29 octobre 2026 : voir
+« Relevé » plus bas.
 
-À confirmer sur le serveur après chaque changement du site ou de l'unité, sans jamais
-afficher l'unité entière (son fichier `override.conf` porte des secrets) :
+- nginx, sur le `proxy_pass` vers le port 8000 :
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` (ou `$remote_addr`) :
+  nginx met en dernier l'adresse qu'il voit, la seule que le client ne peut pas écrire. La
+  directive peut être dans le bloc, dans un fichier qu'il inclut (le `proxy_params`
+  d'Ubuntu la porte), ou à un niveau au-dessus si le bloc ne pose aucun `proxy_set_header`
+  (même règle d'héritage qu'`add_header`). Sans elle, nginx relaie l'en-tête du client tel
+  quel : qui en envoie un choisit son adresse, et tous les autres arrivent de 127.0.0.1,
+  une seule adresse pour la limite de débit (600 requêtes par minute, 30 pour les routes
+  coûteuses) ;
+- uvicorn n'écoute que sur la boucle locale (`127.0.0.1:8000`) : personne ne l'atteint sans
+  passer par nginx, donc personne n'écrit seul le dernier rang de `X-Forwarded-For` ;
+- `--forwarded-allow-ips 127.0.0.1` dans l'unité : uvicorn ne croit les en-têtes
+  `X-Forwarded-*` que de nginx. C'est déjà sa valeur par défaut, qu'une variable
+  `FORWARDED_ALLOW_IPS` élargirait ; l'option la fige. Elle ne protège pas la limite de
+  débit : `client_ip` lit l'en-tête lui-même, et la confiance d'uvicorn ne change que
+  `request.client` et le schéma (`X-Forwarded-Proto`). Ce qui la protège, ce sont les deux
+  points du dessus.
+
+**Ce que chaque déploiement lit.** `deploy.sh`, à l'étape 8 une fois `/health` revenu, lit
+ces trois points sans rien changer et les écrit dans son journal, sous la ligne
+`Proxy (lecture seule ...)`, chacun précédé de `OK`, `ATTENTION` ou `NOTE` :
+
+- `nginx :` une ligne par `proxy_pass` vers le port 8000 (direct ou par un `upstream`),
+  lue par `scripts/nginx_site_headers.py proxy` depuis `/etc/nginx/nginx.conf`, à travers
+  chaque `include` et avec l'héritage de nginx : le fichier et la ligne du `proxy_pass`, et
+  ceux de `X-Forwarded-For` et `X-Forwarded-Proto` ;
+- `uvicorn :` l'adresse d'écoute du port 8000 (`ss`), les seules options `--host` et
+  `--forwarded-allow-ips` de l'unité (`grep -o` sur son `ExecStart`), et la présence, pas la
+  valeur, de `FORWARDED_ALLOW_IPS` dans l'environnement du processus.
+
+Le journal de `deploy.yml` est public : rien d'autre n'y part, ni l'unité, ni son
+environnement, ni une autre directive de nginx. Pour lire les mêmes points hors d'un
+déploiement, sur le serveur, sans afficher l'unité entière (son fichier `override.conf`
+porte des secrets) :
 
 ```bash
-grep -rn "X-Forwarded-For\|X-Forwarded-Proto\|proxy_pass" /etc/nginx/sites-enabled/
-ss -ltnp 'sport = :8000'                     # attendu : 127.0.0.1:8000, pas 0.0.0.0
+/opt/literev-api/.venv/bin/python3 -I /opt/literev-api/scripts/nginx_site_headers.py proxy /etc/nginx/nginx.conf
+ss -ltn 'sport = :8000'                      # attendu : 127.0.0.1:8000, pas 0.0.0.0
 systemctl show literev-api -p ExecStart --value | grep -o -- '--host[= ][^ ;]*\|--forwarded-allow-ips[= ][^ ;]*'
 ```
+
+**Relevé.** À recopier ici depuis le journal du premier déploiement qui porte cette
+lecture : ses lignes `nginx :` et `uvicorn :`, avec la date et le commit. Une ligne
+`ATTENTION` se règle avant tout le reste (le site pour `X-Forwarded-For`, l'unité pour
+l'adresse d'écoute), hors présentation.
 
 Pour ajouter `--forwarded-allow-ips 127.0.0.1` : trouver le fichier qui porte la ligne
 `ExecStart` en vigueur (`grep -l '^ExecStart' /etc/systemd/system/literev-api.service

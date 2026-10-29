@@ -22,6 +22,16 @@ already sends one of the snippet's headers itself is left alone (the snippet wou
 that header twice): `missing` keeps naming it, for a person to settle. An add_header that
 a block takes from one of its own include files counts as its own.
 
+    nginx_site_headers.py proxy [--conf-dir D] [--port P] NGINX_CONF
+        what nginx sends the API (WP-15 review, the proxy the API trusts): one line per
+        proxy_pass that reaches port P (directly or through an upstream), read from the
+        main file down through every include, with the X-Forwarded-For and
+        X-Forwarded-Proto it sets, inherited as nginx inherits proxy_set_header (a level
+        that sets one sets them all). `OK` when X-Forwarded-For puts the address nginx sees
+        last, where the API's client_ip reads it; `ATTENTION` otherwise; `NOTE` when
+        nothing was found or a file could not be read. Exit 0, or 1 when NGINX_CONF itself
+        cannot be read. It prints no other directive and no other header's value.
+
 Standard library only, Python 3.8 and later (the server's system Python may run it).
 """
 from __future__ import annotations
@@ -31,13 +41,20 @@ import fnmatch
 import glob
 import os
 import sys
-from typing import List, NamedTuple, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 #: The blocks whose own add_header stop the inheritance from the levels above, and where
 #: add_header is allowed (an `if` with an add_header can only sit in a location).
 BLOCKS = ("server", "location", "if")
 #: How deep include files are followed when looking for an add_header.
 MAX_INCLUDE_DEPTH = 5
+#: The request headers `proxy` reports: the first is the one client_ip reads (api/core.py).
+PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-proto")
+#: The X-Forwarded-For values that put the address nginx sees in the last place, the one a
+#: client cannot write.
+TRUSTED_FORWARDED_FOR = ("$proxy_add_x_forwarded_for", "$remote_addr")
+#: Blocks whose proxy_pass is not an HTTP proxy to the API, or holds no request at all.
+NOT_HTTP_PROXY = ("upstream", "stream", "events", "map", "types", "geo", "split_clients")
 
 
 class ParseError(ValueError):
@@ -248,17 +265,173 @@ def add_snippet(text: str, site: Site) -> str:
     return text
 
 
+# ── proxy: what nginx tells the API about its client ────────────────────────────────
+
+class Placed(NamedTuple):
+    """A directive or a block, with the file it was read from (an include splices files)."""
+    node: Node
+    path: str
+    text: str
+    depth: int           # how many includes deep
+
+    @property
+    def where(self) -> str:
+        return f"{self.path}:{_line(self.text, self.node.start)}"
+
+
+class Proxied(NamedTuple):
+    where: str           # the proxy_pass, file:line
+    label: str           # the block it sits in, "location /api/"
+    target: str          # the proxy_pass URL
+    headers: Dict[str, List[Tuple[str, str]]]   # a PROXY_HEADERS name -> [(value, file:line)]
+
+
+def expand(site: Site, children: List[Node], path: str, text: str, depth: int,
+           unread: List[str]) -> List[Placed]:
+    """A block's directives with its include files spliced in where they stand, as nginx
+    reads them. A file that cannot be read or parsed is skipped, and said in `unread`."""
+    out: List[Placed] = []
+    for d in children:
+        if d.children is None and d.words[0] == "include" and len(d.words) > 1:
+            if depth >= MAX_INCLUDE_DEPTH:
+                unread.append(f"{path} : inclusions au-delà de {MAX_INCLUDE_DEPTH} niveaux, non suivies")
+                continue
+            for sub_path in site.resolve(d.words[1]):
+                try:
+                    sub_text = _read(sub_path)
+                    sub = parse(sub_text).children
+                except (OSError, ParseError):
+                    unread.append(f"{sub_path} : fichier inclus illisible, non lu")
+                    continue
+                out.extend(expand(site, sub, sub_path, sub_text, depth + 1, unread))
+        else:
+            out.append(Placed(d, path, text, depth))
+    return out
+
+
+def _authority(url: str) -> str:
+    """`127.0.0.1:8000` from `http://user@127.0.0.1:8000/x`: no scheme, path or user."""
+    rest = url.split("://", 1)[1] if "://" in url else url
+    return rest.split("/", 1)[0].rsplit("@", 1)[-1]
+
+
+def _without_user(url: str) -> str:
+    if "://" not in url:
+        return url
+    scheme, rest = url.split("://", 1)
+    auth, slash, tail = rest.partition("/")
+    return f"{scheme}://{auth.rsplit('@', 1)[-1]}{slash}{tail}"
+
+
+def proxied_to(main_path: str, site: Site, port: int) -> Tuple[List[Proxied], List[str]]:
+    """Every proxy_pass of the configuration that reaches `port`, with the X-Forwarded-*
+    headers nginx sets on it, and the files that could not be read."""
+    unread: List[str] = []
+    text = _read(main_path)
+    top = expand(site, parse(text).children, main_path, text, 0, unread)
+    suffix = f":{port}"
+
+    upstreams: Dict[str, List[str]] = {}
+
+    def collect(items: List[Placed]) -> None:
+        for p in items:
+            n = p.node
+            if n.children is None:
+                continue
+            inner = expand(site, n.children, p.path, p.text, p.depth, [])
+            if n.words[0] == "upstream" and len(n.words) > 1:
+                upstreams[n.words[1]] = [c.node.words[1] for c in inner
+                                         if c.node.children is None and c.node.words[0] == "server"
+                                         and len(c.node.words) > 1]
+            else:
+                collect(inner)
+
+    collect(top)
+
+    def reaches(url: str) -> bool:
+        if "$" in url:                       # a variable: nginx decides at each request
+            return False
+        auth = _authority(url)
+        return auth.endswith(suffix) or any(s.endswith(suffix) for s in upstreams.get(auth, []))
+
+    found: List[Proxied] = []
+
+    def walk(items: List[Placed], inherited: Dict[str, List[Tuple[str, str]]],
+             block: Optional[Placed]) -> None:
+        own: Dict[str, List[Tuple[str, str]]] = {}
+        sets_any = False
+        for p in items:
+            n = p.node
+            if n.children is None and n.words[0] == "proxy_set_header":
+                sets_any = True
+                if len(n.words) > 2 and n.words[1].lower() in PROXY_HEADERS:
+                    own.setdefault(n.words[1].lower(), []).append((n.words[2], p.where))
+        # nginx: a level inherits the proxy_set_header of the one above only when it sets none.
+        headers = own if sets_any else inherited
+        for p in items:
+            n = p.node
+            if n.children is None:
+                if n.words[0] == "proxy_pass" and len(n.words) > 1 and reaches(n.words[1]):
+                    label = " ".join(block.node.words) if block else "(niveau principal)"
+                    if len(label) > 70:
+                        label = label[:67] + "..."
+                    found.append(Proxied(p.where, label, _without_user(n.words[1]), headers))
+            elif n.words[0] not in NOT_HTTP_PROXY:
+                walk(expand(site, n.children, p.path, p.text, p.depth, unread), headers, p)
+
+    walk(top, {}, None)
+    return found, list(dict.fromkeys(unread))
+
+
+def describe(p: Proxied) -> str:
+    """One line of the deploy's log for a proxy_pass to the API."""
+    def values(name: str) -> str:
+        return ", ".join(f"{v} ({w})" for v, w in p.headers.get(name, []))
+
+    head = f"{p.where} {p.label} : proxy_pass {p.target}"
+    proto = values("x-forwarded-proto")
+    tail = f" ; X-Forwarded-Proto {proto}" if proto else " ; X-Forwarded-Proto non posé"
+    xff = p.headers.get("x-forwarded-for", [])
+    if len(xff) == 1 and xff[0][0] in TRUSTED_FORWARDED_FOR:
+        return f"OK - {head} ; X-Forwarded-For {values('x-forwarded-for')}{tail}"
+    if not xff:
+        return (f"ATTENTION - {head} ; X-Forwarded-For non posé : nginx relaie celui du client tel "
+                f"quel, une adresse qu'il choisit, ou aucun, et tous les visiteurs partagent alors "
+                f"une seule limite de débit{tail}")
+    return (f"ATTENTION - {head} ; X-Forwarded-For {values('x-forwarded-for')} : attendu "
+            f"$proxy_add_x_forwarded_for, une seule fois{tail}")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("mode", choices=("missing", "add"))
-    parser.add_argument("--snippet", required=True, help="the add_header snippet deploy.sh writes")
+    parser.add_argument("mode", choices=("missing", "add", "proxy"))
+    parser.add_argument("--snippet", help="the add_header snippet deploy.sh writes (missing, add)")
     parser.add_argument("--conf-dir", default="/etc/nginx",
                         help="where nginx resolves a relative include (default /etc/nginx)")
+    parser.add_argument("--port", type=int, default=8000, help="the API's port (proxy, default 8000)")
     parser.add_argument("files", nargs="+")
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):      # a C locale must not break an accent
         sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape")
-    site = Site(args.snippet, args.conf_dir)
+    if args.mode != "proxy" and not args.snippet:
+        parser.error(f"{args.mode} needs --snippet")
+    site = Site(args.snippet or os.devnull, args.conf_dir)
+
+    if args.mode == "proxy":
+        if len(args.files) != 1:
+            parser.error("proxy takes the main file, nginx.conf")
+        try:
+            found, unread = proxied_to(args.files[0], site, args.port)
+        except (OSError, ParseError) as exc:
+            print(f"NOTE - {args.files[0]} : illisible ({exc}) : X-Forwarded-For non vérifié")
+            return 1
+        for p in found:
+            print(describe(p))
+        if not found:
+            print(f"NOTE - aucun proxy_pass vers le port {args.port} : X-Forwarded-For non vérifié")
+        for item in unread:
+            print(f"NOTE - {item}")
+        return 0
 
     if args.mode == "add":
         if len(args.files) != 1:
