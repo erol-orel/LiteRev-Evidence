@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { indexingPending, scoresPending } from "./embeddingStatus";
+import { indexingCoverage, indexingPending, scoresPending } from "./embeddingStatus";
 import type { EmbeddingStatus } from "./api";
 
 function status(over: Partial<EmbeddingStatus>): EmbeddingStatus {
@@ -41,5 +41,30 @@ describe("indexingPending", () => {
 
   it("does not wait for chunks the worker gave up on", () => {
     expect(indexingPending(status({ total_pending_chunks: 0, given_up_chunks: 4 }))).toBe(false);
+  });
+});
+
+describe("indexingCoverage", () => {
+  it("does not count a document the worker gave up on as indexed", () => {
+    // tests/test_the_three_calls_of_a_page_open.py: four documents, the summary of one
+    // refused three times and nothing else left. Complete, but 3 / 4 indexed, not 4 / 4.
+    const c = indexingCoverage(status({
+      corpus_total: 4, chunkless: 0, total_pending_chunks: 0, docs_pending: 0,
+      given_up_chunks: 2, given_up_docs: 1,
+    }));
+    expect(c).toMatchObject({ total: 4, indexedDocs: 3, pendingDocs: 0, givenUpDocs: 1, complete: true });
+  });
+
+  it("splits the corpus into indexed, in progress and given up", () => {
+    const c = indexingCoverage(status({
+      corpus_total: 10, chunkless: 1, total_pending_chunks: 3, docs_pending: 2, given_up_docs: 1,
+    }));
+    expect(c).toMatchObject({ indexedDocs: 6, pendingDocs: 3, givenUpDocs: 1, complete: false });
+    expect(c.indexedDocs + c.pendingDocs + c.givenUpDocs).toBe(c.total);
+  });
+
+  it("reads a status without the given-up documents as none given up", () => {
+    const c = indexingCoverage(status({ corpus_total: 5, total_pending_chunks: 1, docs_pending: 1 }));
+    expect(c).toMatchObject({ indexedDocs: 4, givenUpDocs: 0, complete: false });
   });
 });

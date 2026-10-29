@@ -159,12 +159,15 @@ def listed(seeded):
             "INSERT INTO user_scenarios (id, name, query, mode, filters, article_count) "
             "VALUES (%s, %s, %s, 'boolean', '{\"projectContext\": \"literev\"}', 41000)",
             (LONG_ID, LONG_QUERY[:120] + "…", LONG_QUERY))
-        # Two decisions on the user scenario, one of them on a duplicate document: the card
-        # counts the decisions on the links, the article count is the stored one.
+        # Four decisions on the user scenario, one of them on a document flagged a duplicate
+        # after it was decided (corpus maintenance keeps its link): the card counts the
+        # decisions on the links of the corpus, as the scenario page does, and leaves that
+        # one out. The article count is the stored one.
         cur.execute("UPDATE article_scenarios SET screening_status = 'included' "
-                    "WHERE scenario_id = %s AND document_id IN (100, 101)", (USR_ID,))
+                    "WHERE scenario_id = %s AND document_id IN (100, 101, 103)", (USR_ID,))
         cur.execute("UPDATE article_scenarios SET screening_status = 'excluded' "
                     "WHERE scenario_id = %s AND document_id = 102", (USR_ID,))
+        cur.execute("UPDATE literature_document SET is_duplicate = TRUE WHERE id = 103")
         cur.execute("UPDATE user_scenarios SET article_count = %s WHERE id = %s", (USER_DOCS, USR_ID))
     yield seeded
     with seeded.cursor() as cur:
@@ -239,11 +242,27 @@ def test_the_list_runs_the_same_statements_whatever_the_number_of_scenarios(list
             listed_rows = main.list_user_scenarios()
         assert sum(1 for r in listed_rows if r["id"].startswith("usr-list-extra-")) == 6
         assert len(many) == len(few) == 3, (few, many)
-        assert not any("literature_document" in s for s in many), "the stored count is read"
+        # The stored count is read: the documents are reached only from the decided links,
+        # to leave the duplicates out, never to count a scenario's corpus.
+        docs = [s for s in many if "literature_document" in s]
+        assert len(docs) == 1 and "screening_status IN ('included', 'excluded')" in docs[0], docs
+        assert "is_duplicate IS NOT TRUE" in docs[0]
         assert not any("recommended_actions_json" in s for s in many)
     finally:
         with listed.cursor() as cur:
             cur.execute("DELETE FROM user_scenarios WHERE id LIKE 'usr-list-extra-%%'")
+
+
+def test_a_decision_on_a_duplicate_is_counted_nowhere(listed):
+    """Doc 103 was included, then flagged a duplicate: it left the scenario's corpus, its
+    page and the stored article count. The card counted it on the links alone (1 included
+    more than the page, and no row on the page to find or undo it); it now says what the
+    scenario page says."""
+    from conftest import ensure_document_columns
+    ensure_document_columns(listed.cursor())
+    row = _rows()[USR_ID]
+    page = main.scenario_counts(USR_ID)
+    assert (row["included_count"], row["excluded_count"]) == (page["included"], page["excluded"]) == (2, 1)
 
 
 def test_one_card_reads_its_own_extras_the_same_way(listed):
