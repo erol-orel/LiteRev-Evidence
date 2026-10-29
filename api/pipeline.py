@@ -532,11 +532,15 @@ def looks_like_article_text(txt: str) -> bool:
     return len(_found) >= ARTICLE_SECTION_MARKERS_MIN and "refer" in _found
 
 
-def _extract_pdf_text_ft(pdf_url):
+def _extract_pdf_text_ft(pdf_url, fails: list | None = None, service: str = "pdf"):
     """Le texte d'un lien de texte intégral, ou None : un PDF (annoncé tel, ou reconnu à
     ses premiers octets) lu par pdftotext depuis un fichier temporaire borné ; une page
     HTML ou XML lue par morceaux jusqu'à sa borne, gardée si elle se lit comme l'article ;
-    rien d'autre, et rien hors http(s)."""
+    rien d'autre, et rien hors http(s).
+
+    Un hôte qui n'a pas répondu (délai, connexion refusée ou coupée en cours de lecture,
+    429, 5xx) le dit dans `fails` (`_ft_failure(service, …)`, que `fulltext_unanswered`
+    reconnaît) : le texte n'est pas illisible, il n'a pas été lu (`_link_text_ft`)."""
     import itertools as _itertools
     import subprocess as _subprocess
     import tempfile as _tempfile
@@ -550,6 +554,8 @@ def _extract_pdf_text_ft(pdf_url):
         with _requests.get(pdf_url, timeout=60, stream=True,
                            headers={"User-Agent": "LiteRev-Evidence/1.0"}) as _r:
             if _r.status_code != 200:
+                if fails is not None and _ft_unanswered(_r):
+                    fails.append(_ft_failure(service, _r))
                 return None
             # Plus que la plus grande des bornes annoncé : rien n'est lu, quel que soit le type.
             if _announced_over(_r, max(FULLTEXT_PDF_MAX_BYTES, FULLTEXT_PAGE_MAX_BYTES)):
@@ -584,6 +590,13 @@ def _extract_pdf_text_ft(pdf_url):
             # nettoyage l'INSERT du chunk échoue et l'article perd son texte.
             _txt = sanitize_db_text(re.sub(r"\s+", " ", _res.stdout)).strip()
             return _txt if len(_txt) > 500 else None
+    except (_requests.ConnectionError, _requests.Timeout, _requests.exceptions.ChunkedEncodingError) as _ne:
+        # Rien n'a répondu, ou la connexion s'est coupée : un passage de l'hôte, non un
+        # texte illisible. Une redirection sans fin ou un pdftotext qui échoue restent
+        # « vides » (ci-dessous) : l'hôte a répondu.
+        logger.debug(redact_keys(f"_extract_pdf_text_ft {pdf_url}: {_ne}"))
+        if fails is not None:
+            fails.append(_ft_failure(service, None))
     except Exception:
         pass
     finally:
@@ -593,6 +606,21 @@ def _extract_pdf_text_ft(pdf_url):
             except OSError:
                 pass
     return None
+
+
+def _link_text_ft(url, source: str) -> tuple[str | None, str | None]:
+    """Le texte du lien qu'une source de `_fulltext_of` désigne, ou la raison de l'échec :
+    `<source>:pdf:no_answer`, `:http_429` ou `:http_5xx` quand l'hôte qui sert la copie n'a
+    pas répondu (`fulltext_unanswered` la reconnaît : l'article est une erreur, redemandée
+    au bout de FULLTEXT_ERROR_RETRY_S), `<source>:pdf_empty` quand il a répondu sans texte
+    lisible (un 4xx, une page d'accueil, un PDF vide). Tout échec du téléchargement se
+    disait `pdf_empty` : une copie en accès ouvert CONNUE, perdue au passage d'une panne de
+    son hôte, rangeait l'article parmi les « sans accès ouvert » pour une semaine."""
+    _why: list[str] = []
+    _txt = _extract_pdf_text_ft(url, fails=_why, service=f"{source}:pdf")
+    if _txt and len(_txt) > 500:
+        return _txt, None
+    return None, (_why[0] if _why else f"{source}:pdf_empty")
 
 
 def _chunk_text_ft(text_str):
@@ -753,7 +781,8 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
     Semantic Scholar, OpenAlex, puis la copie de CORE, son texte par son API ou son PDF (les
     PDF lus par pdftotext).
 
-    Un service qui n'a pas répondu (rien, un 429, un 5xx) est nommé par `_ft_failure`
+    Un service qui n'a pas répondu (rien, un 429, un 5xx), ou l'hôte d'une copie en accès
+    ouvert qu'une source désigne (`_link_text_ft`), est nommé par `_ft_failure`
     (`:no_answer`, `:http_429`, `:http_5xx`, que `fulltext_unanswered` reconnaît) : sans
     texte, l'article est alors une ERREUR à redemander, non un article sans accès ouvert.
     Ces pannes se perdaient : une réponse 4xx ou 5xx de `requests` est fausse en booléen, et
@@ -808,12 +837,11 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                             break
                 if _pdf_url:
                     _note_oa_link(row["id"], _pdf_url)
-                    _fulltext = _extract_pdf_text_ft(_pdf_url)
-                    if _fulltext and len(_fulltext) > 500:
+                    _fulltext, _why = _link_text_ft(_pdf_url, "unpaywall")
+                    if _fulltext:
                         _source_used = "unpaywall"
                     else:
-                        _fulltext = None
-                        _fail.append("unpaywall:pdf_empty")
+                        _fail.append(_why)
                 else:
                     _fail.append(f"unpaywall:not_oa(is_oa={_uw_data.get('is_oa')})")
             except Exception as _uw_e:
@@ -833,12 +861,11 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                 try:
                     _coll = _r_bx.json().get("collection", [])
                     if _coll:
-                        _fulltext = _extract_pdf_text_ft(f"https://www.{_srv}.org/content/{_doi}.full.pdf")
-                        if _fulltext and len(_fulltext) > 500:
+                        _fulltext, _why = _link_text_ft(f"https://www.{_srv}.org/content/{_doi}.full.pdf", _srv)
+                        if _fulltext:
                             _source_used = _srv
                             break
-                        _fulltext = None
-                        _fail.append(f"{_srv}:pdf_empty")
+                        _fail.append(_why)
                     else:
                         _fail.append(f"{_srv}:not_found")
                 except Exception as _bx_e:
@@ -862,12 +889,11 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                 try:
                     _oa_pdf = _r_ss.json().get("openAccessPdf")
                     if _oa_pdf and _oa_pdf.get("url"):
-                        _fulltext = _extract_pdf_text_ft(_oa_pdf["url"])
-                        if _fulltext and len(_fulltext) > 500:
+                        _fulltext, _why = _link_text_ft(_oa_pdf["url"], "semanticscholar")
+                        if _fulltext:
                             _source_used = "semanticscholar"
                         else:
-                            _fulltext = None
-                            _fail.append("semanticscholar:pdf_empty")
+                            _fail.append(_why)
                     else:
                         _fail.append("semanticscholar:no_oa_pdf")
                 except Exception as _ss_e:
@@ -887,12 +913,11 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                 _oa_info = _r_oa.json().get("open_access", {})
                 _oa_url = _oa_info.get("oa_url")
                 if _oa_url:
-                    _fulltext = _extract_pdf_text_ft(_oa_url)
-                    if _fulltext and len(_fulltext) > 500:
+                    _fulltext, _why = _link_text_ft(_oa_url, "openalex")
+                    if _fulltext:
                         _source_used = "openalex_oa"
                     else:
-                        _fulltext = None
-                        _fail.append("openalex:pdf_empty")
+                        _fail.append(_why)
                 else:
                     _fail.append(f"openalex:not_oa(is_oa={_oa_info.get('is_oa')})")
             except Exception as _oa_e:
@@ -913,12 +938,11 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
             _fail.append(_core_why)
     _own_url = str((row.get("url") if hasattr(row, "get") else None) or "")
     if not _fulltext and _CORE_DOWNLOAD_RE.match(_own_url):
-        _fulltext = _extract_pdf_text_ft(_own_url)
-        if _fulltext and len(_fulltext) > 500:
+        _fulltext, _why = _link_text_ft(_own_url, "core")
+        if _fulltext:
             _source_used = "core"
         else:
-            _fulltext = None
-            _fail.append("core:pdf_empty")
+            _fail.append(_why)
     return (_fulltext if _source_used else None), _source_used, _fail
 
 

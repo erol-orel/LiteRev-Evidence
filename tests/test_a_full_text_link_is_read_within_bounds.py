@@ -246,6 +246,49 @@ def test_the_bounds_are_positive_and_the_reader_never_uses_text():
     assert "with _requests.get(" in src, "the response is closed by its context manager"
 
 
+def test_a_host_that_does_not_answer_is_told_from_a_copy_that_does_not_read(monkeypatch):
+    """Every failure of the download was `pdf_empty`, a timeout as much as a landing page:
+    an open-access copy that Unpaywall, Semantic Scholar or OpenAlex KNOWS, lost to a passing
+    outage of its host, set the article aside for a week as one without open access. A
+    timeout, a reset in the middle of the body, a 429 or a 5xx is the host's silence; a 4xx,
+    a landing page, a video or a redirect loop is its answer."""
+    def _raising(exc):
+        def _get(*a, **k):
+            raise exc
+        return _get
+    url = "https://example.org/paper.pdf"
+    for exc in (requests.ConnectTimeout("connect timed out"), requests.ReadTimeout("read timed out"),
+                requests.ConnectionError("connection reset by peer")):
+        monkeypatch.setattr(requests, "get", _raising(exc))
+        assert P._link_text_ft(url, "unpaywall") == (None, "unpaywall:pdf:no_answer")
+
+    def _cut():
+        yield b"%PDF-1.7\n" + b"x" * 1000
+        raise requests.exceptions.ChunkedEncodingError("connection broken: incomplete read")
+    r = _serve(monkeypatch, _FakeResponse(headers={"content-type": "application/pdf"}, chunks=_cut))
+    assert P._link_text_ft(url, "openalex") == (None, "openalex:pdf:no_answer") and r.closed
+    for status in (429, 500, 503):
+        r = _serve(monkeypatch, _FakeResponse(status=status, chunks=_endless()))
+        assert P._link_text_ft(url, "core") == (None, f"core:pdf:http_{status}") and not r.iterated
+    # The host answered: the copy does not read, the article has no open-access text.
+    for status in (403, 404):
+        _serve(monkeypatch, _FakeResponse(status=status, chunks=_endless()))
+        assert P._link_text_ft(url, "semanticscholar") == (None, "semanticscholar:pdf_empty")
+    _serve(monkeypatch, _FakeResponse(headers={"content-type": "text/html"}, chunks=_fixed(_landing_html(), 100)))
+    assert P._link_text_ft(url, "biorxiv") == (None, "biorxiv:pdf_empty")
+    _serve(monkeypatch, _FakeResponse(headers={"content-type": "video/mp4"}, chunks=_endless()))
+    assert P._link_text_ft(url, "unpaywall") == (None, "unpaywall:pdf_empty")
+    monkeypatch.setattr(requests, "get", _raising(requests.TooManyRedirects("exceeded 30 redirects")))
+    assert P._link_text_ft(url, "unpaywall") == (None, "unpaywall:pdf_empty")
+    # The step reads the host's silence as an error, its answer as a missing text.
+    reasons = ["unpaywall:pdf:no_answer", "openalex:pdf:http_503", "semanticscholar:pdf_empty"]
+    assert P.fulltext_unanswered(reasons) == reasons[:2]
+    # An article page still gives its text, with no reason.
+    _serve(monkeypatch, _FakeResponse(headers={"content-type": "text/html"}, chunks=_fixed(_article_html(), 100)))
+    txt, why = P._link_text_ft("https://example.org/article", "openalex")
+    assert txt and "Avian influenza persists" in txt and why is None
+
+
 def test_read_bounded_honours_the_header_and_the_stream():
     assert P._read_bounded(_FakeResponse(headers={"content-length": "11"}, chunks=_fixed(b"x" * 11)), 10) is None
     assert P._read_bounded(_FakeResponse(headers={}, chunks=_fixed(b"x" * 11, 4)), 10) is None
