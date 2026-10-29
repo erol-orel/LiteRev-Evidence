@@ -326,6 +326,10 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
             # « a cohort of 200 patients » : trois lignes pour un devis), là où le profil de
             # preuve en montrait une (audit A5-09). Ce que la coupe à `_TOP_N` laisse est
             # compté (`by_design_total`) et dit dans le prompt (« +N more »).
+            # Les articles SANS devis sont gardés, comme à l'écran : `design_case` les range
+            # dans « Devis non précisé » avec ceux dont le devis ne se reconnaît pas. Les
+            # écarter laissait sous ce libellé les seuls devis non reconnus, et le brief
+            # annonçait un compte que l'écran ne montrait pas.
             _by_design = _rows(conn, f"""
                 WITH b AS (
                     SELECT LOWER({_raw_design_d}) AS raw_design
@@ -333,7 +337,7 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
                 )
                 SELECT {design_case("raw_design")} AS value, COUNT(*) AS n,
                        COUNT(*) OVER () AS n_values
-                FROM b WHERE raw_design <> ''
+                FROM b
                 GROUP BY 1 ORDER BY n DESC, 1 LIMIT :top
             """, scenario_id, thr, top=_TOP_N)
             out["by_design_total"] = int(_by_design[0]["n_values"]) if _by_design else 0

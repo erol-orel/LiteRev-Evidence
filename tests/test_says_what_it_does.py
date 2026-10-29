@@ -178,10 +178,12 @@ def test_a_corpus_that_moves_drops_what_is_free_and_dates_what_was_paid_for():
     assert "mark_corpus_moved" in threshold_path
 
     # The living review invalidates where it creates the links, in the scheduler, so that
-    # a run started by cron invalidates too; the API trigger only launches it.
+    # a run started by cron invalidates too; the API trigger only launches it. It dates the
+    # corpus only when a link it created is inside the gate (audit A3-18).
     import living_review_scheduler
 
-    assert "mark_corpus_moved" in inspect.getsource(living_review_scheduler._corpus_changed)
+    link = inspect.getsource(living_review_scheduler._link_documents)
+    assert "mark_corpus_moved" in link and "in_gate_sql" in link
 
     # And both serving paths of a kept artefact carry the two dates.
     for served in (inspect.getsource(clustering._load_viz_cache),

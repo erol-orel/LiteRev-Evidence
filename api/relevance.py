@@ -37,8 +37,11 @@ from .scenario_store import (
     _get_scenario_threshold,
     _get_user_scenario_or_404,
     has_abstract_sql,
+    in_gate_sql,
     relevance_order_sql,
     relevant_gate_sql,
+    relevant_ids_among,
+    relevant_subset_digest,
     mark_corpus_moved,
     scenario_rerank_threshold_sql,
     scenario_threshold_info,
@@ -605,14 +608,16 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
 
     Ce que dit `report` : `fast` et `fallback` (scores écrits par chaque chemin),
     `newly_scored`, `changed` (scores qui ont bougé), `crossed_threshold` (articles passés
-    d'un côté à l'autre du seuil), `cleared`, `fallback_failed` (articles des lots en
+    d'un côté à l'autre du seuil), `crossed_gate` (articles entrés dans le sous-ensemble
+    pertinent ou sortis : la porte entière, statut, résumé et rerank compris, et la
+    seule chose qui date le corpus), `cleared`, `fallback_failed` (articles des lots en
     échec), `partial` et `partial_reason` (`cooldown`, `failures`, `fast_path` ou
     `query_embedding`),
     `retry_after_s`, `unscored` (articles qui attendent un score pour entrer) et
     `retryable` (ceux qu'un nouveau passage peut scorer)."""
     rep = report if report is not None else {}
     rep.update({"fast": 0, "fallback": 0, "newly_scored": 0, "changed": 0,
-                "crossed_threshold": 0, "cleared": 0, "fallback_failed": 0,
+                "crossed_threshold": 0, "crossed_gate": 0, "cleared": 0, "fallback_failed": 0,
                 "fallback_batches_failed": 0, "fallback_batches": 0, "embedded_back": 0,
                 "query_vector_reused": False,
                 "partial": False, "partial_reason": None,
@@ -666,6 +671,10 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         # cosinus de chaque chunk du scénario était recalculé pour n'en garder que les
         # manquants (audit A3-10).
         _only_missing = " AND a.similarity_score IS NULL" if missing_only else ""
+        # Le côté de la porte de chaque article écrit, après (le RETURNING) et avant
+        # (`was`, la ligne telle que l'instruction l'a trouvée : la requête principale ne
+        # voit pas les écritures de son WITH). Seul un article qui l'a franchie date le
+        # corpus ; un premier score sous le seuil ne le datait pas moins (audit A3-18).
         with engine.begin() as _c:
             fast = _c.execute(text("""
                 WITH upd AS (
@@ -683,18 +692,22 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                         GROUP BY c.document_id
                     ) sub
                     WHERE asn.scenario_id = :sid AND asn.document_id = sub.document_id
-                    RETURNING sub.old AS old, sub.sim AS new
+                    RETURNING asn.document_id AS document_id, sub.old AS old, sub.sim AS new,
+                              """ + in_gate_sql("asn", ":thr") + """ AS inside
                 )
                 SELECT COUNT(*) AS n,
-                       COUNT(*) FILTER (WHERE old IS NULL) AS newly,
-                       COUNT(*) FILTER (WHERE old IS NOT NULL AND abs(old - new) > 1e-6) AS changed,
-                       COUNT(*) FILTER (WHERE (COALESCE(old, 0) >= :thr) <> (new >= :thr)) AS crossed
+                       COUNT(*) FILTER (WHERE upd.old IS NULL) AS newly,
+                       COUNT(*) FILTER (WHERE upd.old IS NOT NULL AND abs(upd.old - upd.new) > 1e-6) AS changed,
+                       COUNT(*) FILTER (WHERE (COALESCE(upd.old, 0) >= :thr) <> (upd.new >= :thr)) AS crossed,
+                       COUNT(*) FILTER (WHERE upd.inside <> """ + in_gate_sql("was", ":thr") + """) AS crossed_gate
                 FROM upd
+                JOIN article_scenarios was ON was.scenario_id = :sid AND was.document_id = upd.document_id
             """), {"q": q_str, "sid": scenario_id, "thr": thr}).mappings().first() or {}
         rep["fast"] = int(fast.get("n") or 0)
         rep["newly_scored"] += int(fast.get("newly") or 0)
         rep["changed"] += int(fast.get("changed") or 0)
         rep["crossed_threshold"] += int(fast.get("crossed") or 0)
+        rep["crossed_gate"] += int(fast.get("crossed_gate") or 0)
     except Exception as _e:
         # Le repli ne dépend pas de pgvector : il passe quand même, et le passage se dit
         # partiel au lieu de rendre 0 pour tout le corpus.
@@ -707,7 +720,9 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     if not missing_only:
         try:
             with engine.begin() as _c:
-                rep["cleared"] = int(_c.execute(text(f"""
+                # Le côté de la porte avant (`was`) et après (RETURNING), comme le passage
+                # rapide : un score effacé ne date le corpus que s'il en sort un article.
+                _clr = _c.execute(text(f"""
                     WITH clr AS (
                         UPDATE article_scenarios asn SET similarity_score = NULL
                         FROM literature_document ld
@@ -718,10 +733,15 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                               SELECT 1 FROM document_chunk c
                               WHERE c.document_id = ld.id AND c.chunk_type = 'title_abstract'
                                 AND c.embedding IS NOT NULL)
-                        RETURNING 1
+                        RETURNING asn.document_id AS document_id, {in_gate_sql('asn')} AS inside
                     )
-                    SELECT COUNT(*) FROM clr
-                """), {"sid": scenario_id}).scalar() or 0)
+                    SELECT COUNT(*) AS n,
+                           COUNT(*) FILTER (WHERE clr.inside <> {in_gate_sql('was')}) AS crossed_gate
+                    FROM clr
+                    JOIN article_scenarios was ON was.scenario_id = :sid AND was.document_id = clr.document_id
+                """), {"sid": scenario_id}).mappings().first() or {}
+                rep["cleared"] = int(_clr.get("n") or 0)
+                rep["crossed_gate"] += int(_clr.get("crossed_gate") or 0)
         except Exception as _e:
             logger.warning(f"Rerank {scenario_id}: anciens scores non effacés ({_e}).")
 
@@ -807,10 +827,15 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                     rep["crossed_threshold"] += 1
             if ups:
                 with engine.begin() as _c:
+                    # Le côté de la porte des articles du lot, relu avant et après leur
+                    # score, dans la même transaction (cf. `in_gate_sql`).
+                    _ids = [u["doc_id"] for u in ups]
+                    _was = relevant_ids_among(_c, scenario_id, _ids)
                     _c.execute(text("""
                         UPDATE article_scenarios SET similarity_score = :score
                         WHERE document_id = :doc_id AND scenario_id = :sid
                     """), ups)
+                    rep["crossed_gate"] += len(_was ^ relevant_ids_among(_c, scenario_id, _ids))
                     rep["embedded_back"] += _write_back_embeddings(_c, backs, bool(_as_vector))
             rep["fallback"] += len(ups)
             rep["fallback_failed"] += len(batch) - len(ups)
@@ -886,10 +911,14 @@ def _close_scoring_report(scenario_id: str, rep: dict) -> None:
     logger.info(f"Rerank {scenario_id}: {rep.get('fast', 0)} via pgvector + {rep.get('fallback', 0)} "
                 f"via OpenAI (fallback) ; {rep.get('changed', 0)} scores modifiés, "
                 f"{rep.get('newly_scored', 0)} nouveaux, {rep.get('cleared', 0)} effacés, "
-                f"{rep.get('crossed_threshold', 0)} ont changé de côté du seuil ; "
+                f"{rep.get('crossed_threshold', 0)} ont changé de côté du seuil, "
+                f"{rep.get('crossed_gate', 0)} de la porte ; "
                 f"{rep.get('fallback_failed', 0)} en échec, {rep.get('unscored')} sans score"
                 + (f" (partiel : {rep.get('partial_reason')})" if rep.get("partial") else "") + ".")
-    if rep.get("newly_scored") or rep.get("changed") or rep.get("cleared"):
+    # Le corpus n'est daté que si un article est entré dans le sous-ensemble pertinent ou
+    # en est sorti. Tout premier score le datait, sous le seuil compris : chaque recherche
+    # rendait périmés les résultats payés, sans qu'un seul article pertinent ait bougé.
+    if rep.get("crossed_gate"):
         try:
             with engine.begin() as _c:
                 mark_corpus_moved(_c, scenario_id)
@@ -1127,8 +1156,8 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
     `progress`, s'il est fourni, reçoit ces compteurs après chaque lot : c'est ce que lit
     l'écran pendant le balayage, qui affichait « Lancement du scoring... » pendant des
     heures sans rien dire."""
-    out: dict[str, Any] = {"scored": 0, "batches_ok": 0, "batches_failed": 0, "candidates": 0,
-                           "skipped_no_key": 0, "skipped_disabled": 0,
+    out: dict[str, Any] = {"scored": 0, "crossed_gate": 0, "batches_ok": 0, "batches_failed": 0,
+                           "candidates": 0, "skipped_no_key": 0, "skipped_disabled": 0,
                            "last_error": None, "stopped": None}
     # Éteint : on ne lit même pas le corpus. `_cohere_rerank` refuserait de toute façon
     # (c'est là qu'est la garantie), mais un balayage qui parcourt 112 182 articles pour
@@ -1199,10 +1228,15 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
                 continue
             consecutive = 0
             with engine.begin() as _c:
+                # Un score de rerank ne déplace la porte que sous un seuil de rerank : le
+                # côté de chaque article du lot, avant et après, le dit (cf. `in_gate_sql`).
+                _ids = [u["doc_id"] for u in ups]
+                _was = relevant_ids_among(_c, scenario_id, _ids)
                 _c.execute(text("""
                     UPDATE article_scenarios SET rerank_score = :s
                     WHERE document_id = :doc_id AND scenario_id = :sid
                 """), ups)
+                out["crossed_gate"] += len(_was ^ relevant_ids_among(_c, scenario_id, _ids))
             out["scored"] += len(ups)
             out["batches_ok"] += 1
             _report()
@@ -1682,10 +1716,11 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
 
 
 def _maps_follow_rerank(scenario_id: str, ce: dict | None) -> None:
-    """Des scores de rerank viennent d'être écrits : ils déplacent la porte quand un seuil
-    de rerank est posé, et l'ordre des cartes plafonnées dans tous les cas. Ce qui avait
-    été calculé sur l'état d'avant est périmé (mark_corpus_moved)."""
-    if not (ce or {}).get("scored"):
+    """Des scores de rerank viennent d'être écrits : quand un seuil de rerank est posé, ils
+    peuvent faire entrer ou sortir des articles, et ce qui avait été calculé sur l'état
+    d'avant est alors périmé (mark_corpus_moved). Seulement alors : un balayage qui ne
+    change aucun article de côté ne date rien, comme le scoring cosinus (audit A3-18)."""
+    if not (ce or {}).get("crossed_gate"):
         return
     try:
         with engine.begin() as _c:
@@ -1950,6 +1985,14 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
     def _run():
         try:
             ids = _boolean_corpus_ids(boolean, filters)        # base LOCALE uniquement
+            # Le sous-ensemble pertinent d'avant, à son empreinte. Illisible, il reste None
+            # et la reconstruction date le corpus, faute de pouvoir dire que rien n'a bougé.
+            _relevant_before: tuple[int, str] | None = None
+            try:
+                with engine.connect() as _c:
+                    _relevant_before = relevant_subset_digest(_c, scenario_id)
+            except Exception as _e_dg:                     # noqa: BLE001 - jamais bloquant
+                logger.warning(f"Rebuild corpus {scenario_id}: sous-ensemble pertinent non relevé ({_e_dg})")
             n_corpus = _set_scenario_corpus(scenario_id, ids)  # fixe l'appartenance
             _n_dup_rows = _dedup_scenario_links(scenario_id)   # un seul lien / article distinct
             # Les liens qu'un relecteur a jugés, ou ajoutés à la main, restent, même hors
@@ -1958,11 +2001,14 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             # leur décision.
             _kept = _kept_link_counts(scenario_id, ids)
             n_corpus = n_corpus - _n_dup_rows + _kept["reviewed"] + _kept.get("added", 0)
-            # L'appartenance vient de changer : les cartes décrivaient l'ancien corpus, et
-            # le scoring qui suit ne voit pas les articles RETIRÉS. Elles restaient servies
-            # jusqu'à 30 jours. (Le scoring périme de nouveau ce qu'il change lui-même.)
+            # L'appartenance a pu changer : un article pertinent RETIRÉ (que le scoring qui
+            # suit ne voit pas) laisse les cartes décrire l'ancien corpus, et elles
+            # restaient servies jusqu'à 30 jours. Le sous-ensemble pertinent est comparé,
+            # et non l'ensemble brut des liens : un lien posé ou retiré hors de la porte ne
+            # date rien (audit A3-18). Le scoring périme de nouveau ce qu'il fait entrer.
             with engine.begin() as _c:
-                mark_corpus_moved(_c, scenario_id)
+                if _relevant_before is None or relevant_subset_digest(_c, scenario_id) != _relevant_before:
+                    mark_corpus_moved(_c, scenario_id)
             # PRISMA : une reconstruction n'interroge AUCUNE source. Elle rejoue la
             # requête booléenne sur la bibliothèque locale, et ses doublons sont les
             # lignes fusionnées par la dédup.
