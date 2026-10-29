@@ -973,10 +973,35 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
         finally:
             with _jobs_lock:
                 _jobs[scenario_id]["running"] = False
+                hooks = _jobs[scenario_id].pop("on_end", None) or []
+                paused = _jobs[scenario_id].get("paused")
             _mark_extraction(scenario_id, "finish")
+            for hook in hooks:
+                try:
+                    hook(paused)
+                except Exception as e:                       # noqa: BLE001 - the run is over
+                    logger.warning(f"extraction {scenario_id}: end hook: {e}")
 
     threading.Thread(target=_run, daemon=True, name=f"extraction-{scenario_id}").start()
     return {"status": "started"}
+
+
+def when_extraction_ends(scenario_id: str, callback) -> bool:
+    """Call `callback(paused)` once the scenario's running extraction ends, from its thread,
+    with the reason it stopped early (`paused`, None when it went to the end). At once, from
+    here, when none is running. Returns True when the call is left for the end of the run.
+
+    The pipeline waits for the extraction a bounded time (`pipeline.EXTRACTION_WAIT_S`),
+    then lets it run in the background: what the run's end means (a finished pipeline, or
+    one whose paid work the daily cost ceiling stopped) is then known only here."""
+    with _jobs_lock:
+        job = _jobs.get(scenario_id)
+        if job and job.get("running"):
+            job.setdefault("on_end", []).append(callback)
+            return True
+        paused = (job or {}).get("paused")
+    callback(paused)
+    return False
 
 
 def reset_given_up(scenario_id: str) -> int:

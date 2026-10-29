@@ -197,9 +197,21 @@ erDiagram
   also caches the default SEIR projection (`seir_projection_json`, stale as soon
   as the variables are regenerated) and the concept map (`concept_graph_json`).
   At startup the API compiles the UMAP/HDBSCAN kernels in the background
-  (`WARM_ON_STARTUP`), relaunches the searches and pipelines a restart
+  (`WARM_ON_STARTUP`), and relaunches the searches and pipelines a restart
   interrupted, in the language they were started in (`pipeline_lang`,
-  `RESUME_ON_STARTUP`), instead of marking them failed.
+  `RESUME_ON_STARTUP`), for NEW scenarios only: never through a full pipeline
+  (`pipeline_done_at`) and created less than `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago.
+  Those of an existing scenario are marked interrupted, leave `/activity`, and are
+  relaunched from the scenario's card.
+- **A day of OpenAI calls costs ten dollars at most.** Every metered call asks
+  `llm_usage.check_allowed` first; once the calls recorded since midnight in Geneva
+  cost `LLM_DAILY_COST_BUDGET_USD` (10) at the prices of `llm_usage.prices()`, every
+  call is refused until the next midnight there. The background worker pauses until
+  then and resumes by itself; a pipeline whose own paid steps were refused (its
+  `llm_usage.CeilingScope`, or a step that reports the ceiling, or the extraction it
+  left running, when it ends: `extraction.when_extraction_ends`) is marked
+  `pipeline_budget_paused_at`, and relaunched once the next day if the scenario was new
+  at that refusal (`schema_boot.budget_resume_sql`).
 - **Every extraction reads all the relevant articles.** Above the threshold or included
   by a reviewer, never the excluded, never a sample. Since a corpus of thousands of
   abstracts does not fit in one prompt, the rule is kept by map then reduce: the

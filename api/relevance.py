@@ -20,6 +20,7 @@ from .core import (
     _is_openai_quota_error,
     _job_is_active,
     _openai_in_cooldown,
+    _pause_after_llm_error,
     _trip_openai_cooldown,
     app,
     engine,
@@ -56,6 +57,7 @@ from .search import (
 )
 from .gesica import _gesica_title, _get_db_gesica_scenario_or_404
 from .study_design import raw_design_sql as _raw_design
+from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
 
 #: Borne de sécurité sous les 8 191 jetons de text-embedding-3-small : 20 000 caractères
@@ -488,10 +490,14 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     except Exception as _e:
         logger.error(f"Rerank inline {scenario_id} fatal: {_e}", exc_info=True)
         rep["error"] = f"{type(_e).__name__}: {_e}"
-        # Rien n'a été scoré : le passage le dit, et le scoring automatique repassera.
+        # Rien n'a été scoré : le passage le dit, et le scoring automatique repassera, pas
+        # avant la fin de la pause qu'un refus pose (jusqu'à minuit à Genève pour le
+        # plafond quotidien de dépense : il réessayait plus tôt, refusé à chaque fois).
         rep["partial"], rep["partial_reason"] = True, "query_embedding"
-        if _is_openai_quota_error(_e):
-            _trip_openai_cooldown()
+        _pause_after_llm_error(_e)
+        if _openai_in_cooldown():
+            import time as _t
+            rep["retry_after_s"] = max(0, int(_OPENAI_QUOTA_COOLDOWN_UNTIL[0] - _t.time()) + 1)
         _close_scoring_report(scenario_id, rep)
         return 0
 
@@ -650,17 +656,31 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             rep["fallback_failed"] += len(batch)
             rep["fallback_batches_failed"] += 1
             stalled += 1
-            # Un seul article au texte impossible faisait échouer son lot entier, donc
-            # quarante-neuf articles sains perdaient leur score à cause de lui, à chaque
-            # passage. L'essai est compté sur CHAQUE article du lot : au bout de
-            # SCORE_MAX_ATTEMPTS lots qui échouent ensemble, ils sortent de la sélection
-            # automatique et l'écran dit lesquels, au lieu d'un « en cours » perpétuel.
-            # (Une panne générale, elle, est déjà bornée par _FALLBACK_MAX_STALLED.)
-            if not _is_openai_quota_error(_e):
+            if is_transient_llm_error(_e):
+                # Un appel refusé ici (le plafond quotidien de dépense, l'interrupteur),
+                # refusé par le fournisseur (quota, configuration) ou resté sans réponse ne
+                # dit rien des articles du lot : aucun essai ne leur est compté. Le plafond
+                # refuse CHAQUE appel jusqu'à minuit à Genève : chaque lot suivant était
+                # refusé de même et comptait un essai à ses cent articles, si bien qu'au
+                # bout de SCORE_MAX_ATTEMPTS soirées ils sortaient de la sélection
+                # automatique sans score. La pause posée ici (jusqu'à minuit pour le
+                # plafond) arrête le passage au premier refus, PARTIEL, et le scoring
+                # automatique est réarmé pour la fin de la pause.
+                _pause_after_llm_error(_e)
+                if _openai_in_cooldown():
+                    import time as _t
+                    rep["partial"], rep["partial_reason"] = True, "cooldown"
+                    rep["retry_after_s"] = max(0, int(_OPENAI_QUOTA_COOLDOWN_UNTIL[0] - _t.time()) + 1)
+                    break
+            else:
+                # Un seul article au texte impossible faisait échouer son lot entier, donc
+                # quarante-neuf articles sains perdaient leur score à cause de lui, à chaque
+                # passage. L'essai est compté sur CHAQUE article du lot : au bout de
+                # SCORE_MAX_ATTEMPTS lots qui échouent ensemble, ils sortent de la sélection
+                # automatique et l'écran dit lesquels, au lieu d'un « en cours » perpétuel.
+                # (Une panne générale, elle, est déjà bornée par _FALLBACK_MAX_STALLED.)
                 _note_score_attempts(scenario_id, [r["id"] for r in batch],
                                      f"{type(_e).__name__}: {str(_e)[:120]}")
-            if _is_openai_quota_error(_e):
-                _trip_openai_cooldown()
         if stalled >= _FALLBACK_MAX_STALLED:
             rep["partial"], rep["partial_reason"] = True, "failures"
             break

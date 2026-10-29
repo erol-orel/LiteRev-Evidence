@@ -9,6 +9,7 @@ import type {
   ModelEvidence, SubsetCondition, VariableGap, VoiRegister, VoiVariable,
 } from "../lib/api";
 import { share } from "../lib/extraction";
+import { pauseReasonText } from "../lib/llmPause";
 import { SelectionBar } from "./SelectionBar";
 import { CrosstabPanel } from "./CrosstabPanel";
 import { ExportButton } from "./ExportButton";
@@ -91,7 +92,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
     try {
       const out = await runExtractionForNewVariables(scenarioId);
       setAskNote(out.status === "running" ? T("gapRunning")
-        : out.status === "paused" ? (out.reason || T("gapPaused"))
+        : out.status === "paused" ? (out.reason ? pauseReasonText(out.reason, t) : T("gapPaused"))
         : out.status === "no_llm" ? T("gapNoLlm") : T("gapStarted"));
     } catch (e) {
       setAskNote((e as Error).message);

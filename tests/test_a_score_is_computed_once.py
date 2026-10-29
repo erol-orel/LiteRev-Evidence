@@ -74,10 +74,17 @@ def test_an_omitted_article_is_counted_as_a_failed_try():
 
 def test_a_quota_pause_is_not_blamed_on_the_articles():
     """Une pause de quota n'est pas la faute de l'article : la compter contre lui le
-    ferait abandonner après trois pauses, alors qu'il n'a jamais été essayé."""
+    ferait abandonner après trois pauses, alors qu'il n'a jamais été essayé. Ni aucun échec
+    qui ne dit rien de l'article (`is_transient_llm_error`) : un appel refusé ici, par le
+    plafond quotidien de dépense ou l'interrupteur, une panne, un refus de configuration.
+    Le comportement est épinglé dans tests/test_scoring_leaves_no_article_behind.py."""
     import inspect
+    import llm_usage
     src = inspect.getsource(R._run_semantic_rerank_inline)
-    assert "if not _is_openai_quota_error(_e):" in src
+    guard = src.index("if is_transient_llm_error(_e):")
+    charge = src.index('_note_score_attempts(scenario_id, [r["id"] for r in batch]')
+    assert guard < src.index("else:", guard) < charge, "the attempt is charged only outside the guard"
+    assert llm_usage.is_transient_llm_error(RuntimeError("Error code: 429 - insufficient_quota"))
 
 
 def test_the_status_says_what_could_not_be_scored():

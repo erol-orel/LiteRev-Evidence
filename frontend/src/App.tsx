@@ -1591,7 +1591,10 @@ function ScenariosView({
             {folderError && <p className="text-[11px] text-rose-300">{folderError}</p>}
           </div>
         )}
-        {isUser && pipelineStatuses[scenario.id] && pipelineStatuses[scenario.id].overall_status !== 'done' && (
+        {/* Un pipeline interrompu par un redémarrage et non relancé n'est ni en cours ni en
+            erreur : il a sa propre note, plus bas, sans roue qui tourne. */}
+        {isUser && pipelineStatuses[scenario.id] && pipelineStatuses[scenario.id].overall_status !== 'done'
+          && !pipelineStatuses[scenario.id].interrupted && (
           <div className="mt-2 flex items-center gap-2 pl-12">
             <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
             <span className="text-xs text-brand-300">
@@ -1609,6 +1612,32 @@ function ScenariosView({
             le PICO et les métadonnées attendent qu'on le choisisse, et la carte le dit. */}
         {isUser && pipelineStatuses[scenario.id]?.overall_status === 'done' && pipelineStatuses[scenario.id]?.waiting_threshold && (
           <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineWaitingThreshold")}</div>
+        )}
+
+        {/* Le plafond quotidien de dépense OpenAI a refusé des étapes payantes : le pipeline
+            d'un scénario neuf reprend seul le lendemain, celui d'un scénario existant attend
+            qu'on le relance. Lu dans le statut suivi pendant cette session, sinon dans la liste. */}
+        {isUser && (() => {
+          const live = pipelineStatuses[scenario.id];
+          const resume = live
+            ? (live.overall_status === 'done' ? live.waiting_budget : null)
+            : ((scenario as any).pipeline_budget_paused_at ? ((scenario as any).pipeline_budget_resume ?? 'manual') : null);
+          return resume ? (
+            <div className="mt-2 pl-12 text-[11px] text-amber-300/90">
+              {t(resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual")}
+            </div>
+          ) : null;
+        })()}
+
+        {/* Coupé par un redémarrage du serveur et non relancé (scénario existant : seuls les
+            scénarios neufs le sont) : la carte le dit, et « Tout recalculer » le relance. Lu
+            dans le statut suivi pendant cette session (une page restée ouverte pendant le
+            déploiement suivait ce pipeline, et le serveur lui répond `interrupted`), sinon
+            dans la liste. */}
+        {isUser && (pipelineStatuses[scenario.id]
+          ? pipelineStatuses[scenario.id].interrupted === true
+          : (scenario as any).pipeline_interrupted) && (
+          <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineInterrupted")}</div>
         )}
 
         {/* Recherche en cours (populate lancé depuis la page Recherche, pas un pipeline) :

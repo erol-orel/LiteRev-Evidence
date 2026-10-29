@@ -34,15 +34,20 @@ class _Resp:
         self.data = data
 
 
-def _fake_openai(calls, fail_on=(), always_fail=False, quota=False):
+def _fake_openai(calls, fail_on=(), always_fail=False, quota=False, error=None, query_error=None):
     """Query embedding = (1, 0); every article = (0.6, 0.8), so every score is 0.6.
-    `fail_on`: the numbers (1-based) of the article batches that raise."""
+    `fail_on`: the numbers (1-based) of the article batches that raise; `error`, what they
+    raise; `query_error`, what the query embedding raises."""
     class _Embeddings:
         def create(self, model=None, input=None, **kw):
             if isinstance(input, str):
+                if query_error is not None:
+                    raise query_error
                 return _Resp([_D([1.0, 0.0], 0)])
             calls.append(list(input))
             if always_fail or len(calls) in fail_on:
+                if error is not None:
+                    raise error
                 raise RuntimeError("insufficient_quota" if quota else "upstream hiccup")
             return _Resp([_D([0.6, 0.8], i) for i in range(len(input))])
 
@@ -204,6 +209,79 @@ def test_a_quota_error_trips_the_cooldown_and_the_rest_waits_for_it(corpus, monk
     rep: dict = {}
     R._run_semantic_rerank_inline(SID, "avian influenza", report=rep)
     assert len(calls) == 1 and rep["partial_reason"] == "cooldown"
+
+
+def _charged(conn) -> dict:
+    """{document_id: score_attempts} of the articles charged an attempt."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT document_id, score_attempts FROM article_scenarios WHERE scenario_id = %s"
+                    " AND (COALESCE(score_attempts, 0) > 0 OR score_failed_reason IS NOT NULL)", (SID,))
+        return dict(cur.fetchall())
+
+
+def _ceiling_refusal():
+    import llm_usage
+    return llm_usage.LLMCostCeilingReached(llm_usage.cost_ceiling_message(10.02, 10.0),
+                                           resumes_at=llm_usage.budget_resets_at().timestamp(),
+                                           spent=10.02, ceiling=10.0)
+
+
+def test_a_refusal_by_the_daily_ceiling_charges_no_article_and_ends_the_pass(corpus, monkeypatch):
+    """The ten-dollar ceiling refuses every call until midnight in Geneva. A refused batch says
+    nothing about its articles, yet each of them was charged an attempt, and so was every next
+    batch, refused the same way, up to _FALLBACK_MAX_STALLED: after SCORE_MAX_ATTEMPTS such
+    evenings, three hundred articles a pass left the automatic selection with no score. The
+    pass now stops at the first refusal, partial, charges nobody, and re-arms after midnight."""
+    import llm_usage
+    make, scheduled = corpus
+    conn = make(40)
+    calls: list = []
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        _fake_openai(calls, fail_on=(2, 3, 4), error=_ceiling_refusal()))
+    monkeypatch.setattr(R, "_FALLBACK_BATCH", 10)
+    rep: dict = {}
+    R._run_semantic_rerank_inline(SID, "avian influenza", report=rep)
+    assert len(calls) == 2, "the next batches were asked, refused the same way"
+    assert rep["fallback"] == 10 and rep["fallback_failed"] == 10
+    assert rep["partial"] is True and rep["partial_reason"] == "cooldown"
+    assert _charged(conn) == {}, "a refused call was charged to the articles"
+    assert llm_usage.COST_CEILING_MARKER in (main.core._openai_pause_reason() or ""), "the pause says why"
+    until_midnight = max(main.core.OPENAI_SHORT_COOLDOWN_S,
+                         llm_usage.budget_resets_at().timestamp() - time.time())
+    assert abs(rep["retry_after_s"] - until_midnight) <= 5, "the retry waits for midnight in Geneva"
+    assert scheduled and scheduled[-1][1] >= rep["retry_after_s"]
+    assert rep["unscored"] == 30 and rep["retryable"] == 30
+
+
+def test_a_refused_query_embedding_waits_for_midnight_too(corpus, monkeypatch):
+    """Refused at the query, the pass scored nothing and said so; it was re-armed after its
+    usual interval, refused again each time, and stopped re-arming before midnight."""
+    import llm_usage
+    make, scheduled = corpus
+    conn = make(5)
+    calls: list = []
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _fake_openai(calls, query_error=_ceiling_refusal()))
+    rep: dict = {}
+    assert R._run_semantic_rerank_inline(SID, "avian influenza", report=rep) == 0
+    assert calls == [] and rep["partial_reason"] == "query_embedding"
+    assert rep["retry_after_s"] >= main.core.OPENAI_SHORT_COOLDOWN_S
+    assert scheduled and scheduled[-1][1] >= rep["retry_after_s"]
+    assert _charged(conn) == {}
+
+
+def test_a_batch_that_fails_for_its_own_reason_is_still_charged(corpus, monkeypatch):
+    """What is not an outage (here, an error the provider gave about the batch) still costs
+    each article of the batch an attempt: one article whose text cannot be embedded must not
+    keep its batch failing for ever."""
+    import llm_usage
+    make, _ = corpus
+    conn = make(25)
+    calls: list = []
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _fake_openai(calls, fail_on=(2,)))
+    monkeypatch.setattr(R, "_FALLBACK_BATCH", 10)
+    R._run_semantic_rerank_inline(SID, "avian influenza", report={})
+    assert _charged(conn) == {i: 1 for i in range(11, 21)}
+    assert main.core._openai_pause_reason() is None, "and it pauses nothing"
 
 
 def test_the_job_status_reports_unscored_and_failures():

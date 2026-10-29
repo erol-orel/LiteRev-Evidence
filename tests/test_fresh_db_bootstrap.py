@@ -56,6 +56,13 @@ EXPECTED_TABLES = {"llm_usage", "document_search"}
 REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_attempts",
                             "concepts_attempts"}
 
+# The columns a restart reads to tell a new scenario from an existing one (`pipeline_done_at`,
+# created with its one-time backfill by api/scenarios.py `_ensure_pipeline_done_at`), the
+# mark of a pipeline the daily cost ceiling stopped (`pipeline_budget_paused_at`) and that of
+# a search a restart cut and did not relaunch (`populate_interrupted_at`).
+REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "pipeline_restarts",
+                             "created_at", "populate_interrupted_at"}
+
 
 def _admin_url():
     """A libpq URL for creating/dropping throwaway databases, or None to skip."""
@@ -163,6 +170,9 @@ with main.engine.begin() as c:
     out["_doc_columns"] = sorted(r[0] for r in c.execute(text(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_schema='public' AND table_name='literature_document'")))
+    out["_scenario_columns"] = sorted(r[0] for r in c.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema='public' AND table_name='user_scenarios'")))
 print("RESULT " + json.dumps(out))
 """
     env = {**os.environ,
@@ -191,6 +201,11 @@ print("RESULT " + json.dumps(out))
     columns = set(got.pop("_doc_columns"))
     lacking = REQUIRED_ATTEMPT_COLUMNS - columns
     assert not lacking, f"a fresh database is missing attempt counters: {sorted(lacking)}"
+
+    # What a restart and the daily cost ceiling read: the list of scenarios selects them, so a
+    # missing one would fail the whole list.
+    lacking = REQUIRED_SCENARIO_COLUMNS - set(got.pop("_scenario_columns"))
+    assert not lacking, f"a fresh database is missing scenario columns: {sorted(lacking)}"
 
     unrecorded = EXPECTED_TABLES - tables
     assert not unrecorded, (

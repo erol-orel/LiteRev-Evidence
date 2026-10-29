@@ -22,14 +22,23 @@ named model accepts (`shape_chat_kwargs`, because the gpt-5 generation refuses t
 `max_tokens` and the `temperature` that the gpt-4 generation required). A chat request is
 therefore rewritten on its way out; an embedding request is not.
 
-Three controls, all off by default so that installing this changes no behaviour:
+Four controls. The first three are off by default; the fourth, the cost ceiling, is ON,
+because the owner decided on 29 October 2026, after a day that cost five times the weekly
+average, that a day of OpenAI calls must never cost more than ten dollars:
 
   OPENAI_ENABLED=0             refuse every call, immediately, without a request.
   LLM_DAILY_TOKEN_BUDGET=N     refuse once N tokens have been recorded since midnight
                                UTC (0 = no budget, the default).
   LLM_USAGE_LOGGING=0          stop recording (the accounting itself, not the calls).
+  LLM_DAILY_COST_BUDGET_USD=X  refuse once the calls recorded since midnight in Geneva
+                               (Europe/Zurich, LLM_BUDGET_TIMEZONE) have cost X dollars at
+                               the prices of `DEFAULT_PRICES_USD_PER_MTOK` (overridable with
+                               LLM_PRICES_JSON). 10 by default, 0 for no ceiling, and a
+                               value that cannot be read means the default, never no
+                               ceiling. Calls resume by themselves at the next midnight.
 
-A refusal raises `LLMCallBlocked`. Call sites already wrap their LLM calls in
+A refusal raises `LLMCallBlocked` (`LLMCostCeilingReached` for the ceiling, which says
+when calls resume). Call sites already wrap their LLM calls in
 `try/except Exception`, so a blocked call degrades to "this feature is unavailable"
 rather than a 500 - the same shape as an API outage, which is what a spend freeze is.
 
@@ -44,12 +53,14 @@ streamed answers were the one spender the daily budget could not see.
 """
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 
 logger = logging.getLogger("llm-usage")
 
@@ -335,6 +346,21 @@ class LLMCallBlocked(RuntimeError):
     """An OpenAI call was refused locally - by the master switch or the daily budget."""
 
 
+class LLMCostCeilingReached(LLMCallBlocked):
+    """Refused by the daily cost ceiling. An `LLMCallBlocked` like the others, so everything
+    that reads those (the watches of the batch jobs, `is_transient_llm_error`, the pause of
+    the application) keeps working, with facts more: `resumes_at`, the epoch second of the
+    midnight that ends the budget's day whose spend was measured, when calls are allowed
+    again, and the figures of the refusal (`spent`, `ceiling`)."""
+
+    def __init__(self, message: str, resumes_at: float | None = None,
+                 spent: float | None = None, ceiling: float | None = None):
+        super().__init__(message)
+        self.resumes_at = resumes_at
+        self.spent = spent
+        self.ceiling = ceiling
+
+
 class LLMTruncated(RuntimeError):
     """The model filled its token ceiling and the answer stops mid-sentence.
 
@@ -434,7 +460,11 @@ class ProviderWatch:
     The job stops (`stopped()` true, `reason` says why) at the first refused call, since every
     next one would be refused the same way, after `limit` transient failures in a row, or while
     `cooldown()` is true (the circuit breaker, which lives with the application). A probe that
-    returns a string gives the reason; a bare True reads as the quota breaker."""
+    returns a string gives the reason; a bare True reads as the quota breaker.
+
+    A watch belongs to the work of the thread that creates it (`CeilingScope`): stopped by the
+    daily cost ceiling, or by the pause the application sets after it, it tells that scope,
+    whichever worker thread saw it first."""
 
     def __init__(self, limit: int = TRANSIENT_STREAK_LIMIT, cooldown=None):
         self.limit = max(1, int(limit))
@@ -443,6 +473,12 @@ class ProviderWatch:
         self._streak = 0
         self._cooldown = cooldown
         self._lock = threading.Lock()
+        self._scope = current_ceiling_scope()
+
+    def _tell_scope(self) -> None:
+        """Called with the lock held, after `reason` was set."""
+        if self._scope is not None and is_cost_ceiling_reason(self.reason):
+            self._scope.note(self.reason)
 
     def preflight(self, purpose: str = "") -> bool:
         """True (and `reason` set) when no call can be made right now: the master switch is
@@ -453,6 +489,7 @@ class ProviderWatch:
         except LLMCallBlocked as exc:
             with self._lock:
                 self.reason = f"calls refused: {str(exc)[:200]}"
+                self._tell_scope()
         return self.stopped()
 
     def success(self) -> None:
@@ -465,6 +502,7 @@ class ProviderWatch:
             self._streak += 1
             if self.reason is None and isinstance(exc, LLMCallBlocked):
                 self.reason = f"calls refused: {str(exc)[:200]}"
+                self._tell_scope()
             elif self.reason is None and is_configuration_llm_error(exc):
                 # The key, its rights or the model name: the next call is refused the same
                 # way, so the job stops here rather than after `limit` identical refusals.
@@ -479,6 +517,7 @@ class ProviderWatch:
                     paused = self._cooldown()
                     if paused:
                         self.reason = paused if isinstance(paused, str) else "the quota circuit breaker is open"
+                        self._tell_scope()
                 except Exception:                      # a broken probe must not stop a job
                     pass
             return self.reason is not None
@@ -506,6 +545,376 @@ def daily_token_budget() -> int:
         return max(0, int(os.getenv("LLM_DAILY_TOKEN_BUDGET", "0")))
     except (TypeError, ValueError):
         return 0
+
+
+# ── The daily cost ceiling ───────────────────────────────────────────────────
+# The token budget above counts tokens, and a token of gpt-4.1 output costs forty times a
+# token of gpt-5.6-luna input: a ceiling in tokens is a ceiling on nothing anyone pays.
+# This one is in dollars, at list prices, over the Geneva day, because that is the budget
+# the owner set: ten dollars a day, after which every call waits for the next midnight.
+
+#: US dollars per million tokens, (input, output), at OpenAI's list prices. One table, read
+#: by the ceiling and by GET /llm-usage. The cached-input discount is not applied (the
+#: table records no cached tokens), so a figure here can only overestimate a day.
+DEFAULT_PRICES_USD_PER_MTOK: dict[str, tuple[float, float]] = {
+    "gpt-5.6-luna": (0.20, 1.20),
+    "text-embedding-3-small": (0.02, 0.0),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "gpt-4o-mini": (0.15, 0.60),
+}
+
+#: The owner's decision of 29 October 2026.
+DEFAULT_DAILY_COST_BUDGET_USD = 10.0
+#: Geneva's zone: the day the budget counts starts at midnight there, not at midnight UTC.
+DEFAULT_BUDGET_TIMEZONE = "Europe/Zurich"
+
+#: The words every refusal by the ceiling starts with. The interface recognises the
+#: ceiling's reason by them and says it in its own language (frontend/src/lib/llmPause.ts),
+#: so they do not change without that file.
+COST_CEILING_MARKER = "daily OpenAI budget reached"
+
+_warned: set[str] = set()
+_warned_lock = threading.Lock()
+
+
+def _warn_once(key: str, message: str) -> None:
+    """One warning per process for a given configuration problem, not one per call."""
+    with _warned_lock:
+        if key in _warned:
+            return
+        _warned.add(key)
+    logger.warning(message)
+
+
+def daily_cost_budget_usd() -> float:
+    """Dollars allowed per budget day: 10 by default, 0 for no ceiling.
+
+    A value that cannot be read (a typo, a negative or infinite number) means the DEFAULT,
+    never no ceiling: the token budget reads a typo as "no budget", which is the right
+    failure for a setting that is off by default and the wrong one for a ceiling that
+    exists to stop a bill."""
+    raw = os.getenv("LLM_DAILY_COST_BUDGET_USD")
+    if raw is None or not raw.strip():
+        return DEFAULT_DAILY_COST_BUDGET_USD
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value < 0:
+        _warn_once(f"budget:{raw}", f"LLM_DAILY_COST_BUDGET_USD={raw!r} is not a number of dollars "
+                   f"(0 or more); using the default ceiling of ${DEFAULT_DAILY_COST_BUDGET_USD:.2f}")
+        return DEFAULT_DAILY_COST_BUDGET_USD
+    return value
+
+
+_PRICES_CACHE: dict = {"raw": None, "table": None}
+
+
+def _price_overrides(raw: str) -> dict[str, tuple[float, float]]:
+    """LLM_PRICES_JSON: a JSON object {model: [input, output]} in dollars per million
+    tokens. An entry that cannot be read is skipped with a warning (the default price, or
+    the unpriced one, applies to that model); the rest are kept."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        _warn_once(f"prices:{raw}", "LLM_PRICES_JSON is not JSON; using the default prices")
+        return {}
+    if not isinstance(data, dict):
+        _warn_once(f"prices:{raw}", "LLM_PRICES_JSON is not a JSON object {model: [input, output]}; "
+                   "using the default prices")
+        return {}
+    out: dict[str, tuple[float, float]] = {}
+    for model, pair in data.items():
+        try:
+            if isinstance(pair, (str, bytes)) or len(pair) != 2:
+                raise ValueError
+            p_in, p_out = float(pair[0]), float(pair[1])
+            if not (math.isfinite(p_in) and math.isfinite(p_out)) or p_in < 0 or p_out < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            _warn_once(f"price:{model}:{pair!r}", f"LLM_PRICES_JSON: the price of {model!r} must be "
+                       f"[input, output] in dollars per million tokens, not {pair!r}; ignored")
+            continue
+        out[str(model).strip().lower()] = (p_in, p_out)
+    return out
+
+
+def prices() -> dict[str, tuple[float, float]]:
+    """The price table in force: the defaults, with LLM_PRICES_JSON over them. Read again
+    only when the setting changes."""
+    raw = os.getenv("LLM_PRICES_JSON") or ""
+    if _PRICES_CACHE["table"] is None or _PRICES_CACHE["raw"] != raw:
+        table = dict(DEFAULT_PRICES_USD_PER_MTOK)
+        if raw.strip():
+            table.update(_price_overrides(raw))
+        _PRICES_CACHE.update(raw=raw, table=table)
+    return dict(_PRICES_CACHE["table"])
+
+
+def _is_embedding_model(name: str) -> bool:
+    return "embedding" in name
+
+
+def unpriced_price(table: dict[str, tuple[float, float]] | None = None) -> tuple[float, float]:
+    """What a model absent from the table is charged: the most expensive chat input and
+    output prices of the table. An unpriced model must never spend freely, and a new
+    model is more often dearer than the cheapest one."""
+    table = table if table is not None else prices()
+    chat = [p for m, p in table.items() if not _is_embedding_model(m)] or list(table.values())
+    if not chat:
+        return DEFAULT_PRICES_USD_PER_MTOK["gpt-4.1"]
+    return max(p[0] for p in chat), max(p[1] for p in chat)
+
+
+#: A dated snapshot of a model in the table (`gpt-4.1-mini-2025-04-14`, `gpt-4-0613`) is
+#: priced as that model. Nothing looser: `gpt-5.6-luna-pro` is not `gpt-5.6-luna`.
+_RE_SNAPSHOT = re.compile(r"^(?P<base>.+?)-(?:\d{4}-\d{2}-\d{2}|\d{4})$")
+
+
+def price_of(model: str) -> tuple[float, float]:
+    """(input, output) in dollars per million tokens for one model name, as the table
+    records it: exact, then without a provider prefix, then a dated snapshot of a model in
+    the table; anything else at `unpriced_price`, with one warning per model."""
+    table = prices()
+    name = (model or "").strip().lower()
+    if name in table:
+        return table[name]
+    family = _model_family(name)
+    if family in table:
+        return table[family]
+    snap = _RE_SNAPSHOT.match(family)
+    if snap and snap.group("base") in table:
+        return table[snap.group("base")]
+    fallback = unpriced_price(table)
+    _warn_once(f"unpriced:{name}", f"no price for the model {model!r}: it is charged at the most "
+               f"expensive chat price of the table (${fallback[0]:.2f} / ${fallback[1]:.2f} per "
+               "million tokens) until LLM_PRICES_JSON names it")
+    return fallback
+
+
+def cost_usd(model: str, prompt_tokens: int, completion_tokens: int,
+             total_tokens: int | None = None) -> float:
+    """What these tokens cost, in dollars. Tokens a usage reports beyond its prompt and its
+    completion (a total with no breakdown) are charged at the output price: the dearer
+    reading of an answer that did not say."""
+    p_in, p_out = price_of(model)
+    prompt, completion = max(0, int(prompt_tokens or 0)), max(0, int(completion_tokens or 0))
+    extra = max(0, int(total_tokens or 0) - prompt - completion) if total_tokens is not None else 0
+    return (prompt * p_in + (completion + extra) * p_out) / 1_000_000
+
+
+def cost_of_rows(rows) -> float:
+    """The cost of usage rows: mappings or tuples of (model, prompt_tokens,
+    completion_tokens[, total_tokens]), one per call or one per model."""
+    total = 0.0
+    for r in rows:
+        if isinstance(r, dict) or hasattr(r, "keys"):
+            total += cost_usd(r["model"], r.get("prompt_tokens") or 0, r.get("completion_tokens") or 0,
+                              r.get("total_tokens"))
+        else:
+            total += cost_usd(r[0], r[1] or 0, r[2] or 0, r[3] if len(r) > 3 else None)
+    return total
+
+
+def budget_timezone_name() -> str:
+    return (os.getenv("LLM_BUDGET_TIMEZONE") or "").strip() or DEFAULT_BUDGET_TIMEZONE
+
+
+def budget_timezone():
+    """The zone whose midnight starts the budget's day: Geneva's, unless LLM_BUDGET_TIMEZONE
+    names another. A name the zone database does not know falls back to Geneva's."""
+    from zoneinfo import ZoneInfo
+    name = budget_timezone_name()
+    try:
+        return ZoneInfo(name)
+    except Exception:                                    # noqa: BLE001 - a bad name, or no tz database
+        _warn_once(f"tz:{name}", f"LLM_BUDGET_TIMEZONE={name!r} is not a known time zone; "
+                   f"using {DEFAULT_BUDGET_TIMEZONE}")
+        try:
+            return ZoneInfo(DEFAULT_BUDGET_TIMEZONE)
+        except Exception:                                # noqa: BLE001 - no tz database at all
+            return timezone.utc
+
+
+def _aware(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+
+
+def budget_day(now: datetime | None = None) -> date:
+    """The budget's day of `now` (a naive `now` is UTC): the date in Geneva. A call at
+    23:30 UTC on a winter evening is already tomorrow there."""
+    return _aware(now).astimezone(budget_timezone()).date()
+
+
+def budget_day_start(now: datetime | None = None) -> datetime:
+    """The midnight that opened the budget's day of `now`, aware, in the budget's zone."""
+    return datetime.combine(budget_day(now), dtime(0), tzinfo=budget_timezone())
+
+
+def budget_resets_at(now: datetime | None = None) -> datetime:
+    """The next midnight in the budget's zone, aware: when refused calls resume."""
+    return datetime.combine(budget_day(now) + timedelta(days=1), dtime(0), tzinfo=budget_timezone())
+
+
+def _resume_place() -> str:
+    name = budget_timezone_name()
+    return "Geneva" if name == DEFAULT_BUDGET_TIMEZONE else name
+
+
+def cost_ceiling_message(spent: float, ceiling: float) -> str:
+    """The refusal, in the words the owner asked for. It is what a paused job reports."""
+    return (f"{COST_CEILING_MARKER} (${spent:.2f} of ${ceiling:.2f} today); "
+            f"calls resume at midnight {_resume_place()} time")
+
+
+#: Cached cost of today's calls, like `_spend_cache` for the tokens: one query a minute,
+#: refreshed from the table so several processes converge, and raised in process after
+#: every call so a burst does not run a minute ahead of it. `unrecorded` is what this
+#: process spent without a row (logging off, no table, a failed insert): the table will
+#: never show it, so it is added to the table's figure instead of being lost at the next
+#: refresh.
+_cost_lock = threading.Lock()
+_cost_cache = {"day": None, "usd": 0.0, "checked_at": 0.0, "unrecorded": 0.0}
+
+#: The budget day of the last refusal by the ceiling, so the log says it once a day. Which
+#: WORK a refusal stopped is not a fact of the process: see `CeilingScope`.
+_ceiling_refusals = {"day": None}
+
+
+def _add_cost(usd: float, recorded: bool) -> None:
+    day = budget_day().isoformat()
+    with _cost_lock:
+        if _cost_cache["day"] != day:
+            # A new day, or the first call of the process: the table is read at the next
+            # check (checked_at 0), and what was not recorded starts again from zero.
+            _cost_cache.update(day=day, usd=0.0, unrecorded=0.0, checked_at=0.0)
+        _cost_cache["usd" if recorded else "unrecorded"] += max(0.0, float(usd))
+
+
+def spend_today_usd(force: bool = False) -> float:
+    """What the calls recorded since the start of the budget's day cost, in dollars: the
+    table summed by model and priced by `price_of`, cached for `_SPEND_TTL_SECONDS`.
+
+    A table that cannot be read is not zero spend: the last known figure stands, as for
+    the tokens, so a broken accounting can never lift the ceiling."""
+    day = budget_day().isoformat()
+    with _cost_lock:
+        if (not force and _cost_cache["day"] == day
+                and (time.time() - _cost_cache["checked_at"]) < _SPEND_TTL_SECONDS):
+            return float(_cost_cache["usd"] + _cost_cache["unrecorded"])
+    usd = 0.0
+    if _engine is not None:
+        try:
+            from sqlalchemy import text
+            since = budget_day_start().astimezone(timezone.utc)
+            with _engine.connect() as c:
+                rows = c.execute(text(
+                    "SELECT model, COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),"
+                    " COALESCE(SUM(total_tokens), 0) FROM llm_usage WHERE ts >= :since GROUP BY model"),
+                    {"since": since}).all()
+            usd = cost_of_rows([tuple(r) for r in rows])
+        except Exception as e:
+            logger.debug(f"llm_usage spend_today_usd failed: {e}")
+            with _cost_lock:
+                if _cost_cache["day"] == day:
+                    return float(_cost_cache["usd"] + _cost_cache["unrecorded"])
+                return 0.0
+    with _cost_lock:
+        if _cost_cache["day"] != day:
+            _cost_cache["unrecorded"] = 0.0
+        _cost_cache.update(day=day, usd=usd, checked_at=time.time())
+        return float(usd + _cost_cache["unrecorded"])
+
+
+def _note_ceiling_refusal(refusal: "LLMCostCeilingReached") -> None:
+    """Say once a day in the log that the ceiling refuses calls, with its figures."""
+    day = budget_day().isoformat()
+    with _cost_lock:
+        first = _ceiling_refusals["day"] != day
+        _ceiling_refusals["day"] = day
+    if first:
+        logger.warning(f"{refusal}: every OpenAI call is refused until then (LLM_DAILY_COST_BUDGET_USD).")
+
+
+# ── Whose work the ceiling stopped ───────────────────────────────────────────
+# The ceiling is common to the process: once it is reached, every call is refused, whoever
+# makes it. A pipeline must still know whether ITS paid steps were refused, and not merely
+# whether something was refused while it ran: the background worker, the assistant or another
+# scenario's pipeline can be refused a second after this run's last paid call went through,
+# and that run has finished, not stopped. A scope is that unit of work. It is opened in the
+# thread that runs it (`ceiling_scope`), and it hears a refusal by the ceiling:
+#   - of a call checked in that thread (`check_allowed`);
+#   - of a call made by a metered client created in that thread, from whichever thread the
+#     call is made: the batch passes create their client, then hand it to a pool of workers;
+#   - of a `ProviderWatch` created in that thread, stopped by the ceiling, or by the pause the
+#     application sets after a refusal by the ceiling (its reason carries COST_CEILING_MARKER).
+# Nothing else: a refusal of someone else's call is not this work's.
+
+class CeilingScope:
+    """The refusals by the daily cost ceiling of one unit of work. `refused_at` is the epoch
+    second of the first one, `reason` its words; both None while none happened."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.refused_at: float | None = None
+        self.reason: str | None = None
+
+    def note(self, reason: object) -> None:
+        with self._lock:
+            if self.refused_at is None:
+                self.refused_at = time.time()
+                self.reason = str(reason)[:300]
+
+
+_scope_local = threading.local()
+
+
+def current_ceiling_scope() -> CeilingScope | None:
+    """The scope open in this thread, or None."""
+    return getattr(_scope_local, "scope", None)
+
+
+def enter_ceiling_scope() -> tuple[CeilingScope, CeilingScope | None]:
+    """Open a scope in this thread. Returns (the scope, the one it hides), the second to
+    hand back to `leave_ceiling_scope`."""
+    previous = current_ceiling_scope()
+    scope = CeilingScope()
+    _scope_local.scope = scope
+    return scope, previous
+
+
+def leave_ceiling_scope(previous: CeilingScope | None) -> None:
+    _scope_local.scope = previous
+
+
+class ceiling_scope:                                     # noqa: N801 - used as a context manager
+    """`with ceiling_scope() as scope:` the same as enter / leave."""
+
+    def __enter__(self) -> CeilingScope:
+        self._scope, self._previous = enter_ceiling_scope()
+        return self._scope
+
+    def __exit__(self, *exc) -> None:
+        leave_ceiling_scope(self._previous)
+
+
+def _note_scopes(reason: object, *scopes: CeilingScope | None) -> None:
+    """Tell each distinct scope given that the ceiling refused its work."""
+    seen: set[int] = set()
+    for scope in scopes:
+        if scope is not None and id(scope) not in seen:
+            seen.add(id(scope))
+            scope.note(reason)
+
+
+def is_cost_ceiling_reason(reason: object) -> bool:
+    """True for the ceiling's refusal, or a reason that reports it (a paused job, the pause of
+    the application after it)."""
+    return isinstance(reason, LLMCostCeilingReached) or (
+        isinstance(reason, str) and COST_CEILING_MARKER in reason)
 
 
 # ── recording ────────────────────────────────────────────────────────────────
@@ -538,7 +947,15 @@ def record(purpose: str, model: str, usage) -> int:
     accounting table that can take the app down is worse than no accounting table.
     """
     prompt, completion, total = _usage_fields(usage)
+    # What the call cost, for the ceiling: added in process whether or not a row is written,
+    # so the ceiling neither lags a burst nor forgets a call the table did not keep.
+    try:
+        usd = cost_usd(model or "unknown", prompt, completion, total)
+    except Exception as e:                           # noqa: BLE001 - accounting never breaks a call
+        logger.debug(f"llm_usage cost failed ({purpose}/{model}): {e}")
+        usd = 0.0
     if not _flag("LLM_USAGE_LOGGING") or _engine is None:
+        _add_cost(usd, recorded=False)
         return total
     try:
         from sqlalchemy import text
@@ -550,7 +967,9 @@ def record(purpose: str, model: str, usage) -> int:
                  "pt": prompt, "ct": completion, "tt": total})
     except Exception as e:
         logger.debug(f"llm_usage record failed ({purpose}/{model}): {e}")
+        _add_cost(usd, recorded=False)
         return total
+    _add_cost(usd, recorded=True)
     with _spend_lock:
         if _spend_cache["day"] == _utc_day():
             _spend_cache["tokens"] += total
@@ -588,17 +1007,55 @@ def spend_today(force: bool = False) -> int:
     return total
 
 
-def check_allowed(purpose: str = "") -> None:
-    """Raise `LLMCallBlocked` if the master switch is off or the day's budget is spent."""
+def _refusal(purpose: str = "") -> LLMCallBlocked | None:
+    """Why a call would be refused right now, or None. Builds the refusal, never raises."""
     if not openai_enabled():
-        raise LLMCallBlocked(
+        return LLMCallBlocked(
             f"OpenAI calls are disabled (OPENAI_ENABLED=0){f' [{purpose}]' if purpose else ''}")
     budget = daily_token_budget()
-    if budget and spend_today() >= budget:
-        raise LLMCallBlocked(
-            f"daily LLM budget reached ({spend_today()}/{budget} tokens today)"
-            f"{f' [{purpose}]' if purpose else ''}. Raise LLM_DAILY_TOKEN_BUDGET or wait "
-            "for the UTC day to roll over.")
+    if budget:
+        spent = spend_today()
+        if spent >= budget:
+            return LLMCallBlocked(
+                f"daily LLM budget reached ({spent}/{budget} tokens today)"
+                f"{f' [{purpose}]' if purpose else ''}. Raise LLM_DAILY_TOKEN_BUDGET or wait "
+                "for the UTC day to roll over.")
+    ceiling = daily_cost_budget_usd()
+    if ceiling > 0:
+        # The reset is read BEFORE the spend. The other way round, a midnight passing between
+        # the two readings gave a refusal with the spend of the day that ended and the reset
+        # of the day that had just begun, 24 hours away: the pause of the application then
+        # held every background call, and the next-day relaunch, for a whole day with nothing
+        # spent. In this order a midnight between the two makes the spend that of the new
+        # day, which refuses nothing.
+        resets = budget_resets_at()
+        spent_usd = spend_today_usd()
+        if spent_usd >= ceiling:
+            # The message is the owner's sentence, word for word: the jobs report it, and
+            # the interface recognises it (COST_CEILING_MARKER).
+            return LLMCostCeilingReached(cost_ceiling_message(spent_usd, ceiling),
+                                         resumes_at=resets.timestamp(), spent=spent_usd, ceiling=ceiling)
+    return None
+
+
+def check_allowed(purpose: str = "") -> None:
+    """Raise `LLMCallBlocked` if the master switch is off, the day's token budget is spent,
+    or the day's cost ceiling is reached (`LLMCostCeilingReached`). Every metered call asks
+    first (chat, embeddings, streams, the assistant), before any request is sent. A refusal
+    by the ceiling is told to the scope open in this thread (`CeilingScope`)."""
+    refusal = _refusal(purpose)
+    if refusal is None:
+        return
+    if isinstance(refusal, LLMCostCeilingReached):
+        _note_ceiling_refusal(refusal)
+        _note_scopes(refusal, current_ceiling_scope())
+    raise refusal
+
+
+def calls_allowed() -> bool:
+    """True when a call would be let through right now. A probe: unlike `check_allowed`, it
+    is not a refusal, and the ceiling does not count it as one."""
+    return _refusal() is None
 
 
 # ── the metered client ───────────────────────────────────────────────────────
@@ -654,26 +1111,81 @@ def _record_quietly(purpose: str, model: str, usage) -> None:
         logger.debug(f"llm_usage stream metering failed ({purpose}): {e}")
 
 
+#: Characters per token for the ESTIMATE of a stream that ended without its usage. A token
+#: of English prose is about four characters, of French a little less: three overestimates
+#: both, and an estimate that feeds a spending ceiling errs on the dear side.
+_CHARS_PER_TOKEN_ESTIMATE = 3
+
+
+def _delta_chars(chunk) -> int:
+    """Characters of answer text a streamed chunk carries (its `delta.content`)."""
+    try:
+        n = 0
+        for choice in getattr(chunk, "choices", None) or []:
+            content = getattr(getattr(choice, "delta", None), "content", None)
+            if isinstance(content, str):
+                n += len(content)
+        return n
+    except Exception:                                    # noqa: BLE001 - accounting never breaks a call
+        return 0
+
+
+def estimated_stream_cost_usd(model: str, request: dict | None, completion_chars: int) -> float:
+    """What a stream that ended without its usage cost, at the dear end: the whole request
+    (its messages and tools, as JSON, keys included) at the input price, and the answer text
+    seen before the end at the output price. Reasoning tokens a model spent and never showed
+    cannot be seen, so they are not in it."""
+    request = request or {}
+    sent = json.dumps({k: request.get(k) for k in ("messages", "tools") if request.get(k) is not None},
+                      ensure_ascii=False, default=str)
+    prompt = math.ceil(len(sent) / _CHARS_PER_TOKEN_ESTIMATE)
+    completion = math.ceil(max(0, int(completion_chars or 0)) / _CHARS_PER_TOKEN_ESTIMATE)
+    return cost_usd(model or "unknown", prompt, completion)
+
+
+def _end_of_stream(purpose: str, model: str, usage, request: dict | None, completion_chars: int) -> None:
+    """A stream has ended, however it ended. Its row is what was seen, nothing invented: the
+    usage when its last chunk brought it. Without it (the client went away mid-answer, the
+    connection dropped), OpenAI still bills the prompt it read and the tokens it wrote, and a
+    row at zero let that spend pass under the daily ceiling: the assistant sends a context of
+    10 to 30 thousand tokens, and every answer a closed tab cut was free for the ceiling. The
+    ceiling now counts an estimate of it, in this process (`_add_cost`, the share no row
+    holds), while the row keeps saying what was seen."""
+    _record_quietly(purpose, model, usage)
+    if usage is not None:
+        return
+    try:
+        usd = estimated_stream_cost_usd(model, request, completion_chars)
+        _add_cost(usd, recorded=False)
+        logger.info(f"llm_usage: stream {purpose} ({model}) ended without its usage; "
+                    f"${usd:.4f} estimated for the daily ceiling")
+    except Exception as e:                               # noqa: BLE001 - accounting never breaks a call
+        logger.debug(f"llm_usage stream estimate failed ({purpose}): {e}")
+
+
 class _MeteredStream:
     """A stream passed through chunk by chunk. The usage sits in the chunk that carries
     it (the last one when the API was asked for it); it is recorded when the iteration
     ends, however it ends: a client that goes away after the first token still leaves a
-    row, at what was seen, and nothing invented. The SDK stream's other surface stays
-    reachable through attribute access."""
+    row, at what was seen, and nothing invented, and the ceiling counts an estimate of what
+    it cost (`_end_of_stream`). The SDK stream's other surface stays reachable through
+    attribute access."""
 
-    def __init__(self, inner, purpose: str, model: str):
-        self._inner, self._purpose, self._model = inner, purpose, model
+    def __init__(self, inner, purpose: str, model: str, request: dict | None = None):
+        self._inner, self._purpose, self._model, self._request = inner, purpose, model, request
 
     def __iter__(self):
         usage = None
+        chars = 0
         try:
             for chunk in self._inner:
                 seen = getattr(chunk, "usage", None)
                 if seen is not None:
                     usage = seen
+                chars += _delta_chars(chunk)
                 yield chunk
         finally:
-            _record_quietly(self._purpose, self._model, usage)
+            _end_of_stream(self._purpose, self._model, usage, self._request, chars)
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -684,19 +1196,21 @@ class _MeteredStream:
 class _MeteredAsyncStream:
     """Async twin of `_MeteredStream`."""
 
-    def __init__(self, inner, purpose: str, model: str):
-        self._inner, self._purpose, self._model = inner, purpose, model
+    def __init__(self, inner, purpose: str, model: str, request: dict | None = None):
+        self._inner, self._purpose, self._model, self._request = inner, purpose, model, request
 
     async def __aiter__(self):
         usage = None
+        chars = 0
         try:
             async for chunk in self._inner:
                 seen = getattr(chunk, "usage", None)
                 if seen is not None:
                     usage = seen
+                chars += _delta_chars(chunk)
                 yield chunk
         finally:
-            _record_quietly(self._purpose, self._model, usage)
+            _end_of_stream(self._purpose, self._model, usage, self._request, chars)
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -704,9 +1218,23 @@ class _MeteredAsyncStream:
         return getattr(self._inner, name)
 
 
-def _wrap(create, purpose: str, kind: str):
-    def metered(*args, **kwargs):
+def _check_for(purpose: str, scope: CeilingScope | None) -> None:
+    """`check_allowed`, and a refusal by the ceiling told to the scope of the work that created
+    the client as well as to the scope of this thread (`CeilingScope`)."""
+    try:
         check_allowed(purpose)
+    except LLMCostCeilingReached as exc:
+        _note_scopes(exc, scope)
+        raise
+
+
+def _wrap(create, purpose: str, kind: str):
+    # The work this client was created for: a pass creates its client, then hands it to a pool
+    # of workers whose threads have no scope of their own.
+    scope = current_ceiling_scope()
+
+    def metered(*args, **kwargs):
+        _check_for(purpose, scope)
         kwargs = _ask_for_stream_usage(kwargs)
         resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
                 else create(*args, **kwargs))
@@ -715,7 +1243,7 @@ def _wrap(create, purpose: str, kind: str):
             if kwargs.get("stream"):
                 # A stream is an iterator, not a response object: its usage comes with its
                 # last chunk, so the wrapper handed back records it when the stream ends.
-                return _MeteredStream(resp, f"{purpose}:{kind}", model)
+                return _MeteredStream(resp, f"{purpose}:{kind}", model, kwargs)
             record(f"{purpose}:{kind}", model, getattr(resp, "usage", None))
             # A truncated answer, named at the moment it happens. Every call site here is
             # wrapped in `except Exception`, so a completion cut off at the ceiling used to
@@ -783,16 +1311,18 @@ async def _acreate_with_repair(create, a: tuple, kw: dict):
 def instrument_async(client, purpose: str):
     """Async twin of `instrument`: the same two surfaces, awaited, and a streamed call
     handed back as a metered async iterator (see `_MeteredAsyncStream`)."""
+    scope = current_ceiling_scope()
+
     def _wrap_async(create, kind: str):
         async def metered(*a, **kw):
-            check_allowed(purpose)
+            _check_for(purpose, scope)
             kw = _ask_for_stream_usage(kw)
             resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"
                     else await create(*a, **kw))
             try:
                 model = kw.get("model") or getattr(resp, "model", "") or "unknown"
                 if kw.get("stream"):
-                    return _MeteredAsyncStream(resp, f"{purpose}:{kind}", model)
+                    return _MeteredAsyncStream(resp, f"{purpose}:{kind}", model, kw)
                 record(f"{purpose}:{kind}", model, getattr(resp, "usage", None))
             except Exception as e:
                 logger.debug(f"llm_usage async metering failed ({purpose}/{kind}): {e}")
@@ -822,10 +1352,25 @@ def summary(hours: int = 24) -> dict:
 
     This is the query the app could not answer before: which loop is spending, and how
     much. Sorted by tokens so the top row is the thing to look at first.
+
+    And what it costs: `cost_today_usd` is the figure the ceiling compares with
+    `daily_cost_budget_usd` (0 means no ceiling), over the budget's day, which started at
+    the last midnight in `budget_timezone` and ends at `budget_resets_at`. Each row carries
+    `estimated_usd`, at the prices of `prices()`.
     """
+    resets = budget_resets_at()
     out: dict = {"hours": hours, "enabled": openai_enabled(),
                  "daily_token_budget": daily_token_budget(),
-                 "tokens_today": 0, "total_tokens": 0, "total_calls": 0, "by_purpose": []}
+                 "tokens_today": 0, "total_tokens": 0, "total_calls": 0, "by_purpose": [],
+                 "daily_cost_budget_usd": daily_cost_budget_usd(),
+                 "cost_today_usd": 0.0,
+                 "budget_timezone": budget_timezone_name(),
+                 "budget_resets_at": resets.isoformat(),
+                 "total_estimated_usd": 0.0}
+    try:
+        out["cost_today_usd"] = round(spend_today_usd(force=True), 4)
+    except Exception as e:                           # noqa: BLE001 - a report never fails on its figures
+        logger.debug(f"llm_usage summary cost failed: {e}")
     if _engine is None:
         out["error"] = "no database configured"
         return out
@@ -846,10 +1391,14 @@ def summary(hours: int = 24) -> dict:
             "prompt_tokens": int(r["prompt_tokens"] or 0),
             "completion_tokens": int(r["completion_tokens"] or 0),
             "total_tokens": int(r["total_tokens"] or 0),
+            "estimated_usd": round(cost_usd(r["model"], int(r["prompt_tokens"] or 0),
+                                            int(r["completion_tokens"] or 0),
+                                            int(r["total_tokens"] or 0)), 4),
             "last_call": r["last_call"].isoformat() if r["last_call"] else None,
         } for r in rows]
         out["total_tokens"] = sum(r["total_tokens"] for r in out["by_purpose"])
         out["total_calls"] = sum(r["calls"] for r in out["by_purpose"])
+        out["total_estimated_usd"] = round(sum(r["estimated_usd"] for r in out["by_purpose"]), 4)
         out["tokens_today"] = spend_today(force=True)
     except Exception as e:
         out["error"] = str(e)

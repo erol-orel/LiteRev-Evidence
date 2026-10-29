@@ -3638,13 +3638,22 @@ def _ingest_under_the_search_slot(scenario_id: str, query: str, filters: dict, m
 
 
 def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = None,
-                          progress: int | None = None, article_count: int | None = None) -> None:
+                          progress: int | None = None, article_count: int | None = None,
+                          budget_paused_at: float | None = None, extraction_left_running: bool = False) -> None:
     """L'état final d'un pipeline, EN BASE, sur chacune de ses sorties : corpus vide, fin
     normale, handler fatal. Deux sorties ne l'écrivaient pas et laissaient `running` :
     l'indicateur global listait le scénario pour toujours et chaque redémarrage le
     relançait (audit A1-01). Un pipeline qui finit rend son budget de relances
     (`pipeline_restarts`), dans une instruction à part : une base sans la colonne garde
-    au moins l'état."""
+    au moins l'état.
+
+    Un pipeline qui finit « done » est ALLÉ AU BOUT : `pipeline_done_at`, et le scénario
+    n'est plus neuf (un redémarrage ne relance que les scénarios neufs). Sauf si le plafond
+    quotidien de dépense a refusé ses étapes payantes (`budget_paused_at`, l'instant du
+    refus, en secondes) : il est alors marqué en attente du budget
+    (`pipeline_budget_paused_at`), et ce n'est pas un pipeline fini. Ni l'un ni l'autre
+    quand son extraction tourne encore (`extraction_left_running`) : c'est la fin de
+    l'extraction qui le dira (`_close_pipeline_after_extraction`)."""
     sets = ["pipeline_status = :status", "updated_at = NOW()"]
     params: dict[str, Any] = {"status": status, "sid": scenario_id}
     if step is not None:
@@ -3668,6 +3677,95 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                               {"sid": scenario_id})
         except Exception as _e:                               # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: budget de relances non remis à zéro: {_e}")
+        if extraction_left_running and not budget_paused_at:
+            return
+        try:
+            with engine.begin() as _conn:
+                if budget_paused_at:
+                    _conn.execute(text("UPDATE user_scenarios SET pipeline_budget_paused_at = to_timestamp(:t) "
+                                       "WHERE id = :sid"), {"sid": scenario_id, "t": float(budget_paused_at)})
+                else:
+                    _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
+                                       "pipeline_budget_paused_at = NULL WHERE id = :sid"), {"sid": scenario_id})
+        except Exception as _e:                               # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Pipeline {scenario_id}: fin du pipeline (fini / en attente du budget) "
+                           f"non écrite: {_e}")
+
+
+def _close_pipeline_after_extraction(scenario_id: str, paused: str | None) -> None:
+    """La fin, en base, d'un pipeline qui a laissé son extraction tourner en arrière-plan,
+    appelée par la fin de l'extraction (`extraction.when_extraction_ends`).
+
+    Le pipeline n'attend l'extraction qu'un temps borné (EXTRACTION_WAIT_S), puis finit ses
+    étapes et rend la main pendant qu'elle continue. Il écrivait alors `pipeline_done_at`,
+    sans rien savoir de la suite : l'extraction arrêtée une heure plus tard par le plafond
+    quotidien de dépense restait partielle, et le scénario neuf, devenu « fini », n'était
+    jamais relancé le lendemain. C'est maintenant la fin de l'extraction qui le dit :
+      - arrêtée par le plafond (`paused` en porte la raison) : en attente du budget
+        (`pipeline_budget_paused_at`), avec la règle de toute pause par le plafond
+        (schema_boot.budget_resume_sql) : un scénario neuf à ce refus reprend seul le
+        lendemain, un existant attend qu'on le relance ;
+      - sinon : le pipeline est allé au bout, `pipeline_done_at`, comme à sa fin.
+    Seulement si ce pipeline est encore le dernier, fini « done » : un pipeline relancé
+    depuis attend la même extraction et lira sa fin lui-même. Jamais bloquant."""
+    import time as _t
+    import llm_usage as _lu
+    refused = _lu.is_cost_ceiling_reason(paused)
+    try:
+        with engine.begin() as _conn:
+            if refused:
+                hit = _conn.execute(text(
+                    "UPDATE user_scenarios SET pipeline_budget_paused_at = to_timestamp(:t) "
+                    "WHERE id = :sid AND pipeline_status = 'done' RETURNING id"),
+                    {"sid": scenario_id, "t": _t.time()}).first()
+            else:
+                hit = _conn.execute(text(
+                    "UPDATE user_scenarios SET pipeline_done_at = NOW(), pipeline_budget_paused_at = NULL "
+                    "WHERE id = :sid AND pipeline_status = 'done' RETURNING id"), {"sid": scenario_id}).first()
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: fin après l'extraction non écrite: {_e}")
+        return
+    if not hit or not refused:
+        return
+    from .schema_boot import budget_pause_resumes_alone  # lazy: keeps the import list short
+    _resume = "auto" if budget_pause_resumes_alone(scenario_id) else "manual"
+    # Le job en mémoire de ce passage, s'il est encore là, le dit aussi (cf. _end_pipeline_job).
+    _job = _user_scenario_pipeline_jobs.get(scenario_id)
+    if _job is not None and _job.get("overall_status") == "done":
+        _job["waiting_budget"] = _resume
+    logger.warning(f"Pipeline {scenario_id}: extraction arrêtée par le plafond quotidien de dépense "
+                   f"après la fin du pipeline, en attente du budget ({_resume}).")
+
+
+def _budget_refusal_of_this_run(scope, job: dict | None) -> float | None:
+    """L'instant (secondes) où le plafond quotidien de dépense OpenAI a refusé du travail de
+    CE passage, ou None.
+
+    Décidé par passage, jamais par processus. Le plafond est commun au processus, et un
+    refus du worker de fond, de l'assistant ou du pipeline d'un autre scénario, une seconde
+    après le dernier appel payant de ce passage (souvent celui qui a fait franchir les dix
+    dollars), marquait ce passage « en attente du budget » : sa carte le disait en pause,
+    et un scénario neuf restait neuf, relancé le lendemain (brief, actions et variables
+    repayés) et à chaque redémarrage pendant 48 heures. Deux témoins, tous deux de ce
+    passage :
+      - sa portée (`llm_usage.CeilingScope`, ouverte au départ du passage dans son fil) :
+        un appel vérifié dans ce fil, un client créé dans ce fil (les lots le passent à
+        leurs ouvriers), ou un `ProviderWatch` créé dans ce fil, arrêtés par le plafond ou
+        par la pause qu'il pose ;
+      - ses étapes : une étape dont un champ (`error`, `reason`, `paused`, `stopped`) porte
+        la raison du plafond, pour le travail qu'elle attend dans un autre fil, avec son
+        propre client (l'extraction structurée)."""
+    import time as _t
+    try:
+        import llm_usage as _lu
+        if scope is not None and scope.refused_at:
+            return float(scope.refused_at)
+        for _st in ((job or {}).get("steps") or {}).values():
+            if isinstance(_st, dict) and any(_lu.is_cost_ceiling_reason(v) for v in _st.values()):
+                return _t.time()
+    except Exception:                                         # noqa: BLE001 - jamais bloquant
+        return None
+    return None
 
 
 def _end_pipeline_job(job: dict, status: str, **fields) -> None:
@@ -3729,6 +3827,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     # `tests/test_no_undefined_names.py` passe désormais tout le paquet au crible.
     from .relevance import _run_cross_encoder_rerank, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
     import time as _time
+    import llm_usage as _llm_usage
 
     # L'étape 4 s'appelait « rerank » et n'était qu'un cosinus sur les embeddings
     # stockés : elle n'écrivait JAMAIS rerank_score. L'utilisateur voyait donc une étape
@@ -3783,6 +3882,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         "steps": {k: {"status": "pending"} for k in STEP_ORDER},
     }
 
+    # La portée de CE passage, dans son fil : un refus du plafond quotidien de dépense
+    # qu'elle entend est un refus de ses étapes payantes, et de rien d'autre (cf.
+    # _budget_refusal_of_this_run). Refermée en sortant, quelle que soit la sortie.
+    _ceiling_scope, _ceiling_scope_before = _llm_usage.enter_ceiling_scope()
     try:
         # ── Étape 1 : Ingestion multi-sources ────────────────────────────────────
         update_step("ingest", "running")
@@ -4234,13 +4337,16 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                     pct=round(_dn / _tot * 100, 1) if _tot else 0)
                         if _time.time() - _ex_t0 > _ex_budget:
                             break
+                    # `paused` : la raison qui a arrêté l'extraction avant la fin (son job tourne
+                    # dans son propre fil, avec son propre client), lue par la fin du passage.
                     update_step("extraction",
                                 "running" if _ex.get("running") else "done",
                                 relevant=_ex.get("n_relevant", 0),
                                 extracted=_ex.get("n_extracted", 0),
                                 pending=_ex.get("n_pending", 0),
                                 observations=_ex.get("n_observations", 0),
-                                still_running=bool(_ex.get("running")))
+                                still_running=bool(_ex.get("running")),
+                                paused=(_ex.get("job") or {}).get("paused"))
         except Exception as e:
             update_step("extraction", "error", error=str(e))
 
@@ -4398,8 +4504,20 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 """), {"sid": scenario_id}).scalar() or 0)
         except Exception as _e:
             logger.warning(f"Pipeline {scenario_id}: compte final non lu: {_e}")
+        # Le plafond quotidien de dépense a-t-il refusé des étapes payantes de CE passage ?
+        # Alors il n'est pas allé au bout : il attend le budget du lendemain, et le scénario
+        # reste neuf (cf. _persist_pipeline_end, schema_boot.relaunch_budget_paused_pipelines).
+        _budget_refused = _budget_refusal_of_this_run(_ceiling_scope,
+                                                      _user_scenario_pipeline_jobs.get(scenario_id))
+        # L'extraction a dépassé son attente et tourne encore : ce passage n'est fini, ou en
+        # attente du budget, que quand elle l'est (cf. _close_pipeline_after_extraction).
+        _extraction_left_running = (not _budget_refused and bool(
+            ((_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps") or {})
+            .get("extraction", {}).get("still_running")))
         # Persister pipeline_status = done et mettre à jour article_count (source de vérité = DB)
-        _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count)
+        _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count,
+                              budget_paused_at=_budget_refused,
+                              extraction_left_running=_extraction_left_running)
         # ── Vérification finale : liste = en-tête = PRISMA = étape sémantique ──
         # Pendant le pipeline ces lectures divergent (copie stockée, chiffres figés à
         # la recherche, base en direct) ; à la fin elles doivent coïncider. Exposé dans
@@ -4419,9 +4537,34 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         if _enrich_waits:
             _message += (" Le texte intégral, le PICO et les métadonnées attendent le seuil de "
                          "pertinence : réglez-le, puis relancez.")
+        _budget_fields: dict[str, Any] = {}
+        if _budget_refused:
+            # « auto » : un scénario NEUF À L'INSTANT DU REFUS repart seul le lendemain ;
+            # « manual » : un scénario existant attend qu'on le relance. La carte du scénario
+            # le dit dans sa langue. Lu dans la base, sur la marque qui vient d'y être
+            # écrite, par la même règle que la relance (schema_boot.budget_resume_sql) :
+            # la nouveauté se décide une fois, au refus, et ce que la carte promet ici est
+            # ce que la relance fera.
+            from .schema_boot import budget_pause_resumes_alone  # lazy: keeps the import list short
+            _resume = "auto" if budget_pause_resumes_alone(scenario_id) else "manual"
+            _budget_fields = {"waiting_budget": _resume}
+            _message += (" Des étapes payantes ont été refusées par le plafond quotidien de dépense "
+                         "OpenAI : " + ("le pipeline reprendra de lui-même après minuit, heure de Genève."
+                                        if _resume == "auto" else
+                                        "relancez-le après minuit, heure de Genève."))
+            logger.warning(f"Pipeline {scenario_id}: étapes payantes refusées par le plafond quotidien "
+                           f"de dépense, en attente du budget ({_resume}).")
         _end_pipeline_job(_user_scenario_pipeline_jobs[scenario_id], "done", message=_message,
-                          **({"counts": _cc} if _cc is not None else {}))
+                          **_budget_fields, **({"counts": _cc} if _cc is not None else {}))
         logger.info(f"Pipeline complet {scenario_id}: terminé.")
+        if _extraction_left_running:
+            # Après l'état « done », en base et en mémoire : une extraction déjà finie entre-temps
+            # appelle tout de suite, et sa fin doit trouver ce passage fini pour l'écrire.
+            from .extraction import when_extraction_ends  # lazy: extraction is loaded after this module
+            if when_extraction_ends(scenario_id, lambda _paused: _close_pipeline_after_extraction(scenario_id,
+                                                                                                  _paused)):
+                logger.info(f"Pipeline complet {scenario_id}: l'extraction continue en arrière-plan ; sa fin "
+                            f"dira si le pipeline est allé au bout ou attend le budget du lendemain.")
 
         # Le seuil a-t-il bougé pendant ce passage ? Alors ce qui vient d'être calculé
         # l'a été sur le sous-ensemble d'avant : on repasse UNE fois, sur le nouveau.
@@ -4446,6 +4589,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _persist_pipeline_end(scenario_id, "failed")
         _end_pipeline_job(_user_scenario_pipeline_jobs.setdefault(scenario_id, {}), "error",
                           error=redact_keys(e)[:500])
+    finally:
+        _llm_usage.leave_ceiling_scope(_ceiling_scope_before)
 
 
 # ─── PIPELINE COMPLET AVEC BRIEF LLM ─────────────────────────────────────────

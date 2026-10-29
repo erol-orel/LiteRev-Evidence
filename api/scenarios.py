@@ -35,7 +35,8 @@ from .scenario_store import (
     screening_status_sql,
     set_scenario_exclude_preprints,
 )
-from .schema_boot import _exec_ddl_isolated
+from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_sql,
+                          relaunch_new_scenario_hours)
 from .search import (
     LIVE_MAX_PER_SOURCE,
     _combined_query_text,
@@ -150,6 +151,18 @@ def _ensure_user_scenarios_table() -> None:
             # au-delà de PIPELINE_RESTART_BUDGET le scénario est marqué failed au lieu d'être
             # relancé encore (audit A4-05). Remis à zéro par un pipeline qui finit.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_restarts INTEGER DEFAULT 0",
+            # Quand les étapes payantes d'un pipeline ont été refusées par le plafond quotidien
+            # de dépense OpenAI (llm_usage.LLM_DAILY_COST_BUDGET_USD) : le pipeline d'un
+            # scénario neuf est relancé une fois le lendemain
+            # (schema_boot.relaunch_budget_paused_pipelines), celui d'un scénario existant
+            # attend qu'on le relance. Effacée au lancement suivant et par un pipeline qui finit.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ",
+            # Une recherche qu'un redémarrage a coupée et n'a pas relancée (scénario existant,
+            # schema_boot._mark_orphan_stopped) : la carte le dit. Effacée par la recherche ou
+            # le pipeline suivants. Le pipeline interrompu, lui, a `pipeline_step`.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS populate_interrupted_at TIMESTAMPTZ",
+            # `pipeline_done_at` (le dernier pipeline complet fini) est créée À PART, avec son
+            # rattrapage : cf. _ensure_pipeline_done_at, juste après.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
             # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
@@ -257,7 +270,91 @@ def _ensure_user_scenarios_table() -> None:
     if _failed:
         logger.warning(f"_ensure_user_scenarios_table: {len(_failed)} DDL ignorée(s) - "
                        f"la base est peut-être incomplète : {_failed[:3]}")
+    _ensure_pipeline_done_at()
     logger.info("Tables user_scenarios et user_scenario_folders vérifiées/créées.")
+
+
+#: Les artefacts que dépose un pipeline fini, lus par le rattrapage de `pipeline_done_at`
+#: quand ils existent (une base neuve n'a pas encore `scenario_settings` à cet instant).
+#: Ceux qu'écrit seulement un passage payant (le pipeline, ou la même génération demandée
+#: depuis son onglet) : le rapport narratif, les actions recommandées, les variables.
+#: Preuve d'un pipeline allé au bout, quel que soit l'âge du scénario.
+_PIPELINE_RUN_ARTEFACT_COLUMNS = ("evidence_brief_llm_json", "recommended_actions_json", "variables_json")
+#: Ceux qu'écrivent la recherche (le clustering) et l'ouverture de l'onglet Preuves (le
+#: portrait, sans appel payant), AVANT tout pipeline : preuve seulement pour un scénario
+#: créé il y a plus de RELAUNCH_NEW_SCENARIO_HOURS heures.
+_SEARCH_ARTEFACT_COLUMNS = ("clustering_json", "evidence_brief_json")
+_PIPELINE_ARTEFACT_COLUMNS = _PIPELINE_RUN_ARTEFACT_COLUMNS + _SEARCH_ARTEFACT_COLUMNS
+
+
+def _ensure_pipeline_done_at() -> str:
+    """La colonne `user_scenarios.pipeline_done_at`, et son rattrapage, UNE fois.
+
+    Elle dit qu'un scénario a déjà fini un pipeline complet, donc qu'il n'est plus neuf : un
+    redémarrage ne relance que les pipelines et les recherches des scénarios neufs (cf.
+    schema_boot._relaunch_orphans). `_persist_pipeline_end` l'écrit quand un pipeline finit
+    « done » sans que le plafond quotidien ait refusé ses étapes payantes.
+
+    Les scénarios d'avant la colonne n'ont pas d'horodatage : ceux dont `pipeline_status`
+    est « done », ou qui portent un artefact de pipeline (un brief, un clustering, des
+    actions recommandées, des variables), reçoivent leur `updated_at` (à défaut, maintenant).
+    Un artefact qu'écrit seulement un passage payant (`_PIPELINE_RUN_ARTEFACT_COLUMNS` : le
+    rapport narratif, les actions, les variables) le prouve quel que soit l'âge du
+    scénario : un scénario de 20 heures dont le premier pipeline a fini, et dont on relance
+    « Tout recalculer » une heure avant le déploiement (statut « running »), a fini un
+    pipeline complet ; lu comme neuf, il était relancé, pipeline payant complet, à ce
+    déploiement et à chaque redémarrage suivant jusqu'à ses 48 heures. Ceux qu'écrivent la
+    recherche et l'onglet Preuves AVANT tout pipeline (`_SEARCH_ARTEFACT_COLUMNS` : le
+    clustering, le portrait) ne valent preuve que pour un scénario créé il y a plus de
+    RELAUNCH_NEW_SCENARIO_HOURS heures : sans cette borne, un scénario créé une heure avant
+    le déploiement, sa recherche finie et son premier pipeline en cours, passait pour
+    existant et n'était pas relancé, à ce déploiement-là précisément. Pour un plus vieux, la
+    borne d'âge le rend existant de toute façon, et l'artefact ne fait que dater la colonne.
+    Le rattrapage tourne dans la MÊME transaction que l'ajout de la colonne, et seulement
+    quand elle manque : il ne passe qu'une fois. Repassé plus tard, il ferait d'un scénario
+    neuf arrêté par le plafond (statut « done », un clustering déjà écrit) un scénario
+    existant, que ni le démarrage ni le lendemain ne relanceraient. Une soixantaine de
+    lignes, une sous-requête par clé primaire de `scenario_settings` : rien qui pèse.
+
+    Renvoie « present », « backfilled » ou « failed » (la colonne est alors posée sans
+    rattrapage : un scénario de plus de RELAUNCH_NEW_SCENARIO_HOURS heures n'est jamais neuf,
+    donc l'enjeu se limite aux scénarios des deux derniers jours)."""
+    _probe = ("SELECT column_name FROM information_schema.columns "
+              "WHERE table_schema = current_schema() AND table_name = :t AND column_name = ANY(:cols)")
+    try:
+        with engine.connect() as conn:
+            if conn.execute(text(_probe), {"t": "user_scenarios", "cols": ["pipeline_done_at"]}).first():
+                return "present"
+        with engine.begin() as conn:
+            artefacts = [r[0] for r in conn.execute(text(_probe), {
+                "t": "scenario_settings", "cols": list(_PIPELINE_ARTEFACT_COLUMNS)})]
+            conn.execute(text("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_at TIMESTAMP"))
+            evidence = ["us.pipeline_status = 'done'"]
+            _run_cols = sorted(c for c in artefacts if c in _PIPELINE_RUN_ARTEFACT_COLUMNS)
+            _search_cols = sorted(c for c in artefacts if c in _SEARCH_ARTEFACT_COLUMNS)
+            if _run_cols:
+                evidence.append(
+                    "EXISTS (SELECT 1 FROM scenario_settings ss WHERE ss.scenario_id = us.id AND ("
+                    + " OR ".join(f"ss.{c} IS NOT NULL" for c in _run_cols) + "))")
+            if _search_cols:
+                evidence.append(
+                    "((us.created_at IS NULL OR us.created_at < LOCALTIMESTAMP - make_interval(hours => :new_hours))"
+                    " AND EXISTS (SELECT 1 FROM scenario_settings ss WHERE ss.scenario_id = us.id AND ("
+                    + " OR ".join(f"ss.{c} IS NOT NULL" for c in _search_cols) + ")))")
+            n = conn.execute(text(f"""
+                UPDATE user_scenarios us
+                SET pipeline_done_at = COALESCE(us.updated_at, LOCALTIMESTAMP)
+                WHERE us.pipeline_done_at IS NULL AND ({' OR '.join(evidence)})
+            """), {"new_hours": relaunch_new_scenario_hours()}).rowcount or 0
+        logger.warning(f"pipeline_done_at : colonne créée, {n} scénario(s) déjà allés au bout d'un "
+                       f"pipeline rattrapé(s) (statut « done » ou artefact : {sorted(artefacts) or 'aucun'}).")
+        return "backfilled"
+    except Exception as _e:                                    # noqa: BLE001 - jamais bloquant
+        logger.warning(f"_ensure_pipeline_done_at : rattrapage impossible ({_e}) ; colonne posée seule.")
+        _exec_ddl_isolated(["ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_at TIMESTAMP"],
+                           "_ensure_pipeline_done_at")
+        return "failed"
+
 
 try:
     _ensure_user_scenarios_table()
@@ -447,7 +544,30 @@ def _user_scenario_to_gesica_format(
         "pipeline_status": row.get("pipeline_status", "idle"),
         "pipeline_step": row.get("pipeline_step"),
         "pipeline_progress": row.get("pipeline_progress", 0),
+        # Le dernier pipeline complet fini ; vide pour un scénario qui n'en a jamais fini.
+        "pipeline_done_at": _iso_or_none(row.get("pipeline_done_at")),
+        # Le pipeline ou la recherche, interrompus par un redémarrage et non relancés
+        # (scénario existant) : la carte le dit, et son bouton « Tout recalculer » les
+        # relance. Chacun par sa marque : `pipeline_step` pour le pipeline,
+        # `populate_interrupted_at` pour la recherche, qu'une recherche relancée efface.
+        "pipeline_interrupted": ((row.get("pipeline_step") == INTERRUPTED_STEP
+                                  or row.get("populate_interrupted_at") is not None)
+                                 and row.get("pipeline_status") not in ("running", "starting")
+                                 and row.get("populate_status") != "running"),
+        # Étapes payantes refusées par le plafond quotidien de dépense : « auto », le
+        # pipeline d'un scénario neuf AU REFUS repart seul le lendemain ; « manual », celui
+        # d'un scénario existant attend qu'on le relance. La règle de la relance
+        # (schema_boot.budget_resume_sql), lue seulement par la liste (les autres réponses
+        # n'en disent rien : null).
+        "pipeline_budget_paused_at": _iso_or_none(row.get("pipeline_budget_paused_at")),
+        "pipeline_budget_resume": ((("auto" if row["budget_resumes_alone"] else "manual")
+                                    if "budget_resumes_alone" in row else None)
+                                   if row.get("pipeline_budget_paused_at") else None),
     }
+
+
+def _iso_or_none(value: Any) -> str | None:
+    return value.isoformat() if hasattr(value, "isoformat") else None
 
 
 # ── CRUD ──────────────────────────────────────────────────────────────────────
@@ -506,17 +626,19 @@ def list_user_scenarios() -> list[dict[str, Any]]:
     LECTURE PURE. Elle dédupliquait au passage, c'est-à-dire qu'elle supprimait des
     lignes : voir `_purge_duplicate_searches`, qui s'exécute maintenant à la création."""
     with engine.begin() as conn:
-        rows = conn.execute(text("""
+        rows = conn.execute(text(f"""
             SELECT
                 us.id, us.name, us.query, us.mode, us.kind, us.filters,
                 us.pinned, us.folder_id, us.created_at, us.created_ip, us.updated_at,
                 us.populate_status, us.pipeline_status, us.pipeline_step, us.pipeline_progress,
+                us.pipeline_done_at, us.pipeline_budget_paused_at, us.populate_interrupted_at,
+                {budget_resume_sql('us')} AS budget_resumes_alone,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
                 us.is_system, us.sub_queries, us.combinator
             FROM user_scenarios us
             ORDER BY us.pinned DESC, us.created_at DESC
-        """)).mappings().all()
+        """), {"new_hours": relaunch_new_scenario_hours()}).mappings().all()
 
         # Compteurs (articles / inclus / exclus) de TOUS les scénarios en UNE
         # requête, puis lookup par scénario → évite une requête d'agrégation par
@@ -1306,7 +1428,8 @@ _user_scenario_pipeline_jobs: dict[str, dict] = {}
 POPULATE_STALE_S = 3600.0
 PIPELINE_STALE_S = 3 * 3600.0
 #: Relances d'un pipeline ou d'une recherche interrompus que le démarrage accorde avant de
-#: marquer le scénario failed (audit A4-05).
+#: marquer le scénario failed (audit A4-05). Pour un scénario NEUF seulement : celui d'un
+#: scénario existant n'est pas relancé du tout (cf. schema_boot._relaunch_orphans).
 PIPELINE_RESTART_BUDGET = 3
 
 
@@ -1318,6 +1441,18 @@ def _pipeline_job_active(job: dict | None) -> bool:
         return False
     last = job.get("heartbeat") or job.get("started_at") or 0
     return (_t.time() - float(last)) < PIPELINE_STALE_S
+
+
+def _clear_populate_interrupted(scenario_id: str) -> None:
+    """Une recherche (ou un pipeline, qui la refait) démarre : la marque d'une recherche
+    qu'un redémarrage avait coupée s'efface (cf. schema_boot._mark_orphan_stopped). À part,
+    pour qu'une base sans la colonne garde au moins l'état du lancement. Jamais bloquant."""
+    try:
+        with engine.begin() as _c:
+            _c.execute(text("UPDATE user_scenarios SET populate_interrupted_at = NULL "
+                            "WHERE id = :sid AND populate_interrupted_at IS NOT NULL"), {"sid": scenario_id})
+    except Exception as _e:                              # noqa: BLE001 - jamais bloquant
+        logger.warning(f"populate_interrupted_at {scenario_id}: {_e}")
 
 
 def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_results: int,
@@ -1359,6 +1494,7 @@ def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_result
                        {"sid": scenario_id, "lang": _norm_lang(lang) or "fr"})
     except Exception as _e:                              # noqa: BLE001 - jamais bloquant
         logger.warning(f"populate_status=running {scenario_id}: {_e}")
+    _clear_populate_interrupted(scenario_id)
     def _guarded() -> None:
         # The job's own error handling starts inside the function; anything raised
         # before it (a missing dependency at its imports, say) killed the thread and
@@ -1675,7 +1811,8 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
             "lang": _norm_lang(lang) or "fr",
         }
     # Persister l'état « démarre » et la langue : un redémarrage du serveur relance le
-    # pipeline interrompu dans la même langue (schema_boot.startup_event).
+    # pipeline interrompu dans la même langue (schema_boot.startup_event), si le scénario
+    # est neuf.
     try:
         with engine.begin() as _c:
             _c.execute(text("UPDATE user_scenarios SET pipeline_status = 'starting', pipeline_lang = :lang, "
@@ -1683,6 +1820,18 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
                        {"sid": scenario_id, "lang": _norm_lang(lang) or "fr"})
     except Exception as _e:                              # noqa: BLE001 - jamais bloquant
         logger.warning(f"pipeline_status=starting {scenario_id}: {_e}")
+    # Ce lancement EST la relance qu'attendait un pipeline arrêté par le plafond quotidien :
+    # la marque s'efface, et la fin de ce passage la reposera s'il est refusé de nouveau.
+    # À part, pour qu'une base sans la colonne garde au moins l'état ci-dessus.
+    try:
+        with engine.begin() as _c:
+            _c.execute(text("UPDATE user_scenarios SET pipeline_budget_paused_at = NULL "
+                            "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL"), {"sid": scenario_id})
+    except Exception as _e:                              # noqa: BLE001 - jamais bloquant
+        logger.warning(f"pipeline_budget_paused_at {scenario_id}: {_e}")
+    # Le pipeline refait la recherche (son étape 1) : une recherche interrompue par un
+    # redémarrage l'est par lui.
+    _clear_populate_interrupted(scenario_id)
     threading.Thread(
         target=_run_user_scenario_full_pipeline,
         args=(scenario_id, query, row.get("filters") or {}, max_results, _norm_lang(lang) or "fr"),
@@ -1897,7 +2046,9 @@ def get_activity() -> dict[str, Any]:
     vérité : les statuts persistés (populate_status 'running' posé au lancement,
     pipeline_status 'running'/'starting'), qui survivent au rechargement de la page ;
     l'état en mémoire des jobs n'apporte que l'étape courante. Les statuts orphelins
-    d'un redémarrage de l'API sont remis à 'error' au démarrage (cf. startup_event)."""
+    d'un redémarrage de l'API sont relancés au démarrage pour un scénario neuf, et passés à
+    failed / error, marqués interrompus, pour un scénario existant, qui sort donc d'ici
+    (cf. schema_boot._relaunch_orphans)."""
     from datetime import datetime as _dt, timezone as _tz
     with engine.connect() as conn:
         rows = conn.execute(text("""

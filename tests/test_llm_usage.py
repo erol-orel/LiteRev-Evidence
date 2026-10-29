@@ -44,11 +44,17 @@ def _clean_env(monkeypatch):
     """Every control off/default, and no engine, so nothing here touches a database."""
     for var in ("OPENAI_ENABLED", "LLM_DAILY_TOKEN_BUDGET", "LLM_USAGE_LOGGING",
                 "LLM_REASONING_EFFORT", "LLM_MODEL_BULK", "LLM_MODEL_WRITE",
-                "LLM_MODEL_CHAT", "EMBEDDING_MODEL"):
+                "LLM_MODEL_CHAT", "EMBEDDING_MODEL",
+                # The cost ceiling at its real default (10 dollars), at the default prices,
+                # over the Geneva day: nothing spent, so nothing here is refused.
+                "LLM_DAILY_COST_BUDGET_USD", "LLM_PRICES_JSON", "LLM_BUDGET_TIMEZONE"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(llm_usage, "_engine", None)
     with llm_usage._spend_lock:
         llm_usage._spend_cache.update(day=None, tokens=0, checked_at=0.0)
+    with llm_usage._cost_lock:
+        llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
+        llm_usage._ceiling_refusals.update(day=None)
     # Repairs are learned per process and would otherwise leak from one test into the
     # next, which is exactly the kind of order dependence that makes a suite lie.
     with llm_usage._REPAIRS_LOCK:
@@ -228,9 +234,11 @@ def test_the_switch_accepts_the_usual_spellings_of_off(monkeypatch, value):
 
 
 def test_calls_are_allowed_by_default(monkeypatch):
-    """Installing the accounting must not change behaviour on its own."""
+    """Installing the accounting must not change behaviour on its own. The one control on
+    by default, the ten-dollar ceiling, refuses nothing on a day that has spent nothing."""
     assert llm_usage.openai_enabled()
     assert llm_usage.daily_token_budget() == 0
+    assert llm_usage.daily_cost_budget_usd() == 10.0
     llm_usage.check_allowed("anything")          # must not raise
 
 

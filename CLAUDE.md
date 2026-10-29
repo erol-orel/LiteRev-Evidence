@@ -42,8 +42,9 @@ and the interface says how many articles they draw.
 - The integration tests truncate the tables of `DB_URL`: never point them at a database
   whose data matters.
 - Every merge to `main` deploys to production and restarts the API, which cuts the
-  searches and pipelines in flight (they are relaunched at startup). Do not merge during
-  a presentation.
+  searches and pipelines in flight (only those of new scenarios are relaunched at startup:
+  never through a full pipeline, created less than 48 hours ago; an existing scenario's
+  are left interrupted, to relaunch from its card). Do not merge during a presentation.
 - Frontend strings live in `frontend/src/i18n/locales/{fr,en}.ts`; both files must carry
   the same keys and the same `{placeholders}`.
 - The interface has two themes, and **no colour is written in stone**. Tailwind's hues are

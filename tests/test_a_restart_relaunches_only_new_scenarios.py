@@ -1,0 +1,624 @@
+"""A restart relaunches the pipelines and searches of NEW scenarios only, and a pipeline the
+daily cost ceiling stopped resumes the next day, for a new scenario only.
+
+The owner's decision of 29 October 2026: "do not relaunch existing scenario pipelines unless they
+are new scenarios". Every merge deploys and restarts the API, and the startup relaunched every
+pipeline and search still marked running: on a day of deploys, paid passes over scenarios nobody
+was looking at.
+
+A NEW scenario has never finished a full pipeline (`pipeline_done_at` empty) and was created less
+than RELAUNCH_NEW_SCENARIO_HOURS (48) hours ago; the age bound keeps a scenario stuck since
+September from counting as new forever. An existing one is left interrupted: it leaves
+GET /activity, its card says so, and it is relaunched from the scenario.
+"""
+import inspect
+import threading
+import time
+from datetime import timedelta
+
+import pytest
+
+pytest.importorskip("fastapi")
+
+import llm_usage  # noqa: E402
+import main  # noqa: E402
+from api import core as C  # noqa: E402
+from api import pipeline as P  # noqa: E402
+from api import scenarios as SC  # noqa: E402
+from api import schema_boot as SB  # noqa: E402
+
+NEW, OLD = "usr-cost-new", "usr-cost-old"
+BACKFILL = ("usr-cost-bf-done", "usr-cost-bf-art", "usr-cost-bf-none", "usr-cost-bf-failed",
+            "usr-cost-bf-young", "usr-cost-bf-young-done", "usr-cost-bf-young-rerun")
+ALL = (NEW, OLD) + BACKFILL
+
+
+class _NoThread:
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None, name=None):
+        self.target = target
+
+    def start(self):
+        pass
+
+
+def _ensure_tables(cur):
+    from conftest import ensure_document_columns
+    cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
+    if cur.fetchone()[0]:
+        main._ensure_user_scenarios_table()
+    cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
+    cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
+                "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
+    ensure_document_columns(cur)
+    cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS title TEXT")
+    cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
+    if cur.fetchone()[0]:
+        main._ensure_scenario_settings_table()
+    for col in ("clustering_json JSONB", "recommended_actions_json JSONB", "evidence_brief_llm_json JSONB",
+                "extraction_started_at TIMESTAMP", "extraction_finished_at TIMESTAMP"):
+        cur.execute(f"ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS {col}")
+    SC._ensure_pipeline_done_at()
+
+
+def _forget(cur):
+    from api import extraction as EX
+    for sid in ALL:
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
+        cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
+        SC._user_scenario_pipeline_jobs.pop(sid, None)
+        SC._user_scenario_populate_jobs.pop(sid, None)
+        with EX._jobs_lock:
+            EX._jobs.pop(sid, None)
+
+
+@pytest.fixture()
+def scenarios(db_conn, monkeypatch):
+    """NEW: created now, never finished a pipeline. OLD: created ten days ago, finished nine days
+    ago. Both in English, so the messages can be read."""
+    monkeypatch.delenv("RELAUNCH_NEW_SCENARIO_HOURS", raising=False)
+    monkeypatch.setenv("RESUME_ON_STARTUP", "1")
+    with db_conn.cursor() as cur:
+        _ensure_tables(cur)
+        _forget(cur)
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_lang) "
+                    "VALUES (%s, 'new', 'avian influenza', 'boolean', '{}', 'en')", (NEW,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_lang, created_at, "
+                    "pipeline_done_at) VALUES (%s, 'old', 'avian influenza', 'boolean', '{}', 'en', "
+                    "NOW() - interval '10 days', NOW() - interval '9 days')", (OLD,))
+    with llm_usage._cost_lock:
+        llm_usage._ceiling_refusals.update(day=None)
+    yield db_conn
+    with db_conn.cursor() as cur:
+        _forget(cur)
+    with llm_usage._cost_lock:
+        llm_usage._ceiling_refusals.update(day=None)
+
+
+def _set(conn, sid, sql, *args):
+    with conn.cursor() as cur:
+        cur.execute(f"UPDATE user_scenarios SET {sql} WHERE id = %s", (*args, sid))
+
+
+def _row(conn, sid, cols):
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT {cols} FROM user_scenarios WHERE id = %s", (sid,))
+        return cur.fetchone()
+
+
+@pytest.fixture()
+def launches(monkeypatch):
+    started: list = []
+    monkeypatch.setattr(SB, "_start_pipeline_thread", lambda *a, **k: started.append(("pipeline", a[0])))
+    monkeypatch.setattr(SB, "_start_populate_job", lambda *a, **k: started.append(("search", a[0])))
+    return started
+
+
+def _listed(sid):
+    return next(s for s in SC.list_user_scenarios() if s["id"] == sid)
+
+
+# ── B: at startup, an existing scenario is left interrupted ──────────────────
+
+def test_an_existing_scenarios_interrupted_pipeline_is_not_relaunched_and_says_why(scenarios, launches, caplog):
+    _set(scenarios, OLD, "pipeline_status = 'running', pipeline_step = 'pico'")
+    with caplog.at_level("WARNING"):
+        SB._relaunch_orphans(only=OLD)
+    assert launches == []
+    status, step, restarts = _row(scenarios, OLD, "pipeline_status, pipeline_step, COALESCE(pipeline_restarts, 0)")
+    assert (status, step, restarts) == ("failed", SB.INTERRUPTED_STEP, 0)
+    assert all(i["scenario_id"] != OLD for i in SC.get_activity()["running"]), "it leaves /activity"
+    job = SC.get_user_scenario_pipeline_status(OLD)
+    assert job["overall_status"] == "error" and job["interrupted"] is True
+    assert "restart" in job["message"] and "relaunch it from the scenario" in job["message"]
+    assert _listed(OLD)["pipeline_interrupted"] is True
+    assert any(OLD in r.getMessage() and "scénario existant" in r.getMessage() for r in caplog.records), \
+        "one log line per decision"
+
+
+def test_an_existing_scenarios_interrupted_search_is_not_relaunched(scenarios, launches):
+    _set(scenarios, OLD, "pipeline_status = 'running', populate_status = 'running'")
+    SB._relaunch_orphans(only=OLD)
+    assert launches == [], "neither the search nor the pipeline that would follow it"
+    assert _row(scenarios, OLD, "pipeline_status, populate_status") == ("failed", "error")
+    assert SC.get_user_scenario_populate_status(OLD)["status"] == "error"
+    assert all(i["scenario_id"] != OLD for i in SC.get_activity()["running"])
+
+
+def test_an_interrupted_search_keeps_the_pipelines_step_and_its_mark_goes_with_the_next_search(
+        scenarios, launches, monkeypatch):
+    """The search alone was cut: the pipeline had finished. The mark of the search wrote
+    `pipeline_step`, so the finished pipeline's step was lost, and once the search was run again
+    and finished with no pipeline after it (AUTO_PIPELINE_AFTER_SEARCH=0, or a corpus that does
+    not start one), nothing rewrote the step: the card still said "interrupted"."""
+    _set(scenarios, OLD, "pipeline_status = 'done', pipeline_step = 'done', populate_status = 'running'")
+    SB._relaunch_orphans(only=OLD)
+    assert launches == []
+    status, step, populate, mark = _row(scenarios, OLD, "pipeline_status, pipeline_step, populate_status, "
+                                                         "populate_interrupted_at")
+    assert (status, step, populate) == ("done", "done", "error"), "the pipeline's own state is kept"
+    assert mark is not None
+    assert _listed(OLD)["pipeline_interrupted"] is True, "the card says the search was cut"
+    assert SC.get_user_scenario_populate_status(OLD)["interrupted"] is True
+    # The search is run again from the search page, and finishes: no pipeline follows it.
+    monkeypatch.setattr(threading, "Thread", _NoThread)
+    assert SC._launch_populate_job(OLD, "avian influenza", {}, 10, lang="en") == "started"
+    assert _row(scenarios, OLD, "populate_interrupted_at")[0] is None
+    _set(scenarios, OLD, "populate_status = 'done'")
+    assert _listed(OLD)["pipeline_interrupted"] is False
+    assert _row(scenarios, OLD, "pipeline_step")[0] == "done"
+    # "Rebuild everything" runs the search again too: it clears the mark as well.
+    _set(scenarios, OLD, "populate_interrupted_at = NOW(), populate_status = 'error'")
+    assert _listed(OLD)["pipeline_interrupted"] is True
+    assert SC._launch_full_pipeline(OLD, lang="en") == "started"
+    assert _row(scenarios, OLD, "populate_interrupted_at")[0] is None
+
+
+def test_an_interrupted_pipeline_keeps_its_mark_when_only_the_search_is_run_again(scenarios, launches, monkeypatch):
+    _set(scenarios, OLD, "pipeline_status = 'running', pipeline_step = 'pico'")
+    SB._relaunch_orphans(only=OLD)
+    assert _row(scenarios, OLD, "populate_interrupted_at")[0] is None, "no search was cut"
+    monkeypatch.setattr(threading, "Thread", _NoThread)
+    assert SC._launch_populate_job(OLD, "avian influenza", {}, 10, lang="en") == "started"
+    _set(scenarios, OLD, "populate_status = 'done'")
+    assert _row(scenarios, OLD, "pipeline_status, pipeline_step") == ("failed", SB.INTERRUPTED_STEP)
+    assert _listed(OLD)["pipeline_interrupted"] is True, "the pipeline itself was not run again"
+
+
+def test_a_new_scenarios_interrupted_pipeline_and_search_are_relaunched(scenarios, launches, caplog):
+    _set(scenarios, NEW, "pipeline_status = 'running'")
+    with caplog.at_level("WARNING"):
+        SB._relaunch_orphans(only=NEW)
+    assert launches == [("pipeline", NEW)]
+    assert _row(scenarios, NEW, "pipeline_status, pipeline_restarts") == ("running", 1)
+    assert any(NEW in r.getMessage() and "scénario neuf" in r.getMessage() for r in caplog.records)
+    launches.clear()
+    _set(scenarios, NEW, "pipeline_status = 'done', populate_status = 'running'")
+    SB._relaunch_orphans(only=NEW)
+    assert launches == [("search", NEW)]
+
+
+def test_a_new_scenario_is_young_and_has_never_finished_a_pipeline(scenarios, launches, monkeypatch):
+    # Created three days ago and never finished: stuck, not new.
+    _set(scenarios, NEW, "pipeline_status = 'running', created_at = NOW() - interval '3 days'")
+    SB._relaunch_orphans(only=NEW)
+    assert launches == [] and _row(scenarios, NEW, "pipeline_status")[0] == "failed"
+    # The bound is a setting.
+    monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "100")
+    _set(scenarios, NEW, "pipeline_status = 'running'")
+    SB._relaunch_orphans(only=NEW)
+    assert launches == [("pipeline", NEW)]
+    # Created an hour ago but already through a full pipeline: existing.
+    launches.clear()
+    monkeypatch.delenv("RELAUNCH_NEW_SCENARIO_HOURS")
+    _set(scenarios, NEW, "pipeline_status = 'running', created_at = NOW() - interval '1 hour', "
+                         "pipeline_done_at = NOW()")
+    SB._relaunch_orphans(only=NEW)
+    assert launches == []
+    assert SB.relaunch_new_scenario_hours() == 48
+    monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "forever")
+    assert SB.relaunch_new_scenario_hours() == 48
+
+
+# ── pipeline_done_at: written by a pipeline that finishes, backfilled once ───
+
+def test_the_backfill_runs_once_from_the_status_or_an_artefact(scenarios, launches):
+    done, art, none, failed, young, young_done, young_rerun = BACKFILL
+    with scenarios.cursor() as cur:
+        cur.execute("ALTER TABLE user_scenarios DROP COLUMN IF EXISTS pipeline_done_at")
+        for sid, status in ((done, "done"), (art, None), (none, None), (failed, "failed")):
+            cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_status, updated_at, "
+                        "created_at) VALUES (%s, 'bf', 'q', 'boolean', '{}', %s, TIMESTAMP '2026-09-01 10:00', "
+                        "TIMESTAMP '2026-08-01 10:00')", (sid, status))
+        # Created an hour ago: its search wrote the clustering, its pipeline runs. Not proof of a
+        # finished pipeline: it stays new, and the restart of this very deploy relaunches it.
+        # Its 'done' twin did finish one.
+        for sid, status in ((young, "running"), (young_done, "done")):
+            cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_status, created_at) "
+                        "VALUES (%s, 'bf', 'q', 'boolean', '{}', %s, LOCALTIMESTAMP - interval '1 hour')",
+                        (sid, status))
+            cur.execute("INSERT INTO scenario_settings (scenario_id, clustering_json) VALUES (%s, '{}'::jsonb)",
+                        (sid,))
+        # Created 20 hours ago; its first pipeline finished and wrote the LLM brief, and
+        # "Rebuild everything" runs again at the deploy. Only a paid run writes that brief: it
+        # finished a full pipeline, whatever its age, and is not relaunched as new.
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_status, created_at) "
+                    "VALUES (%s, 'bf', 'q', 'boolean', '{}', 'running', LOCALTIMESTAMP - interval '20 hours')",
+                    (young_rerun,))
+        cur.execute("INSERT INTO scenario_settings (scenario_id, clustering_json, evidence_brief_llm_json) "
+                    "VALUES (%s, '{}'::jsonb, '{}'::jsonb)", (young_rerun,))
+        cur.execute("UPDATE user_scenarios SET updated_at = NULL WHERE id = %s", (art,))
+        cur.execute("INSERT INTO scenario_settings (scenario_id, clustering_json) VALUES (%s, '{}'::jsonb)", (art,))
+        cur.execute("INSERT INTO scenario_settings (scenario_id) VALUES (%s)", (none,))
+    assert SC._ensure_pipeline_done_at() == "backfilled"
+    with scenarios.cursor() as cur:
+        cur.execute("SELECT id, pipeline_done_at FROM user_scenarios WHERE id = ANY(%s)", (list(BACKFILL),))
+        got = dict(cur.fetchall())
+    assert str(got[done]) == "2026-09-01 10:00:00", "its updated_at"
+    assert got[art] is not None, "an artefact without updated_at: now"
+    assert got[none] is None and got[failed] is None
+    assert got[young] is None, "a young scenario's artefact is the search's, not a finished pipeline"
+    assert got[young_done] is not None, "a young scenario's 'done' status is"
+    assert got[young_rerun] is not None, "an artefact only a paid run writes is, at any age"
+    assert SB.scenario_is_new(young) is True
+    assert SB.scenario_is_new(young_rerun) is False
+    SB._relaunch_orphans(only=young_rerun)
+    assert launches == [], "a scenario that finished a full pipeline is not relaunched"
+    assert _row(scenarios, young_rerun, "pipeline_status, pipeline_step") == ("failed", SB.INTERRUPTED_STEP)
+    # Once: a later 'done' (a budget-paused pipeline, say) is not taken for a finished one.
+    _set(scenarios, none, "pipeline_status = 'done'")
+    assert SC._ensure_pipeline_done_at() == "present"
+    assert _row(scenarios, none, "pipeline_done_at")[0] is None
+
+
+def test_a_pipeline_that_finishes_is_done_and_one_refused_by_the_ceiling_is_not(scenarios):
+    P._persist_pipeline_end(NEW, "done", step="done", progress=100)
+    done_at, paused_at = _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at")
+    assert done_at is not None and paused_at is None
+    assert SB.scenario_is_new(NEW) is False
+    _set(scenarios, NEW, "pipeline_done_at = NULL")
+    P._persist_pipeline_end(NEW, "done", step="done", progress=100, budget_paused_at=time.time())
+    done_at, paused_at = _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at")
+    assert done_at is None and paused_at is not None
+    assert SB.scenario_is_new(NEW) is True
+    assert _listed(NEW)["pipeline_budget_resume"] == "auto"
+
+
+# ── A: a pipeline whose paid steps the ceiling refused waits for the budget ──
+
+def _stub_the_pipeline(monkeypatch, refuse: bool):
+    """The steps after the corpus, quiet: no key, so the paid steps skip; the knowledge-graph
+    step stands for any paid step, and is refused by the ceiling when `refuse`."""
+    from api import actions, evidence, knowledge_graph, seir, variables
+
+    def _kg(sid):
+        if refuse:
+            llm_usage.check_allowed("concepts")
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "10")
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5 if refuse else 0.0)
+    monkeypatch.setattr(P, "_precompute_user_kg", _kg)
+    monkeypatch.setattr(P, "_clustering_docs", lambda *a, **k: ([], 0))
+    monkeypatch.setattr(knowledge_graph, "_precompute_concept_graph", lambda *a, **k: {})
+    monkeypatch.setattr(evidence, "_build_evidence_brief", lambda *a, **k: {})
+    monkeypatch.setattr(evidence, "store_evidence_brief", lambda *a, **k: None)
+    monkeypatch.setattr(evidence, "_generate_evidence_brief_llm", lambda *a, **k: None)
+    monkeypatch.setattr(variables, "_generate_variables_from_pico", lambda *a, **k: None)
+    monkeypatch.setattr(seir, "_precompute_seir_projection", lambda *a, **k: None)
+    monkeypatch.setattr(actions, "_generate_recommended_actions", lambda *a, **k: None)
+
+
+def _a_corpus(conn, sid):
+    with conn.cursor() as cur:
+        # Every column the real schema holds NOT NULL (title, source): on a database that
+        # applied schema.sql, an insert of the id alone failed before the test began.
+        cur.execute("INSERT INTO literature_document (id, title, source, project_context) "
+                    "VALUES (987001, 'ceiling test', 'test', 'literev') ON CONFLICT DO NOTHING")
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id) VALUES (%s, 987001) "
+                    "ON CONFLICT DO NOTHING", (sid,))
+    _set(conn, sid, "populate_status = 'done'")
+
+
+def test_a_pipeline_refused_by_the_ceiling_waits_for_the_budget(scenarios, monkeypatch):
+    _a_corpus(scenarios, NEW)
+    _stub_the_pipeline(monkeypatch, refuse=True)
+    P._run_user_scenario_full_pipeline(NEW, "avian influenza", {}, lang="en")
+    status, done_at, paused_at = _row(scenarios, NEW, "pipeline_status, pipeline_done_at, pipeline_budget_paused_at")
+    assert status == "done" and done_at is None and paused_at is not None
+    job = SC._user_scenario_pipeline_jobs[NEW]
+    assert job["overall_status"] == "done" and job["waiting_budget"] == "auto"
+    assert "plafond quotidien" in job["message"]
+    assert job["steps"]["knowledge_graph"]["status"] == "error"
+    assert llm_usage.COST_CEILING_MARKER in job["steps"]["knowledge_graph"]["error"], "the step says why"
+    assert all(i["scenario_id"] != NEW for i in SC.get_activity()["running"])
+    assert _listed(NEW)["pipeline_budget_resume"] == "auto"
+
+
+def test_a_pipeline_the_ceiling_did_not_touch_has_finished(scenarios, monkeypatch):
+    _a_corpus(scenarios, NEW)
+    _stub_the_pipeline(monkeypatch, refuse=False)
+    P._run_user_scenario_full_pipeline(NEW, "avian influenza", {}, lang="en")
+    done_at, paused_at = _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at")
+    assert done_at is not None and paused_at is None
+    assert "waiting_budget" not in SC._user_scenario_pipeline_jobs[NEW]
+
+
+def test_a_refusal_of_someone_elses_call_after_the_last_paid_step_does_not_pause_the_run(scenarios, monkeypatch):
+    """The run's last paid call takes the day over ten dollars and goes through; a second
+    later the background worker is refused, and the application pauses. That run has finished:
+    the ceiling refused nothing of its own."""
+    from api import actions
+    _a_corpus(scenarios, NEW)
+    _stub_the_pipeline(monkeypatch, refuse=False)
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
+
+    def _background_refused():
+        try:
+            llm_usage.check_allowed("bg_pico")
+        except llm_usage.LLMCallBlocked as exc:
+            C._pause_after_llm_error(exc)
+
+    def _last_paid_step(*a, **k):
+        t = threading.Thread(target=_background_refused)
+        t.start()
+        t.join()
+    monkeypatch.setattr(actions, "_generate_recommended_actions", _last_paid_step)
+    try:
+        P._run_user_scenario_full_pipeline(NEW, "avian influenza", {}, lang="en")
+        assert llm_usage.COST_CEILING_MARKER in (C._openai_pause_reason() or ""), "the background was refused"
+    finally:
+        C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+    done_at, paused_at = _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at")
+    assert done_at is not None and paused_at is None
+    assert "waiting_budget" not in SC._user_scenario_pipeline_jobs[NEW]
+    assert llm_usage.current_ceiling_scope() is None, "the run's scope closes with it"
+
+
+def test_a_refusal_in_a_worker_of_this_run_pauses_it(scenarios, monkeypatch):
+    """A pass creates its client in the run's thread, then hands it to a pool of workers, and
+    swallows what they are refused: the run still hears the ceiling."""
+    from concurrent.futures import ThreadPoolExecutor
+    import types
+    _a_corpus(scenarios, NEW)
+    _stub_the_pipeline(monkeypatch, refuse=False)
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
+    sent = []
+
+    def _concept_pass(sid):
+        create = lambda **kw: sent.append(kw)                          # noqa: E731
+        client = llm_usage.instrument(types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
+            embeddings=types.SimpleNamespace(create=create)), "concepts")
+
+        def _work(_):
+            try:
+                client.chat.completions.create(model="gpt-5.6-luna", messages=[])
+            except llm_usage.LLMCallBlocked:
+                return "transient"
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            list(ex.map(_work, range(2)))
+    monkeypatch.setattr(P, "_precompute_user_kg", _concept_pass)
+    P._run_user_scenario_full_pipeline(NEW, "avian influenza", {}, lang="en")
+    assert sent == []
+    done_at, paused_at = _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at")
+    assert done_at is None and paused_at is not None
+    assert SC._user_scenario_pipeline_jobs[NEW]["waiting_budget"] == "auto"
+
+
+def test_a_step_that_reports_the_ceiling_is_this_runs_refusal():
+    """The structured extraction runs in its own thread, with its own client: its step carries
+    the reason its job stopped on."""
+    reason = "calls refused: daily OpenAI budget reached ($10.10 of $10.00 today); calls resume at midnight"
+    assert P._budget_refusal_of_this_run(None, {"steps": {"extraction": {"status": "done", "paused": reason}}})
+    assert P._budget_refusal_of_this_run(None, {"steps": {"pico": {"status": "done", "paused": "4 failures in a row"},
+                                                          "embed": {"status": "done", "stopped": None}}}) is None
+    assert P._budget_refusal_of_this_run(None, None) is None
+    with llm_usage.ceiling_scope() as scope:
+        scope.note(reason)
+    assert P._budget_refusal_of_this_run(scope, {}) == scope.refused_at
+
+
+# ── A: an extraction the pipeline left running settles the run when it ends ──
+
+CEILING_REASON = ("calls refused: daily OpenAI budget reached ($10.04 of $10.00 today); "
+                  "calls resume at midnight Geneva time")
+
+
+@pytest.fixture()
+def extraction_job(monkeypatch):
+    """A real extraction job, started through `start_extraction`, whose work waits for the test
+    to let it end, with the reason it stopped on (None: it went to the end)."""
+    from api import extraction as EX
+    gate, outcome = threading.Event(), {"paused": None}
+
+    def _work(sid, *a, **k):
+        assert gate.wait(10), "the test never let the extraction end"
+        with EX._jobs_lock:
+            EX._jobs[sid]["paused"] = outcome["paused"]
+        return {"total": 0, "done": 0, "failed": 0}
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")                     # read, never used
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "10")
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    monkeypatch.setattr(EX, "_extract_scenario", _work)
+    C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0                             # no pause left by another test
+
+    def _end(sid, paused):
+        outcome["paused"] = paused
+        thread = next(t for t in threading.enumerate() if t.name == f"extraction-{sid}")
+        gate.set()
+        thread.join(10)
+        assert not thread.is_alive()
+    yield EX, _end
+    gate.set()
+
+
+def _the_pipeline_ends_with_its_extraction_running(conn, EX, sid):
+    """What the end of `_run_user_scenario_full_pipeline` does when its extraction step is
+    still running: the state "done", in the database and in memory, then the hand-over."""
+    done_before = _row(conn, sid, "pipeline_done_at")[0]
+    assert EX.start_extraction(sid)["status"] == "started"
+    P._persist_pipeline_end(sid, "done", step="done", progress=100, extraction_left_running=True)
+    SC._user_scenario_pipeline_jobs[sid] = {"overall_status": "done", "steps": {}}
+    assert _row(conn, sid, "pipeline_status, pipeline_done_at, pipeline_budget_paused_at") \
+        == ("done", done_before, None), "neither finished nor waiting yet: the extraction's end will say"
+    return EX.when_extraction_ends(sid, lambda paused: P._close_pipeline_after_extraction(sid, paused))
+
+
+def test_an_extraction_stopped_by_the_ceiling_after_the_pipeline_ended_waits_for_the_budget(
+        scenarios, extraction_job, relaunched, monkeypatch):
+    """The pipeline waits an hour for the extraction, then ends while it runs on. It wrote
+    `pipeline_done_at` then: the ceiling stopped the extraction at 17:00, nothing marked the run,
+    and the new scenario's extraction stayed partial until someone clicked it again."""
+    EX, end = extraction_job
+    assert _the_pipeline_ends_with_its_extraction_running(scenarios, EX, NEW) is True
+    end(NEW, CEILING_REASON)
+    done_at, paused_at = _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at")
+    assert done_at is None and paused_at is not None
+    assert SB.scenario_is_new(NEW) is True
+    assert _listed(NEW)["pipeline_budget_resume"] == "auto"
+    assert SC._user_scenario_pipeline_jobs[NEW]["waiting_budget"] == "auto"
+    # Relaunched once the Geneva day has turned, not before.
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == []
+    _set(scenarios, NEW, "pipeline_budget_paused_at = %s", llm_usage.budget_day_start() - timedelta(hours=1))
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [NEW]
+    assert relaunched == [(NEW, "en")]
+
+
+def test_an_extraction_that_goes_to_the_end_finishes_the_pipeline(scenarios, extraction_job):
+    EX, end = extraction_job
+    _the_pipeline_ends_with_its_extraction_running(scenarios, EX, NEW)
+    end(NEW, None)
+    done_at, paused_at = _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at")
+    assert done_at is not None and paused_at is None
+    assert SB.scenario_is_new(NEW) is False
+    assert "waiting_budget" not in SC._user_scenario_pipeline_jobs[NEW]
+
+
+def test_an_existing_scenarios_extraction_stopped_by_the_ceiling_waits_for_the_user(scenarios, extraction_job,
+                                                                                   relaunched):
+    EX, end = extraction_job
+    _the_pipeline_ends_with_its_extraction_running(scenarios, EX, OLD)
+    end(OLD, CEILING_REASON)
+    assert _row(scenarios, OLD, "pipeline_budget_paused_at")[0] is not None
+    assert _listed(OLD)["pipeline_budget_resume"] == "manual"
+    _set(scenarios, OLD, "pipeline_budget_paused_at = %s", llm_usage.budget_day_start() - timedelta(hours=1))
+    assert SB.relaunch_budget_paused_pipelines(only=OLD) == [] and relaunched == []
+
+
+def test_a_newer_pipeline_reads_the_extraction_itself(scenarios, extraction_job):
+    """Relaunched while the extraction runs, the next pipeline waits for that same job and reads
+    its end: the first one's hand-over writes nothing."""
+    EX, end = extraction_job
+    _the_pipeline_ends_with_its_extraction_running(scenarios, EX, NEW)
+    _set(scenarios, NEW, "pipeline_status = 'running'")
+    end(NEW, CEILING_REASON)
+    assert _row(scenarios, NEW, "pipeline_done_at, pipeline_budget_paused_at") == (None, None)
+
+
+def test_an_extraction_already_over_settles_the_run_at_once(scenarios, extraction_job):
+    EX, end = extraction_job
+    assert EX.start_extraction(NEW)["status"] == "started"
+    end(NEW, CEILING_REASON)
+    P._persist_pipeline_end(NEW, "done", step="done", progress=100, extraction_left_running=True)
+    assert EX.when_extraction_ends(NEW, lambda paused: P._close_pipeline_after_extraction(NEW, paused)) is False
+    assert _row(scenarios, NEW, "pipeline_budget_paused_at")[0] is not None
+
+
+def test_the_pipeline_hands_its_end_to_an_extraction_it_left_running():
+    """The run's end, in order: the extraction step still running is read, `pipeline_done_at`
+    is left to the extraction, and the hand-over comes after the state "done"."""
+    src = inspect.getsource(P._run_user_scenario_full_pipeline)
+    assert '.get("still_running")' in src
+    assert "extraction_left_running=_extraction_left_running" in src
+    assert src.index("_end_pipeline_job(_user_scenario_pipeline_jobs[scenario_id], \"done\"") \
+        < src.index("when_extraction_ends(scenario_id")
+
+
+# ── A: resumed the next day, once, for a new scenario only ───────────────────
+
+@pytest.fixture()
+def relaunched(monkeypatch):
+    started: list = []
+    monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append((sid, lang)) or "started")
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "10")
+    return started
+
+
+def test_a_new_scenario_paused_by_the_ceiling_is_relaunched_once_after_the_day_turns(scenarios, relaunched, monkeypatch):
+    _set(scenarios, NEW, "pipeline_status = 'done', pipeline_budget_paused_at = NOW()")
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [], "today's pause waits for midnight"
+    yesterday = llm_usage.budget_day_start() - timedelta(hours=1)
+    _set(scenarios, NEW, "pipeline_budget_paused_at = %s", yesterday)
+    # The day has turned, but calls are still refused: the ceiling (raised by hand, say)...
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == []
+    # ... or a pause of the application.
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    C._trip_openai_cooldown(60, reason="calls refused: a refused key")
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == []
+    C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+    assert _row(scenarios, NEW, "pipeline_budget_paused_at")[0] is not None, "still waiting"
+    # Calls allowed again: relaunched, through the application's launcher, in its language.
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [NEW]
+    assert relaunched == [(NEW, "en")]
+    assert _row(scenarios, NEW, "pipeline_budget_paused_at")[0] is None
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [], "once"
+    assert relaunched == [(NEW, "en")]
+
+
+def test_an_existing_scenario_paused_by_the_ceiling_is_never_relaunched(scenarios, relaunched, monkeypatch):
+    yesterday = llm_usage.budget_day_start() - timedelta(hours=1)
+    _set(scenarios, OLD, "pipeline_status = 'done', pipeline_budget_paused_at = %s", yesterday)
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    assert SB.relaunch_budget_paused_pipelines(only=OLD) == []
+    assert relaunched == []
+    assert _row(scenarios, OLD, "pipeline_budget_paused_at")[0] is not None, "it waits for the user"
+    assert _listed(OLD)["pipeline_budget_resume"] == "manual"
+
+
+def test_new_is_decided_once_at_the_refusal_and_the_card_says_what_the_relaunch_does(scenarios, relaunched,
+                                                                                    monkeypatch):
+    """A scenario 45 hours old when the ceiling refused its steps was told "resumes on its own";
+    at midnight it is 49 hours old. The relaunch read the age again then, and skipped it for
+    good. The rule is read at the refusal, by the pipeline's end, the list and the relaunch."""
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    paused = llm_usage.budget_day_start() - timedelta(hours=1)          # yesterday, Geneva time
+    _set(scenarios, NEW, "pipeline_status = 'done', pipeline_budget_paused_at = %s, "
+                         "created_at = CAST(CAST(%s AS TIMESTAMPTZ) - interval '45 hours' AS TIMESTAMP)",
+         paused, paused)
+    _set(scenarios, OLD, "pipeline_status = 'done', pipeline_done_at = NULL, pipeline_budget_paused_at = %s, "
+                         "created_at = CAST(CAST(%s AS TIMESTAMPTZ) - interval '50 hours' AS TIMESTAMP)",
+         paused, paused)
+    # Both are older than 48 hours by now, or will be: the age at the refusal decides.
+    assert SB.budget_pause_resumes_alone(NEW) is True
+    assert SB.budget_pause_resumes_alone(OLD) is False
+    assert _listed(NEW)["pipeline_budget_resume"] == "auto"
+    assert _listed(OLD)["pipeline_budget_resume"] == "manual"
+    monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "46")
+    assert SB.budget_pause_resumes_alone(NEW) is True
+    monkeypatch.setenv("RELAUNCH_NEW_SCENARIO_HOURS", "44")
+    assert SB.budget_pause_resumes_alone(NEW) is False, "the bound is the same setting"
+    monkeypatch.delenv("RELAUNCH_NEW_SCENARIO_HOURS")
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [NEW], "what the card promised"
+    assert SB.relaunch_budget_paused_pipelines(only=OLD) == []
+    assert relaunched == [(NEW, "en")]
+
+
+def test_the_relaunch_respects_a_running_job_and_the_launcher_clears_the_mark(scenarios, relaunched, monkeypatch):
+    yesterday = llm_usage.budget_day_start() - timedelta(hours=1)
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    _set(scenarios, NEW, "pipeline_status = 'running', pipeline_budget_paused_at = %s", yesterday)
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [], "a pipeline already runs"
+    _set(scenarios, NEW, "pipeline_status = 'done', populate_status = 'running'")
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [], "a search runs, and chains its own"
+    # The user relaunching it by hand is the relaunch it waited for.
+    monkeypatch.setattr(threading, "Thread", _NoThread)
+    _set(scenarios, NEW, "populate_status = 'done'")
+    assert SC._launch_full_pipeline(NEW, lang="en") == "started"
+    assert _row(scenarios, NEW, "pipeline_budget_paused_at")[0] is None
+
+
+def test_the_background_worker_runs_the_relaunch_every_cycle():
+    worker = inspect.getsource(SB.startup_event)
+    assert "relaunch_budget_paused_pipelines()" in worker
+    assert worker.index("relaunch_budget_paused_pipelines()") < worker.index("_backfill_abstracts_once(")
