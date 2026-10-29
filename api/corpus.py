@@ -12,7 +12,8 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text, bindparam
 
-from .core import _openai_pause_reason, _pause_after_llm_error, app, engine, require_api_key
+from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, redact_keys,
+                   require_api_key)
 from .documents import EmbeddingStopped, _embed_chunks_resilient
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
 
@@ -480,12 +481,18 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     """Force l'indexation (embedding) des chunks « en attente » - à la demande, avec
     EXACTEMENT le sélecteur du worker d'arrière-plan. Vide immédiatement le petit
     reliquat sans attendre le cycle de 30 s. Traite au plus `limit` chunks (synchrone) ;
-    renvoie le nombre embeddé et le reliquat restant."""
+    renvoie le nombre embeddé et le reliquat restant.
+
+    En pause, la réponse dit LAQUELLE (`reason`) : le panneau annonçait « quota OpenAI »
+    pour toute pause, y compris celle d'un EMBEDDING_MODEL que le fournisseur refuse (404),
+    et l'opérateur attendait un quota qui n'était pas en cause. Un arrêt en cours de route
+    garde sa cause dans `error`."""
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
-    if _openai_pause_reason("embedding"):
-        return {"embedded": 0, "remaining": None, "cooldown": True}
+    reason = _openai_pause_reason("embedding")
+    if reason:
+        return {"embedded": 0, "remaining": None, "cooldown": True, "reason": redact_keys(reason)}
 
     # Sélecteur IDENTIQUE au worker (schema_boot) et au compteur « en attente » :
     # types standard, contenu embeddable (> 20 car.), quarantaine après 3 échecs.
@@ -514,7 +521,7 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
         embedded, failed = _embed_chunks_resilient(client, list(rows))
     except EmbeddingStopped as stop:              # quota, panne, configuration : rien n'est compté
         _pause_after_llm_error(stop.cause, role="embedding")
-        embedded, failed, error = stop.embedded, stop.failed, str(stop.cause)
+        embedded, failed, error = stop.embedded, stop.failed, redact_keys(stop.cause)
     if failed:
         with engine.begin() as cu:
             cu.execute(

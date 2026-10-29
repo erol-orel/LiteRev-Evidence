@@ -478,7 +478,8 @@ def background_pico_sql() -> str:
 
     Les articles pris sont ceux de LA règle (`enrichment.pico_todo_sql`), celle du lot, de
     l'étape du pipeline et du panneau : sans PICO, d'un PICO faible, ou d'un PICO lu dans le
-    résumé alors que le texte intégral est disponible depuis. Le worker en avait une autre,
+    résumé alors qu'un texte intégral est rangé depuis (ses morceaux, pas le drapeau
+    `has_fulltext`, qu'un lien suffisait à poser). Le worker en avait une autre,
     et le panneau annonçait un « à faire » qui n'était pas ce qu'il prenait (audit A1-08).
     Les articles jamais traités passent en premier. Pur : aucune connexion."""
     from .scenario_store import scenario_scope_sql   # lazy: une seule définition de la porte
@@ -1048,8 +1049,9 @@ def _ensure_bibliographic_columns():
         #   abstract_backfill_attempted : ne pas redemander sans fin à Europe PMC le résumé
         #     d'une notice qui n'en a pas, sinon le même lot bloque la file ;
         #   pico_fulltext_attempted : ne ré-extraire le PICO « texte intégral » qu'une fois,
-        #     sinon un article marqué has_fulltext sans morceau de texte exploitable
-        #     repasse à chaque cycle de 30 s ;
+        #     sinon un article dont les morceaux de texte intégral n'ont pas d'extrait
+        #     exploitable repasse à chaque cycle de 30 s. Posé quand des morceaux ont été
+        #     lus, jamais sur le seul drapeau has_fulltext (enrichment.pico_one) ;
         #   pico_attempts : borner les échecs DÉTERMINISTES (sortie LLM malformée, à
         #     température 0), qui sans cela étaient repayés à chaque cycle.
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS abstract_backfill_attempted BOOLEAN DEFAULT FALSE",

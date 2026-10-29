@@ -531,6 +531,77 @@ def test_the_worker_the_batch_and_the_panel_take_the_same_articles(seeded):
     assert counts["relevant_pico_done"] + counts["relevant_pico_todo"] <= counts["relevant_total"]
 
 
+def test_a_flag_with_no_text_stored_is_not_a_full_text_to_read(seeded, monkeypatch):
+    """`has_fulltext` was long set as soon as Unpaywall returned a link, with no text stored.
+    An article so flagged, holding a confident PICO read from its abstract, was counted "to
+    do" by the panel, taken by the scenario and global batches, read again from the same
+    abstract, and marked tried: its full text, downloaded later, was never read (review of
+    WP-07). "The full text arrived" is asked of the stored chunks, as the extraction does."""
+    from sqlalchemy import text
+    _cooldown_off(monkeypatch)
+    with seeded.cursor() as cur:
+        # Both flagged, both read from the abstract; only 9802 has its text stored.
+        for i in (9801, 9802):
+            cur.execute("UPDATE literature_document SET pico_attempts = 0, has_fulltext = TRUE, pico_json ="
+                        " '{\"pico_confidence\": 0.9, \"pico_source\": \"abstract\"}' WHERE id = %s", (i,))
+        cur.execute("UPDATE literature_document SET pico_attempts = 3 WHERE id = 9804")
+
+    taken: dict = {}
+
+    def _capture(name):
+        def run(rows, client, **kw):
+            taken[name] = {int(r["id"]) for r in rows} & set(IDS)
+            return {"done": 0, "failed": 0, "transient": 0, "skipped": 0, "busy": 0}
+        return run
+
+    def _state():
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.setattr(llm_usage, "MeteredOpenAI", lambda *a, **k: object())
+        monkeypatch.setattr(E, "run_pico_rows", _capture("scenario"))
+        E.extract_pico_batch(scenario_id=SID, scope="all")
+        monkeypatch.setattr(E, "run_pico_rows", _capture("global"))
+        E.extract_pico_batch()
+        with main.engine.connect() as c:
+            counts = c.execute(text(E._scope_counts_sql()), {"sid": SID}).mappings().first()
+            worker = {r["id"] for r in c.execute(text(SB.background_pico_sql()), {"lim": 1_000_000}).mappings()
+                      if r["id"] in IDS}
+        return counts, worker
+    counts, worker = _state()
+    assert taken["scenario"] == taken["global"] == worker == {9802}
+    assert counts["all_pico_todo"] == 1 and counts["all_pico_done"] == 1, "9801 is done, not to do"
+
+    # Given the row anyway, the abstract is read again, and nothing marks a full text tried.
+    row = {"id": 9801, "title": "t", "abstract": ABSTRACT, "has_fulltext": True}
+    read: list = []
+
+    def answer(source):
+        def extract(client, title, abstract, chunks, **kw):
+            read.append(list(chunks))
+            return {"P": "poultry workers", "pico_confidence": 0.9, "pico_source": source}, source
+        return extract
+    monkeypatch.setattr(E, "extract_pico", answer("abstract"))
+    assert E.pico_one(row, client=None, label="test") == "done" and read == [[]]
+    assert _col(seeded, "literature_document", "pico_fulltext_attempted", 9801) is not True
+    monkeypatch.setattr(E, "extract_pico", lambda *a, **k: (_ for _ in ()).throw(PicoUnreadable("garbage")))
+    assert E.pico_one(row, client=None, label="test") == "failed"
+    assert _col(seeded, "literature_document", "pico_fulltext_attempted", 9801) is not True
+    assert _col(seeded, "literature_document", "pico_attempts", 9801) == 2
+
+    # Its text stored at last: to do, read from the full text once, then tried and done.
+    with seeded.cursor() as cur:
+        cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) VALUES "
+                    "(9801, 0, %s, 'fulltext_section')", ("Methods. " + ABSTRACT * 8,))
+    counts, worker = _state()
+    assert taken["scenario"] == taken["global"] == worker == {9801, 9802}
+    assert counts["all_pico_todo"] == 2 and counts["all_pico_done"] == 0
+    monkeypatch.setattr(E, "extract_pico", answer("fulltext"))
+    assert E.pico_one(row, client=None, label="test") == "done" and read[-1] and read[-1][0].startswith("Methods.")
+    assert _col(seeded, "literature_document", "pico_fulltext_attempted", 9801) is True
+    counts, worker = _state()
+    assert taken["scenario"] == taken["global"] == worker == {9802}
+    assert counts["all_pico_todo"] == 1 and counts["all_pico_done"] == 1
+
+
 def test_the_batch_takes_exactly_the_panels_todo(seeded, monkeypatch):
     with seeded.cursor() as cur:
         cur.execute("UPDATE literature_document SET pico_attempts = 3 WHERE id = 9804")
@@ -717,6 +788,36 @@ def test_the_admin_route_charges_no_chunk_for_a_refused_key(seeded, monkeypatch)
     worker = inspect.getsource(SB.startup_event)
     assert "except EmbeddingStopped as _stop:" in worker
     assert '_pause_after_llm_error(_stop.cause, role="embedding")' in worker
+
+
+def test_the_admin_route_says_which_pause_holds_it(monkeypatch):
+    """Force index answered "Paused (OpenAI quota)" for any pause of the embedding, a model
+    the provider refuses (a 404) included: the operator waited on a quota that was not the
+    cause, and the reason held by the pause was thrown away (review of WP-07)."""
+    import pathlib
+
+    from fastapi.testclient import TestClient
+
+    from api import corpus as CO
+    _cooldown_off(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    calls: list = []
+    monkeypatch.setattr(CO, "_embed_chunks_resilient", lambda *a, **k: calls.append(1) or (0, []))
+    C._pause_after_llm_error(NotFoundError("The model `text-embedding-9` does not exist"), role="embedding")
+    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers={"X-API-Key": "test-write-key"}).json()
+    assert body["cooldown"] is True and body["embedded"] == 0 and calls == []
+    assert "text-embedding-9" in body["reason"] and "quota" not in body["reason"]
+    # The button shows that reason, and the cause of a stop met on the way, in both languages.
+    root = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "src"
+    for lang in ("en", "fr"):
+        lines = (root / "i18n" / "locales" / f"{lang}.ts").read_text(encoding="utf-8").splitlines()
+        cooldown = next(ln for ln in lines if "forceIndexCooldown:" in ln)
+        stopped = next(ln for ln in lines if "forceIndexStopped:" in ln)
+        assert "{reason}" in cooldown and "quota" not in cooldown.lower(), cooldown
+        assert "{error}" in stopped, stopped
+    app = (root / "App.tsx").read_text(encoding="utf-8")
+    assert '.replace("{reason}", r.reason' in app and '.replace("{error}", r.error)' in app
+    assert "reason?: string;" in (root / "lib" / "api.ts").read_text(encoding="utf-8")
 
 
 # ── A1-14 (review): an outage met mid-page does not skip the rest of the page ──
