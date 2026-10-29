@@ -833,3 +833,51 @@ belongs in the startup DDL, never in a worker.
 (the panel's `done` contains each worker's own predicate, and no bare literal), that the
 panel counts as done what no pass will produce, and that dropping those three columns
 reproduces the `unknown` rows while the startup DDL brings them back.
+
+---
+
+## 19. The tables, the columns and the indexes are created at startup (WP-17)
+
+Every table and column a request reads is created when the API starts, before it serves:
+`api/schema_boot.py` plays `STARTUP_SCHEMA` when `main` imports the `api` modules, one
+statement per transaction, and a statement that fails is counted in `/health`
+`schema.ok`, which the deploy reads. No route creates a table, an index or a column any
+more: the question history used to run a `CREATE TABLE` and a `CREATE INDEX` on every
+read, the scorer asked the catalogue for its columns twice per batch, and the alert
+subscriptions existed only after the first subscription.
+
+The indexes are built by the API itself, in its background thread
+(`_ensure_performance_indexes`), `CONCURRENTLY IF NOT EXISTS`: the first start after the
+deploy builds the new ones without blocking a write (a few minutes on the library), and
+every later start finds them and does nothing. Nothing is done by hand. The new ones:
+
+| Index | Serves |
+|---|---|
+| `ix_doc_chunk_unembedded` | the chunks the worker embeds every 30 s |
+| `ix_litdoc_abstract_todo_<digest>` | the notices whose abstract the worker asks Europe PMC for |
+| `ix_litdoc_pico_todo_<digest>` | the articles whose PICO the worker extracts |
+| `ix_litdoc_scenario_type` | the alert digests (the legacy `scenario_type` branch) |
+| `ix_litdoc_external_id_lower` | the live panel's "already in the library" check |
+| `ix_litdoc_title_norm_missing` | the boot check before the `title_norm` backfill |
+
+The `<digest>` is the digest of the rule the index serves (`abstract_backfill_todo_sql`,
+`enrichment.pico_todo_sql`): when the rule changes, the next start builds the new index
+and drops the old one. `ix_article_scenarios_scenario` and `ix_litdoc_is_duplicate` are
+dropped at startup (the first repeats the head of the primary key, the second indexed a
+boolean false on nearly every row).
+
+To check, on the database (read-only):
+
+```sql
+-- every index valid, none left half-built by a restart
+SELECT indexrelid::regclass, indisvalid FROM pg_index
+ WHERE indexrelid::regclass::text ~ '^ix_(doc_chunk_unembedded|litdoc_(abstract_todo|pico_todo|scenario_type|external_id_lower|title_norm_missing))';
+-- the worker's indexes are read: idx_scan grows every 30 s
+SELECT indexrelname, idx_scan FROM pg_stat_user_indexes
+ WHERE indexrelname ~ '^ix_(doc_chunk_unembedded|litdoc_(abstract_todo|pico_todo))';
+```
+
+And, to see that a GET writes no DDL: `ALTER SYSTEM SET log_statement = 'ddl'; SELECT
+pg_reload_conf();` as a superuser, open a few scenario pages, read the PostgreSQL log, then
+`ALTER SYSTEM RESET log_statement; SELECT pg_reload_conf();`. The only DDL lines are those
+of a start of the API (each deploy), never one per request.
