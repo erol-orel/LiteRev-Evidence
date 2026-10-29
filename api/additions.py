@@ -910,14 +910,16 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
     """Compléter les résumés manquants depuis Crossref (une notice à la fois), puis OpenAlex
     (un appel par page de ABSTRACT_FETCH_PAGE notices). Renvoie le compte.
 
-    Le travail avance par pages et S'ARRÊTE au premier 429 de l'une ou l'autre source
-    (`stopped`), au lieu d'insister jusqu'au bout de la liste sur le budget OpenAlex que
-    tout le serveur partage (audit A4-37). Les résumés que la page a déjà trouvés sont
-    écrits AVANT l'arrêt : un 429 d'OpenAlex, ou de Crossref au milieu de la page, jetait
-    ceux que Crossref venait de rendre, et un jour de budget OpenAlex épuisé ne comblait
-    rien. Écrit UNIQUEMENT le résumé : rien d'autre de la notice n'est touché, et un article
-    qui en reçoit un redevient scorable : son chunk est réécrit et son score remis à NULL
-    (`_after_abstracts_filled`, audit A4-32)."""
+    Le travail avance par pages et n'insiste pas sur une source qui répond 429 (`stopped`).
+    Un 429 d'OpenAlex ARRÊTE OpenAlex pour le reste du travail, au lieu d'insister jusqu'au
+    bout de la liste sur le budget que tout le serveur partage (audit A4-37), mais Crossref,
+    qui n'a pas ce budget, continue page par page : arrêter tout le travail laissait en
+    tête de liste, à chaque relance du jour, les notices qu'OpenAlex n'avait pas pu
+    servir, et chaque relance comblait moins que la précédente. Un 429 de Crossref arrête
+    le travail. Les résumés que la page a déjà trouvés sont écrits AVANT l'arrêt : un 429
+    jetait ceux que Crossref venait de rendre. Écrit UNIQUEMENT le résumé : rien d'autre de
+    la notice n'est touché, et un article qui en reçoit un redevient scorable : son chunk
+    est réécrit et son score remis à NULL (`_after_abstracts_filled`, audit A4-32)."""
     import time as _t
     rows = _articles_missing_an_abstract(scenario_id)
     if limit and limit > 0:
@@ -927,10 +929,21 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
                 "started_at": datetime.now(timezone.utc).isoformat(), "finished_at": None})
     filled_ids: list[int] = []
     stopped: str | None = None
+    openalex_off = False
+
+    def _stop(e: SourceRateLimited) -> None:
+        nonlocal stopped
+        stopped = f"{stopped}, {e}" if stopped else str(e)
+        job["stopped"] = stopped
+
     try:
         for _start in range(0, len(rows), ABSTRACT_FETCH_PAGE):
             page = rows[_start:_start + ABSTRACT_FETCH_PAGE]
             found: dict[int, str] = {}
+            # La page a reçu toutes ses réponses : Crossref pour chaque notice, OpenAlex pour
+            # ce qui manquait encore.
+            answered = False
+            crossref_stopped = False
             try:
                 # Crossref d'abord, une notice à la fois : pas de budget partagé de ce côté.
                 for r in page:
@@ -940,18 +953,30 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
                     if abstract and len(abstract) > 30:
                         found[int(r["id"])] = abstract
                     _t.sleep(ABSTRACT_FETCH_PAUSE_S)
-                # OpenAlex ensuite, UN appel pour ce qui manque encore dans la page.
+            except SourceRateLimited as e:
+                # L'arrêt est noté, la page écrite, puis le travail s'arrête : ce que Crossref
+                # a déjà rendu n'est pas jeté avec la page.
+                _stop(e)
+                crossref_stopped = True
+            if not crossref_stopped:
+                # OpenAlex ensuite, UN appel pour ce qui manque encore dans la page, tant
+                # qu'il n'a pas répondu 429.
                 rest = [r for r in page if int(r["id"]) not in found]
-                if rest:
-                    by_doi = _openalex_abstracts_by_dois([(r.get("doi") or "") for r in rest])
+                answered = not rest
+                if rest and not openalex_off:
+                    try:
+                        by_doi = _openalex_abstracts_by_dois([(r.get("doi") or "") for r in rest])
+                        answered = True
+                    except SourceRateLimited as e:
+                        _stop(e)
+                        openalex_off = True
+                        by_doi = {}
+                        logger.warning(f"abstracts {scenario_id}: {e}, OpenAlex n'est plus appelé, "
+                                       f"Crossref continue")
                     for r in rest:
                         abstract = by_doi.get((r.get("doi") or "").strip().lower())
                         if abstract and len(abstract) > 30:
                             found[int(r["id"])] = abstract
-            except SourceRateLimited as e:
-                # L'arrêt est noté, la page écrite, puis le travail s'arrête : ce que Crossref
-                # a déjà rendu n'est pas jeté avec la page.
-                stopped = str(e)
             for r in page:
                 abstract = found.get(int(r["id"]))
                 if abstract:
@@ -965,12 +990,12 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
                             filled_ids.append(int(r["id"]))
                     except Exception as e:                   # noqa: BLE001
                         logger.warning(f"abstract write {r['id']}: {e}")
-                # Une page arrêtée ne compte comme faites que les notices qu'elle a comblées :
-                # les autres n'ont pas reçu toutes leurs réponses.
-                if abstract or not stopped:
+                # Une page à qui une source a manqué ne compte comme faites que les notices
+                # qu'elle a comblées : les autres n'ont pas reçu toutes leurs réponses.
+                if abstract or answered:
                     job["done"] = job.get("done", 0) + 1
                 job["filled"] = len(filled_ids)
-            if stopped:
+            if crossref_stopped:
                 logger.warning(f"abstracts {scenario_id}: arrêt après {job.get('done', 0)} notices, "
                                f"{len(filled_ids)} résumés écrits, {stopped}")
                 break
