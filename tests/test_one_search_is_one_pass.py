@@ -702,7 +702,9 @@ def _store_spec(conn, fingerprint: str) -> None:
                 variables_generated_at = '2026-10-01 00:00:00', variables_lang = 'fr',
                 variables_i18n = EXCLUDED.variables_i18n, seir_projection_json = EXCLUDED.seir_projection_json
         """, (SID, json.dumps(spec), json.dumps({"en": {"primary_outcome": {"name": "RSV detection"}}}),
-              json.dumps({"applicable": True, "series": []})))
+              # A projection as the app now caches it: with `is_demo`, which every payload
+              # carries since WP-12 (one without it was written before and reads stale).
+              json.dumps({"applicable": True, "is_demo": False, "series": []})))
 
 
 def test_a_reused_spec_is_recognised_before_any_paid_fetch_and_keeps_its_validation(seeded, monkeypatch):
