@@ -34,7 +34,8 @@ REQUIRED_OK = [
     "/gesica/scenarios",
     "/corpus/stats",
     "/corpus/fulltext-stats",
-    "/filters-options",
+    # The year slider's bounds, read on every page open (it replaced /filters-options).
+    "/corpus/year-bounds",
 ]
 
 # Tables the application genuinely requires. article_scenarios is the one that was missing.

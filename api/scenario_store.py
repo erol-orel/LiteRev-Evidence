@@ -140,6 +140,23 @@ def _get_scenario_rerank_threshold(scenario_id: str) -> float:
     return float(row["rerank_threshold"]) if row and row["rerank_threshold"] is not None else DEFAULT_RERANK_THRESHOLD
 
 
+def rerank_threshold_view(stored: Any) -> dict[str, Any]:
+    """The rerank threshold as the settings show it, from the value STORED in
+    `scenario_settings.rerank_threshold`: the one in force, the stored one, and whether
+    they differ (`dormant`). ONE formula for `GET` and `PATCH /scenarios/{id}/settings`,
+    which computed the dormant flag two different ways (audit A3-27): the GET compared the
+    stored value with a second read of the one in force, the PATCH tested the switch and
+    the truth of the stored value. They agreed only while the default stayed 0.
+
+    In force is `_get_scenario_rerank_threshold`'s rule without its read: the stored value
+    (NULL reads as the default) while the cross-encoder is on, the default when it is off.
+    Pure but for the switch it reads."""
+    stored_f = DEFAULT_RERANK_THRESHOLD if stored is None else float(stored)
+    in_force = stored_f if cross_encoder_enabled() else DEFAULT_RERANK_THRESHOLD
+    return {"rerank_threshold": in_force, "rerank_threshold_stored": stored_f,
+            "rerank_threshold_dormant": stored_f != in_force}
+
+
 def scenario_rerank_threshold_sql(sid: str = ":sid") -> str:
     """Le seuil de rerank, LU DANS la requête, comme celui de similarité.
 
