@@ -62,6 +62,9 @@ cd /opt/literev-api && ./deploy.sh
 - **DB** : PostgreSQL 15 + pgvector
 - **Web** : Nginx (reverse proxy + static files)
 - **Embeddings** : OpenAI `text-embedding-3-small`
+- **LLM (chat)** : OpenAI par défaut, ou Claude (Anthropic) quand le panneau d'administration le
+  choisit (`LLM_PROVIDER`, `claude_provider.py`, voir docs/ops-runbook.md, section 10b) ; les
+  embeddings restent chez OpenAI
 
 ## Tables DB
 

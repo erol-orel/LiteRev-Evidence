@@ -467,6 +467,10 @@ GitHub holds the keys that reach the server through a workflow:
   (a run that serialises the whole secrets context to list the names waits for a manual
   approval, so the step does not). Saved again, all three were found by the deploy of #359
   (13 October 2026), each under its canonical name, and written to the canonical file.
+  The admin key (`ADMIN_API_KEY`, section 10a) and the Anthropic key (`ANTHROPIC_API_KEY`,
+  section 10b) reach the server the same way, from **secrets only** (never a variable, which
+  is readable in clear): `ADMIN_API_KEY` or `ADMIN_KEY`; `ANTHROPIC_API_KEY` or
+  `CLAUDE_API_KEY`.
 - the manual **server command** (`server-command.yml`) runs in the environment
   "production-admin": it sees `NCBI_API_KEY` and the SSH deploy secrets, and NOT the
   production environment's secrets. Its `set-s2-key` therefore finds the Semantic
@@ -478,9 +482,12 @@ a secret it can read as `***`, and an empty one as blank.
 
 Every line the API logs, and every traceback, passes `redact_keys` before it is written
 (`install_log_redaction` in `api/core.py`, on every handler, uvicorn's included): the
-values of the four source keys, of the write key, of the admin key and of the OpenAI and
-Cohere keys, any `api_key=` URL parameter, any `api-key` JSON field and any `X-API-Key` or
-`X-Admin-Key` header come out as `<redacted>`. The live
+values of the four source keys, of the write key, of the admin key and of the OpenAI,
+Anthropic and Cohere keys, any `api_key=` URL parameter, any `api-key` JSON field, any
+`X-API-Key` or `X-Admin-Key` header, any `Bearer` credential (the Anthropic SDK sends its key
+that way) and anything shaped like an Anthropic key (`sk-ant-...`) come out as `<redacted>`.
+Sentry events go through the same scrub. Never set `ANTHROPIC_LOG` (the SDK's debug logging)
+on the server. The live
 panel and the PRISMA card store a source's failure reason after the same redaction, cut to
 200 characters AFTER it, and `GET /sources/health` reports a provider's HTTP status, never
 its body (NCBI repeats the key in the body of a 429).
@@ -561,6 +568,48 @@ an override. The overrides live in the database (`runtime_setting`, every change
 `runtime_setting_change` with its old and new value, never a key or an address), so
 `scripts/env_audit.py --live`, which reads files and the process environment, does not see
 them: read them in the panel, or `GET /admin/limits` (`source`: override, env or default).
+
+### 10b. Claude or OpenAI for the chat calls
+
+The owner asked on 29 October 2026 to switch between Claude and OpenAI from the monitor.
+`LLM_PROVIDER` (Limits section, `openai` by default) decides which provider answers the three
+chat roles, from the next call, without a restart:
+
+| Role | OpenAI (`LLM_MODEL_*`) | Claude (`LLM_CLAUDE_MODEL_*`) |
+|---|---|---|
+| bulk: PICO, metadata, extraction, concepts, parameters, clusters, translation | `gpt-5.6-luna` | `claude-haiku-5-5`, thinking off ($0.10 / $0.50 per million tokens, $0.50 / $2.50 above a 100K-token prompt) |
+| write: the brief, the recommended actions, the variables and model spec | `gpt-5.6-luna` | `claude-opus-5-5`, effort medium ($4 / $20) |
+| chat: the assistant | `gpt-5.6-luna` | `claude-sonnet-5-5`, effort low ($2 / $10) |
+| embedding | `text-embedding-3-small` | stays on OpenAI |
+
+Embeddings never switch: every vector in `document_chunk` was made by `text-embedding-3-small`
+at 1536 dimensions, another model's vectors are not comparable, and Anthropic has no embedding
+model. The panel shows this table under the switch.
+
+1. Put the key in the GitHub environment **production** as the secret `ANTHROPIC_API_KEY` (or
+   `CLAUDE_API_KEY`), never as a variable. The next deploy writes it into
+   `/etc/literev-api.env`; its log says `ANTHROPIC_API_KEY: read from ...`, never the value.
+   Rotating it is the same step with the new key, then a deploy.
+2. The deploy installs the `anthropic` package (`requirements.txt`). The API boots without it,
+   and every OpenAI path works without it.
+3. Switch in the panel. Without the key, or without the package, the switch is refused in
+   place (422) and nothing changes.
+
+Before switching the bulk role over a large corpus, check the Anthropic organisation's rate
+limits in the Console, and run one scenario (and `scripts/gold_standard.py`) on Claude: its
+safety classifiers can decline dual-use virology, a declined answer is empty, and the
+article is then charged an attempt. `LLM_CLAUDE_MODEL_BULK` set to an OpenAI model keeps bulk
+on OpenAI while write and chat use Claude. Claude takes no temperature and no seed (API
+version 2026-10-21 refuses them), so a repeated call is probable rather than identical.
+
+One meter, one ceiling, one brake. Every Claude call is recorded in `llm_usage` (its model,
+purpose and tokens, with the cache reads and writes in `cache_read_tokens` and
+`cache_write_tokens`, parts of `prompt_tokens`), priced from `llm_usage.py`'s table
+(`LLM_PRICES_JSON` still overrides), counted by `LLM_DAILY_COST_BUDGET_USD` and refused by the
+brake and by `OPENAI_ENABLED=0`, before any request. The monitor shows today's spend per
+provider under the spend bar. An exhausted Anthropic credit (402 `billing_error`) takes the
+long common pause with the reason "Claude credit exhausted": top up the credit, or switch back
+to OpenAI, which lifts that pause at once. Nothing ever moves to the other provider by itself.
 
 ## 11. The official NUTS list (regions of the whole of Europe)
 

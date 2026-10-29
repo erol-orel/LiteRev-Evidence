@@ -80,5 +80,9 @@ and the interface says how many articles they draw.
   unset or shorter than 32 characters, `/admin/monitor` and `/admin/limits` answer 404. A limit changed
   in its panel (`runtime_settings.py`) wins over `/etc/literev-api.env` until it is reset
   there, and `scripts/env_audit.py --live` does not see it.
+- `ANTHROPIC_API_KEY` (Claude, when the panel's `LLM_PROVIDER` hands it the chat calls;
+  embeddings stay on OpenAI) is a secret of the GitHub environment "production" too (or
+  `CLAUDE_API_KEY`), never a variable, written by the deploy job the same way. Without it the
+  panel refuses the switch. `redact_keys` masks its value and any `Bearer` credential.
 - Never print, commit or paste a key: check presence, never values. More in
   `docs/ops-runbook.md`, "Keys".
