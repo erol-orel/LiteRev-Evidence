@@ -16,8 +16,8 @@ from typing import Any, Callable, Optional
 from fastapi import Depends, HTTPException
 from sqlalchemy import text
 
-from .core import (_env_int, _openai_in_cooldown, _openai_pause_reason, _pause_after_llm_error, app,
-                   engine, logger, require_api_key)
+from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
+                   require_api_key)
 from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_update_params
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
@@ -239,11 +239,12 @@ def pico_one(row, client, lang_directive: str = "", label: str = "PICO",
     un quota, une configuration refusée ou un appel refusé ici posent une pause, pour que les
     appels déjà soumis la lisent au lieu d'essuyer le même refus les uns après les autres,
     audit A4-03 ; une panne d'un appel n'en pose pas, `_pause_after_llm_error`) ; `skipped`
-    (une pause est en cours, ou `watch` a arrêté la passe). La pause est lue ICI, avant
-    chaque appel : le worker la lisait une fois pour cinquante articles. `watch` d'abord,
+    (la pause commune ou celle du rôle « bulk » est en cours, ou `watch` a arrêté la passe ;
+    un embedding refusé ne l'arrête pas). La pause est lue ICI, avant chaque appel : le
+    worker la lisait une fois pour cinquante articles. `watch` d'abord,
     pour qu'une passe arrêtée par la pause dise laquelle."""
     aid = int(row["id"])
-    if (watch is not None and watch.stopped()) or _openai_in_cooldown():
+    if (watch is not None and watch.stopped()) or _openai_pause_reason("bulk"):
         return "skipped"
     has_fulltext = bool(row.get("has_fulltext")) if hasattr(row, "get") else False
     try:
