@@ -124,6 +124,22 @@ OF_CORPUS, OF_RELEVANT = "corpus", "relevant"
 #: compte le fait. Une constante, parce que la requête l'écrit et la lecture le lit.
 _DONE_SUFFIX = "__done"
 
+#: Depuis quand le spec actif est celui de ce corpus : la plus récente de sa date
+#: d'écriture (ou de validation) et du dernier constat que son évidence n'a pas bougé
+#: (`variables._confirm_spec_is_current`). Deux colonnes, parce que la première est aussi
+#: une date de provenance, affichée « validé par un relecteur humain le » : la réécrire à
+#: chaque réutilisation datait une validation que personne n'avait faite (revue de WP-08).
+#: GREATEST ignore un NULL.
+SPEC_CURRENT_AT = "GREATEST(variables_generated_at, variables_confirmed_at)"
+
+#: La projection SEIR est une fonction du spec : celle qui était à jour de CE spec
+#: (calculée après son écriture, la règle de `seir._seir_cache_read`) est confirmée avec
+#: lui, sans être recalculée pour les mêmes courbes. Une projection plus vieille que le
+#: spec ne l'est pas. Lu ici, jamais écrit dans la date de la projection.
+SEIR_CURRENT_AT = ("GREATEST(seir_projection_generated_at, CASE WHEN seir_projection_generated_at"
+                   " >= COALESCE(variables_generated_at, seir_projection_generated_at)"
+                   " THEN variables_confirmed_at END)")
+
 #: LA LISTE. Chaque ligne est un résultat qu'un scénario devrait porter, avec ce qui le
 #: produit, ce qu'il coûte à refaire et où il se lit.
 OUTPUTS: tuple[dict[str, Any], ...] = (
@@ -155,13 +171,13 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "actions", ONE_CALL,
               "Recommended actions", "Actions recommandées",
               "POST /user-scenarios/{id}/outputs/rebuild", "review"),
-    _artefact("variables", "variables_json", "variables_generated_at",
+    _artefact("variables", "variables_json", SPEC_CURRENT_AT,
               "variables", ONE_CALL,
               "Variables and model spec", "Variables et spec du modèle",
               "POST /scenarios/{id}/variables/generate", "variables",
               needs=CAP_MODEL),
     # Produit à la demande dans son onglet, et non par le pipeline : d'où `on_demand`.
-    _artefact("seir", "seir_projection_json", "seir_projection_generated_at",
+    _artefact("seir", "seir_projection_json", SEIR_CURRENT_AT,
               "on_demand", FREE,
               "SEIR projection", "Projection SEIR",
               "POST /scenarios/{id}/seir/projection", "variables",
