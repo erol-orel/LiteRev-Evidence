@@ -1860,15 +1860,6 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
     par la qualité. Le corps de l'endpoint, synchrone : le job l'héberge."""
     import json as _json
 
-    with engine.connect() as conn:
-        row = conn.execute(text(
-            "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
-        ), {"sid": scenario_id}).mappings().first()
-    # Une revue de littérature n'aura JAMAIS de spécification : l'étape qui en écrit
-    # une lui est retirée. Exiger une spécification ici revenait à lui demander de
-    # faire d'abord une chose qu'elle ne peut pas faire, pour obtenir une mise en
-    # commun qui est pourtant un produit de revue à part entière.
-    variables = dict(row["variables_json"]) if (row and row["variables_json"]) else {}
     name = _get_scenario_name(scenario_id)
     targeted = extract_epidemic_observations(scenario_id, disease_hint=name, max_articles=max_articles,
                                              progress=progress)
@@ -1906,8 +1897,6 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
                 "n_not_examined": _unexamined,
                 "message": _message}
 
-    variables["epidemic_parameters"] = merge_epidemic_observations(
-        variables.get("epidemic_parameters"), targeted)
     # Pool de provenance : les articles du contexte UNION ceux qui ont fourni une mesure.
     thr = _get_scenario_threshold(scenario_id)
     pool = _get_above_threshold_articles(scenario_id, thr, full_rows=25)[:25]
@@ -1917,39 +1906,60 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
             pool.append(a)
             seen.add(a.get("id"))
     from .scenario_store import CAP_MODEL, scenario_can
-    if scenario_can(scenario_id, CAP_MODEL) and isinstance(variables.get("model_spec"), dict) \
-            and variables["model_spec"]:
-        # Le bloc épidémiologique SEUL : les modifications du spec (variables, algorithme,
-        # modèle d'outcome, version) restent (audit A6-05).
-        variables = recompute_epidemic_block(variables, pool)
-    elif scenario_can(scenario_id, CAP_MODEL):
-        variables = _attach_model_spec(variables, pool)
-    else:
-        # Le regroupement pondéré par la qualité vit dans un module PUR : on l'appelle
-        # seul. Une revue obtient ses paramètres mis en commun, avec leurs intervalles
-        # et la provenance de chaque étude, sans qu'on lui fabrique un outcome, des
-        # variables explicatives et un algorithme dont elle n'a que faire.
-        import seir_model as _seir
-        _ids = {a["id"] for a in pool if a.get("id") is not None}
-        _q = {a["id"]: a.get("quality_score") for a in pool if a.get("id") is not None}
-        _pooled = _seir.normalize_extracted_parameters(
-            variables.get("epidemic_parameters"), _ids, _q)
-        variables["epidemic_parameters_pooled"] = {
-            k: v for k, v in _pooled.items() if k not in ("cited", "normalisation")}
-        variables[EPI_NORMALISATION_KEY] = dict(_pooled.get("normalisation") or {})
-    meta = dict(variables.get("_meta") or {})
-    meta.update(_epi_meta(targeted))
-    meta.update(_epi_normalisation_meta(variables))
-    variables["_meta"] = meta
+    can_model = scenario_can(scenario_id, CAP_MODEL)
 
+    # ── Le spec est lu sous verrou APRÈS la passe, pas avant ─────────────────
+    # Il était lu avant la passe (des minutes de lots payants) puis réécrit en entier :
+    # un paramètre adopté ou un spec modifié entre les deux était effacé sans un mot, le
+    # symptôme d'A7-33 avec les rôles inversés. La ligne est relue verrouillée
+    # (`FOR UPDATE`) dans la transaction qui l'écrit, et tout est reconstruit sur ce
+    # blob-là : son spec, sa version et ses paramètres adoptés restent, et la passe n'y
+    # change que ce qui est à elle (les observations, le bloc épidémiologique, la
+    # provenance de ses articles, ses compteurs). Sous le verrou, du calcul pur seulement.
     with engine.begin() as conn:
+        # Un FOR UPDATE sur une ligne absente ne verrouille rien : elle est posée d'abord.
+        conn.execute(text(
+            "INSERT INTO scenario_settings (scenario_id, updated_at) VALUES (:sid, NOW())"
+            " ON CONFLICT (scenario_id) DO NOTHING"), {"sid": scenario_id})
+        row = conn.execute(text(
+            "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid FOR UPDATE"
+        ), {"sid": scenario_id}).mappings().first()
+        # Une revue de littérature n'aura JAMAIS de spécification : l'étape qui en écrit
+        # une lui est retirée. Exiger une spécification ici revenait à lui demander de
+        # faire d'abord une chose qu'elle ne peut pas faire, pour obtenir une mise en
+        # commun qui est pourtant un produit de revue à part entière.
+        variables = dict(row["variables_json"]) if (row and row["variables_json"]) else {}
+        variables["epidemic_parameters"] = merge_epidemic_observations(
+            variables.get("epidemic_parameters"), targeted)
+        if can_model and isinstance(variables.get("model_spec"), dict) and variables["model_spec"]:
+            # Le bloc épidémiologique SEUL : les modifications du spec (variables,
+            # algorithme, modèle d'outcome, version) restent (audit A6-05).
+            variables = recompute_epidemic_block(variables, pool)
+        elif can_model:
+            variables = _attach_model_spec(variables, pool)
+        else:
+            # Le regroupement pondéré par la qualité vit dans un module PUR : on l'appelle
+            # seul. Une revue obtient ses paramètres mis en commun, avec leurs intervalles
+            # et la provenance de chaque étude, sans qu'on lui fabrique un outcome, des
+            # variables explicatives et un algorithme dont elle n'a que faire.
+            import seir_model as _seir
+            _ids = {a["id"] for a in pool if a.get("id") is not None}
+            _q = {a["id"]: a.get("quality_score") for a in pool if a.get("id") is not None}
+            _pooled = _seir.normalize_extracted_parameters(
+                variables.get("epidemic_parameters"), _ids, _q)
+            variables["epidemic_parameters_pooled"] = {
+                k: v for k, v in _pooled.items() if k not in ("cited", "normalisation")}
+            variables[EPI_NORMALISATION_KEY] = dict(_pooled.get("normalisation") or {})
+        meta = dict(variables.get("_meta") or {})
+        meta.update(_epi_meta(targeted))
+        meta.update(_epi_normalisation_meta(variables))
+        variables["_meta"] = meta
         conn.execute(text("""
-            INSERT INTO scenario_settings (scenario_id, variables_json, updated_at)
-            VALUES (:sid, CAST(:v AS jsonb), NOW())
-            ON CONFLICT (scenario_id) DO UPDATE
+            UPDATE scenario_settings
             SET variables_json = CAST(:v AS jsonb), variables_i18n = NULL,
                 seir_projection_json = NULL, seir_projection_generated_at = NULL,
                 updated_at = NOW()
+            WHERE scenario_id = :sid
         """), {"v": _json.dumps(variables, default=str), "sid": scenario_id})
 
     _epi = ((variables.get("model_spec") or {}).get("epidemic_parameters")

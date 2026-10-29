@@ -1744,7 +1744,15 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
   // La période infectieuse compte autant que le R₀ : elle fixe gamma, donc le jour du
   // pic, sa hauteur et la durée. Elle était posée à 7 jours en silence.
   const assumed = proj.assumed_parameters ?? [];
-  const notSourced = r0Source !== "literature" || proj.forced === true || assumed.length > 0;
+  // Le bandeau s'ouvre sur ce qu'il a à dire, pas sur une source autre que « literature » :
+  // le R₀ de la démonstration (« demo ») n'est ni saisi ni supposé, le bandeau de la
+  // démonstration le dit déjà, et celui-ci n'affichait qu'une boîte vide.
+  const r0Note = r0Source === "assumed"
+    ? t("scenarioDetail.seirTab.r0Assumed")
+    : r0Source === "user" || proj.forced === true
+      ? t("scenarioDetail.seirTab.r0UserSupplied")
+      : "";
+  const notSourced = r0Note !== "" || assumed.length > 0;
 
   return (
     <div className="space-y-4">
@@ -1758,14 +1766,10 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
         <div className="rounded-xl border border-gold-400/25 bg-gold-400/5 px-3 py-2 flex items-start gap-2">
           <AlertTriangle size={13} className="mt-0.5 shrink-0 text-gold-300" />
           <p className="text-[11px] text-gold-100/80 leading-relaxed">
-            {r0Source === "assumed"
-              ? t("scenarioDetail.seirTab.r0Assumed")
-              : r0Source === "user" || proj.forced === true
-                ? t("scenarioDetail.seirTab.r0UserSupplied")
-                : ""}
+            {r0Note}
             {assumed.length > 0 && (
               <>
-                {r0Source !== "literature" || proj.forced === true ? " " : ""}
+                {r0Note !== "" ? " " : ""}
                 {t("scenarioDetail.seirTab.parametersAssumed")
                   .replace("{params}", assumed
                     .map(k => _SEIR_PARAM_LABEL[k] ?? k).join(", "))
