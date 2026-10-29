@@ -424,6 +424,17 @@ def is_configuration_llm_error(exc: BaseException) -> bool:
     return isinstance(status, int) and status in _CONFIG_STATUSES
 
 
+def is_key_llm_error(exc: BaseException) -> bool:
+    """True when the provider refused the KEY itself (a 401, or the SDK's AuthenticationError):
+    every call made with it is refused, whatever the model. A 403 or a 404 is a configuration
+    failure too, but it may concern one model only (a mistyped model name, a project without
+    access to that model), and then says nothing about the calls made to the others."""
+    if any(c.__name__ == "AuthenticationError" for c in type(exc).__mro__):
+        return True
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and status == 401
+
+
 def is_transient_llm_error(exc: BaseException) -> bool:
     """True when a failed call says nothing about the item it was about: refused here
     (`LLMCallBlocked`: the master switch or the budget), refused by the provider (quota, rate

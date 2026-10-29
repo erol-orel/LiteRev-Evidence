@@ -3796,6 +3796,84 @@ def _rerank_status_after(ce: dict | None) -> str:
     return "done"
 
 
+#: Les morceaux qu'il reste à vectoriser : la règle du worker de fond et de la route admin
+#: (types standard, contenu vectorisable, sortis de la file après trois refus).
+_EMB_TODO_SQL = ("c.embedding IS NULL AND c.chunk_type IN ('title_abstract', 'fulltext_section')"
+                 " AND LENGTH(c.content) > 20 AND COALESCE(c.embedding_attempts, 0) < 3")
+
+
+def _embed_scenario_chunks(scenario_id: str, client, watch, progress=None, page_size: int = 500) -> dict:
+    """L'étape 3 du pipeline : les morceaux en attente du scénario, vectorisés.
+
+    Lus PAR PAGE et non tous en mémoire (un corpus de 250 000 articles en met des centaines de
+    milliers), écrits par le rédacteur du worker de fond (`_embed_chunks_resilient`) : un lot
+    refusé pour son contenu est repris morceau par morceau au lieu d'être perdu entier, et un
+    morceau refusé trois fois sort de la file (`embedding_attempts`) au lieu d'être repayé à
+    chaque passage (audit A1-14).
+
+    Un refus qui ne dit rien des morceaux (quota, panne, configuration, appel refusé ici) ne
+    leur est pas compté, et la page REPREND au premier morceau non tenté : une seule erreur
+    passagère sautait le reste de la page, jusqu'à 500 articles sans vecteur pour ce passage,
+    donc sans score sémantique et hors du sous-ensemble pertinent que lisent les extractions
+    qui suivent. `watch` dit quand s'arrêter : au premier refus de configuration, pendant la
+    pause qu'il lit, ou après plusieurs pannes d'affilée sans réponse entre elles.
+
+    `progress(chunks_done, chunks_total, docs_done, docs_total)` après chaque page. Rend
+    chunks_total, docs_total, chunks_done, docs_done et errors (les morceaux comptés)."""
+    from .documents import EmbeddingStopped, _embed_chunks_resilient
+    with engine.connect() as conn:
+        total, docs_total = conn.execute(text(f"""
+            SELECT COUNT(*), COUNT(DISTINCT c.document_id)
+            FROM document_chunk c
+            JOIN article_scenarios ars ON ars.document_id = c.document_id
+            WHERE ars.scenario_id = :sid AND {_EMB_TODO_SQL}
+        """), {"sid": scenario_id}).one()
+    total, docs_total = int(total or 0), int(docs_total or 0)
+    done, errors, after = 0, 0, 0
+    docs_done: set = set()
+    while not watch.stopped():
+        with engine.connect() as conn:
+            page = conn.execute(text(f"""
+                SELECT c.id, c.document_id, c.content
+                FROM document_chunk c
+                JOIN article_scenarios ars ON ars.document_id = c.document_id
+                WHERE ars.scenario_id = :sid AND {_EMB_TODO_SQL} AND c.id > :after
+                ORDER BY c.id
+                LIMIT :n
+            """), {"sid": scenario_id, "after": after, "n": page_size}).mappings().fetchall()
+        if not page:
+            break
+        try:
+            n_ok, failed_ids = _embed_chunks_resilient(client, [dict(r) for r in page])
+            watch.success()
+        except EmbeddingStopped as stop:
+            n_ok, failed_ids = stop.embedded, stop.failed
+            if n_ok or failed_ids:
+                watch.success()                      # le fournisseur a répondu au début de la page
+            watch.failure(stop.cause)
+            _pause_after_llm_error(stop.cause, role="embedding")
+            logger.warning(f"Embed {scenario_id}: page interrompue, rien n'est compté aux morceaux"
+                           f" non tentés ({redact_keys(stop.cause)[:200]})")
+        # Le rédacteur traite la page dans l'ordre : ce qu'il a écrit ou refusé en est le début.
+        # Le curseur s'arrête au dernier morceau traité, et le reste est relu au tour suivant.
+        handled = page[:n_ok + len(failed_ids)]
+        if handled:
+            after = int(handled[-1]["id"])
+        done += n_ok
+        errors += len(failed_ids)
+        failed_set = set(failed_ids)
+        docs_done.update(r["document_id"] for r in handled if r["id"] not in failed_set)
+        if failed_ids:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "UPDATE document_chunk SET embedding_attempts = COALESCE(embedding_attempts, 0) + 1 "
+                    "WHERE id = ANY(CAST(:ids AS bigint[]))"), {"ids": [int(i) for i in failed_ids]})
+        if progress is not None:
+            progress(done, total, len(docs_done), docs_total)
+    return {"chunks_total": total, "docs_total": docs_total, "chunks_done": done,
+            "docs_done": len(docs_done), "errors": errors}
+
+
 def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict,
                                      max_results: int = LIVE_MAX_PER_SOURCE, lang: str | None = None) -> None:
     # max_results : MÊME plafond par source que le populate appelé par l'API
@@ -3937,80 +4015,23 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             openai_key = os.getenv("OPENAI_API_KEY")
             if openai_key:
                 from llm_usage import MeteredOpenAI as _OAI_emb, ProviderWatch as _EmbWatch
-                from .documents import EmbeddingStopped, _embed_chunks_resilient as _embed_resilient
                 # Un délai, comme les autres clients du pipeline : sans lui (600 s et deux
                 # reprises par défaut), une API pendue gelait l'étape.
                 _emb_client = _OAI_emb(api_key=openai_key, timeout=90.0, purpose="pipeline_embed")
-                # Les morceaux à vectoriser, lus PAR PAGE et non tous en mémoire (un corpus de
-                # 250 000 articles en met des centaines de milliers), par le rédacteur du
-                # worker de fond (`_embed_chunks_resilient`) : un lot refusé pour son contenu
-                # est repris morceau par morceau au lieu d'être perdu entier, et un morceau
-                # refusé trois fois sort de la file (`embedding_attempts`) au lieu d'être
-                # repayé à chaque passage (audit A1-14). Un refus qui ne dit rien des morceaux
-                # (quota, panne, configuration, appel refusé ici) ne leur est pas compté : la
-                # page reste pour le passage suivant, et l'étape s'arrête en disant pourquoi
-                # au premier refus de configuration, ou après plusieurs pannes d'affilée.
-                _EMB_TODO = ("c.embedding IS NULL AND c.chunk_type IN ('title_abstract', 'fulltext_section')"
-                             " AND LENGTH(c.content) > 20 AND COALESCE(c.embedding_attempts, 0) < 3")
-                _EMB_PAGE = 500
-                with engine.connect() as _conn_emb:
-                    _emb_total, _emb_docs_total = _conn_emb.execute(text(f"""
-                        SELECT COUNT(*), COUNT(DISTINCT c.document_id)
-                        FROM document_chunk c
-                        JOIN article_scenarios ars ON ars.document_id = c.document_id
-                        WHERE ars.scenario_id = :sid AND {_EMB_TODO}
-                    """), {"sid": scenario_id}).one()
-                _emb_total, _emb_docs_total = int(_emb_total or 0), int(_emb_docs_total or 0)
-                _emb_done = 0
-                _emb_docs_done: set = set()
-                _emb_errors = 0
-                _emb_after = 0
-                # La pause commune (`_openai_pause_reason`) est lue avant chaque page ; une
-                # étape qui ne peut faire aucun appel (interrupteur, budget) n'en tente aucun.
-                _emb_watch = _EmbWatch(cooldown=_openai_pause_reason)
+                # La pause lue avant chaque page est celle de l'embedding : la commune, ou celle
+                # qu'un modèle d'embedding refusé pose sur son seul rôle. Une étape qui ne peut
+                # faire aucun appel (interrupteur, budget) n'en tente aucun.
+                _emb_watch = _EmbWatch(cooldown=lambda: _openai_pause_reason("embedding"))
                 _emb_watch.preflight("pipeline_embed")
-                while not _emb_watch.stopped():
-                    with engine.connect() as _conn_emb:
-                        _page = _conn_emb.execute(text(f"""
-                            SELECT c.id, c.document_id, c.content
-                            FROM document_chunk c
-                            JOIN article_scenarios ars ON ars.document_id = c.document_id
-                            WHERE ars.scenario_id = :sid AND {_EMB_TODO} AND c.id > :after
-                            ORDER BY c.id
-                            LIMIT :n
-                        """), {"sid": scenario_id, "after": _emb_after, "n": _EMB_PAGE}).mappings().fetchall()
-                    if not _page:
-                        break
-                    _emb_after = int(_page[-1]["id"])
-                    try:
-                        _n_ok, _failed_ids = _embed_resilient(_emb_client, [dict(r) for r in _page])
-                        _emb_watch.success()
-                    except EmbeddingStopped as _stop:
-                        _emb_watch.failure(_stop.cause)
-                        _pause_after_llm_error(_stop.cause)
-                        _n_ok, _failed_ids = _stop.embedded, _stop.failed
-                        logger.warning(f"Embed {scenario_id}: page refusée, rien n'est compté aux morceaux"
-                                       f" ({redact_keys(_stop.cause)[:200]})")
-                    _emb_done += _n_ok
-                    _emb_errors += len(_failed_ids)
-                    _failed_set = set(_failed_ids)
-                    # Le rédacteur traite la page dans l'ordre : ce qu'il a écrit ou refusé en
-                    # est le début, le reste n'a pas été tenté.
-                    _handled = _page[:_n_ok + len(_failed_ids)]
-                    _emb_docs_done.update(r["document_id"] for r in _handled if r["id"] not in _failed_set)
-                    if _failed_ids:
-                        with engine.begin() as _conn_upd:
-                            _conn_upd.execute(text(
-                                "UPDATE document_chunk SET embedding_attempts = COALESCE(embedding_attempts, 0) + 1 "
-                                "WHERE id = ANY(CAST(:ids AS bigint[]))"), {"ids": [int(i) for i in _failed_ids]})
-                    update_step("embed", "running",
-                                docs_done=len(_emb_docs_done), docs_total=_emb_docs_total,
-                                chunks_done=_emb_done, chunks_total=_emb_total,
-                                pct=round(_emb_done / _emb_total * 100, 1) if _emb_total > 0 else 0)
+                _emb = _embed_scenario_chunks(
+                    scenario_id, _emb_client, _emb_watch,
+                    progress=lambda d, t, dd, dt: update_step(
+                        "embed", "running", docs_done=dd, docs_total=dt, chunks_done=d, chunks_total=t,
+                        pct=round(d / t * 100, 1) if t > 0 else 0))
                 update_step("embed", "done",
-                            docs_embedded=len(_emb_docs_done), docs_total=_emb_docs_total,
-                            chunks_embedded=_emb_done, chunks_total=_emb_total,
-                            errors=_emb_errors, stopped=_emb_watch.reason)
+                            docs_embedded=_emb["docs_done"], docs_total=_emb["docs_total"],
+                            chunks_embedded=_emb["chunks_done"], chunks_total=_emb["chunks_total"],
+                            errors=_emb["errors"], stopped=_emb_watch.reason)
             else:
                 update_step("embed", "skipped", reason="Clé OpenAI non configurée")
         except Exception as _emb_ex:

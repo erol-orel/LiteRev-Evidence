@@ -61,7 +61,8 @@ def _no_openai_pause_carried_over():
 
     The pause is process-wide (`api.core`): a refused key or a blocked call met by one test
     paused every paid pass of the tests after it for a minute, which production must do and a
-    test must not inherit. Cleared in place: other modules hold the same one-element list."""
+    test must not inherit. So does the pause of one model role (`_OPENAI_ROLE_PAUSE`). Cleared
+    in place: other modules hold the same one-element list."""
     try:
         from api import core
     except Exception:                                         # pragma: no cover - no fastapi
@@ -71,6 +72,7 @@ def _no_openai_pause_carried_over():
     def _clear():
         core._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
         core._OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+        core._OPENAI_ROLE_PAUSE.clear()
     _clear()
     yield
     _clear()

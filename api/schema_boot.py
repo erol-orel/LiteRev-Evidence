@@ -15,7 +15,6 @@ import llm_usage as _llm_usage
 
 from .core import (
     _msg,
-    _openai_in_cooldown,
     _openai_pause_reason,
     _pause_after_llm_error,
     app,
@@ -1021,13 +1020,15 @@ def startup_event() -> None:
                         LIMIT 500
                     """)).mappings().fetchall()
 
-                if _chunks and not _openai_in_cooldown():
+                # La pause lue est celle de l'embedding : un modèle de chat refusé (403, 404)
+                # ne l'arrête pas, et un modèle d'embedding refusé n'arrête pas le PICO.
+                if _chunks and _openai_pause_reason("embedding") is None:
                     try:
                         _emb_done, _failed = _embed_chunks_resilient(_client, list(_chunks))
                     except EmbeddingStopped as _stop:
                         # Quota, panne, configuration : rien n'est compté aux morceaux ; la
                         # pause est celle de la règle commune, et le cycle suivant réessaie.
-                        _pause_after_llm_error(_stop.cause)
+                        _pause_after_llm_error(_stop.cause, role="embedding")
                         _emb_done, _failed = _stop.embedded, _stop.failed
                     if _failed:
                         # Chunks refusés par l'API (hors quota) : incrémenter le compteur
@@ -1053,7 +1054,7 @@ def startup_event() -> None:
                 # (puis restart) met en pause l'extraction PICO automatique sans
                 # toucher au code - utile pour stopper net la dépense OpenAI.
                 _pico_enabled = os.getenv("PICO_AUTOEXTRACT_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
-                if _pico_rows and _pico_enabled and not _openai_in_cooldown():
+                if _pico_rows and _pico_enabled and _openai_pause_reason("bulk") is None:
                     # Réservés le temps du cycle : l'étape PICO d'un pipeline qui tourne en
                     # même temps laisse ces articles au worker, et réciproquement.
                     from .enrichment import claim_pico_rows, release_pico_rows
