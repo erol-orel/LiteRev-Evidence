@@ -205,9 +205,23 @@ def has_fulltext_chunk_sql(doc: str = "d") -> str:
     drapeau, un seul type de morceau, les deux types), dans le digest, le panneau de
     complétude, l'enrichissement, les compteurs, le portrait et l'extraction, et leurs
     chiffres ne s'accordaient pas (audit A5-11). VRAI ou FAUX, jamais NULL. Pur."""
-    types = ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
     return (f"EXISTS (SELECT 1 FROM document_chunk _ftc WHERE _ftc.document_id = {doc}.id"
-            f" AND _ftc.chunk_type IN ({types}))")
+            f" AND _ftc.chunk_type IN ({_fulltext_types_sql()}))")
+
+
+def held_fulltext_ids_sql() -> str:
+    """Les documents dont on DÉTIENT le texte intégral, en UN ensemble : la règle même de
+    `has_fulltext_chunk_sql`, écrite pour un `id IN (...)` dans un WHERE, que PostgreSQL
+    lit une fois (une semi-jointure, servie par `ix_doc_chunk_type`). Le prédicat corrélé
+    posé dans un `COUNT(*) FILTER` est sondé ligne à ligne : sur le million de lignes de la
+    bibliothèque, deux sondes par ligne pour le seul statut global de l'enrichissement.
+    Pur."""
+    return (f"SELECT _fth.document_id FROM document_chunk _fth"
+            f" WHERE _fth.chunk_type IN ({_fulltext_types_sql()})")
+
+
+def _fulltext_types_sql() -> str:
+    return ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
 
 
 def screening_status_sql(doc: str = "d", link: str = "ars") -> str:
@@ -815,13 +829,70 @@ FREE_CACHE_RESET = """
 # dans aucune des deux listes : ils portent leur propre empreinte et se datent eux-mêmes.
 
 
+# ── Ce qui date le corpus : un article qui change de côté de la porte ─────────
+# UNE règle pour tous les chemins qui écrivent `corpus_moved_at` : le sous-ensemble
+# pertinent a bougé quand un article y est entré ou en est sorti (un score qui passe la
+# porte dans un sens ou dans l'autre, une décision qui change l'article de côté, un lien
+# posé ou retiré à l'intérieur), ou quand le seuil a été réglé. Un lien qui arrive hors
+# de la porte, un score qui bouge sans la franchir, une décision réenregistrée ne datent
+# rien. Ils dataient tout : la recherche comparait l'ensemble BRUT des liens et le scoring
+# comptait chaque premier score, si bien que deux cents liens arrivés sous le seuil
+# rendaient « périmés » le clustering, la carte des concepts, les actions, le rapport et
+# les variables, et le panneau proposait de les repayer (audit A3-18, revue de WP-13).
+
+
+def in_gate_sql(link: str = "ars", thr: str | None = None) -> str:
+    """« Cet article est DANS le sous-ensemble pertinent de son scénario », lu sur la seule
+    ligne de lien `link` (article_scenarios) : la porte (`relevant_gate_sql`) avec son
+    document, au seuil EN VIGUEUR du scénario de la ligne, lu dans la requête (ou `thr`,
+    un paramètre lié qui porte déjà ce seuil). Se pose avant une écriture (un SELECT, ou la
+    ligne telle qu'une instruction l'a trouvée) et après (son RETURNING) : un article dont
+    la réponse change a changé de côté. VRAI ou FAUX, jamais NULL. Pur."""
+    t = thr if thr is not None else scenario_threshold_sql(f"{link}.scenario_id")
+    return (f"EXISTS (SELECT 1 FROM literature_document _gd WHERE _gd.id = {link}.document_id"
+            f" AND {relevant_gate_sql('_gd', link, t)})")
+
+
+def relevant_ids_among(conn, scenario_id: str, ids) -> set[int]:
+    """Ceux des articles `ids` du scénario qui sont DANS la porte, à cet instant de la
+    transaction `conn`. Lu avant puis après une écriture sur ces lignes : la différence
+    symétrique, ce sont les articles qui ont changé de côté. Deux lectures indexées sur
+    les seules lignes écrites, et non un balayage du corpus."""
+    ids = sorted({int(i) for i in (ids or [])})
+    if not ids:
+        return set()
+    return {int(x) for x in conn.execute(text(f"""
+        SELECT ars.document_id FROM article_scenarios ars
+        WHERE ars.scenario_id = :sid AND ars.document_id = ANY(CAST(:ids AS bigint[]))
+          AND {in_gate_sql('ars')}
+    """), {"sid": scenario_id, "ids": ids}).scalars().all()}
+
+
+def relevant_subset_digest(conn, scenario_id: str) -> tuple[int, str]:
+    """L'empreinte du sous-ensemble pertinent ENTIER : son nombre d'articles et le md5 de
+    leurs identifiants triés. Pour les chemins qui changent l'appartenance en bloc (une
+    recherche, une reconstruction du corpus) : ils la relèvent avant et après, et ne
+    datent le corpus que si elle a changé. Le nombre seul ne suffit pas, une recherche
+    peut échanger un article pertinent contre un autre."""
+    row = conn.execute(text(f"""
+        SELECT COUNT(*) AS n,
+               md5(COALESCE(string_agg(ars.document_id::text, ',' ORDER BY ars.document_id), '')) AS h
+        FROM article_scenarios ars
+        JOIN literature_document d ON d.id = ars.document_id
+        WHERE ars.scenario_id = :sid
+          AND {relevant_gate_sql('d', 'ars', scenario_threshold_sql(':sid'))}
+    """), {"sid": scenario_id}).mappings().first() or {}
+    return int(row.get("n") or 0), str(row.get("h") or "")
+
+
 def mark_corpus_moved(conn, scenario_id: str) -> None:
     """LE SOUS-ENSEMBLE PERTINENT A BOUGÉ. Dans la transaction de l'appelant : la date du
     mouvement est écrite, ce qui se refait pour rien est effacé, ce qui se paie est gardé.
 
-    Appelée par les six chemins qui déplacent la porte : le seuil, le scoring sémantique,
-    le cross-encoder, la reconstruction du corpus, un découpage et une décision de
-    relecture. Un seul article qui change de côté suffit, et c'est juste : une carte
+    Appelée par les chemins qui déplacent la porte, et seulement quand elle a bougé (la
+    règle ci-dessus) : le seuil, le scoring sémantique, le cross-encoder, la recherche, la
+    reconstruction du corpus, un découpage, une décision de relecture, un ajout à la main
+    et la veille. Un seul article qui change de côté suffit, et c'est juste : une carte
     calculée sur l'ensemble d'avant décrit l'ensemble d'avant.
 
     `corpus_moved_at` est la seule chose qui reste de l'ancien effacement total. Elle est

@@ -1074,11 +1074,13 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
     scénario sans score (le scoring automatique les note), incluses à la main si demandé.
     Jamais un populate. Rend un rapport par notice et les comptes."""
     from .double_blind import _write_ars_screening          # lazy: double_blind is loaded after this module
-    from .scenario_store import mark_corpus_moved
+    from .scenario_store import in_gate_sql, mark_corpus_moved
     out: list[dict] = []
     added = already = failed = 0
     # Le mouvement du sous-ensemble pertinent, marqué UNE fois après la boucle quand une
-    # inclusion l'a changé (audit A4-34), et non une écriture de réglages par notice.
+    # notice l'a changé (audit A4-34), et non une écriture de réglages par notice. Un lien
+    # posé sans score reste hors de la porte, sauf sous un seuil nul : c'est elle qui le
+    # dit (`in_gate_sql`), et une notice arrivée dehors ne date rien (audit A3-18).
     moved = False
     for i, rec in enumerate(records or []):
         if not isinstance(rec, dict):
@@ -1114,12 +1116,14 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
             out.append({"title": title, "status": "failed", "error": "not ingested"})
             continue
         with engine.begin() as c:
-            linked = c.execute(text("""
-                INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
+            _link = c.execute(text(f"""
+                INSERT INTO article_scenarios AS ars (document_id, scenario_id, similarity_score)
                 VALUES (:d, :s, NULL)
                 ON CONFLICT (document_id, scenario_id) DO NOTHING
-                RETURNING document_id
-            """), {"d": doc_id, "s": scenario_id}).scalar()
+                RETURNING ars.document_id, {in_gate_sql('ars')} AS inside
+            """), {"d": doc_id, "s": scenario_id}).first()
+            linked = _link[0] if _link is not None else None
+            moved |= bool(_link is not None and _link[1])
             if include and linked is not None:
                 moved |= _write_ars_screening(c, scenario_id, doc_id, "included", None,
                                               "Added by hand from the live search panel", mark_moved=False)

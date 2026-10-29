@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from .core import app, engine, logger, require_api_key
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
+from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, in_gate_sql,
                              relevance_order_sql, relevant_gate_sql, mark_corpus_moved,
                              screening_status_sql)
 
@@ -185,10 +185,14 @@ def _write_ars_screening(
     scénario (l'UPDATE ne touche rien).
 
     Toutes les décisions de screening passent par ici (le bouton d'un article, l'accord
-    de deux relecteurs, un arbitrage, un import). Quand le statut CHANGE de côté, le
-    sous-ensemble pertinent a bougé : les cartes calculées dessus sont périmées dans la
-    même transaction (mark_corpus_moved). Elles ne l'étaient pas, et une inclusion à la
-    main restait absente des thèmes, du graphe et de la carte des concepts pendant 30 jours.
+    de deux relecteurs, un arbitrage, un import). Quand l'article CHANGE de côté de la
+    porte (`in_gate_sql`, lu avant et après l'écriture), le sous-ensemble pertinent a
+    bougé : les cartes calculées dessus sont périmées dans la même transaction
+    (mark_corpus_moved). Elles ne l'étaient pas, et une inclusion à la main restait
+    absente des thèmes, du graphe et de la carte des concepts pendant 30 jours. Le côté
+    est celui de la PORTE, et non du seul statut : l'exclusion d'un article sous le seuil,
+    ou l'inclusion d'un article déjà au-dessus, ne déplace aucun article et ne date rien
+    (audit A3-18).
 
     `mark_moved=False` : l'appelant écrit plusieurs décisions dans une boucle et marque le
     mouvement UNE fois après elle, s'il y en a eu un ; un import de N décisions faisait N
@@ -196,30 +200,30 @@ def _write_ars_screening(
     date à écrire telle quelle (un retour en arrière remet celle d'avant) ; par défaut
     maintenant, et NULL quand le statut est effacé, au lieu de dater « jugé » un article
     qu'un retour en arrière rend à « jamais jugé ». Renvoie si l'article a changé de côté."""
-    before = conn.execute(text("""
-        SELECT screening_status FROM article_scenarios
-        WHERE scenario_id = :sid AND document_id = :doc_id
+    before = conn.execute(text(f"""
+        SELECT ars.screening_status, {in_gate_sql('ars')} AS inside
+        FROM article_scenarios ars
+        WHERE ars.scenario_id = :sid AND ars.document_id = :doc_id
         FOR UPDATE
     """), {"sid": scenario_id, "doc_id": document_id}).first()
     if screened_at is _STAMP:
         when_sql, when = "CASE WHEN CAST(:status AS text) IS NULL THEN NULL ELSE NOW() END", {}
     else:
         when_sql, when = ":screened_at", {"screened_at": screened_at}
-    conn.execute(text(f"""
-        UPDATE article_scenarios
+    after = conn.execute(text(f"""
+        UPDATE article_scenarios ars
         SET screening_status = :status,
             screening_reason = :reason,
             screening_notes  = :notes,
             screened_at      = {when_sql}
-        WHERE scenario_id = :sid AND document_id = :doc_id
+        WHERE ars.scenario_id = :sid AND ars.document_id = :doc_id
+        RETURNING {in_gate_sql('ars')} AS inside
     """), {"status": status, "reason": reason, "notes": notes,
-           "sid": scenario_id, "doc_id": document_id, **when})
-    # « En attente » et « jamais jugé » se lisent pareil à la porte : passer de l'un à
-    # l'autre ne change aucun article de côté.
-    def _side(s):
-        return s if s in ("included", "excluded") else None
-
-    moved = before is not None and _side(before[0]) != _side(status)
+           "sid": scenario_id, "doc_id": document_id, **when}).first()
+    # Le côté de la PORTE avant et après : « en attente » et « jamais jugé » s'y lisent
+    # pareil, et un statut qui change sans faire entrer ni sortir l'article ne déplace
+    # rien.
+    moved = before is not None and after is not None and bool(before[1]) != bool(after[0])
     if moved and mark_moved:
         mark_corpus_moved(conn, scenario_id)
     return moved
