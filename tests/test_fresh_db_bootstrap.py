@@ -34,6 +34,9 @@ REQUIRED_OK = [
     "/gesica/scenarios",
     "/corpus/stats",
     "/corpus/fulltext-stats",
+    # The Stats tab's year series and matrices: one pass over the links, the chunks and
+    # the scenarios (it absorbed /corpus/stats/by-year, WP-16).
+    "/corpus/stats/by-year/named",
     # The year slider's bounds, read on every page open (it replaced /filters-options).
     "/corpus/year-bounds",
 ]
