@@ -8,8 +8,10 @@ so the second read kept coming.
 
 Now an article is extracted when the outcome of its full text is DEFINITIVE
 (`fulltext_settled_sql`): a text is stored, or the full-text step has tried and settled that
-none will come (`not_found`, a refused page, or FULLTEXT_SETTLE_ERRORS errors in a row).
-Until then it waits, and the panel says so. Once read from a definitive outcome it is not
+none will come (`not_found`, a refused page, or FULLTEXT_SETTLE_ERRORS errors in a row, each
+counted only FULLTEXT_ERROR_RETRY_S after the one before: the same outage asked again at once
+settles nothing). Until then it waits, the panel says so, and the background worker asks an
+error again once its delay has passed, then reads what that settled. Once read from a definitive outcome it is not
 read again by itself when a text appears later; a manual re-read stays possible and says
 what it will pay. The button fetches the waiting texts before it reads.
 """
@@ -68,6 +70,7 @@ def seeded(db_conn):
             cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS metadata_json JSONB")
+        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS chunk_weight FLOAT DEFAULT 1.0")
         main._ensure_extraction_columns()
         _clean(cur)
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "
@@ -156,10 +159,19 @@ def test_an_article_waits_until_the_outcome_of_its_full_text_is_definitive(seede
     assert X._needs_extraction(rows[c]), "a WP-10 attempt recorded before its outcome was"
     assert X._needs_extraction(rows[d]) and rows[d]["has_fulltext_chunk"]
 
-    P._stamp_fulltext_check(a, error=True)                   # FULLTEXT_SETTLE_ERRORS errors in a row
-    assert X._needs_extraction(by_id()[a]), "settled after the errors in a row"
+    P._stamp_fulltext_check(a, error=True)                   # the same outage, asked again at once
+    assert X._waiting_for_fulltext(by_id()[a]), "an error repeated at once settles nothing"
+    with seeded.cursor() as cur:
+        cur.execute("SELECT fulltext_errors FROM literature_document WHERE id = %s", (a,))
+        assert cur.fetchone() == (1,), "dated, not counted"
+    st = X.extraction_status(SID)
+    assert st["n_waiting_fulltext"] == 3 and st["n_waiting_fulltext_error"] == 1
+    _after_the_delay(seeded, a)
+    P._stamp_fulltext_check(a, error=True)                   # FULLTEXT_SETTLE_ERRORS spaced errors
+    assert X._needs_extraction(by_id()[a]), "settled after the errors in a row, spaced"
     st = X.extraction_status(SID)
     assert st["n_pending"] == 4 and st["n_waiting_fulltext"] == 2       # IDS[4], IDS[5] never looked for
+    assert st["n_waiting_fulltext_error"] == 0 and st["fulltext_retry_hours"] == P.FULLTEXT_ERROR_RETRY_S / 3600
 
     # A text found later resets the count; one error after it does not settle anything back.
     with seeded.cursor() as cur:
@@ -283,7 +295,31 @@ def test_the_button_fetches_the_waiting_texts_before_it_reads(seeded, monkeypatc
         "each article read once, from its text when one came"
 
 
-# ── An error is settled by the pass that made it ─────────────────────────────
+# ── An error waits for its delay, and nobody has to come back for it ─────────
+
+def _after_the_delay(conn, *ids):
+    """Move the last attempt of these articles FULLTEXT_ERROR_RETRY_S into the past."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = fulltext_checked_at "
+                    "- make_interval(secs => %s) WHERE id = ANY(%s)", (P.FULLTEXT_ERROR_RETRY_S + 1, list(ids)))
+
+
+def _errors(conn, doc) -> int:
+    with conn.cursor() as cur:
+        cur.execute("SELECT fulltext_errors FROM literature_document WHERE id = %s", (doc,))
+        return cur.fetchone()[0]
+
+
+def _no_embedding_client(monkeypatch):
+    """The full-text download builds an embedding client when a key is set: never a real one
+    in a test (CI has no SDK; here it would embed over the network)."""
+    import llm_usage
+
+    class _NoClient:
+        def __init__(self, *a, **k):
+            raise RuntimeError("no OpenAI client in the tests")
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _NoClient)
+
 
 def _unanswered(asked: list):
     def _fulltext_of(row, accept=None):
@@ -292,16 +328,19 @@ def _unanswered(asked: list):
     return _fulltext_of
 
 
-def test_one_error_in_the_pipeline_step_is_settled_before_its_extraction_step(seeded, monkeypatch):
-    """The full-text step met a 429 for A: one error, not settled, and backdated so no batch
-    takes it for six hours. The extraction step read `n_pending`, which left A out, and said
-    done; nothing came back for A, and an unattended scenario never became complete (review
-    of Cost PR C). The step now settles what it erred on (network only), so the extraction
-    step reads A, once, from its abstract."""
+def test_an_outage_in_the_pipeline_step_settles_nothing_and_the_worker_comes_back(seeded, monkeypatch):
+    """The full-text step meets a 429 for A (a source's quota, the OpenAlex budget spent until
+    midnight UTC). Its settle pass asked A again at once, met the same 429, counted two errors
+    and settled A: read from its abstract in the same pipeline, and its text, found the next
+    day, offered again at full-text price (second review of Cost PR C). The immediate retry is
+    free and settles nothing now: A waits, the panel says why, and once the error's delay has
+    passed the background worker asks it again (`follow_up_fulltext_errors`), which settles
+    it, and starts the extraction, which reads A once. No human action."""
     import inspect
     asked: list = []
     monkeypatch.setattr(P, "_fulltext_of", _unanswered(asked))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    _no_embedding_client(monkeypatch)
     a = IDS[0]
     with seeded.cursor() as cur:
         cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
@@ -309,32 +348,64 @@ def test_one_error_in_the_pipeline_step_is_settled_before_its_extraction_step(se
     # The step's batch: A errs once, and is then out of every batch for six hours.
     P.download_fulltext(P.rows_without_fulltext(SID, "relevant"))
     assert asked == [a] and P.rows_without_fulltext(SID, "relevant") == []
-    st = X.extraction_status(SID)
-    assert st["n_waiting_fulltext"] == 1 and st["n_pending"] == len(IDS) - 1
     assert [r["id"] for r in P.rows_waiting_for_fulltext(SID)] == [a], "waiting, whatever the delay"
-    # The step's end: the errors are asked again until settled.
+    # The step's end: asked again at once, for free; the same 429 counts nothing.
     out = P.settle_waiting_fulltexts(SID)
-    assert out["total"] == 1 and asked == [a, a]
+    assert out["total"] == 1 and asked == [a, a, a] and _errors(seeded, a) == 1
     st = X.extraction_status(SID)
-    assert st["n_waiting_fulltext"] == 0 and st["n_pending"] == len(IDS), "A is read by this pipeline"
-    # Where the pipeline does it: right after its batch, before the PICO and the extraction.
+    assert st["n_waiting_fulltext"] == 1 and st["n_waiting_fulltext_error"] == 1
+    assert st["n_pending"] == len(IDS) - 1, "the others are read; A is not read from its abstract"
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     batch = src.index("rows_without_fulltext(scenario_id, _enrich_scope)")
     assert batch < src.index("settle_waiting_fulltexts(scenario_id)") < src.index('update_step("pico", "running")')
-    # And the extraction reads A once, from its abstract, with no other human action.
+    # The pipeline's extraction step reads the others (a run this scenario has had).
     calls: list = []
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     patch_app(monkeypatch, "_llm_client", lambda: _fake_client(calls))
-    _run()
-    assert sorted(calls) == sorted((i, "abstract") for i in IDS)
+    assert X.start_extraction(SID, "Avian influenza")["status"] == "started"
+    _wait_for_the_run()
+    assert sorted(calls) == sorted((i, "abstract") for i in IDS[1:])
+    # Inside the delay, the worker's follow-up asks nothing.
+    assert P.follow_up_fulltext_errors(force=True)["scenarios"] == 0 and asked == [a, a, a]
+    # Past it, it asks A again: a second error, spaced, settles A, and the extraction reads it.
+    _after_the_delay(seeded, a)
+    got = P.follow_up_fulltext_errors(force=True)
+    assert got["scenarios"] == 1 and got["settled"] == 1 and got["extractions"] == 1 and asked == [a] * 4
+    _wait_for_the_run()
+    assert _errors(seeded, a) == 2
+    assert calls[-1] == (a, "abstract") and len(calls) == len(IDS), "A read once, nothing read twice"
+    st = X.extraction_status(SID)
+    assert st["n_pending"] == 0 and st["n_waiting_fulltext"] == 0
+    # When its text comes on the follow-up, it is read from the text, once.
+    b = IDS[1]
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_outcome = NULL, extraction_json = NULL "
+                    "WHERE id = %s", (b,))
+    P._stamp_fulltext_check(b, error=True)                   # an error, then its delay
+    _after_the_delay(seeded, b)
+
+    def text_now(row, accept=None):
+        asked.append(int(row["id"]))
+        return FULL + " Discussion. " + "w" * 1200, "unpaywall", []
+    monkeypatch.setattr(P, "_fulltext_of", text_now)
+    monkeypatch.setattr(P, "_refusal_of", lambda row, txt, src: (None, {}))
+    got = P.follow_up_fulltext_errors(force=True)
+    _wait_for_the_run()
+    assert got["settled"] == 1 and calls[-1] == (b, "fulltext") and len(calls) == len(IDS) + 1
+    # The worker asks for it, at most once per FULLTEXT_FOLLOW_UP_EVERY_S.
+    worker = inspect.getsource(main.startup_event)
+    assert "follow_up_fulltext_errors()" in worker
+    assert P.follow_up_fulltext_errors()["scenarios"] == 0, "throttled"
 
 
-def test_the_button_fetches_an_error_inside_its_delay_and_reads_it_once(seeded, monkeypatch):
+def test_the_button_fetches_an_error_inside_its_delay_and_reads_it_once_it_is_settled(seeded, monkeypatch):
     """The button said "Fetch the 1 waiting full texts, then extract" and fetched nothing for
-    six hours: its fetch applied the error's delay. It now fetches exactly what it counts,
-    errors included, until each is settled, then reads them."""
+    six hours: its fetch applied the error's delay. It fetches exactly what it counts, errors
+    included. Inside the delay the same outage settles nothing, so the run does not read A
+    from its abstract; past it, the click settles A and reads it once."""
     asked: list = []
     monkeypatch.setattr(P, "_fulltext_of", _unanswered(asked))
+    _no_embedding_client(monkeypatch)
     a = IDS[0]
     with seeded.cursor() as cur:
         cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
@@ -356,14 +427,21 @@ def test_the_button_fetches_an_error_inside_its_delay_and_reads_it_once(seeded, 
     r = TestClient(main.app).post(f"/user-scenarios/{SID}/extraction/run", headers=HDR)
     assert r.status_code == 200 and r.json()["status"] == "started"
     _wait_for_the_run()
-    assert seen == [([a], True)] and asked == [a], "the counted article was fetched, once more, and settled"
-    assert sorted(calls) == sorted((i, "abstract") for i in IDS), "each read once, A from its abstract"
+    assert seen == [([a], True), ([a], True)] and asked == [a, a], "fetched, asked again at once, for free"
+    assert sorted(calls) == sorted((i, "abstract") for i in IDS[1:]), "A is not read from its abstract"
+    assert X.extraction_status(SID)["n_waiting_fulltext_error"] == 1
+    _after_the_delay(seeded, a)
+    r = TestClient(main.app).post(f"/user-scenarios/{SID}/extraction/run", headers=HDR)
+    assert r.status_code == 200 and r.json()["status"] == "started"
+    _wait_for_the_run()
+    assert asked == [a, a, a] and calls[-1] == (a, "abstract") and len(calls) == len(IDS)
     assert X.extraction_status(SID)["n_waiting_fulltext"] == 0
 
 
-def test_the_enrichment_batch_settles_the_relevant_errors_it_finds(seeded, monkeypatch):
+def test_the_enrichment_batch_asks_the_relevant_errors_again(seeded, monkeypatch):
     """The readiness panel counts an unsettled error as full text to do, and its action is
-    this batch: it now takes them, inside their delay, until settled."""
+    this batch: it takes them, inside their delay, for free. The same outage settles nothing;
+    past the delay, the batch settles them."""
     asked: list = []
     monkeypatch.setattr(P, "_fulltext_of", _unanswered(asked))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -372,8 +450,48 @@ def test_the_enrichment_batch_settles_the_relevant_errors_it_finds(seeded, monke
                     "WHERE id = ANY(%s)", (IDS[1:],))
     P._stamp_fulltext_check(IDS[0], error=True)
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="relevant", progress=None)
-    assert rep["total"] == 0 and rep["retried_errors"] == 1 and asked == [IDS[0]]
-    assert X.extraction_status(SID)["n_waiting_fulltext"] == 0
+    assert rep["total"] == 0 and rep["retried_errors"] == 1 and asked == [IDS[0], IDS[0]]
+    assert X.extraction_status(SID)["n_waiting_fulltext"] == 1
+    _after_the_delay(seeded, IDS[0])
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="relevant", progress=None)
+    assert rep["total"] == 1 and asked == [IDS[0]] * 3, "past its delay, the batch itself takes it"
+    assert X.extraction_status(SID)["n_waiting_fulltext"] == 0 and _errors(seeded, IDS[0]) == 2
+
+
+def test_the_legacy_attempts_get_an_outcome_once_and_an_error_waits(seeded):
+    """WP-10 dated each attempt (`fulltext_checked_at`) before this PR wrote its outcome, an
+    error backdated by `fulltext_error_backdate_s()`. Read as settled, those errors were read
+    from their abstract at the deploy. The boot gives each an outcome, once: a backdated one
+    is an error (one counted, waiting), the others `not_found`; a held text is left alone."""
+    from sqlalchemy import text
+    err, found, held = IDS[0], IDS[1], IDS[2]
+    back = P.fulltext_error_backdate_s()
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_outcome = NULL, fulltext_errors = 0, "
+                    "fulltext_checked_at = now() - make_interval(secs => %s) WHERE id = %s", (back + 60, err))
+        cur.execute("UPDATE literature_document SET fulltext_outcome = NULL, fulltext_errors = 0, "
+                    "fulltext_checked_at = now() - interval '2 hours' WHERE id = %s", (found,))
+        _store_text(cur, held)
+        cur.execute("UPDATE literature_document SET fulltext_outcome = NULL WHERE id = %s", (held,))
+    rows = {r["id"]: r for r in X._relevant_rows(SID)}
+    assert rows[err]["fulltext_settled"], "before: a legacy error read as settled"
+    with main.engine.begin() as conn:
+        detail = P.classify_legacy_fulltext_outcomes(conn)
+    assert "errors=1" in detail
+    with seeded.cursor() as cur:
+        cur.execute("SELECT id, fulltext_outcome, fulltext_errors FROM literature_document WHERE id = ANY(%s) "
+                    "ORDER BY id", ([err, found, held],))
+        assert cur.fetchall() == [(err, "error", 1), (found, "not_found", 0), (held, None, 0)]
+    rows = {r["id"]: r for r in X._relevant_rows(SID)}
+    assert X._waiting_for_fulltext(rows[err]) and X._needs_extraction(rows[found]) and X._needs_extraction(rows[held])
+    with main.engine.begin() as conn:
+        assert P.classify_legacy_fulltext_outcomes(conn) == "errors=0 not_found=0", "nothing left the second time"
+    import inspect
+    boot = inspect.getsource(main.startup_event)
+    assert "run_once(FULLTEXT_LEGACY_OUTCOME_MIGRATION, classify_legacy_fulltext_outcomes)" in boot
+    assert boot.index("classify_legacy_fulltext_outcomes)") < boot.index("_relaunch_orphans()")
+    with main.engine.connect() as conn:
+        assert conn.execute(text("SELECT 1")).scalar() == 1
 
 
 def test_the_pipeline_step_starts_no_run_while_every_article_waits(seeded):
@@ -387,6 +505,12 @@ def test_the_pipeline_step_starts_no_run_while_every_article_waits(seeded):
     step = src[src.index('update_step("extraction", "running")'):src.index('update_step("clustering"')]
     assert 'elif not _ex0.get("n_pending"):' in step
     assert "start_extraction(scenario_id, _ex_hint, 0)" in step and "fetch_first" not in step
+    # It dates the pass it did not need, so the background follow-up of the full-text errors
+    # (which starts an extraction only where one was asked) reads them once settled.
+    assert step.index('elif not _ex0.get("n_pending"):') < step.index("note_extraction_step(scenario_id)")
+    X.note_extraction_step(SID)
+    st = X.extraction_status(SID)
+    assert st["started_at"] and st["finished_at"] and not st["interrupted"]
 
 
 # ── The SQL twin, checked right before each paid call ────────────────────────
@@ -432,7 +556,8 @@ def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded):
 
 def test_the_panel_says_why_an_article_waits_and_what_a_re_read_costs():
     root = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "src"
-    keys = {"waitingFulltext": {"{n}"}, "runWaiting": {"{n}"}, "fetchingFulltext": {"{done}", "{total}"},
+    keys = {"waitingFulltext": {"{n}"}, "waitingFulltextError": {"{n}", "{hours}"},
+            "runWaiting": {"{n}"}, "fetchingFulltext": {"{done}", "{total}"},
             "upgradeFulltext": {"{n}"}, "upgradeFulltextRun": {"{cost}"}, "rereadCount": {"{n}"},
             "confirmRunUpTo": {"{waiting}", "{n}"}, "runPendingAndWaiting": {"{total}", "{waiting}"}}
     for lang in ("en", "fr"):

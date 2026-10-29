@@ -21,6 +21,7 @@ from .scenario_store import (
     _get_scenario_threshold,
     _get_user_scenario_or_404,
     has_abstract_sql,
+    has_fulltext_chunk_sql,
     relevant_gate_sql,
     screening_status_sql,
 )
@@ -730,8 +731,10 @@ async def ask_stream_filtered(payload: StreamAskIn):
     if scenario_id:
         try:
             _gate = relevant_gate_sql('d', 'ars', ':thr')
-            _has_ft = ("EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id"
-                       " AND c.chunk_type = 'fulltext_section')")
+            # A full text held: the stored flag the database keeps (`has_fulltext_chunk`), as
+            # the readiness panel and the extraction read it, legacy `full_text` chunks
+            # included; a per-row probe of document_chunk here killed parallel plans.
+            _has_ft = has_fulltext_chunk_sql("d")
             _has_abs = has_abstract_sql("d")
             with engine.connect() as _cc:
                 _cnt = _cc.execute(text(f"""

@@ -227,7 +227,9 @@ def _fulltext_types_sql() -> str:
 #: Les erreurs du téléchargement (un service sans réponse, le serveur en panne) après
 #: lesquelles l'issue du texte intégral est tenue pour DÉFINITIVE : l'article est lu, une
 #: fois, depuis son résumé. Une seule erreur ne suffit pas, elle se lève souvent au passage
-#: suivant (un budget OpenAlex épuisé jusqu'à minuit UTC, un 429 de Semantic Scholar).
+#: suivant (un budget OpenAlex épuisé jusqu'à minuit UTC, un 429 de Semantic Scholar) ; et
+#: une erreur ne compte qu'ESPACÉE de la précédente de `pipeline.FULLTEXT_ERROR_RETRY_S`
+#: (`pipeline._stamp_fulltext_check`) : redemandée aussitôt, c'est la même panne.
 FULLTEXT_SETTLE_ERRORS = max(1, int(os.getenv("FULLTEXT_SETTLE_ERRORS", "2") or 2))
 
 
@@ -238,7 +240,8 @@ def fulltext_settled_sql(doc: str = "d") -> str:
     VRAI quand un morceau de texte intégral est rangé (`has_fulltext_chunk_sql`) ; quand la
     dernière tentative n'a trouvé aucun texte lisible en accès ouvert (`not_found`) ou a
     refusé une page qui n'était pas l'article (`refused`, api/fulltext_check.py) ; quand les
-    tentatives ont échoué en erreur FULLTEXT_SETTLE_ERRORS fois d'affilée ; et pour une
+    tentatives ont échoué en erreur FULLTEXT_SETTLE_ERRORS fois d'affilée, chaque erreur
+    comptée espacée de la précédente (`pipeline._stamp_fulltext_check`) ; et pour une
     tentative datée avant que l'issue soit écrite (`fulltext_checked_at` sans
     `fulltext_outcome`, WP-10). Un lien connu dont le texte ne se lit pas est `not_found` :
     `oa_url_found_at` n'y ajoute rien.

@@ -22,7 +22,13 @@ and repository copies included, with cheap signals that must agree:
   the abstract is not found either: a text that holds the abstract and much more is the
   paper whatever its headings;
 - `not_the_paper`: a long abstract of which almost nothing is in the text, and the title is
-  not there either.
+  not there either, in a text that does not read as a paper (no article sections, no
+  references, or under SECTIONS_SHORT_CHARS). A text that reads as one is KEPT whatever its
+  abstract and title: the open-access copy is often the same paper in another language than
+  the record (a Brazilian record in Portuguese and its English PDF, a PubMed record that
+  carries the English translation of a Spanish paper) or in another version (the preprint of
+  a published record whose title and abstract were revised), and a refusal is definitive.
+  It is only a signal then (`unconfirmed`), logged and counted by the cleanup's dry run.
 
 A refused text is not stored. The full-text step checks each source's text as it comes and
 goes on to the next source when one is refused (`pipeline._fulltext_of`): a landing page
@@ -70,7 +76,10 @@ PAPER_REST_CHARS = 5000
 #: A text shorter than this with no methods, results or discussion heading and no references.
 SECTIONS_SHORT_CHARS = 12000
 #: Another paper's text: the stored abstract is at least this long, under this share of its
-#: shingles is in the text, and the title is not found.
+#: shingles is in the text, and the title is not found, in a text that does not read as a
+#: paper (`reads_as_paper`: its sections, its references, and SECTIONS_SHORT_CHARS long).
+#: Cheap signals cannot tell another paper from the same paper translated or revised, so a
+#: text that reads as a paper is never refused for this alone.
 NOT_THE_PAPER_MIN_ABSTRACT = 300
 NOT_THE_PAPER_SHARE = 0.15
 #: The checks that compare texts read this much of the start of the text, where a paper's
@@ -147,7 +156,9 @@ def fulltext_verdict(text_: str | None, title: str | None, abstract: str | None,
 
     `reason` is None when kept, else one of `too_short`, `abstract_only`, `landing_page`,
     `no_article_sections`, `not_the_paper`. `signals` holds what was measured, for the log
-    and the cleanup's counts. A PMC or Europe PMC XML copy is only refused as the abstract
+    and the cleanup's counts; `unconfirmed` is True on a text kept although neither its
+    title nor its abstract was found in it, because it reads as a paper (another language
+    or another version of the record, or, rarely, another paper: logged, never refused). A PMC or Europe PMC XML copy is only refused as the abstract
     alone; an upload is never refused here (the caller logs its verdict).
 
     The evidence that the text IS the paper is weighed before the rules that refuse: a text
@@ -194,9 +205,17 @@ def fulltext_verdict(text_: str | None, title: str | None, abstract: str | None,
         return False, "landing_page", signals
     if n < SECTIONS_SHORT_CHARS and not sections and not references and not holds_abstract:
         return False, "no_article_sections", signals
-    if (len(abstract or "") >= NOT_THE_PAPER_MIN_ABSTRACT and share is not None
-            and share < NOT_THE_PAPER_SHARE and not title_found):
+    mismatch = (len(abstract or "") >= NOT_THE_PAPER_MIN_ABSTRACT and share is not None
+                and share < NOT_THE_PAPER_SHARE and not title_found)
+    # Its sections and its references, at a paper's length: the paper, in another language
+    # or another version than the record, or (rarely) another paper. These signals cannot
+    # tell them apart, and a refusal is definitive (the text is never fetched again and the
+    # extraction reads the abstract alone), so the mismatch is only logged.
+    reads_as_paper = sections and references and n >= SECTIONS_SHORT_CHARS
+    signals["reads_as_paper"] = reads_as_paper
+    if mismatch and not reads_as_paper:
         return False, "not_the_paper", signals
+    signals["unconfirmed"] = mismatch
     return True, None, signals
 
 
@@ -214,7 +233,9 @@ def _columns(conn, table: str) -> set[str]:
 def flag_refused_fulltexts(dry_run: bool = True, after_id: int = 0, limit: int = 500) -> dict[str, Any]:
     """Check the full texts already stored, one page of articles at a time (`after_id`,
     `limit`), with `fulltext_verdict`, and say what would be refused: counts by source and
-    reason, up to 20 sample ids, and how many of them were already extracted from that text.
+    reason, up to 20 sample ids, and how many of them were already extracted from that text;
+    `unconfirmed`, with samples: the texts kept although neither their title nor their
+    abstract is in them (they read as a paper: another language or version of the record).
 
     `dry_run` (the default) changes nothing. Otherwise the chunks of each refused text are
     RELABELLED `fulltext_refused` (their former type and the reason in `metadata_json`, the
@@ -225,7 +246,8 @@ def flag_refused_fulltexts(dry_run: bool = True, after_id: int = 0, limit: int =
     from .extraction import _join_fulltext_chunks          # lazy: extraction loads after this module
     limit = max(1, min(int(limit or 500), 5000))
     out: dict[str, Any] = {"dry_run": bool(dry_run), "checked": 0, "refused": 0, "refused_extracted_from_text": 0,
-                           "by_source": {}, "by_reason": {}, "samples": [], "applied": 0, "next_after_id": None}
+                           "by_source": {}, "by_reason": {}, "samples": [], "applied": 0, "next_after_id": None,
+                           "unconfirmed": 0, "unconfirmed_samples": []}
     with engine.connect() as conn:
         docs = conn.execute(text("""
             SELECT d.id, d.title, d.abstract, d.extraction_json->>'source' AS ex_source
@@ -258,6 +280,12 @@ def flag_refused_fulltexts(dry_run: bool = True, after_id: int = 0, limit: int =
         ok, why, _signals = fulltext_verdict(_join_fulltext_chunks([p["content"] for p in parts]),
                                              d["title"], d["abstract"], source)
         if ok:
+            # Kept, although neither its title nor its abstract is in it: counted for a
+            # reviewer to look at, never relabelled (`fulltext_verdict`, `unconfirmed`).
+            if _signals.get("unconfirmed"):
+                out["unconfirmed"] += 1
+                if len(out["unconfirmed_samples"]) < _SAMPLES:
+                    out["unconfirmed_samples"].append({"id": int(d["id"]), "source": source})
             continue
         key = source.split(":")[0]
         out["refused"] += 1

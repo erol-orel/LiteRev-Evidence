@@ -1087,20 +1087,33 @@ and settled that none will come. The outcome of each attempt is on the article:
 | `stored` | a full text is stored (a download or a reviewer's upload) | yes |
 | `not_found` | no readable open-access text | yes |
 | `refused` | the text found was not the paper (`fulltext_refused_reason`, below) | yes |
-| `error` | a service or the server failed (`fulltext_errors` in a row) | after `FULLTEXT_SETTLE_ERRORS` (2) |
-| none, `fulltext_checked_at` set | an attempt from before the outcome was recorded | yes |
+| `error` | a service or the server failed (`fulltext_errors`, counted only `FULLTEXT_ERROR_RETRY_S` after the previous one) | after `FULLTEXT_SETTLE_ERRORS` (2) |
+| none, `fulltext_checked_at` set | an attempt from before the outcome was recorded (classified once at boot, below) | yes |
 | none, never tried | | no: the paper waits |
 
 Until then the paper WAITS, and the extraction panel says how many ("waiting for their full
-text"). Nothing waits on nobody: every pass that fetches full texts ends by settling what it left
-in error (`pipeline.settle_waiting_fulltexts`, network only): the relevant papers whose outcome is
-not definitive are asked again at once, error delay (`FULLTEXT_ERROR_RETRY_S`, 6 h) or not, until
-each is settled. The pipeline's full-text step does it before its extraction step, so an
-unattended scenario reads every relevant paper in the same run; the panel's button fetches
+text"), and of them how many wait on a source that did not answer (`n_waiting_fulltext_error`,
+"asked again by itself after 6 hours"). Every pass that fetches full texts ends by asking again
+what it left in error (`pipeline.settle_waiting_fulltexts`, network only, error delay or not): a
+paper never looked for gets its outcome, and a passing failure (a 503 of a moment) has its second
+chance at once, for free. But an error repeated at once settles nothing: it is the same outage
+(the OpenAlex budget spent until midnight UTC, a source's 429), and counting it settled the paper
+in the same pipeline step, read it from its abstract, and left its text, found the next day, to a
+priced re-read. An error counts toward `FULLTEXT_SETTLE_ERRORS` only `FULLTEXT_ERROR_RETRY_S`
+(6 h) after the last error that counted (`_stamp_fulltext_check`); a retry in between that
+errs again is neither counted nor dated, so the delay runs from the first error of the series. Nothing waits on nobody: the background
+worker (`pipeline.follow_up_fulltext_errors`, every `FULLTEXT_FOLLOW_UP_EVERY_S`, 900 s) asks again
+the relevant papers whose error delay has passed, in scenarios that have run an extraction (or
+whose pipeline's extraction step found every paper waiting: it dates that pass), which
+settles each (a text, none, a refused page, or a second spaced error), then starts the scenario's
+extraction (or queues it on the one running), which reads them once. The panel's button fetches
 exactly the papers it counts as waiting, then reads (phase `fulltext` in `job`); a scenario's
 full-text batch (`POST /fulltext/fetch`, the readiness panel's action) asks its relevant errors
-again too (`retried_errors`). Before, one 429 left a paper in error, out of every batch for six
-hours, and never read: the extraction step said done. A paper read once from a
+again too (`retried_errors`). The attempts WP-10 dated before the outcome was recorded get one
+at the first boot (`fulltext_legacy_outcome_v1` in `schema_migration`,
+`classify_legacy_fulltext_outcomes`): WP-10 backdated an error by 6 days 18 hours, so an attempt
+dated more than half that before the boot is an `error` (waiting, one counted), the others
+`not_found`; an error is never taken for `not_found`. A paper read once from a
 definitive outcome is NOT read again by itself when a text appears later: that automatic re-read
 was the largest second call. The panel offers it instead, with its price: `n_upgradable` papers
 read from their abstract with a full text stored since, about `upgrade_estimate_usd` (the average
@@ -1119,18 +1132,26 @@ holds it, it is STILL in the scenario's relevant subset at the threshold in forc
 needs the read, and the scenario's scores answer its current scoring question (below); otherwise
 no call and no charge, counted `stale` (left the subset, or written by another run) or `busy`
 (another run holds it) in `job`. A job calls an article at most once, whatever came of the call:
-a later generation never lists it again. A claim older than
+a later generation never lists it again, nor one another run held. A claim older than
 `EXTRACTION_CLAIM_STALE_S` (1,800 s: twice the 600 s timeout, plus margin) is taken over. At
 startup the claims of an earlier process of this host are released (`release_claims_of_this_host`,
 in the background): this assumes ONE uvicorn worker, as production runs; with several, only the
 stale window frees them.
 
-**A subset that moves during a run.** When `corpus_moved_at` changes (a rescore crossing the
-gate, a threshold change), the run stops claiming, lets its calls in flight finish, waits until
-the subset has not moved for 20 s (at most 5 min), then reads the NEW subset in a next generation
-of the same job: `running` never drops, so the pipeline's wait and its end hooks see one run.
-Newly relevant articles are read, dropped ones are never paid for. Past 20 generations the job ends
-with `stopped = corpus_kept_moving`, the panel says so, and the rest is left to the next run.
+**A subset that moves during a run.** `corpus_moved_at` changes for a rescore crossing the gate
+and a threshold change, but also for every screening decision that crosses the gate, a manual
+addition, a living-review link: ordinary review work during a long run. A move stops nothing: the
+claim already refuses, uncharged, an article that left the subset. When its list is read, the run
+lists the subset once more and reads what it has not seen (an article that entered it, one whose
+full text settled meanwhile) in a next generation of the same job: `running` never drops, so the
+pipeline's wait and its end hooks see one run. A listing that claims nothing counts toward 20,
+one that reads something never does; past 20, the job ends with `stopped = corpus_kept_moving`,
+the panel says so, and the rest is left to the next run. Before, each move stopped the run and
+waited for 20 s of quiet: 20 exclusions by a reviewer screening during a pipeline's extraction
+ended the job with most of the scenario unread, and saved nothing on the bill. A start asked while
+a run goes (the pipeline's extraction step after its full-text step settled a newcomer, a click)
+is queued on it (`status = running`, `queued`) and run by the same job once the current pass ends:
+the article that became readable after the last listing is not left to nobody.
 
 **A scoring question changed.** `PUT /user-scenarios/{id}/scoring-question` rescores nothing and
 dates no move: until a full score pass answers the new question, the relevant subset is still the
@@ -1143,16 +1164,23 @@ cross-encoder when it is on) is recorded for it in `scenario_score_pass`
 (`scenario_store.scores_stale_sql`), the claim pays nothing: a run in flight stops after its calls
 in flight (`stopped = scores_stale`), a new one is refused (`status = scores_stale`, `since`), the
 pipeline's extraction step is skipped with that reason, and the panel says why. The pipeline's
-own scoring step, or "Recompute scores", lifts it. A full pass that was already running when the
-question was saved counts as the rescore (`note_full_score_pass` resolves the question when it
-ends): rescore once more if the question changed during a pass.
+own scoring step, or "Recompute scores", lifts it. A full pass records the fingerprint of the text
+it actually compared, taken when it STARTS (`scored_query_sha` in its report,
+`note_full_score_pass(..., scored_sha=)`): a question saved while a long pass runs stays to
+rescore, and the extraction that follows pays nothing on the old question's subset (it used to
+record the question in force when the pass ENDED, which lifted the mark).
 
 **No hidden retries.** The extraction client is built with `max_retries=0` (the openai SDK's
 default is 2: with a 600 s timeout, one metered call could hide three billed generations). A
-timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A timeout is
-billed all the same (the answer was being written): it is counted on the article
-(`extraction_timeouts`), and the second in a row spends its attempts at once, so it is never asked
-again by itself (`n_given_up_timeout` on the panel, `?retry_given_up=true` gives it back). A rate-limit 429
+timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A READ timeout is
+billed all the same (the request was sent and the answer was being written: the SDK's
+`APITimeoutError` caused by `httpx.ReadTimeout`, or any timeout after a call that ran 90% of its
+600 s): it is counted on the article (`extraction_timeouts`), and the second in a row spends its
+attempts at once, so it is never asked again by itself (`n_given_up_timeout` on the panel,
+`?retry_given_up=true` gives it back). A connect, pool or write timeout (the SDK raises
+`APITimeoutError` for those too), a 408, or a gateway's 504 page that says "timeout" reached no
+model: a plain transient failure, charged to nobody. A DNS or proxy outage during two runs used to
+give up the head of the queue. A rate-limit 429
 that is not a quota is refused before any generation: it is asked again, at most twice, after its
 `Retry-After` (at most 30 s). A quota 429 pauses the run.
 
@@ -1188,7 +1216,15 @@ WHERE extraction_at > now() - interval '2 days' GROUP BY 1 ORDER BY 1;
 sections in a short text, or another paper's text are refused. Each source's text is checked as it
 comes, and a refused one sends the cascade on to the next source (`<source>:refused:<reason>`
 among the reasons logged): a landing page from Unpaywall never costs the paper the copy Semantic
-Scholar or CORE holds. Only when no source gave an accepted text and one was refused is the
+Scholar or CORE holds. A text that reads as a paper (its section headings, its references, at
+least 12,000 characters) is never refused as another paper because neither its title nor its
+abstract is in it: the open-access copy is often the same paper in another language than the
+record (a Portuguese record and its English PDF, a PubMed record that carries the English
+translation of a Spanish paper) or in another version (the preprint of a published record whose
+title and abstract were revised), and a refusal is definitive. It is kept and logged
+`unconfirmed`, and the cleanup's dry run counts those (`unconfirmed`, `unconfirmed_samples`) for a
+reviewer to look at; it never relabels them. Only a text that does not read as a paper is refused
+as `not_the_paper`. Only when no source gave an accepted text and one was refused is the
 outcome `refused` (the first reason in `fulltext_refused_reason`), and the paper is read once from
 its abstract; a source that did not answer makes it an error instead, asked again. The evidence
 that the text IS the paper comes first: a bare "sign in" is clinical prose, not a login marker; the
@@ -1216,7 +1252,12 @@ true or false by statement-level triggers on `document_chunk` (`trg_fulltext_fla
 `_upd`, `_trunc`) and reconciled at startup in batches of 5,000 (the full pass the first time,
 recorded as `fulltext_chunk_flag_v1` in `schema_migration`). Every predicate that asks "does this
 article have a stored full text" reads it: a per-row EXISTS on `document_chunk` killed the parallel
-plans (the PICO worker's query went from 2 s to 10 s, the library status from 1.3 s to 5.2 s).
+plans (the PICO worker's query went from 2 s to 10 s, the library status from 1.3 s to 5.2 s). So
+do the counters: the variable register's full-text coverage and modality (which read the
+Unpaywall link flag `has_fulltext`), the assistant's "with full text", the corpus tab's filter and
+column, the PRISMA card, the GESICA counters and `/corpus/fulltext-stats`, which counted
+`fulltext_section` chunks only and called an article holding legacy `full_text` chunks
+abstract-only while the extraction read its text.
 Check it if a count looks wrong:
 
 ```sql

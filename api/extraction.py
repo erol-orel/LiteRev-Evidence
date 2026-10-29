@@ -1033,8 +1033,11 @@ def _would_need_extraction(row: dict) -> bool:
 def _waiting_for_fulltext(row: dict) -> bool:
     """The run would read this article once its full text is settled, and it is not yet:
     no chunk stored, and the full-text step has not tried, or has only failed in error fewer
-    than FULLTEXT_SETTLE_ERRORS times. It has something to read and attempts left. Not
-    pending: it waits, and the panel says why ("waiting for its full text")."""
+    than FULLTEXT_SETTLE_ERRORS times, errors spaced by FULLTEXT_ERROR_RETRY_S (the same
+    outage asked again at once does not count). It has something to read and attempts left.
+    Not pending: it waits, and the panel says why ("waiting for its full text", and for those
+    whose last attempt was an error, that it is asked again by itself after the delay:
+    `pipeline.follow_up_fulltext_errors`)."""
     if int(row.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS:
         return False
     if row.get("has_fulltext_chunk") or row.get("fulltext_settled"):
@@ -1093,6 +1096,7 @@ def needs_extraction_sql(doc: str = "d") -> str:
 
 _ARTICLE_ROWS_SQL = f"""
     SELECT d.id, d.title, d.abstract, d.doi, d.year, d.authors, d.has_fulltext, d.country,
+           d.fulltext_outcome,
            d.extraction_json, COALESCE(d.extraction_attempts, 0) AS extraction_attempts,
            COALESCE(d.extraction_timeouts, 0) AS extraction_timeouts,
            -- « On DÉTIENT le texte », qui n'est pas « un lien existe » : c'est la
@@ -1180,15 +1184,15 @@ _JOB_COUNTS = ("total", "done", "failed", "transient", "skipped", "stale", "busy
 # round trip. No row claimed: no call, no charge.
 #: A claim older than this is taken over: twice the 600 s timeout of one call, plus margin.
 EXTRACTION_CLAIM_STALE_S = _env_int("EXTRACTION_CLAIM_STALE_S", 1800, 60)
-#: When the relevant subset moved during a run (`corpus_moved_at`), the run stops claiming,
-#: lets its calls in flight finish, waits until the subset has not moved for
-#: _CORPUS_SETTLE_S (at most _CORPUS_SETTLE_MAX_S), then reads the NEW subset: a new
-#: generation, in the same job, so `running` never drops. At most _MAX_GENERATIONS.
-_CORPUS_SETTLE_S = 20.0
-_CORPUS_SETTLE_MAX_S = 300.0
+#: A move of the relevant subset during a run (`corpus_moved_at`: a rescore, a threshold, a
+#: screening exclusion, a manual addition, a living-review link) no longer stops the run:
+#: the claim already refuses, uncharged, an article that left the subset. When its list is
+#: read, the run lists the subset ONCE more and reads what it has not seen (an article that
+#: entered it, one whose full text settled meanwhile): a new generation, in the same job, so
+#: `running` never drops. A generation that claims nothing counts toward _MAX_GENERATIONS,
+#: one that reads something never does: stopping on each move left most of a scenario unread
+#: while a reviewer screened (20 exclusions ended the job), and saved nothing on the bill.
 _MAX_GENERATIONS = 20
-#: The sleep of that wait, a seam the tests replace.
-_corpus_sleep = time.sleep
 
 
 def _claimer_prefix() -> str:
@@ -1317,27 +1321,6 @@ def _corpus_moved(scenario_id: str):
         return None
 
 
-def _wait_for_a_settled_corpus(scenario_id: str) -> None:
-    """Until the relevant subset has not moved for _CORPUS_SETTLE_S, at most
-    _CORPUS_SETTLE_MAX_S: a rescore moves it in bursts, and a new generation listed in the
-    middle of one would be stopped again at once."""
-    t0 = time.time()
-    while True:
-        try:
-            with engine.connect() as conn:
-                age = conn.execute(text(
-                    "SELECT EXTRACT(EPOCH FROM (LOCALTIMESTAMP - corpus_moved_at)) FROM scenario_settings"
-                    " WHERE scenario_id = :sid"), {"sid": scenario_id}).scalar()
-        except Exception:                                    # noqa: BLE001
-            return
-        if age is None or float(age) >= _CORPUS_SETTLE_S:
-            return
-        left = _CORPUS_SETTLE_MAX_S - (time.time() - t0)
-        if left <= 0:
-            return
-        _corpus_sleep(min(max(_CORPUS_SETTLE_S - float(age), 0.5), left))
-
-
 def _run_rows(rows: list[dict], asked_now: list[str], new_variables: bool = False,
               reread_fulltext: bool = False) -> list[dict]:
     """The rows a run reads, among the relevant ones. PURE.
@@ -1355,18 +1338,42 @@ def _run_rows(rows: list[dict], asked_now: list[str], new_variables: bool = Fals
                                         and _missing_variables(r.get("extraction_json"), asked_now))]
 
 
+#: The timeouts of a call: the SDK's, and the httpx ones it wraps (`__cause__`).
 _TIMEOUT_CLASSES = frozenset({"APITimeoutError", "TimeoutException", "ReadTimeout", "TimeoutError"})
+#: A timeout before the request was sent whole: nothing was generated, nothing billed.
+_UNSENT_TIMEOUT_CLASSES = frozenset({"ConnectTimeout", "PoolTimeout", "WriteTimeout", "ConnectError"})
+#: A call that ran this share of _LLM_TIMEOUT_S before its timeout was waiting for an answer.
+_BILLED_TIMEOUT_SHARE = 0.9
 
 
-def _is_timeout(exc: BaseException) -> bool:
-    """A call that ran out of time: the SDK's `APITimeoutError` (or httpx's), a 408, or a
-    message that says so. A transient failure like the others, but one that is billed: the
-    answer was being written. Pure."""
-    if any(c.__name__ in _TIMEOUT_CLASSES for c in type(exc).__mro__):
+def _cause_chain(exc: BaseException) -> list[BaseException]:
+    out: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and cur not in out and len(out) < 8:
+        out.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return out
+
+
+def _is_timeout(exc: BaseException, elapsed_s: float | None = None) -> bool:
+    """A BILLED timeout: the request was sent and the answer was being written when the time
+    ran out, so the provider charges it. A read timeout (`ReadTimeout`, as the cause the SDK
+    keeps under its `APITimeoutError`), or a timeout of any kind after a call that ran at
+    least _BILLED_TIMEOUT_SHARE of _LLM_TIMEOUT_S (`elapsed_s`) when the cause is lost.
+
+    Never a connect, pool or write timeout (the SDK raises `APITimeoutError` for those too:
+    nothing reached the model), a 408, nor a message that merely says "timeout" (a gateway's
+    504 page, a proxy's connection timeout): an outage is not the article's fault, it is
+    counted by the run's ProviderWatch and costs the article nothing. A DNS or proxy outage
+    during two runs gave up the head of the queue, and the panel said it was paid. Pure."""
+    chain = _cause_chain(exc)
+    names = {c.__name__ for e in chain for c in type(e).__mro__}
+    if names & _UNSENT_TIMEOUT_CLASSES:
+        return False
+    if "ReadTimeout" in names:
         return True
-    if getattr(exc, "status_code", None) == 408:
-        return True
-    return bool(re.search(r"timed out|timeout", str(exc), re.I))
+    return bool(names & _TIMEOUT_CLASSES) and elapsed_s is not None \
+        and float(elapsed_s) >= _BILLED_TIMEOUT_SHARE * _LLM_TIMEOUT_S
 
 
 def _charge_timeout(article_id: int, me: str) -> bool:
@@ -1394,15 +1401,21 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                       new_variables: bool = False, reread_fulltext: bool = False) -> dict[str, int]:
     """Read every relevant article that needs it, once, with at most one paid call in
     flight per article across runs and scenarios (`_claim_article`), and no call for an article
-    that stopped being relevant or needing it. When the relevant subset moves during the
-    run (a rescore, a threshold), the run stops claiming, lets its calls in flight finish,
-    and reads the NEW subset in a next generation, never a shrunk one: the newly relevant
-    are read, the dropped are skipped uncharged.
+    that stopped being relevant or needing it: the claim re-checks, right before each call,
+    that the article is still in the relevant subset at the threshold in force and still
+    needs the read, so a move of the subset during the run (a rescore, a threshold, a
+    screening exclusion) costs nothing and stops nothing.
 
-    An article is tried at most ONCE per job, whatever its outcome (`tried`): a generation
-    adds the newly relevant, it never lists again an article an earlier one called. A
-    timeout costs no attempt, so each generation listed it again and paid it again (four
-    calls in one job, up to _MAX_GENERATIONS). And when the scoring question changed on the
+    When its list is read, the run lists the subset ONCE more and reads what it has not seen:
+    an article that entered the subset meanwhile, or whose full text settled meanwhile (the
+    pipeline's full-text step settling a newcomer while this run reads). Each such listing is
+    a generation of the same job. The run ends when a listing finds nothing new; a generation
+    that claims nothing counts toward _MAX_GENERATIONS (`stopped: corpus_kept_moving`), one
+    that reads something never does.
+
+    An article is tried at most ONCE per job, whatever its outcome (`tried`); one another run
+    held (`busy`) is not listed again either, and one refused as no longer relevant is listed
+    again only once the subset has moved since. And when the scoring question changed on the
     scored corpus (`scores_stale_sql`), the run stops (`stopped: scores_stale`): until a full
     score pass answers the new question, the relevant subset is the old question's."""
     # Le codebook du scénario ne faisait que STEERER le nom des groupes : un relecteur
@@ -1428,42 +1441,56 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                                    "stopped": None, "generation": 0})
     clients: list = []
     claimed = [0]
-    # The articles this job has called, whatever came of it: never listed again by a later
-    # generation of the same job.
+    # The articles this job has called, whatever came of it, and those another live run held
+    # when their turn came: never listed again by a later generation of the same job. The
+    # ones refused as no longer relevant (or no longer needing the read), with the subset's
+    # mark at that moment: listed again only once the subset has moved since (they may have
+    # come back), so a listing that disagrees with the claim cannot spin.
     tried: set[int] = set()
+    busy: set[int] = set()
+    stale_at: dict[int, Any] = {}
     stale_scores = threading.Event()
 
     def _count(key: str, n: int = 1) -> None:
         with _jobs_lock:
             _jobs[scenario_id][key] = int(_jobs[scenario_id].get(key) or 0) + n
 
-    generation = 0
+    def _listable(r: dict, moved_now) -> bool:
+        i = int(r["id"])
+        if i in tried or i in busy:
+            return False
+        return i not in stale_at or stale_at[i] != moved_now
+
+    generation, idle = 0, 0
     while True:
-        generation += 1
         if scores_stale_since(scenario_id) is not None:
             stale_scores.set()
             break
-        moved0 = _corpus_moved(scenario_id)
+        moved_now = _corpus_moved(scenario_id)
         rows = [r for r in _run_rows(_relevant_rows(scenario_id), asked_now, new_variables, reread_fulltext)
-                if int(r["id"]) not in tried]
+                if _listable(r, moved_now)]
         if cap > 0:
             rows = rows[:max(0, cap - claimed[0])]
+        if not rows:
+            break
+        generation += 1
         with _jobs_lock:
             job = _jobs[scenario_id]
             job["generation"] = generation
             job["total"] = int(job.get("done") or 0) + int(job.get("failed") or 0) + len(rows)
-        if not rows:
-            break
+        if generation > 1:
+            logger.info(f"extraction {scenario_id}: generation {generation}, {len(rows)} articles the "
+                        f"last listing had not seen")
         if not clients:
             clients.append(_llm_client())
         client = clients[0]
-        moved = threading.Event()
+        claimed_before = claimed[0]
 
         def _work(row: dict) -> str:
             if watch.stopped():
                 return "skipped"
-            if moved.is_set() or stale_scores.is_set():
-                return "deferred"                            # left to the next generation, or run
+            if stale_scores.is_set():
+                return "deferred"                            # left to a run after the rescore
             mode = ("reread_fulltext" if reread_fulltext
                     else "normal" if _needs_extraction(row) else "new_variables")
             try:
@@ -1478,20 +1505,18 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                 if got["claimed"]:
                     _release(row["id"], me)
                 return "deferred"
-            if got["moved"] != moved0:
-                # The relevant subset moved since this generation listed it: no new call.
-                # The calls in flight finish; the rest waits for the next generation, listed
-                # over the NEW subset, where this article is read if it still belongs.
-                moved.set()
-                if got["claimed"]:
-                    _release(row["id"], me)
-                return "deferred"
             if not got["claimed"]:
+                with _jobs_lock:
+                    if got["why"] == "busy":
+                        busy.add(int(row["id"]))
+                    else:
+                        stale_at[int(row["id"])] = got.get("moved")
                 return got["why"]
             with _jobs_lock:
                 claimed[0] += 1
                 tried.add(int(row["id"]))
             held = True
+            t0 = time.monotonic()
             try:
                 with engine.connect() as conn:
                     info = _article_text_info(conn, row)
@@ -1500,6 +1525,7 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                     # the extraction reads (FULLTEXT_READ_MIN_CHARS): the same abstract again,
                     # never paid for.
                     return "stale"
+                t0 = time.monotonic()
                 result = extract_article(client, row, info["text"], info["source"], info["truncated"],
                                          disease_hint, system, text_info=info, on_answer=lambda: _count("calls"))
                 # Ce qui a été DEMANDÉ à cet article, pour que l'ajout d'une variable sache
@@ -1520,11 +1546,12 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                 if is_transient_llm_error(e):
                     watch.failure(e)
                     _pause_after_llm_error(e)
-                    if _is_timeout(e):
-                        # Billed, and no attempt charged: counted apart, and _MAX_TIMEOUTS in a
-                        # row spend the attempts at once (the panel's "given up").
+                    if _is_timeout(e, time.monotonic() - t0):
+                        # A read timeout: the answer was being written, and it is billed. No
+                        # attempt charged: counted apart, and _MAX_TIMEOUTS in a row spend the
+                        # attempts at once (the panel's "given up").
                         held = not _charge_timeout(row["id"], me)
-                        logger.warning(f"extraction article {row.get('id')}: {e} (timeout counted, "
+                        logger.warning(f"extraction article {row.get('id')}: {e} (billed timeout counted, "
                                        f"no attempt charged)")
                         return "transient"
                     logger.warning(f"extraction article {row.get('id')}: {e} (transient: no attempt charged)")
@@ -1554,19 +1581,16 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                     _count(outcome)
         if watch.stopped() or stale_scores.is_set():
             break
-        # The subset moved during the run, or during its last calls in flight: the rest of
-        # the list may no longer be the relevant subset. Read the NEW one, once it settles.
-        if not moved.is_set() and _corpus_moved(scenario_id) == moved0:
-            break
-        if generation >= _MAX_GENERATIONS:
-            with _jobs_lock:
-                _jobs[scenario_id]["stopped"] = "corpus_kept_moving"
-            logger.warning(f"extraction {scenario_id}: the relevant subset kept moving, "
-                           f"{generation} generations; the rest is left to the next run")
-            break
-        logger.info(f"extraction {scenario_id}: the relevant subset moved, generation {generation + 1} "
-                    f"reads the new one")
-        _wait_for_a_settled_corpus(scenario_id)
+        if claimed[0] == claimed_before:
+            # Nothing of this listing could be claimed (no longer relevant, held elsewhere):
+            # what is left is listed again only after another move of the subset.
+            idle += 1
+            if idle >= _MAX_GENERATIONS:
+                with _jobs_lock:
+                    _jobs[scenario_id]["stopped"] = "corpus_kept_moving"
+                logger.warning(f"extraction {scenario_id}: {idle} listings in which nothing could be "
+                               f"claimed; the rest is left to the next run")
+                break
     with _jobs_lock:
         if stale_scores.is_set():
             _jobs[scenario_id]["stopped"] = "scores_stale"
@@ -1598,6 +1622,16 @@ def _mark_extraction(scenario_id: str, moment: str) -> None:
             conn.execute(text(sql), {"sid": scenario_id})
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"extraction mark {moment} {scenario_id}: {e}")
+
+
+def note_extraction_step(scenario_id: str) -> None:
+    """An extraction step that found nothing to read yet, every relevant article waiting for
+    its full text: dated as a pass that started and ended (`extraction_started_at`,
+    `extraction_finished_at`), so that the background follow-up of the full-text errors
+    (`pipeline.follow_up_fulltext_errors`, which only starts an extraction where one has been
+    asked) reads those articles once their text is settled. Never raises."""
+    _mark_extraction(scenario_id, "start")
+    _mark_extraction(scenario_id, "finish")
 
 
 def _extraction_marks(scenario_id: str) -> tuple:
@@ -1653,7 +1687,14 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
 
     `scores_stale`, with `since`: the scoring question changed on the scored corpus and no
     full score pass has answered it yet (`scores_stale_since`), so the relevant subset is the
-    old question's: nothing is started until the corpus is scored again."""
+    old question's: nothing is started until the corpus is scored again.
+
+    `running`, with `queued`: a run is going. The request is QUEUED on it (`rerun`) and run
+    by the same job, in the same thread, once the current pass ends, so `running` never drops
+    in between and whoever waits for the job waits for it too. An article that became
+    readable after the running pass last listed the subset (the pipeline's full-text step
+    settling a newcomer while a run started earlier reads) was otherwise left to nobody: the
+    pipeline waited for the old run and recorded its step done with that article pending."""
     if not os.getenv("OPENAI_API_KEY"):
         return {"status": "no_llm"}
     probe = ProviderWatch(cooldown=_openai_pause_reason)
@@ -1662,37 +1703,62 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
     _since = scores_stale_since(scenario_id)
     if _since is not None:
         return {"status": "scores_stale", "since": _since.isoformat() if hasattr(_since, "isoformat") else str(_since)}
+    request = {"disease_hint": disease_hint, "max_articles": int(max_articles or 0),
+               "new_variables": bool(new_variables), "reread_fulltext": bool(reread_fulltext),
+               "fetch_first": bool(fetch_first)}
     with _jobs_lock:
         if _jobs.get(scenario_id, {}).get("running"):
-            return {"status": "running", **{k: _jobs[scenario_id].get(k, 0) for k in ("total", "done", "failed")}}
+            queue = _jobs[scenario_id].setdefault("rerun", [])
+            if request not in queue:
+                queue.append(request)
+            return {"status": "running", "queued": True,
+                    **{k: _jobs[scenario_id].get(k, 0) for k in ("total", "done", "failed")}}
         _jobs[scenario_id] = {"running": True, "started_at": time.time(), "total": 0, "done": 0, "failed": 0,
                               "phase": "fulltext" if fetch_first else "extraction"}
 
+    def _pass(req: dict) -> None:
+        if req["fetch_first"]:
+            fetched = _fetch_waiting_fulltexts(scenario_id)
+            with _jobs_lock:
+                _jobs[scenario_id]["fulltext"] = fetched
+        with _jobs_lock:
+            _jobs[scenario_id]["phase"] = "extraction"
+        _extract_scenario(scenario_id, req["disease_hint"], req["max_articles"], req["new_variables"],
+                          req["reread_fulltext"])
+
     def _run():
         _mark_extraction(scenario_id, "start")
-        try:
-            if fetch_first:
-                fetched = _fetch_waiting_fulltexts(scenario_id)
+        req = request
+        while True:
+            try:
+                _pass(req)
+            except Exception as e:                           # noqa: BLE001
+                logger.warning(f"extraction {scenario_id}: {e}")
                 with _jobs_lock:
-                    _jobs[scenario_id]["fulltext"] = fetched
+                    _jobs[scenario_id]["error"] = str(e)[:300]
+            # The next request queued while this pass ran, in the same lock as `running`: a
+            # start either sees the job running and queues on it, or sees it ended and starts
+            # its own. Not after a pause (the provider is down: the queued pass would stop at
+            # once) nor after an error.
             with _jobs_lock:
-                _jobs[scenario_id]["phase"] = "extraction"
-            _extract_scenario(scenario_id, disease_hint, max_articles, new_variables, reread_fulltext)
-        except Exception as e:                               # noqa: BLE001
-            logger.warning(f"extraction {scenario_id}: {e}")
-            with _jobs_lock:
-                _jobs[scenario_id]["error"] = str(e)[:300]
-        finally:
-            with _jobs_lock:
-                _jobs[scenario_id]["running"] = False
-                hooks = _jobs[scenario_id].pop("on_end", None) or []
-                paused = _jobs[scenario_id].get("paused")
-            _mark_extraction(scenario_id, "finish")
-            for hook in hooks:
-                try:
-                    hook(paused)
-                except Exception as e:                       # noqa: BLE001 - the run is over
-                    logger.warning(f"extraction {scenario_id}: end hook: {e}")
+                job = _jobs[scenario_id]
+                queue = job.get("rerun") or []
+                if queue and not job.get("paused") and not job.get("error"):
+                    req = queue.pop(0)
+                    job["phase"] = "fulltext" if req["fetch_first"] else "extraction"
+                    job["passes"] = int(job.get("passes") or 1) + 1
+                    continue
+                job.pop("rerun", None)
+                job["running"] = False
+                hooks = job.pop("on_end", None) or []
+                paused = job.get("paused")
+            break
+        _mark_extraction(scenario_id, "finish")              # never raises
+        for hook in hooks:
+            try:
+                hook(paused)
+            except Exception as e:                           # noqa: BLE001 - the run is over
+                logger.warning(f"extraction {scenario_id}: end hook: {e}")
 
     threading.Thread(target=_run, daemon=True, name=f"extraction-{scenario_id}").start()
     return {"status": "started"}
@@ -1773,6 +1839,15 @@ def fulltext_call_cost_usd() -> float:
         return FULLTEXT_CALL_COST_USD
 
 
+def _fulltext_retry_hours() -> float:
+    """FULLTEXT_ERROR_RETRY_S in hours, for the panel. Never raises."""
+    try:
+        from .pipeline import FULLTEXT_ERROR_RETRY_S     # lazy: pipeline is loaded before, read at call time
+        return round(int(FULLTEXT_ERROR_RETRY_S) / 3600.0, 1)
+    except Exception:                                        # noqa: BLE001
+        return 6.0
+
+
 def extraction_status(scenario_id: str) -> dict[str, Any]:
     """Where the scenario stands, counted over ALL its relevant articles."""
     rows = _relevant_rows(scenario_id)
@@ -1796,6 +1871,11 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
         # Read once: an article whose full text is not settled yet waits for it, instead of
         # being read from its abstract now and again when its text arrives.
         "n_waiting_fulltext": sum(1 for r in rows if _waiting_for_fulltext(r)),
+        # Of them, those whose last attempt ended in an error (a source that did not answer):
+        # asked again by itself once FULLTEXT_ERROR_RETRY_S has passed, then read once.
+        "n_waiting_fulltext_error": sum(1 for r in rows if _waiting_for_fulltext(r)
+                                        and r.get("fulltext_outcome") == "error"),
+        "fulltext_retry_hours": _fulltext_retry_hours(),
         # Read from the abstract, and a full text is stored now: read again ONLY when asked
         # (`reread_fulltext`), at about this price.
         "n_upgradable": n_upgradable,

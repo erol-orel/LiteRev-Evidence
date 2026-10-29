@@ -238,6 +238,23 @@ def test_no_reader_of_the_text_held_probes_the_chunks():
     counts = S.scenario_counts_sql()
     assert "'fulltext_section'" not in counts and "d.has_fulltext_chunk" in counts
     assert not hasattr(S, "held_fulltext_ids_sql"), "the semi-join is gone with the probes"
+    # The counters and filters the sweep had missed (second review of Cost PR C): the
+    # variable register's full-text coverage and modality read the Unpaywall LINK flag, and
+    # the assistant's counter, the corpus tab's filter and column, the PRISMA card, the GESICA
+    # counters and the library's coverage probed the chunks, `fulltext_section` only, so an
+    # article holding legacy `full_text` chunks was abstract-only there and a full text for
+    # the extraction. Each now reads the flag.
+    import inspect
+    from api import assistant, corpus, gesica, review, scenarios, variables_of_interest as V
+    for fn in (assistant.ask_stream_filtered, scenarios.get_user_scenario_corpus, review.get_user_scenario_prisma,
+               gesica.get_scenario_detail, gesica.get_corpus_stats_by_year_named, corpus.get_fulltext_stats,
+               V._head_counts):
+        src = inspect.getsource(fn)
+        assert "chunk_type = 'fulltext_section'" not in src, fn.__name__
+        assert "has_fulltext_chunk_sql(" in src, fn.__name__
+        assert "d.has_fulltext IS TRUE" not in src, fn.__name__
+    modality = dict(V._VALUE_SOURCES)["has_fulltext"]
+    assert "has_fulltext_chunk" in modality and "d.has_fulltext IS" not in modality
 
 
 def test_the_plans_of_the_worker_the_rows_and_the_panel_have_no_subplan_on_the_chunks(docs):

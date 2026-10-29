@@ -1074,6 +1074,16 @@ def startup_event() -> None:
     except Exception as _e:
         logger.warning(f"spawn _seed_demo_scenarios: {_e}")
 
+    # Les tentatives de texte intégral datées avant que leur issue soit écrite (WP-10) : une
+    # issue, UNE fois par base, avant que rien ne lise l'extraction ni ne relance un
+    # pipeline. Sans elle, leurs erreurs passaient pour définitives et leurs articles étaient
+    # lus depuis le résumé dès le déploiement (cf. pipeline.classify_legacy_fulltext_outcomes).
+    try:
+        from .pipeline import FULLTEXT_LEGACY_OUTCOME_MIGRATION, classify_legacy_fulltext_outcomes  # lazy
+        run_once(FULLTEXT_LEGACY_OUTCOME_MIGRATION, classify_legacy_fulltext_outcomes)
+    except Exception as _lfo:                                 # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Startup: issues des tentatives de texte intégral: {_lfo}")
+
     # Pipelines et recherches orphelins : tout ce qui est marqué 'running' ou 'starting' au
     # démarrage est forcément mort (le fil a disparu avec le processus). Ceux des scénarios
     # NEUFS sont relancés en arrière-plan, avec un budget ; ceux des scénarios existants sont
@@ -1172,6 +1182,17 @@ def startup_event() -> None:
                     _did["relaunched"] = len(relaunch_budget_paused_pipelines() or [])
                 except Exception as _bpe:                     # noqa: BLE001 - jamais bloquant
                     logger.warning(f"BG relance des pipelines arrêtés par le plafond: {_bpe}")
+
+                # ── 0 ter. LES TEXTES INTÉGRAUX EN ATTENTE SUR UNE ERREUR ─────────
+                # Une erreur ne compte qu'espacée de la précédente : après une panne,
+                # l'article pertinent attend son texte. Son délai passé, il est redemandé
+                # ici (réseau seulement), puis lu une fois par l'extraction du scénario
+                # (au plus une fois par FULLTEXT_FOLLOW_UP_EVERY_S).
+                try:
+                    from .pipeline import follow_up_fulltext_errors  # lazy: pipeline is loaded after this module
+                    follow_up_fulltext_errors()
+                except Exception as _fue:                     # noqa: BLE001 - jamais bloquant
+                    logger.warning(f"BG relance des textes intégraux en erreur: {_fue}")
 
                 # ── 0. BACKFILL DES RÉSUMÉS (notices sans abstract, via DOI ou PMID) ──
                 # Beaucoup de notices Crossref/OpenAlex arrivent sans résumé. On

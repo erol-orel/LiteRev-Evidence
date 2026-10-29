@@ -1044,6 +1044,14 @@ def fulltext_error_backdate_s() -> int:
     return max(0, int(FULLTEXT_RECHECK_AFTER_S) - int(FULLTEXT_ERROR_RETRY_S))
 
 
+def fulltext_error_spacing_s() -> int:
+    """La borne, sur `fulltext_checked_at` (reculée pour une erreur), en deçà de laquelle une
+    erreur précédente est trop récente pour qu'une nouvelle compte : sa vraie date est
+    `fulltext_checked_at + fulltext_error_backdate_s()`, et il lui faut FULLTEXT_ERROR_RETRY_S.
+    PUR."""
+    return int(fulltext_error_backdate_s()) + int(FULLTEXT_ERROR_RETRY_S)
+
+
 #: Les issues d'une tentative de texte intégral (`fulltext_outcome`) : un texte rangé, aucun
 #: texte lisible en accès ouvert, une erreur d'un service ou du serveur, une page refusée
 #: parce qu'elle n'était pas l'article (api/fulltext_check.py).
@@ -1063,23 +1071,40 @@ def _stamp_fulltext_check(doc_id, error: bool = False, outcome: str | None = Non
     comptées d'affilée (`fulltext_errors`, remis à zéro par toute autre issue), et
     l'extraction attend, pour lire l'article une seule fois, qu'un texte soit rangé, qu'il
     n'y en ait aucun, qu'une page ait été refusée, ou que FULLTEXT_SETTLE_ERRORS erreurs se
-    soient suivies."""
+    soient suivies.
+
+    Une erreur n'est COMPTÉE que si la précédente a au moins FULLTEXT_ERROR_RETRY_S
+    (`fulltext_error_spacing_s`) : redemandée aussitôt, elle se heurte à la même panne (le
+    budget OpenAlex épuisé jusqu'à minuit UTC, le 429 d'un service), et deux erreurs à
+    quelques secondes d'écart tranchaient l'article dans la même étape du pipeline. Il était
+    alors lu depuis son résumé, et son texte, trouvé le lendemain, ne se relisait plus que sur
+    un clic payant. La date de l'erreur précédente se lit sur `fulltext_checked_at`, reculée
+    de `fulltext_error_backdate_s()` comme toute erreur ; une erreur non comptée ne la
+    déplace pas : le délai court depuis la première erreur de la série, et la relance de fond
+    la reprend à son terme (`follow_up_fulltext_errors`), quels que soient les essais faits
+    entre-temps."""
     _back = fulltext_error_backdate_s() if error else 0
     _out = outcome or ("error" if error else None)
     if _out is not None and _out not in FULLTEXT_OUTCOMES:
         _out = "error"
+    # La même panne, redemandée trop tôt : ni comptée, ni datée de nouveau.
+    _too_soon = ("CAST(:out AS TEXT) = 'error' AND fulltext_outcome = 'error'"
+                 " AND COALESCE(fulltext_errors, 0) > 0 AND fulltext_checked_at IS NOT NULL"
+                 " AND fulltext_checked_at > NOW() - make_interval(secs => CAST(:spacing AS double precision))")
     try:
         with engine.begin() as _c:
             _c.execute(text(
                 "UPDATE literature_document "
-                "SET fulltext_checked_at = NOW() - make_interval(secs => CAST(:back AS double precision)),"
+                f"SET fulltext_checked_at = CASE WHEN {_too_soon} THEN fulltext_checked_at"
+                "   ELSE NOW() - make_interval(secs => CAST(:back AS double precision)) END,"
                 " fulltext_outcome = COALESCE(CAST(:out AS TEXT), fulltext_outcome),"
                 " fulltext_errors = CASE WHEN CAST(:out AS TEXT) IS NULL THEN fulltext_errors"
+                f"   WHEN {_too_soon} THEN fulltext_errors"
                 "   WHEN CAST(:out AS TEXT) = 'error' THEN COALESCE(fulltext_errors, 0) + 1 ELSE 0 END,"
                 " fulltext_refused_reason = CASE WHEN CAST(:out AS TEXT) IS NULL THEN fulltext_refused_reason"
                 "   WHEN CAST(:out AS TEXT) = 'refused' THEN CAST(:why AS TEXT) ELSE NULL END"
                 " WHERE id = :did"),
-                {"did": int(doc_id), "back": int(_back), "out": _out,
+                {"did": int(doc_id), "back": int(_back), "out": _out, "spacing": fulltext_error_spacing_s(),
                  "why": (refused_reason or None) if _out == "refused" else None})
     except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
         logger.debug(f"fulltext_checked_at doc {doc_id}: {_e}")
@@ -1116,6 +1141,12 @@ def _refusal_of(row, fulltext: str, source: str) -> tuple[str | None, dict]:
                                 {"d": int(row["id"])}).first()
             title, abstract = (_r[0], _r[1]) if _r else (None, None)
         ok, why, signals = fulltext_verdict(fulltext, title, abstract, source)
+        if ok and signals.get("unconfirmed"):
+            # Gardé : il se lit comme un article (sections, références, longueur), mais ni son
+            # titre ni son résumé n'y sont. La même étude dans une autre langue ou une autre
+            # version que la notice, le plus souvent ; un refus serait définitif.
+            logger.info(f"Fulltext doc {row['id']}: {source} kept unconfirmed, neither title nor "
+                        f"abstract found ({signals})")
         return (None if ok else why), signals
     except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
         logger.debug(f"fulltext verdict doc {row['id']}: {_e}")
@@ -1238,7 +1269,7 @@ def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None
 
 
 def rows_waiting_for_fulltext(scenario_id: str, ids: list[int] | None = None,
-                              errors_only: bool = False) -> list[dict]:
+                              errors_only: bool = False, due_only: bool = False) -> list[dict]:
     """Les articles PERTINENTS d'un scénario dont l'extraction attend le texte : sans texte
     intégral rangé, et dont l'issue du texte n'est pas encore définitive
     (`fulltext_settled_sql`), qu'ils aient été cherchés récemment ou non. Tous, jamais un
@@ -1247,10 +1278,14 @@ def rows_waiting_for_fulltext(scenario_id: str, ids: list[int] | None = None,
 
     Le délai de FULLTEXT_ERROR_RETRY_S ne s'y applique PAS : une erreur non tranchée retenait
     l'article six heures hors de tout lot, pendant que l'extraction l'attendait et que le
-    bouton promettait de le chercher. `settle_waiting_fulltexts` les reprend ici."""
+    bouton promettait de le chercher. `settle_waiting_fulltexts` les reprend ici. Sauf
+    `due_only` (la relance de fond, `follow_up_fulltext_errors`) : ceux dont ce délai est
+    passé, les seuls dont une nouvelle erreur compte (`fulltext_error_spacing_s`)."""
     extra = " AND ld.id = ANY(CAST(:ids AS bigint[]))" if ids is not None else ""
     if errors_only:
         extra += " AND ld.fulltext_outcome = 'error'"
+    if due_only:
+        extra += f" AND NOT ({fulltext_recently_checked_sql('ld')})"
     with engine.connect() as conn:
         return [dict(r) for r in conn.execute(text(f"""
             SELECT {FULLTEXT_ROW_COLUMNS}
@@ -1265,19 +1300,25 @@ def rows_waiting_for_fulltext(scenario_id: str, ids: list[int] | None = None,
 
 def settle_waiting_fulltexts(scenario_id: str, ids: list[int] | None = None, errors_only: bool = False,
                              progress=None) -> dict[str, int]:
-    """Que plus rien n'attende personne : les articles pertinents dont l'issue du texte
-    intégral n'est pas définitive (`rows_waiting_for_fulltext`) sont cherchés MAINTENANT,
-    fenêtre d'erreur comprise (`retry_recent`), au plus FULLTEXT_SETTLE_ERRORS passages, ce
-    qui les tranche tous : un texte rangé, aucun, une page refusée, ou des erreurs d'affilée.
-    Du réseau seulement, aucun appel payant.
+    """Les articles pertinents dont l'issue du texte intégral n'est pas définitive
+    (`rows_waiting_for_fulltext`) sont cherchés MAINTENANT, fenêtre d'erreur comprise
+    (`retry_recent`), en FULLTEXT_SETTLE_ERRORS passages au plus. Du réseau seulement, aucun
+    appel payant. Un article jamais cherché reçoit son issue ; un texte rangé, aucun texte ou
+    une page refusée le tranchent ; une erreur passagère (un 503 d'un instant) a sa seconde
+    chance aussitôt, gratuitement.
 
-    Une seule erreur (un 429 de Semantic Scholar, un budget OpenAlex épuisé) laissait sinon
-    l'article EN ATTENTE : non tranché, l'extraction ne le lisait pas, et le délai
-    d'erreur l'écartait de tout lot pendant six heures ; aucune étape ne revenait le chercher,
-    si bien qu'un scénario sans surveillance n'était jamais complet. L'étape « texte
-    intégral » du pipeline, le bouton d'extraction et le lot d'un scénario finissent donc
-    par ce passage. `errors_only` : seulement les erreurs (le lot, dont la borne vaut pour
-    les articles jamais cherchés). Rend les comptes cumulés, et `passes`."""
+    Une erreur qui se RÉPÈTE aussitôt ne tranche rien : c'est la même panne (le budget
+    OpenAlex épuisé jusqu'à minuit UTC, un 429), et la compter tranchait l'article dans la
+    même étape : il était lu depuis son résumé, et son texte, trouvé le lendemain, ne se
+    relisait plus que sur un clic payant (la double lecture de la facture du 28 octobre,
+    revenue derrière un bouton). Une erreur ne compte que FULLTEXT_ERROR_RETRY_S après la
+    précédente (`_stamp_fulltext_check`) : l'article ATTEND, le panneau dit pourquoi, et la
+    relance de fond (`follow_up_fulltext_errors`) le redemande quand ce délai est passé,
+    puis lance la lecture : un scénario sans surveillance est complet sans un clic.
+
+    L'étape « texte intégral » du pipeline, le bouton d'extraction et le lot d'un scénario
+    finissent par ce passage. `errors_only` : seulement les erreurs (le lot, dont la borne
+    vaut pour les articles jamais cherchés). Rend les comptes cumulés, et `passes`."""
     out = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0}
     for k in range(max(1, int(FULLTEXT_SETTLE_ERRORS))):
         rows = rows_waiting_for_fulltext(scenario_id, ids=ids, errors_only=errors_only or k > 0)
@@ -1290,6 +1331,123 @@ def settle_waiting_fulltexts(scenario_id: str, ids: list[int] | None = None, err
         out["failed"] += int(res.get("failed") or 0)
         out["errors"] = int(res.get("errors") or 0)
     return out
+
+
+#: Le pas de la relance de fond des erreurs (`follow_up_fulltext_errors`), lue par le worker
+#: d'enrichissement à chaque cycle de trente secondes : une requête sur la table, au plus une
+#: fois par ce délai.
+FULLTEXT_FOLLOW_UP_EVERY_S = int(os.getenv("FULLTEXT_FOLLOW_UP_EVERY_S", "0") or 0) or 900
+#: Les scénarios qu'une relance traite au plus, les suivants au passage d'après.
+FULLTEXT_FOLLOW_UP_MAX_SCENARIOS = 20
+_follow_up_last = [0.0]
+
+
+def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
+    """Relancer, quand leur délai est passé, les articles PERTINENTS qui attendent leur texte
+    intégral sur une erreur, puis lire ce que la relance a tranché. Appelée par le worker
+    d'enrichissement, au plus une fois par FULLTEXT_FOLLOW_UP_EVERY_S (`force` : les tests).
+
+    Une erreur ne compte qu'espacée de FULLTEXT_ERROR_RETRY_S de la précédente
+    (`_stamp_fulltext_check`) : après une panne, l'article attend, et personne ne revenait le
+    chercher (la prochaine relance du pipeline, peut-être jamais). Ici, pour les scénarios
+    dont une extraction a déjà tourné (`extraction_started_at`, que l'étape d'extraction du
+    pipeline date aussi quand tous ses articles attendaient : on n'en commence pas une
+    qu'aucune personne ni aucun pipeline n'a demandée), les articles dont le délai est passé
+    sont redemandés (réseau seulement) : un texte rangé, aucun, une page refusée ou une
+    seconde erreur espacée les tranchent tous. Puis, quand l'extraction a de quoi lire, elle
+    est lancée (ou mise à la suite de celle qui tourne) : chacun est lu UNE fois, depuis son
+    texte ou depuis son résumé. Jamais bloquant ; rend les comptes."""
+    import time as _t
+    out = {"scenarios": 0, "fetched": 0, "settled": 0, "extractions": 0}
+    if not force and _t.time() - _follow_up_last[0] < FULLTEXT_FOLLOW_UP_EVERY_S:
+        return out
+    _follow_up_last[0] = _t.time()
+    try:
+        with engine.connect() as conn:
+            sids = [str(x) for x in conn.execute(text(f"""
+                SELECT DISTINCT asn.scenario_id
+                FROM literature_document ld
+                JOIN article_scenarios asn ON asn.document_id = ld.id
+                JOIN scenario_settings ss ON ss.scenario_id = asn.scenario_id
+                WHERE ss.extraction_started_at IS NOT NULL
+                  AND ld.fulltext_outcome = 'error'
+                  AND ld.project_context = 'literev'
+                  AND NOT ({fulltext_settled_sql('ld')})
+                  AND NOT ({fulltext_recently_checked_sql('ld')})
+                LIMIT :lim
+            """), {"lim": FULLTEXT_FOLLOW_UP_MAX_SCENARIOS}).scalars().all()]
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"follow_up_fulltext_errors: {_e}")
+        return out
+    for sid in sids:
+        try:
+            rows = rows_waiting_for_fulltext(sid, errors_only=True, due_only=True)
+            if not rows:
+                continue
+            out["scenarios"] += 1
+            res = download_fulltext(rows)
+            out["fetched"] += int(res.get("fetched") or 0)
+            from .extraction import _relevant_rows, _needs_extraction, start_extraction  # lazy: loaded after this module
+            ids = {int(r["id"]) for r in rows}
+            readable = [r for r in _relevant_rows(sid) if int(r["id"]) in ids and _needs_extraction(r)]
+            out["settled"] += len(readable)
+            if readable:
+                try:
+                    name = (_get_user_scenario_or_404(sid) or {}).get("name")
+                except Exception:                            # noqa: BLE001
+                    name = None
+                got = start_extraction(sid, name, 0)
+                out["extractions"] += int(got.get("status") in ("started", "running"))
+                logger.info(f"follow_up_fulltext_errors {sid}: {len(rows)} redemandés, {len(readable)} à lire, "
+                            f"extraction {got.get('status')}")
+        except Exception as _e:                              # noqa: BLE001 - un scénario n'arrête pas les autres
+            logger.warning(f"follow_up_fulltext_errors {sid}: {_e}")
+    return out
+
+
+#: La migration qui donne une issue aux tentatives datées avant que l'issue soit écrite.
+FULLTEXT_LEGACY_OUTCOME_MIGRATION = "fulltext_legacy_outcome_v1"
+
+
+def classify_legacy_fulltext_outcomes(conn) -> str:
+    """UNE fois par base (`schema_boot.run_once`, au démarrage) : une issue pour les
+    tentatives que WP-10 a datées avant que cette PR écrive l'issue (`fulltext_checked_at`
+    sans `fulltext_outcome`, et aucun texte rangé). `fulltext_settled_sql` les tenait toutes
+    pour définitives, y compris les ERREURS, qu'une panne avait laissées : elles auraient été
+    lues depuis leur résumé dès le déploiement.
+
+    Une erreur de WP-10 est datée en arrière de `fulltext_error_backdate_s()` (six jours et
+    dix-huit heures) ; une tentative sans erreur, à son heure. Une tentative datée de plus de
+    la moitié de ce recul avant ce démarrage est donc une erreur (`error`, une erreur
+    comptée : la suivante, espacée, la tranche), les autres `not_found`. Le sens sûr : une
+    erreur n'est jamais prise pour `not_found` ; une tentative sans erreur plus ancienne que
+    ce seuil (WP-10 déployé plus de trois jours avant) serait prise pour une erreur, et
+    redemandée gratuitement. Rend le compte."""
+    back = int(fulltext_error_backdate_s())
+    has_table = conn.execute(text("SELECT to_regclass('literature_document') IS NOT NULL")).scalar()
+    if not has_table or back <= 0:
+        return "nothing to classify" if has_table else "no table"
+    cols = {r[0] for r in conn.execute(text(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'literature_document'"))}
+    if not {"fulltext_checked_at", "fulltext_outcome", "fulltext_errors", "has_fulltext_chunk"} <= cols:
+        return "columns missing"
+    got = conn.execute(text("""
+        WITH c AS (
+            UPDATE literature_document ld
+            SET fulltext_outcome = CASE WHEN ld.fulltext_checked_at < NOW() - make_interval(secs => :half)
+                                        THEN 'error' ELSE 'not_found' END,
+                fulltext_errors = CASE WHEN ld.fulltext_checked_at < NOW() - make_interval(secs => :half)
+                                       THEN 1 ELSE 0 END
+            WHERE ld.fulltext_outcome IS NULL AND ld.fulltext_checked_at IS NOT NULL
+              AND ld.has_fulltext_chunk IS NOT TRUE
+            RETURNING ld.fulltext_outcome)
+        SELECT COUNT(*) FILTER (WHERE fulltext_outcome = 'error') AS errors,
+               COUNT(*) FILTER (WHERE fulltext_outcome = 'not_found') AS not_found
+        FROM c
+    """), {"half": back / 2.0}).mappings().first()
+    detail = f"errors={int(got['errors'] or 0)} not_found={int(got['not_found'] or 0)}"
+    logger.info(f"{FULLTEXT_LEGACY_OUTCOME_MIGRATION}: {detail}")
+    return detail
 
 
 def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = False) -> dict[str, int]:
@@ -4035,7 +4193,7 @@ def _run_user_scenario_populate(
             # ne comble alors que les manques au lieu de rebalayer le corpus (audit A3-07).
             if not _cos_rep.get("partial") and not _cos_rep.get("error"):
                 from .relevance import note_full_score_pass
-                note_full_score_pass(scenario_id, query, "semantic")
+                note_full_score_pass(scenario_id, query, "semantic", scored_sha=_cos_rep.get("scored_query_sha"))
         except Exception as _e_rr:
             _scoring_failed = True
             logger.warning(f"scoring post-populate {scenario_id}: {_e_rr}")
@@ -4324,7 +4482,7 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
             _full = needs_full_score_pass(scenario_id, query, "rerank")
             _ce = _run_cross_encoder_rerank(scenario_id, query, only_missing=not _full)
             if _full and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
-                note_full_score_pass(scenario_id, query, "rerank")
+                note_full_score_pass(scenario_id, query, "rerank", scored_sha=_ce.get("scored_query_sha"))
             if _ce.get("scored"):
                 logger.info(f"Post-populate cross-encoder {scenario_id}: {_ce['scored']}/"
                             f"{_ce['candidates']} notés, {_ce['batches_failed']} lots en échec"
@@ -5182,12 +5340,17 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 # tout à chaque passage, et il repart à chaque redémarrage de l'API.
                 from .relevance import needs_full_score_pass, note_full_score_pass
                 _full_sem = needs_full_score_pass(scenario_id, query, "semantic")
+                _sem_rep: dict = {}
                 n_reranked = _run_semantic_rerank_inline(
-                    scenario_id, query, missing_only=not _full_sem,
+                    scenario_id, query, missing_only=not _full_sem, report=_sem_rep,
                     # Chaque lot du repli est un signe de vie de l'étape (audit A3-05).
                     progress=lambda p: update_step("semantic_scoring", "running", **p))
                 if _full_sem:
-                    note_full_score_pass(scenario_id, query, "semantic")
+                    # L'empreinte du texte que le balayage a comparé, prise à son début : une
+                    # question enregistrée pendant ce balayage reste à rescorer, et
+                    # l'extraction qui suit ne paie pas le sous-ensemble de l'ancienne.
+                    note_full_score_pass(scenario_id, query, "semantic",
+                                         scored_sha=_sem_rep.get("scored_query_sha"))
                 update_step("semantic_scoring", "done", updated=n_reranked, full_pass=_full_sem)
 
                 # Seuil SÉMANTIQUE = SOFT : on ne supprime JAMAIS d'article du
@@ -5244,7 +5407,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                     update_step("cross_encoder", "skipped", reason="Clé Cohere non configurée")
                 else:
                     if _full_ce and not _ce_res.get("stopped"):
-                        note_full_score_pass(scenario_id, query, "rerank")
+                        note_full_score_pass(scenario_id, query, "rerank",
+                                             scored_sha=_ce_res.get("scored_query_sha"))
                     # `stopped` : le fournisseur a refusé et le balayage s'est arrêté avant
                     # la fin (les articles non notés restent sans score, donc gardés).
                     update_step("cross_encoder", "done",
@@ -5463,7 +5627,12 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 update_step("extraction", "skipped", reason="Clé OpenAI non configurée")
             elif not _ex0.get("n_pending"):
                 # Rien à lire : y compris quand des articles ATTENDENT leur texte intégral
-                # (lus une fois, quand son issue sera définitive, `n_waiting_fulltext`).
+                # (lus une fois, quand son issue sera définitive, `n_waiting_fulltext`). Le
+                # passage est daté : la relance de fond des erreurs de texte intégral lancera
+                # leur lecture une fois leur issue tranchée.
+                if _ex0.get("n_waiting_fulltext"):
+                    from .extraction import note_extraction_step
+                    note_extraction_step(scenario_id)
                 update_step("extraction", "done", relevant=_ex0.get("n_relevant", 0),
                             extracted=_ex0.get("n_extracted", 0), pending=0,
                             waiting_fulltext=_ex0.get("n_waiting_fulltext", 0),
@@ -5510,6 +5679,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                 relevant=_ex.get("n_relevant", 0),
                                 extracted=_ex.get("n_extracted", 0),
                                 pending=_ex.get("n_pending", 0),
+                                waiting_fulltext=_ex.get("n_waiting_fulltext", 0),
                                 observations=_ex.get("n_observations", 0),
                                 still_running=bool(_ex.get("running")),
                                 paused=(_ex.get("job") or {}).get("paused"),

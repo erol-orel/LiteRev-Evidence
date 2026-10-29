@@ -285,7 +285,7 @@ def test_the_score_pass_table_is_created_at_startup_with_the_same_ddl():
 
 def test_the_populate_records_its_full_pass():
     src = inspect.getsource(P._run_user_scenario_populate)
-    assert 'note_full_score_pass(scenario_id, query, "semantic")' in src
+    assert 'note_full_score_pass(scenario_id, query, "semantic", scored_sha=_cos_rep.get("scored_query_sha"))' in src
     assert "_populate_heartbeat(scenario_id, _pipeline_callback, p)" in src
 
 

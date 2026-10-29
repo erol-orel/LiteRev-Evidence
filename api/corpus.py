@@ -15,6 +15,7 @@ from sqlalchemy import text, bindparam
 from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, redact_keys,
                    require_api_key)
 from .documents import EmbeddingStopped, _embed_chunks_resilient
+from .scenario_store import has_fulltext_chunk_sql
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -168,8 +169,9 @@ def get_corpus_stats_by_year() -> dict[str, Any]:
 def get_fulltext_stats() -> dict[str, Any]:
     """
     Statistiques de couverture textuelle du corpus.
-    Distingue les articles avec full-text (chunks 'fulltext_section')
-    des articles avec seulement titre+abstract ('title_abstract').
+    Distingue les articles dont un texte intégral est rangé (`has_fulltext_chunk`, la colonne
+    que la base tient juste par ses triggers sur document_chunk) des articles avec seulement
+    titre+abstract ('title_abstract').
     Expose aussi le statut du mode hybrid search.
     """
     with engine.connect() as conn:
@@ -177,11 +179,12 @@ def get_fulltext_stats() -> dict[str, Any]:
             text("SELECT COUNT(*) FROM literature_document")
         ).scalar() or 0
 
-        docs_with_fulltext = conn.execute(text("""
-            SELECT COUNT(DISTINCT document_id)
-            FROM document_chunk
-            WHERE chunk_type = 'fulltext_section'
-        """)).scalar() or 0
+        # A full text held: the stored flag the database keeps (`has_fulltext_chunk`), the
+        # same answer as the readiness panel and the extraction (legacy `full_text` chunks
+        # included, a refused page relabelled `fulltext_refused` not).
+        docs_with_fulltext = conn.execute(text(
+            f"SELECT COUNT(*) FROM literature_document d WHERE {has_fulltext_chunk_sql('d')}"
+        )).scalar() or 0
 
         # Doublons RÉELS calculés à la lecture (même clé d'identité que la dédup) :
         # le badge reflète la vérité même si aucun script n'a jamais posé is_duplicate.
@@ -216,23 +219,21 @@ def get_fulltext_stats() -> dict[str, Any]:
             "SELECT chunk_type, COUNT(*) AS n FROM document_chunk GROUP BY chunk_type"
         )).mappings().all()
 
-        source_coverage = conn.execute(text("""
+        source_coverage = conn.execute(text(f"""
             SELECT
                 d.source,
-                COUNT(DISTINCT d.id) AS total,
-                COUNT(DISTINCT CASE WHEN c.chunk_type = 'fulltext_section' THEN d.id END) AS with_fulltext
+                COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('d')}) AS with_fulltext
             FROM literature_document d
-            LEFT JOIN document_chunk c ON c.document_id = d.id
             GROUP BY d.source
             ORDER BY total DESC
         """)).mappings().all()
 
-        sample_fulltext = conn.execute(text("""
-            SELECT DISTINCT d.id, d.title, d.source, d.year, d.url,
+        sample_fulltext = conn.execute(text(f"""
+            SELECT d.id, d.title, d.source, d.year, d.url,
                    d.authors, d.doi
             FROM literature_document d
-            JOIN document_chunk c ON c.document_id = d.id
-            WHERE c.chunk_type = 'fulltext_section'
+            WHERE {has_fulltext_chunk_sql('d')}
             ORDER BY d.year DESC NULLS LAST
             LIMIT 100000
         """)).mappings().all()

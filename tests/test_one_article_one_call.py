@@ -9,9 +9,10 @@ afterwards.
 
 Right before each paid call, one statement claims the article only if no live run holds it,
 it is still in the scenario's relevant subset at the threshold in force, and it still needs
-the read; it returns the scenario's `corpus_moved_at` in the same round trip. A run whose
-subset moves stops claiming, lets its calls in flight finish, and reads the new subset in a
-next generation of the same job.
+the read; it returns the scenario's `corpus_moved_at` in the same round trip. A move of the
+subset during a run (a rescore, a threshold, a screening exclusion) stops nothing: the claim
+is the guard. When its list is read, the run lists the subset once more and reads, in a next
+generation of the same job, what it had not seen; a start asked while it runs is queued on it.
 """
 from __future__ import annotations
 
@@ -83,7 +84,6 @@ def seeded(db_conn, monkeypatch):
         cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) "
                     "VALUES (%s, %s, 0.9)", (S2, IDS[0]))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setattr(X, "_CORPUS_SETTLE_S", 0.0)
     for sid in (S1, S2):
         X._jobs.pop(sid, None)
     yield db_conn
@@ -263,8 +263,9 @@ def test_an_article_another_run_wrote_meanwhile_gets_no_call(seeded, monkeypatch
 
 def test_a_corpus_move_during_the_run_reads_the_new_subset_in_a_next_generation(seeded, monkeypatch):
     """The first call rescores: one article drops below the threshold, one crosses into it,
-    and the move is dated. No call after the move in that generation; the next generation,
-    in the same job (still `running`), reads the newly relevant article once."""
+    and the move is dated. The rest of the list is still read, the dropped one refused by its
+    claim, uncharged; the next generation, in the same job (still `running`), reads the newly
+    relevant article once."""
     from sqlalchemy import text
     from api.scenario_store import mark_corpus_moved
     calls: list = []
@@ -300,7 +301,10 @@ def test_a_corpus_move_during_the_run_reads_the_new_subset_in_a_next_generation(
     assert ex is None
 
 
-def test_a_subset_that_keeps_moving_stops_the_run_and_says_so(seeded, monkeypatch):
+def test_moves_during_the_run_stop_nothing_and_the_whole_subset_is_read(seeded, monkeypatch):
+    """Each call dates a move of the subset, and nothing enters it: every article is still read
+    once, in one generation (review of Cost PR C: stopping on each move ended the job after
+    _MAX_GENERATIONS moves with most of the subset unread, and saved nothing on the bill)."""
     from api.scenario_store import mark_corpus_moved
     calls: list = []
 
@@ -311,9 +315,150 @@ def test_a_subset_that_keeps_moving_stops_the_run_and_says_so(seeded, monkeypatc
     monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
     monkeypatch.setattr(X, "_MAX_GENERATIONS", 2)
     _run(S1)
-    assert X._jobs[S1]["stopped"] == "corpus_kept_moving" and X._jobs[S1]["generation"] == 2
-    assert len(calls) == len(set(calls)) == 2, "one call per generation, each article once"
-    assert X.extraction_status(S1)["n_pending"] == len(IDS) - 2, "the rest is left for the next run, not dropped"
+    assert sorted(calls) == sorted(IDS), calls
+    assert X._jobs[S1]["stopped"] is None and X._jobs[S1]["generation"] == 1
+    assert X.extraction_status(S1)["n_pending"] == 0
+
+
+def test_a_reviewer_screening_during_the_run_leaves_nothing_unread(seeded, monkeypatch):
+    """A reviewer excludes relevant articles while the pipeline's extraction reads: each
+    exclusion that crosses the gate dates a move (`double_blind._write_ars_screening`). The
+    excluded are skipped by their claim, uncharged; everything else is read, and the job ends
+    with nothing pending (with the old cap of moves, 2 of 4 were left unread)."""
+    from api.double_blind import _write_ars_screening
+    calls: list = []
+    excluded: list = []
+
+    def screen(i):
+        rest = [d for d in IDS if d not in calls and d not in excluded]
+        if rest:
+            victim = rest[-1]
+            excluded.append(victim)
+            with main.engine.begin() as conn:
+                _write_ars_screening(conn, S1, victim, "excluded", "off topic")
+    patch_app(monkeypatch, "_llm_client", lambda: _client(calls, screen))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    monkeypatch.setattr(X, "_MAX_GENERATIONS", 2)
+    _run(S1)
+    st = X.extraction_status(S1)
+    assert excluded and not set(calls) & set(excluded), (calls, excluded)
+    assert sorted(calls + excluded) == sorted(IDS) and len(calls) == len(set(calls))
+    assert X._jobs[S1]["stopped"] is None and X._jobs[S1]["stale"] == len(excluded)
+    assert st["n_pending"] == 0 and st["n_relevant"] == len(IDS) - len(excluded)
+
+
+def test_listings_that_claim_nothing_are_capped_and_never_spin(seeded, monkeypatch):
+    """A row the listing gives and the claim refuses as stale is listed again only after the
+    subset moved since; the listings that claim nothing count toward _MAX_GENERATIONS, the
+    ones that read something never do."""
+    from api.scenario_store import mark_corpus_moved
+    calls: list = []
+    refused = IDS[2]
+    real_claim = X._claim_article
+    keep_moving = [False]
+
+    def claim(scenario_id, row, me, mode):
+        if int(row["id"]) == refused:
+            # The listing and the claim disagree on it (refused, the subset's mark read in the
+            # same round trip); then, while the listing goes on, the subset moves.
+            got = real_claim(scenario_id, {**row, "id": -1}, me, mode)
+            if keep_moving[0]:
+                with main.engine.begin() as conn:
+                    mark_corpus_moved(conn, S1)
+            return {**got, "claimed": False, "why": "stale"}
+        return real_claim(scenario_id, row, me, mode)
+    monkeypatch.setattr(X, "_claim_article", claim)
+    patch_app(monkeypatch, "_llm_client", lambda: _client(calls))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    monkeypatch.setattr(X, "_MAX_GENERATIONS", 3)
+    _run(S1)
+    assert sorted(calls) == sorted(set(IDS) - {refused}) and X._jobs[S1]["generation"] == 1
+    assert X._jobs[S1]["stopped"] is None, "not listed again while the subset has not moved"
+    keep_moving[0] = True
+    _run(S1)
+    assert X._jobs[S1]["stopped"] == "corpus_kept_moving" and X._jobs[S1]["generation"] == 3
+    assert sorted(calls) == sorted(set(IDS) - {refused}), "no call in the listings that claimed nothing"
+
+
+def test_an_article_settled_after_the_last_listing_is_read_by_a_queued_pass(seeded, monkeypatch):
+    """The relaunched pipeline settles a newcomer's full text and asks for an extraction while
+    the run started earlier is ending (its last listing done): the start is queued on the
+    running job, which reads it in the same job before it ends (`running` never drops), so the
+    pipeline that waits for it sees nothing pending. It used to answer `running` and leave the
+    article to nobody (second review of Cost PR C)."""
+    import time
+    newcomer = IDS[5]
+    _sql(seeded, "UPDATE article_scenarios SET similarity_score = 0.2 WHERE scenario_id = %s AND document_id = %s",
+         S1, newcomer)
+    _sql(seeded, "UPDATE literature_document SET fulltext_outcome = NULL WHERE id = %s", newcomer)
+    calls: list = []
+    answers: list = []
+    running_seen: list = []
+
+    def rescore(i):
+        if i == IDS[0]:
+            from api.scenario_store import mark_corpus_moved
+            # The threshold falls under the newcomer: it enters the subset, waiting for its
+            # full text (never looked for), so no listing of this pass can read it.
+            _sql(seeded, "UPDATE article_scenarios SET similarity_score = 0.9 WHERE scenario_id = %s "
+                         "AND document_id = %s", S1, newcomer)
+            with main.engine.begin() as conn:
+                mark_corpus_moved(conn, S1)
+    real = X._extract_scenario
+    passes = [0]
+
+    def extract_then_the_pipeline_arrives(*a, **kw):
+        out = real(*a, **kw)
+        passes[0] += 1
+        if passes[0] == 1:
+            # After the pass's last listing, before the job ends: the pipeline's full-text
+            # step settles the newcomer, and its extraction step asks for a run.
+            _sql(seeded, "UPDATE literature_document SET fulltext_outcome = 'not_found' WHERE id = %s", newcomer)
+            answers.append(X.start_extraction(S1, "Avian influenza"))
+        running_seen.append(X.extraction_status(S1)["running"])
+        return out
+    monkeypatch.setattr(X, "_extract_scenario", extract_then_the_pipeline_arrives)
+    patch_app(monkeypatch, "_llm_client", lambda: _client(calls, rescore))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    assert X.start_extraction(S1, "Avian influenza")["status"] == "started"
+    t0 = time.time()
+    while X.extraction_status(S1)["running"] and time.time() - t0 < 20:
+        time.sleep(0.05)
+    assert answers and answers[0]["status"] == "running" and answers[0]["queued"] is True
+    assert passes[0] == 2 and all(running_seen), "the queued pass ran in the same job"
+    assert sorted(calls) == sorted(IDS) and calls[-1] == newcomer, calls
+    st = X.extraction_status(S1)
+    assert st["n_pending"] == 0 and st["n_waiting_fulltext"] == 0 and not st["running"]
+    # A start asked while it runs is queued once, whatever the number of askers.
+    X._jobs[S1] = {"running": True, "total": 0, "done": 0, "failed": 0}
+    try:
+        for _ in range(3):
+            assert X.start_extraction(S1, "Avian influenza")["queued"] is True
+        assert len(X._jobs[S1]["rerun"]) == 1
+    finally:
+        X._jobs[S1]["running"] = False
+
+
+def test_an_article_settled_during_the_last_generation_is_read_by_the_next_listing(seeded, monkeypatch):
+    """The same newcomer, its full text settled while the run still reads: the listing made
+    when the list is read finds it, and the same pass reads it."""
+    newcomer = IDS[5]
+    _sql(seeded, "UPDATE article_scenarios SET similarity_score = 0.2 WHERE scenario_id = %s AND document_id = %s",
+         S1, newcomer)
+    _sql(seeded, "UPDATE literature_document SET fulltext_outcome = NULL WHERE id = %s", newcomer)
+    calls: list = []
+
+    def during(i):
+        if i == IDS[0]:
+            _sql(seeded, "UPDATE article_scenarios SET similarity_score = 0.9 WHERE scenario_id = %s "
+                         "AND document_id = %s", S1, newcomer)
+        if i == IDS[4]:
+            _sql(seeded, "UPDATE literature_document SET fulltext_outcome = 'not_found' WHERE id = %s", newcomer)
+    patch_app(monkeypatch, "_llm_client", lambda: _client(calls, during))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    _run(S1)
+    assert sorted(calls) == sorted(IDS) and calls[-1] == newcomer and X._jobs[S1]["generation"] == 2
+    assert X.extraction_status(S1)["n_pending"] == 0
 
 
 QUESTION = "Which poultry workers seroconverted after exposure to avian influenza A(H5N1)?"
@@ -368,31 +513,100 @@ def test_a_scoring_question_saved_mid_run_stops_the_paid_calls_until_the_rescan(
     assert R.mark_scoring_question(S2, "h5n1") is False and X.scores_stale_since(S2) is None
 
 
+def test_a_question_saved_during_a_full_score_pass_is_still_to_rescore(seeded, monkeypatch):
+    """A full pass embeds the question in force when it STARTS; a reviewer saves a new one
+    while it runs. The pass used to record, when it ENDED, the sha of the question then in
+    force: the stale mark fell, the extraction paid the old question's subset, and the
+    scenario was never rescored on the new one (second review of Cost PR C). It records the
+    sha of the text it compared (`scored_query_sha`, taken at its start)."""
+    import re
+    import pathlib
+    import llm_usage
+    from api import relevance as R
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", False)
+    R.note_full_score_pass(S1, "h5n1", "semantic")          # scored on the query
+    saved: list = []
+
+    class _Client:
+        def __init__(self, *a, **k):
+            self.embeddings = types.SimpleNamespace(create=self._create)
+
+        def _create(self, model, input):                     # noqa: A002 - the OpenAI API
+            if not saved:
+                # The question is embedded; the reviewer saves a new one while the pass runs.
+                R.store_scoring_question(S1, QUESTION, by="reviewer")
+                saved.append(R.mark_scoring_question(S1, "h5n1"))
+            n = len(input) if isinstance(input, list) else 1
+            return types.SimpleNamespace(data=[types.SimpleNamespace(embedding=[1.0] * 1536) for _ in range(n)])
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _Client)
+    rep: dict = {}
+    R._run_semantic_rerank_inline(S1, "h5n1", report=rep)
+    assert saved == [True], "the save during the pass marked the scores stale"
+    assert rep["scored_query_sha"] == R.score_query_sha("h5n1"), "the text the pass compared"
+    R.note_full_score_pass(S1, "h5n1", "semantic", scored_sha=rep["scored_query_sha"])
+    assert X.scores_stale_since(S1) is not None, "still to rescore on the new question"
+    assert R.needs_full_score_pass(S1, "h5n1", "semantic") is True
+    assert X.start_extraction(S1, "Avian influenza")["status"] == "scores_stale"
+    # Resolved at the end, as before, the mark fell on a pass that never read the question.
+    R.note_full_score_pass(S1, "h5n1", "semantic")
+    assert X.scores_stale_since(S1) is None
+    # Every caller that holds the pass's report records the text it compared.
+    api = pathlib.Path(__file__).resolve().parent.parent / "api"
+    for name in ("pipeline.py", "relevance.py"):
+        src = (api / name).read_text(encoding="utf-8")
+        calls = re.findall(r"(?<!def )note_full_score_pass\(scenario_id,[^)]*\)", src)
+        assert calls, name
+        assert all("scored_sha=" in c for c in calls), (name, calls)
+
+
 class APITimeoutError(Exception):
     """Named like the SDK's: `is_transient_llm_error` matches classes by name."""
+
+
+class ReadTimeout(Exception):
+    """Named like httpx's: the SDK keeps it as the cause of its `APITimeoutError` when the
+    request was sent and the answer did not come in time (billed)."""
+
+
+class ConnectTimeout(Exception):
+    """Named like httpx's: nothing was sent (never billed)."""
+
+
+def _read_timeout() -> Exception:
+    try:
+        raise ReadTimeout("The read operation timed out")
+    except ReadTimeout as cause:
+        err = APITimeoutError("Request timed out.")
+        err.__cause__ = cause
+        return err
 
 
 def test_a_timing_out_article_is_called_once_per_job_and_at_most_twice_in_all(seeded, monkeypatch):
     """A timeout costs no attempt, so each generation of one job listed it again and paid it
     again, and every later run once more (review of Cost PR C)."""
     from api.scenario_store import mark_corpus_moved
-    slow = IDS[1]
+    slow, newcomer = IDS[1], IDS[5]
+    _sql(seeded, "UPDATE article_scenarios SET similarity_score = 0.2 WHERE scenario_id = %s AND document_id = %s",
+         S1, newcomer)
     calls: list = []
 
     def create(**kw):
         i = _paper(kw)
         calls.append(i)
         if i == slow:
-            with main.engine.begin() as conn:                  # the subset moves during its call
+            # The subset moves during its call, a newcomer entering: a next generation.
+            _sql(seeded, "UPDATE article_scenarios SET similarity_score = 0.9 WHERE scenario_id = %s "
+                         "AND document_id = %s", S1, newcomer)
+            with main.engine.begin() as conn:
                 mark_corpus_moved(conn, S1)
-            raise APITimeoutError("Request timed out.")
+            raise _read_timeout()
         return _client([]).chat.completions.create(**kw)
     patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
         chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
     monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
     _run(S1)
-    assert calls.count(slow) == 1 and X._jobs[S1]["generation"] >= 2, "a next generation, without it"
-    assert sorted(set(calls)) == sorted(IDS)
+    assert calls.count(slow) == 1 and X._jobs[S1]["generation"] == 2, "a next generation, without it"
+    assert sorted(set(calls)) == sorted(IDS) and calls[-1] == newcomer
 
     def state():
         with seeded.cursor() as cur:
@@ -429,6 +643,61 @@ def test_an_unreadable_answer_is_paid_once_per_job(seeded, monkeypatch):
     monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
     _run(S1)
     assert calls.count(bad) == 1 and X._jobs[S1]["failed"] == 1
+
+
+class _GatewayTimeout(Exception):
+    """Like openai.InternalServerError for a gateway's 504 page: nothing was generated."""
+    status_code = 504
+
+
+def test_only_a_read_timeout_is_charged_to_the_article(seeded, monkeypatch):
+    """A connect timeout (the SDK raises `APITimeoutError` for it too), a gateway's 504 page
+    that says "Gateway Timeout", a 408: nothing reached the model, nothing was billed. Two
+    such failures gave the article up and the panel said a timed-out answer is paid (second
+    review of Cost PR C). They are plain transient failures now, counted by the run's
+    ProviderWatch; only a read timeout, or a call that ran close to its time limit, counts."""
+    def connect_timeout() -> Exception:
+        try:
+            raise ConnectTimeout("connection timed out")
+        except ConnectTimeout as cause:
+            err = APITimeoutError("Request timed out.")
+            err.__cause__ = cause
+            return err
+    gateway = _GatewayTimeout("Error code: 504 - <html><title>504 Gateway Timeout</title></html>")
+    proxy = RuntimeError("proxy connection timeout")
+    request_timeout = type("APIStatusError", (Exception,), {"status_code": 408})("Request Timeout")
+    for exc in (connect_timeout(), gateway, proxy, request_timeout):
+        assert X._is_timeout(exc) is False, exc
+        assert X._is_timeout(exc, elapsed_s=1.0) is False, exc
+    assert X._is_timeout(_read_timeout()) is True
+    assert X._is_timeout(ReadTimeout("read")) is True
+    # A timeout whose cause was lost, after a call that ran to its limit: billed.
+    assert X._is_timeout(APITimeoutError("Request timed out.")) is False
+    assert X._is_timeout(APITimeoutError("Request timed out."), elapsed_s=X._LLM_TIMEOUT_S) is True
+    assert X._is_timeout(connect_timeout(), elapsed_s=X._LLM_TIMEOUT_S) is False, "never sent"
+
+    # Two runs during a gateway outage: the head of the queue is not given up.
+    victim = IDS[0]
+    calls: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        calls.append(i)
+        if i == victim:
+            raise _GatewayTimeout("Error code: 504 - <html><title>504 Gateway Timeout</title></html>")
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    monkeypatch.setattr(X, "_pause_after_llm_error", lambda *a, **k: None)
+    _run(S1)
+    _run(S1)
+    with seeded.cursor() as cur:
+        cur.execute("SELECT extraction_attempts, extraction_timeouts FROM literature_document WHERE id = %s",
+                    (victim,))
+        assert cur.fetchone() == (0, 0), "no attempt, no timeout charged"
+    st = X.extraction_status(S1)
+    assert calls.count(victim) == 2 and st["n_pending"] == 1 and st["n_given_up"] == 0
 
 
 def test_the_panel_says_what_was_not_paid_for_and_why():
