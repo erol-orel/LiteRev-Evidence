@@ -153,6 +153,13 @@ def health(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
         out["models"] = models_in_use()
     except Exception as _e:                          # noqa: BLE001
         out["models"] = {"error": str(_e)[:200]}
+    # And which provider answers the chat roles (the admin panel's LLM_PROVIDER): the models
+    # above are its models; embeddings are OpenAI's whatever it is.
+    try:
+        from llm_usage import llm_provider
+        out["llm_provider"] = llm_provider()
+    except Exception as _e:                          # noqa: BLE001
+        out["llm_provider"] = {"error": str(_e)[:200]}
     # And in what SHAPE it is asked: the reasoning effort, whether the temperatures the
     # call sites ask for survive it, and any parameter the API has refused since the last
     # restart. `learned_repairs` not being empty means the model configuration is wrong
@@ -280,6 +287,7 @@ def llm_selftest(_: None = Depends(require_api_key)) -> dict[str, Any]:
                for model, params in after.items()}
     return {
         "ok": all(r.get("ok") for r in roles.values()),
+        "provider": _llm_usage.llm_provider(),
         "models": models_in_use(),
         "policy": request_policy(),
         "repairs_learned": {m: p for m, p in learned.items() if p},

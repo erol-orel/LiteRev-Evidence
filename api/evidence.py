@@ -20,7 +20,7 @@ from .gesica import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles
 from .pico_map import json_completion
 from llm_usage import model_for as _model
-from llm_usage import reasoning_effort as _reasoning_effort
+from llm_usage import reasoning_effort_for as _reasoning_effort_for
 
 # ─────────────────────────────────────────────────────────────────────────────
 # What a claim is allowed to assert
@@ -1111,7 +1111,8 @@ Retourne UNIQUEMENT le JSON valide."""
             # les noms de modèles en dur ne cherchait que les affectations `model = "..."`
             # et passait devant une valeur de dictionnaire.
             "model": _model("write"),
-            "reasoning_effort": _reasoning_effort() or "api-default",
+            # Claude's effort for its role when Claude wrote it, the OpenAI setting otherwise.
+            "reasoning_effort": _reasoning_effort_for(_model("write")) or "api-default",
             # Le plafond que le barème des affirmations a appliqué : sans lui, une force
             # « Faible » ne se distingue pas d'un plafonnement par le corpus.
             "grade_ceiling": _ceiling_label,

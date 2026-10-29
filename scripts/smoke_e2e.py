@@ -121,7 +121,8 @@ def main() -> int:
         _log(f"schema.sql applied ({'with' if has_vector else 'without'} pgvector)")
 
         env = {**os.environ, "DB_URL": smoke_url_str, "WRITE_API_KEY": args.api_key,
-               "ADMIN_API_KEY": args.api_key, "OPENAI_API_KEY": "", "COHERE_API_KEY": "",
+               "ADMIN_API_KEY": args.api_key, "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": "",
+               "COHERE_API_KEY": "",
                # Deterministic: no UMAP warm-up thread, no automatic full pipeline after the
                # test's search (it would re-federate live sources behind the assertions).
                "WARM_ON_STARTUP": "0", "AUTO_PIPELINE_AFTER_SEARCH": "0",

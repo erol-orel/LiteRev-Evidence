@@ -557,6 +557,7 @@ def main() -> int:
 
     args = ap.parse_args()
     os.environ.setdefault("OPENAI_API_KEY", "")
+    os.environ.setdefault("ANTHROPIC_API_KEY", "")
     return args.func(args)
 
 

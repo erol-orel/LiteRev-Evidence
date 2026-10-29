@@ -136,7 +136,8 @@ def running_api(db_url: str, port: int, api_key: str, work: str):
     """The API on the throwaway database, with no LLM key and no live source key."""
     log_path = os.path.join(work, "api.log")
     env = {**os.environ, "DB_URL": db_url, "WRITE_API_KEY": api_key, "ADMIN_API_KEY": api_key,
-           "OPENAI_API_KEY": "", "COHERE_API_KEY": "", "SEMANTIC_SCHOLAR_API_KEY": "",
+           "OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": "", "COHERE_API_KEY": "",
+           "SEMANTIC_SCHOLAR_API_KEY": "",
            "OPENALEX_API_KEY": "", "WARM_ON_STARTUP": "0", "AUTO_PIPELINE_AFTER_SEARCH": "0",
            # The demo scenario's dataset and model are written here, not in /var/lib.
            "MODEL_DATA_DIR": os.path.join(work, "model_data"), "PYTHONUNBUFFERED": "1"}
@@ -164,7 +165,8 @@ def running_api(db_url: str, port: int, api_key: str, work: str):
 def seed(db_url: str, base: str, api_key: str, articles: int) -> dict:
     """The synthetic corpus, in a process of its own: the app's modules it imports run their
     startup DDL against DB_URL, which must be the throwaway database."""
-    env = {**os.environ, "DB_URL": db_url, "WRITE_API_KEY": api_key, "OPENAI_API_KEY": ""}
+    env = {**os.environ, "DB_URL": db_url, "WRITE_API_KEY": api_key, "OPENAI_API_KEY": "",
+           "ANTHROPIC_API_KEY": ""}
     out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "demo_corpus.py"), "--db-url", db_url,
                           "--api", base, "--api-key", api_key, "--articles", str(articles)],
                          cwd=ROOT, env=env, check=True, capture_output=True, text=True)

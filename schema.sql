@@ -177,7 +177,11 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     model             TEXT        NOT NULL,
     prompt_tokens     INTEGER     NOT NULL DEFAULT 0,
     completion_tokens INTEGER     NOT NULL DEFAULT 0,
-    total_tokens      INTEGER     NOT NULL DEFAULT 0
+    total_tokens      INTEGER     NOT NULL DEFAULT 0,
+    -- Parties de prompt_tokens lues dans le cache de prompt de Claude et écrites dedans
+    -- (migration d4b8e2f6a1c3) : facturées à leurs propres tarifs, 0 pour tout appel OpenAI.
+    cache_read_tokens  INTEGER    NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER    NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_purpose_ts ON llm_usage (purpose, ts DESC);

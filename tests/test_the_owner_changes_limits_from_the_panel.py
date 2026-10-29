@@ -102,7 +102,8 @@ def _rows(conn, sql, *args):
 def test_the_allowlist_is_fixed_and_holds_no_article_cap():
     assert set(RS.SETTINGS) == {
         "LLM_DAILY_COST_BUDGET_USD", "OPENAI_PAUSED", "PICO_AUTOEXTRACT_ENABLED", "AUTO_PIPELINE_AFTER_SEARCH",
-        "EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS", "LLM_REASONING_EFFORT", "RELAUNCH_NEW_SCENARIO_HOURS"}
+        "EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS", "LLM_REASONING_EFFORT", "RELAUNCH_NEW_SCENARIO_HOURS",
+        "LLM_PROVIDER"}
     for cap in ("EPI_PARAM_MAX_ARTICLES", "CONCEPT_MAX_ARTICLES", "CONCEPT_GRAPH_MAX_ARTICLES",
                 "EXTRACTION_MAX_ARTICLES", "FINDINGS_MAX_ARTICLES"):
         assert cap not in RS.SETTINGS, cap
@@ -172,6 +173,7 @@ READERS = {
     "EXTRACTION_MAX_CHARS": lambda: EX.extraction_max_chars(),
     "LLM_REASONING_EFFORT": lambda: RS.value("LLM_REASONING_EFFORT"),
     "RELAUNCH_NEW_SCENARIO_HOURS": lambda: SB.relaunch_new_scenario_hours(),
+    "LLM_PROVIDER": lambda: llm_usage.llm_provider(),
 }
 #: (code default, environment value as written in the file, its reading, the override)
 CASES = {
@@ -183,6 +185,7 @@ CASES = {
     "EXTRACTION_MAX_CHARS": (300000, "150000", 150000, 500000),
     "LLM_REASONING_EFFORT": ("none", "low", "low", "high"),
     "RELAUNCH_NEW_SCENARIO_HOURS": (48, "100", 100, 12),
+    "LLM_PROVIDER": ("openai", "anthropic", "anthropic", "openai"),
 }
 
 

@@ -1,0 +1,268 @@
+"""One meter, one ceiling, one brake, whichever provider answers.
+
+When the owner switches the chat roles to Claude (LLM_PROVIDER, the admin panel), every Claude
+call goes through llm_usage's metered client like an OpenAI call: refused first by the master
+switch, the brake and the daily dollar ceiling, then recorded in llm_usage with its model, its
+purpose and its tokens (cache reads and writes included), priced from the same table. An
+exhausted Claude credit takes the long common pause, with its own reason, and nothing is ever
+sent to the other provider instead. No network call, no key: a fake client answers.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+
+import pytest
+
+import claude_provider as cp
+import llm_usage
+from claude_fakes import FakeAsyncClient, FakeAsyncOpenAI, FakeClient, FakeOpenAI, message
+
+HAIKU, OPUS, SONNET = "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"
+
+
+@pytest.fixture()
+def claude(monkeypatch):
+    """The provider is Anthropic, a fake key is set, a fake Claude client answers, nothing is
+    written to a database and no ceiling or brake holds: each test sets its own."""
+    for var in ("LLM_CLAUDE_MODEL_BULK", "LLM_CLAUDE_MODEL_WRITE", "LLM_CLAUDE_MODEL_CHAT",
+                "LLM_MODEL_BULK", "LLM_MODEL_WRITE", "LLM_MODEL_CHAT", "LLM_PRICES_JSON"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-0000000000")
+    monkeypatch.setenv("OPENAI_ENABLED", "1")
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "anthropic")
+    monkeypatch.setattr(llm_usage, "openai_paused", lambda: False)
+    monkeypatch.setattr(llm_usage, "daily_cost_budget_usd", lambda: 0.0)
+    monkeypatch.setattr(llm_usage, "daily_token_budget", lambda: 0)
+    monkeypatch.setattr(llm_usage, "_engine", None)
+    recorded: list[tuple] = []
+    real_record = llm_usage.record
+
+    def record(purpose, model, usage):
+        recorded.append((purpose, model, usage))
+        return real_record(purpose, model, usage)
+    monkeypatch.setattr(llm_usage, "record", record)
+    fake = FakeClient(reply=message('{"ok": true}', input_tokens=40, output_tokens=7, cache_read=500,
+                                    cache_write=60))
+    afake = FakeAsyncClient(reply=message("Bonjour", model=SONNET), pieces=["Bon", "jour"])
+    monkeypatch.setattr(cp, "_make_client", fake.factory)
+    monkeypatch.setattr(cp, "_make_async_client", afake.factory)
+    with llm_usage._cost_lock:
+        llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
+    return {"sync": fake, "async": afake, "recorded": recorded}
+
+
+def _ask(client, role="bulk", **kw):
+    return client.chat.completions.create(
+        model=llm_usage.model_for(role), max_tokens=300, temperature=0, seed=42,
+        response_format={"type": "json_object"},
+        messages=[{"role": "system", "content": "S"}, {"role": "user", "content": "U"}], **kw)
+
+
+# ── The route ────────────────────────────────────────────────────────────────
+
+def test_the_provider_decides_the_model_of_each_chat_role_and_never_the_embeddings(claude, monkeypatch):
+    assert llm_usage.models_in_use() == {"bulk": HAIKU, "write": OPUS, "chat": SONNET,
+                                         "embedding": "text-embedding-3-small"}
+    monkeypatch.setenv("LLM_CLAUDE_MODEL_WRITE", "claude-opus-5")
+    assert llm_usage.model_for("write") == "claude-opus-5", "overridable by environment"
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "openai")
+    assert llm_usage.models_in_use() == {"bulk": "gpt-5.6-luna", "write": "gpt-5.6-luna",
+                                         "chat": "gpt-5.6-luna", "embedding": "text-embedding-3-small"}
+    assert llm_usage.models_by_provider()["embedding"] == {"openai": "text-embedding-3-small", "anthropic": None}
+    assert llm_usage.request_policy()["provider"] == "openai"
+
+
+def test_a_claude_model_goes_to_claude_and_an_openai_model_to_openai(claude):
+    openai = llm_usage.instrument(FakeOpenAI(timeout=90.0), "pico")
+    resp = _ask(openai)
+    assert openai.chat_calls == [], "nothing sent to OpenAI for a Claude model"
+    assert resp.choices[0].message.content == '{"ok": true}'
+    assert claude["sync"].requests[0]["model"] == HAIKU
+    assert claude["sync"].timeouts == [90.0], "the OpenAI client's timeout is the Claude call's"
+    # An OpenAI model under the Anthropic provider (LLM_CLAUDE_MODEL_BULK=gpt-..., the escape
+    # hatch) is still OpenAI's; embeddings always are.
+    openai.chat.completions.create(model="gpt-5.6-luna", max_tokens=10,
+                                   messages=[{"role": "user", "content": "U"}])
+    openai.embeddings.create(model=llm_usage.model_for("embedding"), input="x")
+    assert len(openai.chat_calls) == 1 and len(openai.embedding_calls) == 1
+    assert len(claude["sync"].requests) == 1
+
+
+def test_a_claude_answer_is_recorded_with_its_cache_tokens_and_priced_at_their_rates(claude):
+    _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
+    purpose, model, usage = claude["recorded"][0]
+    assert (purpose, model) == ("pico:chat", HAIKU)
+    rows = llm_usage._usage_rows(model, usage)
+    assert rows == [{"model": HAIKU, "prompt": 600, "completion": 7, "total": 607, "cache_read": 500,
+                     "cache_write": 60}]
+    # 40 uncached at $0.10, 500 read at $0.01, 60 written at $0.125, 7 out at $0.50, per million.
+    expected = (40 * 0.10 + 500 * 0.01 + 60 * 0.125 + 7 * 0.50) / 1_000_000
+    assert llm_usage.cost_usd(HAIKU, 600, 7, 607, 500, 60) == pytest.approx(expected)
+    assert llm_usage.spend_today_usd() == pytest.approx(expected), "the ceiling counts it at once"
+
+
+def test_a_fallback_turn_is_recorded_per_model(claude):
+    iterations = [type("It", (), {"type": "message", "model": None, "input_tokens": 300, "output_tokens": 0,
+                                  "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0})(),
+                  type("It", (), {"type": "fallback_message", "model": "claude-opus-5", "input_tokens": 300,
+                                  "output_tokens": 100, "cache_read_input_tokens": 0,
+                                  "cache_creation_input_tokens": 0})()]
+    claude["sync"].reply = message("brief", model="claude-opus-5", iterations=iterations)
+    _ask(llm_usage.instrument(FakeOpenAI(), "brief"), role="write")
+    _, model, usage = claude["recorded"][0]
+    rows = llm_usage._usage_rows(model, usage)
+    assert [(r["model"], r["prompt"], r["completion"]) for r in rows] == [(OPUS, 300, 0), ("claude-opus-5", 300, 100)]
+
+
+def test_the_async_stream_is_metered_when_it_ends(claude):
+    client = llm_usage.instrument_async(FakeAsyncOpenAI(), "ask_stream")
+
+    async def run():
+        stream = await client.chat.completions.create(
+            model=llm_usage.model_for("chat"), stream=True, max_tokens=1200, temperature=0.2,
+            messages=[{"role": "system", "content": "S"}, {"role": "user", "content": "U"}])
+        return [c async for c in stream]
+    chunks = asyncio.run(run())
+    assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "Bonjour"
+    purpose, model, usage = claude["recorded"][0]
+    assert (purpose, model) == ("ask_stream:chat", SONNET) and usage.prompt_tokens == 100
+    assert "temperature" not in claude["async"].requests[0]
+
+
+# ── Prices ───────────────────────────────────────────────────────────────────
+
+def test_haikus_long_prompt_card_applies_per_call_and_per_group():
+    assert llm_usage.cost_usd(HAIKU, 100_000, 0) == pytest.approx(0.01)
+    assert llm_usage.cost_usd(HAIKU, 100_001, 0) == pytest.approx(100_001 * 0.50 / 1e6)
+    # A sum of short prompts above the threshold is still priced on the short card when said so.
+    assert llm_usage.cost_usd(HAIKU, 300_000, 0, long_prompt=False) == pytest.approx(0.03)
+    rows = [(HAIKU, 300_000, 1_000, 301_000, 0, 0, False), (HAIKU, 150_000, 1_000, 151_000, 0, 0, True)]
+    assert llm_usage.cost_of_rows(rows) == pytest.approx(0.03 + 0.0005 + 0.075 + 0.0025)
+    assert "GROUP BY model, (prompt_tokens > 100000)" in llm_usage.usage_sums_sql("model", "")
+
+
+def test_the_claude_prices_and_the_unpriced_models_of_each_provider(monkeypatch):
+    monkeypatch.delenv("LLM_PRICES_JSON", raising=False)
+    assert llm_usage.price_of(OPUS) == (4.0, 20.0) and llm_usage.price_of(SONNET) == (2.0, 10.0)
+    assert llm_usage.price_detail_of(OPUS)["cache_read"] == 0.20, "Opus 5.5 reads at 0.05x"
+    assert llm_usage.price_of("claude-opus-5") == (5.0, 25.0), "a fallback target is priced"
+    assert llm_usage.price_of("claude-next-ultra") == (5.0, 25.0), "an unknown Claude model: the dearest Claude"
+    assert llm_usage.price_of("gpt-9-ultra") == (2.0, 8.0), "an unknown other model: the dearest OpenAI"
+    assert llm_usage.price_of("anthropic/claude-haiku-5-5") == (0.10, 0.50)
+
+
+def test_the_price_override_reaches_a_claude_model_in_both_forms(monkeypatch):
+    monkeypatch.setenv("LLM_PRICES_JSON", '{"claude-haiku-5-5": [0.2, 1.0], "claude-sonnet-5-5": '
+                       '{"input": 3, "output": 15, "cache_read": 0.3}, "claude-x": {"inpt": 1}}')
+    haiku = llm_usage.price_detail_of(HAIKU)
+    assert (haiku["input"], haiku["output"]) == (0.2, 1.0)
+    assert haiku["cache_read"] == pytest.approx(0.02) and haiku["cache_write"] == pytest.approx(0.25)
+    assert (haiku["long_input"], haiku["long_output"]) == (pytest.approx(1.0), pytest.approx(5.0))
+    sonnet = llm_usage.price_detail_of(SONNET)
+    assert (sonnet["input"], sonnet["output"], sonnet["cache_read"]) == (3.0, 15.0, 0.3)
+    assert sonnet["cache_write"] == pytest.approx(3.75), "derived in proportion"
+    assert llm_usage.price_of("claude-x") == (5.0, 25.0), "an unreadable entry is ignored"
+
+
+# ── The ceiling and the brake refuse a Claude call before it is made ─────────
+
+def test_the_ceiling_refuses_a_claude_call_before_any_request(claude, monkeypatch):
+    monkeypatch.setattr(llm_usage, "daily_cost_budget_usd", lambda: 1.0)
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 1.5)
+    with pytest.raises(llm_usage.LLMCostCeilingReached):
+        _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
+    assert claude["sync"].requests == [] and claude["sync"].timeouts == []
+
+
+def test_the_brake_and_the_master_switch_refuse_a_claude_call_before_any_request(claude, monkeypatch):
+    monkeypatch.setattr(llm_usage, "openai_paused", lambda: True)
+    with pytest.raises(llm_usage.LLMAdminPaused):
+        _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
+    monkeypatch.setattr(llm_usage, "openai_paused", lambda: False)
+    monkeypatch.setenv("OPENAI_ENABLED", "0")
+    with pytest.raises(llm_usage.LLMCallBlocked):
+        _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
+    async_client = llm_usage.instrument_async(FakeAsyncOpenAI(), "ask_stream")
+    with pytest.raises(llm_usage.LLMCallBlocked):
+        asyncio.run(async_client.chat.completions.create(
+            model=llm_usage.model_for("chat"), stream=True, messages=[{"role": "user", "content": "U"}]))
+    assert claude["sync"].requests == [] and claude["async"].requests == []
+
+
+# ── A spent credit ───────────────────────────────────────────────────────────
+
+def test_a_spent_credit_stops_the_jobs_and_takes_the_long_pause_with_its_reason(claude):
+    pytest.importorskip("fastapi")
+    from api import core
+    spent = llm_usage.LLMProviderQuotaExhausted(
+        f"{llm_usage.CREDIT_EXHAUSTED_MARKER} (Anthropic 402 billing_error): top up the Anthropic credit, "
+        "or switch the provider back to OpenAI from the admin panel", status_code=402)
+    claude["sync"].error = spent
+    openai = llm_usage.instrument(FakeOpenAI(), "pico")
+    with pytest.raises(llm_usage.LLMProviderQuotaExhausted) as raised:
+        _ask(openai)
+    assert openai.chat_calls == [], "never a silent switch to the other provider"
+    err = raised.value
+    assert llm_usage.is_transient_llm_error(err), "no article is charged for it"
+    assert core._is_openai_quota_error(err)
+    before = time.time()
+    core._pause_after_llm_error(err, role="bulk")
+    pause = core._openai_common_pause()
+    assert pause is not None and pause[1].startswith(llm_usage.CREDIT_EXHAUSTED_MARKER)
+    assert pause[0] >= before + 290, "the long pause, as for OpenAI's exhausted quota"
+    watch = llm_usage.ProviderWatch(cooldown=core._openai_pause_reason)
+    assert watch.stopped() and watch.reason.startswith(llm_usage.CREDIT_EXHAUSTED_MARKER)
+
+
+def test_a_switch_lifts_a_providers_pause_never_the_ceilings_nor_the_brakes():
+    pytest.importorskip("fastapi")
+    from api import core
+    core._trip_openai_cooldown(300, reason=f"{llm_usage.CREDIT_EXHAUSTED_MARKER} (Anthropic 402 billing_error)")
+    core._pause_openai_role("write", 60, "calls refused by the provider (configuration): 404")
+    assert core.lift_provider_pauses() is True
+    assert core._openai_common_pause() is None and core._openai_role_pauses() == {}
+    core._trip_openai_cooldown(300)                                   # OpenAI's quota
+    assert core.lift_provider_pauses() is True
+    for hold in (f"calls refused: {llm_usage.COST_CEILING_MARKER} ($10.01 of $10.00 today)",
+                 f"calls refused: {llm_usage.ADMIN_PAUSE_MARKER}; calls resume when the brake is released"):
+        core._trip_openai_cooldown(300, reason=hold)
+        assert core.lift_provider_pauses() is False
+        assert core._openai_common_pause() is not None
+        core._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+
+
+# ── The table ────────────────────────────────────────────────────────────────
+
+def test_the_table_keeps_the_cache_tokens_and_the_day_sums_them_on_the_right_card(db_conn, monkeypatch):
+    import main
+    monkeypatch.setattr(llm_usage, "_engine", main.engine)
+    monkeypatch.setenv("LLM_USAGE_LOGGING", "1")
+    monkeypatch.delenv("LLM_PRICES_JSON", raising=False)
+    with db_conn.cursor() as cur:
+        for sql in llm_usage.DDL:
+            cur.execute(sql)
+        cur.execute("DELETE FROM llm_usage WHERE purpose LIKE 'claude-meter-test%'")
+    before = llm_usage.spend_today_usd(force=True)
+    try:
+        usage = cp.usage_of(message("x", input_tokens=40, output_tokens=7, cache_read=500, cache_write=60), HAIKU)
+        llm_usage.record("claude-meter-test:chat", HAIKU, usage)
+        long_usage = cp.usage_of(message("x", input_tokens=150_000, output_tokens=1_000), HAIKU)
+        llm_usage.record("claude-meter-test:chat", HAIKU, long_usage)
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, "
+                        "cache_write_tokens FROM llm_usage WHERE purpose = 'claude-meter-test:chat' ORDER BY id")
+            assert cur.fetchall() == [(600, 7, 607, 500, 60), (150_000, 1_000, 151_000, 0, 0)]
+        short = (40 * 0.10 + 500 * 0.01 + 60 * 0.125 + 7 * 0.50) / 1e6
+        long = (150_000 * 0.50 + 1_000 * 2.50) / 1e6
+        assert llm_usage.spend_today_usd(force=True) - before == pytest.approx(short + long, abs=1e-9)
+        summary = llm_usage.summary(hours=1)
+        row = next(r for r in summary["by_purpose"] if r["purpose"] == "claude-meter-test:chat")
+        assert row["provider"] == "anthropic" and row["calls"] == 2
+        assert (row["cache_read_tokens"], row["cache_write_tokens"]) == (500, 60)
+        assert row["estimated_usd"] == pytest.approx(round(short + long, 4), abs=1e-4)
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM llm_usage WHERE purpose LIKE 'claude-meter-test%'")
+        with llm_usage._cost_lock:
+            llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
