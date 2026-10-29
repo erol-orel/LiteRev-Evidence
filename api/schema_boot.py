@@ -181,6 +181,47 @@ def _ensure_title_doi_unique_index() -> str:
         return "failed"
 
 
+#: La recherche en direct demande « ces notices sont-elles déjà en bibliothèque ? » par
+#: leur DOI replié en minuscules : sans index sur l'expression, chaque aperçu balayait la
+#: table entière (audit A2-06). Bâti CONCURRENTLY, hors transaction : c'est le seul index
+#: de la liste qui NAÎT au premier démarrage qui le connaît, sur le million de lignes de
+#: `literature_document`, au moment même où les recherches relancées au démarrage écrivent.
+#: Un CREATE INDEX ordinaire tenait un verrou SHARE qui suspendait toutes leurs écritures
+#: le temps de la construction.
+DOI_LOWER_INDEX = "ix_litdoc_doi_lower"
+_DOI_LOWER_INDEX_SQL = (f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {DOI_LOWER_INDEX} "
+                        "ON literature_document (LOWER(doi)) WHERE doi IS NOT NULL")
+
+
+def _ensure_concurrent_index(name: str, ddl: str) -> str:
+    """Un index bâti CONCURRENTLY, donc hors de toute transaction (AUTOCOMMIT), sans
+    bloquer les écritures, comme les index trigramme. Une construction interrompue (un
+    redémarrage pendant le build) laisse un index INVALIDE, que `IF NOT EXISTS` tiendrait
+    pour présent à jamais : il est retiré d'abord, puis rebâti ; un build qui échoue ou
+    rend un index invalide est retiré aussitôt, et le démarrage suivant réessaie.
+    Renvoie « ok », « invalid » ou « failed »."""
+    def _valid(conn):
+        return conn.execute(text("SELECT i.indisvalid FROM pg_index i "
+                                 "WHERE i.indexrelid = to_regclass(:n)"), {"n": name}).scalar()
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            if _valid(conn) is False:                 # reste d'une construction interrompue
+                conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {name}"))
+            try:
+                conn.execute(text(ddl))
+            except Exception as e:                       # noqa: BLE001
+                logger.warning(f"{name} : construction impossible ({e})")
+                conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {name}"))
+                return "failed"
+            if not _valid(conn):
+                conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {name}"))
+                return "invalid"
+        return "ok"
+    except Exception as e:                               # noqa: BLE001
+        logger.warning(f"_ensure_concurrent_index {name} : {e}")
+        return "failed"
+
+
 def _ensure_performance_indexes() -> None:
     """Crée les index manquants sur les colonnes chaudes + un index ANN pgvector.
 
@@ -210,11 +251,7 @@ def _ensure_performance_indexes() -> None:
         "WHERE pmid IS NOT NULL",
         "CREATE INDEX IF NOT EXISTS ix_litdoc_external_id ON literature_document (external_id) "
         "WHERE external_id IS NOT NULL",
-        # La recherche en direct demande « ces notices sont-elles déjà en bibliothèque ? »
-        # par leur DOI replié en minuscules : sans index sur l'expression, chaque aperçu
-        # balayait la table entière (audit A2-06).
-        "CREATE INDEX IF NOT EXISTS ix_litdoc_doi_lower ON literature_document (LOWER(doi)) "
-        "WHERE doi IS NOT NULL",
+        # `ix_litdoc_doi_lower` n'est PAS ici : cf. DOI_LOWER_INDEX, bâti sans bloquer.
         # La cible que l'INSERT de la living review nomme : `ON CONFLICT (external_id,
         # source)`. Aucun index unique n'y correspondait, donc Postgres rejetait CHAQUE
         # insertion (« there is no unique or exclusion constraint matching the ON
@@ -249,6 +286,7 @@ def _ensure_performance_indexes() -> None:
         except Exception as e:
             logger.warning(f"_ensure_performance_indexes (btree) « {ddl[:60]}… » : {e}")
     _ensure_title_doi_unique_index()
+    _ensure_concurrent_index(DOI_LOWER_INDEX, _DOI_LOWER_INDEX_SQL)
 
     # 2) Index ANN pgvector (HNSW, cosinus). CONCURRENTLY → hors transaction, ne
     # bloque pas les écritures. Accélère « ORDER BY embedding <=> q LIMIT k » qui

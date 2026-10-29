@@ -5131,10 +5131,13 @@ export interface LiveSearchResponse {
     fetched?: number;
     latency_ms?: number | null;
     error?: string;
-    /** The exact query this source received, and how it was derived (whole, reduced,
-     *  keywords, skipped): the panel searches the question the search sends. */
+    /** The exact query this source received, and how the search derives that source's
+     *  query (whole, parts, reduced, keywords, skipped): the panel searches the question
+     *  the search sends. `query_note` says what the preview sends when the search sends
+     *  something a single query cannot (OpenAlex in parts). */
     query_sent?: string;
     query_how?: string;
+    query_note?: string;
   }>;
   source_raw_counts?: Record<string, number>;
   /** Always false now: a preview launches nothing. The new records enter the corpus

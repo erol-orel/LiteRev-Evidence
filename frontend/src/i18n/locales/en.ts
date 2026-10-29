@@ -880,7 +880,7 @@ copyQuery: "Copy",
       newUnindexed: "new unindexed",
       ingestingInProgress: " (ingestion in progress...)",
       addNewToCorpus: "Add the {n} new references to the corpus",
-      addNewToCorpusHint: "Adds these references only, to the library and to this scenario; they are scored next. No search is started.",
+      addNewToCorpusHint: "Adds these references only, to the library and to this scenario, as additions by hand: a later search keeps them, like a file you add. They are scored next. No search is started.",
       addingToCorpus: "Adding...",
       ingestedReport: "{added} added, {already} already in the corpus, {failed} failed.",
       corpusTooltip:

@@ -3381,60 +3381,141 @@ def _url_source_fits_whole(name: str, rendered: str) -> bool:
     return cap_ops is None or _count_operators(rendered) <= cap_ops
 
 
-#: The live panel's five sources and the query each one receives, built with the SAME
-#: helpers as the populate (audit A2-04): the panel searched a different question than
+# ─── The query of a source, built once ───────────────────────────────────────
+#: PubMed, Europe PMC and OpenAlex each receive a query that one function builds: the
+#: populate sends what it returns, and the plan, the live panel and the PRISMA card read
+#: the same function (audit A2-04, A2-13). Each used to derive its own copy, and the
+#: copies drifted: the panel gave PubMed the raw boolean where the search gives it the
+#: portable one, and the plan showed OpenAlex an operator-capped reduction that the search
+#: never sends. `tests/test_the_live_panel_says_what_it_did.py` runs the populate and pins
+#: what it sends against the plan and the panel.
+def pubmed_source_query(boolean: str, pubmed: str | None = None) -> str:
+    """The query PubMed receives, before its year bounds and its preprint exclusion
+    (`pubmed_source_term`): the strategy's PubMed variant (else the boolean), OR the
+    portable boolean (field tags stripped) when that is a real boolean the variant does not
+    already contain. The search's recall fix: a MeSH variant alone found 35 records where
+    the same boolean pasted on PubMed's site found 306. Whatever the length: eutils takes a
+    long query in a POST body. PURE."""
+    pm = pubmed or boolean or ""
+    portable = " ".join(_strip_field_tags(boolean or "").split())
+    if portable and _looks_boolean(portable) and pm and portable not in pm:
+        return f"({pm}) OR ({portable})"
+    return pm
+
+
+def pubmed_source_term(base: str, lo: int | None = None, hi: int | None = None,
+                       no_preprints: bool = False) -> str:
+    """The term of one PubMed esearch: `base` (`pubmed_source_query`) within the years
+    [lo, hi] (None opens that side), preprints excluded last when the filters say so. The
+    whole range and every year slice of the split are written by this one function. PURE."""
+    from .sources import pubmed_years_term  # lazy: sources is loaded after this module
+    term = pubmed_years_term(base, lo, hi)
+    return f"({term}) NOT preprint[pt]" if no_preprints else term
+
+
+def europepmc_source_query(boolean: str, no_preprints: bool = False) -> str:
+    """The query Europe PMC receives: the boolean without PubMed's field tags, which it
+    matches as text (`epmc_query`), and without its preprint collection when the filters
+    exclude preprints. PURE."""
+    from .sources import epmc_query  # lazy: sources is loaded after this module
+    q = epmc_query(boolean)
+    return f"({q}) NOT SRC:PPR" if no_preprints else q
+
+
+def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
+    """What the search sends OpenAlex, and through which parameter.
+
+    `how` and `sent` (the strings, in order), `param` (`title_and_abstract`: the
+    `title_and_abstract.search` filter, which takes the boolean; `search`: the default
+    search, title, abstract and full text) and `native` (its records answer the whole
+    boolean, so they need no local re-match):
+
+    - `whole`: the clean boolean, when it fits the URL and the operator cap; and also when
+      it fits the URL only and cannot be split within OpenAlex's caps: the search sends it
+      whole and halves it when OpenAlex refuses it (`_bisect_boolean`);
+    - `parts`: the boolean split under the URL limit AND the operator cap
+      (`_url_source_parts`); their union is the boolean;
+    - `reduced`: over the URL limit and unsplittable, the reduced form under the URL limit
+      (`_shorten_boolean`, no operator cap: a refused query is halved too), through
+      `search`, its records re-matched locally;
+    - `keywords`: no boolean, the keyword bag through `search`.
+
+    `plain` is the keyword bag of the caller (the populate's falls back on the typed query).
+    PURE."""
+    portable = " ".join(_strip_field_tags(boolean or "").split())
+    if plain is None:
+        plain = _plain_keywords(boolean or "") or (boolean or "").strip()
+    if not (portable and _looks_boolean(portable)):
+        return {"how": "keywords", "sent": [plain], "param": "search", "native": False}
+    clean = _clean_boolean(portable)
+    limits = _url_source_limits("openalex")
+    if clean and limits["measure"](clean) <= limits["cap"]:
+        parts = [] if _url_source_fits_whole("openalex", clean) else _url_source_parts("openalex", portable)
+        if parts:
+            return {"how": "parts", "sent": parts, "param": "title_and_abstract", "native": True}
+        return {"how": "whole", "sent": [clean], "param": "title_and_abstract", "native": True}
+    parts = _url_source_parts("openalex", portable) if clean else []
+    if parts:
+        return {"how": "parts", "sent": parts, "param": "title_and_abstract", "native": True}
+    short = _shorten_boolean(portable, limits["cap"], render=limits["render"], measure=limits["measure"])
+    return {"how": "reduced" if short else "keywords", "sent": [short or plain], "param": "search",
+            "native": False}
+
+
+#: The live panel's five sources and the query each one receives, built by the SAME
+#: functions as the populate's (audit A2-04): the panel searched a different question than
 #: the search it previews (OpenAlex got eight keywords where the search sends the clean
 #: boolean; no year bounds nor preprint exclusion for PubMed; preprints searched although
 #: the filters excluded them).
 def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict | None = None) -> dict[str, dict]:
-    """For each live source: the query it receives (`query`), how it was derived (`how`:
-    `whole`, `reduced`, `keywords`, `skipped`), and `note`. PURE: no network, no database.
+    """For each live source: the query it receives (`query`), how the search derives that
+    source's query (`how`: `whole`, `parts`, `reduced`, `keywords`, `skipped`), and `note`.
+    PURE: no network, no database.
 
-    PubMed takes the union of the strategy's PubMed variant and the portable boolean (the
-    populate's recall fix), within the scenario's year bounds and without preprints when
-    the filters say so. OpenAlex takes the clean boolean when it fits its URL and operator
-    caps, else its reduced form (a preview runs one query per source, never a split).
-    Europe PMC takes the boolean without field tags, preprints excluded when asked.
-    Crossref reads free text only: the keyword bag. The preprint facet is not searched at
-    all when the filters exclude preprints."""
-    from .sources import epmc_query, pubmed_year_bounds, pubmed_years_term  # lazy: sources is loaded after this module
+    PubMed, Europe PMC and OpenAlex read the functions the populate sends with
+    (`pubmed_source_query` and `pubmed_source_term`, `europepmc_source_query`,
+    `openalex_source_query`), within the scenario's year bounds and without preprints when
+    the filters say so. A preview runs ONE query per source: when the search sends OpenAlex
+    several (`parts`), or one over its operator cap that it halves on a refusal, the
+    preview sends the reduced form under that cap through the same parameter, and `note`
+    says so. Crossref reads free text only: the keyword bag. The preprint facet is not
+    searched at all when the filters exclude preprints."""
+    from .sources import pubmed_year_bounds  # lazy: sources is loaded after this module
     boolean = (boolean or "").strip()
     pubmed = (pubmed or "").strip() or boolean
     portable = " ".join(_strip_field_tags(boolean).split())
-    real = bool(portable) and _looks_boolean(portable)
-    clean = _clean_boolean(portable) if real else ""
     plain = _plain_keywords(boolean) or boolean
     no_preprints = excludes_preprints(filters)
     lo, hi = pubmed_year_bounds(filters)
     out: dict[str, dict] = {}
-    # PubMed: the union of the two variants (recall), then the year bounds and the
-    # preprint exclusion on the whole, as `_pubmed_term` does for every slice.
-    pm = f"({pubmed}) OR ({boolean})" if (pubmed and boolean and pubmed != boolean) else (boolean or pubmed)
-    pm = pubmed_years_term(pm, lo, hi)
-    if no_preprints:
-        pm = f"({pm}) NOT preprint[pt]"
+    # PubMed: the populate's union, its year bounds and its preprint exclusion.
+    pm = pubmed_source_term(pubmed_source_query(boolean, pubmed), lo, hi, no_preprints)
     out["PubMed"] = {"query": pm, "how": "whole", "years": [lo, hi], "preprints_excluded": no_preprints}
-    # OpenAlex: the clean boolean whole when it fits, else the reduced form under the same caps.
-    if real and clean and _url_source_fits_whole("openalex", clean):
-        out["OpenAlex"] = {"query": clean, "how": "whole"}
-    elif real and clean:
-        limits = _url_source_limits("openalex")
-        short = _shorten_boolean(portable, limits["cap"], max_operators=limits["max_operators"],
-                                 measure=limits["measure"])
-        out["OpenAlex"] = ({"query": short, "how": "reduced",
-                            "note": "the whole boolean exceeds the URL or operator limit; the search sends it in parts"}
-                           if short else {"query": plain, "how": "keywords"})
+    # OpenAlex: what the search sends when that is one query OpenAlex accepts.
+    oa = openalex_source_query(boolean, plain=plain)
+    one = oa["sent"][0] if len(oa["sent"]) == 1 else ""
+    if one and (oa["how"] == "keywords" or _count_operators(one) <= OPENALEX_MAX_OPERATORS):
+        out["OpenAlex"] = {"query": one, "how": oa["how"], "param": oa["param"]}
     else:
-        out["OpenAlex"] = {"query": plain, "how": "keywords"}
+        limits = _url_source_limits("openalex")
+        short = _shorten_boolean(portable, limits["cap"], render=limits["render"], measure=limits["measure"],
+                                 max_operators=limits["max_operators"])
+        what = (f"the whole boolean in {len(oa['sent'])} parts" if oa["how"] == "parts"
+                else f"one query of {_count_operators(one)} operators, halved when OpenAlex refuses it")
+        out["OpenAlex"] = {"query": short or plain, "how": oa["how"],
+                           "param": oa["param"] if short else "search",
+                           "note": (f"the search sends {what}; a preview runs one query, so it sends "
+                                    + ("this reduced form, under OpenAlex's operator cap" if short
+                                       else "the keywords"))}
     out["Crossref"] = {"query": plain, "how": "keywords", "note": "this API reads free text, never a boolean"}
-    epmc = epmc_query(boolean) if boolean else plain
-    if no_preprints:
-        epmc = f"({epmc}) NOT SRC:PPR"
-    out["EuropePMC"] = {"query": epmc, "how": "whole", "preprints_excluded": no_preprints}
+    out["EuropePMC"] = {"query": europepmc_source_query(boolean, no_preprints) if boolean else plain,
+                        "how": "whole", "preprints_excluded": no_preprints}
     if no_preprints:
         out["Preprints"] = {"query": "", "how": "skipped", "note": "the filters exclude preprints"}
     else:
-        out["Preprints"] = {"query": f"({epmc_query(boolean) if boolean else plain}) AND (SRC:PPR)", "how": "whole"}
+        # The facet of the search: Europe PMC's query, restricted to its preprint collection.
+        out["Preprints"] = {"query": f"({europepmc_source_query(boolean) if boolean else plain}) AND (SRC:PPR)",
+                            "how": "whole"}
     return out
 
 
@@ -3455,7 +3536,7 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
     its field tags (eutils reads them; every other API matches them as text).
 
     PURE: no network, no database, no model."""
-    from .sources import EPMC_POST_ABOVE_ENCODED, epmc_query
+    from .sources import EPMC_POST_ABOVE_ENCODED  # lazy: sources is loaded after this module
     out: list[dict] = []
     portable = " ".join(_strip_field_tags(boolean or "").split())
     real = bool(portable) and _looks_boolean(portable)
@@ -3473,13 +3554,14 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
             row.update(how="keywords", note="this API reads free text, never a boolean",
                        sent=[plain])
         elif carriage == "body":
-            # PubMed is the one source that keeps the field tags, and it takes the
-            # strategy's own PubMed variant when there is one. Its year bounds and the
-            # preprint exclusion are appended per slice at search time.
-            sent = (pubmed or boolean or "").strip() if name == "pubmed" else (clean or portable)
+            # PubMed is the one source that keeps the field tags: it takes the strategy's
+            # own PubMed variant when there is one, OR-ed with the portable boolean, as the
+            # search sends it (`pubmed_source_query`). Its year bounds and the preprint
+            # exclusion are appended per slice at search time (`pubmed_source_term`).
+            sent = pubmed_source_query(boolean, pubmed) if name == "pubmed" else (clean or portable)
             row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
         elif carriage == "body_above":
-            sent = epmc_query(boolean)
+            sent = europepmc_source_query(boolean)
             enc = _url_encoded_len(sent)
             row.update(how="body" if enc > EPMC_POST_ABOVE_ENCODED else "whole",
                        encoded=enc, limit_value=EPMC_POST_ABOVE_ENCODED, sent=[sent])
@@ -3500,6 +3582,20 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
                                                    else "reduced")),
                        operators=n, limit_value=cap, parts=len(parts) or None,
                        sent=parts or [short or plain])
+        elif name == "openalex":
+            # What the search sends, read off the function it sends with
+            # (`openalex_source_query`): whole, split under the URL and operator caps, or,
+            # when no split fits those caps, whole within the URL (halved on a refusal) or
+            # reduced under the URL limit alone. The plan used to show an operator-capped
+            # reduction there, which the search never sends (audit A2-13).
+            oa = openalex_source_query(boolean, plain=plain)
+            row.update(how=oa["how"], encoded=_url_encoded_len(clean) if clean else None,
+                       operators=_count_operators(clean) if clean else None,
+                       limit_value=URL_QUERY_MAX_ENCODED,
+                       parts=len(oa["sent"]) if oa["how"] == "parts" else None,
+                       param=oa["param"], sent=list(oa["sent"]))
+            if oa["how"] == "keywords":
+                row["note"] = "no form of the boolean fits this API's URL limit"
         else:                                   # url
             render, measure, cap = _url_source_render(name)
             if name in ("semantic_scholar", "arxiv"):
