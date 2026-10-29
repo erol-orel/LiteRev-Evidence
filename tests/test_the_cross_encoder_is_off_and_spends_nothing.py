@@ -201,7 +201,8 @@ def rescoring(monkeypatch):
     monkeypatch.setattr(R, "forget_score_passes", lambda sid: calls.append("forget"))
     monkeypatch.setattr(R, "note_full_score_pass", lambda sid, q, kind: calls.append(("note", kind)))
     monkeypatch.setattr(R, "_run_semantic_rerank_inline",
-                        lambda sid, q, report=None, missing_only=False: calls.append(("cosine", missing_only)) or 3)
+                        lambda sid, q, report=None, missing_only=False, progress=None:
+                        calls.append(("cosine", missing_only)) or 3)
     monkeypatch.setattr(R, "_run_cross_encoder_rerank",
                         lambda *a, **k: calls.append("cross-encoder") or {"scored": 0, "candidates": 0})
     monkeypatch.setattr(R, "_maps_follow_rerank", lambda sid, ce: None)
@@ -260,8 +261,10 @@ def test_a_search_says_its_rerank_was_skipped_when_the_switch_is_off(monkeypatch
     assert P._cross_encoder_available() is False
     src = inspect.getsource(P._run_user_scenario_populate)
     assert "_cohere_enabled = _cross_encoder_available()" in src
-    assert '_job["rerank_status"] = _rerank_status_after(_ce)' in src
-    assert '_job["rerank_status"] = "done"' not in src
+    # Le reclassement d'après-recherche vit dans `_post_search_background`.
+    bg = inspect.getsource(P._post_search_background)
+    assert '_job["rerank_status"] = _rerank_status_after(_ce)' in bg
+    assert '_job["rerank_status"] = "done"' not in src and '_job["rerank_status"] = "done"' not in bg
 
 
 def test_the_question_change_warning_names_the_cross_encoder_only_when_it_is_on():

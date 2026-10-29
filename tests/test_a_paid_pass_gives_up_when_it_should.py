@@ -78,6 +78,7 @@ def _raising(exc):
 def _cooldown_off(monkeypatch):
     monkeypatch.setattr(C, "_OPENAI_QUOTA_COOLDOWN_UNTIL", [0.0])
     monkeypatch.setattr(C, "_OPENAI_COOLDOWN_REASON", [(0.0, None)])
+    monkeypatch.setattr(C, "_OPENAI_ROLE_PAUSE", {})
 
 
 # ── A5-01: a configuration failure is uncharged, and stops the job at once ───
@@ -134,6 +135,56 @@ def test_only_a_refusal_every_next_call_would_meet_pauses_the_process(monkeypatc
     C._pause_after_llm_error(_Http(429, "insufficient_quota: You exceeded your current quota"))
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] > time.time() + C.OPENAI_SHORT_COOLDOWN_S
     assert C._openai_pause_reason() == "the quota circuit breaker is open"
+    assert C._openai_pause_reason("embedding") == "the quota circuit breaker is open", "a quota is every model's"
+    # A 403 or a 404 may concern one model only: it pauses the calls of that role, not the process.
+    for refusal in (_Http(404, "Error code: 404 - The model `gpt-x` does not exist"), _Http(403),
+                    NotFoundError("The model `gpt-x` does not exist or you do not have access to it.")):
+        _cooldown_off(monkeypatch)
+        C._pause_after_llm_error(refusal)
+        assert not C._openai_in_cooldown(), refusal
+        assert "configuration" in C._openai_pause_reason("bulk") and C._openai_pause_reason("embedding") is None
+    assert llm_usage.is_key_llm_error(_Http(401)) and llm_usage.is_key_llm_error(AuthenticationError("bad key"))
+    assert not any(llm_usage.is_key_llm_error(e) for e in (_Http(403), _Http(404), NotFoundError("x")))
+
+
+def test_an_embedding_model_refused_does_not_stop_the_chat_passes(monkeypatch):
+    """A mistyped EMBEDDING_MODEL, or a project without access to it, met at every cycle of the
+    background worker, held the pause of the whole process two thirds of the time; every PICO,
+    metadata, findings, extraction or concept pass whose watch read it stopped for good, on a
+    refusal that was not its own model's (review of WP-07)."""
+    for refusal in (_Http(404, "Error code: 404 - The model `text-embedding-9` does not exist"),
+                    NotFoundError("The model `text-embedding-9` does not exist"),
+                    _Http(403, "Error code: 403 - Project does not have access to model text-embedding-9")):
+        _cooldown_off(monkeypatch)
+        C._pause_after_llm_error(refusal, role="embedding")
+        pico_watch = llm_usage.ProviderWatch(cooldown=C._openai_pause_reason)
+        assert not pico_watch.stopped() and pico_watch.reason is None, refusal
+        embed_watch = llm_usage.ProviderWatch(cooldown=lambda: C._openai_pause_reason("embedding"))
+        assert embed_watch.stopped() and "configuration" in embed_watch.reason, refusal
+        assert not C._openai_in_cooldown()
+    # The reverse: a chat model refused leaves the embedding running.
+    _cooldown_off(monkeypatch)
+    C._pause_after_llm_error(NotFoundError("The model `gpt-x` does not exist"), role="bulk")
+    assert C._openai_pause_reason("embedding") is None and C._openai_pause_reason()
+    # A refused key or a blocked call is every model's: met by the embedding, it stops the PICO.
+    for refusal in (AuthenticationError("Incorrect API key provided"), _Http(401),
+                    llm_usage.LLMCallBlocked("OpenAI calls are disabled (OPENAI_ENABLED=0)")):
+        _cooldown_off(monkeypatch)
+        C._pause_after_llm_error(refusal, role="embedding")
+        assert llm_usage.ProviderWatch(cooldown=C._openai_pause_reason).stopped(), refusal
+    # A role's short pause never shortens a longer one.
+    _cooldown_off(monkeypatch)
+    C._pause_openai_role("embedding", 300, "a longer pause")
+    C._pause_after_llm_error(_Http(404), role="embedding")
+    assert C._openai_pause_reason("embedding") == "a longer pause"
+    # Each embedding writer pauses the embedding role, and the worker reads each role's pause.
+    worker = inspect.getsource(SB.startup_event)
+    assert 'if _chunks and _openai_pause_reason("embedding") is None:' in worker
+    assert '_openai_pause_reason("bulk") is None' in worker and "_openai_in_cooldown()" not in worker
+    from api import corpus as CO
+    for src in (worker, inspect.getsource(CO.embed_pending_chunks), inspect.getsource(P._embed_scenario_chunks)):
+        assert 'stop.cause, role="embedding")' in src
+    assert '_openai_pause_reason("embedding")' in inspect.getsource(CO.embed_pending_chunks)
 
 
 def test_a_watch_stopped_by_the_pause_says_which_pause(monkeypatch):
@@ -152,7 +203,8 @@ def test_a_watch_stopped_by_the_pause_says_which_pause(monkeypatch):
         assert "cooldown=_openai_in_cooldown" not in src and "cooldown=_openai_pause_reason" in src, mod
         assert "_pause_after_llm_error(e)" in src, mod
     pipeline = inspect.getsource(P._run_user_scenario_full_pipeline)
-    assert pipeline.count("cooldown=_openai_pause_reason") == 3, "embed, PICO and metadata steps"
+    assert pipeline.count("cooldown=_openai_pause_reason") == 2, "PICO and metadata steps"
+    assert 'cooldown=lambda: _openai_pause_reason("embedding")' in pipeline, "the embed step reads its own"
 
 
 # ── The database fixture: one relevant scenario, four articles ───────────────
@@ -435,7 +487,7 @@ def test_the_pico_rule_is_written_once_and_the_panel_counts_what_the_batch_takes
     assert "pico_json IS NULL OR (ld.pico_json->>'pico_confidence')" not in pipeline
     worker = inspect.getsource(SB.startup_event)
     assert "pico_one(" in worker and "claim_pico_rows(" in worker and "release_pico_rows(" in worker
-    assert "_openai_in_cooldown()" in inspect.getsource(E.pico_one), "the pause is read before every call"
+    assert '_openai_pause_reason("bulk")' in inspect.getsource(E.pico_one), "the pause is read before every call"
     assert "run_pico_rows(" in batch and "ProviderWatch(" in batch
     # The worker's selection is the same rule (A1-08): it had its own, which re-read a PICO
     # once the full text arrived but never a weak one, while the batch did the reverse.
@@ -546,20 +598,45 @@ def test_pico_one_charges_no_outage_and_pauses_shortly_on_a_refused_key(seeded, 
     assert _col(seeded, "literature_document", "pico_attempts", 9801) == 2
 
 
+def test_a_pico_pass_runs_through_a_refused_embedding_model_and_pauses_on_its_own(seeded, monkeypatch):
+    _cooldown_off(monkeypatch)
+    row = {"id": 9801, "title": "t", "abstract": ABSTRACT, "has_fulltext": False}
+    # The embedding model does not exist: the PICO model answers, and the pass goes on.
+    C._pause_after_llm_error(NotFoundError("The model `text-embedding-9` does not exist"), role="embedding")
+    calls: list = []
+    monkeypatch.setattr(E, "extract_pico",
+                        lambda *a, **k: calls.append(1) or ({"P": "poultry workers", "pico_confidence": 0.9}, "abstract"))
+    watch = llm_usage.ProviderWatch(cooldown=C._openai_pause_reason)
+    assert E.pico_one(row, client=None, label="test", watch=watch) == "done" and calls == [1]
+    assert watch.reason is None
+    # Its own model refused (a 404): a short pause of the PICO's role, the next article skipped.
+    _cooldown_off(monkeypatch)
+
+    def refused(*a, **k):
+        raise NotFoundError("The model `gpt-x` does not exist")
+    monkeypatch.setattr(E, "extract_pico", refused)
+    assert E.pico_one(row, client=None, label="test") == "transient"
+    assert not C._openai_in_cooldown() and "configuration" in C._openai_pause_reason("bulk")
+    monkeypatch.setattr(E, "extract_pico", lambda *a, **k: calls.append(2))
+    assert E.pico_one(dict(row, id=9802), client=None, label="test") == "skipped" and calls == [1]
+    assert _col(seeded, "literature_document", "pico_attempts", 9801) == 1, "only the answer above charged"
+
+
 # ── A1-14: the embed step reuses the resilient writer, by page, with attempts ─
 
 def test_the_embed_step_reuses_the_resilient_writer_and_charges_attempts():
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     step = src[src.index("Étape 3 : Embeddings"):src.index("Étape 4")]
-    assert "_embed_chunks_resilient" in step
-    assert "embeddings.create(" not in step, "no second embedding loop in the pipeline"
-    assert "embedding_attempts, 0) < 3" in step and "SET embedding_attempts" in step
-    assert "LIMIT :n" in step, "the chunks are read by page, never all at once"
-    # A watch reads the shared pause before every page, and the client has a timeout.
-    assert "cooldown=_openai_pause_reason" in step and ".preflight(" in step
-    assert "while not _emb_watch.stopped()" in step and "stopped=_emb_watch.reason" in step
+    loop = inspect.getsource(P._embed_scenario_chunks)
+    assert "_embed_scenario_chunks(" in step and "_embed_chunks_resilient" in loop
+    assert "embeddings.create(" not in step + loop, "no second embedding loop in the pipeline"
+    assert "embedding_attempts, 0) < 3" in P._EMB_TODO_SQL and "SET embedding_attempts" in loop
+    assert "LIMIT :n" in loop, "the chunks are read by page, never all at once"
+    # A watch reads the embedding's pause before every page, and the client has a timeout.
+    assert 'cooldown=lambda: _openai_pause_reason("embedding")' in step and ".preflight(" in step
+    assert "while not watch.stopped()" in loop and "stopped=_emb_watch.reason" in step
     assert "timeout=90.0" in step
-    assert "except EmbeddingStopped" in step and "_pause_after_llm_error(_stop.cause)" in step
+    assert "except EmbeddingStopped" in loop and '_pause_after_llm_error(stop.cause, role="embedding")' in loop
 
 
 # ── A1-14 (review): a refusal that is not the chunks' is never charged to them ──
@@ -640,7 +717,98 @@ def test_the_admin_route_charges_no_chunk_for_a_refused_key(seeded, monkeypatch)
     assert "configuration" in C._openai_pause_reason(), "the refused key pauses the other passes shortly"
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] <= time.time() + C.OPENAI_SHORT_COOLDOWN_S + 5
     worker = inspect.getsource(SB.startup_event)
-    assert "except EmbeddingStopped as _stop:" in worker and "_pause_after_llm_error(_stop.cause)" in worker
+    assert "except EmbeddingStopped as _stop:" in worker
+    assert '_pause_after_llm_error(_stop.cause, role="embedding")' in worker
+
+
+# ── A1-14 (review): an outage met mid-page does not skip the rest of the page ──
+
+def _seed_chunks(conn, n: int) -> list:
+    """`n` title_abstract chunks spread over the scenario's four articles; their ids, in order."""
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
+        cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
+                    "SELECT %s + (g %% 4), g, 'Chunk ' || g || ': ' || repeat('avian influenza ', 4), "
+                    "'title_abstract' FROM generate_series(1, %s) g", (IDS[0], n))
+        cur.execute("SELECT id FROM document_chunk WHERE document_id = ANY(%s) ORDER BY id", (list(IDS),))
+        return [r[0] for r in cur.fetchall()]
+
+
+def _attempts(conn, ids) -> dict:
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, COALESCE(embedding_attempts, 0) FROM document_chunk WHERE id = ANY(%s)",
+                    (list(ids),))
+        return dict(cur.fetchall())
+
+
+def test_one_outage_mid_page_resumes_the_page_and_charges_nothing(seeded, monkeypatch):
+    """One 503 that outlived the SDK's retries skipped the rest of its 500-chunk page for the
+    run: those articles got no vector, so no similarity score, and fell out of the relevant
+    subset that every extraction of the pipeline reads (review of WP-07)."""
+    from api import documents as D
+    _cooldown_off(monkeypatch)
+    ids = _seed_chunks(seeded, 250)
+    poisoned, outage = ids[49], [1]
+
+    def fail(batch):
+        if poisoned in batch:
+            return _Http(400, "Error code: 400 - invalid input")       # the chunk's own refusal
+        if batch[0] == ids[100] and outage[0]:
+            outage[0] -= 1
+            return _Http(503, "Error code: 503 - upstream unavailable")  # once, then it answers
+        return None
+    fake = _EmbedCalls(fail)
+    monkeypatch.setattr(D, "_embed_one_call", fake)
+    watch = llm_usage.ProviderWatch(cooldown=lambda: C._openai_pause_reason("embedding"))
+    out = P._embed_scenario_chunks(SID, object(), watch)
+    assert out == {"chunks_total": 250, "docs_total": 4, "chunks_done": 249, "docs_done": 4, "errors": 1}
+    assert watch.reason is None and not C._openai_in_cooldown()
+    # The first batch, isolated chunk by chunk around the poisoned one; the second, refused once
+    # by the outage and asked again; the third. The poisoned chunk is never asked a third time.
+    assert fake.calls[0] == ids[:100] and fake.calls[1:101] == [[i] for i in ids[:100]]
+    assert fake.calls[101:] == [ids[100:200], ids[100:200], ids[200:]]
+    assert _attempts(seeded, ids) == {i: int(i == poisoned) for i in ids}, "only the poisoned chunk charged"
+
+
+def test_an_outage_at_the_start_of_a_page_asks_the_page_again(seeded, monkeypatch):
+    from api import documents as D
+    _cooldown_off(monkeypatch)
+    ids = _seed_chunks(seeded, 120)
+    outage = [1]
+
+    def fail(batch):
+        if outage[0]:
+            outage[0] -= 1
+            return APITimeoutError("Request timed out")
+        return None
+    fake = _EmbedCalls(fail)
+    monkeypatch.setattr(D, "_embed_one_call", fake)
+    watch = llm_usage.ProviderWatch(cooldown=lambda: C._openai_pause_reason("embedding"))
+    out = P._embed_scenario_chunks(SID, object(), watch)
+    assert out["chunks_done"] == 120 and out["errors"] == 0 and watch.reason is None
+    assert fake.calls == [ids[:100], ids[:100], ids[100:]]
+    assert set(_attempts(seeded, ids).values()) == {0}
+
+
+def test_a_lasting_outage_stops_the_step_after_the_streak_and_charges_nothing(seeded, monkeypatch):
+    from api import documents as D
+    _cooldown_off(monkeypatch)
+    ids = _seed_chunks(seeded, 120)
+    fake = _EmbedCalls(lambda batch: _Http(503))
+    monkeypatch.setattr(D, "_embed_one_call", fake)
+    watch = llm_usage.ProviderWatch(cooldown=lambda: C._openai_pause_reason("embedding"))
+    out = P._embed_scenario_chunks(SID, object(), watch)
+    assert fake.calls == [ids[:100]] * llm_usage.TRANSIENT_STREAK_LIMIT
+    assert out["chunks_done"] == 0 and out["errors"] == 0 and "failures in a row" in watch.reason
+    assert set(_attempts(seeded, ids).values()) == {0}
+    # A refused embedding model stops it at the first call, and pauses the embedding alone.
+    _cooldown_off(monkeypatch)
+    fake = _EmbedCalls(lambda batch: NotFoundError("The model `text-embedding-9` does not exist"))
+    monkeypatch.setattr(D, "_embed_one_call", fake)
+    watch = llm_usage.ProviderWatch(cooldown=lambda: C._openai_pause_reason("embedding"))
+    P._embed_scenario_chunks(SID, object(), watch)
+    assert len(fake.calls) == 1 and "configuration" in watch.reason
+    assert C._openai_pause_reason("embedding") and C._openai_pause_reason("bulk") is None
 
 
 # ── A1-07 (review): a stopped metadata step stops, and the global batch takes the panel's rule ──

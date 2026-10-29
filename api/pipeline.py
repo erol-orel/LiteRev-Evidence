@@ -1087,7 +1087,8 @@ def _save_source_cache(fetcher: str, query_hash: str, query: str, links: list,
                    "t": json.dumps(dict(totals or {})), "m": json.dumps(dict(meta or {}))})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"_save_source_cache {fetcher}: {_e}")
-from .scenarios import _scenario_counts, _user_scenario_pipeline_jobs, _user_scenario_populate_jobs
+from .scenarios import (_pipeline_job_active, _pipeline_jobs_lock, _pipelines_awaiting_extraction,
+                        _scenario_counts, _user_scenario_pipeline_jobs, _user_scenario_populate_jobs)
 
 def _run_user_scenario_populate(
     scenario_id: str,
@@ -3361,10 +3362,20 @@ def _run_user_scenario_populate(
         _n_scored = 0
         _scoring_failed = False
         _auto_ok = [False]           # corpus scoré → le pipeline complet peut enchaîner
+        _cos_rep: dict = {}
         try:
             _backfill_title_abstract_chunks(scenario_id)  # docs liés sans chunk résumé
-            _n_scored = _run_semantic_rerank_inline(scenario_id, query)
+            # Chaque lot du passage donne signe de vie à la recherche (et au pipeline qui
+            # l'héberge) : un long passage se lisait mort au bout du délai (audit A3-05).
+            _n_scored = _run_semantic_rerank_inline(
+                scenario_id, query, report=_cos_rep,
+                progress=lambda p: _populate_heartbeat(scenario_id, _pipeline_callback, p))
             logger.info(f"Post-populate scoring {scenario_id}: {_n_scored} articles scorés (cosinus, aucune suppression).")
+            # Un passage COMPLET qui est allé au bout est enregistré : le pipeline qui suit
+            # ne comble alors que les manques au lieu de rebalayer le corpus (audit A3-07).
+            if not _cos_rep.get("partial") and not _cos_rep.get("error"):
+                from .relevance import note_full_score_pass
+                note_full_score_pass(scenario_id, query, "semantic")
         except Exception as _e_rr:
             _scoring_failed = True
             logger.warning(f"scoring post-populate {scenario_id}: {_e_rr}")
@@ -3488,57 +3499,17 @@ def _run_user_scenario_populate(
         # « rerank », est un cosinus qui n'écrit jamais rerank_score : l'utilisateur
         # voyait donc une étape de rerank réussir sans qu'un seul score soit produit.
         if True:
-            def _post_done_bg(_sid, _query):
-                _ce = None
-                try:
-                    # Après une recherche, la question n'a pas changé : seuls les articles
-                    # que la recherche vient d'ajouter n'ont pas de note. Les renvoyer tous
-                    # à Cohere coûtait un corpus entier d'appels payants par recherche.
-                    from .relevance import needs_full_score_pass, note_full_score_pass
-                    _full = needs_full_score_pass(_sid, _query, "rerank")
-                    _ce = _run_cross_encoder_rerank(_sid, _query, only_missing=not _full)
-                    if _full and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
-                        note_full_score_pass(_sid, _query, "rerank")
-                    if _ce.get("scored"):
-                        logger.info(f"Post-populate cross-encoder {_sid}: {_ce['scored']}/"
-                                    f"{_ce['candidates']} notés, {_ce['batches_failed']} lots en échec"
-                                    f" ({'complet' if _full else 'manques seulement'}).")
-                except Exception as _ece:
-                    logger.warning(f"cross-encoder arrière-plan {_sid}: {_ece}")
-                    _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
-                finally:
-                    _job = _user_scenario_populate_jobs.get(_sid)
-                    if _job is not None:
-                        # « skipped » quand rien n'a pu être écrit (éteint, sans clé) : la
-                        # page de recherche lisait « done » pour un reclassement qui
-                        # n'avait rien écrit (audit A3-17).
-                        _job["rerank_status"] = _rerank_status_after(_ce)
-                try:
-                    # clustering → cache DB, résumés dans la langue de l'interface qui a
-                    # lancé la recherche (sinon la première ouverture attendait le LLM)
-                    _run_clustering_background(_sid, True, lang)
-                except Exception as _e1:
-                    logger.warning(f"Précalcul clustering {_sid}: {_e1}")
-                try:
-                    _precompute_user_kg(_sid)                # knowledge graph → cache DB
-                except Exception as _e2:
-                    logger.warning(f"Précalcul KG {_sid}: {_e2}")
-                # Enrichissement COMPLET automatique (embeddings, PICO, métadonnées, résumés,
-                # brief, variables et modèle, actions, carte des concepts) dès que le corpus
-                # est construit et scoré : un scénario est prêt sans qu'on ait à l'épingler.
-                # AUTO_PIPELINE_AFTER_SEARCH=0 pour s'en tenir à la recherche seule ;
-                # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
-                # enrichit soi-même le sous-ensemble pertinent, par exemple).
-                if _auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline:
-                    try:
-                        from .scenarios import _launch_full_pipeline
-                        _st = _launch_full_pipeline(_sid, lang=lang)
-                        logger.info(f"Auto full-pipeline après recherche {_sid}: {_st}")
-                    except Exception as _e3:
-                        logger.warning(f"Auto full-pipeline {_sid}: {_e3}")
+            # Enrichissement COMPLET automatique (embeddings, PICO, métadonnées, résumés,
+            # brief, variables et modèle, actions, carte des concepts) dès que le corpus
+            # est construit et scoré : un scénario est prêt sans qu'on ait à l'épingler.
+            # AUTO_PIPELINE_AFTER_SEARCH=0 pour s'en tenir à la recherche seule ;
+            # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
+            # enrichit soi-même le sous-ensemble pertinent, par exemple).
+            _follow = bool(_auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline)
             try:
                 import threading as _vth
-                _vth.Thread(target=_post_done_bg, args=(scenario_id, query), daemon=True).start()
+                _vth.Thread(target=_post_search_background, args=(scenario_id, query, lang, _follow),
+                            daemon=True).start()
             except Exception as _e_viz:
                 logger.warning(f"Tâches arrière-plan {scenario_id}: {_e_viz}")
 
@@ -3564,6 +3535,140 @@ def _run_user_scenario_populate(
         except Exception as _e2:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"populate_status=error {scenario_id}: {_e2}")
         return 0
+
+
+def _populate_heartbeat(scenario_id: str, pipeline_callback, progress: dict | None = None) -> None:
+    """Le signe de vie d'une recherche pendant son passage de scoring : l'entrée du job
+    (lue par le garde « already_running ») et, sous un pipeline, l'étape d'ingestion."""
+    import time as _t
+    job = _user_scenario_populate_jobs.get(scenario_id)
+    if job is not None:
+        job["heartbeat"] = _t.time()
+        if progress:
+            job["scoring"] = dict(progress)
+    if pipeline_callback is not None:
+        try:
+            pipeline_callback("scoring", dict(progress or {}))
+        except Exception as _e:                              # noqa: BLE001 - un suivi ne casse rien
+            logger.warning(f"populate heartbeat {scenario_id}: {_e}")
+
+
+#: Les cartes qu'une recherche finie calcule elle-même, sauf si un pipeline les calcule après.
+POST_SEARCH_MAPS = ("clustering", "knowledge_graph")
+
+
+def post_search_plan(left_to_pipeline=frozenset()) -> dict[str, bool]:
+    """Ce qu'une recherche finie calcule elle-même en arrière-plan. Le cross-encoder,
+    toujours. Le clustering, ses résumés payants et le graphe de connaissances SEULEMENT
+    quand aucun pipeline ne les calculera sur ce corpus (`left_to_pipeline`, cf.
+    `_maps_left_to_pipeline`) : le pipeline complet les recalcule, avec d'autres
+    paramètres, si bien que chaque recherche les payait deux fois (audit A1-05). Pure."""
+    return {"cross_encoder": True,
+            "clustering": "clustering" not in left_to_pipeline,
+            "knowledge_graph": "knowledge_graph" not in left_to_pipeline}
+
+
+def _maps_pending_in_pipeline(scenario_id: str) -> frozenset:
+    """Les cartes dont l'étape attend encore dans un pipeline VIVANT du scénario."""
+    job = _user_scenario_pipeline_jobs.get(scenario_id)
+    if not _pipeline_job_active(job):
+        return frozenset()
+    steps = job.get("steps") or {}
+    return frozenset(k for k in POST_SEARCH_MAPS if (steps.get(k) or {}).get("status") == "pending")
+
+
+def _maps_left_to_pipeline(scenario_id: str, launch_status: str | None,
+                           pending_at_corpus=frozenset()) -> frozenset:
+    """Les cartes qu'un pipeline calcule APRÈS l'écriture du corpus de cette recherche :
+    toutes quand la recherche vient d'en lancer un (`started`) ; sinon celles dont l'étape
+    attend encore dans un pipeline VIVANT, celui qui héberge la recherche ou celui qui
+    tournait déjà ; et celles dont l'étape attendait quand le corpus a été écrit
+    (`pending_at_corpus`, relevé au début de `_post_search_background`) et qu'un pipeline a
+    atteintes depuis : elles ont lu ce corpus.
+
+    Ce dernier cas manquait. La décision se lisait APRÈS le cross-encoder de la recherche ;
+    le pipeline hôte, dont le texte intégral, le PICO et les métadonnées sont sautés tant
+    que le seuil n'est pas choisi, pouvait finir son propre cross-encoder le premier et
+    entrer dans son clustering : la recherche le lisait « en cours », non « en attente »,
+    et refaisait le clustering, ses résumés payants et le graphe à côté de lui (revue de
+    WP-08, audit A1-05). Une carte dont l'étape attendait et attend toujours dans un
+    pipeline mort n'a rien lu : la recherche la calcule. Un pipeline déjà au-delà de son
+    clustering, un lancement qui a levé ou qui n'a rien lancé n'en calculeront aucune : la
+    recherche les calcule alors elle-même."""
+    if launch_status == "started":
+        return frozenset(POST_SEARCH_MAPS)
+    left = set(_maps_pending_in_pipeline(scenario_id))
+    job = _user_scenario_pipeline_jobs.get(scenario_id) or {}
+    steps = job.get("steps") or {}
+    left |= {k for k in pending_at_corpus
+             if (steps.get(k) or {}).get("status") not in (None, "pending")}
+    return frozenset(left)
+
+
+def _post_search_background(scenario_id: str, query: str, lang: str | None,
+                            follow_with_pipeline: bool) -> None:
+    """Après une recherche : le cross-encoder (réordonne le sous-ensemble pertinent), puis
+    le pipeline complet s'il suit, puis le clustering UMAP/HDBSCAN et le knowledge graph
+    (cache DB) qu'AUCUN pipeline ne calculera sur ce corpus.
+
+    Le lancement d'abord, la décision ensuite. Prise avant de savoir si le pipeline
+    partait, elle laissait les cartes à un pipeline qui ne partait pas : une recherche
+    lancée pendant un pipeline déjà au-delà de son clustering recevait `already_running`,
+    et les thèmes restaient ceux du corpus précédent (revue de WP-08).
+
+    Ce qui attendait dans un pipeline vivant se relève, lui, ICI, avant le cross-encoder :
+    le corpus de la recherche est écrit, donc toute étape encore en attente le lira, même
+    si elle démarre pendant ce cross-encoder (cf. `_maps_left_to_pipeline`)."""
+    _pending_at_corpus = _maps_pending_in_pipeline(scenario_id)
+    _ce = None
+    try:
+        # Après une recherche, la question n'a pas changé : seuls les articles que la
+        # recherche vient d'ajouter n'ont pas de note. Les renvoyer tous à Cohere coûtait
+        # un corpus entier d'appels payants par recherche.
+        from .relevance import (_run_cross_encoder_rerank, needs_full_score_pass,  # lazy: relevance is loaded after this module
+                                note_full_score_pass)
+        _full = needs_full_score_pass(scenario_id, query, "rerank")
+        _ce = _run_cross_encoder_rerank(scenario_id, query, only_missing=not _full)
+        if _full and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
+            note_full_score_pass(scenario_id, query, "rerank")
+        if _ce.get("scored"):
+            logger.info(f"Post-populate cross-encoder {scenario_id}: {_ce['scored']}/"
+                        f"{_ce['candidates']} notés, {_ce['batches_failed']} lots en échec"
+                        f" ({'complet' if _full else 'manques seulement'}).")
+    except Exception as _ece:
+        logger.warning(f"cross-encoder arrière-plan {scenario_id}: {_ece}")
+        _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
+    finally:
+        _job = _user_scenario_populate_jobs.get(scenario_id)
+        if _job is not None:
+            # « skipped » quand rien n'a pu être écrit (éteint, sans clé) : la page de
+            # recherche lisait « done » pour un reclassement qui n'avait rien écrit
+            # (audit A3-17).
+            _job["rerank_status"] = _rerank_status_after(_ce)
+    _st = None
+    if follow_with_pipeline:
+        try:
+            from .scenarios import _launch_full_pipeline
+            _st = _launch_full_pipeline(scenario_id, lang=lang)
+            logger.info(f"Auto full-pipeline après recherche {scenario_id}: {_st}")
+        except Exception as _e3:
+            logger.warning(f"Auto full-pipeline {scenario_id}: {_e3}")
+    _left = _maps_left_to_pipeline(scenario_id, _st, _pending_at_corpus)
+    plan = post_search_plan(_left)
+    if _left:
+        logger.info(f"Post-populate {scenario_id}: {', '.join(sorted(_left))} laissé(s) au pipeline complet.")
+    if plan["clustering"]:
+        try:
+            # clustering → cache DB, résumés dans la langue de l'interface qui a lancé la
+            # recherche (sinon la première ouverture attendait le LLM)
+            _run_clustering_background(scenario_id, True, lang)
+        except Exception as _e1:
+            logger.warning(f"Précalcul clustering {scenario_id}: {_e1}")
+    if plan["knowledge_graph"]:
+        try:
+            _precompute_user_kg(scenario_id)                 # knowledge graph → cache DB
+        except Exception as _e2:
+            logger.warning(f"Précalcul KG {scenario_id}: {_e2}")
 
 
 def _corpus_already_built(row) -> bool:
@@ -3637,9 +3742,38 @@ def _ingest_under_the_search_slot(scenario_id: str, query: str, filters: dict, m
                 job["heartbeat"] = _t.time()
 
 
+def _pipeline_read_mark(scenario_id: str):
+    """L'heure de la BASE, prise quand le passage commence à lire le sous-ensemble
+    pertinent, ou None si elle ne se lit pas. Un mouvement du corpus postérieur
+    (`corpus_moved_at`, écrite elle aussi par la base : une horloge de la base contre une
+    autre, jamais celle du serveur d'API) est un mouvement que le passage n'a pas lu : sa fin
+    n'écrit alors pas d'empreinte (`_sha_of_what_was_read`), et l'heure est gardée avec
+    l'empreinte (`pipeline_done_read_at`) pour que l'épinglage compare à elle un mouvement
+    validé après la fin. `pipeline_done_at`, elle, reste la fin du passage, la date qui dit
+    aussi qu'un scénario n'est plus neuf."""
+    try:
+        with engine.connect() as _c:
+            return _c.execute(text("SELECT NOW()")).scalar()
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: heure de lecture du corpus non prise: {_e}")
+        return None
+
+
+def _pipeline_run_sha_or_none(scenario_id: str, query: str | None, lang: str | None) -> str | None:
+    """`scenarios.pipeline_run_sha`, ou None quand elle ne se calcule pas. Jamais bloquant :
+    sans empreinte, l'épinglage relance, ce qui est le sens sûr."""
+    try:
+        from .scenarios import pipeline_run_sha              # lazy: scenarios is loaded after this module
+        return pipeline_run_sha(scenario_id, query, lang)
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: empreinte du passage non calculée: {_e}")
+        return None
+
+
 def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = None,
                           progress: int | None = None, article_count: int | None = None,
-                          budget_paused_at: float | None = None, extraction_left_running: bool = False) -> None:
+                          budget_paused_at: float | None = None, extraction_left_running: bool = False,
+                          done_sha: str | None = None, read_from=None) -> None:
     """L'état final d'un pipeline, EN BASE, sur chacune de ses sorties : corpus vide, fin
     normale, handler fatal. Deux sorties ne l'écrivaient pas et laissaient `running` :
     l'indicateur global listait le scénario pour toujours et chaque redémarrage le
@@ -3647,13 +3781,30 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
     (`pipeline_restarts`), dans une instruction à part : une base sans la colonne garde
     au moins l'état.
 
-    Un pipeline qui finit « done » est ALLÉ AU BOUT : `pipeline_done_at`, et le scénario
-    n'est plus neuf (un redémarrage ne relance que les scénarios neufs). Sauf si le plafond
-    quotidien de dépense a refusé ses étapes payantes (`budget_paused_at`, l'instant du
-    refus, en secondes) : il est alors marqué en attente du budget
-    (`pipeline_budget_paused_at`), et ce n'est pas un pipeline fini. Ni l'un ni l'autre
-    quand son extraction tourne encore (`extraction_left_running`) : c'est la fin de
-    l'extraction qui le dira (`_close_pipeline_after_extraction`)."""
+    Un pipeline qui finit « done » est ALLÉ AU BOUT : `pipeline_done_at`, la fin du dernier
+    passage complet, et le scénario n'est plus neuf (un redémarrage ne relance que les
+    scénarios neufs). Sauf si le plafond quotidien de dépense a refusé ses étapes payantes
+    (`budget_paused_at`, l'instant du refus, en secondes) : il est alors marqué en attente du
+    budget (`pipeline_budget_paused_at`), et ce n'est pas un pipeline fini. Ni l'un ni
+    l'autre quand son extraction tourne encore (`extraction_left_running`) : c'est la fin de
+    l'extraction qui le dira (`_close_pipeline_after_extraction`).
+
+    `done_sha` : l'empreinte de ce que le passage a lu (question, seuil, langue), écrite avec
+    `pipeline_done_at`, pour qu'un épinglage sans changement ne le refasse pas (audit A4-22).
+    Elle n'est écrite que par un passage allé au bout : un passage arrêté par le plafond, ou
+    dont l'extraction tourne encore, efface celle d'avant, qui ne dit plus ce que portent
+    les sorties (la fin de l'extraction l'écrit, cf. `_close_pipeline_after_extraction`).
+
+    `read_from` : l'heure à laquelle le passage a commencé à LIRE le sous-ensemble pertinent
+    (`_pipeline_read_mark`). Un passage dont le sous-ensemble a bougé depuis, par un autre
+    acteur pendant qu'il tournait, après que ses générateurs l'avaient lu, n'écrit pas
+    d'empreinte : daté de sa fin, il cachait ce mouvement à l'épinglage (revue de WP-08).
+    Elle est écrite avec l'empreinte (`pipeline_done_read_at`), et c'est à elle que
+    l'épinglage compare le corpus : un mouvement daté pendant le passage mais validé après
+    sa fin, que cette lecture ne voit pas encore, la suit tout de même. Sans elle, pas
+    d'empreinte. `pipeline_done_at` reste la fin du passage : une colonne, un sens, que
+    lisent aussi la nouveauté d'un scénario (schema_boot.new_scenario_sql) et la reprise
+    après le plafond."""
     sets = ["pipeline_status = :status", "updated_at = NOW()"]
     params: dict[str, Any] = {"status": status, "sid": scenario_id}
     if step is not None:
@@ -3677,22 +3828,72 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                               {"sid": scenario_id})
         except Exception as _e:                               # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: budget de relances non remis à zéro: {_e}")
-        if extraction_left_running and not budget_paused_at:
-            return
+        # Sans `done_sha` (un passage qui n'a pas produit toutes ses sorties, un corpus vide,
+        # un passage arrêté par le plafond ou dont l'extraction tourne encore), l'empreinte
+        # d'un passage précédent est EFFACÉE : elle ne dit plus ce que les sorties portent, et
+        # un épinglage doit relancer.
         try:
             with engine.begin() as _conn:
                 if budget_paused_at:
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_budget_paused_at = to_timestamp(:t) "
                                        "WHERE id = :sid"), {"sid": scenario_id, "t": float(budget_paused_at)})
+                    _write_run_sha(_conn, scenario_id, None)
+                elif extraction_left_running:
+                    _write_run_sha(_conn, scenario_id, None)
                 else:
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
                                        "pipeline_budget_paused_at = NULL WHERE id = :sid"), {"sid": scenario_id})
+                    _write_run_sha(_conn, scenario_id,
+                                   _sha_of_what_was_read(_conn, scenario_id, done_sha, read_from), read_from)
         except Exception as _e:                               # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: fin du pipeline (fini / en attente du budget) "
                            f"non écrite: {_e}")
 
 
-def _close_pipeline_after_extraction(scenario_id: str, paused: str | None) -> None:
+def _sha_of_what_was_read(conn, scenario_id: str, sha: str | None, read_from) -> str | None:
+    """`sha`, ou None quand le sous-ensemble pertinent a bougé (`corpus_moved_at`) après
+    `read_from`, l'heure à laquelle le passage a commencé à le lire : ses générateurs ne
+    l'ont pas lu, et un épinglage doit relancer. Sans `read_from`, None : on ne peut pas dire
+    depuis quand le passage a lu, et l'épinglage compare le corpus à cette heure-là (cf.
+    scenarios._pipeline_is_current). Lu dans la transaction de la fin du passage, sous un
+    point de sauvegarde ; dans le doute, None."""
+    if not sha:
+        return None
+    if read_from is None:
+        logger.info(f"Pipeline {scenario_id}: heure de lecture inconnue : pas d'empreinte, l'épinglage relancera.")
+        return None
+    from .scenario_store import corpus_moved_at, is_stale
+    try:
+        with conn.begin_nested():
+            moved = corpus_moved_at(conn, scenario_id)
+    except Exception as _e:                                   # noqa: BLE001 - dans le doute, pas d'empreinte
+        logger.warning(f"Pipeline {scenario_id}: mouvement du corpus non lu: {_e}")
+        return None
+    if is_stale(read_from, moved):
+        logger.info(f"Pipeline {scenario_id}: le sous-ensemble pertinent a bougé pendant le passage, après "
+                    f"qu'il a commencé à le lire : pas d'empreinte, l'épinglage relancera.")
+        return None
+    return sha
+
+
+def _write_run_sha(conn, scenario_id: str, sha: str | None, read_from=None) -> None:
+    """L'empreinte de ce que le dernier passage complet a lu (`pipeline_done_sha`) et l'heure
+    à laquelle il a commencé à le lire (`pipeline_done_read_at`, `read_from`), ou leur
+    effacement (None), ensemble, dans la transaction qui écrit la fin du passage, sous un
+    point de sauvegarde : une base sans les colonnes garde au moins la fin du passage, et
+    une empreinte n'est jamais écrite sans son heure (`_sha_of_what_was_read` n'en rend pas
+    sans elle). Jamais bloquant."""
+    try:
+        with conn.begin_nested():
+            conn.execute(text("UPDATE user_scenarios SET pipeline_done_sha = :sha, "
+                              "pipeline_done_read_at = CAST(:at AS TIMESTAMP) WHERE id = :sid"),
+                         {"sid": scenario_id, "sha": sha, "at": read_from if sha else None})
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: empreinte du passage non écrite: {_e}")
+
+
+def _close_pipeline_after_extraction(scenario_id: str, paused: str | None,
+                                     done_sha: str | None = None, read_from=None) -> None:
     """La fin, en base, d'un pipeline qui a laissé son extraction tourner en arrière-plan,
     appelée par la fin de l'extraction (`extraction.when_extraction_ends`).
 
@@ -3705,7 +3906,9 @@ def _close_pipeline_after_extraction(scenario_id: str, paused: str | None) -> No
         (`pipeline_budget_paused_at`), avec la règle de toute pause par le plafond
         (schema_boot.budget_resume_sql) : un scénario neuf à ce refus reprend seul le
         lendemain, un existant attend qu'on le relance ;
-      - sinon : le pipeline est allé au bout, `pipeline_done_at`, comme à sa fin.
+      - sinon : le pipeline est allé au bout, `pipeline_done_at`, comme à sa fin, avec
+        l'empreinte de ce qu'il a lu (`done_sha`, depuis `read_from`, cf.
+        `_persist_pipeline_end`).
     Seulement si ce pipeline est encore le dernier, fini « done » : un pipeline relancé
     depuis attend la même extraction et lira sa fin lui-même. Jamais bloquant."""
     import time as _t
@@ -3722,6 +3925,9 @@ def _close_pipeline_after_extraction(scenario_id: str, paused: str | None) -> No
                 hit = _conn.execute(text(
                     "UPDATE user_scenarios SET pipeline_done_at = NOW(), pipeline_budget_paused_at = NULL "
                     "WHERE id = :sid AND pipeline_status = 'done' RETURNING id"), {"sid": scenario_id}).first()
+                if hit:
+                    _write_run_sha(_conn, scenario_id,
+                                   _sha_of_what_was_read(_conn, scenario_id, done_sha, read_from), read_from)
     except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"Pipeline {scenario_id}: fin après l'extraction non écrite: {_e}")
         return
@@ -3796,6 +4002,133 @@ def _rerank_status_after(ce: dict | None) -> str:
     return "done"
 
 
+#: Les morceaux qu'il reste à vectoriser : la règle du worker de fond et de la route admin
+#: (types standard, contenu vectorisable, sortis de la file après trois refus).
+_EMB_TODO_SQL = ("c.embedding IS NULL AND c.chunk_type IN ('title_abstract', 'fulltext_section')"
+                 " AND LENGTH(c.content) > 20 AND COALESCE(c.embedding_attempts, 0) < 3")
+
+
+def _embed_scenario_chunks(scenario_id: str, client, watch, progress=None, page_size: int = 500) -> dict:
+    """L'étape 3 du pipeline : les morceaux en attente du scénario, vectorisés.
+
+    Lus PAR PAGE et non tous en mémoire (un corpus de 250 000 articles en met des centaines de
+    milliers), écrits par le rédacteur du worker de fond (`_embed_chunks_resilient`) : un lot
+    refusé pour son contenu est repris morceau par morceau au lieu d'être perdu entier, et un
+    morceau refusé trois fois sort de la file (`embedding_attempts`) au lieu d'être repayé à
+    chaque passage (audit A1-14).
+
+    Un refus qui ne dit rien des morceaux (quota, panne, configuration, appel refusé ici) ne
+    leur est pas compté, et la page REPREND au premier morceau non tenté : une seule erreur
+    passagère sautait le reste de la page, jusqu'à 500 articles sans vecteur pour ce passage,
+    donc sans score sémantique et hors du sous-ensemble pertinent que lisent les extractions
+    qui suivent. `watch` dit quand s'arrêter : au premier refus de configuration, pendant la
+    pause qu'il lit, ou après plusieurs pannes d'affilée sans réponse entre elles.
+
+    `progress(chunks_done, chunks_total, docs_done, docs_total)` après chaque page. Rend
+    chunks_total, docs_total, chunks_done, docs_done et errors (les morceaux comptés)."""
+    from .documents import EmbeddingStopped, _embed_chunks_resilient
+    with engine.connect() as conn:
+        total, docs_total = conn.execute(text(f"""
+            SELECT COUNT(*), COUNT(DISTINCT c.document_id)
+            FROM document_chunk c
+            JOIN article_scenarios ars ON ars.document_id = c.document_id
+            WHERE ars.scenario_id = :sid AND {_EMB_TODO_SQL}
+        """), {"sid": scenario_id}).one()
+    total, docs_total = int(total or 0), int(docs_total or 0)
+    done, errors, after = 0, 0, 0
+    docs_done: set = set()
+    while not watch.stopped():
+        with engine.connect() as conn:
+            page = conn.execute(text(f"""
+                SELECT c.id, c.document_id, c.content
+                FROM document_chunk c
+                JOIN article_scenarios ars ON ars.document_id = c.document_id
+                WHERE ars.scenario_id = :sid AND {_EMB_TODO_SQL} AND c.id > :after
+                ORDER BY c.id
+                LIMIT :n
+            """), {"sid": scenario_id, "after": after, "n": page_size}).mappings().fetchall()
+        if not page:
+            break
+        try:
+            n_ok, failed_ids = _embed_chunks_resilient(client, [dict(r) for r in page])
+            watch.success()
+        except EmbeddingStopped as stop:
+            n_ok, failed_ids = stop.embedded, stop.failed
+            if n_ok or failed_ids:
+                watch.success()                      # le fournisseur a répondu au début de la page
+            watch.failure(stop.cause)
+            _pause_after_llm_error(stop.cause, role="embedding")
+            logger.warning(f"Embed {scenario_id}: page interrompue, rien n'est compté aux morceaux"
+                           f" non tentés ({redact_keys(stop.cause)[:200]})")
+        # Le rédacteur traite la page dans l'ordre : ce qu'il a écrit ou refusé en est le début.
+        # Le curseur s'arrête au dernier morceau traité, et le reste est relu au tour suivant.
+        handled = page[:n_ok + len(failed_ids)]
+        if handled:
+            after = int(handled[-1]["id"])
+        done += n_ok
+        errors += len(failed_ids)
+        failed_set = set(failed_ids)
+        docs_done.update(r["document_id"] for r in handled if r["id"] not in failed_set)
+        if failed_ids:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "UPDATE document_chunk SET embedding_attempts = COALESCE(embedding_attempts, 0) + 1 "
+                    "WHERE id = ANY(CAST(:ids AS bigint[]))"), {"ids": [int(i) for i in failed_ids]})
+        if progress is not None:
+            progress(done, total, len(docs_done), docs_total)
+    return {"chunks_total": total, "docs_total": docs_total, "chunks_done": done,
+            "docs_done": len(docs_done), "errors": errors}
+
+
+def _evidence_step(scenario_id: str, lang: str, enrich_waits: bool, wait_reason: str, update_step) -> None:
+    """L'étape « evidence » du pipeline complet : le portrait du corpus, puis le rapport.
+
+    Le portrait est du SQL, il ne coûte rien, et il est MIS EN CACHE : c'est lui que
+    l'onglet Preuves attend pendant dix à quatorze secondes à chaque ouverture. Il se
+    calcule donc TOUJOURS, attente du seuil comprise ; seul le rapport narratif, un appel
+    de modèle sur le sous-ensemble pertinent, attend que le seuil soit choisi (audit
+    A1-06). L'attente sautait l'étape entière, portrait compris, et la première ouverture
+    de l'onglet repayait les quatorze secondes que ce calcul existe pour épargner.
+
+    Un rapport rendu en erreur (quota, délai, aucun article pertinent) met l'étape en
+    ERREUR : elle se lisait « done », et la fin du passage ne pouvait pas savoir qu'il
+    n'avait pas produit ce qu'il devait (cf. `pipeline_produced_its_outputs`)."""
+    from .evidence import (_build_evidence_brief, _generate_evidence_brief_llm,  # lazy: evidence is loaded after this module
+                           store_evidence_brief)
+    try:
+        update_step("evidence", "running")
+        _portrait = False
+        try:
+            _portrait = bool(store_evidence_brief(scenario_id, _build_evidence_brief(scenario_id)))
+        except Exception as _e_bs:                           # noqa: BLE001
+            logger.warning(f"Evidence brief cache {scenario_id}: {_e_bs}")
+        if enrich_waits:
+            update_step("evidence", "skipped", reason=wait_reason, portrait=_portrait)
+            return
+        _brief = _generate_evidence_brief_llm(scenario_id, lang=lang)
+        if isinstance(_brief, dict) and _brief.get("error"):
+            update_step("evidence", "error", error=str(_brief["error"])[:500])
+        else:
+            update_step("evidence", "done")
+    except Exception as _e_ev:
+        logger.warning(f"Evidence brief pipeline {scenario_id}: {_e_ev}")
+        update_step("evidence", "error", error=str(_e_ev))
+
+
+def pipeline_produced_its_outputs(steps: dict | None, waited_for_threshold: bool,
+                                  threshold_chosen_now: bool) -> bool:
+    """Le passage a produit ce qu'il devait : aucune étape en erreur, et aucun générateur
+    laissé à attendre un seuil qui est choisi depuis. Seul un tel passage écrit l'empreinte
+    de ce qu'il a lu (`pipeline_done_sha`), sur laquelle un épinglage répond « à jour » sans
+    rien relancer (audit A4-22) : elle s'écrivait pour TOUT passage fini, si bien qu'un
+    épinglage ne relançait plus un passage dont le brief, les variables et les actions
+    avaient échoué pendant une pause du quota, ni celui qui avait attendu un seuil appliqué
+    pendant qu'il tournait. Pure."""
+    if waited_for_threshold and threshold_chosen_now:
+        return False
+    return not any(isinstance(s, dict) and s.get("status") == "error" for s in (steps or {}).values())
+
+
 def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict,
                                      max_results: int = LIVE_MAX_PER_SOURCE, lang: str | None = None) -> None:
     # max_results : MÊME plafond par source que le populate appelé par l'API
@@ -3815,7 +4148,6 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     6. metadata  – Extraction métadonnées étude (LLM)
     7. clustering – K-means sur embeddings pgvector
     """
-    from .evidence import _generate_evidence_brief_llm  # lazy: evidence is loaded after this module
     from .variables import _generate_variables_from_pico  # lazy: variables is loaded after this module
     # Ces deux noms n'étaient importés nulle part dans ce module : l'étape cross-encoder
     # (depuis #322) et les étapes PICO et métadonnées (depuis #278) levaient un NameError à
@@ -3865,6 +4197,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     def ingest_callback(event: str, value):
         if event == "pubmed_found":
             update_step("ingest", "running", found=value)
+        elif event == "scoring":
+            # Le passage de scoring de la recherche hébergée : chaque lot est un signe de
+            # vie du pipeline (audit A3-05).
+            update_step("ingest", "running", scoring=value)
 
     # Le seuil AU DÉPART de ce passage : s'il a changé en route (quelqu'un a déplacé le
     # curseur pendant que le pipeline tournait), les étapes déjà faites l'ont été sur un
@@ -3937,84 +4273,37 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             openai_key = os.getenv("OPENAI_API_KEY")
             if openai_key:
                 from llm_usage import MeteredOpenAI as _OAI_emb, ProviderWatch as _EmbWatch
-                from .documents import EmbeddingStopped, _embed_chunks_resilient as _embed_resilient
                 # Un délai, comme les autres clients du pipeline : sans lui (600 s et deux
                 # reprises par défaut), une API pendue gelait l'étape.
                 _emb_client = _OAI_emb(api_key=openai_key, timeout=90.0, purpose="pipeline_embed")
-                # Les morceaux à vectoriser, lus PAR PAGE et non tous en mémoire (un corpus de
-                # 250 000 articles en met des centaines de milliers), par le rédacteur du
-                # worker de fond (`_embed_chunks_resilient`) : un lot refusé pour son contenu
-                # est repris morceau par morceau au lieu d'être perdu entier, et un morceau
-                # refusé trois fois sort de la file (`embedding_attempts`) au lieu d'être
-                # repayé à chaque passage (audit A1-14). Un refus qui ne dit rien des morceaux
-                # (quota, panne, configuration, appel refusé ici) ne leur est pas compté : la
-                # page reste pour le passage suivant, et l'étape s'arrête en disant pourquoi
-                # au premier refus de configuration, ou après plusieurs pannes d'affilée.
-                _EMB_TODO = ("c.embedding IS NULL AND c.chunk_type IN ('title_abstract', 'fulltext_section')"
-                             " AND LENGTH(c.content) > 20 AND COALESCE(c.embedding_attempts, 0) < 3")
-                _EMB_PAGE = 500
-                with engine.connect() as _conn_emb:
-                    _emb_total, _emb_docs_total = _conn_emb.execute(text(f"""
-                        SELECT COUNT(*), COUNT(DISTINCT c.document_id)
-                        FROM document_chunk c
-                        JOIN article_scenarios ars ON ars.document_id = c.document_id
-                        WHERE ars.scenario_id = :sid AND {_EMB_TODO}
-                    """), {"sid": scenario_id}).one()
-                _emb_total, _emb_docs_total = int(_emb_total or 0), int(_emb_docs_total or 0)
-                _emb_done = 0
-                _emb_docs_done: set = set()
-                _emb_errors = 0
-                _emb_after = 0
-                # La pause commune (`_openai_pause_reason`) est lue avant chaque page ; une
-                # étape qui ne peut faire aucun appel (interrupteur, budget) n'en tente aucun.
-                _emb_watch = _EmbWatch(cooldown=_openai_pause_reason)
+                # La pause lue avant chaque page est celle de l'embedding : la commune, ou celle
+                # qu'un modèle d'embedding refusé pose sur son seul rôle. Une étape qui ne peut
+                # faire aucun appel (interrupteur, budget) n'en tente aucun.
+                _emb_watch = _EmbWatch(cooldown=lambda: _openai_pause_reason("embedding"))
                 _emb_watch.preflight("pipeline_embed")
-                while not _emb_watch.stopped():
-                    with engine.connect() as _conn_emb:
-                        _page = _conn_emb.execute(text(f"""
-                            SELECT c.id, c.document_id, c.content
-                            FROM document_chunk c
-                            JOIN article_scenarios ars ON ars.document_id = c.document_id
-                            WHERE ars.scenario_id = :sid AND {_EMB_TODO} AND c.id > :after
-                            ORDER BY c.id
-                            LIMIT :n
-                        """), {"sid": scenario_id, "after": _emb_after, "n": _EMB_PAGE}).mappings().fetchall()
-                    if not _page:
-                        break
-                    _emb_after = int(_page[-1]["id"])
-                    try:
-                        _n_ok, _failed_ids = _embed_resilient(_emb_client, [dict(r) for r in _page])
-                        _emb_watch.success()
-                    except EmbeddingStopped as _stop:
-                        _emb_watch.failure(_stop.cause)
-                        _pause_after_llm_error(_stop.cause)
-                        _n_ok, _failed_ids = _stop.embedded, _stop.failed
-                        logger.warning(f"Embed {scenario_id}: page refusée, rien n'est compté aux morceaux"
-                                       f" ({redact_keys(_stop.cause)[:200]})")
-                    _emb_done += _n_ok
-                    _emb_errors += len(_failed_ids)
-                    _failed_set = set(_failed_ids)
-                    # Le rédacteur traite la page dans l'ordre : ce qu'il a écrit ou refusé en
-                    # est le début, le reste n'a pas été tenté.
-                    _handled = _page[:_n_ok + len(_failed_ids)]
-                    _emb_docs_done.update(r["document_id"] for r in _handled if r["id"] not in _failed_set)
-                    if _failed_ids:
-                        with engine.begin() as _conn_upd:
-                            _conn_upd.execute(text(
-                                "UPDATE document_chunk SET embedding_attempts = COALESCE(embedding_attempts, 0) + 1 "
-                                "WHERE id = ANY(CAST(:ids AS bigint[]))"), {"ids": [int(i) for i in _failed_ids]})
-                    update_step("embed", "running",
-                                docs_done=len(_emb_docs_done), docs_total=_emb_docs_total,
-                                chunks_done=_emb_done, chunks_total=_emb_total,
-                                pct=round(_emb_done / _emb_total * 100, 1) if _emb_total > 0 else 0)
+                _emb = _embed_scenario_chunks(
+                    scenario_id, _emb_client, _emb_watch,
+                    progress=lambda d, t, dd, dt: update_step(
+                        "embed", "running", docs_done=dd, docs_total=dt, chunks_done=d, chunks_total=t,
+                        pct=round(d / t * 100, 1) if t > 0 else 0))
                 update_step("embed", "done",
-                            docs_embedded=len(_emb_docs_done), docs_total=_emb_docs_total,
-                            chunks_embedded=_emb_done, chunks_total=_emb_total,
-                            errors=_emb_errors, stopped=_emb_watch.reason)
+                            docs_embedded=_emb["docs_done"], docs_total=_emb["docs_total"],
+                            chunks_embedded=_emb["chunks_done"], chunks_total=_emb["chunks_total"],
+                            errors=_emb["errors"], stopped=_emb_watch.reason)
             else:
                 update_step("embed", "skipped", reason="Clé OpenAI non configurée")
         except Exception as _emb_ex:
             update_step("embed", "error", error=str(_emb_ex))
+
+        # L'empreinte de ce que le passage va lire (question, seuil, langue, nature), prise
+        # AVANT les scores et après la recherche hébergée, qui pose la question d'un
+        # scénario neuf (`ensure_scoring_question`). La fin du passage la reprend et
+        # n'écrit la sienne que si les deux concordent : prise à la fin seulement, elle
+        # enregistrait comme lue une question enregistrée pendant le passage, après ses
+        # scores, ou une nature changée après l'étape des variables, et l'épinglage
+        # répondait « à jour » sur des scores et un spec qui ne les avaient jamais vues
+        # (revue de WP-08). None si elle ne se calcule pas : pas d'empreinte, dans le doute.
+        _sha_at_start = _pipeline_run_sha_or_none(scenario_id, query, lang)
 
         # ── Étape 4 : Score SÉMANTIQUE via pgvector (cosinus sur embeddings stockés) ───
         # Ce qui est écrit ici est `similarity_score`, et rien d'autre. Le cross-encoder
@@ -4036,8 +4325,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 # tout à chaque passage, et il repart à chaque redémarrage de l'API.
                 from .relevance import needs_full_score_pass, note_full_score_pass
                 _full_sem = needs_full_score_pass(scenario_id, query, "semantic")
-                n_reranked = _run_semantic_rerank_inline(scenario_id, query,
-                                                         missing_only=not _full_sem)
+                n_reranked = _run_semantic_rerank_inline(
+                    scenario_id, query, missing_only=not _full_sem,
+                    # Chaque lot du repli est un signe de vie de l'étape (audit A3-05).
+                    progress=lambda p: update_step("semantic_scoring", "running", **p))
                 if _full_sem:
                     note_full_score_pass(scenario_id, query, "semantic")
                 update_step("semantic_scoring", "done", updated=n_reranked, full_pass=_full_sem)
@@ -4116,6 +4407,19 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # ensemble pertinent est celui du seuil de départ (0,45), qui peut prendre un tiers
         # d'un corpus : le texte intégral, le PICO et les métadonnées l'ATTENDENT, et le
         # statut du pipeline le dit (`waiting_threshold`).
+        #
+        # ICI le passage commence à LIRE le sous-ensemble pertinent, et ses propres
+        # mouvements du corpus sont derrière lui : la recherche hébergée, le scoring et le
+        # cross-encoder, les seules étapes qui écrivent ce qui décide de la pertinence, sont
+        # faits ; aucune étape qui suit n'en écrit. Cette heure-ci (la marque de lecture) est
+        # ce que l'épinglage compare au corpus : un mouvement fait par un autre après elle
+        # (une recherche relancée, une décision de relecture), que les générateurs n'ont pas
+        # lu, retient l'empreinte du passage (`_sha_of_what_was_read`), et la marque est
+        # gardée avec l'empreinte (`pipeline_done_read_at`) pour qu'un mouvement validé après
+        # la fin la suive aussi. Sans cela, l'épinglage répondait « à jour » sur un brief écrit
+        # avant ce mouvement, sans le texte intégral ni le PICO des nouveaux articles (revue
+        # de WP-08). `pipeline_done_at`, elle, reste la fin du passage.
+        _read_from = _pipeline_read_mark(scenario_id)
         _enrich_scope = pipeline_enrich_scope()
         _enrich_waits = _enrich_scope == "relevant" and not scenario_threshold_info(scenario_id)["chosen"]
         _WAIT_REASON = ("Seuil de pertinence non choisi : réglez-le, puis relancez le pipeline "
@@ -4411,31 +4715,25 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             update_step("knowledge_graph", "running")
             _precompute_user_kg(scenario_id)
             # Carte des concepts : annotation LLM (une fois par article) des articles
-            # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer.
+            # pertinents sans concepts, puis cache - l'onglet n'a rien à calculer. Tant que
+            # le seuil n'est pas choisi, l'annotation attend comme le PICO : le sous-ensemble
+            # qu'elle paierait n'est pas celui qui sera retenu (audit A1-06) ; la carte se
+            # calcule sur ce qui est déjà en base.
             from .knowledge_graph import _precompute_concept_graph  # lazy: keeps the import list short
-            _cg = _precompute_concept_graph(scenario_id, extract=True) or {}
+            _cg = _precompute_concept_graph(scenario_id, extract=not _enrich_waits) or {}
+            _kg_note = {"concepts_waiting": True, "reason": _WAIT_REASON} if _enrich_waits else {}
             update_step("knowledge_graph", "done", concepts_articles=_cg.get("n_with_concepts"),
-                        concept_nodes=len(_cg.get("nodes") or []))
+                        concept_nodes=len(_cg.get("nodes") or []), **_kg_note)
         except Exception as _e_kg:
             logger.warning(f"Précalcul KG pipeline {scenario_id}: {_e_kg}")
             update_step("knowledge_graph", "error", error=str(_e_kg))
 
         # ── Evidence Brief (narratif LLM, mis en cache) - prêt sans clic ───────
-        try:
-            update_step("evidence", "running")
-            # Le portrait du corpus d'abord, et MIS EN CACHE : c'est lui que l'onglet
-            # Preuves attend pendant dix à quatorze secondes à chaque ouverture. Calculé
-            # ici, il est déjà là quand quelqu'un ouvre l'onglet.
-            try:
-                from .evidence import _build_evidence_brief, store_evidence_brief
-                store_evidence_brief(scenario_id, _build_evidence_brief(scenario_id))
-            except Exception as _e_bs:                       # noqa: BLE001
-                logger.warning(f"Evidence brief cache {scenario_id}: {_e_bs}")
-            _generate_evidence_brief_llm(scenario_id, lang=lang or "fr")
-            update_step("evidence", "done")
-        except Exception as _e_ev:
-            logger.warning(f"Evidence brief pipeline {scenario_id}: {_e_ev}")
-            update_step("evidence", "error", error=str(_e_ev))
+        # Les trois générateurs (brief, variables, actions) écrivent sur le sous-ensemble
+        # pertinent : tant que le seuil n'est pas choisi, ils attendent, comme le texte
+        # intégral, le PICO et les métadonnées (audit A1-06).
+        # Le portrait du corpus, lui, est du SQL : il se calcule même pendant l'attente.
+        _evidence_step(scenario_id, lang or "fr", _enrich_waits, _WAIT_REASON, update_step)
 
         # ── Variables & Modèle (spec déterministe : outcome, features, algorithme,
         # data_template, paramètres SEIR) - le scénario est « modèle-prêt » d'emblée.
@@ -4461,32 +4759,52 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             update_step("variables", "skipped",
                         reason="Revue de littérature : pas de variables prédictives")
             logger.info(f"Variables & modèle ignorés pour {scenario_id} : revue de littérature")
+        elif _enrich_waits:
+            update_step("variables", "skipped", reason=_WAIT_REASON)
         else:
             try:
                 update_step("variables", "running")
-                _generate_variables_from_pico(scenario_id, lang=lang or "fr")
+                _vars = _generate_variables_from_pico(scenario_id, lang=lang or "fr")
+                # Un spec RÉUTILISÉ (évidence inchangée) garde sa projection : la recalculer
+                # redonnait les mêmes courbes (audit A6-06).
+                _spec_reused = bool(isinstance(_vars, dict)
+                                    and (_vars.get("_meta") or {}).get("reused"))
                 # Projection SEIR par défaut (365 j, 300 tirages) calculée et mise en cache ICI :
                 # l'onglet Modèle l'affiche sans simuler sous les yeux de l'utilisateur.
                 try:
-                    from .seir import _precompute_seir_projection  # lazy: seir is loaded after this module
-                    _precompute_seir_projection(scenario_id)
+                    from .seir import _default_seir_projection  # lazy: seir is loaded after this module
+                    _default_seir_projection(scenario_id, refresh=not _spec_reused)
                 except Exception as _e_seir:
                     logger.warning(f"Précalcul SEIR {scenario_id}: {_e_seir}")
-                update_step("variables", "done")
+                # Un spec rendu en erreur est une étape en erreur : elle se lisait « done »
+                # (cf. `pipeline_produced_its_outputs`).
+                if isinstance(_vars, dict) and _vars.get("error"):
+                    update_step("variables", "error", error=str(_vars["error"])[:500])
+                else:
+                    update_step("variables", "done", reused=_spec_reused)
             except Exception as _e_var:
                 logger.warning(f"Génération variables pipeline {scenario_id}: {_e_var}")
                 update_step("variables", "error", error=str(_e_var))
 
         # ── Actions recommandées (carte du tableau de bord) : générées ICI, dans la
         # langue de l'interface - elles l'étaient à la première ouverture de la carte.
-        try:
-            update_step("actions", "running")
-            from .actions import _generate_recommended_actions  # lazy: actions is loaded after this module
-            _generate_recommended_actions(scenario_id, lang=lang or "fr")
-            update_step("actions", "done")
-        except Exception as _e_act:
-            logger.warning(f"Actions recommandées pipeline {scenario_id}: {_e_act}")
-            update_step("actions", "error", error=str(_e_act))
+        if _enrich_waits:
+            update_step("actions", "skipped", reason=_WAIT_REASON)
+        else:
+            try:
+                update_step("actions", "running")
+                from .actions import _generate_recommended_actions  # lazy: actions is loaded after this module
+                _acts = _generate_recommended_actions(scenario_id, lang=lang or "fr")
+                if _acts:
+                    update_step("actions", "done", count=len(_acts))
+                else:
+                    # Rien produit n'est pas un succès (cf. `_maybe_generate_actions`).
+                    update_step("actions", "error",
+                                error="La génération n'a produit aucune action (appel au modèle "
+                                      "en échec, ou corpus sans article pertinent).")
+            except Exception as _e_act:
+                logger.warning(f"Actions recommandées pipeline {scenario_id}: {_e_act}")
+                update_step("actions", "error", error=str(_e_act))
 
         # ── Fin du pipeline ───────────────────────────────────────────────────
         # L'ordre compte (audit A1-19) : le compte final, l'état EN BASE, les compteurs de
@@ -4514,10 +4832,46 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _extraction_left_running = (not _budget_refused and bool(
             ((_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps") or {})
             .get("extraction", {}).get("still_running")))
+        # L'empreinte de ce passage : un épinglage qui ne change rien ne relance pas un
+        # pipeline identique (audit A4-22). Écrite avec `pipeline_done_at`, quand le passage
+        # est allé au bout (cf. _persist_pipeline_end), et seulement pour un passage qui a
+        # produit ce qu'il devait (`pipeline_produced_its_outputs`) : sans elle, l'épinglage
+        # relance. Seulement pour un passage dont l'heure de lecture s'est lue (`_read_from`) :
+        # sans elle, on ne peut pas dire si le corpus a bougé depuis qu'il a lu.
+        # Le seuil est-il choisi MAINTENANT ? None quand la lecture échoue : pas
+        # d'empreinte dans le doute.
+        try:
+            _chosen_now = bool(scenario_threshold_info(scenario_id)["chosen"])
+        except Exception:                                     # noqa: BLE001 - dans le doute, pas à jour
+            _chosen_now = None
+        _done_sha = None
+        try:
+            if _read_from is None:
+                logger.info(f"Pipeline {scenario_id}: heure de lecture inconnue : pas d'empreinte, "
+                            f"l'épinglage relancera.")
+            elif pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),
+                                               _enrich_waits, _chosen_now is not False):
+                # L'empreinte de la fin doit être celle du début (`_sha_at_start`) : une
+                # question, un seuil ou une nature changés pendant le passage ne sont pas ce
+                # qu'il a lu, et ni la question ni la nature ne relancent rien d'elles-mêmes.
+                _done_sha = _pipeline_run_sha_or_none(scenario_id, query, lang)
+                if _done_sha != _sha_at_start:
+                    logger.info(f"Pipeline {scenario_id}: question, seuil ou nature changés pendant "
+                                f"le passage (ou empreinte illisible) : pas d'empreinte, "
+                                f"l'épinglage relancera.")
+                    _done_sha = None
+            else:
+                logger.info(f"Pipeline {scenario_id}: passage fini sans toutes ses sorties (étape en "
+                            f"erreur, ou seuil choisi pendant l'attente) : pas d'empreinte, "
+                            f"l'épinglage relancera.")
+        except Exception as _e_sha:                           # noqa: BLE001 - jamais bloquant
+            logger.warning(f"Pipeline {scenario_id}: empreinte du passage non calculée: {_e_sha}")
+            _done_sha = None
         # Persister pipeline_status = done et mettre à jour article_count (source de vérité = DB)
         _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count,
                               budget_paused_at=_budget_refused,
-                              extraction_left_running=_extraction_left_running)
+                              extraction_left_running=_extraction_left_running,
+                              done_sha=_done_sha, read_from=_read_from)
         # ── Vérification finale : liste = en-tête = PRISMA = étape sémantique ──
         # Pendant le pipeline ces lectures divergent (copie stockée, chiffres figés à
         # la recherche, base en direct) ; à la fin elles doivent coïncider. Exposé dans
@@ -4554,6 +4908,18 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                         "relancez-le après minuit, heure de Genève."))
             logger.warning(f"Pipeline {scenario_id}: étapes payantes refusées par le plafond quotidien "
                            f"de dépense, en attente du budget ({_resume}).")
+        # Ce que ce passage a lu, tant que son extraction tourne : la base n'en porte rien
+        # avant la fin de l'extraction (#419), et un épinglage sans changement relançait un
+        # pipeline complet à côté d'elle (cf. scenarios._pipeline_awaits_its_extraction).
+        # Posé avant l'état « done » en mémoire, qu'il accompagne ; celui d'un passage
+        # précédent s'efface, ce passage-ci étant le dernier.
+        _awaiting = ({"job": _user_scenario_pipeline_jobs[scenario_id], "sha": _done_sha,
+                      "read_from": _read_from} if _extraction_left_running and _done_sha else None)
+        with _pipeline_jobs_lock:
+            if _awaiting is not None:
+                _pipelines_awaiting_extraction[scenario_id] = _awaiting
+            else:
+                _pipelines_awaiting_extraction.pop(scenario_id, None)
         _end_pipeline_job(_user_scenario_pipeline_jobs[scenario_id], "done", message=_message,
                           **_budget_fields, **({"counts": _cc} if _cc is not None else {}))
         logger.info(f"Pipeline complet {scenario_id}: terminé.")
@@ -4561,8 +4927,19 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             # Après l'état « done », en base et en mémoire : une extraction déjà finie entre-temps
             # appelle tout de suite, et sa fin doit trouver ce passage fini pour l'écrire.
             from .extraction import when_extraction_ends  # lazy: extraction is loaded after this module
-            if when_extraction_ends(scenario_id, lambda _paused: _close_pipeline_after_extraction(scenario_id,
-                                                                                                  _paused)):
+
+            def _at_the_extraction_end(_paused, _entry=_awaiting):
+                try:
+                    _close_pipeline_after_extraction(scenario_id, _paused, done_sha=_done_sha,
+                                                     read_from=_read_from)
+                finally:
+                    # Écrite ou non, la fin est maintenant dans la base, que l'épinglage lit :
+                    # l'entrée de CE passage s'efface, jamais celle d'un passage plus récent.
+                    if _entry is not None:
+                        with _pipeline_jobs_lock:
+                            if _pipelines_awaiting_extraction.get(scenario_id) is _entry:
+                                _pipelines_awaiting_extraction.pop(scenario_id, None)
+            if when_extraction_ends(scenario_id, _at_the_extraction_end):
                 logger.info(f"Pipeline complet {scenario_id}: l'extraction continue en arrière-plan ; sa fin "
                             f"dira si le pipeline est allé au bout ou attend le budget du lendemain.")
 
@@ -4570,13 +4947,28 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # l'a été sur le sous-ensemble d'avant : on repasse UNE fois, sur le nouveau.
         # Le garde-fou contre la boucle est le seuil lui-même : la relance repart du
         # seuil courant, donc le passage suivant ne trouvera plus de différence.
+        #
+        # Et même à valeur égale : un seuil APPLIQUÉ pendant que ce passage attendait
+        # (`_enrich_waits`), au défaut de 0,45 que l'interface propose, ne change pas la
+        # valeur mais rend possible tout ce que le passage a sauté (texte intégral, PICO,
+        # brief, variables, actions). Le PATCH qui l'applique trouvait ce passage en cours
+        # (`already_running`) et rien ne reprenait ces étapes : le scénario restait sans
+        # brief jusqu'à un épinglage. La relance lit le seuil choisi et n'attend plus, donc
+        # elle ne relance pas à son tour. Le seuil est relu ICI, après `done` : un PATCH
+        # arrivé avant est vu par cette lecture, un PATCH arrivé après lance lui-même son
+        # passage, et l'un des deux lancements trouve l'autre en cours.
         try:
-            _thr_now = scenario_threshold_info(scenario_id)["threshold"]
-            if _thr_at_start is not None and _thr_now is not None \
-                    and abs(float(_thr_now) - float(_thr_at_start)) > 1e-9:
+            _thr_info = scenario_threshold_info(scenario_id)
+            _thr_now = _thr_info["threshold"]
+            _thr_moved = (_thr_at_start is not None and _thr_now is not None
+                          and abs(float(_thr_now) - float(_thr_at_start)) > 1e-9)
+            _chosen_since = bool(_enrich_waits and _thr_info["chosen"])
+            if _thr_moved or _chosen_since:
                 from .scenarios import _launch_full_pipeline  # lazy: ordre de chargement
-                logger.info(f"Pipeline {scenario_id}: seuil passé de {_thr_at_start} à {_thr_now} "
-                            f"pendant le passage, relance sur le nouveau sous-ensemble.")
+                logger.info(f"Pipeline {scenario_id}: "
+                            + (f"seuil passé de {_thr_at_start} à {_thr_now}" if _thr_moved
+                               else "seuil choisi pendant l'attente")
+                            + " pendant le passage, relance sur le sous-ensemble choisi.")
                 _launch_full_pipeline(scenario_id, lang=lang)
         except Exception as _e_relaunch:                     # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: relance après changement de seuil: {_e_relaunch}")

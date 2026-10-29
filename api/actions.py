@@ -14,7 +14,7 @@ from sqlalchemy import text
 from .core import _norm_lang, app, engine, logger
 from .documents import _llm_lang_directive
 from .gesica import _get_scenario_name
-from .relevance import _get_above_threshold_articles
+from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
 from .pico_map import json_completion
 from llm_usage import model_for as _model
 
@@ -24,6 +24,52 @@ _ACTIONS_JOBS: dict[str, dict] = {}
 #: interrogée à chaque affichage : sans borne, un modèle en panne coûterait un appel par
 #: ouverture d'onglet.
 _ACTIONS_MAX_ATTEMPTS = int(os.getenv("ACTIONS_MAX_ATTEMPTS", "3") or 3)
+#: Version du contexte des actions, dans leur empreinte : la changer régénère une fois.
+ACTIONS_CONTEXT_VERSION = "actions-v1-digest-and-twenty"
+
+
+def _actions_fingerprint(doc_ids: list, threshold: float | None, lang: str | None,
+                         pico_ids: list | None = None) -> str:
+    """L'empreinte de ce que les actions lisent : TOUS les articles pertinents (le digest
+    du prompt les agrège tous), ceux d'entre eux qui portent un PICO (les lignes
+    reproduites et les résultats du digest en viennent), le seuil, la langue. Inchangée,
+    le modèle réécrirait la même chose : les actions en cache sont servies sans appel
+    (audit A1-06), et datées de ce constat. Pure.
+
+    Elle ne couvrait que les articles AVEC PICO : un article pertinent sans PICO (inclus à
+    la main, ou arrivé pendant que son PICO était encore en file) changeait le digest sans
+    changer l'empreinte, et des actions qui ne l'avaient jamais lu se disaient à jour
+    (revue de WP-08)."""
+    _ids = [str(i) for i in doc_ids] + [f"pico:{i}" for i in (pico_ids or [])]
+    return _evidence_fingerprint(_ids, threshold, lang, ACTIONS_CONTEXT_VERSION)[:16]
+
+
+def _actions_fingerprints(stored) -> dict[str, str]:
+    """Les empreintes par langue rangées avec les actions (`_fingerprints`), ou rien."""
+    if isinstance(stored, dict) and isinstance(stored.get("_fingerprints"), dict):
+        return {str(k): str(v) for k, v in stored["_fingerprints"].items() if isinstance(v, str)}
+    return {}
+
+
+def _confirm_actions_are_current(scenario_id: str) -> bool:
+    """Date les actions d'aujourd'hui sans les réécrire : leur contexte n'a pas bougé.
+
+    La même règle que le rapport (`evidence._confirm_brief_is_current`). Une passe de
+    scoring qui note des articles sous le seuil date le corpus (`corpus_moved_at`) sans
+    rien changer au contexte des actions : servies du cache sans être datées, elles se
+    lisaient « plus vieilles que le corpus » pour toujours, sur la carte comme dans le
+    panneau de complétude, et le rebuild du panneau, servi par ce même cache, ne changeait
+    rien. Ne lève pas : une date qui ne s'écrit pas ne doit pas faire échouer la réponse."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE scenario_settings SET actions_generated_at = NOW(), updated_at = NOW()
+                WHERE scenario_id = :sid
+            """), {"sid": scenario_id})
+        return True
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"Actions {scenario_id}: date non confirmée ({_e})")
+        return False
 
 
 def _action_context_line(a: dict) -> str:
@@ -47,23 +93,52 @@ def _action_context_line(a: dict) -> str:
     return " | ".join(parts)
 
 
-def _generate_recommended_actions(scenario_id: str, lang: str | None = None) -> list[str]:
+def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
+                                  force: bool = False) -> list[str]:
     """
     Génère 4-5 actions opérationnelles/cliniques concrètes à partir de l'évidence
     du scénario (PICO des articles au-dessus du seuil), façon « Actions
     recommandées » des cartes GESICA. Cache dans scenario_settings.
+
+    Les actions en cache sont rendues SANS appel quand l'empreinte de leur contexte
+    (articles pertinents, ceux qui portent un PICO, seuil, langue) n'a pas changé (audit
+    A1-06), et DATÉES de ce constat (`_confirm_actions_are_current`) ; `force` régénère
+    quand même.
     """
     import json as _json
     from llm_usage import MeteredOpenAI as _OAI
 
-    # Articles AVEC PICO d'abord (contexte pour 20 d'entre eux), sinon tous les
-    # pertinents ; seuls les 20 premiers portent leur résumé/PICO.
-    pico_articles = _get_above_threshold_articles(scenario_id, full_rows=20, require_pico=True)
-    base = pico_articles or _get_above_threshold_articles(scenario_id, full_rows=20)
-    if not base:
+    # L'empreinte D'ABORD, sur les lignes légères de TOUS les articles pertinents (ids et
+    # `has_pico`), comme le brief et les variables : le digest les agrège tous, et une
+    # empreinte prise sur les seuls articles avec PICO laissait passer ceux qui n'en ont pas.
+    _thr = _get_scenario_threshold(scenario_id)
+    relevant = _get_above_threshold_articles(scenario_id, _thr, full_rows=0)
+    if not relevant:
         logger.warning(f"Génération actions {scenario_id}: aucun article pertinent ; "
                        f"rien à générer (ce n'est pas un échec du modèle).")
         return []
+
+    _lang_norm = _norm_lang(lang) or "fr"
+    _fp = _actions_fingerprint([a["id"] for a in relevant if a.get("id") is not None], _thr, _lang_norm,
+                               pico_ids=[a["id"] for a in relevant
+                                         if a.get("has_pico") and a.get("id") is not None])
+    if not force:
+        with engine.connect() as conn:
+            _prev = conn.execute(text(
+                "SELECT recommended_actions_json AS j, recommended_actions_lang AS l "
+                "FROM scenario_settings WHERE scenario_id = :sid"
+            ), {"sid": scenario_id}).mappings().first()
+        _cached = _actions_by_lang(_prev["j"] if _prev else None, _prev["l"] if _prev else None)
+        if _cached.get(_lang_norm) and _actions_fingerprints(_prev["j"] if _prev else None).get(_lang_norm) == _fp:
+            logger.info(f"Actions {scenario_id} ({_lang_norm}): contexte inchangé (empreinte {_fp}), "
+                        f"servies depuis le cache sans appel.")
+            _confirm_actions_are_current(scenario_id)
+            return _cached[_lang_norm]
+
+    # Articles AVEC PICO d'abord (contexte pour 20 d'entre eux), sinon tous les
+    # pertinents ; seuls les 20 premiers portent leur résumé/PICO.
+    pico_articles = _get_above_threshold_articles(scenario_id, _thr, full_rows=20, require_pico=True)
+    base = pico_articles or _get_above_threshold_articles(scenario_id, _thr, full_rows=20)
 
     scenario_name = _get_scenario_name(scenario_id)
     # Une ligne par article, entière. Le contexte était un JSON coupé à 6 000 caractères :
@@ -79,7 +154,7 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None) -> 
     _digest = corpus_digest(scenario_id)
     _digest_block = digest_to_prompt(_digest)
     _coverage = digest_coverage_note(_digest, len(ctx))
-    _n_total = _digest.get("n_articles") or len(base)
+    _n_total = _digest.get("n_articles") or len(relevant)
 
     system = ("Tu es un expert en aide à la décision en santé et en santé publique. "
               "À partir d'une revue de littérature, tu proposes des ACTIONS opérationnelles "
@@ -119,8 +194,8 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None) -> 
     # et disait « fait », la carte française restait vide pour toute la durée de vie du
     # processus. Un aller-retour entre les deux langues effaçait donc les deux.
     # `recommended_actions_json` porte maintenant {"fr": [...], "en": [...]}, et une
-    # valeur LEGACY (une liste) est reclassée sous sa langue enregistrée.
-    _lang_norm = _norm_lang(lang) or "fr"
+    # valeur LEGACY (une liste) est reclassée sous sa langue enregistrée. Les empreintes
+    # du contexte de chaque langue voyagent avec, sous `_fingerprints`.
     with engine.begin() as conn:
         _row = conn.execute(text(
             "SELECT recommended_actions_json AS j, recommended_actions_lang AS l "
@@ -128,14 +203,16 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None) -> 
         ), {"sid": scenario_id}).mappings().first()
         _by_lang = _actions_by_lang(_row["j"] if _row else None,
                                     _row["l"] if _row else None)
+        _fps = _actions_fingerprints(_row["j"] if _row else None)
         _by_lang[_lang_norm] = actions
+        _fps[_lang_norm] = _fp
         conn.execute(text("""
             INSERT INTO scenario_settings (scenario_id, recommended_actions_json, recommended_actions_lang, actions_generated_at, updated_at)
             VALUES (:sid, CAST(:a AS jsonb), :lng, NOW(), NOW())
             ON CONFLICT (scenario_id) DO UPDATE
             SET recommended_actions_json = CAST(:a AS jsonb), recommended_actions_lang = :lng,
                 actions_generated_at = NOW(), updated_at = NOW()
-        """), {"sid": scenario_id, "a": _json.dumps(_by_lang), "lng": _lang_norm})
+        """), {"sid": scenario_id, "a": _json.dumps({**_by_lang, "_fingerprints": _fps}), "lng": _lang_norm})
     return actions
 
 

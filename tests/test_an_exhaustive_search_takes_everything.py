@@ -411,13 +411,16 @@ def test_the_search_and_the_pipeline_score_with_the_same_query_vector():
     from api import pipeline as P
     from api import relevance as R
 
-    src = inspect.getsource(P._run_user_scenario_full_pipeline)
+    src = " ".join(inspect.getsource(P._run_user_scenario_full_pipeline).split())
     # The whole query, unsliced, handed to the ONE scoring function (which may be asked to
     # fill the gaps only, that is another question: see test_a_score_is_computed_once.py).
-    assert "_run_semantic_rerank_inline(scenario_id, query," in src
-    assert "_run_semantic_rerank_inline(scenario_id, query[" not in src       # never a slice
+    assert "_run_semantic_rerank_inline( scenario_id, query," in src
+    assert "_run_semantic_rerank_inline( scenario_id, query[" not in src      # never a slice
     assert "input=query" not in src
-    assert "embedding_text_for_query(query)" in inspect.getsource(R._run_semantic_rerank_inline)
+    # The one scoring function embeds the question through `_query_vector`, which reads
+    # the whole query, tags stripped (and keeps the vector between passes).
+    assert "_query_vector(scenario_id, query, _client)" in inspect.getsource(R._run_semantic_rerank_inline)
+    assert "embedding_text_for_query(query)" in inspect.getsource(R._query_vector)
 
 
 def test_an_exhaustive_search_never_replays_a_capped_answer():

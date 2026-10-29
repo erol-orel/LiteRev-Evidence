@@ -134,8 +134,11 @@ def test_a_search_does_not_rerank_the_whole_corpus_again():
     """Le chemin /populate note en arrière-plan ce que la recherche vient d'ajouter."""
     import inspect
     from api import pipeline as P
-    src = inspect.getsource(P._run_user_scenario_populate)
-    assert 'needs_full_score_pass(_sid, _query, "rerank")' in src
+    # The search's background work lives in `_post_search_background`, which the populate
+    # starts once its corpus is scored.
+    assert "_post_search_background" in inspect.getsource(P._run_user_scenario_populate)
+    src = inspect.getsource(P._post_search_background)
+    assert 'needs_full_score_pass(scenario_id, query, "rerank")' in src
     assert "only_missing=not _full" in src
 
 

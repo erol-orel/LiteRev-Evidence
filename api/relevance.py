@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import os
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel
@@ -16,10 +16,12 @@ from sqlalchemy import text
 
 from .core import (
     _OPENAI_QUOTA_COOLDOWN_UNTIL,
+    _OPENAI_ROLE_PAUSE,
     _env_int,
     _is_openai_quota_error,
     _job_is_active,
     _openai_in_cooldown,
+    _openai_pause_reason,
     _pause_after_llm_error,
     _trip_openai_cooldown,
     app,
@@ -177,22 +179,127 @@ def _not_given_up_sql(link: str = "asn") -> str:
 # La règle, désormais : on ne recalcule TOUT que si la question a changé depuis le
 # dernier balayage complet ; sinon on ne comble que les manques. Un rescore demandé à la
 # main par un relecteur reste complet, lui : qui clique veut tout refaire.
+#: La même DDL est jouée au démarrage par api/schema_boot.py (liste de démarrage), qui
+#: précède ce module dans l'ordre d'import : la création à la demande ci-dessous n'est
+#: qu'un filet pour une base plus ancienne.
+SCORE_PASS_DDL = (
+    """CREATE TABLE IF NOT EXISTS scenario_score_pass (
+        scenario_id VARCHAR(64) NOT NULL,
+        kind        VARCHAR(16) NOT NULL,
+        query_sha   VARCHAR(40) NOT NULL,
+        updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (scenario_id, kind)
+    )""",
+    # Le vecteur de la question, gardé avec l'empreinte du texte plongé (audit A3-11) :
+    # chaque passage complet replongeait la question, et un vecteur à peine différent
+    # marquait tous les scores « changés » et déplaçait le corpus.
+    "ALTER TABLE scenario_score_pass ADD COLUMN IF NOT EXISTS query_vector TEXT",
+)
+
+
 def _ensure_score_pass_table() -> None:
     """La table qui retient quelle question a produit les scores. Créée à la demande,
     jamais bloquante : sans elle, on retombe sur un balayage complet, l'ancien usage."""
+    for _sql in SCORE_PASS_DDL:
+        try:
+            with engine.begin() as _c:
+                _c.execute(text(_sql))
+        except Exception as _e:                              # noqa: BLE001 - jamais bloquant
+            logger.warning(f"_ensure_score_pass_table: {_e}")
+
+
+#: La ligne de `scenario_score_pass` qui porte le vecteur de la question (sa `kind`).
+QUERY_VECTOR_KIND = "query_vector"
+
+
+def query_vector_sha(embedded_text: str, model: str) -> str:
+    """L'empreinte sous laquelle le vecteur d'une question est gardé : le texte RÉELLEMENT
+    plongé et le modèle qui l'a plongé. Un autre modèle, un autre vecteur. Pure."""
+    return score_query_sha(f"{model}|{embedded_text}")
+
+
+def _cached_query_vector(scenario_id: str, sha: str) -> list[float] | None:
+    """Le vecteur de la question gardé pour ce scénario sous cette empreinte, ou None.
+    Jamais bloquant : sans lui, la question est replongée, l'ancien usage."""
+    import json as _json
+    try:
+        with engine.connect() as _c:
+            raw = _c.execute(text("""
+                SELECT query_vector FROM scenario_score_pass
+                 WHERE scenario_id = :sid AND kind = :kind AND query_sha = :sha
+            """), {"sid": scenario_id, "kind": QUERY_VECTOR_KIND, "sha": sha}).scalar()
+        vec = _json.loads(raw) if raw else None
+        return [float(x) for x in vec] if isinstance(vec, list) and vec else None
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"query vector read {scenario_id}: {_e}")
+        return None
+
+
+def _store_query_vector(scenario_id: str, sha: str, vector: list) -> None:
+    """Garder le vecteur de la question pour les passages suivants. Jamais bloquant."""
+    import json as _json
     try:
         with engine.begin() as _c:
             _c.execute(text("""
-                CREATE TABLE IF NOT EXISTS scenario_score_pass (
-                    scenario_id VARCHAR(64) NOT NULL,
-                    kind        VARCHAR(16) NOT NULL,
-                    query_sha   VARCHAR(40) NOT NULL,
-                    updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (scenario_id, kind)
-                )
-            """))
-    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
-        logger.warning(f"_ensure_score_pass_table: {_e}")
+                INSERT INTO scenario_score_pass (scenario_id, kind, query_sha, query_vector, updated_at)
+                VALUES (:sid, :kind, :sha, :vec, NOW())
+                ON CONFLICT (scenario_id, kind)
+                DO UPDATE SET query_sha = EXCLUDED.query_sha, query_vector = EXCLUDED.query_vector,
+                              updated_at = NOW()
+            """), {"sid": scenario_id, "kind": QUERY_VECTOR_KIND, "sha": sha,
+                   "vec": _json.dumps([float(x) for x in vector])})
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"query vector write {scenario_id}: {_e}")
+
+
+def _query_vector(scenario_id: str, query: str, client) -> tuple[list[float], bool]:
+    """Le vecteur de la question d'un scénario : relu s'il a déjà été plongé pour ce texte
+    et ce modèle, plongé (un appel) et gardé sinon. Rend (vecteur, relu)."""
+    model = _model("embedding")
+    embedded_text = embedding_text_for_query(query)
+    sha = query_vector_sha(embedded_text, model)
+    cached = _cached_query_vector(scenario_id, sha)
+    if cached is not None:
+        return cached, True
+    vec = list(client.embeddings.create(model=model, input=embedded_text).data[0].embedding)
+    if vec:
+        _store_query_vector(scenario_id, sha, vec)
+    return vec, False
+
+
+def _chunk_embedding_is_vector() -> bool:
+    """`document_chunk.embedding` est-elle une colonne pgvector ? Une base sans l'extension
+    (les tests, une installation réduite) la porte en texte : le repli y écrit alors le
+    vecteur en clair, et le passage rapide, qui ne peut pas y tourner, le laisse."""
+    try:
+        with engine.connect() as _c:
+            kind = _c.execute(text("""
+                SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a
+                 WHERE a.attrelid = to_regclass('document_chunk') AND a.attname = 'embedding'
+            """)).scalar()
+        return bool(kind) and str(kind).startswith("vector")
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def _write_back_embeddings(conn, rows: list[dict], as_vector: bool) -> int:
+    """Les vecteurs que le repli vient de payer, écrits sur le chunk `title_abstract` de
+    chaque article (audit A3-07) : le repli les jetait, et le worker replongeait le même
+    texte. Dans la transaction du score, sous un point de sauvegarde : un chunk qui refuse
+    l'écriture ne coûte pas les scores du lot. Rend le nombre de chunks écrits."""
+    if not rows:
+        return 0
+    cast = "CAST(:vec AS vector)" if as_vector else ":vec"
+    written = 0
+    for r in rows:
+        try:
+            with conn.begin_nested():
+                written += conn.execute(text(
+                    f"UPDATE document_chunk SET embedding = {cast} WHERE id = :cid AND embedding IS NULL"
+                ), {"vec": "[" + ",".join(str(x) for x in r["vec"]) + "]", "cid": r["cid"]}).rowcount or 0
+        except Exception as _e:                              # noqa: BLE001 - le score prime
+            logger.warning(f"embedding write-back chunk {r['cid']}: {_e}")
+    return written
 
 
 # ── Sur quel texte les deux scores jugent ─────────────────────────────────────────────
@@ -349,12 +456,18 @@ def note_full_score_pass(scenario_id: str, query: str, kind: str) -> None:
 
 def forget_score_passes(scenario_id: str) -> None:
     """Oublier les balayages d'un scénario : le prochain repartira de zéro. Appelé quand
-    un relecteur demande un rescore complet."""
+    un relecteur demande un rescore complet.
+
+    Le vecteur de la question (`QUERY_VECTOR_KIND`) est GARDÉ : son empreinte lie déjà le
+    texte plongé et le modèle, donc une autre question ou un autre modèle le replongent
+    d'eux-mêmes. Oublié avec les balayages, il était replongé à chaque « Recalculer
+    scores », un vecteur à peine différent marquait chaque score « changé », le corpus
+    bougeait et un article au bord du seuil pouvait changer de côté (audit A3-11)."""
     _ensure_score_pass_table()
     try:
         with engine.begin() as _c:
-            _c.execute(text("DELETE FROM scenario_score_pass WHERE scenario_id = :sid"),
-                       {"sid": scenario_id})
+            _c.execute(text("DELETE FROM scenario_score_pass WHERE scenario_id = :sid AND kind <> :qv"),
+                       {"sid": scenario_id, "qv": QUERY_VECTOR_KIND})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"forget_score_passes {scenario_id}: {_e}")
 
@@ -434,10 +547,26 @@ def _retryable_unscored(scenario_id: str) -> int:
         """), {"sid": scenario_id}).scalar() or 0)
 
 
+def _embedding_pause_left_s() -> int:
+    """Les secondes qui restent à la pause que lisent les appels d'embedding : la pause
+    commune (quota, clé, plafond quotidien) ou celle du seul rôle « embedding » (un modèle
+    refusé, cf. core._pause_after_llm_error), la plus longue des deux."""
+    import time as _t
+    until = max(_OPENAI_QUOTA_COOLDOWN_UNTIL[0], _OPENAI_ROLE_PAUSE.get("embedding", (0.0, None))[0])
+    return max(0, int(until - _t.time()) + 1)
+
+
 def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | None = None,
-                                missing_only: bool = False) -> int:
+                                missing_only: bool = False,
+                                progress: Callable[[dict], None] | None = None) -> int:
     """Score sémantique (cosinus requête↔article) du corpus, mis dans similarity_score.
     Renvoie le nombre de scores écrits ; `report`, s'il est fourni, reçoit le détail.
+
+    `progress` : appelé après le passage rapide et après chaque lot du repli, avec les
+    compteurs du moment (`fast`, `fallback`, `fallback_batches`). Les appelants y
+    accrochent le signe de vie de leur job : un long passage n'en donnait aucun, au bout de
+    quinze minutes il se lisait « stalled » et la page du corpus en lançait un second, en
+    parallèle du premier, contre le même fournisseur (audit A3-05).
 
     LE SCORE EST CELUI DU TITRE ET DU RÉSUMÉ. Il était le MAXIMUM sur tous les chunks de
     l'article, résumé ET sections du texte intégral : un article en texte intégral tirait
@@ -474,17 +603,30 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     rep = report if report is not None else {}
     rep.update({"fast": 0, "fallback": 0, "newly_scored": 0, "changed": 0,
                 "crossed_threshold": 0, "cleared": 0, "fallback_failed": 0,
-                "fallback_batches_failed": 0, "partial": False, "partial_reason": None,
+                "fallback_batches_failed": 0, "fallback_batches": 0, "embedded_back": 0,
+                "query_vector_reused": False,
+                "partial": False, "partial_reason": None,
                 "retry_after_s": None, "unscored": None, "retryable": None, "error": None})
+
+    def _tick() -> None:
+        if progress is None:
+            return
+        try:
+            progress({"fast": rep["fast"], "fallback": rep["fallback"],
+                      "fallback_batches": rep["fallback_batches"]})
+        except Exception as _pe:                             # noqa: BLE001 - un suivi ne casse rien
+            logger.warning(f"Rerank {scenario_id}: progress callback: {_pe}")
+
     # Le texte comparé aux articles : la question du scénario s'il en a une (cf.
     # `scoring_query_text`), sinon sa requête. Résolu ICI, au bord de la fonction, et non
     # chez les six appelants, pour qu'aucun chemin de score ne puisse y échapper.
     query = scoring_query_text(scenario_id, query)
     try:
         from llm_usage import MeteredOpenAI as _OAI
-        _client = _OAI(timeout=90.0)
-        q_emb = _client.embeddings.create(model=_model("embedding"),
-                                          input=embedding_text_for_query(query)).data[0].embedding
+        _client = _OAI(timeout=90.0, purpose="semantic_scoring")
+        # Le vecteur de la question, gardé d'un passage à l'autre (audit A3-11) : à
+        # question inchangée, le passage rapide recalcule exactement les mêmes nombres.
+        q_emb, rep["query_vector_reused"] = _query_vector(scenario_id, query, _client)
         q_str = str(q_emb)
         thr = _get_scenario_threshold(scenario_id)
     except Exception as _e:
@@ -494,10 +636,12 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         # avant la fin de la pause qu'un refus pose (jusqu'à minuit à Genève pour le
         # plafond quotidien de dépense : il réessayait plus tôt, refusé à chaque fois).
         rep["partial"], rep["partial_reason"] = True, "query_embedding"
-        _pause_after_llm_error(_e)
-        if _openai_in_cooldown():
-            import time as _t
-            rep["retry_after_s"] = max(0, int(_OPENAI_QUOTA_COOLDOWN_UNTIL[0] - _t.time()) + 1)
+        # Le rôle du modèle appelé : un modèle d'embedding refusé (403, 404) ne met en pause
+        # que l'embedding, et non le PICO, la métadonnée ni l'extraction (cf.
+        # core._pause_after_llm_error) ; le plafond, le quota et la clé, tout le processus.
+        _pause_after_llm_error(_e, role="embedding")
+        if _openai_pause_reason("embedding") is not None:
+            rep["retry_after_s"] = _embedding_pause_left_s()
         _close_scoring_report(scenario_id, rep)
         return 0
 
@@ -508,7 +652,10 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         # cette borne, le passage rapide réécrivait tous les scores du scénario à la nouvelle
         # règle, et un scénario existant changeait de sous-ensemble pertinent parce qu'un
         # seul de ses articles attendait un score.
-        _only_missing = " AND asn.similarity_score IS NULL" if missing_only else ""
+        # La borne est DANS la sous-requête groupée : posée sur la seule mise à jour, le
+        # cosinus de chaque chunk du scénario était recalculé pour n'en garder que les
+        # manquants (audit A3-10).
+        _only_missing = " AND a.similarity_score IS NULL" if missing_only else ""
         with engine.begin() as _c:
             fast = _c.execute(text("""
                 WITH upd AS (
@@ -520,12 +667,12 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                                MAX(a.similarity_score) AS old
                         FROM document_chunk c
                         JOIN article_scenarios a
-                          ON a.document_id = c.document_id AND a.scenario_id = :sid
+                          ON a.document_id = c.document_id AND a.scenario_id = :sid""" + _only_missing + """
                         WHERE c.embedding IS NOT NULL
                           AND c.chunk_type = 'title_abstract'
                         GROUP BY c.document_id
                     ) sub
-                    WHERE asn.scenario_id = :sid AND asn.document_id = sub.document_id""" + _only_missing + """
+                    WHERE asn.scenario_id = :sid AND asn.document_id = sub.document_id
                     RETURNING sub.old AS old, sub.sim AS new
                 )
                 SELECT COUNT(*) AS n,
@@ -543,6 +690,7 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         # partiel au lieu de rendre 0 pour tout le corpus.
         logger.warning(f"Rerank {scenario_id}: cosinus pgvector en échec ({_e}), repli seul.")
         rep["partial"], rep["partial_reason"] = True, "fast_path"
+    _tick()
 
     # 2) Un ancien score qu'aucune règle actuelle ne peut plus produire : ni chunk
     #    title_abstract vectorisé, ni texte pour le repli. Il venait du texte intégral.
@@ -583,16 +731,24 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     _q = _np.asarray(q_emb, dtype=float)
     _qn = float(_np.linalg.norm(_q)) or 1.0
     after, stalled = 0, 0
+    _as_vector: bool | None = None                           # sondé au premier lot seulement
     while True:
         try:
             with engine.connect() as _conn:
+                # Le chunk `title_abstract` de l'article, avec son identifiant et son état :
+                # le repli plonge son texte, et lui rend le vecteur qu'il vient de payer.
                 batch = _conn.execute(text(f"""
                     SELECT ld.id, ld.title, ld.abstract, asn.similarity_score AS old,
-                           (SELECT c.content FROM document_chunk c
-                             WHERE c.document_id = ld.id AND c.chunk_type = 'title_abstract'
-                             ORDER BY c.id LIMIT 1) AS chunk_text
+                           ch.id AS chunk_id, ch.content AS chunk_text,
+                           ch.unembedded AS chunk_unembedded
                     FROM literature_document ld
                     JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+                    LEFT JOIN LATERAL (
+                        SELECT c.id, c.content, (c.embedding IS NULL) AS unembedded
+                          FROM document_chunk c
+                         WHERE c.document_id = ld.id AND c.chunk_type = 'title_abstract'
+                         ORDER BY c.id LIMIT 1
+                    ) ch ON TRUE
                     WHERE ld.id > :after
                       AND ld.is_duplicate IS NOT TRUE
                       AND {_need}
@@ -605,26 +761,32 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             break
         if not batch:
             break
-        if _openai_in_cooldown():
-            # La pause OpenAI (quota) : le passage s'arrête PARTIEL, dit combien restent
-            # sans score, et le scoring automatique est réarmé pour la fin de la pause.
-            # Il sautait le repli sans un mot, et ces articles restaient à 0 pour la porte.
-            import time as _t
+        if _as_vector is None:
+            _as_vector = _chunk_embedding_is_vector()
+        if _openai_pause_reason("embedding") is not None:
+            # La pause OpenAI (quota, plafond, ou modèle d'embedding refusé) : le passage
+            # s'arrête PARTIEL, dit combien restent sans score, et le scoring automatique est
+            # réarmé pour la fin de la pause. Il sautait le repli sans un mot, et ces
+            # articles restaient à 0 pour la porte.
             rep["partial"], rep["partial_reason"] = True, "cooldown"
-            rep["retry_after_s"] = max(0, int(_OPENAI_QUOTA_COOLDOWN_UNTIL[0] - _t.time()) + 1)
+            rep["retry_after_s"] = _embedding_pause_left_s()
             break
         after = int(batch[-1]["id"])
         try:
             data = _client.embeddings.create(model=_model("embedding"),
                                              input=[_fallback_text(dict(r)) for r in batch]).data
             by_index = {int(getattr(e, "index", j)): e.embedding for j, e in enumerate(data)}
-            ups = []
+            ups, backs = [], []
             for j, r in enumerate(batch):
                 if j not in by_index:
                     continue
                 _d = _np.asarray(by_index[j], dtype=float)
                 sim = max(0.0, min(1.0, float(_q @ _d) / (_qn * (float(_np.linalg.norm(_d)) or 1.0))))
                 ups.append({"score": sim, "doc_id": r["id"], "sid": scenario_id})
+                # Le vecteur plongé est EXACTEMENT celui du chunk (`_fallback_text` lit son
+                # contenu) : il lui revient, et le worker n'a plus à le replonger.
+                if r.get("chunk_id") is not None and r.get("chunk_unembedded") and r.get("chunk_text"):
+                    backs.append({"cid": int(r["chunk_id"]), "vec": by_index[j]})
                 old = r["old"]
                 if old is None:
                     rep["newly_scored"] += 1
@@ -638,8 +800,11 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                         UPDATE article_scenarios SET similarity_score = :score
                         WHERE document_id = :doc_id AND scenario_id = :sid
                     """), ups)
+                    rep["embedded_back"] += _write_back_embeddings(_c, backs, bool(_as_vector))
             rep["fallback"] += len(ups)
             rep["fallback_failed"] += len(batch) - len(ups)
+            rep["fallback_batches"] += 1
+            _tick()
             # Un article que l'API a OMIS de sa réponse (son indice manque) : son essai est
             # compté, sinon il revenait à chaque passage sans que rien ne le dise.
             _scored_ids = {u["doc_id"] for u in ups}
@@ -655,7 +820,9 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             logger.warning(f"Rerank fallback {scenario_id} (lot après l'id {after}): {_e}")
             rep["fallback_failed"] += len(batch)
             rep["fallback_batches_failed"] += 1
+            rep["fallback_batches"] += 1
             stalled += 1
+            _tick()
             if is_transient_llm_error(_e):
                 # Un appel refusé ici (le plafond quotidien de dépense, l'interrupteur),
                 # refusé par le fournisseur (quota, configuration) ou resté sans réponse ne
@@ -666,11 +833,10 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                 # automatique sans score. La pause posée ici (jusqu'à minuit pour le
                 # plafond) arrête le passage au premier refus, PARTIEL, et le scoring
                 # automatique est réarmé pour la fin de la pause.
-                _pause_after_llm_error(_e)
-                if _openai_in_cooldown():
-                    import time as _t
+                _pause_after_llm_error(_e, role="embedding")
+                if _openai_pause_reason("embedding") is not None:
                     rep["partial"], rep["partial_reason"] = True, "cooldown"
-                    rep["retry_after_s"] = max(0, int(_OPENAI_QUOTA_COOLDOWN_UNTIL[0] - _t.time()) + 1)
+                    rep["retry_after_s"] = _embedding_pause_left_s()
                     break
             else:
                 # Un seul article au texte impossible faisait échouer son lot entier, donc
@@ -1215,6 +1381,13 @@ def _ensure_scenario_settings_table():
         # mouvement que personne n'a vu passer. Cf. `mark_corpus_moved`.
         conn.execute(text(
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS corpus_moved_at TIMESTAMP"))
+        # La date du dernier constat que le spec actif est TOUJOURS celui de ce corpus (son
+        # évidence n'a pas bougé, cf. `variables._confirm_spec_is_current`). À part de
+        # `variables_generated_at`, qui reste la date d'écriture ou de validation du spec :
+        # l'onglet Variables l'affiche comme « validé par un relecteur humain le », et la
+        # réécrire à chaque réutilisation datait une validation que personne n'avait faite.
+        conn.execute(text(
+            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP"))
         # La taille de l'échantillon d'audit du double aveugle, pris sous le seuil (0 = éteint).
         conn.execute(text(
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS double_blind_below_sample INTEGER DEFAULT 0"))
@@ -1428,6 +1601,10 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                 "job": {k: v for k, v in (_RERANK_JOBS.get(scenario_id) or {}).items()
                         if k != "job"}}
 
+    def _beat(p: dict) -> None:
+        # Le signe de vie du passage cosinus : chaque lot du repli (audit A3-05).
+        _rerank_job_update(scenario_id, job_id, phase="cosine", **p)
+
     def _run():
         try:
             n = 0
@@ -1440,13 +1617,15 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                 # lançait le seul cross-encoder, donc ne faisait rien quand celui-ci est
                 # éteint (audit A3-02). Rien n'est oublié ni réenregistré : ce n'est pas un
                 # passage complet.
-                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, missing_only=True)
+                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, missing_only=True,
+                                                progress=_beat)
             else:
                 # Un rescore demandé à la main refait TOUT, et le dit : les balayages
                 # enregistrés sont oubliés, puis réenregistrés à la fin, pour que les
                 # passages automatiques qui suivront ne recalculent plus que les manques.
+                # Le vecteur de la question est gardé (cf. `forget_score_passes`).
                 forget_score_passes(scenario_id)
-                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos)
+                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, progress=_beat)
                 note_full_score_pass(scenario_id, query, "semantic")
             # Recalcul COMPLET : après le cosinus, relancer AUSSI le cross-encoder Cohere
             # sur le sous-ensemble pertinent - sinon « Recalculer scores » ne rafraîchissait
@@ -1798,7 +1977,9 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             _rerank_job_update(scenario_id, job_id, phase="cosine")
             _backfill_title_abstract_chunks(scenario_id)       # chunks résumé manquants
             _cos: dict[str, Any] = {}
-            n = _run_semantic_rerank_inline(scenario_id, query or boolean, report=_cos)
+            n = _run_semantic_rerank_inline(
+                scenario_id, query or boolean, report=_cos,
+                progress=lambda p: _rerank_job_update(scenario_id, job_id, phase="cosine", **p))
             _rerank_job_update(scenario_id, job_id, phase="rerank", updated=n, **_cosine_entry(_cos))
             _ce: dict[str, Any] = {}
             if not CROSS_ENCODER_ENABLED:
@@ -2004,7 +2185,9 @@ def _maybe_autorerank(scenario_id: str) -> bool:
             _rerank_job_update(scenario_id, job_id, phase="cosine")
             _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk résumé -> searchable
             _cos: dict[str, Any] = {}
-            n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, missing_only=True)
+            n = _run_semantic_rerank_inline(
+                scenario_id, query, report=_cos, missing_only=True,
+                progress=lambda p: _rerank_job_update(scenario_id, job_id, phase="cosine", **p))
             _rerank_job_finish(scenario_id, job_id, {
                 "status": "partial" if _cosine_left_behind(_cos) else "done", "updated": n,
                 **_cosine_entry(_cos)})

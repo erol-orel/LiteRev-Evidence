@@ -26,6 +26,7 @@ import {
   safeFetch,
   setApiKey,
   startUserScenarioPipeline,
+  extractEpidemicParameters,
 } from "./api";
 import { en } from "../i18n/locales/en";
 
@@ -430,5 +431,37 @@ describe("the full set, never the screen's cut", () => {
     const page = await fetchScenarioQuestionsUpTo("usr-abc", 150);
     expect(page.items).toHaveLength(120);
     expect(qMock.mock.calls[1][0]).toBe("/api/user-scenarios/usr-abc/questions?limit=50&offset=100");
+  });
+});
+
+describe("the epidemiological extraction runs on the server and is followed", () => {
+  // The endpoint ran the whole pass inside the request, with no lock: a second click
+  // started a second paid pass, and an HTTP timeout killed the read, not the spend
+  // (audit A6-02). It answers `started` now, and the client follows its status.
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("starts the pass, polls its status and resolves with the pass's answer", async () => {
+    const result = { status: "ok", parameters: { r0: { value: 1.2 } } };
+    const fetchMock = stubFetch(
+      reply(200, { status: "started", scenario_id: "usr-abc" }),
+      reply(200, { status: "running", phase: "epidemic_parameters", batches_done: 1, batches: 3 }),
+      reply(200, { status: "done", result }),
+    );
+    const out = await extractEpidemicParameters("usr-abc", { intervalMs: 1 });
+    expect(out).toEqual(result);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/scenarios/usr-abc/epidemic-parameters/extract");
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe("POST");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/scenarios/usr-abc/epidemic-parameters/extract/status");
+  });
+
+  it("a pass that failed on the server is an error for the caller", async () => {
+    stubFetch(
+      reply(200, { status: "started", scenario_id: "usr-abc" }),
+      reply(200, { status: "error", error: "the model refused" }),
+    );
+    await expect(extractEpidemicParameters("usr-abc", { intervalMs: 1 })).rejects.toThrow("the model refused");
   });
 });

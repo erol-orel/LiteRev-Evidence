@@ -12,7 +12,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text, bindparam
 
-from .core import _openai_in_cooldown, _pause_after_llm_error, app, engine, require_api_key
+from .core import _openai_pause_reason, _pause_after_llm_error, app, engine, require_api_key
 from .documents import EmbeddingStopped, _embed_chunks_resilient
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
 
@@ -484,7 +484,7 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
-    if _openai_in_cooldown():
+    if _openai_pause_reason("embedding"):
         return {"embedded": 0, "remaining": None, "cooldown": True}
 
     # Sélecteur IDENTIQUE au worker (schema_boot) et au compteur « en attente » :
@@ -513,7 +513,7 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     try:
         embedded, failed = _embed_chunks_resilient(client, list(rows))
     except EmbeddingStopped as stop:              # quota, panne, configuration : rien n'est compté
-        _pause_after_llm_error(stop.cause)
+        _pause_after_llm_error(stop.cause, role="embedding")
         embedded, failed, error = stop.embedded, stop.failed, str(stop.cause)
     if failed:
         with engine.begin() as cu:

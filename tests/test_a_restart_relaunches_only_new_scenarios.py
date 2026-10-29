@@ -348,8 +348,16 @@ def test_a_refusal_of_someone_elses_call_after_the_last_paid_step_does_not_pause
     the ceiling refused nothing of its own."""
     from api import actions
     _a_corpus(scenarios, NEW)
+    # The actions are the run's last paid step only once the relevance threshold is chosen:
+    # while it is not, the pipeline leaves the three generators waiting (WP-08), and this
+    # step would never be reached.
+    with scenarios.cursor() as cur:
+        cur.execute("INSERT INTO scenario_settings (scenario_id, similarity_threshold, similarity_threshold_set_at,"
+                    " updated_at) VALUES (%s, 0.45, NOW(), NOW()) ON CONFLICT (scenario_id) DO UPDATE"
+                    " SET similarity_threshold = 0.45, similarity_threshold_set_at = NOW()", (NEW,))
     _stub_the_pipeline(monkeypatch, refuse=False)
     monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
+    reached: list = []
 
     def _background_refused():
         try:
@@ -358,12 +366,14 @@ def test_a_refusal_of_someone_elses_call_after_the_last_paid_step_does_not_pause
             C._pause_after_llm_error(exc)
 
     def _last_paid_step(*a, **k):
+        reached.append(True)
         t = threading.Thread(target=_background_refused)
         t.start()
         t.join()
     monkeypatch.setattr(actions, "_generate_recommended_actions", _last_paid_step)
     try:
         P._run_user_scenario_full_pipeline(NEW, "avian influenza", {}, lang="en")
+        assert reached, "the actions step was not reached"
         assert llm_usage.COST_CEILING_MARKER in (C._openai_pause_reason() or ""), "the background was refused"
     finally:
         C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0

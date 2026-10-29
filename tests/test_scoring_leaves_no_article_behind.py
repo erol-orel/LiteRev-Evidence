@@ -110,6 +110,11 @@ def corpus(db_conn, monkeypatch):
                 main._ensure_scenario_settings_table()
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
+            # The question's vector is kept between passes (WP-08, `scenario_score_pass`): one
+            # left by the previous test would spare the query embedding a test refuses.
+            cur.execute("SELECT to_regclass('scenario_score_pass') IS NOT NULL")
+            if cur.fetchone()[0]:
+                cur.execute("DELETE FROM scenario_score_pass WHERE scenario_id = %s", (SID,))
             cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters) "
                         "VALUES (%s, 'No holes', 'avian influenza', 'boolean', '{}')", (SID,))
             cur.executemany("INSERT INTO literature_document (id, title, abstract) VALUES (%s, %s, %s)",
@@ -251,6 +256,30 @@ def test_a_refusal_by_the_daily_ceiling_charges_no_article_and_ends_the_pass(cor
     assert abs(rep["retry_after_s"] - until_midnight) <= 5, "the retry waits for midnight in Geneva"
     assert scheduled and scheduled[-1][1] >= rep["retry_after_s"]
     assert rep["unscored"] == 30 and rep["retryable"] == 30
+
+
+def test_a_refused_embedding_model_pauses_the_scoring_and_not_the_chat_passes(corpus, monkeypatch):
+    """A 403 or a 404 often concerns one model only (a mistyped EMBEDDING_MODEL): the scoring
+    pass, an embedding writer, pauses the embedding role and stops there, partial, charging
+    nobody; the chat passes (PICO, metadata, extraction), whose model answers, go on."""
+    make, scheduled = corpus
+    conn = make(40)
+    calls: list = []
+
+    class _ModelNotFound(Exception):
+        status_code = 404
+    import llm_usage
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        _fake_openai(calls, always_fail=True, error=_ModelNotFound("model not found")))
+    monkeypatch.setattr(R, "_FALLBACK_BATCH", 10)
+    rep: dict = {}
+    R._run_semantic_rerank_inline(SID, "avian influenza", report=rep)
+    assert len(calls) == 1, "the next batches were asked while the embedding model was refused"
+    assert rep["partial"] is True and rep["partial_reason"] == "cooldown"
+    assert rep["retry_after_s"] >= 1
+    assert "configuration" in (main.core._openai_pause_reason("embedding") or "")
+    assert main.core._openai_pause_reason("bulk") is None, "a refused embedding model paused the chat passes"
+    assert _charged(conn) == {}
 
 
 def test_a_refused_query_embedding_waits_for_midnight_too(corpus, monkeypatch):
