@@ -24,6 +24,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
+from sqlalchemy import text  # noqa: E402
+
 import main  # noqa: E402
 from api import pipeline as P  # noqa: E402
 from api import schema_boot as SB  # noqa: E402
@@ -56,13 +58,21 @@ class _Resp:
 def test_ncbi_get_raises_on_a_refusal_that_outlasts_its_retries(monkeypatch):
     import requests
     calls: list = []
+    slept: list = []
     monkeypatch.setattr(requests, "get", lambda url, params=None, timeout=None: calls.append(url) or _Resp(429))
     monkeypatch.setattr(requests, "post", lambda url, data=None, timeout=None: calls.append(url) or _Resp(429))
     monkeypatch.setattr(SRC, "_NCBI_MIN_INTERVAL", 0.0)
-    monkeypatch.setattr(SRC._time if hasattr(SRC, "_time") else time, "sleep", lambda s: None)
-    with pytest.raises(RuntimeError, match="429"):
+    monkeypatch.delenv("NCBI_API_KEY", raising=False)
+    monkeypatch.setattr(time, "sleep", lambda s: slept.append(s))
+    # A `requests` error carrying the refusal, never a RuntimeError: the populate's
+    # `_with_retries` catches `requests.RequestException` only, and a RuntimeError cut its
+    # outer retries (2 s, 4 s, Retry-After) off the PubMed esearch.
+    with pytest.raises(requests.RequestException, match="429") as exc:
         SRC._ncbi_get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi", {"db": "pubmed", "term": "x"})
+    assert isinstance(exc.value, requests.HTTPError) and exc.value.response.status_code == 429
+    assert "eutils" not in str(exc.value), "the message never carries the URL, which carries the key"
     assert len(calls) == 3, "three attempts, then the refusal is said, not returned"
+    assert slept == [0.6, 1.2], "no wait after the last attempt"
 
 
 def test_ncbi_get_retries_a_server_error_and_returns_the_answer_that_follows(monkeypatch):
@@ -125,8 +135,12 @@ def test_the_federation_manages_its_executor_by_hand():
 def test_each_live_source_receives_the_query_the_search_builds():
     q = S.live_source_queries(BOOLEAN, BOOLEAN, {"year_min": 2015, "year_max": 2020, "exclude_preprints": True})
     portable = " ".join(S._strip_field_tags(BOOLEAN).split())
-    assert "2015:2020[dp]" in q["PubMed"]["query"] and q["PubMed"]["query"].endswith("NOT preprint[pt]")
-    assert q["OpenAlex"] == {"query": S._clean_boolean(portable), "how": "whole"}
+    # PubMed: the populate's term, exactly. A pasted strategy is its own PubMed variant,
+    # and the search ORs it with the untagged boolean (its recall fix); the panel used to
+    # see `pubmed == boolean` and send the tagged boolean alone.
+    assert q["PubMed"]["query"] == f"((({BOOLEAN}) OR ({portable})) AND (2015:2020[dp])) NOT preprint[pt]"
+    assert q["PubMed"]["query"] == S.pubmed_source_term(S.pubmed_source_query(BOOLEAN, BOOLEAN), 2015, 2020, True)
+    assert q["OpenAlex"] == {"query": S._clean_boolean(portable), "how": "whole", "param": "title_and_abstract"}
     assert q["Crossref"]["query"] == S._plain_keywords(BOOLEAN) and q["Crossref"]["how"] == "keywords"
     from api.sources import epmc_query
     assert q["EuropePMC"]["query"] == f"({epmc_query(BOOLEAN)}) NOT SRC:PPR"
@@ -135,16 +149,22 @@ def test_each_live_source_receives_the_query_the_search_builds():
     q2 = S.live_source_queries(BOOLEAN, BOOLEAN, {})
     assert "[dp]" not in q2["PubMed"]["query"] and "preprint[pt]" not in q2["PubMed"]["query"]
     assert q2["Preprints"]["how"] == "whole" and "SRC:PPR" in q2["Preprints"]["query"]
-    # A strategy with a PubMed variant: PubMed takes the union of the two, like the populate.
+    # A strategy with a PubMed variant: the union with the PORTABLE boolean, like the
+    # populate, not with the tagged one.
     q3 = S.live_source_queries(BOOLEAN, '"Influenza in Birds"[Majr]', {})
-    assert q3["PubMed"]["query"].startswith('("Influenza in Birds"[Majr]) OR (')
+    assert q3["PubMed"]["query"] == f'("Influenza in Birds"[Majr]) OR ({portable})'
 
 
-def test_a_boolean_too_long_for_openalex_is_reduced_under_its_operator_cap():
+def test_a_boolean_the_search_splits_is_previewed_reduced_under_its_operator_cap():
     long = "(" + " OR ".join(f'"exposure term {i}"' for i in range(60)) + ") AND (" + \
         " OR ".join(f'"virus term {i}"' for i in range(60)) + ")"
     q = S.live_source_queries(long, long, {})
-    assert q["OpenAlex"]["how"] == "reduced"
+    oa = S.openalex_source_query(long)
+    # `how` is the search's: in parts. The preview runs one query, the reduced form under
+    # the caps, through the parameter the parts travel by, and its note says so.
+    assert oa["how"] == "parts" and q["OpenAlex"]["how"] == "parts"
+    assert q["OpenAlex"]["param"] == "title_and_abstract"
+    assert f"{len(oa['sent'])} parts" in q["OpenAlex"]["note"]
     assert S._count_operators(q["OpenAlex"]["query"]) <= S.OPENALEX_MAX_OPERATORS
     assert S._url_encoded_len(q["OpenAlex"]["query"]) <= S.URL_QUERY_MAX_ENCODED
 
@@ -152,14 +172,14 @@ def test_a_boolean_too_long_for_openalex_is_reduced_under_its_operator_cap():
 def test_the_federation_hands_openalex_its_boolean_and_every_status_names_its_query(monkeypatch):
     seen: dict = {}
 
-    def _oa(q, n, how="keywords"):
-        seen["openalex"] = (q, how)
+    def _oa(q, n, param=None):
+        seen["openalex"] = (q, param)
         return []
     _quiet_sources(monkeypatch, _live_fetch_openalex=_oa)
     _, _, _, status = SRC._federated_live_search(BOOLEAN, 5, pubmed_query=BOOLEAN, general_query=BOOLEAN,
                                                  filters={"exclude_preprints": True})
     portable = " ".join(S._strip_field_tags(BOOLEAN).split())
-    assert seen["openalex"] == (S._clean_boolean(portable), "whole")
+    assert seen["openalex"] == (S._clean_boolean(portable), "title_and_abstract")
     assert status["OpenAlex"]["query_sent"] == S._clean_boolean(portable)
     assert status["PubMed"]["query_sent"].endswith("NOT preprint[pt]")
     assert status["Preprints"]["status"] == "skipped"
@@ -174,8 +194,12 @@ def test_the_openalex_fetcher_sends_a_boolean_as_the_search_does(monkeypatch):
         seen.update(params or {})
         return _Resp(200, {"results": []})
     monkeypatch.setattr(requests, "get", _get)
-    SRC._live_fetch_openalex('"avian influenza" AND poultry', 5, how="whole")
+    SRC._live_fetch_openalex('"avian influenza" AND poultry', 5, param="title_and_abstract")
     assert seen["filter"] == 'title_and_abstract.search:"avian influenza" AND poultry' and "search" not in seen
+    # The search's reduced form travels through `search`, as given, never as a keyword bag.
+    seen.clear()
+    SRC._live_fetch_openalex('("avian influenza" OR h5n1) AND poultry', 5, param="search")
+    assert seen["search"] == '("avian influenza" OR h5n1) AND poultry' and "filter" not in seen
     SRC._live_fetch_openalex("avian influenza in poultry workers", 5)
     assert "search" in seen
 
@@ -194,10 +218,10 @@ def test_openalex_between_41_and_60_operators_is_split_by_the_plan_as_by_the_sea
     assert plan["openalex"]["how"] == "parts" and plan["clinicaltrials"]["how"] == "whole"
     assert plan["openalex"]["sent"] == S._url_source_parts("openalex", portable)
     assert all(S._count_operators(p) <= S.OPENALEX_MAX_OPERATORS for p in plan["openalex"]["sent"])
-    # The populate reads the same table.
+    # The populate reads the same function.
     src = inspect.getsource(P._run_user_scenario_populate)
-    assert '_url_source_fits_whole("openalex", _clean_bool)' in src
-    assert '_url_source_parts("openalex", _portable_bool)' in src
+    assert "openalex_source_query(_boolean, plain=_plain_q)" in src
+    assert S.openalex_source_query(boolean)["sent"] == S._url_source_parts("openalex", portable)
     limits = S._url_source_limits("openalex")
     assert (limits["max_operators"], limits["max_parts"]) == (S.OPENALEX_MAX_OPERATORS, S.OPENALEX_SPLIT_MAX_PARTS)
     assert S._url_source_limits("doaj")["max_operators"] is None
@@ -238,8 +262,65 @@ def test_the_library_check_uses_indexed_lookups():
     assert "external_id = ANY(CAST(:eids AS text[]))" in src
     assert "LOWER(doi) = ANY(CAST(:dois AS text[]))" in src
     assert "LOWER(external_id) = ANY" not in src
-    ddl = inspect.getsource(SB._ensure_performance_indexes)
-    assert "ix_litdoc_doi_lower ON literature_document (LOWER(doi))" in ddl
+    assert "ix_litdoc_doi_lower ON literature_document (LOWER(doi))" in SB._DOI_LOWER_INDEX_SQL
+
+
+def test_the_new_doi_index_is_built_without_blocking_writes():
+    """The one index of the list that is NEW on the first restart, over the million rows
+    of `literature_document`, while the searches relaunched at startup write to it. A
+    plain CREATE INDEX inside a transaction holds a SHARE lock that suspends every insert
+    and update for the whole build; CONCURRENTLY, on an AUTOCOMMIT connection, does not."""
+    assert SB._DOI_LOWER_INDEX_SQL.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_litdoc_doi_lower ")
+    perf = inspect.getsource(SB._ensure_performance_indexes)
+    head = perf[:perf.index("for ddl in btree:")]
+    assert "ix_litdoc_doi_lower" not in head.replace("`ix_litdoc_doi_lower` n'est PAS ici", ""), (
+        "the DOI index is back in the transactional btree list")
+    assert "_ensure_concurrent_index(DOI_LOWER_INDEX, _DOI_LOWER_INDEX_SQL)" in perf
+    helper = inspect.getsource(SB._ensure_concurrent_index)
+    assert 'isolation_level="AUTOCOMMIT"' in helper and "DROP INDEX CONCURRENTLY IF EXISTS" in helper
+
+
+def test_an_invalid_leftover_index_is_rebuilt(db_conn):
+    """A build cut by a restart leaves an INVALID index that `IF NOT EXISTS` would take for
+    present forever. Built on a scratch table, marked invalid, then ensured again."""
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    table, name = "wp09_concurrent_index_probe", "ix_wp09_concurrent_index_probe"
+    ddl = f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} (LOWER(doi)) WHERE doi IS NOT NULL"
+    with db_conn.cursor() as cur:
+        cur.execute(f"DROP TABLE IF EXISTS {table}")
+        cur.execute(f"CREATE TABLE {table} (id BIGINT PRIMARY KEY, doi TEXT)")
+        cur.execute(f"INSERT INTO {table} VALUES (1, '10.1/A'), (2, NULL)")
+    try:
+        assert SB._ensure_concurrent_index(name, ddl) == "ok"
+
+        def valid():
+            with db_conn.cursor() as cur:
+                cur.execute("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)", (name,))
+                row = cur.fetchone()
+            return row[0] if row else None
+        assert valid() is True
+        try:
+            with db_conn.cursor() as cur:
+                cur.execute("UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass(%s)", (name,))
+        except Exception as e:                               # noqa: BLE001 - not a superuser
+            pytest.skip(f"cannot mark an index invalid here ({e})")
+        assert valid() is False
+        assert SB._ensure_concurrent_index(name, ddl) == "ok"
+        assert valid() is True, "the invalid leftover was kept"
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+# ── The live panel's pills: a source the filters leave out did not fail ──────
+def test_a_skipped_source_is_shown_neutral_not_as_a_failure():
+    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    pills = page[page.index("Object.entries(liveData.source_status).map"):]
+    pills = pills[:pills.index("</span>")]
+    neutral = next(line for line in pills.splitlines() if '"bg-white/5 text-forest-400"' in line)
+    assert 'st.status === "skipped"' in neutral, "a skipped source falls through to the failure style"
+    assert 'st.status === "empty"' in neutral
 
 
 # ── A1-27: the PRISMA card says the cap is per query part ────────────────────
@@ -258,6 +339,11 @@ def _engine_ok() -> bool:
             return True
     except Exception:
         return False
+
+
+#: The records the fixtures write, removed before and after.
+_DOIS = "('10.1/wp09-new', '10.1/wp09-old', '10.32388/wp09pp')"
+_EIDS = "('10.1/wp09-new', '10.1/wp09-old', 'pmid:990901', 'PPR990902')"
 
 
 @pytest.fixture()
@@ -286,9 +372,9 @@ def scenario(db_conn):
             cur.execute("ALTER TABLE literature_document ALTER COLUMN id "
                         "SET DEFAULT nextval('literature_document_onework_seq')")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM scenario_additions WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        cur.execute("DELETE FROM literature_document WHERE doi IN ('10.1/wp09-new', '10.1/wp09-old')"
-                    " OR external_id IN ('10.1/wp09-new', '10.1/wp09-old', 'pmid:990901')")
+        cur.execute("DELETE FROM literature_document WHERE doi IN " + _DOIS + " OR external_id IN " + _EIDS)
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, search_strategy) "
                     "VALUES (%s, 'live panel', %s, 'boolean', %s::jsonb, %s::jsonb)",
                     (SID, BOOLEAN, json.dumps({"exclude_preprints": True}),
@@ -300,9 +386,9 @@ def scenario(db_conn):
     yield SID
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM scenario_additions WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        cur.execute("DELETE FROM literature_document WHERE doi IN ('10.1/wp09-new', '10.1/wp09-old')"
-                    " OR external_id IN ('10.1/wp09-new', '10.1/wp09-old', 'pmid:990901')")
+        cur.execute("DELETE FROM literature_document WHERE doi IN " + _DOIS + " OR external_id IN " + _EIDS)
         if created:
             cur.execute("DROP TABLE document_chunk")
 
@@ -367,11 +453,249 @@ def test_ingesting_the_preview_adds_those_records_only(scenario, monkeypatch, db
     # Bad payloads are refused, and the route needs the key.
     assert _client().post(f"/user-scenarios/{scenario}/search/live/ingest", json={"records": []}, headers=HDR).status_code == 422
     assert _client().post(f"/user-scenarios/{scenario}/search/live/ingest",
-                          json={"records": [{"title": "x"}] * 201}, headers=HDR).status_code == 422
+                          json={"records": [{"title": "x"}] * (SRC.LIVE_INGEST_MAX_RECORDS + 1)},
+                          headers=HDR).status_code == 422
     assert _client().post(f"/user-scenarios/{scenario}/search/live/ingest", json={"records": records[:1]}).status_code in (401, 403)
+
+
+def test_a_record_added_from_the_panel_outlives_the_next_search(scenario, monkeypatch, db_conn):
+    """The button promises "added to the corpus". The links it made were neither a
+    reviewer's decision nor in `scenario_additions`, so the next search, or the populate
+    relaunched at a restart, deleted every one its strategy did not match: a Crossref
+    keyword hit, a record without an abstract. They are now additions by hand, kept by
+    `_set_scenario_corpus` and counted on the PRISMA card's line."""
+    import api.relevance as R
+    monkeypatch.setattr(R, "score_new_links", lambda sid: True)
+    rec = {"title": "A new paper", "doi": "10.1/wp09-new", "year": 2024, "source_name": "Crossref",
+           "external_id": "10.1/wp09-new"}
+    rep = _client().post(f"/user-scenarios/{scenario}/search/live/ingest", json={"records": [rec]},
+                         headers=HDR).json()
+    assert rep["added"] == 1
+    doc_id = rep["records"][0]["id"]
+    # A search whose strategy matches none of it: the link stays, as an addition by hand.
+    S._set_scenario_corpus(scenario, [], allow_empty=True)
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = %s AND document_id = %s",
+                    (scenario, doc_id))
+        assert cur.fetchone()[0] == 1, "the next search deleted a record the reviewer added"
+        cur.execute("SELECT filename FROM scenario_additions WHERE scenario_id = %s AND document_id = %s",
+                    (scenario, doc_id))
+        assert cur.fetchone() == (SRC.LIVE_PANEL_ADDITION,)
+    assert S._kept_link_counts(scenario, [])["added"] >= 1
+
+
+def test_a_preprint_added_from_the_panel_is_stored_as_the_search_stores_it(scenario, monkeypatch, db_conn):
+    """The preprint facet is "Preprints" in the panel and `preprint` in the library: stored
+    as `preprints` with the type `article`, a Qeios preprint read as a published paper to
+    `preprint_sql`, and a scenario that excludes preprints kept it."""
+    import api.relevance as R
+    monkeypatch.setattr(R, "score_new_links", lambda sid: True)
+    assert SRC._live_record_source("Preprints") == "preprint"
+    # A short title: a suite-built `document_chunk` has no column for the chunk the
+    # ingestion writes from thirty characters on.
+    rec = {"title": "A Qeios preprint", "doi": "10.32388/wp09pp",
+           "journal": "Preprint", "url": "https://europepmc.org/article/PPR/PPR990902",
+           "external_id": "PPR990902", "source_name": "Preprints"}
+    rep = _client().post(f"/user-scenarios/{scenario}/search/live/ingest", json={"records": [rec]},
+                         headers=HDR).json()
+    assert rep["added"] == 1, rep
+    with db_conn.cursor() as cur:
+        cur.execute(f"SELECT d.source, d.source_type, {S.preprint_sql('d')} FROM literature_document d "
+                    "WHERE d.doi = '10.32388/wp09pp'")
+        assert cur.fetchone() == ("preprint", "preprint", True)
+
+
+def test_the_ingest_takes_everything_a_preview_can_show(scenario, monkeypatch):
+    """Five sources of fifty: a preview can show 250 new records, and the button sends them
+    all in one call. The route refused more than 200, so the button failed outright."""
+    assert SRC.LIVE_INGEST_MAX_RECORDS >= SRC.LIVE_PREVIEW_MAX_PER_SOURCE * len(S.live_source_queries(BOOLEAN))
+    for fn in (SRC._live_fetch_pubmed, SRC._live_fetch_openalex, SRC._live_fetch_crossref,
+               SRC._live_fetch_europepmc, SRC._live_fetch_preprints):
+        assert "min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE)" in inspect.getsource(fn), fn.__name__
+    seen: list = []
+    monkeypatch.setattr(SRC, "ingest_live_records", lambda sid, recs, include=False: seen.append(len(recs)) or {})
+    r = _client().post(f"/user-scenarios/{scenario}/search/live/ingest",
+                       json={"records": [{"title": f"t{i}"} for i in range(SRC.LIVE_INGEST_MAX_RECORDS)]},
+                       headers=HDR)
+    assert r.status_code == 200 and seen == [SRC.LIVE_INGEST_MAX_RECORDS]
 
 
 def test_the_live_panel_no_longer_names_a_populate():
     src = inspect.getsource(SRC.search_live)
     assert "_launch_populate_job" not in src
     assert '"ingesting_background": False' in src
+
+
+# ── A2-04, A2-13: the plan and the panel show what the populate sends ───────────
+#: Over OpenAlex's operator cap, within the URL, and unsplittable within its caps (64 parts
+#: needed, 24 allowed): the search sends it WHOLE and halves it on a refusal.
+SIX_BY_TWELVE = " AND ".join("(" + " OR ".join(f"{c}{i}" for i in range(12)) + ")" for c in "abcdef")
+#: Over the URL limit and unsplittable: the search sends the reduced form under the URL
+#: limit only, through `search`, and the PRISMA card names it.
+THREE_BY_FORTY = " AND ".join("(" + " OR ".join(f'"{c} term {i}"' for i in range(40)) + ")"
+                              for c in ("exposure", "virus", "worker"))
+#: Within the URL, over the operator cap, split in parts under it.
+FIFTY_OR = "(" + " OR ".join(f'"term {i}"' for i in range(50)) + ")"
+POP_SID = "usr-wp09-plan-is-populate"
+
+
+class _WireResp:
+    def __init__(self, payload=None, body=""):
+        self.status_code = 200
+        self._payload = payload if payload is not None else {}
+        self.text = body
+        self.content = body.encode()
+        self.headers: dict = {}
+        self.reason = ""
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        return None
+
+
+class _Wire:
+    """Every external API answers nothing; what each one is SENT is kept."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+
+    def get(self, url, params=None, **kw):
+        url, params = str(url), dict(params or {})
+        self.calls.append((url, params))
+        if "openalex" in url:
+            return _WireResp({"results": [], "meta": {"count": 0, "next_cursor": None}})
+        if "europepmc" in url or "ebi.ac.uk" in url:
+            return _WireResp({"resultList": {"result": []}, "hitCount": 0, "nextCursorMark": None})
+        if "crossref" in url:
+            return _WireResp({"message": {"items": [], "total-results": 0}})
+        if "doaj.org" in url:
+            return _WireResp({"results": [], "total": 0})
+        if "clinicaltrials" in url:
+            return _WireResp({"studies": [], "totalCount": 0})
+        if "arxiv" in url:
+            return _WireResp(body="<feed xmlns='http://www.w3.org/2005/Atom'></feed>")
+        if "openaire" in url:
+            return _WireResp({"results": [], "header": {}})
+        if "semanticscholar" in url:
+            return _WireResp({"data": [], "total": 0})
+        if "eutils" in url:
+            return _WireResp({"esearchresult": {"count": "0", "idlist": []}})
+        return _WireResp({})
+
+    def post(self, url, data=None, json=None, **kw):              # noqa: A002 - the name requests uses
+        url = str(url)
+        self.calls.append((url, dict(data or json or kw.get("params") or {})))
+        if "europepmc" in url or "ebi.ac.uk" in url:
+            return _WireResp({"resultList": {"result": []}, "hitCount": 0, "nextCursorMark": None})
+        return _WireResp({"results": [], "totalHits": 0})
+
+    def sent(self, needle: str, key: str) -> list[str]:
+        return [str(p[key]) for u, p in self.calls if needle in u and key in p]
+
+
+@pytest.fixture()
+def populate(db_conn, monkeypatch):
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    import requests as _real_requests
+
+    import api.relevance as R
+    from search_tables import ensure_search_tables
+    created = ensure_search_tables(db_conn.cursor())
+    wire = _Wire()
+    monkeypatch.setattr(_real_requests, "get", wire.get)
+    monkeypatch.setattr(_real_requests, "post", wire.post)
+    monkeypatch.setattr(P, "_ncbi_get", lambda url, params, timeout=30, use_key=True: wire.get(url, params))
+    monkeypatch.setenv("CORE_API_KEY", "")
+    monkeypatch.setattr(R, "_run_semantic_rerank_inline", lambda *a, **k: 0)
+    monkeypatch.setattr(R, "_run_cross_encoder_rerank", lambda *a, **k: {})
+    monkeypatch.setattr(P, "_run_clustering_background", lambda *a, **k: None)
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda *a, **k: None)
+
+    def _clean():
+        with main.engine.begin() as c:
+            c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": POP_SID})
+            c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": POP_SID})
+            c.execute(text("DELETE FROM source_query_cache"))
+
+    def run(boolean: str, filters: dict) -> dict:
+        _clean()
+        wire.calls.clear()
+        with main.engine.begin() as c:
+            c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters, search_strategy) "
+                             "VALUES (:s, 'plan is populate', :q, 'boolean', CAST(:f AS jsonb), CAST(:st AS jsonb))"),
+                      {"s": POP_SID, "q": boolean, "f": json.dumps(filters),
+                       "st": json.dumps({"general": boolean, "pubmed": boolean})})
+        P._run_user_scenario_populate(POP_SID, boolean, filters, max_results=50, include_live=True,
+                                      auto_pipeline=False, force_live=True)
+        return P._user_scenario_populate_jobs.get(POP_SID) or {}
+
+    yield run, wire
+    _clean()
+    P._user_scenario_populate_jobs.pop(POP_SID, None)
+    if created:
+        with db_conn.cursor() as cur:
+            cur.execute("DROP TABLE document_chunk")
+
+
+@pytest.mark.parametrize("boolean, filters, how", [
+    (BOOLEAN, {"year_min": 2015, "year_max": 2020, "exclude_preprints": True}, "whole"),
+    (SIX_BY_TWELVE, {}, "whole"),
+    (THREE_BY_FORTY, {}, "reduced"),
+    (FIFTY_OR, {}, "parts"),
+], ids=["pasted-tagged-strategy", "over-the-operator-cap-unsplittable", "over-the-url-unsplittable",
+        "split-under-the-operator-cap"])
+def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, boolean, filters, how):
+    """The anti-drift pin, on the wire: the populate runs against APIs that answer nothing,
+    and what it SENT PubMed, Europe PMC and OpenAlex is compared with the plan's `sent` and
+    the live panel's query. The plan used to show OpenAlex an operator-capped reduction the
+    search never sends, and the panel gave PubMed the tagged boolean alone where the search
+    ORs it with the untagged one."""
+    run, wire = populate
+    job = run(boolean, filters)
+    assert job.get("status") != "error", job
+    plan = {r["source"]: r for r in S.source_query_plan(boolean, pubmed=boolean)}
+    live = S.live_source_queries(boolean, boolean, filters)
+    lo, hi = SRC.pubmed_year_bounds(filters)
+    no_pp = S.excludes_preprints(filters)
+
+    # PubMed: the populate's first esearch is the plan's query within the years, and the panel's.
+    terms = wire.sent("esearch.fcgi", "term")
+    assert terms, wire.calls
+    assert terms[0] == S.pubmed_source_term(plan["pubmed"]["sent"][0], lo, hi, no_pp) == live["PubMed"]["query"]
+    if boolean == BOOLEAN:
+        portable = " ".join(S._strip_field_tags(BOOLEAN).split())
+        assert plan["pubmed"]["sent"] == [f"({BOOLEAN}) OR ({portable})"]
+
+    # Europe PMC: one query, the plan's (no filters there) and the panel's.
+    epmc = {q for q in wire.sent("ebi.ac.uk", "query") + wire.sent("europepmc", "query")
+            if not q.endswith("AND (SRC:PPR)")}
+    assert epmc == {live["EuropePMC"]["query"]} == {S.europepmc_source_query(boolean, no_pp)}, epmc
+    if not no_pp:
+        assert epmc == set(plan["europepmc"]["sent"])
+
+    # OpenAlex: the strings the populate sent are the plan's, through the plan's parameter.
+    row = plan["openalex"]
+    assert row["how"] == how == live["OpenAlex"]["how"]
+    scoped = {q.split("title_and_abstract.search:", 1)[1] for q in wire.sent("openalex", "filter")}
+    searched = set(wire.sent("openalex", "search"))
+    # The boolean, whole or in parts, goes through the title-and-abstract filter; a reduced
+    # form or the keywords through the default search.
+    param = "title_and_abstract" if how in ("whole", "parts") else "search"
+    if param == "title_and_abstract":
+        assert scoped == {q.replace(",", " ") for q in row["sent"]}, (scoped, row["sent"])
+        assert searched <= set(row["sent"])
+    else:
+        assert not scoped and searched == set(row["sent"]), (searched, row["sent"])
+    assert row.get("param") == param
+    # The PRISMA card names the reduced form the plan shows, and nothing for a native source.
+    fallback = ((job.get("prisma_identification") or {}).get("keyword_fallback_queries") or {}).get("openalex")
+    assert fallback == (row["sent"][0] if how == "reduced" else None)
+    # The panel sends the search's query when it is one OpenAlex accepts, and says so when not.
+    if "note" not in live["OpenAlex"]:
+        assert [live["OpenAlex"]["query"]] == row["sent"]
+    else:
+        assert S._count_operators(live["OpenAlex"]["query"]) <= S.OPENALEX_MAX_OPERATORS
+        assert live["OpenAlex"]["param"] == param

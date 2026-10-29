@@ -986,7 +986,9 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                       title={st.error || t(`scenarioDetail.queries.sourceStatus.${st.status}`)}
                       className={`rounded px-2 py-0.5 ${
                         st.status === "ok" ? "bg-emerald-900/40 text-emerald-300"
-                        : st.status === "empty" ? "bg-white/5 text-forest-400"
+                        // Une source que les filtres écartent (les préprints exclus) n'a pas
+                        // échoué : neutre, comme une source qui n'a rien trouvé.
+                        : st.status === "empty" || st.status === "skipped" ? "bg-white/5 text-forest-400"
                         : st.status === "partial" ? "bg-amber-900/40 text-amber-300"
                         : st.status === "timeout" ? "bg-amber-900/30 text-amber-300/80"
                         : "bg-rose-900/40 text-rose-300"}`}
