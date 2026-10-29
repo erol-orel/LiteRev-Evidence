@@ -75,8 +75,10 @@ WHERE EXISTS (SELECT 1 FROM article_scenarios ars
               WHERE ars.document_id = d.id AND ars.scenario_id = :sid)
 ```
 Notes:
-- The `ix_article_scenarios_document` / `ix_article_scenarios_scenario` indexes
-  (shipped in #122) make the EXISTS cheap.
+- The `ix_article_scenarios_document` index and the primary key of
+  `article_scenarios` (scenario_id, document_id) make the EXISTS cheap.
+  (`ix_article_scenarios_scenario`, shipped in #122, repeated the head of that primary
+  key and is dropped at startup since WP-17.)
 - Some sites also write `scenario_type` (document insert) - keep writing it for now
   (harmless, and useful as a provenance field) but stop *reading* it for scoping.
 - The screening endpoints' `AND scenario_type = :sid` gate becomes the membership
