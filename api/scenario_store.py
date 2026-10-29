@@ -880,6 +880,7 @@ SCENARIO_CHILD_TABLES = (
     "scenario_learning",
     "scenario_reviewer",
     "double_blind_audit",
+    "double_blind_suggested",
     "alert_subscriptions",
     "situation_report_scenarios",
 )
@@ -914,13 +915,21 @@ class ScenarioDeleted(Exception):
 #: lisent à chaque étape (`scenario_deleted`) et s'arrêtent ; ils continuaient d'écrire
 #: des liens, des réglages et des scores pour un scénario disparu (audit A4-19). Un autre
 #: processus de l'API le voit par la base : la ligne du scénario n'existe plus. Les
-#: identifiants sont tirés au hasard et jamais réutilisés : rien n'a à effacer l'entrée.
+#: identifiants sont tirés au hasard et jamais réutilisés : une suppression validée n'a
+#: pas à effacer l'entrée. Une suppression qui échoue, si (`unmark_scenario_deleted`).
 _DELETED_SCENARIOS: dict[str, float] = {}
 
 
 def mark_scenario_deleted(scenario_id: str) -> None:
     import time
     _DELETED_SCENARIOS[str(scenario_id)] = time.time()
+
+
+def unmark_scenario_deleted(scenario_id: str) -> None:
+    """La suppression n'a pas eu lieu (sa transaction a échoué) : le scénario existe
+    toujours. Le drapeau resté levé jusqu'au redémarrage arrêtait chaque pipeline et
+    chaque recherche lancés pour lui, sans rien lier."""
+    _DELETED_SCENARIOS.pop(str(scenario_id), None)
 
 
 def scenario_deleted(scenario_id: str) -> bool:

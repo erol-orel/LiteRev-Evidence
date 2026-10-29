@@ -37,6 +37,7 @@ from .scenario_store import (
     scenario_threshold_info,
     screening_status_sql,
     set_scenario_exclude_preprints,
+    unmark_scenario_deleted,
 )
 from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_decision_sql,
                           budget_resume_sql, relaunch_new_scenario_hours)
@@ -728,7 +729,9 @@ def _scenario_job_active(scenario_id: str) -> bool:
 def _cancel_scenario_jobs(scenario_id: str) -> list[str]:
     """La recherche et le pipeline en cours de ce scénario, marqués annulés. Leurs fils
     lisent `scenario_deleted` à l'étape suivante et s'arrêtent ; l'interface lit ici
-    qu'ils l'ont été. Renvoie ce qui a été annulé."""
+    qu'ils l'ont été. Appelée une fois la suppression validée : un fil qui a lu le drapeau
+    pendant la transaction s'est déjà arrêté et l'a dit (`cancelled`), il compte aussi.
+    Renvoie ce qui a été annulé."""
     cancelled: list[str] = []
     with _pipeline_jobs_lock:
         job = _user_scenario_pipeline_jobs.get(scenario_id)
@@ -737,12 +740,16 @@ def _cancel_scenario_jobs(scenario_id: str) -> list[str]:
             job["message"] = "Scénario supprimé : le pipeline s'arrête à son étape suivante."
             job["overall_status"] = "cancelled"
             cancelled.append("pipeline")
+        elif job is not None and job.get("cancelled"):
+            cancelled.append("pipeline")
     with _populate_jobs_lock:
         job = _user_scenario_populate_jobs.get(scenario_id)
         if job is not None and job.get("status") == "running":
             job["cancelled"] = True
             job["message"] = "Scénario supprimé : la recherche s'arrête."
             job["status"] = "cancelled"
+            cancelled.append("search")
+        elif job is not None and job.get("cancelled"):
             cancelled.append("search")
     return cancelled
 
@@ -1085,14 +1092,25 @@ def delete_user_scenario(scenario_id: str, _: None = Depends(require_api_key)) -
     modèles sur le disque, et un pipeline en cours continuait d'écrire liens, réglages et
     scores pour un scénario qui n'existait plus (audit A4-19). Les tables sont celles de
     `SCENARIO_CHILD_TABLES` ; la recherche et le pipeline en cours sont marqués annulés,
-    s'arrêtent à leur étape suivante et effacent ce qu'ils auraient réécrit entre-temps."""
+    s'arrêtent à leur étape suivante et effacent ce qu'ils auraient réécrit entre-temps.
+
+    Le drapeau est levé AVANT la transaction, pour que ce qui tourne cesse d'écrire pendant
+    qu'elle efface, et baissé si elle échoue : le scénario existe alors toujours, et le
+    drapeau resté levé arrêtait chacun de ses pipelines et de ses recherches jusqu'au
+    redémarrage. Les jobs ne sont marqués annulés qu'une fois la suppression validée : un
+    job marqué annulé ne compte plus comme en cours, et une recherche aurait pu être
+    relancée à côté de celle qui continuait."""
     _get_user_scenario_or_404(scenario_id)
     mark_scenario_deleted(scenario_id)
+    try:
+        with engine.begin() as conn:
+            files = _scenario_files(conn, scenario_id)
+            removed = delete_scenario_children(conn, [scenario_id])
+            conn.execute(text("DELETE FROM user_scenarios WHERE id = :id"), {"id": scenario_id})
+    except Exception:
+        unmark_scenario_deleted(scenario_id)
+        raise
     cancelled = _cancel_scenario_jobs(scenario_id)
-    with engine.begin() as conn:
-        files = _scenario_files(conn, scenario_id)
-        removed = delete_scenario_children(conn, [scenario_id])
-        conn.execute(text("DELETE FROM user_scenarios WHERE id = :id"), {"id": scenario_id})
     n_files = _remove_scenario_files(scenario_id, files)
     return {"deleted": True, "id": scenario_id, "jobs_cancelled": cancelled,
             "rows_removed": {k: v for k, v in removed.items() if v}, "files_removed": n_files}

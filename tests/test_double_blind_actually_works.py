@@ -74,6 +74,7 @@ def seeded(db_conn):
         if cur.fetchone()[0]:
             main._ensure_scenario_settings_table()
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Double blind', 'avian influenza', 'boolean', '{}')", (SID,))
@@ -89,6 +90,7 @@ def seeded(db_conn):
     yield db_conn
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         db_conn.commit()
 

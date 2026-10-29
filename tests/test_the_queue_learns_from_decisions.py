@@ -145,6 +145,7 @@ def seeded(db_conn, monkeypatch):
         main._ensure_learning_tables()
         cur.execute("DELETE FROM scenario_learning WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         # The settings row outlives the tables above, and the audit sample is one of its
         # columns: left on by a run that switched it on, it draws every below-threshold
         # article into the blind sample and the queue tests read a different queue than
@@ -173,6 +174,7 @@ def seeded(db_conn, monkeypatch):
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM scenario_learning WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         db_conn.commit()

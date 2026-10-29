@@ -1236,13 +1236,21 @@ export interface ScenarioPrisma {
       records_identified_databases: number;
       records_identified_library: number;
       by_source: Record<string, number>;
+      /** The sources this search replayed from the source cache (no call, the answer of
+       *  an earlier search), and among them what the sum below did not count again,
+       *  per source: an earlier search of the same query had counted it. */
+      replayed_sources?: string[];
+      replayed_not_counted?: Record<string, number>;
     }>;
     rounds_count?: number;
-    /** The exact sums over every stored search. Served only past one known search: with a
-     *  single one they would repeat the figures above and read as a total they are not. */
+    /** The sums over every stored search. Served only past one known search: with a
+     *  single one they would repeat the figures above and read as a total they are not.
+     *  A source replayed from the cache counts once per query, so the searches can add up
+     *  to more than the sum: `records_replayed_not_counted` is the difference. */
     by_source_all?: Record<string, number>;
     records_identified_databases_all?: number;
     records_identified_library_all?: number;
+    records_replayed_not_counted?: number;
     /** A review searched before the searches were kept has no recoverable history. What
      *  remains of its earlier searches is the records kept from them, so this is a FLOOR
      *  for what the databases returned, never a total. */
@@ -2724,10 +2732,11 @@ export interface KappaStats {
   agreements: Record<string, number>;
   matrix: Record<string, Record<string, number>>;
   /** The top-level figures are the relevant set's. Each stratum is reported apart: the
-   *  relevant set (the machine's selection plus hand inclusions) and the audit sample
-   *  drawn below the threshold. */
+   *  relevant set (the machine's selection plus hand inclusions), the model's suggestions
+   *  served below the threshold, and the audit sample drawn below the threshold. A pair
+   *  belongs to the stratum the queue served it under. */
   covers?: string;
-  strata?: { relevant: KappaStratum; audit_sample: KappaStratum };
+  strata?: { relevant: KappaStratum; suggested?: KappaStratum; audit_sample: KappaStratum };
   /** Size of the below-threshold audit sample (0 = switched off). */
   audit_sample_size?: number;
 }
