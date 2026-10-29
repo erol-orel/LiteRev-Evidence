@@ -1445,10 +1445,12 @@ export async function fetchScenarioClustering(
   return response.json();
 }
 
-/** Poll a background clustering job; the result comes back in the current UI language. */
+/** Poll a background clustering job; the result comes back in the current UI language.
+ *  `poll=true` only reads: it never starts or restarts a computation. It was a second
+ *  route, the status one, which served the same bytes once done (audit A0-13). */
 export async function fetchScenarioClusteringStatus(scenarioId: string): Promise<ScenarioClustering & { error?: string }> {
   const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/clustering/status?lang=${currentLang()}`);
+  const response = await safeFetch(`${base}/${scenarioId}/clustering?poll=true&lang=${currentLang()}`);
   if (!response.ok) throw new Error(httpMessage(response.status));
   return response.json();
 }

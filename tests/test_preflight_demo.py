@@ -37,7 +37,7 @@ class FakeApi:
             return 200, {"title": "Flu surveillance", "corpus_stats": {"total": 40}}
         if path.endswith("/counts"):
             return 200, {"consistent": True}
-        if "/clustering/status" in path:
+        if "/clustering?poll=true" in path:
             return 200, {"status": "done", "clusters": [{}, {}], "n_docs": 40, "lang": "en", "from_cache": True}
         if "/clustering" in path:
             return 200, {"status": "running"}

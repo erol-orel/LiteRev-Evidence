@@ -180,7 +180,8 @@ class Preflight:
             self.add("FAIL", f"{sid}: clustering", f"HTTP {status}")
         else:
             if str(body.get("status", "")) in GENERATING:
-                body = self.wait_until(f"/user-scenarios/{sid}/clustering/status?lang={lang}",
+                # `poll=true` only reads, never starts (the former status route, WP-16).
+                body = self.wait_until(f"/user-scenarios/{sid}/clustering?poll=true&lang={lang}",
                                        lambda b: b.get("status") == "done" or bool(b.get("clusters")), f"{sid}: clustering")
             if body and body.get("clusters") is not None:
                 n = len(body.get("clusters") or [])
