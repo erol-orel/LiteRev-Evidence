@@ -1071,6 +1071,39 @@ def _reusable_spec(scenario_id: str, evidence_fingerprint: str) -> tuple[dict | 
     return None, None
 
 
+def _confirm_spec_is_current(scenario_id: str) -> bool:
+    """Date le spec actif d'aujourd'hui sans le réécrire : son évidence n'a pas bougé.
+
+    La même règle que le rapport (`evidence._confirm_brief_is_current`) et les actions.
+    `variables_generated_at` est la date que lit le panneau de complétude : un spec
+    réutilisé sans être daté restait « plus vieux que le corpus » après toute passe qui
+    date le corpus sans changer le sous-ensemble pertinent, et le rebuild du panneau, qui
+    retombe sur cette réutilisation, n'y changeait rien. La date d'écriture du spec reste
+    `_meta.generated_at`, jamais touchée ici.
+
+    La projection SEIR se juge périmée quand elle est plus vieille que le spec : celle qui
+    était à jour de CE spec est datée avec lui, et non recalculée pour les mêmes nombres
+    (audit A6-06). Une projection déjà périmée le reste. Ne lève pas."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE scenario_settings
+                SET variables_generated_at = NOW(),
+                    seir_projection_generated_at = CASE
+                        WHEN seir_projection_json IS NOT NULL
+                         AND seir_projection_generated_at IS NOT NULL
+                         AND (variables_generated_at IS NULL
+                              OR seir_projection_generated_at >= variables_generated_at)
+                        THEN NOW() ELSE seir_projection_generated_at END,
+                    updated_at = NOW()
+                WHERE scenario_id = :sid
+            """), {"sid": scenario_id})
+        return True
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"Variables {scenario_id}: date du spec non confirmée ({_e})")
+        return False
+
+
 def _generate_variables_from_pico(scenario_id: str, persist: str = "active", lang: str | None = None,
                                   progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """
@@ -1313,9 +1346,11 @@ Retourne UNIQUEMENT le JSON valide."""
                 # Le spec ACTIF est déjà celui de cette évidence : rien à réécrire. La
                 # réécriture le rétrogradait « non validé », effaçait ses traductions et
                 # forçait la projection SEIR à se refaire pour les mêmes nombres
-                # (audit A6-06). Ce qui est rendu dit la réutilisation, la ligne ne bouge pas.
+                # (audit A6-06). Ce qui est rendu dit la réutilisation ; la ligne n'est
+                # que DATÉE de ce constat (`_confirm_spec_is_current`).
                 variables["_meta"] = {**(variables.get("_meta") or {}), "reused": True,
                                       "reused_at": datetime.now(timezone.utc).isoformat()}
+                _confirm_spec_is_current(scenario_id)
                 _beat("done")
                 return variables
         else:
