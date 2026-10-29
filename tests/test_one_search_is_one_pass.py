@@ -944,6 +944,50 @@ def test_the_pin_routes_ask_for_a_launch_only_if_something_changed(seeded, monke
     assert "_launch_full_pipeline(existing, lang=lang, only_if_changed=True)" in src
 
 
+def test_one_column_dates_the_last_run_that_completed_and_the_sha_goes_with_it(seeded, monkeypatch):
+    """`pipeline_done_at` has one meaning for the pin (WP-08) and for the restart (#419): the
+    end of the last run that completed. The sha is written with it, and only with it: a run
+    stopped by the daily ceiling, or whose extraction still runs, has not completed, so it
+    writes no date and clears the sha of the run before, whose outputs it rewrote; the end of
+    the extraction writes both; a move of the corpus after the run began reading withholds
+    the sha, as at the end of the run."""
+    from api.scenario_store import mark_corpus_moved
+    with seeded.cursor() as cur:
+        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ")
+    sha = S.pipeline_run_sha(SID, QUERY, "fr")
+
+    def _state():
+        with seeded.cursor() as cur:
+            cur.execute("SELECT pipeline_done_at > NOW() - interval '1 hour', pipeline_done_sha,"
+                        " pipeline_budget_paused_at IS NOT NULL FROM user_scenarios WHERE id = %s", (SID,))
+            return cur.fetchone()
+
+    def _a_previous_run():
+        with seeded.cursor() as cur:
+            cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', pipeline_budget_paused_at = NULL,"
+                        " pipeline_done_at = NOW() - interval '1 day', pipeline_done_sha = %s WHERE id = %s",
+                        (sha, SID))
+
+    _a_previous_run()
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, budget_paused_at=time.time(), done_sha=sha)
+    assert _state() == (False, None, True), "a run stopped by the ceiling is not a completed run"
+
+    _a_previous_run()
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, extraction_left_running=True, done_sha=sha)
+    assert _state() == (False, None, False), "the end of the extraction says whether the run completed"
+    P._close_pipeline_after_extraction(SID, None, done_sha=sha, read_from=P._pipeline_read_mark(SID))
+    assert _state() == (True, sha, False)
+    assert S._pipeline_is_current(SID, QUERY, "fr") is True
+
+    _a_previous_run()
+    read_from = P._pipeline_read_mark(SID)
+    with main.engine.begin() as c:
+        mark_corpus_moved(c, SID)
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, done_sha=sha, read_from=read_from)
+    assert _state() == (True, None, False), "a move the run never read was recorded as read"
+    assert S._pipeline_is_current(SID, QUERY, "fr") is False
+
+
 def test_a_finished_pipeline_writes_what_it_read(seeded, monkeypatch):
     P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3,
                             done_sha=S.pipeline_run_sha(SID, QUERY, "fr"))
@@ -1058,8 +1102,11 @@ def test_a_pass_is_dated_from_what_it_read_not_from_when_it_ended(seeded, monkey
     """The sha was dated with the END of the run, so a move another actor made while it
     ran, after the generators had read the relevant subset (a search run again, a
     reviewer's decision), was dated before it, and the pin answered `up_to_date` on a
-    brief written before that move (review of WP-08). The pass is dated from the moment
-    it starts reading, its own moves of the corpus behind it."""
+    brief written before that move (review of WP-08). The run takes the moment it starts
+    reading, its own moves of the corpus behind it, and a move after that moment withholds
+    its sha. `pipeline_done_at` stays the END of the last run that completed: one column,
+    one meaning, which a restart also reads to tell a new scenario from an existing one
+    (#419, `schema_boot.new_scenario_sql`)."""
     from api.scenario_store import mark_corpus_moved
     _choose_threshold(seeded)
     other_actor = {"move": False}
@@ -1087,8 +1134,8 @@ def test_a_pass_is_dated_from_what_it_read_not_from_when_it_ended(seeded, monkey
                         " FROM scenario_settings WHERE scenario_id = %s) FROM user_scenarios WHERE id = %s",
                         (SID, SID))
             has_sha, dated_before_the_move = cur.fetchone()
-        assert has_sha, "the run produced its outputs: its sha is written"
-        assert dated_before_the_move, "the pass was dated from its end, after the move it never read"
+        assert not has_sha, "a move the run never read was recorded as read"
+        assert not dated_before_the_move, "`pipeline_done_at` is the end of the run, after the move"
         assert S._pipeline_is_current(SID, QUERY, "fr") is False
         assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "started"
         _wait_for(launched, 1)
