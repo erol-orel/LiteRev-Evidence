@@ -18,6 +18,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.responses import PlainTextResponse
 from sqlalchemy import create_engine
 
 
@@ -555,10 +556,18 @@ _SECURITY_HEADERS_RAW = tuple((name.lower().encode("latin-1"), value.encode("lat
 
 
 class SecurityHeadersMiddleware:
-    """SECURITY_HEADERS on every HTTP answer that does not set them itself.
+    """SECURITY_HEADERS on every HTTP answer that does not set them itself, a 500 included.
 
     Plain ASGI rather than `BaseHTTPMiddleware`: it only touches the first message of the
-    answer, so a stream (the assistant's events, an export) leaves as it is produced."""
+    answer, so a stream (the assistant's events, an export) leaves as it is produced.
+
+    Starlette's ServerErrorMiddleware, which turns an unhandled exception into a 500, sits
+    outside every user middleware, this one included: its 500 left with none of the four
+    headers. So an exception that reaches this layer before any answer started gets the
+    same plain 500 here, with the headers, and is raised again: ServerErrorMiddleware sees
+    the answer started, sends nothing more, and passes the exception on to the server's
+    log. The app registers no 500 handler; one added later would have its answer replaced
+    by this one, and would have to be sent from here instead."""
 
     def __init__(self, app) -> None:
         self.app = app
@@ -568,15 +577,25 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        started = False
+
         async def send_with_headers(message) -> None:
+            nonlocal started
             if message["type"] == "http.response.start":
+                started = True
                 headers = _raw_headers(message)
                 present = {k.lower() for k, _ in headers}
                 headers += [(k, v) for k, v in _SECURITY_HEADERS_RAW if k not in present]
                 message["headers"] = headers
             await send(message)
 
-        await self.app(scope, receive, send_with_headers)
+        try:
+            await self.app(scope, receive, send_with_headers)
+        except Exception:
+            if not started:
+                await PlainTextResponse("Internal Server Error", status_code=500)(
+                    scope, receive, send_with_headers)
+            raise
 
 
 # Added last, so outermost: the answers the middlewares added before it produce themselves
