@@ -32,6 +32,18 @@ def test_no_workflow_prints_a_journal_or_a_log_file():
     assert not offending, "\n".join(offending)
 
 
+def test_only_the_owner_runs_the_server_command():
+    """The `custom` option runs any shell command on the production server. A private
+    repository on this plan offers no required reviewer on the environment, so the job
+    itself runs only when the repository owner started it, and re-ran it."""
+    text = (ROOT / ".github" / "workflows" / "server-command.yml").read_text(encoding="utf-8")
+    job = text[text.index("jobs:"):]
+    guard = re.search(r"^\s+if:\s*(.+)$", job[:job.index("environment: production-admin")], flags=re.M)
+    assert guard, "the server command job has no owner guard before its environment"
+    assert "github.actor == github.repository_owner" in guard.group(1)
+    assert "github.triggering_actor == github.repository_owner" in guard.group(1)
+
+
 def test_the_server_command_has_no_log_option():
     text = (ROOT / ".github" / "workflows" / "server-command.yml").read_text(encoding="utf-8")
     options = re.findall(r"^\s+- ([a-z0-9-]+)\s*(?:#.*)?$", text, flags=re.M)

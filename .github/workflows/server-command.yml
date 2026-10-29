@@ -40,6 +40,10 @@ jobs:
     # Pour activer la revue : Settings → Environments → production-admin →
     # Required reviewers. Tant qu'aucune règle n'est configurée, cet
     # environnement se comporte comme avant (aucune approbation requise).
+    # Le dépôt est privé : GitHub n'y offre plus la revue requise sur ce plan. La
+    # commande ne part donc que si le propriétaire du dépôt l'a lancée (et relancée) :
+    # un collaborateur, qui peut déclencher un workflow, n'exécute rien sur le serveur.
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     environment: production-admin
     concurrency:
       # Groupe partagé avec le déploiement : sérialise les opérations prod pour
