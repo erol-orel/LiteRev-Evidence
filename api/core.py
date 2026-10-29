@@ -354,6 +354,14 @@ def client_ip(request: Request) -> str:
 #: An answer of at least this many bytes leaves gzip-compressed when the client accepts it.
 #: Nothing was: 311 KB of JSON for the scenario list on every page.
 GZIP_MINIMUM_SIZE = 1024
+#: nginx's gzip_comp_level (deploy.sh, step 7), not Starlette's default 9. Every Starlette
+#: release up to 1.0 compresses inside the async send, on the API's only event loop: while
+#: a large answer is compressed, every other request waits, the assistant's event streams
+#: included (later releases move a body of 128 KiB or more to a worker thread, but the
+#: server keeps whatever pip installed first). Measured on a 26.8 MB JSON answer (WP-15
+#: review): an 11-byte request behind it waited 1.36 s at level 9 and 0.64 s at level 5,
+#: for an output 1.4% larger. The corpus pages of 19 to 109 MB are WP-16's and A0-02's.
+GZIP_COMPRESS_LEVEL = 5
 #: Content types never compressed: an event stream must leave event by event (the
 #: assistant's answer, token by token), and an already compressed format (an xlsx is a
 #: zip) would only cost CPU. A trailing slash or dot names a family.
@@ -405,11 +413,13 @@ class CompressionMiddleware:
     end. Every one of them passes untouched an answer that already declares a
     Content-Encoding. So the inner layer marks the answers to leave alone with
     `Content-Encoding: identity`, and this outer layer takes the mark off before the answer
-    leaves: nothing of it reaches the client."""
+    leaves: nothing of it reaches the client. The level is GZIP_COMPRESS_LEVEL, nginx's."""
 
-    def __init__(self, app, minimum_size: int = GZIP_MINIMUM_SIZE) -> None:
+    def __init__(self, app, minimum_size: int = GZIP_MINIMUM_SIZE,
+                 compresslevel: int = GZIP_COMPRESS_LEVEL) -> None:
         self.app = app
-        self.gzip = GZipMiddleware(_MarkUncompressed(app), minimum_size=minimum_size)
+        self.gzip = GZipMiddleware(_MarkUncompressed(app), minimum_size=minimum_size,
+                                   compresslevel=compresslevel)
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
@@ -428,7 +438,8 @@ class CompressionMiddleware:
 # Added FIRST, so innermost: it sees the router's answer whole. Outside the limiter below,
 # a `BaseHTTPMiddleware` that relays every answer as a stream, GZipMiddleware compressed
 # even a 22-byte answer and dropped every Content-Length.
-app.add_middleware(CompressionMiddleware, minimum_size=GZIP_MINIMUM_SIZE)
+app.add_middleware(CompressionMiddleware, minimum_size=GZIP_MINIMUM_SIZE,
+                   compresslevel=GZIP_COMPRESS_LEVEL)
 
 
 @app.middleware("http")

@@ -205,6 +205,34 @@ def test_an_export_stream_and_a_json_answer_are_still_compressed(starlette, requ
     assert len(gzip.decompress(b"".join(bodies))) > 5000
 
 
+def _gzip_xfl(app, path: str) -> int:
+    """The XFL byte of the gzip header the app sends: 2 at level 9, 4 at level 1, 0 between
+    (RFC 1952; zlib and Python's gzip module both write it so)."""
+    headers, bodies = _drive(app, path)
+    assert headers.get("content-encoding") == "gzip", headers
+    stream = b"".join(bodies)
+    assert stream[:2] == b"\x1f\x8b", "not a gzip stream"
+    return stream[8]
+
+
+def test_the_api_compresses_at_nginx_s_level_not_starlette_s_nine():
+    """WP-15 review: Starlette up to 1.0 compresses on the API's only event loop. At its
+    default level 9, a 26.8 MB answer held every other request 1.36 s; at 5, 0.64 s, for an
+    output 1.4% larger. The level is nginx's own gzip_comp_level."""
+    assert core.GZIP_COMPRESS_LEVEL == 5
+    nginx = re.search(r"nginx_http_line gzip_comp_level (\d+)", _step7())
+    assert nginx and int(nginx.group(1)) == core.GZIP_COMPRESS_LEVEL, "the API and nginx disagree"
+    from starlette.middleware.gzip import GZipMiddleware
+
+    # The probe tells the levels apart, so a level 9 would be caught.
+    assert _gzip_xfl(GZipMiddleware(_stream_app(), minimum_size=1024, compresslevel=9), "/big") == 2
+    assert _gzip_xfl(core.CompressionMiddleware(_stream_app()), "/big") == 0
+    assert _gzip_xfl(core.CompressionMiddleware(_stream_app(), compresslevel=9), "/big") == 2, \
+        "the level is passed on to GZipMiddleware"
+    # The real app, its whole stack: the level reaches the answer.
+    assert _gzip_xfl(main.app, BIG_ROUTE) == 0
+
+
 # ── the four headers ─────────────────────────────────────────────────────────────────
 
 def _assert_four_headers_once(r):
@@ -805,6 +833,224 @@ def test_the_tool_uses_the_standard_library_only():
     Python: nothing outside the standard library."""
     imported = set(re.findall(r"^(?:from|import) (\w+)", SITE_TOOL.read_text(encoding="utf-8"), flags=re.M))
     assert imported <= {"__future__", "argparse", "fnmatch", "glob", "os", "sys", "typing"}, imported
+
+
+# ── the proxy the API trusts: read on every deploy (WP-15 review) ────────────────────
+# client_ip reads the visitor's address in the last place of X-Forwarded-For. The plan
+# asked to confirm on the server that nginx puts it there and that uvicorn listens on the
+# loopback only; the change described them without reading them. The deploy now reads both,
+# and uvicorn's options, on every deploy, and writes what it saw in its (public) log.
+
+_NGINX_CONF = """user www-data;
+events { worker_connections 768; }
+http {
+    include mime.types;
+    gzip on;
+    include conf.d/*.conf;
+    include sites-enabled/*;
+}
+"""
+
+
+def _nginx_tree(tmp_path: Path, site: str, extra: dict | None = None) -> Path:
+    """An /etc/nginx laid out as Ubuntu's: nginx.conf, mime.types, the site linked."""
+    etc = tmp_path / "etc" / "nginx"
+    for d in ("conf.d", "sites-available", "sites-enabled"):
+        (etc / d).mkdir(parents=True, exist_ok=True)
+    (etc / "nginx.conf").write_text(_NGINX_CONF, encoding="utf-8")
+    (etc / "mime.types").write_text("types { text/html html; application/json json; }\n", encoding="utf-8")
+    for name, text in (extra or {}).items():
+        (etc / name).write_text(text, encoding="utf-8")
+    _install_site(etc, site)
+    return etc
+
+
+def _proxy_lines(etc: Path, port: int = 8000) -> list[str]:
+    done = subprocess.run([sys.executable, "-I", str(SITE_TOOL), "proxy", "--conf-dir", str(etc),
+                           "--port", str(port), str(etc / "nginx.conf")],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.splitlines()
+
+
+def test_the_tool_reads_the_production_site_s_proxy(tmp_path):
+    etc = _nginx_tree(tmp_path, _SITE)
+    site = etc / "sites-enabled" / "literev"
+    assert _proxy_lines(etc) == [
+        f"OK - {site}:6 location /api/ : proxy_pass http://127.0.0.1:8000/ ; "
+        f"X-Forwarded-For $proxy_add_x_forwarded_for ({site}:7) ; X-Forwarded-Proto non posé"]
+
+
+_PROXY_PARAMS = ("proxy_set_header Host $http_host;\n"
+                 "proxy_set_header X-Real-IP $remote_addr;\n"
+                 "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+                 "proxy_set_header X-Forwarded-Proto $scheme;\n")
+
+
+def test_the_tool_follows_ubuntu_s_proxy_params_and_an_upstream(tmp_path):
+    """`include proxy_params;` is how Ubuntu's sites usually set the header: a grep on
+    sites-enabled would not see it."""
+    site_text = ("upstream literev_api { server 127.0.0.1:8000 max_fails=3; }\n"
+                 "server {\n    location /api/ {\n        include proxy_params;\n"
+                 "        proxy_pass http://literev_api/;\n    }\n"
+                 "    location /other/ { proxy_pass http://127.0.0.1:9000/; }\n}\n")
+    etc = _nginx_tree(tmp_path, site_text, {"proxy_params": _PROXY_PARAMS})
+    lines = _proxy_lines(etc)
+    params = etc / "proxy_params"
+    assert lines == [
+        f"OK - {etc / 'sites-enabled' / 'literev'}:5 location /api/ : proxy_pass http://literev_api/ ; "
+        f"X-Forwarded-For $proxy_add_x_forwarded_for ({params}:3) ; "
+        f"X-Forwarded-Proto $scheme ({params}:4)"], lines
+
+
+def test_a_location_that_sets_one_proxy_header_inherits_none(tmp_path):
+    """nginx's rule, the same as add_header's: the server's X-Forwarded-For does not reach a
+    location that sets a proxy_set_header of its own. Without it, nginx relays the client's
+    own X-Forwarded-For untouched."""
+    site_text = ("server {\n    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+                 "    location /api/ {\n        proxy_set_header Host $host;\n"
+                 "        proxy_pass http://127.0.0.1:8000/;\n    }\n"
+                 "    location /api2/ {\n        proxy_pass http://localhost:8000/;\n    }\n}\n")
+    etc = _nginx_tree(tmp_path, site_text)
+    lines = _proxy_lines(etc)
+    assert len(lines) == 2, lines
+    assert lines[0].startswith("ATTENTION - ") and "location /api/ " in lines[0], lines
+    assert "X-Forwarded-For non posé : nginx relaie celui du client tel quel" in lines[0]
+    assert lines[1].startswith("OK - ") and "location /api2/ " in lines[1], lines
+    assert f"({etc / 'sites-enabled' / 'literev'}:2)" in lines[1], "inherited from the server"
+
+
+@pytest.mark.parametrize("directive,verdict", [
+    ("proxy_set_header X-Forwarded-For $remote_addr;", "OK - "),
+    ("proxy_set_header X-Forwarded-For $http_x_forwarded_for;", "ATTENTION - "),
+    ("proxy_set_header x-forwarded-for $proxy_add_x_forwarded_for;\n"
+     "        proxy_set_header X-Forwarded-For $remote_addr;", "ATTENTION - "),
+    ("", "ATTENTION - "),
+])
+def test_what_x_forwarded_for_must_say(tmp_path, directive, verdict):
+    site_text = f"server {{\n    location /api/ {{\n        {directive}\n        proxy_pass http://127.0.0.1:8000;\n    }}\n}}\n"
+    etc = _nginx_tree(tmp_path, site_text)
+    lines = _proxy_lines(etc)
+    assert len(lines) == 1 and lines[0].startswith(verdict), lines
+
+
+def test_nothing_found_or_unreadable_is_said_and_no_user_part_is_printed(tmp_path):
+    site_text = ("server {\n    location / { include missing.conf; include loop.conf; }\n"
+                 "    location /api/ { proxy_pass http://u:hunter2@127.0.0.1:8000/;"
+                 " proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; }\n}\n")
+    etc = _nginx_tree(tmp_path, site_text, {"loop.conf": "include loop.conf;\n"})
+    lines = _proxy_lines(etc)
+    assert "hunter2" not in "\n".join(lines)
+    assert lines[0].startswith("OK - ") and "proxy_pass http://127.0.0.1:8000/ ;" in lines[0], lines
+    assert f"NOTE - {etc / 'missing.conf'} : fichier inclus illisible, non lu" in lines
+    assert any("inclusions au-delà de 5 niveaux, non suivies" in line for line in lines), "a loop ends"
+    assert _proxy_lines(etc, port=8001) == [
+        "NOTE - aucun proxy_pass vers le port 8001 : X-Forwarded-For non vérifié"] + lines[1:]
+    broken = subprocess.run([sys.executable, "-I", str(SITE_TOOL), "proxy", str(tmp_path / "none.conf")],
+                            capture_output=True, text=True, timeout=60)
+    assert broken.returncode == 1 and broken.stdout.startswith("NOTE - "), broken
+
+
+def _proxy_report_text() -> str:
+    text = _deploy_text()
+    start, end = text.index("# >>> proxy_report"), text.index("# <<< proxy_report")
+    return text[start:end]
+
+
+def test_the_deploy_reads_the_proxy_after_the_health_check():
+    text = _deploy_text()
+    call = text.index("\nproxy_report || true\n")
+    assert text.index('echo "  Health  : $HEALTH"') < call < text.index("DEPLOY OK"), \
+        "read once the API answers, and never able to fail the deploy"
+    report = _proxy_report_text()
+    for forbidden in ("systemctl restart", "systemctl reload", "daemon-reload", "sed -i", " > /etc",
+                      "-p Environment", "EnvironmentFile"):
+        assert forbidden not in report, forbidden
+
+
+_PROXY_SYSTEMCTL_STUB = """#!/bin/bash
+case "$*" in
+  *"-p ExecStart"*) echo "$STUB_EXECSTART" ;;
+  *"-p MainPID"*) echo "$STUB_MAINPID" ;;
+  *) echo "systemctl $*" >> "$CALLS" ;;
+esac
+"""
+_SS_STUB = """#!/bin/bash
+echo "ss $*" >> "$CALLS"
+[ -n "${STUB_SS:-}" ] || exit 1
+printf '%s\\n' "$STUB_SS"
+"""
+_EXECSTART = ("{ path=/opt/literev-api/.venv/bin/uvicorn ; argv[]=/opt/literev-api/.venv/bin/uvicorn "
+              "main:app --host 127.0.0.1 --port 8000 --ssl-keyfile-password hunter2 ; "
+              "ignore_errors=no ; start_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }")
+
+
+@pytest.fixture()
+def proxy_report(tmp_path):
+    """deploy.sh's proxy_report, run by bash against a sandbox /etc/nginx, stand-in systemctl
+    and ss, and a real process whose environment plays the API's."""
+    if not shutil.which("bash") or not Path("/proc/self/environ").exists():
+        pytest.skip("bash and /proc are needed")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, body in (("systemctl", _PROXY_SYSTEMCTL_STUB), ("ss", _SS_STUB)):
+        (bindir / name).write_text(body, encoding="utf-8")
+        (bindir / name).chmod(0o755)
+    calls = tmp_path / "calls.log"
+    procs: list[subprocess.Popen] = []
+
+    def run(site: str = _SITE, ss: str = "LISTEN 0 2048 127.0.0.1:8000 0.0.0.0:*",
+            execstart: str = _EXECSTART, api_env: dict | None = None) -> str:
+        etc = _nginx_tree(tmp_path / f"t{len(procs)}", site)
+        api = subprocess.Popen([shutil.which("sleep") or "sleep", "60"], env={"OPENAI_API_KEY": "sk-hunter2", **(api_env or {})})
+        procs.append(api)
+        script = tmp_path / "proxy.sh"
+        script.write_text(f"set -euo pipefail\nVENV_PY={sys.executable}\nNGINX_SITE_TOOL={SITE_TOOL}\n"
+                          + _proxy_report_text().replace("/etc/nginx", str(etc))
+                          + "proxy_report || true\necho END\n", encoding="utf-8")
+        calls.write_text("", encoding="utf-8")
+        env = {"PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}", "CALLS": str(calls),
+               "HOME": str(tmp_path), "STUB_SS": ss, "STUB_EXECSTART": execstart,
+               "STUB_MAINPID": str(api.pid)}
+        done = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0 and done.stdout.endswith("END\n"), (done.stdout, done.stderr)
+        assert "hunter2" not in done.stdout + done.stderr, "a value of the unit or its environment"
+        assert "systemctl" not in calls.read_text(encoding="utf-8"), "nothing but `systemctl show`"
+        return done.stdout
+
+    yield run
+    for p in procs:
+        p.kill()
+        p.wait()
+
+
+def test_the_proxy_report_on_a_server_as_it_should_be(proxy_report):
+    out = proxy_report()
+    assert "    nginx : OK - " in out and "X-Forwarded-For $proxy_add_x_forwarded_for" in out, out
+    assert "    uvicorn : OK - écoute sur 127.0.0.1:8000 seulement : nginx seul l'atteint" in out, out
+    assert "    uvicorn : options de l'unité : --host 127.0.0.1" in out, out
+    assert "FORWARDED_ALLOW_IPS absent : il ne croit X-Forwarded-* que de la boucle locale" in out, out
+    assert "ATTENTION" not in out and "NOTE" not in out, out
+
+
+def test_the_proxy_report_names_each_fault(proxy_report):
+    no_xff = _SITE.replace("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n", "")
+    out = proxy_report(site=no_xff, ss="LISTEN 0 2048 0.0.0.0:8000 0.0.0.0:*\nLISTEN 0 2048 [::1]:8000 [::]:*",
+                       api_env={"FORWARDED_ALLOW_IPS": "*"})
+    assert "    nginx : ATTENTION - " in out and "X-Forwarded-For non posé" in out, out
+    assert "    uvicorn : ATTENTION - écoute sur 0.0.0.0:8000 : joignable sans nginx" in out, out
+    assert "FORWARDED_ALLOW_IPS posé dans l'environnement du service (valeur non" in out, out
+    assert "*" not in out.split("FORWARDED_ALLOW_IPS posé")[1], "its value is never printed"
+
+
+def test_the_proxy_report_says_what_it_could_not_read(proxy_report):
+    out = proxy_report(ss="", execstart="")
+    assert "uvicorn : NOTE - rien en écoute sur le port 8000 d'après ss : adresse d'écoute non lue" in out
+    assert "options de l'unité : ni --host ni --forwarded-allow-ips" in out, out
+    out = proxy_report(execstart=_EXECSTART.replace("--port 8000", "--port 8000 --forwarded-allow-ips=127.0.0.1"),
+                       api_env={"FORWARDED_ALLOW_IPS": "*"})
+    assert "options de l'unité : --host 127.0.0.1 --forwarded-allow-ips=127.0.0.1" in out, out
+    assert "FORWARDED_ALLOW_IPS" not in out, "the flag bounds it: nothing more to say"
 
 
 # ── the home page's weight ───────────────────────────────────────────────────────────
