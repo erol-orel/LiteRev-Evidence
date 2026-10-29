@@ -430,7 +430,7 @@ graph LR
         S1[/search hybrid/]
         S2[/user-scenarios CRUD + folders/]
         S3[/populate + /pipeline live ingest & scoring/]
-        S4[/corpus/stats, by-year, fulltext-stats/]
+        S4[/corpus/stats, fulltext-stats, by-year/named/]
     end
     subgraph RAG[RAG assistant]
         R1[/ask, /ask/stream, /ask/stream/filtered/]
@@ -439,11 +439,11 @@ graph LR
     subgraph Review[Systematic review]
         V1[/prisma 4-stage funnel/]
         V2[/articles/aid/screen + double-blind, kappa/]
-        V3[/pico, /pico/extract, pico-bulk/]
+        V3[/pico/extract, pico-bulk/]
         V4[/evidence-brief generate/status/llm/pdf/]
     end
     subgraph Analyze[Analysis & modeling]
-        A1[/clustering + /status/]
+        A1[/clustering, poll=true while it runs/]
         A2[/knowledge-graph/]
         A3[/variables generate/validate/]
         A4[/model spec/data/train/run/predict/monitor/]
