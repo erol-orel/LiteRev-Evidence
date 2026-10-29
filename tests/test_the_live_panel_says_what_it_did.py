@@ -553,6 +553,14 @@ THREE_BY_FORTY = " AND ".join("(" + " OR ".join(f'"{c} term {i}"' for i in range
 #: Within the URL, over the operator cap, split in parts under it.
 FIFTY_OR = "(" + " OR ".join(f'"term {i}"' for i in range(50)) + ")"
 POP_SID = "usr-wp09-plan-is-populate"
+#: A main boolean and an OR facet: the populate widens every source's query with the
+#: facet, where the plan and the panel used to read the main boolean alone.
+MAIN = '("avian influenza" OR h5n1) AND ("poultry worker" OR farmer)'
+OR_FACET = '("bird flu" OR h5n6) AND veterinarian'
+#: A natural-language OR facet, and the translation the strategy cache holds for it.
+NATURAL_FACET = "bird flu among veterinarians wp09"
+NATURAL_FACET_STRATEGY = {"general": '("bird flu" OR h5n6) AND (veterinarian OR "animal health worker")',
+                          "pubmed": '"Influenza in Birds"[mh] AND veterinarian*[tiab]'}
 
 
 class _WireResp:
@@ -636,19 +644,38 @@ def populate(db_conn, monkeypatch):
             c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": POP_SID})
             c.execute(text("DELETE FROM source_query_cache"))
 
-    def run(boolean: str, filters: dict) -> dict:
+    def run(boolean: str, filters: dict, sub_queries: list | None = None) -> dict:
         _clean()
         wire.calls.clear()
         with main.engine.begin() as c:
-            c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters, search_strategy) "
-                             "VALUES (:s, 'plan is populate', :q, 'boolean', CAST(:f AS jsonb), CAST(:st AS jsonb))"),
+            c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters, search_strategy, "
+                           "sub_queries, combinator) VALUES (:s, 'plan is populate', :q, 'boolean', "
+                           "CAST(:f AS jsonb), CAST(:st AS jsonb), CAST(:sq AS jsonb), :cb)"),
                       {"s": POP_SID, "q": boolean, "f": json.dumps(filters),
-                       "st": json.dumps({"general": boolean, "pubmed": boolean})})
+                       "st": json.dumps({"general": boolean, "pubmed": boolean}),
+                       "sq": json.dumps(sub_queries) if sub_queries else None,
+                       "cb": "union" if sub_queries else None})
         P._run_user_scenario_populate(POP_SID, boolean, filters, max_results=50, include_live=True,
                                       auto_pipeline=False, force_live=True)
         return P._user_scenario_populate_jobs.get(POP_SID) or {}
 
-    yield run, wire
+    def preview() -> tuple[dict, dict]:
+        """The plan's route, and the queries the panel's route hands its five sources: what
+        `search_live` gives the federation, rendered by `live_source_queries`."""
+        seen: dict = {}
+
+        def _federation(query, max_per_source=50, pubmed_query=None, general_query=None, filters=None, **_k):
+            seen.update(general=general_query, pubmed=pubmed_query, filters=filters)
+            return [], [], {}, {}
+        monkeypatch.setattr(SRC, "_federated_live_search", _federation)
+        client = _client()
+        plan = client.get(f"/user-scenarios/{POP_SID}/source-query-plan")
+        assert plan.status_code == 200, plan.text
+        live = client.post(f"/user-scenarios/{POP_SID}/search/live?max_per_source=5", headers=HDR)
+        assert live.status_code == 200, live.text
+        return plan.json(), S.live_source_queries(seen["general"], seen["pubmed"], seen["filters"])
+
+    yield run, wire, preview
     _clean()
     P._user_scenario_populate_jobs.pop(POP_SID, None)
     if created:
@@ -656,26 +683,44 @@ def populate(db_conn, monkeypatch):
             cur.execute("DROP TABLE document_chunk")
 
 
-@pytest.mark.parametrize("boolean, filters, how", [
-    (BOOLEAN, {"year_min": 2015, "year_max": 2020, "exclude_preprints": True}, "whole"),
-    (SIX_BY_TWELVE, {}, "whole"),
-    (THREE_BY_FORTY, {}, "reduced"),
-    (FIFTY_OR, {}, "parts"),
+@pytest.mark.parametrize("boolean, filters, how, facet", [
+    (BOOLEAN, {"year_min": 2015, "year_max": 2020, "exclude_preprints": True}, "whole", None),
+    (SIX_BY_TWELVE, {}, "whole", None),
+    (THREE_BY_FORTY, {}, "reduced", None),
+    (FIFTY_OR, {}, "parts", None),
+    (MAIN, {}, "whole", {"kind": "boolean", "text": OR_FACET, "op": "or"}),
+    (MAIN, {"exclude_preprints": True}, "whole", {"kind": "natural", "text": NATURAL_FACET, "op": "or"}),
 ], ids=["pasted-tagged-strategy", "over-the-operator-cap-unsplittable", "over-the-url-unsplittable",
-        "split-under-the-operator-cap"])
-def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, boolean, filters, how):
+        "split-under-the-operator-cap", "a-boolean-or-facet", "a-natural-or-facet-the-cache-translates"])
+def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypatch, boolean, filters, how, facet):
     """The anti-drift pin, on the wire: the populate runs against APIs that answer nothing,
-    and what it SENT PubMed, Europe PMC and OpenAlex is compared with the plan's `sent` and
-    the live panel's query. The plan used to show OpenAlex an operator-capped reduction the
-    search never sends, and the panel gave PubMed the tagged boolean alone where the search
-    ORs it with the untagged one."""
-    run, wire = populate
-    job = run(boolean, filters)
+    and what it SENT PubMed, Europe PMC and OpenAlex is compared with the plan's route and
+    the query the live panel's route hands each source. The plan used to show OpenAlex an
+    operator-capped reduction the search never sends, the panel gave PubMed the tagged
+    boolean alone where the search ORs it with the untagged one, and both read the main
+    boolean alone where the search widens it with the scenario's OR facets."""
+    run, wire, preview = populate
+    if facet and facet["kind"] == "natural":
+        # The translation the search reads first, and the only one a preview may read.
+        key = S._strategy_cache_key(NATURAL_FACET, S._is_boolean_strategy(NATURAL_FACET))
+        monkeypatch.setitem(S._STRATEGY_CACHE, key, dict(NATURAL_FACET_STRATEGY))
+    job = run(boolean, filters, [{"kind": "boolean", "text": boolean}, facet] if facet else None)
     assert job.get("status") != "error", job
-    plan = {r["source"]: r for r in S.source_query_plan(boolean, pubmed=boolean)}
-    live = S.live_source_queries(boolean, boolean, filters)
+    body, live = preview()
+    planned = body["query"]
+    plan = {r["source"]: r for r in body["plan"]}
     lo, hi = SRC.pubmed_year_bounds(filters)
     no_pp = S.excludes_preprints(filters)
+    if facet is None:
+        assert planned == boolean and body["facets_federated"] == 0
+    else:
+        # The facet widens the boolean every source reads, as the populate widens it.
+        fb = facet["text"] if facet["kind"] == "boolean" else NATURAL_FACET_STRATEGY["general"]
+        assert planned == f"({boolean}) OR ({fb})"
+        assert body["facets_federated"] == 1 and body["facets_not_shown"] == []
+        assert all("OR facet" not in (r.get("note") or "") for r in body["plan"])
+        assert any("h5n6" in t for t in wire.sent("esearch.fcgi", "term"))
+        assert any("h5n6" in q for q in wire.sent("openalex", "filter"))
 
     # PubMed: the populate's first esearch is the plan's query within the years, and the panel's.
     terms = wire.sent("esearch.fcgi", "term")
@@ -688,7 +733,7 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, boolean, 
     # Europe PMC: one query, the plan's (no filters there) and the panel's.
     epmc = {q for q in wire.sent("ebi.ac.uk", "query") + wire.sent("europepmc", "query")
             if not q.endswith("AND (SRC:PPR)")}
-    assert epmc == {live["EuropePMC"]["query"]} == {S.europepmc_source_query(boolean, no_pp)}, epmc
+    assert epmc == {live["EuropePMC"]["query"]} == {S.europepmc_source_query(planned, no_pp)}, epmc
     if not no_pp:
         assert epmc == set(plan["europepmc"]["sent"])
 
@@ -715,3 +760,80 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, boolean, 
     else:
         assert S._count_operators(live["OpenAlex"]["query"]) <= S.OPENALEX_MAX_OPERATORS
         assert live["OpenAlex"]["param"] == param
+
+
+def test_an_or_facet_only_the_model_could_translate_is_named_never_guessed(scenario, monkeypatch, db_conn):
+    """The plan and the panel cost nothing: a natural-language OR facet whose translation the
+    strategy cache does not hold yet is left out of their query and named in every source's
+    note, never sent as typed (the search will send the model's translation), and nothing
+    asks the model. A boolean facet of the same scenario still widens the query."""
+    facet = "wp09 avian flu in backyard flocks, never translated"
+    key = S._strategy_cache_key(facet, S._is_boolean_strategy(facet))
+    monkeypatch.delitem(S._STRATEGY_CACHE, key, raising=False)
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('search_strategy_cache') IS NOT NULL")
+        if cur.fetchone()[0]:
+            cur.execute("DELETE FROM search_strategy_cache WHERE query_key = %s", (key,))
+        cur.execute("UPDATE user_scenarios SET sub_queries = %s::jsonb, combinator = 'union' WHERE id = %s",
+                    (json.dumps([{"kind": "boolean", "text": BOOLEAN},
+                                 {"kind": "natural", "text": facet, "op": "or"},
+                                 {"kind": "boolean", "text": OR_FACET, "op": "or"}]), scenario))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-never-called")
+
+    def _never(query):
+        raise AssertionError("a plan or a preview asked the model")
+    patch_app(monkeypatch, "_generate_search_strategy", _never)
+    seen: dict = {}
+
+    def _federation(query, max_per_source=50, pubmed_query=None, general_query=None, filters=None, **_k):
+        seen.update(general=general_query, pubmed=pubmed_query)
+        specs = S.live_source_queries(general_query, pubmed_query, filters)
+        return [], [], {}, {name: {"status": "skipped" if s["how"] == "skipped" else "ok",
+                                   **({"query_note": s["note"]} if s.get("note") else {})}
+                            for name, s in specs.items()}
+    monkeypatch.setattr(SRC, "_federated_live_search", _federation)
+    c = _client()
+
+    plan = c.get(f"/user-scenarios/{scenario}/source-query-plan").json()
+    assert plan["query"] == f"({BOOLEAN}) OR ({OR_FACET})"
+    assert plan["facets_federated"] == 1 and plan["facets_not_shown"] == [facet]
+    assert plan["pubmed_query"] == BOOLEAN, "the strategy's own variant, as stored"
+    for row in plan["plan"]:
+        assert facet in row["note"] and not any(facet in s for s in row["sent"]), row["source"]
+
+    body = c.post(f"/user-scenarios/{scenario}/search/live?max_per_source=5", headers=HDR).json()
+    assert seen["general"] == plan["query"] and facet not in seen["pubmed"]
+    assert body["facets_federated"] == 1 and body["facets_not_shown"] == [facet]
+    for name, st in body["source_status"].items():
+        assert (facet in (st.get("query_note") or "")) == (st["status"] != "skipped"), name
+
+    # A saved strategy answers with the plan the next search follows, facets included.
+    saved = c.put(f"/user-scenarios/{scenario}/search-strategy", json={"general": BOOLEAN}, headers=HDR).json()
+    assert saved["query"] == plan["query"] and saved["facets_not_shown"] == [facet]
+    assert saved["pubmed_query"] == BOOLEAN
+
+
+def test_the_preview_translates_an_or_facet_from_the_cache_alone(monkeypatch):
+    sub = [{"text": "A AND B"}, {"kind": "natural", "text": "c d", "op": "or"}]
+    # The populate: a facet the translation does not give is sent as typed, as before.
+    assert S._widen_boolean_for_or_facets("A AND B", "A AND B", sub, "union",
+                                          translate=lambda q: None)[0] == "(A AND B) OR (c d)"
+    # The plan and the panel: left out and named.
+    missing: list = []
+    assert S._widen_boolean_for_or_facets("A AND B", "A AND B", sub, "union", translate=lambda q: None,
+                                          untranslated=missing) == ("A AND B", "A AND B", 0)
+    assert missing == ["c d"]
+    # The reader without the model answers from the cache the generator reads first...
+    text_ = "wp09 a phrase the cache holds"
+    key = S._strategy_cache_key(text_, S._is_boolean_strategy(text_))
+    monkeypatch.setitem(S._STRATEGY_CACHE, key, {"general": "(a OR b) AND c", "pubmed": "a[mh] AND c"})
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-never-called")
+    assert S._strategy_without_model(text_)["general"] == "(a OR b) AND c"
+    assert S._generate_search_strategy(text_) == S._strategy_without_model(text_)
+    # ...and, with a key and nothing cached, says it does not know rather than guessing.
+    monkeypatch.setattr(S, "engine", None)              # no cache in base either: the read fails
+    assert S._strategy_without_model("wp09 a phrase nobody translated") is None
+    # Without a key, it answers what the generator answers: the text, degraded.
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    got = S._strategy_without_model("wp09 a phrase nobody translated")
+    assert got["degraded"] is True and got["general"] == "wp09 a phrase nobody translated"
