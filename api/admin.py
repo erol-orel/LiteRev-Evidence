@@ -40,6 +40,7 @@ import runtime_settings as _runtime_settings
 
 from .core import (
     _openai_common_pause,
+    _openai_pause_reason,
     _openai_role_pauses,
     _pause_after_llm_error,
     _process_stats,
@@ -202,13 +203,17 @@ def _pauses() -> dict[str, Any]:
     role; a daily ceiling's refusal pauses the chat roles, never the embedding), each with its
     deadline; then whether a chat call would be refused right now, and by what
     (`calls_allowed`, `refusal`), and whether an embedding would go through
-    (`embeddings_allowed`: the daily ceilings never refuse one)."""
+    (`embeddings_allowed`). The daily ceilings never refuse one, but a pause holds it all the
+    same: the common one (a quota exhausted, a refused key) and the embedding role's own (a 403
+    or a 404 on EMBEDDING_MODEL). Read from the switch and the brake alone, the panel said "the
+    embeddings go through" beside the pause that held every embedding writer."""
     common = _openai_common_pause()
     refusal = None
     embeddings_allowed = False
     try:
         refusal = _llm_usage._refusal()
-        embeddings_allowed = _llm_usage._refusal(embedding=True) is None
+        embeddings_allowed = (_llm_usage._refusal(embedding=True) is None
+                              and _openai_pause_reason("embedding") is None)
     except Exception as e:                                   # noqa: BLE001
         logger.debug(f"admin monitor refusal probe: {e}")
     return {

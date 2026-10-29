@@ -531,6 +531,38 @@ def test_the_bar_and_the_projection_read_the_chat_spend_and_the_embeddings_are_s
     assert body["pauses"]["ceiling_refusing"] is False and body["pauses"]["calls_allowed"] is True
 
 
+def test_the_embeddings_are_not_said_to_go_through_while_a_pause_holds_them(admin_key, usage_rows, monkeypatch):
+    """The ceiling refusing chat ($10.50 of $10) beside a pause that holds the embedding writers:
+    the panel said "the embeddings go through" because `embeddings_allowed` read the switch and
+    the brake alone. A pause of the embedding role (a 404 on EMBEDDING_MODEL) or the common one
+    (a quota exhausted) holds them, so `embeddings_allowed` is false and the plain words show."""
+    _insert(usage_rows, "pico:chat", "gpt-5.6-luna", 0, 8_750_000, "now() - interval '3 minutes'")       # $10.50
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "10")
+
+    def pauses() -> dict:
+        AD.bust_monitor_cache()
+        return _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["pauses"]
+
+    p = pauses()
+    assert p["ceiling_refusing"] is True and p["calls_allowed"] is False
+    assert p["embeddings_allowed"] is True, "the ceiling alone: the embeddings go through"
+    # Case 1: a 404 pause on the embedding role.
+    C._pause_openai_role("embedding", 60, "calls refused by the provider (configuration): 404 model")
+    assert C._openai_pause_reason("embedding") is not None
+    p = pauses()
+    assert p["ceiling_refusing"] is True and [r["role"] for r in p["role_pauses"]] == ["embedding"]
+    assert p["embeddings_allowed"] is False, "the embedding role's pause holds them"
+    C._OPENAI_ROLE_PAUSE.clear()
+    assert pauses()["embeddings_allowed"] is True
+    # Case 2: the quota cooldown, the common pause every role reads.
+    C._trip_openai_cooldown(120, "calls refused by the provider (quota): 429 insufficient_quota")
+    p = pauses()
+    assert p["openai_pause"] is not None and p["ceiling_refusing"] is True
+    assert p["embeddings_allowed"] is False, "the common pause holds them"
+    C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+    assert pauses()["embeddings_allowed"] is True
+
+
 def test_the_ceilings_pause_shows_as_the_chat_roles_and_the_panel_lifts_it(admin_key):
     """The pause after a refusal by the ceiling is no longer the common one: the panel lists it
     on the three chat roles, with no common pause, and no pause of the embedding."""

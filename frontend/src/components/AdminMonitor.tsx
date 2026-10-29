@@ -357,7 +357,8 @@ export function AdminMonitor() {
     const said = t(`admin.pauses.roles.${role}`);
     return said.startsWith("admin.") ? role : said;
   };
-  // A daily ceiling refuses the chat calls only: when the embeddings still go through, the
+  // A daily ceiling refuses the chat calls only: when the embeddings still go through (no
+  // brake, no common pause, no pause of the embedding role: the server reads all three), the
   // refusal says so (an older server sends no `embeddings_allowed`: the general words).
   const refusingKey = pauses?.embeddings_allowed ? "pauses.refusingChat" : "pauses.refusing";
   const panel = open && (
