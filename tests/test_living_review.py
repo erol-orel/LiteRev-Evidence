@@ -604,6 +604,11 @@ def _db_or_skip():
 def scenario_row(preset):
     _db_or_skip()
     main._ensure_user_scenarios_table()      # article_scenarios, and its assigned_at default
+    # The link column the gate reads (`in_gate_sql`, WP-13), which the startup DDL adds and
+    # `_ensure_user_scenarios_table` does not: a file that ran before this one
+    # (tests/test_lexical_search.py) rebuilds article_scenarios without it.
+    with main.engine.begin() as c:
+        c.execute(text("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_status VARCHAR(20)"))
 
     def _clean():
         with main.engine.begin() as c:
