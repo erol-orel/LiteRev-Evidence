@@ -532,6 +532,11 @@ _OPENAI_QUOTA_COOLDOWN_UNTIL = [0.0]
 #: la raison None pour le quota épuisé, le cas historique. Une échéance écrite sans elle
 #: (un test, une passe qui pose la sienne) se lit comme le quota.
 _OPENAI_COOLDOWN_REASON: list = [(0.0, None)]
+#: La pause courte d'UN rôle de modèle (`llm_usage.model_for`) : rôle → (échéance, raison).
+#: Un 403 ou un 404 tient souvent à un seul modèle (un EMBEDDING_MODEL mal écrit, un projet
+#: sans accès à ce modèle) : il ne pause que les appels de ce rôle, et un embedding refusé
+#: n'arrête plus le PICO, la métadonnée ni l'extraction, dont le modèle répond.
+_OPENAI_ROLE_PAUSE: dict = {}
 
 
 def _is_openai_quota_error(exc: object) -> bool:
@@ -545,7 +550,8 @@ def _openai_in_cooldown() -> bool:
 
 #: La pause courte après un refus qui n'est pas un quota mais se répéterait à chaque appel
 #: (la configuration, un appel refusé ici, `_pause_after_llm_error`) : les appels déjà
-#: soumis la lisent au lieu d'essuyer le même refus les uns après les autres.
+#: soumis la lisent au lieu d'essuyer le même refus les uns après les autres. Commune, ou
+#: d'un seul rôle de modèle (`_OPENAI_ROLE_PAUSE`).
 OPENAI_SHORT_COOLDOWN_S = 60
 
 
@@ -567,36 +573,56 @@ def _trip_openai_cooldown(seconds: int = 300, reason: str | None = None) -> None
         )
 
 
-def _openai_pause_reason() -> str | None:
-    """Pourquoi les appels OpenAI d'arrière-plan sont en pause, ou None s'ils ne le sont pas.
-    La sonde des `ProviderWatch` : un job arrêté par la pause dit laquelle, et une clé refusée
-    ne se lit plus « quota épuisé »."""
-    if not _openai_in_cooldown():
-        return None
-    until, why = _OPENAI_COOLDOWN_REASON[0]
-    return why if (why and until == _OPENAI_QUOTA_COOLDOWN_UNTIL[0]) else "the quota circuit breaker is open"
+def _openai_pause_reason(role: str = "bulk") -> str | None:
+    """Pourquoi les appels OpenAI d'arrière-plan du rôle `role` sont en pause, ou None s'ils ne
+    le sont pas : la pause commune d'abord, puis celle du rôle. La sonde des `ProviderWatch`
+    (les passes de chat sont du rôle « bulk », d'où le défaut) : un job arrêté par la pause
+    dit laquelle, et une clé refusée ne se lit plus « quota épuisé »."""
+    if _openai_in_cooldown():
+        until, why = _OPENAI_COOLDOWN_REASON[0]
+        return why if (why and until == _OPENAI_QUOTA_COOLDOWN_UNTIL[0]) else "the quota circuit breaker is open"
+    until, why = _OPENAI_ROLE_PAUSE.get(role, (0.0, None))
+    return why if time.time() < until else None
 
 
-def _pause_after_llm_error(exc: BaseException) -> None:
-    """La pause qu'un appel refusé pose sur les appels OpenAI d'arrière-plan de ce processus.
+def _pause_openai_role(role: str, seconds: int, reason: str) -> None:
+    """Suspend les appels d'arrière-plan d'un seul rôle de modèle ; comme la pause commune, une
+    pause en cours ne se raccourcit jamais."""
+    until = time.time() + seconds
+    if until <= _OPENAI_ROLE_PAUSE.get(role, (0.0, None))[0]:
+        return
+    _OPENAI_ROLE_PAUSE[role] = (until, reason)
+    logger.warning(f"OpenAI : {reason} → pause des appels « {role} » d'arrière-plan pendant {seconds}s.")
 
-    Longue pour un quota épuisé ; courte (`OPENAI_SHORT_COOLDOWN_S`) pour un refus que CHAQUE
-    appel suivant essuierait de même : la configuration (clé, droits, modèle) ou un appel
-    refusé ici (l'interrupteur, le budget du jour). Aucune pour un appel resté sans réponse
-    (délai, connexion, 5xx, 429 de débit) : la pause est commune à toutes les passes payantes
-    du processus, et un seul délai dépassé les arrêtait toutes. Ces échecs-là, c'est le
-    `ProviderWatch` de chaque job qui les compte, et qui s'arrête après plusieurs d'affilée.
+
+def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
+    """La pause qu'un appel refusé pose sur les appels OpenAI d'arrière-plan de ce processus ;
+    `role` est celui du modèle appelé (`llm_usage.model_for`).
+
+    Longue et commune pour un quota épuisé ; courte (`OPENAI_SHORT_COOLDOWN_S`) pour un refus
+    que l'appel suivant essuierait de même. Commune quand ce refus vaut pour TOUS les modèles :
+    la clé refusée (401) ou un appel refusé ici (l'interrupteur, le budget du jour). Du seul
+    rôle `role` pour un 403 ou un 404, qui tient souvent à un modèle (un nom mal écrit, un
+    projet sans accès) : un EMBEDDING_MODEL faux, rencontré à chaque cycle du worker, tenait
+    la pause commune les deux tiers du temps, et chaque passe payante du processus s'arrêtait
+    pour de bon sur un refus qui n'était pas celui de son modèle. Aucune pause pour un appel
+    resté sans réponse (délai, connexion, 5xx, 429 de débit) : un seul délai dépassé arrêtait
+    toutes les passes. Ces échecs-là, c'est le `ProviderWatch` de chaque job qui les compte, et
+    qui s'arrête après plusieurs d'affilée.
 
     La raison est écrite comme celle du `ProviderWatch`, puisque c'est elle que liront les
     autres jobs arrêtés par la pause."""
-    from llm_usage import LLMCallBlocked, is_configuration_llm_error
+    from llm_usage import LLMCallBlocked, is_configuration_llm_error, is_key_llm_error
     if _is_openai_quota_error(exc):
         _trip_openai_cooldown()
     elif isinstance(exc, LLMCallBlocked):
         _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S, reason=f"calls refused: {str(exc)[:200]}")
-    elif is_configuration_llm_error(exc):
+    elif is_key_llm_error(exc):
         _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S,
                               reason=f"calls refused by the provider (configuration): {str(exc)[:200]}")
+    elif is_configuration_llm_error(exc):
+        _pause_openai_role(role, OPENAI_SHORT_COOLDOWN_S,
+                           reason=f"calls refused by the provider (configuration): {str(exc)[:200]}")
 
 
 def _job_is_active(job: dict | None, stale_after: float = 180.0) -> bool:
