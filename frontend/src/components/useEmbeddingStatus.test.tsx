@@ -38,7 +38,15 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  // The page's visibility, stubbed by one test on the document itself: back to jsdom's.
+  delete (document as unknown as { visibilityState?: string }).visibilityState;
 });
+
+/** The browser tab goes to the background ("hidden") or comes back ("visible"). */
+function setPage(state: "hidden" | "visible") {
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+  act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+}
 
 describe("useEmbeddingStatus", () => {
   it("reads nothing while the panel is off screen, and reads once it comes into view", async () => {
@@ -84,5 +92,51 @@ describe("useEmbeddingStatus", () => {
     expect(screen.getByTestId("anchor")).toHaveTextContent("pending 0");
     await act(async () => { await vi.advanceTimersByTimeAsync(5 * EMBEDDING_STATUS_POLL_MS); });
     expect(fetchMock).toHaveBeenCalledTimes(3);                    // done: no more reads
+  });
+
+  it("reads nothing while the tab is in the background, and keeps the pace when it comes back", async () => {
+    // An IntersectionObserver sends nothing when the tab is hidden: the panel stayed "in
+    // view" and a tab left open on a corpus being indexed read the status for nobody.
+    vi.useFakeTimers();
+    vi.stubGlobal("IntersectionObserver", undefined);             // taken to be on screen
+    const fetchMock = vi.fn().mockResolvedValue(answer({ total_pending_chunks: 5, chunkless: 0 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Panel />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Hidden 5 s after the read, for an hour: not one read.
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    setPage("hidden");
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_600_000); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Shown again with work pending: read at once, the pace being long past.
+    setPage("visible");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Hidden 5 s after that read and shown 5 s later: the next read waits out the
+    // 15 s from the last one, it is not hurried.
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    setPage("hidden");
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    setPage("visible");
+    await act(async () => { await vi.advanceTimersByTimeAsync(EMBEDDING_STATUS_POLL_MS - 10_000 - 1); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not read on a page opened in the background", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    const fetchMock = vi.fn().mockResolvedValue(answer({ total_pending_chunks: 0, chunkless: 0 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Panel />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).not.toHaveBeenCalled();
+    setPage("visible");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
   });
 });

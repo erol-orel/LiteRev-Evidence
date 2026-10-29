@@ -3150,6 +3150,9 @@ export interface EmbeddingStatus {
   docs_pending?: number;
   /** The chunks the worker gave up on (refused three times, or too short): never pending. */
   given_up_chunks?: number;
+  /** The documents those leave with no vector and nothing pending: neither indexed nor
+   *  in progress, since the Assistant's search cannot reach them. */
+  given_up_docs?: number;
   /** Le jeu de compteurs commun, d'un seul instantané (cf. CorpusCounts). */
   counts?: CorpusCounts;
   // Pertinence (ranking) - scores réellement présents sur le corpus (≠ indexation RAG).

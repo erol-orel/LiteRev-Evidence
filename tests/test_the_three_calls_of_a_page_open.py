@@ -20,6 +20,7 @@ scenario's counters and distributions for each page (the distributions part of A
 """
 from contextlib import contextmanager
 import inspect
+import json
 import re
 
 import pytest
@@ -130,15 +131,19 @@ def test_filters_options_is_gone():
 def test_the_embedding_status_sql_has_the_right_shape():
     sql = SC.embedding_status_sql()
     from api.pipeline import _EMB_TODO_SQL
-    # No correlated NOT EXISTS per summary chunk: the full-text documents are joined.
+    # No correlated NOT EXISTS per summary chunk: abstract-only is a flag of the document.
     assert "NOT EXISTS" not in sql and "EXISTS (" not in sql
-    assert "FULL JOIN ft ON ft.document_id = ta.document_id" in sql
-    # Every chunk read is one of the scenario's: both aggregates start from `scen`.
-    assert sql.count("FROM scen s") == 2
-    assert len(re.findall(r"FROM document_chunk\b", sql)) == 0, "the chunks are joined to the scenario"
+    # ONE read of the scenario's chunks of both types, grouped once by document: the two
+    # aggregates joined by a FULL JOIN cost 0.7 to 1.4 million (JIT on every call).
+    assert "FULL JOIN" not in sql
+    assert sql.count("document_chunk") == 1 and len(re.findall(r"FROM document_chunk\b", sql)) == 0
+    assert "c.chunk_type IN ('title_abstract', 'fulltext_section')" in sql
+    assert sql.count("GROUP BY") == 1 and "GROUP BY document_id" in sql
     assert ":sid" in sql and sql.count("FROM article_scenarios") == 1
-    # The worker's rule, the same string, for "pending".
-    assert _EMB_TODO_SQL in sql
+    # The worker's rule, the same string, for "pending", evaluated once per chunk in the
+    # fenced projection: the content never reaches the aggregate.
+    assert sql.count(_EMB_TODO_SQL) == 1 and sql.count("c.content") == 1
+    assert "OFFSET 0" in sql
     assert "embedding_attempts" in _EMB_TODO_SQL and "LENGTH(c.content) > 20" in _EMB_TODO_SQL
     # One statement for the chunks: the route runs it, and no other chunk aggregate.
     route = inspect.getsource(SC.get_user_scenario_embedding_status)
@@ -212,11 +217,15 @@ def test_the_embedding_status_counts_what_the_worker_will_do(chunks):
     assert (ta["total_docs"], ta["embedded_docs"], ta["pending_docs"]) == (4, 1, 2)
     assert (ft["total_docs"], ft["total_chunks"], ft["embedded_chunks"], ft["pending_chunks"]) == (1, 3, 1, 1)
     assert (ft["docs_pending"], ft["docs_fully_embedded"]) == (1, 0)
-    # Abstract-only: the three documents without a full text, by the join, not a subtraction.
-    assert (ao["total_docs"], ao["pending_docs"], ao["embedded_docs"]) == (3, 1, 2)
+    # Abstract-only: the three documents without a full text, by a flag, not a subtraction.
+    # Embedded is counted too: 9703, given up, is neither pending nor embedded.
+    assert (ao["total_docs"], ao["pending_docs"], ao["embedded_docs"]) == (3, 1, 1)
     assert st["total_pending_chunks"] == 3                      # 9701, 9702's summary, 9702's section
     assert st["docs_pending"] == 2                              # 9701 and 9702, each once
     assert st["given_up_chunks"] == 2                           # refused three times: not waited for
+    # 9703 has no vector and nothing pending: neither indexed nor in progress. 9702's
+    # refused section leaves the document indexed by its other chunks.
+    assert st["given_up_docs"] == 1
     assert st["status"] == "partial"
 
 
@@ -226,6 +235,44 @@ def test_a_corpus_whose_only_leftovers_were_given_up_is_complete(chunks):
                     "AND COALESCE(embedding_attempts, 0) < 3")
     st = main.get_user_scenario_embedding_status(SID)
     assert st["total_pending_chunks"] == 0 and st["status"] == "complete", st["status_label"]
+    # Complete, since nothing is left for the worker, but 9703 is not counted as indexed:
+    # the card shows it apart (frontend/src/lib/embeddingStatus.ts, indexingCoverage).
+    assert st["docs_pending"] == 0 and st["given_up_docs"] == 1
+    ao = st["abstract_only"]
+    assert (ao["total_docs"], ao["pending_docs"], ao["embedded_docs"]) == (3, 0, 2)
+
+
+def _plan_nodes(node):
+    yield node
+    for child in node.get("Plans", []):
+        yield from _plan_nodes(child)
+
+
+def test_the_embedding_status_reads_the_chunks_once_and_groups_no_content(chunks):
+    """The plan, read from the database: one scan of document_chunk (the FULL JOIN version
+    read it twice), and no aggregate fed with the chunk content (it went through two
+    sorts on disk, about 1.3 KB a chunk). Neither depends on the volume of the fixture."""
+    from sqlalchemy import text
+    with main.engine.connect() as conn:
+        doc = conn.execute(text("EXPLAIN (VERBOSE, FORMAT JSON) " + SC.embedding_status_sql()),
+                           {"sid": SID}).scalar()
+    plan = (doc if isinstance(doc, list) else json.loads(doc))[0]["Plan"]
+    nodes = list(_plan_nodes(plan))
+    chunk_scans = [n for n in nodes if n.get("Relation Name") == "document_chunk"]
+    assert len(chunk_scans) == 1, [n["Node Type"] for n in chunk_scans]
+    for agg in (n for n in nodes if n["Node Type"] == "Aggregate"):
+        for fed in agg.get("Plans", []):
+            assert "c.content" not in fed.get("Output", []), (agg.get("Strategy"), fed["Node Type"])
+
+
+def test_the_embedding_status_runs_without_jit(chunks):
+    """A short count never pays back a JIT compilation (0.45 to 1.3 s measured on the
+    previous form, still 57 ms on this one for a 41k scenario, whose estimate crosses
+    jit_above_cost): the statement runs under SET LOCAL jit = off."""
+    with _statements() as seen:
+        main.get_user_scenario_embedding_status(SID)
+    at = next(i for i, s in enumerate(seen) if "WITH chunk AS" in s)
+    assert seen[at - 1].strip() == "SET LOCAL jit = off", seen[at - 1]
 
 
 # ── the corpus route: a later page reads its articles only ───────────────────
