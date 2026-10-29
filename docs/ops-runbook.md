@@ -85,6 +85,26 @@ In platform.openai.com:
   spending past the cap.
 - Recommended: create a dedicated **Project** for LiteRev with its own key + budget, so a bug
   can never exceed that project's cap.
+- In code, a **daily ceiling of 10 US dollars** on every OpenAI call (chat, embeddings,
+  streams, the assistant), decided by the owner on 29 October 2026 after a day that cost
+  five times the weekly average. The day is the Geneva day (midnight Europe/Zurich,
+  `LLM_BUDGET_TIMEZONE`); the cost is the `llm_usage` rows of that day priced by model
+  (`llm_usage.DEFAULT_PRICES_USD_PER_MTOK`, overridable with `LLM_PRICES_JSON`; an unpriced
+  model is charged the dearest chat price, with one warning). Once reached, every call is
+  refused before it is sent with "daily OpenAI budget reached ($X.XX of $10.00 today); calls
+  resume at midnight Geneva time", which the paused jobs report and the interface says in
+  its language. The background worker pauses until midnight and resumes by itself. A
+  pipeline whose paid steps were refused ends with `pipeline_budget_paused_at`: a NEW
+  scenario's is relaunched once the next day by the background worker, an existing
+  scenario's card says it waits for the budget and "Rebuild everything" resumes it.
+  `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
+  Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`,
+  `daily_cost_budget_usd`, `budget_resets_at`, and `estimated_usd` per row):
+
+  ```bash
+  curl -sS -H "x-api-key: $WRITE_API_KEY" 'localhost:8000/llm-usage?hours=24' \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["cost_today_usd"], d["daily_cost_budget_usd"], d["budget_resets_at"])'
+  ```
 - Belt-and-suspenders already in code: set `PICO_AUTOEXTRACT_ENABLED=0` in
   `/etc/literev-api.env` (+ restart) to hard-stop the background PICO worker instantly.
 - The background PICO worker only summarizes articles relevant to a scenario (above its
@@ -353,8 +373,16 @@ Then:
   searches or the preflight with `--lang`;
 - **after a restart** the API compiles the UMAP/HDBSCAN kernels by itself in the
   background (about 30 s, `WARM_ON_STARTUP=1`) and relaunches the searches and
-  pipelines the restart interrupted (`RESUME_ON_STARTUP=1`); the preflight still
-  warns when the API restarted recently. Every search runs the full pipeline once its
+  pipelines the restart interrupted (`RESUME_ON_STARTUP=1`) of NEW scenarios only:
+  never through a full pipeline (`pipeline_done_at` empty) and created less than
+  `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago, within `PIPELINE_RESTART_BUDGET` (3)
+  relaunches. An existing scenario's interrupted pipeline or search is not relaunched:
+  it is marked interrupted (`pipeline_status` failed, `populate_status` error,
+  `pipeline_step` interrupted), leaves `/activity`, its card says so, and "Rebuild
+  everything" on the card runs it again. The log has one `Startup:` line per decision
+  ("scénario neuf ... relancé" or "scénario existant ... non relancé"). A scenario
+  presented after a deploy that was mid-pipeline must be relaunched by hand; the
+  preflight still warns when the API restarted recently. Every search runs the full pipeline once its
   corpus is scored (`AUTO_PIPELINE_AFTER_SEARCH=1`); set it to 0 for a day of many
   throw-away searches if the OpenAI bill matters more than ready tabs;
 - **prefer pre-built scenarios** in the session; a live search can take up to the
@@ -372,6 +400,11 @@ Then:
   the assistant's streamed answers now count in it) are the brakes on what a day of
   anonymous use can cost: raise the first for an event, and set the second from
   `/llm-usage?hours=24` (about three times a normal day is a starting point);
+- **the daily cost ceiling** (`LLM_DAILY_COST_BUDGET_USD`, 10 dollars by default, see
+  section 4) refuses every OpenAI call once the Geneva day has cost that much, assistant
+  included: on the day of a presentation, read `cost_today_usd` on `/llm-usage` in the
+  morning, and raise the ceiling in `/etc/literev-api.env` (then restart) before the
+  session rather than during it;
 - hard-reload the browser once before presenting when a deploy happened since the
   last visit, and record a short screen capture of the flows as a network fallback.
 

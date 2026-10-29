@@ -14,7 +14,9 @@ import lexical_search as _lex
 import llm_usage as _llm_usage
 
 from .core import (
+    _msg,
     _openai_in_cooldown,
+    _openai_pause_reason,
     _pause_after_llm_error,
     app,
     engine,
@@ -522,63 +524,154 @@ def _count_restart(scenario_id: str) -> int:
             "WHERE id = :sid RETURNING pipeline_restarts"), {"sid": scenario_id}).scalar() or 0)
 
 
-def _give_up_orphan(scenario_id: str, restarts: int, what: str) -> None:
-    """Le budget de relances est épuisé : le scénario est marqué failed (sa recherche
-    error) au lieu d'être relancé une fois de plus à chaque déploiement (audit A4-05)."""
-    from .scenarios import PIPELINE_RESTART_BUDGET  # lazy: scenarios is loaded after this module
+# ─── Ce qu'un redémarrage relance : les scénarios NEUFS seulement ────────────────────
+# Décision du propriétaire, 29 octobre 2026, après une journée qui a coûté cinq fois la
+# moyenne de la semaine : « ne pas relancer les pipelines des scénarios existants, sauf
+# s'ils sont neufs ». Chaque déploiement redémarre l'API, et le démarrage relançait tout
+# pipeline et toute recherche encore marqués en cours, soit, un jour de déploiements, des
+# passes payantes sur des scénarios que personne ne regardait.
+#
+# Un scénario NEUF n'a jamais fini de pipeline complet (`pipeline_done_at` vide) ET a été
+# créé il y a moins de RELAUNCH_NEW_SCENARIO_HOURS heures (48 par défaut) : la borne d'âge
+# empêche un scénario resté bloqué depuis septembre de passer pour neuf à jamais. Le reste
+# est EXISTANT : son pipeline ou sa recherche interrompus ne sont pas relancés, ils sont
+# marqués interrompus (`pipeline_step` = INTERRUPTED_STEP), sortent de GET /activity, et la
+# carte du scénario dit qu'on peut les relancer d'ici (« Tout recalculer »).
+
+#: La valeur de `pipeline_step` d'un pipeline ou d'une recherche interrompus par un
+#: redémarrage et non relancés : la carte du scénario la lit pour le dire.
+INTERRUPTED_STEP = "interrupted"
+
+
+def relaunch_new_scenario_hours() -> int:
+    """L'âge, en heures, au-delà duquel un scénario n'est plus neuf (48 par défaut)."""
+    try:
+        return max(0, int(os.getenv("RELAUNCH_NEW_SCENARIO_HOURS", "48")))
+    except (TypeError, ValueError):
+        return 48
+
+
+def new_scenario_sql(alias: str = "") -> str:
+    """La condition SQL « scénario neuf », paramètre `:new_hours`. `created_at` et
+    LOCALTIMESTAMP sont tous deux l'heure locale de la session, comme l'écrit DEFAULT NOW()."""
+    p = f"{alias}." if alias else ""
+    return (f"({p}pipeline_done_at IS NULL AND {p}created_at IS NOT NULL "
+            f"AND {p}created_at >= LOCALTIMESTAMP - make_interval(hours => :new_hours))")
+
+
+def scenario_is_new(scenario_id: str) -> bool:
+    """Ce scénario est-il neuf ? Faux s'il est introuvable ou illisible : dans le doute, on
+    ne relance pas, ce qui ne coûte rien."""
+    try:
+        with engine.connect() as _c:
+            return bool(_c.execute(text(f"SELECT {new_scenario_sql()} FROM user_scenarios WHERE id = :sid"),
+                                   {"sid": scenario_id, "new_hours": relaunch_new_scenario_hours()}).scalar())
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"scénario neuf ? {scenario_id}: {_e}")
+        return False
+
+
+def _mark_orphan_stopped(scenario_id: str, lang: str | None = None) -> None:
+    """Un pipeline ou une recherche que le redémarrage a tués et qu'on ne relance pas : en
+    base, failed (la recherche error), `pipeline_step` à INTERRUPTED_STEP, donc hors de
+    GET /activity ; en mémoire, un job en erreur qui le dit, pour /pipeline/status et
+    /populate/status. Mêmes valeurs de statut qu'avant : l'interface les connaît."""
+    from .scenarios import (_pipeline_jobs_lock, _populate_jobs_lock,  # lazy: scenarios is loaded after this module
+                            _user_scenario_pipeline_jobs, _user_scenario_populate_jobs)
     with engine.begin() as _c:
+        _before = _c.execute(text("SELECT pipeline_status, populate_status FROM user_scenarios "
+                                  "WHERE id = :sid FOR UPDATE"), {"sid": scenario_id}).mappings().first()
         _c.execute(text("""
             UPDATE user_scenarios
             SET pipeline_status = CASE WHEN pipeline_status IN ('running', 'starting') THEN 'failed'
                                        ELSE pipeline_status END,
                 populate_status = CASE WHEN populate_status = 'running' THEN 'error'
                                        ELSE populate_status END,
-                pipeline_step = NULL, updated_at = NOW()
+                pipeline_step = :step, updated_at = NOW()
             WHERE id = :sid
-        """), {"sid": scenario_id})
+        """), {"sid": scenario_id, "step": INTERRUPTED_STEP})
+    if not _before:
+        return
+    _why = _msg(lang, "Interrompu par un redémarrage du serveur : relancez-le depuis le scénario.",
+                "Interrupted by a restart of the server: relaunch it from the scenario.")
+    if _before["pipeline_status"] in ("running", "starting"):
+        with _pipeline_jobs_lock:
+            _user_scenario_pipeline_jobs[scenario_id] = {
+                "overall_status": "error", "interrupted": True, "error": _why, "message": _why,
+                "current_step": INTERRUPTED_STEP, "steps": {}}
+    if _before["populate_status"] == "running":
+        with _populate_jobs_lock:
+            _user_scenario_populate_jobs[scenario_id] = {"status": "error", "interrupted": True, "error": _why}
+
+
+def _give_up_orphan(scenario_id: str, restarts: int, what: str, lang: str | None = None) -> None:
+    """Le budget de relances est épuisé : le scénario est marqué failed (sa recherche
+    error) au lieu d'être relancé une fois de plus à chaque déploiement (audit A4-05)."""
+    from .scenarios import PIPELINE_RESTART_BUDGET  # lazy: scenarios is loaded after this module
+    _mark_orphan_stopped(scenario_id, lang)
     logger.warning(f"Startup: {what} {scenario_id} déjà relancé {restarts} fois (budget "
                    f"{PIPELINE_RESTART_BUDGET}) → marqué failed, plus relancé.")
 
 
+def _leave_interrupted(scenario_id: str, what: str, lang: str | None = None) -> None:
+    """Le pipeline ou la recherche d'un scénario EXISTANT, interrompus par le redémarrage :
+    pas relancés (décision du 29 octobre 2026), marqués interrompus, relançables depuis le
+    scénario."""
+    _mark_orphan_stopped(scenario_id, lang)
+    logger.warning(f"Startup: {what} {scenario_id} (scénario existant) interrompu par le redémarrage "
+                   f"→ non relancé, marqué interrompu ; à relancer depuis le scénario.")
+
+
 def _relaunch_orphans(only: str | None = None) -> None:
-    """Relance ce que le redémarrage a interrompu, avec un budget.
+    """Relance ce que le redémarrage a interrompu, pour les scénarios NEUFS, avec un budget.
 
     Tout pipeline marqué 'running' ou 'starting' et toute recherche 'running' au démarrage
-    sont forcément morts (le fil a disparu avec le processus). Ils sont relancés en
-    arrière-plan plutôt que marqués failed, mais PIPELINE_RESTART_BUDGET fois au plus : un
-    pipeline qui mourait de la même façon à chaque fois repartait à chaque déploiement,
-    pour toujours (audit A4-05). `only` restreint à un scénario (tests)."""
+    sont forcément morts (le fil a disparu avec le processus). Ceux d'un scénario neuf (cf.
+    `new_scenario_sql` : aucun pipeline complet fini, créé il y a moins de
+    RELAUNCH_NEW_SCENARIO_HOURS heures) sont relancés en arrière-plan, mais
+    PIPELINE_RESTART_BUDGET fois au plus : un pipeline qui mourait de la même façon à chaque
+    fois repartait à chaque déploiement, pour toujours (audit A4-05). Ceux d'un scénario
+    existant ne sont PAS relancés (décision du 29 octobre 2026) : marqués interrompus
+    (`_leave_interrupted`), ils sortent de GET /activity et se relancent depuis le scénario.
+    Une ligne de journal par décision. `only` restreint à un scénario (tests)."""
     from .scenarios import (LIVE_MAX_PER_SOURCE, PIPELINE_RESTART_BUDGET, _pipeline_jobs_lock,
                             _user_scenario_pipeline_jobs)  # lazy: scenarios is loaded after this module
     import time as _t
     _only_sql = " AND id = :only" if only else ""
-    _params: dict = {"only": only} if only else {}
+    _params: dict = {"new_hours": relaunch_new_scenario_hours(), **({"only": only} if only else {})}
     with engine.connect() as _startup_conn:
         _orphan_rows = _startup_conn.execute(text(f"""
-            SELECT id, query, filters, pipeline_lang, COALESCE(pipeline_restarts, 0) AS restarts
+            SELECT id, query, filters, pipeline_lang, COALESCE(pipeline_restarts, 0) AS restarts,
+                   {new_scenario_sql()} AS is_new
             FROM user_scenarios
             WHERE pipeline_status IN ('running', 'starting')
               AND COALESCE(is_system, FALSE) = FALSE{_only_sql}
         """), _params).mappings().fetchall()
         _pop_orphan_rows = _startup_conn.execute(text(f"""
-            SELECT id, query, filters, pipeline_lang, COALESCE(pipeline_restarts, 0) AS restarts
+            SELECT id, query, filters, pipeline_lang, COALESCE(pipeline_restarts, 0) AS restarts,
+                   {new_scenario_sql()} AS is_new
             FROM user_scenarios
             WHERE populate_status = 'running'
               AND COALESCE(is_system, FALSE) = FALSE{_only_sql}
         """), _params).mappings().fetchall()
 
-    # Recherches orphelines (populate 'running' au moment du redémarrage) : RELANCÉES,
-    # même requête et même langue, plutôt que passées à 'error' - la page de recherche
-    # qui les attendait retrouve un job en cours, et le pipeline complet enchaîne
-    # ensuite comme après toute recherche. RESUME_ON_STARTUP=0 : marquées 'error'.
+    # Recherches orphelines (populate 'running' au moment du redémarrage). Celles d'un
+    # scénario NEUF sont RELANCÉES, même requête et même langue, plutôt que passées à
+    # 'error' - la page de recherche qui les attendait retrouve un job en cours, et le
+    # pipeline complet enchaîne ensuite comme après toute recherche. Celles d'un scénario
+    # existant sont marquées interrompues. RESUME_ON_STARTUP=0 : toutes marquées 'error'.
     _relaunched_pop: set[str] = set()
     if _pop_orphan_rows:
         if _startup_flag("RESUME_ON_STARTUP"):
             for _po in _pop_orphan_rows:
+                if not _po["is_new"]:
+                    _leave_interrupted(_po["id"], "recherche", _po.get("pipeline_lang"))
+                    _relaunched_pop.add(_po["id"])            # ni relancée, ni reprise en pipeline
+                    continue
                 if not _po.get("query"):
                     continue
                 if int(_po["restarts"]) >= PIPELINE_RESTART_BUDGET:
-                    _give_up_orphan(_po["id"], int(_po["restarts"]), "recherche")
+                    _give_up_orphan(_po["id"], int(_po["restarts"]), "recherche", _po.get("pipeline_lang"))
                     _relaunched_pop.add(_po["id"])            # ni relancée, ni reprise en pipeline
                     continue
                 try:
@@ -586,7 +679,8 @@ def _relaunch_orphans(only: str | None = None) -> None:
                     _start_populate_job(_po["id"], _po["query"], _po.get("filters") or {},
                                         LIVE_MAX_PER_SOURCE, True, _po.get("pipeline_lang"))
                     _relaunched_pop.add(_po["id"])
-                    logger.warning(f"Startup: recherche {_po['id']} interrompue par le redémarrage → relancée.")
+                    logger.warning(f"Startup: recherche {_po['id']} (scénario neuf) interrompue par le "
+                                   f"redémarrage → relancée.")
                 except Exception as _e_po:
                     logger.warning(f"Startup: relance populate {_po['id']}: {_e_po}")
         else:
@@ -599,17 +693,21 @@ def _relaunch_orphans(only: str | None = None) -> None:
                 """), _params)
             logger.warning(f"Startup: {len(_pop_orphan_rows)} populate(s) orphelin(s) reinitialisé(s) à 'error'.")
 
-    # Relancer automatiquement les pipelines interrompus (sauf ceux dont la recherche
-    # vient d'être relancée : le pipeline enchaînera à la fin de celle-ci).
+    # Relancer automatiquement les pipelines interrompus des scénarios NEUFS (sauf ceux dont
+    # la recherche vient d'être relancée : le pipeline enchaînera à la fin de celle-ci, ou
+    # d'être marquée interrompue : le pipeline l'a été avec elle).
     _orphan_rows = [r for r in _orphan_rows if r["id"] not in _relaunched_pop]
     if not _orphan_rows:
         return
     logger.warning(f"Startup: {len(_orphan_rows)} pipeline(s) interrompu(s) détecté(s) - "
-                   f"relance automatique en arrière-plan.")
+                   f"relance en arrière-plan de ceux des scénarios neufs seulement.")
     for _orphan in _orphan_rows:
         _oid = _orphan["id"]
         _oquery = _orphan["query"] or ""
         _ofilters = _orphan["filters"] or {}
+        if not _orphan["is_new"]:
+            _leave_interrupted(_oid, "pipeline", _orphan.get("pipeline_lang"))
+            continue
         if not _oquery:
             # Pas de requête → on ne peut pas relancer, marquer failed
             with engine.begin() as _c:
@@ -623,7 +721,7 @@ def _relaunch_orphans(only: str | None = None) -> None:
             logger.warning(f"Startup: pipeline {_oid} sans requête → marqué 'failed'.")
             continue
         if int(_orphan["restarts"]) >= PIPELINE_RESTART_BUDGET:
-            _give_up_orphan(_oid, int(_orphan["restarts"]), "pipeline")
+            _give_up_orphan(_oid, int(_orphan["restarts"]), "pipeline", _orphan.get("pipeline_lang"))
             continue
         _n = _count_restart(_oid)
         # Initialiser le job en mémoire
@@ -643,8 +741,63 @@ def _relaunch_orphans(only: str | None = None) -> None:
                     "variables", "actions")},
             }
         _start_pipeline_thread(_oid, _oquery, _ofilters, _olang)
-        logger.info(f"Startup: pipeline {_oid} relancé automatiquement "
-                    f"({_n}/{PIPELINE_RESTART_BUDGET}, query={_oquery[:60]!r}).")
+        logger.warning(f"Startup: pipeline {_oid} (scénario neuf) relancé automatiquement "
+                       f"({_n}/{PIPELINE_RESTART_BUDGET}, query={_oquery[:60]!r}).")
+
+
+# ─── Pipelines arrêtés par le plafond quotidien de dépense ───────────────────────────
+def _start_full_pipeline(scenario_id: str, lang: str | None) -> str:
+    """Le lanceur de l'application (`_launch_full_pipeline`, un seul pipeline par scénario) :
+    une couture que les tests remplacent."""
+    from .scenarios import _launch_full_pipeline  # lazy: scenarios is loaded after this module
+    return _launch_full_pipeline(scenario_id, lang=lang)
+
+
+def relaunch_budget_paused_pipelines(now=None, only: str | None = None) -> list[str]:
+    """Relance UNE fois, le jour suivant, le pipeline d'un scénario NEUF dont les étapes
+    payantes ont été refusées par le plafond quotidien de dépense OpenAI.
+
+    Un tel pipeline finit en enregistrant `pipeline_budget_paused_at` (cf.
+    `pipeline._persist_pipeline_end`). Quand la journée de Genève a changé depuis ET que les
+    appels sont de nouveau permis (ni plafond, ni interrupteur, ni pause en cours), il est
+    relancé par le lanceur de l'application, qui respecte le verrou d'un pipeline par
+    scénario ; la marque est effacée AVANT, si bien qu'il ne l'est qu'une fois (un nouveau
+    refus le remarquera pour le lendemain, tant que le scénario reste neuf). Le pipeline d'un
+    scénario EXISTANT arrêté par le plafond n'est jamais relancé ici : sa carte dit qu'il
+    attend le budget, et on le relance depuis le scénario.
+
+    Appelée à chaque cycle du worker de fond. Tant que les appels sont refusés, elle ne lit
+    même pas la base. Renvoie les scénarios relancés."""
+    if _openai_pause_reason() is not None or not _llm_usage.calls_allowed():
+        return []
+    _only_sql = " AND id = :only" if only else ""
+    _params: dict = {"day_start": _llm_usage.budget_day_start(now),
+                     "new_hours": relaunch_new_scenario_hours(), **({"only": only} if only else {})}
+    with engine.connect() as _c:
+        rows = _c.execute(text(f"""
+            SELECT id, pipeline_lang FROM user_scenarios
+            WHERE pipeline_budget_paused_at IS NOT NULL
+              AND pipeline_budget_paused_at < :day_start
+              AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
+              AND COALESCE(populate_status, '') <> 'running'
+              AND COALESCE(is_system, FALSE) = FALSE
+              AND {new_scenario_sql()}{_only_sql}
+            ORDER BY pipeline_budget_paused_at
+        """), _params).mappings().fetchall()
+    started: list[str] = []
+    for r in rows:
+        with engine.begin() as _c:
+            claimed = _c.execute(text(
+                "UPDATE user_scenarios SET pipeline_budget_paused_at = NULL "
+                "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL RETURNING id"),
+                {"sid": r["id"]}).first()
+        if not claimed:
+            continue
+        status = _start_full_pipeline(r["id"], r.get("pipeline_lang"))
+        logger.warning(f"Budget: pipeline {r['id']} (scénario neuf) arrêté par le plafond quotidien de "
+                       f"dépense OpenAI, journée de Genève passée → relancé ({status}).")
+        started.append(r["id"])
+    return started
 
 
 def _mark_interrupted_runs() -> int:
@@ -709,8 +862,9 @@ def startup_event() -> None:
         logger.warning(f"spawn _seed_demo_scenarios: {_e}")
 
     # Pipelines et recherches orphelins : tout ce qui est marqué 'running' ou 'starting' au
-    # démarrage est forcément mort (le fil a disparu avec le processus). Relancés en
-    # arrière-plan plutôt que marqués failed, avec un budget : cf. _relaunch_orphans.
+    # démarrage est forcément mort (le fil a disparu avec le processus). Ceux des scénarios
+    # NEUFS sont relancés en arrière-plan, avec un budget ; ceux des scénarios existants sont
+    # marqués interrompus, relançables depuis le scénario : cf. _relaunch_orphans.
     try:
         _relaunch_orphans()
     except Exception as _se:
@@ -727,8 +881,13 @@ def startup_event() -> None:
     import threading
     # ── Worker d'enrichissement automatique (embedding + PICO) ──────────────
     # Tourne en permanence en arrière-plan. Chaque cycle :
+    #   0. Relance, le lendemain, le pipeline d'un scénario neuf arrêté par le plafond
+    #      quotidien de dépense (relaunch_budget_paused_pipelines)
     #   1. Embède tous les chunks title_abstract/fulltext_section sans embedding
     #   2. Extrait le PICO des articles PERTINENTS d'un scénario (background_pico_sql)
+    # Plafond atteint : le premier appel refusé pose la pause jusqu'à minuit à Genève
+    # (`_pause_after_llm_error`), les étapes 1 et 2 attendent sans rien demander, et le
+    # worker reprend seul le lendemain.
     def _background_enrichment_worker():
         import time as _time
         from llm_usage import MeteredOpenAI as _OAI_bg
@@ -771,6 +930,14 @@ def startup_event() -> None:
                     continue
 
                 _client = _OAI_bg(api_key=openai_key, timeout=90.0)
+
+                # ── 0 bis. PIPELINES ARRÊTÉS PAR LE PLAFOND (scénarios neufs) ─────
+                # Une fois la journée de Genève passée et les appels de nouveau permis ;
+                # tant qu'ils sont refusés, aucune lecture de la base.
+                try:
+                    relaunch_budget_paused_pipelines()
+                except Exception as _bpe:                     # noqa: BLE001 - jamais bloquant
+                    logger.warning(f"BG relance des pipelines arrêtés par le plafond: {_bpe}")
 
                 # ── 0. BACKFILL DES RÉSUMÉS (notices sans abstract, via DOI ou PMID) ──
                 # Beaucoup de notices Crossref/OpenAlex arrivent sans résumé. On

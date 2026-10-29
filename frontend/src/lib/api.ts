@@ -2993,6 +2993,16 @@ export interface UserScenario extends GesicaScenario {
   pipeline_status?: string;
   pipeline_step?: string | null;
   pipeline_progress?: number;
+  /** When the last full pipeline finished; null for a scenario that never finished one. */
+  pipeline_done_at?: string | null;
+  /** Its pipeline or search was cut by a server restart and not relaunched (an existing
+   *  scenario): "Rebuild everything" runs it again. */
+  pipeline_interrupted?: boolean;
+  /** Its paid steps were refused by the daily OpenAI cost ceiling. `pipeline_budget_resume`:
+   *  "auto", a new scenario's pipeline resumes on its own the next day; "manual", an existing
+   *  one waits to be relaunched. Set by the list of scenarios only. */
+  pipeline_budget_paused_at?: string | null;
+  pipeline_budget_resume?: "auto" | "manual" | null;
 }
 
 /** One facet of a multi-query search: a boolean or natural-language sub-query. */
@@ -3079,6 +3089,11 @@ export interface UserScenarioPipelineStatus {
   current_step?: string;
   // Le texte intégral, le PICO et les métadonnées attendent qu'une personne choisisse le seuil.
   waiting_threshold?: boolean;
+  // Des étapes payantes ont été refusées par le plafond quotidien de dépense OpenAI : « auto »,
+  // le pipeline d'un scénario neuf reprend seul le lendemain ; « manual », on le relance.
+  waiting_budget?: "auto" | "manual" | null;
+  // Coupé par un redémarrage du serveur et non relancé (scénario existant).
+  interrupted?: boolean;
   message?: string;
   error?: string;
   steps: {

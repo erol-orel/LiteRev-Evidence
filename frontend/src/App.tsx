@@ -1611,6 +1611,27 @@ function ScenariosView({
           <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineWaitingThreshold")}</div>
         )}
 
+        {/* Le plafond quotidien de dépense OpenAI a refusé des étapes payantes : le pipeline
+            d'un scénario neuf reprend seul le lendemain, celui d'un scénario existant attend
+            qu'on le relance. Lu dans le statut suivi pendant cette session, sinon dans la liste. */}
+        {isUser && (() => {
+          const live = pipelineStatuses[scenario.id];
+          const resume = live
+            ? (live.overall_status === 'done' ? live.waiting_budget : null)
+            : ((scenario as any).pipeline_budget_paused_at ? ((scenario as any).pipeline_budget_resume ?? 'manual') : null);
+          return resume ? (
+            <div className="mt-2 pl-12 text-[11px] text-amber-300/90">
+              {t(resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual")}
+            </div>
+          ) : null;
+        })()}
+
+        {/* Coupé par un redémarrage du serveur et non relancé (scénario existant : seuls les
+            scénarios neufs le sont) : la carte le dit, et « Tout recalculer » le relance. */}
+        {isUser && !pipelineStatuses[scenario.id] && (scenario as any).pipeline_interrupted && (
+          <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineInterrupted")}</div>
+        )}
+
         {/* Recherche en cours (populate lancé depuis la page Recherche, pas un pipeline) :
             l'état est persisté par le serveur, la carte le montre même après un
             changement de page ou un rechargement. */}

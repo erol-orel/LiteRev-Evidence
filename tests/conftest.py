@@ -17,6 +17,10 @@ os.environ.setdefault("OPENAI_API_KEY", "")
 # full pipeline after a corpus build (the tests stub or drive the workers themselves).
 os.environ.setdefault("WARM_ON_STARTUP", "0")
 os.environ.setdefault("AUTO_PIPELINE_AFTER_SEARCH", "0")
+# No daily cost ceiling unless a test sets one: the fake answers of the tests are recorded in
+# the test database, and a ceiling read from it would make a test depend on what earlier runs
+# recorded today (tests/test_a_day_of_openai_costs_ten_dollars.py sets its own).
+os.environ.setdefault("LLM_DAILY_COST_BUDGET_USD", "0")
 
 import pytest
 

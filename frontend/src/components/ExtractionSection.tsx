@@ -18,6 +18,7 @@ import type {
   ExtractionArticle, ExtractionArticlesResponse, ExtractionDigest, ExtractionObservation, ExtractionStatus,
 } from "../lib/api";
 import { COVERAGE_KEYS, SHEET_KEYS, filterArticles, quotesToCheck, share, sortArticles } from "../lib/extraction";
+import { pauseReasonText } from "../lib/llmPause";
 import type { CoverageKey, ExtractionFilter, ExtractionSort, ItemMode } from "../lib/extraction";
 
 const PAGE = 100;
@@ -113,7 +114,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
     try {
       const r = await startExtraction(scenarioId, retryGivenUp);
       if (r.status === "no_llm") setNotice(T("runNoLlm"));
-      else if (r.status === "paused") setNotice(T("runPaused").replace("{reason}", r.reason ?? ""));
+      else if (r.status === "paused") setNotice(T("runPaused").replace("{reason}", pauseReasonText(r.reason, t)));
       else setStatus(await fetchExtractionStatus(scenarioId));
     } catch (e) {
       setNotice(`${T("runFailed")} ${(e as Error).message}`);
@@ -286,7 +287,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         {recheck.text && <p className="text-[10px] text-white/50">{recheck.text}</p>}
         {/* A run that stopped early because the provider looked down: no article was charged for it. */}
         {status.job?.paused && !status.running && (
-          <p className="text-[10px] text-amber-300/80">{T("pausedProvider").replace("{reason}", status.job.paused)}</p>
+          <p className="text-[10px] text-amber-300/80">{T("pausedProvider").replace("{reason}", pauseReasonText(status.job.paused, t))}</p>
         )}
         {/* A restart cut the run: its start is recorded, its end never was, no job runs. */}
         {status.interrupted && !status.running && (

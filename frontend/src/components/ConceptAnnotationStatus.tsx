@@ -3,6 +3,7 @@ import { Loader2, Sparkles } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import { hasApiKey, startConceptAnnotation } from "../lib/api";
 import type { ConceptGraphData } from "../lib/api";
+import { pauseReasonText } from "../lib/llmPause";
 
 /** Where the concept annotation stands: how many relevant articles are not annotated yet, how many
  *  cannot be, and a button to run the pass. Reading the map never starts it: it is paid, and it
@@ -29,7 +30,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
     try {
       const r = await startConceptAnnotation(scenarioId, retryGivenUp);
       if (r.status === "no_llm") setMsg(T("noLlm"));
-      else if (r.status === "paused") setMsg(T("paused").replace("{reason}", r.reason ?? ""));
+      else if (r.status === "paused") setMsg(T("paused").replace("{reason}", pauseReasonText(r.reason, t)));
       else onStarted();
     } catch (e) {
       setMsg(`${T("failed")} ${(e as Error).message}`);
@@ -47,7 +48,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
             .replace("{given_up}", String(givenUp)).replace("{no_text}", String(data.n_without_text ?? 0))}
         </span>
       )}
-      {paused && <span className="text-amber-300/80">{T("lastPaused").replace("{reason}", data.annotation?.reason ?? "")}</span>}
+      {paused && <span className="text-amber-300/80">{T("lastPaused").replace("{reason}", pauseReasonText(data.annotation?.reason, t))}</span>}
       {canRun && missing > 0 && (
         <button type="button" disabled={busy} onClick={() => run(false)}
           className="flex items-center gap-1.5 rounded-lg border border-brand-500/40 bg-brand-500/15 px-2.5 py-1 text-[11px] font-medium text-brand-300 hover:bg-brand-500/25 transition disabled:opacity-50">

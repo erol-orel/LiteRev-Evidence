@@ -41,6 +41,8 @@ export const fr = {
     recommendedActionsStillRunning:
       "Les actions recommandées étaient encore en cours de génération quand cette page a perdu le contact avec le serveur : rechargez-la dans un moment pour les voir.",
     unknownError: "Erreur inconnue",
+    dailyCostCeiling:
+      "budget OpenAI du jour épuisé : {spent} $ sur {budget} $ aujourd'hui, les appels reprennent à minuit, heure de Genève",
   },
   errors: {
     tooManyRequests: "Trop de requêtes - patientez quelques instants puis réessayez.",
@@ -272,6 +274,9 @@ export const fr = {
     pipelineInProgress: "en cours",
     pipelineCountsProvisional: "nombre d'articles provisoire jusqu'à la fin du pipeline",
     pipelineWaitingThreshold: "En attente du seuil de pertinence : réglez-le, puis relancez le pipeline. Le texte intégral, le PICO et les métadonnées couvrent les articles pertinents.",
+    pipelineInterrupted: "Interrompu par un redémarrage du serveur, non relancé : « Tout recalculer » sur cette carte le relance.",
+    pipelineWaitingBudgetAuto: "En pause : le budget OpenAI du jour est épuisé. Le pipeline reprendra de lui-même après minuit, heure de Genève.",
+    pipelineWaitingBudgetManual: "En pause : le budget OpenAI du jour est épuisé. Après minuit, heure de Genève, « Tout recalculer » sur cette carte le reprend.",
     searchRunning: "Recherche en cours…",
     predictiveModel: "Modèle Prédictif",
     openModel: "Prédire / ouvrir le modèle",

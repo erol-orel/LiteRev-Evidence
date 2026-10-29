@@ -185,6 +185,11 @@ def get_llm_usage(hours: int = Query(24, ge=1, le=24 * 90),
     grosse dépense potentielle (50 articles toutes les 30 s). Trié par tokens
     décroissants : la première ligne est celle à regarder.
 
+    Et ce que cela COÛTE : chaque ligne porte `estimated_usd` (prix de llm_usage.prices()),
+    et la réponse le plafond quotidien de dépense : `cost_today_usd` depuis minuit à Genève,
+    `daily_cost_budget_usd` (0 = aucun plafond) et `budget_resets_at`, le prochain minuit à
+    Genève, quand des appels refusés par le plafond reprennent.
+
     Protégé par la clé d'écriture : c'est de la donnée d'exploitation, pas du contenu."""
     return _llm_usage.summary(hours=hours)
 
@@ -229,7 +234,8 @@ def llm_selftest(_: None = Depends(require_api_key)) -> dict[str, Any]:
         try:
             resp = call(MeteredOpenAI(api_key=key, timeout=20.0, purpose="llm_selftest"))
         except LLMCallBlocked as exc:
-            # Not a misconfiguration: the master switch or the daily budget said no.
+            # Not a misconfiguration: the master switch, the daily budget or the daily cost
+            # ceiling said no.
             return {**out, "ok": False, "blocked": True, "error": str(exc)[:300]}
         except Exception as exc:                     # noqa: BLE001
             return {**out, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}

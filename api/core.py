@@ -588,12 +588,23 @@ def _pause_after_llm_error(exc: BaseException) -> None:
     `ProviderWatch` de chaque job qui les compte, et qui s'arrête après plusieurs d'affilée.
 
     La raison est écrite comme celle du `ProviderWatch`, puisque c'est elle que liront les
-    autres jobs arrêtés par la pause."""
+    autres jobs arrêtés par la pause.
+
+    Le plafond quotidien de dépense (`LLMCostCeilingReached`) pose la pause jusqu'à sa
+    remise à zéro, minuit à Genève, et non une minute : chaque appel serait refusé jusque-là.
+    Avec une pause d'une minute, le worker de fond retentait un appel (refusé avant tout
+    envoi, donc gratuit) et l'écrivait au journal chaque minute pendant des heures ; il
+    s'arrête maintenant une fois, avec la raison, et reprend seul à minuit."""
     from llm_usage import LLMCallBlocked, is_configuration_llm_error
     if _is_openai_quota_error(exc):
         _trip_openai_cooldown()
     elif isinstance(exc, LLMCallBlocked):
-        _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S, reason=f"calls refused: {str(exc)[:200]}")
+        _resumes_at = getattr(exc, "resumes_at", None)
+        _seconds = OPENAI_SHORT_COOLDOWN_S
+        if isinstance(_resumes_at, (int, float)) and _resumes_at > 0:
+            # Bornée : jamais moins que la pause courte, jamais plus d'un jour et quelques heures.
+            _seconds = int(min(max(_resumes_at - time.time(), OPENAI_SHORT_COOLDOWN_S), 26 * 3600))
+        _trip_openai_cooldown(_seconds, reason=f"calls refused: {str(exc)[:200]}")
     elif is_configuration_llm_error(exc):
         _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S,
                               reason=f"calls refused by the provider (configuration): {str(exc)[:200]}")

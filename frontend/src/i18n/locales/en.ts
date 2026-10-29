@@ -43,6 +43,8 @@ export const en: Translations = {
     recommendedActionsStillRunning:
       "The recommended actions were still being generated when this page lost contact with the server: reload it in a moment to see them.",
     unknownError: "Unknown error",
+    dailyCostCeiling:
+      "daily OpenAI budget spent: ${spent} of ${budget} today, calls resume at midnight, Geneva time",
   },
   errors: {
     tooManyRequests: "Too many requests - please wait a moment and try again.",
@@ -272,6 +274,9 @@ export const en: Translations = {
     pipelineInProgress: "in progress",
     pipelineCountsProvisional: "article count provisional until the pipeline finishes",
     pipelineWaitingThreshold: "Waiting for the relevance threshold: set it, then run the pipeline again. Full texts, PICO and metadata cover the relevant articles.",
+    pipelineInterrupted: "Interrupted by a server restart and not relaunched: “Rebuild everything” on this card runs it again.",
+    pipelineWaitingBudgetAuto: "Paused: the daily OpenAI budget is spent. The pipeline resumes on its own after midnight, Geneva time.",
+    pipelineWaitingBudgetManual: "Paused: the daily OpenAI budget is spent. After midnight, Geneva time, “Rebuild everything” on this card resumes it.",
     searchRunning: "Search running…",
     predictiveModel: "Predictive Model",
     openModel: "Predict / open model",
