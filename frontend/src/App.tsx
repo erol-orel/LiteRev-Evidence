@@ -4,6 +4,7 @@ import { RecommendedActions } from "./components/RecommendedActions";
 import { fetchActivity } from "./lib/api";
 import type { ActivityItem } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
+import { stillKept, type Kept } from "./lib/keptFor";
 import { Activity, BarChart2, BookOpen, Cloud, Download, ExternalLink, FolderOpen, MapPin, AlertTriangle, Users, Pill, Radio, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap, Lock, KeyRound, Wrench, Trash2, PlayCircle, X } from "lucide-react";
 
 import {
@@ -24,7 +25,6 @@ import {
   fetchFulltextStats,
   corpusMaintenance,
   embedPending,
-  fetchCorpusStatsByYear,
   fetchCorpusStatsByYearNamed,
   type CorpusStats,
   type CorpusStatsByYear,
@@ -2048,6 +2048,9 @@ export default function App() {
   const [corpusStats, setCorpusStats] = useState<CorpusStats | null>(null);
   const [fulltextStats, setFulltextStats] = useState<FulltextStats | null>(null);
   const [corpusStatsByYear, setCorpusStatsByYear] = useState<CorpusStatsByYear | null>(null);
+  // When the Stats tab last asked for its five payloads, and in which language: shown
+  // again within the minute, they are not asked again (lib/keptFor.ts).
+  const statsKeptRef = useRef<Kept | null>(null);
   const [gesicaScenarios, setGesicaScenarios] = useState<GesicaScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
   const [scenariosError, setScenariosError] = useState<string | null>(null);
@@ -2314,14 +2317,21 @@ export default function App() {
   }, [searchPhase]);
 
   useEffect(() => {
-    if (activeTab === "stats") {
-      fetchCorpusStats().then(setCorpusStats).catch(console.error);
-      fetchFulltextStats().then(setFulltextStats).catch(console.error);
-      fetchCorpusStatsByYearNamed().then(setCorpusStatsByYear).catch(() => fetchCorpusStatsByYear().then(setCorpusStatsByYear).catch(console.error));
+    if (activeTab === "stats" && !stillKept(statsKeptRef.current, lang, Date.now())) {
+      const kept: Kept = { at: Date.now(), key: lang };
+      statsKeptRef.current = kept;
+      // A read that failed is not kept: the next activation asks everything again.
+      const failed = (e: unknown) => {
+        console.error(e);
+        if (statsKeptRef.current === kept) statsKeptRef.current = null;
+      };
+      fetchCorpusStats().then(setCorpusStats).catch(failed);
+      fetchFulltextStats().then(setFulltextStats).catch(failed);
+      fetchCorpusStatsByYearNamed().then(setCorpusStatsByYear).catch(failed);
       // Scénarios nécessaires au compteur "Scénarios" + "Par scénario" du tableau
       // de bord (sinon ils ne sont chargés que sur l'onglet Scénarios → 0).
-      fetchGesicaScenarios().then(setGesicaScenarios).catch(console.error);
-      fetchUserScenarios().then(setUserScenarios).catch(console.error);
+      fetchGesicaScenarios().then(setGesicaScenarios).catch(failed);
+      fetchUserScenarios().then(setUserScenarios).catch(failed);
     }
     if (activeTab === "scenarios") {
       setLoadingScenarios(true);

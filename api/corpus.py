@@ -1,4 +1,4 @@
-"""Corpus statistics, full-text stats, maintenance, deduplication status.
+"""Corpus statistics (the Stats tab's dashboard), full-text stats, maintenance.
 
 Extracted from main.py (LiteRev API); `main` re-exports everything for the scripts,
 tools and tests.
@@ -8,14 +8,16 @@ from __future__ import annotations
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text, bindparam
 
-from .core import _openai_pause_reason, _pause_after_llm_error, app, engine, require_api_key
+from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
+                   require_api_key)
 from .documents import EmbeddingStopped, _embed_chunks_resilient
+from .scenario_store import held_fulltext_ids_sql
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -90,201 +92,208 @@ def get_corpus_year_bounds() -> dict[str, Any]:
     return dict(value)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# The Stats tab: three library-wide payloads, kept in memory
+# ─────────────────────────────────────────────────────────────────────────────
+#: How long a dashboard payload is served from memory. Each of the three aggregates the
+#: whole library: on production on 28 October, `/corpus/stats` took 4.3 s,
+#: `/corpus/fulltext-stats` 44 s for 29 MB, `/corpus/stats/by-year/named` 40 s, and the
+#: Stats tab asked all three again at each activation (audit A0-06, A4-14, A4-17, A7-22).
+#: Figures that move by a few documents an hour: ten minutes late is harmless.
+DASHBOARD_TTL_S = 600.0
+#: How much longer an expired payload may still be served while ONE background read
+#: replaces it, so that a visitor of a dashboard in use never waits for the scans. Older
+#: than DASHBOARD_TTL_S + DASHBOARD_STALE_GRACE_S, it is never served: the next visitor
+#: waits for a fresh one rather than reading figures of an hour ago.
+DASHBOARD_STALE_GRACE_S = 600.0
+
+
+class DashboardCache:
+    """One payload per key, computed at most once at a time and kept DASHBOARD_TTL_S.
+
+    - fresh: served from memory, no statement;
+    - expired within the grace: served as it is while one background thread recomputes it;
+    - absent or older: computed by the caller, under the key's lock, so that ten visitors
+      opening the tab together cost one computation, not ten (the others wait and read it).
+
+    `invalidate(keys)` drops payloads (all of them by default), for the writes that change
+    the figures (corpus maintenance, a forced indexing): a computation of one of those keys
+    already running when it is called does not store its answer, which may predate the
+    write. A computation that fails stores nothing and raises to its caller (a background
+    one is logged). The payloads are served as they are: read them, never change them."""
+
+    def __init__(self, ttl_s: float = DASHBOARD_TTL_S, grace_s: float = DASHBOARD_STALE_GRACE_S,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.ttl_s, self.grace_s, self.clock = ttl_s, grace_s, clock
+        self._guard = threading.Lock()
+        self._entries: dict[str, tuple[float, Any]] = {}
+        self._locks: dict[str, threading.Lock] = {}
+        self._refreshing: set[str] = set()
+        self._generations: dict[str, int] = {}
+
+    def get(self, key: str, compute: Callable[[], Any]) -> Any:
+        start_refresh = False
+        with self._guard:
+            entry = self._entries.get(key)
+            age = None if entry is None else self.clock() - entry[0]
+            if entry is not None and age < self.ttl_s:
+                return entry[1]
+            if entry is not None and age < self.ttl_s + self.grace_s:
+                if key not in self._refreshing:
+                    self._refreshing.add(key)
+                    start_refresh = True
+                stale = entry[1]
+            else:
+                stale = None
+            lock = self._locks.setdefault(key, threading.Lock())
+        if stale is not None:
+            if start_refresh:
+                try:
+                    threading.Thread(target=self._refresh, args=(key, compute, lock),
+                                     name=f"dashboard-{key}", daemon=True).start()
+                except RuntimeError:          # no thread to be had: the next read retries
+                    with self._guard:
+                        self._refreshing.discard(key)
+            return stale
+        with lock:
+            with self._guard:                 # computed by the caller this one waited for?
+                entry = self._entries.get(key)
+                if entry is not None and self.clock() - entry[0] < self.ttl_s:
+                    return entry[1]
+            return self._compute_and_store(key, compute)
+
+    def invalidate(self, keys: Iterable[str] | None = None) -> None:
+        with self._guard:
+            # Every key ever asked has its lock, so a computation in flight is covered.
+            for key in (set(self._locks) | set(self._entries)) if keys is None else set(keys):
+                self._generations[key] = self._generations.get(key, 0) + 1
+                self._entries.pop(key, None)
+
+    def _compute_and_store(self, key: str, compute: Callable[[], Any]) -> Any:
+        with self._guard:
+            generation, started = self._generations.get(key, 0), self.clock()
+        value = compute()
+        with self._guard:
+            if generation == self._generations.get(key, 0):
+                self._entries[key] = (started, value)
+        return value
+
+    def _refresh(self, key: str, compute: Callable[[], Any], lock: threading.Lock) -> None:
+        try:
+            with lock:
+                self._compute_and_store(key, compute)
+        except Exception as e:                # noqa: BLE001 - the stale payload stays served
+            logger.warning("dashboard %s: background refresh failed: %s", key, redact_keys(e)[:300])
+        finally:
+            with self._guard:
+                self._refreshing.discard(key)
+
+
+DASHBOARD_CACHE = DashboardCache()
+
+
+def invalidate_dashboard(keys: Iterable[str] | None = None) -> None:
+    """Drop the Stats tab's payloads (all three by default): the next read recomputes
+    them. For the writes whose effect the tab must show at once: the maintenance panel and
+    the indexing button refresh the tab when they finish."""
+    DASHBOARD_CACHE.invalidate(keys)
+
+
+def _computed_at() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+#: The documents whose full text we hold, once each: the rule of `has_fulltext_chunk_sql`
+#: (a stored full-text chunk), aggregated ONCE and joined, instead of a correlated EXISTS
+#: probed for every row of a join (two probes per link of the library on the heatmap).
+HELD_FULLTEXT_DOCS_SQL = f"SELECT DISTINCT _hft.document_id FROM ({held_fulltext_ids_sql()}) _hft"
+
+#: The three distributions of `/corpus/stats`, each of which its own index can answer
+#: (`ix_litdoc_project_context`, `ix_litdoc_source`, `ix_litdoc_year`) without reading the
+#: rows, which carry the abstracts and the extraction JSON: kept apart rather than folded
+#: into one scan of those rows. The total is the sum of the first, so the separate count
+#: of the whole library is gone.
+CORPUS_STATS_SQL = {
+    "by_project": "SELECT project_context AS k, COUNT(*) AS n FROM literature_document GROUP BY project_context",
+    "by_source": "SELECT source AS k, COUNT(*) AS n FROM literature_document GROUP BY source",
+    "by_year": ("SELECT year AS k, COUNT(*) AS n FROM literature_document "
+                f"WHERE year >= {YEAR_BOUNDS_FLOOR} AND year <= EXTRACT(YEAR FROM CURRENT_DATE)::int "
+                "GROUP BY year ORDER BY year DESC"),
+}
+
+
+def _compute_corpus_stats() -> dict[str, Any]:
+    with engine.connect() as conn:
+        rows = {name: conn.execute(text(sql)).mappings().all() for name, sql in CORPUS_STATS_SQL.items()}
+        total_chunks = int(conn.execute(text("SELECT COUNT(*) FROM document_chunk")).scalar() or 0)
+    by_project: dict[str, int] = {}
+    for r in rows["by_project"]:
+        key = r["k"] or "unassigned"
+        by_project[key] = by_project.get(key, 0) + int(r["n"] or 0)
+    # Par source CANONIQUE : les variantes héritées comptaient chacune comme une « source »
+    # distincte, ce qui faussait le compteur et les barres.
+    sources: dict[str, int] = {}
+    for r in rows["by_source"]:
+        key = _canonical_source(r["k"])
+        sources[key] = sources.get(key, 0) + int(r["n"] or 0)
+    return {
+        "total_documents": sum(by_project.values()),
+        "total_chunks": total_chunks,
+        "by_project": by_project,
+        "by_source": sources,
+        "by_year": {int(r["k"]): int(r["n"] or 0) for r in rows["by_year"]},
+        "computed_at": _computed_at(),
+    }
+
+
 @app.get("/corpus/stats")
 def get_corpus_stats() -> dict[str, Any]:
-    """Vue globale multi-projet du corpus."""
-    sql_totals = text("""
-        SELECT 
-            COALESCE(project_context, 'unassigned') as project,
-            COUNT(*) as count
-        FROM literature_document
-        GROUP BY project_context
-    """)
-    sql_sources = text("""
-        SELECT 
-            source,
-            COUNT(*) as count
-        FROM literature_document
-        GROUP BY source
-    """)
-    sql_years = text("""
-        SELECT
-            year,
-            COUNT(*) as count
-        FROM literature_document
-        WHERE year IS NOT NULL
-          AND year BETWEEN 1800 AND EXTRACT(YEAR FROM CURRENT_DATE)::int  -- pas d'années futures/aberrantes
-        GROUP BY year
-        ORDER BY year DESC
-    """)
+    """Vue globale multi-projet du corpus : documents, morceaux, par projet, par source
+    canonique, par année. Servie depuis la mémoire (DASHBOARD_TTL_S)."""
+    return DASHBOARD_CACHE.get("stats", _compute_corpus_stats)
+
+
+#: Per canonical source: the documents, and those whose full text we hold. One scan of the
+#: library joined to the full-text ids aggregated once: the route joined every document to
+#: every one of its chunks and counted DISTINCT ids over the product.
+FULLTEXT_BY_SOURCE_SQL = f"""
+    SELECT d.source, COUNT(*) AS total, COUNT(ft.document_id) AS with_fulltext
+    FROM literature_document d
+    LEFT JOIN ({HELD_FULLTEXT_DOCS_SQL}) ft ON ft.document_id = d.id
+    GROUP BY d.source
+"""
+
+#: The chunks, per type, in ONE scan (the route made four of the chunk table): how many,
+#: how many carry their embedding, and how many the worker WILL embed. « En attente » is
+#: exactly the worker's selector: a standard type, embeddable content (> 20 characters),
+#: not yet quarantined (fewer than three failures). The « Autres » types are never
+#: embedded, and the chunks the API refused for good are not waiting for anything.
+CHUNKS_BY_TYPE_SQL = """
+    SELECT chunk_type, COUNT(*) AS n,
+           COUNT(*) FILTER (WHERE embedding IS NOT NULL) AS embedded,
+           COUNT(*) FILTER (WHERE embedding IS NULL
+                              AND chunk_type IN ('title_abstract', 'fulltext_section')
+                              AND LENGTH(content) > 20
+                              AND COALESCE(embedding_attempts, 0) < 3) AS pending
+    FROM document_chunk
+    GROUP BY chunk_type
+"""
+
+
+def _compute_fulltext_stats() -> dict[str, Any]:
     with engine.connect() as conn:
-        totals = {r["project"]: r["count"] for r in conn.execute(sql_totals).mappings().all()}
-        # Agrégation par source CANONIQUE (sinon les variantes héritées comptaient
-        # chacune comme une « source » distincte → compteur et barres faussés).
-        sources: dict[str, int] = {}
-        for r in conn.execute(sql_sources).mappings().all():
-            k = _canonical_source(r["source"])
-            sources[k] = sources.get(k, 0) + int(r["count"] or 0)
-        years = {r["year"]: r["count"] for r in conn.execute(sql_years).mappings().all()}
-        
-        total_docs = conn.execute(text("SELECT COUNT(*) FROM literature_document")).scalar() or 0
-        total_chunks = conn.execute(text("SELECT COUNT(*) FROM document_chunk")).scalar() or 0
-
-    return {
-        "total_documents": total_docs,
-        "total_chunks": total_chunks,
-        "by_project": totals,
-        "by_source": sources,
-        "by_year": years,
-    }
-
-# ─── Endpoint : évolution temporelle et heatmap ─────────────────────────────
-@app.get("/corpus/stats/by-year")
-def get_corpus_stats_by_year() -> dict[str, Any]:
-    """
-    Distribution des articles par année (1800 → année courante), pour le graphique temporel.
-    Retourne aussi la distribution par année ET par scénario pour la heatmap.
-    """
-    with engine.connect() as conn:
-        # Articles par année (1800 → année courante)
-        rows_year = conn.execute(text("""
-            SELECT year, COUNT(*) as count
-            FROM literature_document
-            WHERE year >= 1800 AND year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
-            GROUP BY year
-            ORDER BY year ASC
-        """)).mappings().all()
-
-        # Articles par année ET par scénario (1800 → année courante)
-        rows_scenario_year = conn.execute(text("""
-            SELECT d.year, ars.scenario_id, COUNT(*) as count
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id
-            WHERE d.year >= 1800 AND d.year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
-              AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-            GROUP BY d.year, ars.scenario_id
-            ORDER BY d.year ASC
-        """)).mappings().all()
-
-        # Articles par scénario ET par source (heatmap)
-        rows_heatmap = conn.execute(text("""
-            SELECT ars.scenario_id, d.source, COUNT(*) as count
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id
-            WHERE (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-            GROUP BY ars.scenario_id, d.source
-            ORDER BY ars.scenario_id, count DESC
-        """)).mappings().all()
-
-    by_year = {str(r["year"]): r["count"] for r in rows_year}
-
-    # Construire la matrice scénario × année
-    scenario_year: dict[str, dict[str, int]] = {}
-    for r in rows_scenario_year:
-        sid = r["scenario_id"]
-        yr = str(r["year"])
-        if sid not in scenario_year:
-            scenario_year[sid] = {}
-        scenario_year[sid][yr] = r["count"]
-
-    # Construire la matrice scénario × source (même forme que l'endpoint /named :
-    # clé = scenario_id, valeur = {name, sources: {src: {total, fulltext}}}).
-    heatmap: dict[str, dict] = {}
-    for r in rows_heatmap:
-        sid = str(r["scenario_id"])
-        src = _canonical_source(r["source"])
-        entry = heatmap.setdefault(sid, {"name": sid, "sources": {}})
-        cell = entry["sources"].setdefault(src, {"total": 0, "fulltext": 0})
-        cell["total"] += int(r["count"] or 0)
-
-    return {
-        "by_year": by_year,
-        "scenario_by_year": scenario_year,
-        "heatmap_scenario_source": heatmap,
-    }
-
-
-# ─── Endpoint : statistiques full-text et mode hybrid ────────────────────────
-@app.get("/corpus/fulltext-stats")
-def get_fulltext_stats() -> dict[str, Any]:
-    """
-    Statistiques de couverture textuelle du corpus.
-    Distingue les articles avec full-text (chunks 'fulltext_section')
-    des articles avec seulement titre+abstract ('title_abstract').
-    Expose aussi le statut du mode hybrid search.
-    """
-    with engine.connect() as conn:
-        total_docs = conn.execute(
-            text("SELECT COUNT(*) FROM literature_document")
-        ).scalar() or 0
-
-        docs_with_fulltext = conn.execute(text("""
-            SELECT COUNT(DISTINCT document_id)
-            FROM document_chunk
-            WHERE chunk_type = 'fulltext_section'
-        """)).scalar() or 0
-
-        # Doublons RÉELS calculés à la lecture (même clé d'identité que la dédup) :
-        # le badge reflète la vérité même si aucun script n'a jamais posé is_duplicate.
-        # Tous projets confondus, comme total_docs ci-dessus.
+        by_source_rows = conn.execute(text(FULLTEXT_BY_SOURCE_SQL)).mappings().all()
+        chunk_rows = conn.execute(text(CHUNKS_BY_TYPE_SQL)).mappings().all()
+        # Doublons RÉELS calculés à la lecture (même clé d'identité que la dédup) : le badge
+        # reflète la vérité même si aucun script n'a jamais posé is_duplicate. Tous projets
+        # confondus, comme total_docs.
         duplicates = _count_corpus_duplicates(conn)
 
-        chunks_with_embedding = conn.execute(text("""
-            SELECT COUNT(*) FROM document_chunk WHERE embedding IS NOT NULL
-        """)).scalar() or 0
-
-        total_chunks = conn.execute(
-            text("SELECT COUNT(*) FROM document_chunk")
-        ).scalar() or 0
-
-        # « En attente d'indexation » HONNÊTE : exactement les chunks que le worker VA
-        # embedder - types standard, contenu embeddable (> 20 car.), pas encore mis en
-        # quarantaine (< 3 échecs). Exclut les types « Autres » (jamais embeddés) et les
-        # chunks définitivement refusés par l'API, qui gonflaient artificiellement le
-        # reliquat. (On embède désormais le title_abstract de TOUS les docs, full-text
-        # compris - plus de « couverts par le texte intégral ».)
-        chunks_pending = conn.execute(text("""
-            SELECT COUNT(*) FROM document_chunk c
-            WHERE c.embedding IS NULL
-              AND c.chunk_type IN ('title_abstract', 'fulltext_section')
-              AND LENGTH(c.content) > 20
-              AND COALESCE(c.embedding_attempts, 0) < 3
-        """)).scalar() or 0
-
-        # Répartition des chunks par type : 'fulltext_section' (texte intégral)
-        # vs 'title_abstract' (résumé, ~1 par document) vs le reste.
-        chunks_by_type = conn.execute(text(
-            "SELECT chunk_type, COUNT(*) AS n FROM document_chunk GROUP BY chunk_type"
-        )).mappings().all()
-
-        source_coverage = conn.execute(text("""
-            SELECT
-                d.source,
-                COUNT(DISTINCT d.id) AS total,
-                COUNT(DISTINCT CASE WHEN c.chunk_type = 'fulltext_section' THEN d.id END) AS with_fulltext
-            FROM literature_document d
-            LEFT JOIN document_chunk c ON c.document_id = d.id
-            GROUP BY d.source
-            ORDER BY total DESC
-        """)).mappings().all()
-
-        sample_fulltext = conn.execute(text("""
-            SELECT DISTINCT d.id, d.title, d.source, d.year, d.url,
-                   d.authors, d.doi
-            FROM literature_document d
-            JOIN document_chunk c ON c.document_id = d.id
-            WHERE c.chunk_type = 'fulltext_section'
-            ORDER BY d.year DESC NULLS LAST
-            LIMIT 100000
-        """)).mappings().all()
-
-    openai_key = os.getenv("OPENAI_API_KEY")
-    hybrid_active = bool(openai_key) and chunks_with_embedding > 0
-
-    # Couverture full-text agrégée par source CANONIQUE (mêmes regroupements que
-    # le tableau de bord global, sinon variantes héritées dupliquées).
+    # Couverture full-text agrégée par source CANONIQUE (mêmes regroupements que le tableau
+    # de bord global, sinon variantes héritées dupliquées).
     _ft_by_source: dict[str, dict] = {}
-    for r in source_coverage:
+    for r in by_source_rows:
         k = _canonical_source(r["source"])
         agg = _ft_by_source.setdefault(k, {"source": k, "total": 0, "with_fulltext": 0})
         agg["total"] += int(r["total"] or 0)
@@ -293,12 +302,21 @@ def get_fulltext_stats() -> dict[str, Any]:
     for a in ft_by_source:
         a["abstract_only"] = a["total"] - a["with_fulltext"]
         a["fulltext_pct"] = round(a["with_fulltext"] / a["total"] * 100, 1) if a["total"] else 0
+    total_docs = sum(a["total"] for a in ft_by_source)
+    docs_with_fulltext = sum(a["with_fulltext"] for a in ft_by_source)
 
-    _ct = {r["chunk_type"]: int(r["n"]) for r in chunks_by_type}
+    # Répartition des chunks par type : 'fulltext_section' (texte intégral) vs
+    # 'title_abstract' (résumé, ~1 par document) vs le reste.
+    _ct = {r["chunk_type"]: int(r["n"] or 0) for r in chunk_rows}
+    total_chunks = sum(_ct.values())
+    chunks_with_embedding = sum(int(r["embedded"] or 0) for r in chunk_rows)
+    chunks_pending = sum(int(r["pending"] or 0) for r in chunk_rows)
     fulltext_chunks = _ct.get("fulltext_section", 0)
     abstract_chunks = _ct.get("title_abstract", 0)
     other_chunks = max(0, total_chunks - fulltext_chunks - abstract_chunks)
 
+    openai_key = os.getenv("OPENAI_API_KEY")
+    hybrid_active = bool(openai_key) and chunks_with_embedding > 0
     return {
         "corpus": {
             "total_documents": total_docs,
@@ -317,7 +335,7 @@ def get_fulltext_stats() -> dict[str, Any]:
         "embeddings": {
             "total_chunks": total_chunks,
             "chunks_with_embedding": chunks_with_embedding,
-            "chunks_pending": int(chunks_pending),
+            "chunks_pending": chunks_pending,
             "embedding_coverage_pct": round(chunks_with_embedding / total_chunks * 100, 1) if total_chunks else 0,
         },
         "hybrid_search": {
@@ -331,19 +349,106 @@ def get_fulltext_stats() -> dict[str, Any]:
             ),
         },
         "by_source": ft_by_source,
-        "sample_fulltext_docs": [
-            {
-                "id": r["id"],
-                "title": r["title"],
-                "source": r["source"],
-                "year": r["year"],
-                "url": r["url"],
-                "authors": r["authors"],
-                "doi": r["doi"],
-            }
-            for r in sample_fulltext
-        ],
+        "computed_at": _computed_at(),
     }
+
+
+@app.get("/corpus/fulltext-stats")
+def get_fulltext_stats() -> dict[str, Any]:
+    """Couverture textuelle de la bibliothèque : documents avec ou sans texte intégral, par
+    source, les morceaux par type, l'indexation, le mode de recherche hybride.
+
+    Une réponse de taille FIXE, quelle que soit la taille de la bibliothèque. Elle portait
+    `sample_fulltext_docs`, jusqu'à 100 000 documents (titre, auteurs, DOI, URL) qu'aucun
+    écran n'affichait : 29 Mo et 44 s à chaque ouverture de l'onglet Statistiques (audit
+    A4-14, A0-06). La liste est retirée, les neuf lectures sont trois, et la réponse est
+    servie depuis la mémoire (DASHBOARD_TTL_S). « Texte intégral » suit la règle commune
+    (`has_fulltext_chunk_sql` : un morceau de texte intégral rangé, l'ancien type
+    `full_text` compris), et non plus le seul type `fulltext_section`."""
+    return DASHBOARD_CACHE.get("fulltext", _compute_fulltext_stats)
+
+
+# ─── Les matrices du tableau de bord : par année, scénario x source, scénario x année ───
+#: The year series of the library, with the duplicate filter of the two matrices (the
+#: series counted duplicates while the matrices did not: audit A4-17).
+LIBRARY_BY_YEAR_SQL = f"""
+    SELECT year, COUNT(*) AS n
+    FROM literature_document
+    WHERE year >= {YEAR_BOUNDS_FLOOR} AND year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
+      AND is_duplicate IS NOT TRUE
+    GROUP BY year ORDER BY year ASC
+"""
+
+#: Both matrices in ONE pass over the links of the existing scenarios: per (scenario,
+#: source) the articles and those whose full text we hold (`per_source` = 1), per
+#: (scenario, year) the articles (`per_source` = 0). The route made two joins of the whole
+#: link table, one of them probing the chunks with a correlated EXISTS for every link
+#: (40 s on production, audit A7-22). The links of a deleted scenario are left out here,
+#: the heatmap never showed them.
+SCENARIO_MATRICES_SQL = f"""
+    SELECT ars.scenario_id, d.source, d.year, GROUPING(d.year) AS per_source,
+           COUNT(*) AS n, COUNT(ft.document_id) AS n_fulltext,
+           EXTRACT(YEAR FROM CURRENT_DATE)::int AS this_year
+    FROM article_scenarios ars
+    JOIN literature_document d ON d.id = ars.document_id
+    LEFT JOIN ({HELD_FULLTEXT_DOCS_SQL}) ft ON ft.document_id = d.id
+    WHERE d.is_duplicate IS NOT TRUE
+      AND ars.scenario_id IN (SELECT id FROM user_scenarios)
+    GROUP BY GROUPING SETS ((ars.scenario_id, d.source), (ars.scenario_id, d.year))
+"""
+
+
+def build_scenario_matrices(rows: Iterable[Any], names: dict[str, str]
+                            ) -> tuple[dict[str, dict], dict[str, dict[str, int]]]:
+    """The heatmap and the scenario x year matrix, from the rows of SCENARIO_MATRICES_SQL.
+
+    - heatmap: `{scenario_id: {name, sources: {canonical source: {total, fulltext}}}}`,
+      keyed by id, so that two scenarios of the same name stay two rows;
+    - scenario x year: `{name: {year: count}}`, the years from 1800 to this year.
+
+    A scenario without a name in `names` (deleted, or nameless) is left out of both. Pure."""
+    heatmap: dict[str, dict] = {}
+    scenario_year: dict[str, dict[str, int]] = {}
+    for r in rows:
+        sid = str(r["scenario_id"])
+        name = names.get(sid)
+        if not name:
+            continue
+        n = int(r["n"] or 0)
+        if r["per_source"]:
+            entry = heatmap.setdefault(sid, {"name": name, "sources": {}})
+            cell = entry["sources"].setdefault(_canonical_source(r["source"]), {"total": 0, "fulltext": 0})
+            cell["total"] += n
+            cell["fulltext"] += int(r["n_fulltext"] or 0)
+        elif r["year"] is not None and YEAR_BOUNDS_FLOOR <= int(r["year"]) <= int(r["this_year"]):
+            yr = str(int(r["year"]))
+            per_year = scenario_year.setdefault(name, {})
+            per_year[yr] = per_year.get(yr, 0) + n
+    return heatmap, scenario_year
+
+
+def _compute_stats_by_year_named() -> dict[str, Any]:
+    with engine.connect() as conn:
+        rows_year = conn.execute(text(LIBRARY_BY_YEAR_SQL)).mappings().all()
+        rows = conn.execute(text(SCENARIO_MATRICES_SQL)).mappings().all()
+        names = {str(r["id"]): r["name"] for r in conn.execute(
+            text("SELECT id, name FROM user_scenarios")).mappings().all()}
+    heatmap, scenario_year = build_scenario_matrices(rows, names)
+    return {
+        "by_year": {str(r["year"]): int(r["n"] or 0) for r in rows_year},
+        "scenario_by_year": scenario_year,
+        "heatmap_scenario_source": heatmap,
+        "computed_at": _computed_at(),
+    }
+
+
+@app.get("/corpus/stats/by-year/named")
+def get_corpus_stats_by_year_named() -> dict[str, Any]:
+    """La bibliothèque par année, et deux matrices : scénario x source (avec le texte
+    intégral) et scénario x année, sous les noms des scénarios. Les trois comptent sans les
+    doublons. Elle a absorbé `/corpus/stats/by-year`, que l'interface n'appelait qu'en
+    repli de celle-ci. Servie depuis la mémoire (DASHBOARD_TTL_S)."""
+    return DASHBOARD_CACHE.get("by_year_named", _compute_stats_by_year_named)
 
 
 # ─── Endpoint : maintenance du corpus (purge doublons + normalisation chunks) ─
@@ -514,6 +619,9 @@ def corpus_maintenance(
             )).rowcount
             report["legacy_chunks"]["reclassified"] = int(reclassified)
 
+    if not dry_run:
+        # Committed: documents and chunks left the library, the panel refreshes the tab.
+        invalidate_dashboard()
     return report
 
 
@@ -570,6 +678,8 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
         remaining = conn.execute(text(
             f"SELECT COUNT(*) FROM document_chunk c WHERE {ELIGIBLE}"
         )).scalar() or 0
+    # The indexing figures moved, and the button refreshes the tab when it is done.
+    invalidate_dashboard(["fulltext"])
 
     out: dict[str, Any] = {"embedded": int(embedded), "remaining": int(remaining)}
     if failed:
@@ -577,37 +687,3 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     if error:
         out["error"] = error
     return out
-
-
-@app.get("/gesica/deduplication/status")
-def get_deduplication_status() -> dict[str, Any]:
-    """
-    Retourne le statut de la déduplication du corpus.
-    """
-    with engine.connect() as conn:
-        stats = conn.execute(text("""
-            SELECT
-                COUNT(*) AS total,
-                SUM(CASE WHEN title_hash IS NOT NULL THEN 1 ELSE 0 END) AS with_title_hash,
-                SUM(CASE WHEN quality_score > 0 THEN 1 ELSE 0 END) AS with_quality_score
-            FROM literature_document
-            WHERE project_context = 'literev'
-        """)).mappings().first()
-        # Doublons RÉELS à la lecture (même clé que la dédup), pas le flag is_duplicate
-        # qu'aucun runtime ne pose : le statut reflète la réalité en continu.
-        duplicates = _count_corpus_duplicates(conn, "literev")
-    total = int(stats["total"] or 0)
-    canonical = max(0, total - duplicates)
-    return {
-        "total_documents": total,
-        "canonical_documents": canonical,
-        "duplicate_documents": duplicates,
-        "with_title_hash": int(stats["with_title_hash"] or 0),
-        "with_quality_score": int(stats["with_quality_score"] or 0),
-        "deduplication_rate": round(duplicates / max(total, 1) * 100, 1),
-        "instructions": {
-            "dry_run": "python3 scripts/deduplicate_corpus.py --dry-run",
-            "execute": "python3 scripts/deduplicate_corpus.py --execute",
-            "execute_delete": "python3 scripts/deduplicate_corpus.py --execute --delete",
-        },
-    }

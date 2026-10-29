@@ -1,4 +1,4 @@
-"""Built-in (GESICA) catalogue: metadata, stats, listing and detail.
+"""Built-in (GESICA) catalogue: metadata, listing and detail.
 
 Extracted from main.py (LiteRev API); `main` re-exports everything for the scripts,
 tools and tests.
@@ -12,9 +12,7 @@ from sqlalchemy import text
 
 from gesica_i18n import localize_gesica as _localize_gesica
 
-from .core import _msg, app, engine, logger
-from .documents import _extract_gesica_evidence
-from .corpus import _canonical_source
+from .core import _msg, app, engine
 from .scenario_store import CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, screening_status_sql
 
 # GESICA_ENRICHED et GESICA_SCENARIO_METADATA sont désormais stockés en base de données (user_scenarios is_system=TRUE)
@@ -24,108 +22,9 @@ try:
 except ImportError:
     _GESICA_ENRICHED_LEGACY: dict = {}
 
-# Cache du dashboard /gesica/stats. Le calcul balaie TOUT le corpus literev puis
-# applique _extract_gesica_evidence (regex) PAR document - O(N) Python, > 45 s sur
-# un corpus de dizaines de milliers de docs (→ la requête HTTP dépassait le délai).
-# On met en cache avec TTL et on rafraîchit EN ARRIÈRE-PLAN : la requête ne bloque
-# jamais (elle sert le cache, éventuellement périmé, ou une réponse froide légère).
-_GESICA_STATS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "computing": False}
-_GESICA_STATS_TTL = 900  # 15 min
-
-
-def _compute_gesica_stats() -> dict[str, Any]:
-    """Calcul LOURD des stats globales (balayage complet + regex par document)."""
-    with engine.connect() as conn:
-        docs = conn.execute(text(
-            "SELECT id, title, abstract FROM literature_document WHERE project_context = 'literev'"
-        )).mappings().all()
-    horizons_count: dict[str, int] = {}
-    uncertainty_count: dict[str, int] = {}
-    evidence_strengths = {"weak": 0, "moderate": 0, "strong": 0}
-    for doc in docs:
-        signals = _extract_gesica_evidence(doc["title"], doc["abstract"], [])
-        strength = signals["evidence_strength"]
-        evidence_strengths[strength] = evidence_strengths.get(strength, 0) + 1
-        for m in signals["uncertainty_handling"]:
-            uncertainty_count[m] = uncertainty_count.get(m, 0) + 1
-        if signals["forecast_horizon"]:
-            h = signals["forecast_horizon"]
-            horizons_count[h] = horizons_count.get(h, 0) + 1
-    return {
-        "total_documents": len(docs),
-        "evidence_strength_distribution": evidence_strengths,
-        "uncertainty_methods": dict(sorted(uncertainty_count.items(), key=lambda x: x[1], reverse=True)),
-        "forecast_horizons": dict(sorted(horizons_count.items(), key=lambda x: x[1], reverse=True)),
-    }
-
-
-@app.get("/gesica/stats")
-def get_gesica_stats() -> dict[str, Any]:
-    """Statistiques globales du corpus LiteRev (cache TTL + rafraîchissement de fond)."""
-    import time as _t
-    import threading as _th
-    now = _t.time()
-    cached = _GESICA_STATS_CACHE["data"]
-    if cached is not None and (now - _GESICA_STATS_CACHE["ts"]) < _GESICA_STATS_TTL:
-        return cached
-    # Périmé ou froid → déclenche UN rafraîchissement de fond (pas de calcul concurrent).
-    if not _GESICA_STATS_CACHE["computing"]:
-        _GESICA_STATS_CACHE["computing"] = True
-
-        def _bg():
-            try:
-                r = _compute_gesica_stats()
-                _GESICA_STATS_CACHE["data"] = r
-                _GESICA_STATS_CACHE["ts"] = _t.time()
-            except Exception as _e:
-                logger.warning(f"gesica/stats refresh: {_e}")
-            finally:
-                _GESICA_STATS_CACHE["computing"] = False
-
-        _th.Thread(target=_bg, daemon=True).start()
-    if cached is not None:
-        return cached  # sert le cache périmé pendant le rafraîchissement
-    # Démarrage à froid : réponse légère immédiate (COUNT rapide) ; distributions à venir.
-    try:
-        with engine.connect() as conn:
-            total = conn.execute(text(
-                "SELECT COUNT(*) FROM literature_document WHERE project_context = 'literev'"
-            )).scalar() or 0
-    except Exception:
-        total = 0
-    return {
-        "total_documents": int(total),
-        "evidence_strength_distribution": {"weak": 0, "moderate": 0, "strong": 0},
-        "uncertainty_methods": {},
-        "forecast_horizons": {},
-        "computing": True,
-    }
-
-@app.get("/geoai4ei/stats")
-def get_geoai4ei_stats() -> dict[str, Any]:
-    """Statistiques globales du corpus Urgences Hospitalières."""
-    sql_diseases = text("""
-        SELECT disease_or_condition, COUNT(*) as count
-        FROM literature_document
-        WHERE project_context = 'literev' AND disease_or_condition IS NOT NULL
-        GROUP BY disease_or_condition
-        ORDER BY count DESC
-    """)
-    sql_geo = text("""
-        SELECT geographic_scope, COUNT(*) as count
-        FROM literature_document
-        WHERE project_context = 'literev' AND geographic_scope IS NOT NULL
-        GROUP BY geographic_scope
-        ORDER BY count DESC
-    """)
-    with engine.connect() as conn:
-        diseases = {r["disease_or_condition"]: r["count"] for r in conn.execute(sql_diseases).mappings().all()}
-        geo = {r["geographic_scope"]: r["count"] for r in conn.execute(sql_geo).mappings().all()}
-
-    return {
-        "diseases": diseases,
-        "geographic_scopes": geo,
-    }
+# `/gesica/stats` (a regex pass over every document of the library, behind a cache) and
+# `/geoai4ei/stats` are gone with their client function: no screen called them (audit
+# A7-24, WP-16).
 
 # ─────────────────────────────────────────────────────────────────────────────
 # GESICA Scenarios Metadata : 31 scénarios fins issus de la revue systématique
@@ -609,39 +508,6 @@ def get_gesica_scenarios(lang: str | None = Query(None)) -> list[dict[str, Any]]
     return result
 
 
-# ─── Endpoint : scénarios multiples d'un article ────────────────────────────
-@app.get("/documents/{doc_id}/scenarios")
-def get_document_scenarios(doc_id: int) -> dict[str, Any]:
-    """
-    Retourne tous les scénarios auxquels un article est assigné (relation N:N).
-    Utile pour l'affichage multi-scénario dans l'interface.
-    """
-    with engine.connect() as conn:
-        rows = conn.execute(text("""
-            SELECT ars.scenario_id, ars.similarity_score, ars.assigned_at
-            FROM article_scenarios ars
-            WHERE ars.document_id = :doc_id
-            ORDER BY ars.similarity_score DESC NULLS LAST
-        """), {"doc_id": doc_id}).mappings().all()
-    scenarios = []
-    # Charger les titres GESICA depuis la DB
-    with engine.connect() as _conn:
-        _gesica_rows = _conn.execute(text("""
-            SELECT id, title, name FROM user_scenarios
-            WHERE is_system = TRUE AND folder_id = :fid
-        """), {"fid": GESICA_FOLDER_ID}).mappings().all()
-    _gesica_title_map = {str(r["id"]): (r.get("title") or r.get("name") or str(r["id"])) for r in _gesica_rows}
-    for r in rows:
-        sid = r["scenario_id"]
-        scenarios.append({
-            "scenario_id": sid,
-            "title": _gesica_title_map.get(sid, sid),
-            "similarity_score": float(r["similarity_score"]) if r["similarity_score"] else None,
-            "assigned_at": r["assigned_at"].isoformat() if r["assigned_at"] else None,
-        })
-    return {"document_id": doc_id, "scenarios": scenarios, "count": len(scenarios)}
-
-
 SCENARIO_LIVING_REVIEW_IDS = [
     # Cluster 1 : Patient-centered prehospital critical care
     "cardiac-arrest-prediction",
@@ -783,102 +649,3 @@ def _get_scenario_name(scenario_id: str) -> str:
         return _gesica_title(meta)
     except Exception:
         return scenario_id
-
-
-# ─── HEATMAP AVEC VRAIS NOMS ─────────────────────────────────────────────────
-
-@app.get("/corpus/stats/by-year/named")
-def get_corpus_stats_by_year_named() -> dict[str, Any]:
-    """
-    Comme /corpus/stats/by-year mais avec les vrais noms des scénarios
-    (GESICA et user_scenarios) dans la heatmap.
-    """
-    with engine.connect() as conn:
-        # Articles par année (1800 → année courante)
-        rows_year = conn.execute(text("""
-            SELECT year, COUNT(*) as count
-            FROM literature_document
-            WHERE year >= 1800 AND year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
-            GROUP BY year ORDER BY year ASC
-        """)).mappings().all()
-
-        # Articles par scénario ET par source (heatmap) + nombre en texte intégral.
-        rows_heatmap = conn.execute(text("""
-            SELECT ars.scenario_id, d.source,
-                   COUNT(*) AS count,
-                   COUNT(*) FILTER (WHERE EXISTS (
-                       SELECT 1 FROM document_chunk c
-                       WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-                   )) AS fulltext
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id
-            WHERE d.is_duplicate IS NOT TRUE
-            GROUP BY ars.scenario_id, d.source
-            ORDER BY ars.scenario_id, count DESC
-        """)).mappings().all()
-
-        # Articles par scénario ET par année
-        rows_scenario_year = conn.execute(text("""
-            SELECT d.year, ars.scenario_id, COUNT(*) as count
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id
-            WHERE d.year >= 1800 AND d.year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
-            GROUP BY d.year, ars.scenario_id ORDER BY d.year ASC
-        """)).mappings().all()
-
-        # Noms des user_scenarios (only non-deleted ones)
-        user_names = conn.execute(text("""
-            SELECT id, name FROM user_scenarios
-        """)).mappings().all()
-
-    user_name_map = {r["id"]: r["name"] for r in user_names}
-    # Valid GESICA scenarios (not hidden) - depuis la DB
-    with engine.connect() as _hm_conn:
-        _gesica_db_rows = _list_db_gesica_scenarios(_hm_conn)
-    _gesica_name_map = {str(r["id"]): _gesica_title(r) for r in _gesica_db_rows}
-    valid_gesica_ids = set(_gesica_name_map.keys())
-    # All valid scenario IDs: existing user scenarios + non-hidden GESICA ones
-    valid_sids = set(user_name_map.keys()) | valid_gesica_ids
-
-    def _resolve_name(sid: str) -> str | None:
-        if sid in user_name_map:
-            return user_name_map[sid]
-        if sid in _gesica_name_map:
-            return _gesica_name_map[sid]
-        return None  # deleted or hidden - exclude from heatmap
-
-    by_year = {str(r["year"]): r["count"] for r in rows_year}
-
-    # Clé = scenario_id (stable, évite la fusion de scénarios homonymes qui
-    # faisait apparaître MOINS de scénarios qu'en réalité). On porte le nom et,
-    # par source CANONIQUE, le total ET le nombre en texte intégral.
-    heatmap: dict[str, dict] = {}
-    for r in rows_heatmap:
-        if r["scenario_id"] not in valid_sids:
-            continue
-        name = _resolve_name(r["scenario_id"])
-        if not name:
-            continue
-        src = _canonical_source(r["source"])
-        entry = heatmap.setdefault(str(r["scenario_id"]), {"name": name, "sources": {}})
-        cell = entry["sources"].setdefault(src, {"total": 0, "fulltext": 0})
-        cell["total"] += int(r["count"] or 0)
-        cell["fulltext"] += int(r["fulltext"] or 0)
-
-    scenario_year: dict[str, dict[str, int]] = {}
-    for r in rows_scenario_year:
-        if r["scenario_id"] not in valid_sids:
-            continue
-        name = _resolve_name(r["scenario_id"])
-        if not name:
-            continue
-        yr = str(r["year"])
-        if name not in scenario_year:
-            scenario_year[name] = {}
-        scenario_year[name][yr] = scenario_year[name].get(yr, 0) + r["count"]
-
-    return {
-        "by_year": by_year,
-        "scenario_by_year": scenario_year,
-        "heatmap_scenario_source": heatmap,
-    }
