@@ -403,6 +403,24 @@ def is_admin_pause_reason(reason: object) -> bool:
     return isinstance(reason, LLMAdminPaused) or (isinstance(reason, str) and ADMIN_PAUSE_MARKER in reason)
 
 
+def is_hold_reason(reason: object) -> bool:
+    """True for a refusal after which the work WAITS for calls to be allowed again, rather than
+    fails: the daily cost ceiling's (calls resume at midnight, or when the ceiling is raised)
+    and the admin brake's (calls resume when it is released). A pipeline whose paid steps one of
+    them refused has not finished: it waits (`CeilingScope`, api/pipeline.py)."""
+    return is_cost_ceiling_reason(reason) or is_admin_pause_reason(reason)
+
+
+def hold_kind(reason: object) -> str | None:
+    """"brake", "ceiling", or None: which hold `reason` reports. The brake first: its pause
+    can be on while the ceiling refuses too, and it is the one the owner releases."""
+    if is_admin_pause_reason(reason):
+        return "brake"
+    if is_cost_ceiling_reason(reason):
+        return "ceiling"
+    return None
+
+
 def openai_paused() -> bool:
     """The emergency brake of the admin panel: OPENAI_PAUSED, off by default, read at every call."""
     return bool(runtime_settings.value("OPENAI_PAUSED"))
@@ -523,8 +541,9 @@ class ProviderWatch:
         self._scope = current_ceiling_scope()
 
     def _tell_scope(self) -> None:
-        """Called with the lock held, after `reason` was set."""
-        if self._scope is not None and is_cost_ceiling_reason(self.reason):
+        """Called with the lock held, after `reason` was set. The ceiling's refusal and the
+        brake's (`is_hold_reason`): either leaves the work waiting, not finished."""
+        if self._scope is not None and is_hold_reason(self.reason):
             self._scope.note(self.reason)
 
     def preflight(self, purpose: str = "") -> bool:
@@ -923,10 +942,16 @@ def _note_ceiling_refusal(refusal: "LLMCostCeilingReached") -> None:
 #   - of a `ProviderWatch` created in that thread, stopped by the ceiling, or by the pause the
 #     application sets after a refusal by the ceiling (its reason carries COST_CEILING_MARKER).
 # Nothing else: a refusal of someone else's call is not this work's.
+#
+# The admin panel's emergency brake (`LLMAdminPaused`, its pause carrying ADMIN_PAUSE_MARKER)
+# is heard the same way (`is_hold_reason`): a pipeline whose paid steps it refused went to its
+# end with those steps skipped, and was recorded as finished, no longer new, never relaunched.
+# It now waits like a pipeline the ceiling stopped, until the brake is released.
 
 class CeilingScope:
-    """The refusals by the daily cost ceiling of one unit of work. `refused_at` is the epoch
-    second of the first one, `reason` its words; both None while none happened."""
+    """The refusals by the daily cost ceiling, or by the admin brake, of one unit of work.
+    `refused_at` is the epoch second of the first one, `reason` its words (`hold_kind` says
+    which hold); both None while none happened."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -1116,12 +1141,15 @@ def check_allowed(purpose: str = "") -> None:
     """Raise `LLMCallBlocked` if the master switch is off, the day's token budget is spent,
     or the day's cost ceiling is reached (`LLMCostCeilingReached`). Every metered call asks
     first (chat, embeddings, streams, the assistant), before any request is sent. A refusal
-    by the ceiling is told to the scope open in this thread (`CeilingScope`)."""
+    by the ceiling, or by the admin brake, is told to the scope open in this thread
+    (`CeilingScope`): the work waits for calls to be allowed again."""
     refusal = _refusal(purpose)
     if refusal is None:
         return
     if isinstance(refusal, LLMCostCeilingReached):
         _note_ceiling_refusal(refusal)
+        _note_scopes(refusal, current_ceiling_scope())
+    elif isinstance(refusal, LLMAdminPaused):
         _note_scopes(refusal, current_ceiling_scope())
     raise refusal
 
@@ -1293,11 +1321,11 @@ class _MeteredAsyncStream:
 
 
 def _check_for(purpose: str, scope: CeilingScope | None) -> None:
-    """`check_allowed`, and a refusal by the ceiling told to the scope of the work that created
-    the client as well as to the scope of this thread (`CeilingScope`)."""
+    """`check_allowed`, and a refusal by the ceiling or the admin brake told to the scope of the
+    work that created the client as well as to the scope of this thread (`CeilingScope`)."""
     try:
         check_allowed(purpose)
-    except LLMCostCeilingReached as exc:
+    except (LLMCostCeilingReached, LLMAdminPaused) as exc:
         _note_scopes(exc, scope)
         raise
 

@@ -2,12 +2,14 @@ import { useState } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
+  CONFIRM_BUTTON,
   confirmationText,
   formatClock,
   formatSettingValue,
   parseSettingInput,
   resetConfirmationText,
   sourceBadgeKey,
+  switchTone,
   type LimitChange,
   type LimitSetting,
   type LimitsContext,
@@ -33,6 +35,7 @@ export function SourceBadge({ source }: { source: LimitSetting["source"] }) {
 }
 
 type Pending = { kind: "set"; value: SettingValue } | { kind: "reset" };
+
 
 /** Saves a change or a reset; false when the server refused it (its error is shown in place),
  *  anything else when it went through. */
@@ -95,10 +98,14 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
         {s.kind === "bool" ? (
           <button id={id} type="button" role="switch" aria-checked={Boolean(s.value)} disabled={busy}
             onClick={() => setPending({ kind: "set", value: !s.value })}
-            className={`flex items-center gap-2 rounded-full border px-1 py-0.5 text-[11px] transition disabled:opacity-50 ${
-              s.value ? "border-rose-500/40 bg-rose-500/20" : "border-white/15 bg-white/5"}`}>
-            <span className={`h-4 w-4 rounded-full transition ${s.value ? "translate-x-0 bg-rose-400" : "bg-white/40"}`} />
-            <span className="pr-1.5 text-white/80">{formatSettingValue(s, s.value, onOff)}</span>
+            className="flex items-center gap-2 rounded-full py-0.5 pr-1.5 text-[11px] transition disabled:opacity-50">
+            {/* The track, and the knob that moves to its right end when the switch is on. */}
+            <span data-testid="switch-track" className={`flex h-5 w-8 shrink-0 items-center rounded-full border px-0.5 transition ${
+              switchTone(s.name, Boolean(s.value)).track}`}>
+              <span data-testid="switch-knob" className={`h-3.5 w-3.5 rounded-full transition-transform ${
+                switchTone(s.name, Boolean(s.value)).knob}`} />
+            </span>
+            <span className="text-white/80">{formatSettingValue(s, s.value, onOff)}</span>
           </button>
         ) : s.kind === "choice" ? (
           <select id={id} value={draft} disabled={busy} onChange={(e) => setDraft(e.target.value)}
@@ -153,7 +160,8 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
                 // confirmation stayed open with a live Confirm for nothing.
                 if (ok !== false) setPending(null);
               }}
-              className="rounded-lg bg-amber-500 px-2.5 py-1 font-semibold text-onsolid transition hover:bg-amber-400 disabled:opacity-50">
+              data-testid="limit-confirm"
+              className={`rounded-lg border px-2.5 py-1 font-semibold transition disabled:opacity-50 ${CONFIRM_BUTTON}`}>
               {busy ? T("saving") : T("confirm")}
             </button>
             <button type="button" disabled={busy} onClick={() => setPending(null)}

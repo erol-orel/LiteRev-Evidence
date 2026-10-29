@@ -143,16 +143,21 @@ class Setting:
             raise ValueError(self._bounds_text()) from None
         if not math.isfinite(number):
             raise ValueError("expected a finite number")
-        if self.kind == "int":
-            if not number.is_integer():
-                raise ValueError("expected a whole number")
-            number = int(number)
-        else:                                               # usd: stored to the cent
-            number = round(number, 2)
+        # The bounds on the number as sent, BEFORE any rounding: rounded first, -0.004 became
+        # -0.0, inside 0 to 500, and was stored, read as "no ceiling"; 500.004 became 500.
         if (self.minimum is not None and number < self.minimum) or \
                 (self.maximum is not None and number > self.maximum):
             raise ValueError(self._bounds_text())
-        return number
+        if self.kind == "int":
+            if not number.is_integer():
+                raise ValueError("expected a whole number")
+            return int(number)
+        # usd: stored to the cent. A positive amount below half a cent would round to 0, which
+        # means NO ceiling: the opposite of what a tiny ceiling asks for, so it is refused.
+        cents = round(number, 2)
+        if number > 0 and cents == 0:
+            raise ValueError("expected 0 (no ceiling) or at least 0.01")
+        return cents + 0.0                                  # -0.0 is stored as 0.0
 
     def _bounds_text(self) -> str:
         if self.minimum is None and self.maximum is None:

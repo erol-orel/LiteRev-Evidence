@@ -177,18 +177,86 @@ engine = create_engine(
 # Activé UNIQUEMENT si SENTRY_DSN est défini dans l'environnement. Sans DSN c'est
 # un no-op ; si le paquet sentry-sdk n'est pas installé on dégrade proprement
 # (les erreurs restent visibles via le middleware de logs + journalctl).
-_SENTRY_DSN = os.getenv("SENTRY_DSN")
-if _SENTRY_DSN:
+#: The headers whose VALUE never leaves the server, in Sentry's spellings (lower case, `-` or
+#: `_`, an `http_` prefix for a WSGI environment). Sentry's own filter masks Authorization,
+#: Cookie and X-Api-Key, not X-Admin-Key, and its default scrubber knows `x_api_key` only.
+_SENTRY_SECRET_HEADERS = frozenset({"x_admin_key", "x_api_key", "authorization", "cookie", "set_cookie",
+                                    "admin_api_key", "write_api_key"})
+_SENTRY_FILTERED = "[Filtered]"
+
+
+def _sentry_secret_name(name: object) -> bool:
+    if not isinstance(name, str):
+        return False
+    norm = name.strip().lower().replace("-", "_")
+    return norm in _SENTRY_SECRET_HEADERS or norm.removeprefix("http_") in _SENTRY_SECRET_HEADERS
+
+
+def _scrub_sentry_value(value: Any, depth: int = 0) -> Any:
+    """`value` with every secret header masked and every string through `redact_keys`, however
+    deep (request headers, cookies, body, query string, messages, exception values, the local
+    variables of each frame, breadcrumbs). A header list of pairs is masked by its name."""
+    if depth > 40:
+        return value
+    if isinstance(value, str):
+        return redact_keys(value)
+    if isinstance(value, dict):
+        return {k: (_SENTRY_FILTERED if _sentry_secret_name(k) else _scrub_sentry_value(v, depth + 1))
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and _sentry_secret_name(item[0]):
+                out.append(type(item)((item[0], _SENTRY_FILTERED)))
+            else:
+                out.append(_scrub_sentry_value(item, depth + 1))
+        return type(value)(out) if isinstance(value, tuple) else out
+    return value
+
+
+def _scrub_sentry_event(event: dict, hint: dict | None = None) -> dict | None:
+    """Sentry's `before_send` and `before_send_transaction`: the event leaves without the admin
+    key, the write key or any key `redact_keys` knows. A 503 of PUT /admin/limits, or any 500,
+    is captured with the request's headers, and the Starlette integration reads them from the
+    request itself, not from a log line: `_RedactKeysFilter` never sees them. Never raises: a
+    scrub that fails drops the event rather than send it unscrubbed."""
+    try:
+        return _scrub_sentry_value(event)
+    except Exception:                                       # noqa: BLE001 - never sent unscrubbed
+        return None
+
+
+def _init_sentry(dsn: str | None) -> bool:
+    """Sentry, only when SENTRY_DSN is set, with the scrub above on every event and transaction,
+    and the admin header added to the denylist of its own scrubber where the SDK has one."""
+    if not dsn:
+        return False
     try:
         import sentry_sdk
-        sentry_sdk.init(
-            dsn=_SENTRY_DSN,
-            environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
-            traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0") or 0),
-        )
+        options: dict[str, Any] = {
+            "dsn": dsn,
+            "environment": os.getenv("SENTRY_ENVIRONMENT", "production"),
+            "traces_sample_rate": float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0") or 0),
+            "send_default_pii": False,
+            "before_send": _scrub_sentry_event,
+            "before_send_transaction": _scrub_sentry_event,
+        }
+        try:
+            from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
+            options["event_scrubber"] = EventScrubber(denylist=list(DEFAULT_DENYLIST) + sorted(
+                {"x-admin-key", "x_admin_key", "http_x_admin_key", "x-api-key", "admin_api_key"}))
+        except Exception:                                   # noqa: BLE001 - an SDK without it: before_send does it
+            pass
+        sentry_sdk.init(**options)
         logger.info("Sentry activé (capture des erreurs backend).")
+        return True
     except Exception as _se:
-        logger.warning(f"Sentry non initialisé ({_se}) ; erreurs via journalctl uniquement.")
+        logger.warning(f"Sentry non initialisé ({redact_keys(_se)}) ; erreurs via journalctl uniquement.")
+        return False
+
+
+_SENTRY_DSN = os.getenv("SENTRY_DSN")
+_init_sentry(_SENTRY_DSN)
 
 app = FastAPI(title="LiteRev API", version="0.4.0")
 
@@ -544,12 +612,24 @@ def admin_key_is_valid(x_admin_key: str | None) -> bool:
 class _FailedAttempts:
     """Refused admin keys per client address, in memory: past `limit` in `window_s` seconds,
     every attempt from that address is refused (429) until the window has passed, the right key
-    included, so that the status itself cannot be used to tell a right guess."""
+    included, so that the status itself cannot be used to tell a right guess.
 
-    def __init__(self, limit: int, window_s: float):
-        self.limit, self.window_s = limit, window_s
-        self._seen: dict[str, list[float]] = {}
+    Bounded in memory AND in time per call, whatever the number of addresses. The expired
+    entries are swept at most once per window (as `InMemoryRateLimiter` does), never at every
+    refused key: a scan of every address at every refusal cost 16 ms a call at 40,000 addresses,
+    under the lock, and a flood of new addresses inside one window expires nothing, so the scan
+    never shrank the table. Past `max_tracked` addresses, the one refused longest ago is
+    forgotten (`OrderedDict`, oldest first): each call is O(1). Forgetting it resets that
+    address's count, which only an attacker holding `max_tracked` other addresses can bring
+    about, and such an attacker is not slowed by a per-address limit anyway; what stands against
+    a guess is the key itself (ADMIN_KEY_MIN_CHARS, 64 hex characters as the runbook makes it)."""
+
+    def __init__(self, limit: int, window_s: float, max_tracked: int = 10_000):
+        from collections import OrderedDict
+        self.limit, self.window_s, self.max_tracked = limit, window_s, max(1, int(max_tracked))
+        self._seen: OrderedDict[str, list[float]] = OrderedDict()
         self._lock = threading.Lock()
+        self._last_sweep = time.time()
 
     def _recent(self, ip: str, now: float) -> list[float]:
         kept = [t for t in self._seen.get(ip, []) if now - t < self.window_s]
@@ -559,6 +639,14 @@ class _FailedAttempts:
             self._seen.pop(ip, None)
         return kept
 
+    def _sweep(self, now: float) -> None:
+        """Drop every address with no refusal left in the window: once per window at most."""
+        if now - self._last_sweep < self.window_s:
+            return
+        self._last_sweep = now
+        for ip in [ip for ip, times in self._seen.items() if not times or now - times[-1] >= self.window_s]:
+            del self._seen[ip]
+
     def blocked(self, ip: str) -> bool:
         with self._lock:
             return len(self._recent(ip, time.time())) >= self.limit
@@ -566,14 +654,23 @@ class _FailedAttempts:
     def record(self, ip: str) -> None:
         with self._lock:
             now = time.time()
-            if len(self._seen) > 10_000:                    # bounded, whatever the addresses
-                for other in list(self._seen):
-                    self._recent(other, now)
-            self._seen.setdefault(ip, []).append(now)
+            self._sweep(now)
+            # Moved to the end (the most recent), and no longer than `limit` times: the count
+            # that blocks an address never needs more.
+            times = [t for t in self._seen.pop(ip, []) if now - t < self.window_s]
+            times.append(now)
+            self._seen[ip] = times[-self.limit:]
+            while len(self._seen) > self.max_tracked:
+                self._seen.popitem(last=False)
+
+    def tracked(self) -> int:
+        with self._lock:
+            return len(self._seen)
 
     def clear(self) -> None:
         with self._lock:
             self._seen.clear()
+            self._last_sweep = time.time()
 
 
 ADMIN_FAILURE_LIMIT = 10

@@ -11,10 +11,13 @@ deploy job writing the key like the other keys of the environment.
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import re
 import secrets
+import sys
 import time
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -177,6 +180,105 @@ def test_refused_keys_are_limited_per_address_then_429_even_for_the_right_key(ad
     assert client.get("/admin/monitor", headers={**attacker, "X-Admin-Key": KEY}).status_code == 200
 
 
+def test_refused_keys_cost_the_same_whatever_the_number_of_addresses():
+    """A flood of wrong keys, each from a new address (an IPv6 /64, a botnet), inside one
+    window. Every refusal scanned every address under the lock once 10,000 were tracked, and a
+    scan inside the window expired nothing: 16 ms a call at 40,000 addresses, the GIL busy for
+    every user. Each call is O(1) now, and the table holds at most `max_tracked` addresses."""
+    fa = C._FailedAttempts(C.ADMIN_FAILURE_LIMIT, C.ADMIN_FAILURE_WINDOW_S, max_tracked=10_000)
+
+    def per_call(start: int, n: int) -> float:
+        t0 = time.perf_counter()
+        for i in range(start, start + n):
+            fa.record(f"2001:db8::{i:x}")
+        return (time.perf_counter() - t0) / n
+    first = per_call(0, 5_000)
+    per_call(5_000, 10_000)                                  # past the cap
+    last = per_call(15_000, 5_000)
+    assert fa.tracked() == 10_000, "bounded in memory"
+    assert last < 0.0005 and last < first * 20 + 0.0001, (first, last)
+
+
+def test_expired_addresses_are_swept_once_per_window_and_the_oldest_goes_first():
+    fa = C._FailedAttempts(3, 600, max_tracked=100)
+    now = time.time()
+    with fa._lock:
+        for i in range(50):
+            fa._seen[f"198.51.100.{i}"] = [now - 700]       # refused long ago
+    fa.record("203.0.113.1")
+    assert fa.tracked() == 51, "no sweep at every refusal"
+    fa._last_sweep = now - 601
+    fa.record("203.0.113.2")
+    assert set(fa._seen) == {"203.0.113.1", "203.0.113.2"}, "once the window has passed, one sweep"
+
+    small = C._FailedAttempts(3, 600, max_tracked=3)
+    for ip in ("a", "b", "c", "a", "d"):                     # `a` refused again: the most recent
+        small.record(ip)
+    assert list(small._seen) == ["c", "a", "d"], "past the cap, the address refused longest ago goes"
+    for _ in range(5):
+        small.record("d")
+    assert len(small._seen["d"]) == 3 and small.blocked("d"), "a blocked address keeps its count"
+
+
+def _sentry_event(wrong: str) -> dict:
+    """A Starlette request event as sentry-sdk builds it for a 503 of PUT /admin/limits."""
+    return {
+        "level": "error",
+        "request": {"url": "https://literev.example/api/admin/limits", "method": "PUT",
+                    "headers": {"host": "literev.example", "x-admin-key": KEY, "X-Api-Key": C.WRITE_API_KEY,
+                                "user-agent": "Mozilla/5.0"},
+                    "query_string": f"api_key={KEY}", "data": {"note": f"pasted {KEY}"}},
+        "exception": {"values": [{"type": "HTTPException", "value": f"503 for the key {KEY}",
+                                  "stacktrace": {"frames": [{"function": "require_admin_key",
+                                                             "vars": {"x_admin_key": f"'{wrong}'",
+                                                                      "request": f"<Request {{'x-admin-key': '{KEY}'}}>"}}]}}]},
+        "breadcrumbs": {"values": [{"category": "log", "message": f"X-Admin-Key: {wrong}"}]},
+        "extra": {"asgi_headers": [["x-admin-key", wrong], ["accept", "*/*"]]},
+    }
+
+
+def test_a_sentry_event_leaves_without_the_admin_key(admin_key):
+    """Sentry reads the request's headers itself, not a log line: its own filter masks
+    Authorization, Cookie and X-Api-Key, never X-Admin-Key, and `_RedactKeysFilter` covers the
+    log handlers only. The event is scrubbed before it is sent."""
+    wrong = "0123456789abcdef0123456789abcdef-typo"
+    out = C._scrub_sentry_event(_sentry_event(wrong), {})
+    text = json.dumps(out)
+    assert KEY not in text and wrong not in text and C.WRITE_API_KEY not in text
+    headers = out["request"]["headers"]
+    assert headers["x-admin-key"] == "[Filtered]" and headers["X-Api-Key"] == "[Filtered]"
+    assert headers["user-agent"] == "Mozilla/5.0", "the rest of the request is kept"
+    assert out["exception"]["values"][0]["stacktrace"]["frames"][0]["vars"]["x_admin_key"] == "[Filtered]"
+    assert out["extra"]["asgi_headers"][0] == ["x-admin-key", "[Filtered]"]
+    assert out["extra"]["asgi_headers"][1] == ["accept", "*/*"]
+
+
+def test_sentry_is_set_up_with_the_scrub_on_every_event(monkeypatch):
+    seen: dict = {}
+    sdk = types.ModuleType("sentry_sdk")
+    sdk.init = lambda **kw: seen.update(kw)
+    scrubber = types.ModuleType("sentry_sdk.scrubber")
+    scrubber.DEFAULT_DENYLIST = ["password", "x_api_key"]
+
+    class _EventScrubber:
+        def __init__(self, denylist=None):
+            self.denylist = denylist
+    scrubber.EventScrubber = _EventScrubber
+    monkeypatch.setitem(sys.modules, "sentry_sdk", sdk)
+    monkeypatch.setitem(sys.modules, "sentry_sdk.scrubber", scrubber)
+    assert C._init_sentry(None) is False and seen == {}, "no DSN, no Sentry"
+    assert C._init_sentry("https://public@o0.ingest.sentry.io/0") is True
+    assert seen["before_send"] is C._scrub_sentry_event
+    assert seen["before_send_transaction"] is C._scrub_sentry_event, "a sampled poll too"
+    assert seen["send_default_pii"] is False
+    assert {"x-admin-key", "x_admin_key", "x_api_key"} <= set(seen["event_scrubber"].denylist)
+    # An SDK without the scrubber module: the hooks alone.
+    seen.clear()
+    monkeypatch.delitem(sys.modules, "sentry_sdk.scrubber")
+    assert C._init_sentry("https://public@o0.ingest.sentry.io/0") is True
+    assert seen["before_send"] is C._scrub_sentry_event
+
+
 def test_the_admin_key_never_reaches_a_log_line(admin_key, caplog):
     wrong = "0123456789abcdef0123456789abcdef-almost"
     with caplog.at_level(logging.INFO):
@@ -319,11 +421,9 @@ def test_the_payload_is_cached_a_few_seconds(admin_key, monkeypatch):
 
 @pytest.fixture()
 def a_scenario(db_conn):
+    main._ensure_user_scenarios_table()                     # idempotent: the columns read below too
+    SC._ensure_pipeline_done_at()
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        SC._ensure_pipeline_done_at()
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_lang) "
                     "VALUES (%s, 'Avian flu, monitored', 'avian influenza', 'boolean', '{}', 'en')", (SID,))
@@ -393,6 +493,13 @@ def test_the_waiting_and_interrupted_scenarios_are_listed(admin_key, a_scenario,
     body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]
     waiting = [w for w in body["budget_waiting"] if w["scenario_id"] == SID]
     assert waiting and waiting[0]["resumes_alone"] is True, "a new scenario at the refusal resumes alone"
+    assert waiting[0]["by"] == "ceiling"
+    # A pipeline the admin brake stopped waits too, and says by what.
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_budget_paused_by = 'brake' WHERE id = %s", (SID,))
+    AD.bust_monitor_cache()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]
+    assert [w["by"] for w in body["budget_waiting"] if w["scenario_id"] == SID] == ["brake"]
     with db_conn.cursor() as cur:
         cur.execute("UPDATE user_scenarios SET pipeline_budget_paused_at = NULL, pipeline_status = 'failed', "
                     "pipeline_step = %s WHERE id = %s", (SB.INTERRUPTED_STEP, SID))

@@ -304,7 +304,15 @@ export function AdminMonitor() {
   const proc = data?.processes;
   const sys = data?.system;
   const worker = proc?.worker;
-  const reachedHint = spend ? ceilingHint(spend) : null;
+  // The recent spend could not be read (a pool or statement timeout): its figures are unknown,
+  // not zero, and say so instead of contradicting today's total.
+  const spendFailed = Boolean(spend?.error);
+  const reachedHint = spend && !spendFailed ? ceilingHint(spend) : null;
+  // The budget's times (its reset at midnight, the projection, a pause until midnight) in the
+  // budget's own zone, which the tiles name: the browser's zone read 18:00 for a reset at
+  // midnight in Geneva from New York.
+  const budgetTz = spend?.budget_timezone || undefined;
+  const unknown = (v: string) => (spendFailed ? "-" : v);
   const panel = open && (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setOpen(false)}>
       <aside role="dialog" aria-modal="true" aria-label={A("title")} onClick={(e) => e.stopPropagation()}
@@ -361,15 +369,21 @@ export function AdminMonitor() {
                     <div className={`h-full rounded-full ${TONE_BAR[tone]}`} style={{ width: `${barPercent(spend.share_used)}%` }} />
                   </div>
                 </div>
+                {spendFailed && (
+                  <p role="status" data-testid="spend-unavailable" className="text-[11px] text-rose-300">
+                    {A("spend.unavailable").replace("{error}", spend.error ?? "")}
+                  </p>
+                )}
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  <Figure label={A("spend.last15")} value={formatUsd(spend.cost_last_15m_usd)} />
-                  <Figure label={A("spend.lastHour")} value={formatUsd(spend.cost_last_hour_usd)} />
-                  <Figure label={A("spend.rate")} value={A("spend.perHour").replace("{usd}", formatUsd(spend.hourly_rate_usd))} />
+                  <Figure label={A("spend.last15")} value={unknown(formatUsd(spend.cost_last_15m_usd))} />
+                  <Figure label={A("spend.lastHour")} value={unknown(formatUsd(spend.cost_last_hour_usd))} />
+                  <Figure label={A("spend.rate")}
+                    value={unknown(A("spend.perHour").replace("{usd}", formatUsd(spend.hourly_rate_usd)))} />
                   <Figure label={A("spend.reachedAt")}
-                    value={spend.ceiling_reached_at ? formatClock(spend.ceiling_reached_at, lang) : "-"}
-                    hint={reachedHint ? A(reachedHint) : undefined} />
-                  <Figure label={A("spend.resetsAt")} value={formatClock(spend.budget_resets_at, lang)} hint={spend.budget_timezone} />
-                  <Figure label={A("spend.calls5")} value={String(spend.calls_last_5m)} />
+                    value={!spendFailed && spend.ceiling_reached_at ? formatClock(spend.ceiling_reached_at, lang, budgetTz) : "-"}
+                    hint={reachedHint ? A(reachedHint) : (!spendFailed && spend.ceiling_reached_at ? spend.budget_timezone : undefined)} />
+                  <Figure label={A("spend.resetsAt")} value={formatClock(spend.budget_resets_at, lang, budgetTz)} hint={spend.budget_timezone} />
+                  <Figure label={A("spend.calls5")} value={unknown(String(spend.calls_last_5m))} />
                 </div>
                 <div className="space-y-1 rounded-lg border border-white/10 px-2.5 py-2 text-[11px]">
                   {!pauses?.openai_pause && !pauses?.refusal && <p className="text-white/50">{A("pauses.none")}</p>}
@@ -377,7 +391,8 @@ export function AdminMonitor() {
                   {pauses?.openai_pause && (
                     <p className="text-amber-300">
                       {A("pauses.pause").replace("{reason}", pauseReasonText(pauses.openai_pause.reason, t))}
-                      {pauses.openai_pause.until && ` (${A("pauses.until").replace("{time}", formatClock(pauses.openai_pause.until, lang))})`}
+                      {pauses.openai_pause.until && ` (${A("pauses.until").replace("{time}",
+                        `${formatClock(pauses.openai_pause.until, lang, budgetTz)}${budgetTz ? ` ${budgetTz}` : ""}`)})`}
                     </p>
                   )}
                   {pauses?.refusal && !pauses.brake_on && (
@@ -386,7 +401,8 @@ export function AdminMonitor() {
                 </div>
                 <div>
                   <h4 className="mb-1 text-[11px] font-medium text-white/70">{A("spend.byPurpose")}</h4>
-                  {spend.by_purpose.length === 0 ? <p className="text-[11px] text-white/40">{A("spend.none")}</p> : (
+                  {spendFailed ? <p className="text-[11px] text-white/40">{A("spend.byPurposeUnavailable")}</p>
+                    : spend.by_purpose.length === 0 ? <p className="text-[11px] text-white/40">{A("spend.none")}</p> : (
                     <div className="overflow-x-auto">
                       <table className="w-full text-[11px]">
                         <thead>
@@ -453,7 +469,9 @@ export function AdminMonitor() {
                     <ul className="mt-0.5 space-y-0.5 text-white/65">
                       {proc.budget_waiting.map((w) => (
                         <li key={w.scenario_id}>{w.scenario_name ?? w.scenario_id}
-                          <span className="text-white/45"> · {w.resumes_alone ? A("processes.waitingAuto") : A("processes.waitingManual")}</span></li>
+                          <span className="text-white/45"> · {w.by === "brake"
+                            ? (w.resumes_alone ? A("processes.waitingBrakeAuto") : A("processes.waitingBrakeManual"))
+                            : (w.resumes_alone ? A("processes.waitingAuto") : A("processes.waitingManual"))}</span></li>
                       ))}
                     </ul>
                   </div>

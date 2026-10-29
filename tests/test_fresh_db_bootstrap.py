@@ -58,10 +58,11 @@ REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_at
 
 # The columns a restart reads to tell a new scenario from an existing one (`pipeline_done_at`,
 # created with its one-time backfill by api/scenarios.py `_ensure_pipeline_done_at`), the
-# mark of a pipeline the daily cost ceiling stopped (`pipeline_budget_paused_at`) and that of
-# a search a restart cut and did not relaunch (`populate_interrupted_at`).
-REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "pipeline_restarts",
-                             "created_at", "populate_interrupted_at"}
+# mark of a pipeline the daily cost ceiling or the admin brake stopped (`pipeline_budget_paused_at`,
+# and which of the two, `pipeline_budget_paused_by`) and that of a search a restart cut and did
+# not relaunch (`populate_interrupted_at`).
+REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "pipeline_budget_paused_by",
+                             "pipeline_restarts", "created_at", "populate_interrupted_at"}
 
 
 def _admin_url():

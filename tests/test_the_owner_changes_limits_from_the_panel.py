@@ -287,6 +287,29 @@ def test_a_dollar_amount_is_kept_to_the_cent(admin):
     assert EX.extraction_workers() == 8
 
 
+@pytest.mark.parametrize("value", [-0.004, 500.004, 0.004, 1e-320, -1e-320])
+def test_a_dollar_amount_is_bounded_before_it_is_rounded(admin, value):
+    """Rounded first, -0.004 became -0.0, inside 0 to 500, and was stored: read as "no
+    ceiling". 500.004 became 500, and 0.004 or 1e-320, a tiny ceiling, became 0, no ceiling at
+    all. The bounds hold on the number sent; a positive amount that rounds to 0 is refused."""
+    r = _put({"LLM_DAILY_COST_BUDGET_USD": value})
+    assert r.status_code == 422, (value, r.status_code, r.text)
+    assert "LLM_DAILY_COST_BUDGET_USD" in r.json()["detail"]["errors"]
+    assert _rows(admin, "SELECT name FROM runtime_setting") == []
+    assert _rows(admin, "SELECT name FROM runtime_setting_change") == []
+    with pytest.raises(ValueError):
+        RS.SETTINGS["LLM_DAILY_COST_BUDGET_USD"].validate(value)
+
+
+def test_minus_zero_is_stored_as_zero_and_the_bounds_themselves_pass(admin):
+    import math
+    budget = RS.SETTINGS["LLM_DAILY_COST_BUDGET_USD"]
+    assert budget.validate(500) == 500.0 and budget.validate(0) == 0.0 and budget.validate(0.006) == 0.01
+    assert math.copysign(1.0, budget.validate(-0.0)) == 1.0
+    assert _put({"LLM_DAILY_COST_BUDGET_USD": -0.0}).status_code == 200
+    assert _rows(admin, "SELECT value_json::text FROM runtime_setting") == [("0.0",)]
+
+
 def test_the_write_key_cannot_change_a_limit(admin):
     for header, key in (("X-API-Key", C.WRITE_API_KEY), ("X-Admin-Key", C.WRITE_API_KEY), ("X-Admin-Key", "nope")):
         assert _put({"LLM_DAILY_COST_BUDGET_USD": 50}, key=key, header=header).status_code == 401
@@ -342,11 +365,9 @@ def test_the_limits_list_says_value_source_fallback_bounds_and_effect(admin):
 def paused_scenarios(admin):
     """NEW (created now) and OLD (ten days old), both stopped by the ceiling a minute ago."""
     conn = admin
+    main._ensure_user_scenarios_table()                     # idempotent: the columns read below too
+    SC._ensure_pipeline_done_at()
     with conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        SC._ensure_pipeline_done_at()
         for sid in (NEW, OLD):
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_lang, pipeline_status, "
@@ -644,6 +665,36 @@ def test_the_monitor_budget_follows_a_write_at_once(admin):
     _delete("LLM_DAILY_COST_BUDGET_USD")
     third = client.get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
     assert third["daily_cost_budget_usd"] == 0.0
+
+
+def test_the_limits_say_how_many_papers_a_higher_text_limit_reads_again(admin):
+    """Raising EXTRACTION_MAX_CHARS makes every paper cut at a smaller limit due again, and
+    paid for, at the next extraction of its scenario: the confirmation needs their count, by
+    the limit they were cut at (60,000 for one made before the limit was recorded)."""
+    ids = (987101, 987102, 987103, 987104, 987105)
+    rows = (('{"truncated": true, "max_chars": 300000}',), ('{"truncated": true, "max_chars": 300000}',),
+            ('{"truncated": true, "max_chars": 100000}',), ('{"truncated": true}',),
+            ('{"truncated": false, "max_chars": 300000}',))
+
+    def counted() -> dict:
+        got = _client().get("/admin/limits", headers={"X-Admin-Key": KEY}).json()["context"]["extraction_cut"]
+        assert isinstance(got, list)
+        return {g["max_chars"]: g["papers"] for g in got}
+    with admin.cursor() as cur:
+        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_json JSONB")
+        cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ids),))
+    before = counted()
+    try:
+        with admin.cursor() as cur:
+            for i, (js,) in zip(ids, rows):
+                cur.execute("INSERT INTO literature_document (id, title, source, project_context, extraction_json) "
+                            "VALUES (%s, 'cut', 'test', 'literev', CAST(%s AS jsonb))", (i, js))
+        after = counted()
+        delta = {k: after.get(k, 0) - before.get(k, 0) for k in set(after) | set(before)}
+        assert {k: v for k, v in delta.items() if v} == {300000: 2, 100000: 1, 60000: 1}
+    finally:
+        with admin.cursor() as cur:
+            cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ids),))
 
 
 def test_the_stored_value_is_json_of_its_type(admin):
