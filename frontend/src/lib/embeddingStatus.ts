@@ -22,26 +22,37 @@ export function scoresPending(s: EmbeddingStatus | null | undefined): boolean {
   return total - scored - failed > 0;
 }
 
+/** The documents without a chunk that the chunker will still cut. A document it never
+ *  will ('Erratum.' with no abstract: under 30 characters of title and abstract) is not
+ *  pending, and waiting for it kept the card reading the status every 15 s for good. An
+ *  answer older than the split counts every chunkless document, as it did. */
+export function chunklessPending(s: EmbeddingStatus): number {
+  return s.chunkless_pending ?? s.chunkless ?? 0;
+}
+
 /** The indexing card of the Assistant tab: chunks the worker will still embed, or
- *  documents not yet cut into chunks. A chunk the worker gave up on is not pending. */
+ *  documents the chunker will still cut. A chunk the worker gave up on, and a document
+ *  the chunker cannot cut, are not pending. */
 export function indexingPending(s: EmbeddingStatus | null | undefined): boolean {
   if (!s) return false;
-  return (s.total_pending_chunks ?? 0) > 0 || (s.chunkless ?? 0) > 0;
+  return (s.total_pending_chunks ?? 0) > 0 || chunklessPending(s) > 0;
 }
 
 export interface IndexingCoverage {
   total: number;
-  /** Documents with at least one chunk still to embed, plus those not yet cut. */
+  /** Documents with at least one chunk still to embed, plus those still to cut. */
   pendingDocs: number;
-  chunkless: number;
+  /** Documents without a chunk that the chunker never cuts: no vector, nothing pending. */
+  uncuttableDocs: number;
   pendingChunks: number;
   /** Documents with no vector and nothing pending: the embedding API refused their
    *  chunks three times, or their text is too short to carry a vector. */
   givenUpDocs: number;
-  /** What the Assistant's search can reach: total = indexed + pending + given up. */
+  /** What the Assistant's search can reach: total = indexed + pending + given up +
+   *  uncuttable. */
   indexedDocs: number;
-  /** Nothing left for the worker. Given-up documents do not hold the card "in
-   *  progress", and they are not counted as indexed either. */
+  /** Nothing left for the worker nor the chunker. Given-up and uncuttable documents do
+   *  not hold the card "in progress", and they are not counted as indexed either. */
   complete: boolean;
 }
 
@@ -51,14 +62,15 @@ export interface IndexingCoverage {
  *  and a corpus whose only leftovers were refused read "N / N documents indexed". */
 export function indexingCoverage(s: EmbeddingStatus): IndexingCoverage {
   const total = s.corpus_total ?? s.ranking?.total ?? 0;
-  const chunkless = s.chunkless ?? 0;
+  const toCut = chunklessPending(s);
+  const uncuttableDocs = s.chunkless_uncuttable ?? Math.max(0, (s.chunkless ?? 0) - toCut);
   const pendingChunks = s.total_pending_chunks ?? 0;
   const pendingDocs = (s.docs_pending
-    ?? ((s.title_abstract_chunks?.pending_docs ?? 0) + (s.fulltext?.docs_pending ?? 0))) + chunkless;
+    ?? ((s.title_abstract_chunks?.pending_docs ?? 0) + (s.fulltext?.docs_pending ?? 0))) + toCut;
   const givenUpDocs = s.given_up_docs ?? 0;
   return {
-    total, pendingDocs, chunkless, pendingChunks, givenUpDocs,
-    indexedDocs: Math.max(0, total - pendingDocs - givenUpDocs),
-    complete: pendingChunks === 0 && chunkless === 0,
+    total, pendingDocs, uncuttableDocs, pendingChunks, givenUpDocs,
+    indexedDocs: Math.max(0, total - pendingDocs - givenUpDocs - uncuttableDocs),
+    complete: pendingChunks === 0 && toCut === 0,
   };
 }

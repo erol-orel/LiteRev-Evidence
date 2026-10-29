@@ -243,6 +243,19 @@ describe("scenario endpoints", () => {
       .toBe("/api/user-scenarios/usr-abc/corpus?limit=200&fulltext_only=true&threshold=0.42&abstract_chars=600");
   });
 
+  it("asks for a slim later page only when told to, and never for the first page", async () => {
+    // A later page without the flag is answered whole: the server keeps the old answer for
+    // a screen loaded before it learned the slim one.
+    const fetchMock = stubFetch(reply(200, { articles: [] }), reply(200, { articles: [] }),
+                                reply(200, { articles: [] }));
+    await fetchScenarioCorpus("usr-abc", { limit: 100, offset: 100, pageOnly: true });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios/usr-abc/corpus?limit=100&offset=100&page_only=true");
+    await fetchScenarioCorpus("usr-abc", { limit: 100, offset: 100 });
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/usr-abc/corpus?limit=100&offset=100");
+    await fetchScenarioCorpus("usr-abc", { limit: 100, pageOnly: true });
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/user-scenarios/usr-abc/corpus?limit=100");
+  });
+
   it("lists the records kept without an abstract on request", async () => {
     const fetchMock = stubFetch(reply(200, { articles: [], total: 0 }), reply(200, { articles: [], total: 0 }));
     await fetchScenarioCorpus("usr-abc", { limit: 100, noAbstract: true });

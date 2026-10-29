@@ -1044,9 +1044,9 @@ export interface ScenarioCorpus {
   source_distribution: Array<{ source: string; count: number }>;
   is_user_scenario?: boolean;
   scenario_title?: string;
-  /** A later page ("load more", `offset > 0`): it carries its articles only. The counters,
-   *  the filtered total and the distributions are the first page's, absent here, and kept
-   *  by `appendCorpusPage`. */
+  /** A later page asked with `pageOnly` ("load more", `offset > 0`): it carries its
+   *  articles only. The counters, the filtered total and the distributions are the first
+   *  page's, absent here, and kept by `appendCorpusPage`. */
   page_only?: boolean;
 }
 
@@ -1438,12 +1438,18 @@ export async function fetchScenarioCorpus(
     /** Order of the WHOLE corpus, on the server: a page sorted by year in the browser
      *  only re-sorted the rows it had downloaded. */
     sort?: "relevance" | "year_desc" | "year_asc";
+    /** A later page (`offset > 0`) without what it shares with the first: counters,
+     *  filtered total, distributions. Asked for, never assumed, so that a screen loaded
+     *  before the server learned it still gets whole pages. Merge the answer over the
+     *  first page with `appendCorpusPage`. */
+    pageOnly?: boolean;
   }
 ): Promise<ScenarioCorpus> {
   const params = new URLSearchParams();
   if (options?.limit) params.set('limit', String(options.limit));
   if (options?.sort && options.sort !== "relevance") params.set('sort', options.sort);
   if (options?.offset) params.set('offset', String(options.offset));
+  if (options?.pageOnly && options?.offset) params.set('page_only', 'true');
   if (options?.yearFrom) params.set('year_from', String(options.yearFrom));
   if (options?.yearTo) params.set('year_to', String(options.yearTo));
   if (options?.fulltextOnly) params.set('fulltext_only', 'true');
@@ -3126,7 +3132,13 @@ export interface EmbeddingStatus {
   status: 'none' | 'partial' | 'complete';
   status_label: string;
   corpus_total?: number;
+  /** Every document without a chunk: `chunkless_pending` plus `chunkless_uncuttable`. */
   chunkless?: number;
+  /** The documents without a chunk that the chunker will still cut: pending. */
+  chunkless_pending?: number;
+  /** The documents without a chunk that the chunker never will (too little text, or
+   *  outside the library's context): neither indexed nor in progress. */
+  chunkless_uncuttable?: number;
   abstract_only: {
     total_docs: number;
     embedded_docs: number;
@@ -3306,6 +3318,8 @@ export interface CorpusCounts {
   pending: number;
   with_fulltext: number;
   chunkless: number;
+  /** Those of `chunkless` the chunker never cuts. Absent from older answers. */
+  chunkless_uncuttable?: number;
   newly_fetched: number;
   from_local: number;
   years_covered: number;
