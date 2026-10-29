@@ -549,8 +549,9 @@ def _retryable_unscored(scenario_id: str) -> int:
 
 def _embedding_pause_left_s() -> int:
     """Les secondes qui restent à la pause que lisent les appels d'embedding : la pause
-    commune (quota, clé, plafond quotidien) ou celle du seul rôle « embedding » (un modèle
-    refusé, cf. core._pause_after_llm_error), la plus longue des deux."""
+    commune (quota, clé, frein d'urgence) ou celle du seul rôle « embedding » (un modèle
+    refusé, cf. core._pause_after_llm_error), la plus longue des deux. Jamais celle d'un
+    plafond quotidien, qui ne tient que les rôles de chat : l'embedding n'y est pas soumis."""
     import time as _t
     until = max(_OPENAI_QUOTA_COOLDOWN_UNTIL[0], _OPENAI_ROLE_PAUSE.get("embedding", (0.0, None))[0])
     return max(0, int(until - _t.time()) + 1)
@@ -633,12 +634,12 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         logger.error(f"Rerank inline {scenario_id} fatal: {_e}", exc_info=True)
         rep["error"] = f"{type(_e).__name__}: {_e}"
         # Rien n'a été scoré : le passage le dit, et le scoring automatique repassera, pas
-        # avant la fin de la pause qu'un refus pose (jusqu'à minuit à Genève pour le
-        # plafond quotidien de dépense : il réessayait plus tôt, refusé à chaque fois).
+        # avant la fin de la pause qu'un refus pose (le quota, la clé, le frein). Le plafond
+        # quotidien de dépense ne refuse jamais un embedding : le passage n'attend pas minuit.
         rep["partial"], rep["partial_reason"] = True, "query_embedding"
         # Le rôle du modèle appelé : un modèle d'embedding refusé (403, 404) ne met en pause
         # que l'embedding, et non le PICO, la métadonnée ni l'extraction (cf.
-        # core._pause_after_llm_error) ; le plafond, le quota et la clé, tout le processus.
+        # core._pause_after_llm_error) ; le quota, la clé et le frein, tout le processus.
         _pause_after_llm_error(_e, role="embedding")
         if _openai_pause_reason("embedding") is not None:
             rep["retry_after_s"] = _embedding_pause_left_s()
@@ -764,7 +765,8 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         if _as_vector is None:
             _as_vector = _chunk_embedding_is_vector()
         if _openai_pause_reason("embedding") is not None:
-            # La pause OpenAI (quota, plafond, ou modèle d'embedding refusé) : le passage
+            # La pause OpenAI (quota, clé, frein, ou modèle d'embedding refusé ; jamais le
+            # plafond quotidien, qui ne tient que les rôles de chat) : le passage
             # s'arrête PARTIEL, dit combien restent sans score, et le scoring automatique est
             # réarmé pour la fin de la pause. Il sautait le repli sans un mot, et ces
             # articles restaient à 0 pour la porte.
@@ -824,15 +826,16 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             stalled += 1
             _tick()
             if is_transient_llm_error(_e):
-                # Un appel refusé ici (le plafond quotidien de dépense, l'interrupteur),
-                # refusé par le fournisseur (quota, configuration) ou resté sans réponse ne
-                # dit rien des articles du lot : aucun essai ne leur est compté. Le plafond
-                # refuse CHAQUE appel jusqu'à minuit à Genève : chaque lot suivant était
-                # refusé de même et comptait un essai à ses cent articles, si bien qu'au
-                # bout de SCORE_MAX_ATTEMPTS soirées ils sortaient de la sélection
-                # automatique sans score. La pause posée ici (jusqu'à minuit pour le
-                # plafond) arrête le passage au premier refus, PARTIEL, et le scoring
-                # automatique est réarmé pour la fin de la pause.
+                # Un appel refusé ici (l'interrupteur, le frein d'urgence), refusé par le
+                # fournisseur (quota, configuration) ou resté sans réponse ne dit rien des
+                # articles du lot : aucun essai ne leur est compté. Un refus que chaque lot
+                # suivant essuierait de même comptait un essai à ses cent articles, si bien
+                # qu'au bout de SCORE_MAX_ATTEMPTS soirées ils sortaient de la sélection
+                # automatique sans score. La pause posée ici arrête le passage au premier
+                # refus, PARTIEL, et le scoring automatique est réarmé pour la fin de la
+                # pause. Le plafond quotidien de dépense, lui, ne refuse plus un embedding
+                # (décision du 29 octobre 2026) : le scoring continue pendant qu'il refuse
+                # les appels de chat.
                 _pause_after_llm_error(_e, role="embedding")
                 if _openai_pause_reason("embedding") is not None:
                     rep["partial"], rep["partial_reason"] = True, "cooldown"

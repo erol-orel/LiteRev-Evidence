@@ -129,8 +129,14 @@ def test_only_a_refusal_every_next_call_would_meet_pauses_the_process(monkeypatc
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] <= before + C.OPENAI_SHORT_COOLDOWN_S + 5
     assert "configuration" in C._openai_pause_reason()
     _cooldown_off(monkeypatch)
-    C._pause_after_llm_error(llm_usage.LLMCallBlocked("daily LLM budget reached"))
-    assert C._openai_in_cooldown() and "budget" in C._openai_pause_reason()
+    C._pause_after_llm_error(llm_usage.LLMCallBlocked("OpenAI calls are disabled (OPENAI_ENABLED=0)"))
+    assert C._openai_in_cooldown() and "disabled" in C._openai_pause_reason()
+    # The daily token budget counts and refuses the chat calls only (29 October 2026): its refusal
+    # pauses the chat roles, and an embedding writer is no longer held by it.
+    _cooldown_off(monkeypatch)
+    C._pause_after_llm_error(llm_usage.LLMTokenBudgetReached("daily LLM budget reached (9/9 tokens today)"))
+    assert not C._openai_in_cooldown() and "budget" in C._openai_pause_reason()
+    assert C._openai_pause_reason("embedding") is None
     _cooldown_off(monkeypatch)
     C._pause_after_llm_error(_Http(429, "insufficient_quota: You exceeded your current quota"))
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] > time.time() + C.OPENAI_SHORT_COOLDOWN_S
@@ -809,6 +815,54 @@ def test_a_lasting_outage_stops_the_step_after_the_streak_and_charges_nothing(se
     P._embed_scenario_chunks(SID, object(), watch)
     assert len(fake.calls) == 1 and "configuration" in watch.reason
     assert C._openai_pause_reason("embedding") and C._openai_pause_reason("bulk") is None
+
+
+def test_the_embed_step_completes_while_the_ceiling_refuses_the_chat_calls(seeded, monkeypatch):
+    """The owner's decision of 29 October 2026: the daily ceiling counts the chat models only.
+    Reached by the overnight extraction, it refused every call, the embeddings included, and the
+    pause it set was the common one: the pipeline's embed step stopped at its first page, and a
+    new search was neither embedded nor scored all day. The step now asks as an embedding
+    (`embedding=True`), reads the embedding role's pause, and goes to its end while the chat
+    calls are refused; the chat passes still stop."""
+    from api import documents as D
+    _cooldown_off(monkeypatch)
+    ids = _seed_chunks(seeded, 150)
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "10")
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
+    # The ceiling refuses a chat call, and the application pauses as it does after one.
+    with pytest.raises(llm_usage.LLMCostCeilingReached) as refused:
+        llm_usage.check_allowed("pico")
+    C._pause_after_llm_error(refused.value)
+    # The step's calls go through the real metered layer: the ceiling is asked, and lets them by.
+    sent: list = []
+
+    def create(**kw):
+        sent.append(len(kw.get("input") or []))
+        return types.SimpleNamespace(usage=None, data=[])
+    client = llm_usage.instrument(types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
+        embeddings=types.SimpleNamespace(create=create)), "pipeline_embed")
+
+    def one_call(cl, batch):
+        cl.embeddings.create(model="text-embedding-3-small", input=[r["content"] for r in batch])
+    monkeypatch.setattr(D, "_embed_one_call", one_call)
+    with llm_usage.ceiling_scope() as scope:
+        watch = llm_usage.ProviderWatch(cooldown=lambda: C._openai_pause_reason("embedding"), embedding=True)
+        assert watch.preflight("pipeline_embed") is False, "the ceiling is no reason to skip the step"
+        out = P._embed_scenario_chunks(SID, client, watch)
+    assert out["chunks_done"] == 150 and out["errors"] == 0 and watch.reason is None
+    assert sent == [100, 50], "every page asked, none refused"
+    assert scope.refused_at is None, "the step's work was refused nothing"
+    assert set(_attempts(seeded, ids).values()) == {0}
+    # The chat passes, meanwhile, still stop on the ceiling's pause.
+    pico = llm_usage.ProviderWatch(cooldown=C._openai_pause_reason)
+    assert pico.stopped() and llm_usage.hold_kind(pico.reason) == "ceiling"
+    with pytest.raises(llm_usage.LLMCostCeilingReached):
+        client.chat.completions.create(model="gpt-5.6-luna", messages=[])
+    # The worker's embedding phase reads the same role, and is not held either.
+    assert C._openai_pause_reason("embedding") is None
+    worker = inspect.getsource(SB.startup_event)
+    assert 'if _chunks and _openai_pause_reason("embedding") is None:' in worker
 
 
 # ── A1-07 (review): a stopped metadata step stops, and the global batch takes the panel's rule ──

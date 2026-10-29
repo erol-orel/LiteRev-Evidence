@@ -351,11 +351,12 @@ def test_the_monitor_payload_has_its_four_parts(admin_key):
     body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()
     assert set(body) >= {"generated_at", "spend", "pauses", "processes", "system"}
     assert set(body["spend"]) >= {
-        "cost_today_usd", "daily_cost_budget_usd", "share_used", "budget_resets_at", "budget_timezone",
+        "cost_today_usd", "embedding_cost_today_usd", "daily_cost_budget_usd", "share_used",
+        "budget_resets_at", "budget_timezone",
         "cost_last_15m_usd", "cost_last_hour_usd", "hourly_rate_usd", "ceiling_reached_at",
         "calls_last_5m", "by_purpose", "budget_source"}
     assert set(body["pauses"]) >= {"openai_pause", "role_pauses", "ceiling_refusing", "brake_on",
-                                   "calls_allowed", "refusal"}
+                                   "calls_allowed", "embeddings_allowed", "refusal"}
     assert set(body["processes"]) >= {"count", "items", "worker", "budget_waiting", "relaunchable", "interrupted"}
     assert set(body["system"]) >= {"rss_mb", "uptime_s", "threads", "db_pool", "commit"}
     assert body["spend"]["budget_timezone"] == llm_usage.budget_timezone().key
@@ -423,7 +424,8 @@ def usage_rows(db_conn, monkeypatch):
 
     def _reset():
         with llm_usage._cost_lock:
-            llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
+            llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0,
+                                         emb_usd=0.0, emb_unrecorded=0.0)
     _reset()
     yield db_conn
     with db_conn.cursor() as cur:
@@ -452,7 +454,9 @@ def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
     if older_today:
         _insert(conn, "embed:embeddings", "text-embedding-3-small", 10_000_000, 0, "%s",
                 day_start + timedelta(minutes=1))                    # $0.20
-    today = 0.20 + 1.20 + (0.20 if older_today else 0.0)
+    # The ceiling counts the chat models only (29 October 2026): C is today's, beside it.
+    today = 0.20 + 1.20
+    embeddings_today = 0.20 if older_today else 0.0
 
     before = time.time()
     body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
@@ -461,6 +465,7 @@ def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
     assert body["hourly_rate_usd"] == pytest.approx(1.40)
     assert body["calls_last_5m"] == 1
     assert body["cost_today_usd"] == pytest.approx(today)
+    assert body["embedding_cost_today_usd"] == pytest.approx(embeddings_today)
     assert body["daily_cost_budget_usd"] == 5.0
     assert body["share_used"] == pytest.approx(today / 5.0, abs=1e-3)
     # At $1.40 an hour, the ceiling of $5 is reached (5 - today) / 1.40 hours from now, if that
@@ -478,6 +483,67 @@ def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
     assert row == {"purpose": "brief:chat", "model": "gpt-5.6-luna", "calls": 1, "estimated_usd": pytest.approx(0.20),
                    "last_call": row["last_call"]}
     assert row["last_call"]
+
+
+def test_the_bar_and_the_projection_read_the_chat_spend_and_the_embeddings_are_shown_apart(
+        admin_key, usage_rows, monkeypatch):
+    """The owner's decision of 29 October 2026: the ceiling counts the chat models only. The bar
+    compares the chat spend with the ceiling, the projection follows the chat rate, and the
+    day's embeddings are reported beside it, never capped; the last quarter of an hour and the
+    last hour still say every call."""
+    conn = usage_rows
+    _insert(conn, "brief:chat", "gpt-5.6-luna", 1_000_000, 0, "now() - interval '3 minutes'")            # $0.20
+    _insert(conn, "pipeline_embed:embeddings", "text-embedding-3-small", 50_000_000, 0,
+            "now() - interval '10 minutes'")                                                            # $1.00
+    _insert(conn, "pico:chat", "gpt-5.6-luna", 0, 1_000_000, "now() - interval '30 minutes'")            # $1.20
+    before = time.time()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()
+    spend = body["spend"]
+    assert spend["cost_today_usd"] == pytest.approx(1.40), "the chat spend, the bar's"
+    assert spend["embedding_cost_today_usd"] == pytest.approx(1.00)
+    assert spend["share_used"] == pytest.approx(1.40 / 5.0, abs=1e-3)
+    assert spend["cost_last_15m_usd"] == pytest.approx(1.20), "every call's"
+    assert spend["cost_last_hour_usd"] == pytest.approx(2.40)
+    assert spend["hourly_rate_usd"] == pytest.approx(1.40), "the chat rate: the embeddings never bring the ceiling nearer"
+    expected = datetime.fromtimestamp(before, tz=timezone.utc) + timedelta(hours=(5.0 - 1.40) / 1.40)
+    if expected < llm_usage.budget_resets_at():
+        got = datetime.fromisoformat(spend["ceiling_reached_at"])
+        assert abs((got - expected).total_seconds()) < 30
+    else:
+        assert spend["ceiling_reached_at"] is None
+    assert body["pauses"]["calls_allowed"] is True and body["pauses"]["embeddings_allowed"] is True
+    # The ceiling under the chat spend: chat calls refused, the embeddings go through.
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
+    AD.bust_monitor_cache()
+    pauses = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["pauses"]
+    assert pauses["ceiling_refusing"] is True and pauses["calls_allowed"] is False
+    assert pauses["embeddings_allowed"] is True and llm_usage.COST_CEILING_MARKER in pauses["refusal"]
+    # Fifty dollars of embeddings alone: the ceiling refuses nothing.
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM llm_usage")
+    for _ in range(5):                                           # $10 a row: the column is an INTEGER
+        _insert(conn, "pipeline_embed:embeddings", "text-embedding-3-small", 500_000_000, 0,
+                "now() - interval '2 minutes'")
+    AD.bust_monitor_cache()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()
+    assert body["spend"]["cost_today_usd"] == 0.0 and body["spend"]["embedding_cost_today_usd"] == pytest.approx(50.0)
+    assert body["spend"]["hourly_rate_usd"] == 0.0 and body["spend"]["ceiling_reached_at"] is None
+    assert body["pauses"]["ceiling_refusing"] is False and body["pauses"]["calls_allowed"] is True
+
+
+def test_the_ceilings_pause_shows_as_the_chat_roles_and_the_panel_lifts_it(admin_key):
+    """The pause after a refusal by the ceiling is no longer the common one: the panel lists it
+    on the three chat roles, with no common pause, and no pause of the embedding."""
+    refusal = llm_usage.LLMCostCeilingReached(llm_usage.cost_ceiling_message(10.02, 10.0),
+                                              resumes_at=llm_usage.budget_resets_at().timestamp())
+    C._pause_after_llm_error(refusal)
+    pauses = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["pauses"]
+    assert pauses["openai_pause"] is None
+    assert [p["role"] for p in pauses["role_pauses"]] == ["bulk", "chat", "write"]
+    assert all(llm_usage.COST_CEILING_MARKER in p["reason"] for p in pauses["role_pauses"])
+    assert len({p["until"] for p in pauses["role_pauses"]}) == 1, "one deadline: the panel shows one line"
+    assert C.lift_openai_pause(llm_usage.is_cost_ceiling_reason) is True
+    assert C._openai_role_pauses() == {}
 
 
 def test_the_by_purpose_list_keeps_the_dozen_dearest(admin_key, usage_rows):

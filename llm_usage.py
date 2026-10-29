@@ -24,23 +24,35 @@ therefore rewritten on its way out; an embedding request is not.
 
 Four controls. The first three are off by default; the fourth, the cost ceiling, is ON,
 because the owner decided on 29 October 2026, after a day that cost five times the weekly
-average, that a day of OpenAI calls must never cost more than ten dollars:
+average, that a day of OpenAI calls must never cost more than ten dollars (of chat calls, the
+same day's second decision, below):
 
   OPENAI_ENABLED=0             refuse every call, immediately, without a request.
-  LLM_DAILY_TOKEN_BUDGET=N     refuse once N tokens have been recorded since midnight
-                               UTC (0 = no budget, the default).
+  LLM_DAILY_TOKEN_BUDGET=N     refuse a chat call once N tokens of chat calls have been
+                               recorded since midnight UTC (0 = no budget, the default).
   LLM_USAGE_LOGGING=0          stop recording (the accounting itself, not the calls).
-  LLM_DAILY_COST_BUDGET_USD=X  refuse once the calls recorded since midnight in Geneva
-                               (Europe/Zurich, LLM_BUDGET_TIMEZONE) have cost X dollars at
-                               the prices of `DEFAULT_PRICES_USD_PER_MTOK` (overridable with
-                               LLM_PRICES_JSON). 10 by default, 0 for no ceiling, and a
-                               value that cannot be read means the default, never no
-                               ceiling. Calls resume by themselves at the next midnight.
+  LLM_DAILY_COST_BUDGET_USD=X  refuse a chat call once the chat calls recorded since
+                               midnight in Geneva (Europe/Zurich, LLM_BUDGET_TIMEZONE) have
+                               cost X dollars at the prices of `DEFAULT_PRICES_USD_PER_MTOK`
+                               (overridable with LLM_PRICES_JSON). 10 by default, 0 for no
+                               ceiling, and a value that cannot be read means the default,
+                               never no ceiling. Chat calls resume by themselves at the next
+                               midnight.
+
+The two daily ceilings (the tokens and the dollars) count and refuse the CHAT calls only: the
+roles bulk, write and chat of `_MODEL_ROLES`, whatever model answers them. An embedding call
+is never refused by them and never counts toward them; it is still metered (its rows, and
+`embedding_spend_today_usd`). The owner decided it on 29 October 2026 ("no limits/ceiling for
+the embeddings, only for the other usages of LLMs"): that morning the overnight extraction had
+spent the ten dollars, and from then on the ceiling refused every call, the embeddings
+included, so a new search could not be scored all day (the semantic score needs the vectors),
+for embeddings that cost about 1.50 dollars a day in all.
 
 And a fifth, off by default: OPENAI_PAUSED, the emergency brake of the admin panel, which
-refuses every call while it is on (`LLMAdminPaused`). The brake, the cost ceiling and the
-reasoning effort can be changed from the admin panel at run time (runtime_settings, PUT
-/admin/limits): an override there wins over the environment until it is reset.
+refuses every call while it is on, the embeddings included (`LLMAdminPaused`): it is the
+owner's stop switch, not a ceiling. The brake, the cost ceiling and the reasoning effort can be
+changed from the admin panel at run time (runtime_settings, PUT /admin/limits): an override
+there wins over the environment until it is reset.
 
 A refusal raises `LLMCallBlocked` (`LLMCostCeilingReached` for the ceiling, which says
 when calls resume). Call sites already wrap their LLM calls in
@@ -109,6 +121,13 @@ _MODEL_ROLES = {
     # SAME dimension would silently degrade every similarity in the database.
     "embedding": ("EMBEDDING_MODEL", "text-embedding-3-small"),
 }
+
+#: The roles the daily ceilings (LLM_DAILY_COST_BUDGET_USD, LLM_DAILY_TOKEN_BUDGET) count and
+#: refuse: every chat model's. The embedding role is outside them, by the owner's decision of
+#: 29 October 2026 (see the module docstring); the pause a ceiling's refusal sets holds these
+#: roles only (api/core.py, `_pause_after_llm_error`).
+CHAT_ROLES = ("bulk", "write", "chat")
+EMBEDDING_ROLE = "embedding"
 
 
 def model_for(role: str) -> str:
@@ -341,8 +360,9 @@ def request_policy() -> dict:
 #: Set by `configure()` from main.py. Without it, recording is skipped (never fatal).
 _engine = None
 
-#: Cached total of today's recorded tokens, so the budget costs one query a minute
-#: instead of one per call. Refreshed from the table so several workers converge.
+#: Cached total of today's recorded tokens of CHAT calls (the token budget counts no
+#: embedding), so the budget costs one query a minute instead of one per call. Refreshed from
+#: the table so several workers converge.
 _spend_lock = threading.Lock()
 _spend_cache = {"day": None, "tokens": 0, "checked_at": 0.0}
 _SPEND_TTL_SECONDS = 60.0
@@ -363,7 +383,14 @@ DDL = (
 
 
 class LLMCallBlocked(RuntimeError):
-    """An OpenAI call was refused locally - by the master switch or the daily budget."""
+    """An OpenAI call was refused locally - by the master switch or the daily budget.
+
+    `chat_only` is True for a refusal that holds the chat calls only (a daily ceiling: the
+    embeddings are outside it), so that the pause the application sets after it holds the chat
+    roles only (`CHAT_ROLES`, api/core.py `_pause_after_llm_error`). False for a refusal every
+    call meets (the master switch, the brake)."""
+
+    chat_only = False
 
 
 class LLMCostCeilingReached(LLMCallBlocked):
@@ -371,7 +398,10 @@ class LLMCostCeilingReached(LLMCallBlocked):
     that reads those (the watches of the batch jobs, `is_transient_llm_error`, the pause of
     the application) keeps working, with facts more: `resumes_at`, the epoch second of the
     midnight that ends the budget's day whose spend was measured, when calls are allowed
-    again, and the figures of the refusal (`spent`, `ceiling`)."""
+    again, and the figures of the refusal (`spent`, `ceiling`). Only a chat call meets it
+    (`chat_only`): the ceiling never refuses an embedding."""
+
+    chat_only = True
 
     def __init__(self, message: str, resumes_at: float | None = None,
                  spent: float | None = None, ceiling: float | None = None):
@@ -379,6 +409,13 @@ class LLMCostCeilingReached(LLMCallBlocked):
         self.resumes_at = resumes_at
         self.spent = spent
         self.ceiling = ceiling
+
+
+class LLMTokenBudgetReached(LLMCallBlocked):
+    """Refused by the daily token budget (LLM_DAILY_TOKEN_BUDGET), which counts and refuses the
+    chat calls only, like the cost ceiling (`chat_only`)."""
+
+    chat_only = True
 
 
 #: The words every refusal by the admin panel's emergency brake (OPENAI_PAUSED) starts with.
@@ -540,9 +577,13 @@ class ProviderWatch:
 
     A watch belongs to the work of the thread that creates it (`CeilingScope`): stopped by the
     daily cost ceiling, or by the pause the application sets after it, it tells that scope,
-    whichever worker thread saw it first."""
+    whichever worker thread saw it first.
 
-    def __init__(self, limit: int = TRANSIENT_STREAK_LIMIT, cooldown=None):
+    `embedding`: the job calls the embedding model, which the daily ceilings never refuse, so
+    its `preflight` asks as an embedding call does (`check_allowed(embedding=True)`). Its
+    `cooldown` reads the embedding role's pause (`_openai_pause_reason("embedding")`)."""
+
+    def __init__(self, limit: int = TRANSIENT_STREAK_LIMIT, cooldown=None, embedding: bool = False):
         self.limit = max(1, int(limit))
         self.n_transient = 0
         self._reason: str | None = None
@@ -551,6 +592,7 @@ class ProviderWatch:
         self.reason_at: float | None = None
         self._streak = 0
         self._cooldown = cooldown
+        self.embedding = bool(embedding)
         self._lock = threading.Lock()
         self._scope = current_ceiling_scope()
 
@@ -572,10 +614,11 @@ class ProviderWatch:
 
     def preflight(self, purpose: str = "") -> bool:
         """True (and `reason` set) when no call can be made right now: the master switch is
-        off, the day's budget is spent, or the circuit breaker is open. A job asks before it
-        starts, so it says why instead of queueing calls that would all be refused."""
+        off, the day's budget is spent (for a chat job), or the circuit breaker is open. A job
+        asks before it starts, so it says why instead of queueing calls that would all be
+        refused."""
         try:
-            check_allowed(purpose)
+            check_allowed(purpose, embedding=self.embedding)
         except LLMCallBlocked as exc:
             with self._lock:
                 self.reason = f"calls refused: {str(exc)[:200]}"
@@ -636,7 +679,9 @@ def openai_enabled() -> bool:
 
 
 def daily_token_budget() -> int:
-    """Tokens allowed per UTC day, or 0 for unlimited (the default)."""
+    """Tokens of chat calls allowed per UTC day, or 0 for unlimited (the default). Like the cost
+    ceiling, it counts and refuses the chat calls only: an embedding's tokens are not counted,
+    and an embedding is never refused by it (`LLMTokenBudgetReached`)."""
     try:
         return max(0, int(os.getenv("LLM_DAILY_TOKEN_BUDGET", "0")))
     except (TypeError, ValueError):
@@ -647,7 +692,10 @@ def daily_token_budget() -> int:
 # The token budget above counts tokens, and a token of gpt-4.1 output costs forty times a
 # token of gpt-5.6-luna input: a ceiling in tokens is a ceiling on nothing anyone pays.
 # This one is in dollars, at list prices, over the Geneva day, because that is the budget
-# the owner set: ten dollars a day, after which every call waits for the next midnight.
+# the owner set: ten dollars a day of chat calls, after which every chat call waits for the
+# next midnight. The embeddings are outside it, neither counted nor refused (the owner's
+# decision of 29 October 2026, in the module docstring): their spend is a figure of its own,
+# `embedding_spend_today_usd`.
 
 #: US dollars per million tokens, (input, output), at OpenAI's list prices. One table, read
 #: by the ceiling and by GET /llm-usage. The cached-input discount is not applied (the
@@ -759,6 +807,36 @@ def prices() -> dict[str, tuple[float, float]]:
 
 def _is_embedding_model(name: str) -> bool:
     return "embedding" in name
+
+
+#: The suffixes the metered client writes after a call's purpose (`_wrap`): the surface called.
+_CHAT_SUFFIX = ":chat"
+_EMBEDDING_SUFFIX = ":embeddings"
+
+
+def is_embedding_usage(purpose: str | None, model: str | None) -> bool:
+    """True when a usage row (or a call about to be recorded) is an embedding, which the daily
+    ceilings neither count nor refuse: written by the embeddings surface (purpose ending in
+    ":embeddings"), or, for a row that names no surface, by an embedding model. A row of the
+    chat surface (":chat") is a chat call whatever model answered it. The SQL twin is
+    `embedding_row_sql`."""
+    p = (purpose or "").strip()
+    if p.endswith(_CHAT_SUFFIX):
+        return False
+    return p.endswith(_EMBEDDING_SUFFIX) or _is_embedding_model((model or "").strip().lower())
+
+
+#: The bound parameters of `embedding_row_sql`: the patterns as parameters, so that no colon or
+#: percent sign of a pattern is read as a parameter by the driver or by SQLAlchemy's text().
+EMBEDDING_ROW_PARAMS = {"emb_chat_suffix": "%" + _CHAT_SUFFIX, "emb_suffix": "%" + _EMBEDDING_SUFFIX,
+                        "emb_model": "%embedding%"}
+
+
+def embedding_row_sql(purpose: str = "purpose", model: str = "model") -> str:
+    """The SQL predicate of `is_embedding_usage` on the `llm_usage` columns named, for a text()
+    query that binds `EMBEDDING_ROW_PARAMS`."""
+    return (f"({purpose} NOT LIKE :emb_chat_suffix AND ({purpose} LIKE :emb_suffix"
+            f" OR lower({model}) LIKE :emb_model))")
 
 
 def unpriced_price(table: dict[str, tuple[float, float]] | None = None) -> tuple[float, float]:
@@ -880,58 +958,86 @@ def cost_ceiling_message(spent: float, ceiling: float) -> str:
 #: every call so a burst does not run a minute ahead of it. `unrecorded` is what this
 #: process spent without a row (logging off, no table, a failed insert): the table will
 #: never show it, so it is added to the table's figure instead of being lost at the next
-#: refresh.
+#: refresh. `usd` and `unrecorded` are the CHAT calls', the figure the ceiling compares;
+#: `emb_usd` and `emb_unrecorded` the embeddings', which the ceiling never counts.
 _cost_lock = threading.Lock()
-_cost_cache = {"day": None, "usd": 0.0, "checked_at": 0.0, "unrecorded": 0.0}
+_cost_cache = {"day": None, "usd": 0.0, "checked_at": 0.0, "unrecorded": 0.0,
+               "emb_usd": 0.0, "emb_unrecorded": 0.0}
 
 #: The budget day of the last refusal by the ceiling, so the log says it once a day. Which
 #: WORK a refusal stopped is not a fact of the process: see `CeilingScope`.
 _ceiling_refusals = {"day": None}
 
 
-def _add_cost(usd: float, recorded: bool) -> None:
+def _add_cost(usd: float, recorded: bool, embedding: bool = False) -> None:
     day = budget_day().isoformat()
     with _cost_lock:
         if _cost_cache["day"] != day:
             # A new day, or the first call of the process: the table is read at the next
             # check (checked_at 0), and what was not recorded starts again from zero.
-            _cost_cache.update(day=day, usd=0.0, unrecorded=0.0, checked_at=0.0)
-        _cost_cache["usd" if recorded else "unrecorded"] += max(0.0, float(usd))
+            _cost_cache.update(day=day, usd=0.0, unrecorded=0.0, checked_at=0.0,
+                               emb_usd=0.0, emb_unrecorded=0.0)
+        key = ("usd" if recorded else "unrecorded") if not embedding else \
+            ("emb_usd" if recorded else "emb_unrecorded")
+        _cost_cache[key] = float(_cost_cache.get(key) or 0.0) + max(0.0, float(usd))
 
 
-def spend_today_usd(force: bool = False) -> float:
-    """What the calls recorded since the start of the budget's day cost, in dollars: the
-    table summed by model and priced by `price_of`, cached for `_SPEND_TTL_SECONDS`.
+def _cached_split() -> tuple[float, float]:
+    """(chat, embedding) dollars of the cached day. Under `_cost_lock`."""
+    return (float(_cost_cache["usd"] + _cost_cache["unrecorded"]),
+            float((_cost_cache.get("emb_usd") or 0.0) + (_cost_cache.get("emb_unrecorded") or 0.0)))
 
-    A table that cannot be read is not zero spend: the last known figure stands, as for
-    the tokens, so a broken accounting can never lift the ceiling."""
+
+def _spend_split(force: bool = False) -> tuple[float, float]:
+    """(chat, embedding): what the calls recorded since the start of the budget's day cost, in
+    dollars, apart (`is_embedding_usage`, `embedding_row_sql`): the table summed by model and
+    priced by `price_of`, cached for `_SPEND_TTL_SECONDS`.
+
+    A table that cannot be read is not zero spend: the last known figures stand, as for the
+    tokens, so a broken accounting can never lift the ceiling."""
     day = budget_day().isoformat()
     with _cost_lock:
         if (not force and _cost_cache["day"] == day
                 and (time.time() - _cost_cache["checked_at"]) < _SPEND_TTL_SECONDS):
-            return float(_cost_cache["usd"] + _cost_cache["unrecorded"])
-    usd = 0.0
+            return _cached_split()
+    chat = emb = 0.0
     if _engine is not None:
         try:
             from sqlalchemy import text
             since = budget_day_start().astimezone(timezone.utc)
             with _engine.connect() as c:
                 rows = c.execute(text(
-                    "SELECT model, COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),"
-                    " COALESCE(SUM(total_tokens), 0) FROM llm_usage WHERE ts >= :since GROUP BY model"),
-                    {"since": since}).all()
-            usd = cost_of_rows([tuple(r) for r in rows])
+                    f"SELECT model, {embedding_row_sql()} AS emb, COALESCE(SUM(prompt_tokens), 0),"
+                    " COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0)"
+                    " FROM llm_usage WHERE ts >= :since GROUP BY 1, 2"),
+                    {"since": since, **EMBEDDING_ROW_PARAMS}).all()
+            chat = cost_of_rows([(r[0], r[2], r[3], r[4]) for r in rows if not r[1]])
+            emb = cost_of_rows([(r[0], r[2], r[3], r[4]) for r in rows if r[1]])
         except Exception as e:
             logger.debug(f"llm_usage spend_today_usd failed: {e}")
             with _cost_lock:
                 if _cost_cache["day"] == day:
-                    return float(_cost_cache["usd"] + _cost_cache["unrecorded"])
-                return 0.0
+                    return _cached_split()
+                return 0.0, 0.0
     with _cost_lock:
         if _cost_cache["day"] != day:
-            _cost_cache["unrecorded"] = 0.0
-        _cost_cache.update(day=day, usd=usd, checked_at=time.time())
-        return float(usd + _cost_cache["unrecorded"])
+            _cost_cache.update(unrecorded=0.0, emb_unrecorded=0.0)
+        _cost_cache.update(day=day, usd=chat, emb_usd=emb, checked_at=time.time())
+        return _cached_split()
+
+
+def spend_today_usd(force: bool = False) -> float:
+    """What the CHAT calls recorded since the start of the budget's day cost, in dollars: the
+    figure the daily ceiling compares with `daily_cost_budget_usd`. The embeddings are not in
+    it (`embedding_spend_today_usd`). Cached for `_SPEND_TTL_SECONDS`; a table that cannot be
+    read keeps the last known figure."""
+    return _spend_split(force)[0]
+
+
+def embedding_spend_today_usd(force: bool = False) -> float:
+    """What the embedding calls recorded since the start of the budget's day cost, in dollars:
+    metered and reported (GET /llm-usage, the admin monitor), never capped."""
+    return _spend_split(force)[1]
 
 
 def forget_ceiling_refusal() -> None:
@@ -950,12 +1056,14 @@ def _note_ceiling_refusal(refusal: "LLMCostCeilingReached") -> None:
         first = _ceiling_refusals["day"] != day
         _ceiling_refusals["day"] = day
     if first:
-        logger.warning(f"{refusal}: every OpenAI call is refused until then (LLM_DAILY_COST_BUDGET_USD).")
+        logger.warning(f"{refusal}: every OpenAI chat call is refused until then "
+                       "(LLM_DAILY_COST_BUDGET_USD); the embeddings go on, never capped.")
 
 
 # ── Whose work the ceiling stopped ───────────────────────────────────────────
-# The ceiling is common to the process: once it is reached, every call is refused, whoever
-# makes it. A pipeline must still know whether ITS paid steps were refused, and not merely
+# The ceiling is common to the process: once it is reached, every chat call is refused, whoever
+# makes it (an embedding never is). A pipeline must still know whether ITS paid steps were
+# refused, and not merely
 # whether something was refused while it ran: the background worker, the assistant or another
 # scenario's pipeline can be refused a second after this run's last paid call went through,
 # and that run has finished, not stopped. A scope is that unit of work. It is opened in the
@@ -1060,13 +1168,34 @@ def _usage_fields(usage) -> tuple[int, int, int]:
     return prompt, completion, total
 
 
+#: The longest purpose the table keeps (its column is TEXT, the insert clips it).
+_PURPOSE_MAX_CHARS = 120
+
+
+def _stored_purpose(purpose: str | None) -> str:
+    """The purpose as the row keeps it: clipped to `_PURPOSE_MAX_CHARS`, the surface suffix
+    (":chat", ":embeddings") kept, since it says which ceiling counts the row."""
+    p = purpose or "unknown"
+    if len(p) <= _PURPOSE_MAX_CHARS:
+        return p
+    for suffix in (_CHAT_SUFFIX, _EMBEDDING_SUFFIX):
+        if p.endswith(suffix):
+            return p[:_PURPOSE_MAX_CHARS - len(suffix)] + suffix
+    return p[:_PURPOSE_MAX_CHARS]
+
+
 def record(purpose: str, model: str, usage) -> int:
     """Persist one call's usage. Returns the total tokens recorded (0 if not recorded).
 
     Best effort by construction: a failure here is logged at debug and swallowed. An
     accounting table that can take the app down is worse than no accounting table.
+
+    An embedding (`is_embedding_usage`) is metered like any call, and kept apart: its cost
+    goes to the embedding figure and its tokens to no budget, the daily ceilings counting the
+    chat calls only.
     """
     prompt, completion, total = _usage_fields(usage)
+    embedding = is_embedding_usage(purpose, model)
     # What the call cost, for the ceiling: added in process whether or not a row is written,
     # so the ceiling neither lags a burst nor forgets a call the table did not keep.
     try:
@@ -1075,7 +1204,7 @@ def record(purpose: str, model: str, usage) -> int:
         logger.debug(f"llm_usage cost failed ({purpose}/{model}): {e}")
         usd = 0.0
     if not _flag("LLM_USAGE_LOGGING") or _engine is None:
-        _add_cost(usd, recorded=False)
+        _add_cost(usd, recorded=False, embedding=embedding)
         return total
     try:
         from sqlalchemy import text
@@ -1083,16 +1212,17 @@ def record(purpose: str, model: str, usage) -> int:
             c.execute(text(
                 "INSERT INTO llm_usage (purpose, model, prompt_tokens, completion_tokens,"
                 " total_tokens) VALUES (:p, :m, :pt, :ct, :tt)"),
-                {"p": (purpose or "unknown")[:120], "m": (model or "unknown")[:80],
+                {"p": _stored_purpose(purpose), "m": (model or "unknown")[:80],
                  "pt": prompt, "ct": completion, "tt": total})
     except Exception as e:
         logger.debug(f"llm_usage record failed ({purpose}/{model}): {e}")
-        _add_cost(usd, recorded=False)
+        _add_cost(usd, recorded=False, embedding=embedding)
         return total
-    _add_cost(usd, recorded=True)
-    with _spend_lock:
-        if _spend_cache["day"] == _utc_day():
-            _spend_cache["tokens"] += total
+    _add_cost(usd, recorded=True, embedding=embedding)
+    if not embedding:
+        with _spend_lock:
+            if _spend_cache["day"] == _utc_day():
+                _spend_cache["tokens"] += total
     return total
 
 
@@ -1101,7 +1231,8 @@ def _utc_day() -> str:
 
 
 def spend_today(force: bool = False) -> int:
-    """Tokens recorded since midnight UTC, cached for `_SPEND_TTL_SECONDS`."""
+    """Tokens of CHAT calls recorded since midnight UTC, cached for `_SPEND_TTL_SECONDS`: the
+    figure the token budget compares. The embeddings' tokens are not in it."""
     day = _utc_day()
     with _spend_lock:
         fresh = (not force and _spend_cache["day"] == day
@@ -1115,7 +1246,8 @@ def spend_today(force: bool = False) -> int:
             with _engine.connect() as c:
                 total = int(c.execute(text(
                     "SELECT COALESCE(SUM(total_tokens), 0) FROM llm_usage "
-                    "WHERE ts >= date_trunc('day', now() AT TIME ZONE 'UTC')")).scalar() or 0)
+                    "WHERE ts >= date_trunc('day', now() AT TIME ZONE 'UTC')"
+                    f" AND NOT {embedding_row_sql()}"), EMBEDDING_ROW_PARAMS).scalar() or 0)
         except Exception as e:
             logger.debug(f"llm_usage spend_today failed: {e}")
             # Unknown spend must not act like zero spend under a budget, nor block every
@@ -1127,19 +1259,25 @@ def spend_today(force: bool = False) -> int:
     return total
 
 
-def _refusal(purpose: str = "") -> LLMCallBlocked | None:
-    """Why a call would be refused right now, or None. Builds the refusal, never raises."""
+def _refusal(purpose: str = "", *, embedding: bool = False) -> LLMCallBlocked | None:
+    """Why a call would be refused right now, or None. Builds the refusal, never raises.
+
+    `embedding`: the call is an embedding. The master switch and the admin brake refuse it like
+    any call; the daily ceilings (the tokens, the dollars) never do: they count and refuse the
+    chat calls only, the owner's decision of 29 October 2026."""
     if not openai_enabled():
         return LLMCallBlocked(
             f"OpenAI calls are disabled (OPENAI_ENABLED=0){f' [{purpose}]' if purpose else ''}")
     if openai_paused():
         return LLMAdminPaused(f"{ADMIN_PAUSE_MARKER}{f' [{purpose}]' if purpose else ''}; "
                               "calls resume when the brake is released")
+    if embedding:
+        return None
     budget = daily_token_budget()
     if budget:
         spent = spend_today()
         if spent >= budget:
-            return LLMCallBlocked(
+            return LLMTokenBudgetReached(
                 f"daily LLM budget reached ({spent}/{budget} tokens today)"
                 f"{f' [{purpose}]' if purpose else ''}. Raise LLM_DAILY_TOKEN_BUDGET or wait "
                 "for the UTC day to roll over.")
@@ -1161,13 +1299,14 @@ def _refusal(purpose: str = "") -> LLMCallBlocked | None:
     return None
 
 
-def check_allowed(purpose: str = "") -> None:
-    """Raise `LLMCallBlocked` if the master switch is off, the day's token budget is spent,
-    or the day's cost ceiling is reached (`LLMCostCeilingReached`). Every metered call asks
-    first (chat, embeddings, streams, the assistant), before any request is sent. A refusal
-    by the ceiling, or by the admin brake, is told to the scope open in this thread
+def check_allowed(purpose: str = "", *, embedding: bool = False) -> None:
+    """Raise `LLMCallBlocked` if the master switch is off, the brake is on, or, for a chat call,
+    the day's token budget is spent or the day's cost ceiling is reached
+    (`LLMTokenBudgetReached`, `LLMCostCeilingReached`). Every metered call asks first (chat,
+    embeddings with `embedding=True`, streams, the assistant), before any request is sent. A
+    refusal by the ceiling, or by the admin brake, is told to the scope open in this thread
     (`CeilingScope`): the work waits for calls to be allowed again."""
-    refusal = _refusal(purpose)
+    refusal = _refusal(purpose, embedding=embedding)
     if refusal is None:
         return
     if isinstance(refusal, LLMCostCeilingReached):
@@ -1178,10 +1317,11 @@ def check_allowed(purpose: str = "") -> None:
     raise refusal
 
 
-def calls_allowed() -> bool:
-    """True when a call would be let through right now. A probe: unlike `check_allowed`, it
-    is not a refusal, and the ceiling does not count it as one."""
-    return _refusal() is None
+def calls_allowed(*, embedding: bool = False) -> bool:
+    """True when a call would be let through right now: a chat call, or an embedding with
+    `embedding=True` (which the daily ceilings never refuse). A probe: unlike `check_allowed`,
+    it is not a refusal, and the ceiling does not count it as one."""
+    return _refusal(embedding=embedding) is None
 
 
 # ── the metered client ───────────────────────────────────────────────────────
@@ -1344,11 +1484,12 @@ class _MeteredAsyncStream:
         return getattr(self._inner, name)
 
 
-def _check_for(purpose: str, scope: CeilingScope | None) -> None:
+def _check_for(purpose: str, scope: CeilingScope | None, embedding: bool = False) -> None:
     """`check_allowed`, and a refusal by the ceiling or the admin brake told to the scope of the
-    work that created the client as well as to the scope of this thread (`CeilingScope`)."""
+    work that created the client as well as to the scope of this thread (`CeilingScope`). An
+    embedding call (`embedding`) is asked as one: the daily ceilings never refuse it."""
     try:
-        check_allowed(purpose)
+        check_allowed(purpose, embedding=embedding)
     except (LLMCostCeilingReached, LLMAdminPaused) as exc:
         _note_scopes(exc, scope)
         raise
@@ -1358,9 +1499,12 @@ def _wrap(create, purpose: str, kind: str):
     # The work this client was created for: a pass creates its client, then hands it to a pool
     # of workers whose threads have no scope of their own.
     scope = current_ceiling_scope()
+    # The surface decides what the call is, whatever model it names: `embeddings.create` is an
+    # embedding, outside the daily ceilings; `chat.completions.create` is a chat call.
+    embedding = kind == "embeddings"
 
     def metered(*args, **kwargs):
-        _check_for(purpose, scope)
+        _check_for(purpose, scope, embedding)
         kwargs = _ask_for_stream_usage(kwargs)
         resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
                 else create(*args, **kwargs))
@@ -1441,7 +1585,7 @@ def instrument_async(client, purpose: str):
 
     def _wrap_async(create, kind: str):
         async def metered(*a, **kw):
-            _check_for(purpose, scope)
+            _check_for(purpose, scope, kind == "embeddings")
             kw = _ask_for_stream_usage(kw)
             resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"
                     else await create(*a, **kw))
@@ -1483,6 +1627,11 @@ def summary(hours: int = 24) -> dict:
     `daily_cost_budget_usd` (0 means no ceiling), over the budget's day, which started at
     the last midnight in `budget_timezone` and ends at `budget_resets_at`. Each row carries
     `estimated_usd`, at the prices of `prices()`.
+
+    The ceiling counts the chat calls only, so the day is split: `chat_cost_today_usd` (the
+    same figure as `cost_today_usd`, the one the ceiling compares) and
+    `embedding_cost_today_usd` (metered, never capped). `tokens_today` is the chat calls'
+    tokens, the figure the token budget compares.
     """
     resets = budget_resets_at()
     out: dict = {"hours": hours, "enabled": openai_enabled(),
@@ -1490,11 +1639,15 @@ def summary(hours: int = 24) -> dict:
                  "tokens_today": 0, "total_tokens": 0, "total_calls": 0, "by_purpose": [],
                  "daily_cost_budget_usd": daily_cost_budget_usd(),
                  "cost_today_usd": 0.0,
+                 "chat_cost_today_usd": 0.0,
+                 "embedding_cost_today_usd": 0.0,
                  "budget_timezone": budget_timezone_name(),
                  "budget_resets_at": resets.isoformat(),
                  "total_estimated_usd": 0.0}
     try:
-        out["cost_today_usd"] = round(spend_today_usd(force=True), 4)
+        chat = round(spend_today_usd(force=True), 4)
+        out["cost_today_usd"] = out["chat_cost_today_usd"] = chat
+        out["embedding_cost_today_usd"] = round(embedding_spend_today_usd(), 4)
     except Exception as e:                           # noqa: BLE001 - a report never fails on its figures
         logger.debug(f"llm_usage summary cost failed: {e}")
     if _engine is None:

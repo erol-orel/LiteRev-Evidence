@@ -1,8 +1,11 @@
-"""A day of OpenAI calls costs ten dollars at most, then every call waits for midnight in Geneva.
+"""A day of OpenAI chat calls costs ten dollars at most, then every chat call waits for midnight
+in Geneva.
 
 The owner's decision of 29 October 2026, after a day that cost five times the weekly average:
 a ceiling of 10 US dollars a day on every OpenAI call, after which calls pause until the next
-day. The token budget that already existed counted tokens, and a token of gpt-4.1 output costs
+day. The same day's second decision took the embeddings out of it ("no limits/ceiling for the
+embeddings, only for the other usages of LLMs"): the ceiling counts and refuses the chat calls
+only, and its pause holds the chat roles only (tests/test_embeddings_are_never_stopped_by_the_ceiling.py). The token budget that already existed counted tokens, and a token of gpt-4.1 output costs
 forty times a token of gpt-5.6-luna input, so it was a ceiling on nothing anyone pays.
 
 What these tests pin: the price of a set of rows by model, the Geneva day (not the UTC one),
@@ -36,7 +39,8 @@ def _clean(monkeypatch):
         with llm_usage._spend_lock:
             llm_usage._spend_cache.update(day=None, tokens=0, checked_at=0.0)
         with llm_usage._cost_lock:
-            llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
+            llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0,
+                                         emb_usd=0.0, emb_unrecorded=0.0)
             llm_usage._ceiling_refusals.update(day=None)
         with llm_usage._warned_lock:
             llm_usage._warned.clear()
@@ -203,12 +207,13 @@ def test_the_pause_never_outlasts_the_next_midnight_and_ends_after_it(monkeypatc
                         lambda now=None: datetime.fromtimestamp(midnight, timezone.utc))
     try:
         # A refusal that names a reset a day too far is held to the next midnight seen from here.
+        # The pause is the chat roles' (29 October 2026: the embeddings are outside the ceiling).
         C._pause_after_llm_error(llm_usage.LLMCostCeilingReached(TEN, resumes_at=midnight + 86400))
-        until = C._OPENAI_QUOTA_COOLDOWN_UNTIL[0]
-        assert midnight <= until < midnight + 2, "rounded up: the pause ends at midnight, never just before"
+        for role in llm_usage.CHAT_ROLES:
+            until = C._OPENAI_ROLE_PAUSE[role][0]
+            assert midnight <= until < midnight + 2, "rounded up: the pause ends at midnight, never just before"
     finally:
-        C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
-        C._OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+        C._OPENAI_ROLE_PAUSE.clear()
 
 
 # ── whose work the ceiling refused ───────────────────────────────────────────
@@ -241,8 +246,9 @@ def test_a_scope_hears_its_own_refusals_and_no_one_elses(monkeypatch):
         client = _client(lambda **kw: None)
 
         def _work(_):
+            # A chat call: the ceiling never refuses an embedding (29 October 2026).
             try:
-                client.embeddings.create(model="text-embedding-3-small", input="x")
+                client.chat.completions.create(model="gpt-5.6-luna", messages=[])
             except llm_usage.LLMCallBlocked:
                 return "transient"
         with ThreadPoolExecutor(max_workers=2) as ex:
@@ -338,16 +344,19 @@ def test_the_token_budget_still_works_beside_the_ceiling(monkeypatch):
 
 
 def test_every_metered_surface_asks_the_ceiling_before_sending(monkeypatch):
-    """Chat, embeddings, a stream and the async client (the assistant): the owner asked that
-    calls pause, so all of them, and none reaches the API."""
+    """Chat, a stream and the async client (the assistant): the owner asked that calls pause, so
+    all of them, and none reaches the API. The embeddings ask too, and are let through: the
+    owner's second decision of 29 October 2026 took them out of the ceiling."""
     monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
     sent = []
     cl = _client(lambda **kw: sent.append(kw))
     for call in (lambda: cl.chat.completions.create(model="gpt-5.6-luna", messages=[]),
-                 lambda: cl.embeddings.create(model="text-embedding-3-small", input="x"),
                  lambda: cl.chat.completions.create(model="gpt-5.6-luna", stream=True, messages=[])):
         with pytest.raises(llm_usage.LLMCostCeilingReached):
             call()
+    cl.embeddings.create(model="text-embedding-3-small", input="x")
+    assert [kw["model"] for kw in sent] == ["text-embedding-3-small"], "only the embedding was sent"
+    sent.clear()
 
     async def _create(**kw):
         sent.append(kw)
@@ -425,11 +434,13 @@ def test_the_spend_of_the_geneva_day_is_read_from_the_table_by_model(usage_table
         cur.execute("INSERT INTO llm_usage (ts, purpose, model, prompt_tokens, completion_tokens, total_tokens) "
                     "VALUES (%s, 'ceiling_test:chat', 'gpt-4.1', 1000000, 1000000, 2000000)",
                     (start - timedelta(minutes=1),))
-    assert llm_usage.spend_today_usd(force=True) == pytest.approx(1.42)
+    # The chat spend only: the embedding row is metered apart and never counts (29 October 2026).
+    assert llm_usage.spend_today_usd(force=True) == pytest.approx(1.40)
+    assert llm_usage.embedding_spend_today_usd() == pytest.approx(0.02)
     # A recorded call raises the cached figure at once, and the table agrees at the next read.
     llm_usage.record("ceiling_test:chat", "gpt-4.1-mini", _Usage(1_000_000, 0))
-    assert llm_usage.spend_today_usd() == pytest.approx(1.82)
-    assert llm_usage.spend_today_usd(force=True) == pytest.approx(1.82)
+    assert llm_usage.spend_today_usd() == pytest.approx(1.80)
+    assert llm_usage.spend_today_usd(force=True) == pytest.approx(1.80)
 
 
 def test_the_report_says_what_the_day_cost_and_when_it_resets(usage_table):
@@ -443,6 +454,7 @@ def test_the_report_says_what_the_day_cost_and_when_it_resets(usage_table):
         assert key in out, f"an existing key is gone: {key}"
     assert out["daily_cost_budget_usd"] == 10.0
     assert out["cost_today_usd"] == pytest.approx(0.22)
+    assert out["chat_cost_today_usd"] == pytest.approx(0.22) and out["embedding_cost_today_usd"] == 0.0
     assert out["budget_resets_at"] == llm_usage.budget_resets_at().isoformat()
     assert datetime.fromisoformat(out["budget_resets_at"]) > datetime.now(timezone.utc)
     row = next(r for r in out["by_purpose"] if r["purpose"] == "ceiling_test:chat")
@@ -454,7 +466,8 @@ def test_get_llm_usage_serves_the_cost_figures(usage_table):
     from fastapi.testclient import TestClient
     import main
     body = TestClient(main.app).get("/llm-usage", headers={"X-API-Key": "test-write-key"}).json()
-    assert {"cost_today_usd", "daily_cost_budget_usd", "budget_resets_at"} <= set(body)
+    assert {"cost_today_usd", "daily_cost_budget_usd", "budget_resets_at",
+            "chat_cost_today_usd", "embedding_cost_today_usd"} <= set(body)
     assert all("estimated_usd" in r for r in body["by_purpose"])
 
 
@@ -463,24 +476,35 @@ def test_get_llm_usage_serves_the_cost_figures(usage_table):
 def test_a_ceiling_refusal_pauses_the_background_calls_until_midnight_not_a_minute(monkeypatch):
     """With a one-minute pause the background worker asked again every minute for hours: every
     call refused before it was sent, so nothing spent, but a warning a minute. It now stops once,
-    with the reason, and resumes by itself at midnight."""
+    with the reason, and resumes by itself at midnight.
+
+    The pause was the COMMON one, which held the embedding writers too: since the owner's
+    decision of 29 October 2026 it holds the chat roles only (bulk, write, chat), and the
+    embedding role stays free."""
     from api import core as C
     resumes = time.time() + 3 * 3600
     # Midnight three hours from now, whatever the clock of the machine running this says.
     monkeypatch.setattr(llm_usage, "budget_resets_at",
                         lambda now=None: datetime.fromtimestamp(resumes, timezone.utc))
     C._pause_after_llm_error(llm_usage.LLMCostCeilingReached(TEN, resumes_at=resumes))
-    assert C._openai_in_cooldown()
-    assert abs(C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] - resumes) < 5
-    assert llm_usage.COST_CEILING_MARKER in C._openai_pause_reason()
+    assert not C._openai_in_cooldown(), "no common pause: the embeddings are outside the ceiling"
+    for role in llm_usage.CHAT_ROLES:
+        assert abs(C._OPENAI_ROLE_PAUSE[role][0] - resumes) < 5
+        assert llm_usage.COST_CEILING_MARKER in C._openai_pause_reason(role)
+    assert C._openai_pause_reason("embedding") is None
     watch = llm_usage.ProviderWatch(cooldown=C._openai_pause_reason)
     assert watch.stopped() and llm_usage.COST_CEILING_MARKER in watch.reason
-    # A refusal of the master switch or of the token budget keeps its one-minute pause.
-    C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
-    C._OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+    # A refusal of the master switch keeps its one-minute common pause; the token budget's, a
+    # ceiling too, its one minute on the chat roles.
+    C._OPENAI_ROLE_PAUSE.clear()
     before = time.time()
     C._pause_after_llm_error(llm_usage.LLMCallBlocked("OpenAI calls are disabled (OPENAI_ENABLED=0)"))
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] <= before + C.OPENAI_SHORT_COOLDOWN_S + 5
+    C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+    C._OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+    C._pause_after_llm_error(llm_usage.LLMTokenBudgetReached("daily LLM budget reached (9/9 tokens today)"))
+    assert not C._openai_in_cooldown()
+    assert C._OPENAI_ROLE_PAUSE["bulk"][0] <= before + C.OPENAI_SHORT_COOLDOWN_S + 5
 
 
 def test_a_refused_call_is_never_charged_to_an_article_and_stops_a_job_at_once(monkeypatch):

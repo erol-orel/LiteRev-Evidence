@@ -19,6 +19,7 @@ import {
   formatDay,
   formatUsd,
   getAdminKey,
+  groupRolePauses,
   isRateLimited,
   papersDueAgain,
   parseSettingInput,
@@ -277,7 +278,7 @@ describe("the confirmation of a change", () => {
     expect(up).toContain(en.admin.limits.budgetResumes);
     expect(confirmationText(budget, 8, ctx, t)).toContain(en.admin.limits.budgetRefuses);
     expect(confirmationText(budget, 0, { ...ctx, ceiling_refusing: false, cost_today_usd: 2 }, t))
-      .toBe(`Today's spend $2.00. Ceiling $10.00 → ${en.admin.noCeiling}. ${en.admin.limits.budgetNoCeiling}`);
+      .toBe(`Today's chat spend $2.00. Ceiling of the chat models $10.00 → ${en.admin.noCeiling} (the embeddings are never capped). ${en.admin.limits.budgetNoCeiling}`);
     expect(confirmationText(budget, 15, { ...ctx, cost_today_usd: 2, ceiling_refusing: false }, t))
       .toContain(en.admin.limits.budgetAllows);
   });
@@ -289,9 +290,9 @@ describe("the confirmation of a change", () => {
     const refusing = { ...ctx, cost_today_usd: 10.2, relaunchable: 3 };
     const three = en.admin.limits.confirmRelaunch.replace("{n}", "3");
     const raised = confirmationText(budget, 20, refusing, t);
-    expect(raised).toBe(`Today's spend $10.20. Ceiling $10.00 → $20.00. ${en.admin.limits.budgetResumes} ${three}`);
+    expect(raised).toBe(`Today's chat spend $10.20. Ceiling of the chat models $10.00 → $20.00 (the embeddings are never capped). ${en.admin.limits.budgetResumes} ${three}`);
     const removed = confirmationText(budget, 0, refusing, t);
-    expect(removed).toBe(`Today's spend $10.20. Ceiling $10.00 → ${en.admin.noCeiling}. `
+    expect(removed).toBe(`Today's chat spend $10.20. Ceiling of the chat models $10.00 → ${en.admin.noCeiling} (the embeddings are never capped). `
       + `${en.admin.limits.budgetNoCeilingResumes} ${three}`);
     expect(removed).not.toContain(en.admin.limits.budgetNoCeiling);
     // The count unknown: the relaunch said without it; nothing waiting: not said.
@@ -324,7 +325,7 @@ describe("the confirmation of a change", () => {
     // Unknown or none: the plain sentence, no alarm over pipelines that are likely not there.
     for (const relaunchable of [null, 0]) {
       expect(confirmationText(budget, 15, { ...open, relaunchable }, t))
-        .toBe(`Today's spend $2.00. Ceiling $10.00 → $15.00. ${en.admin.limits.budgetAllows}`);
+        .toBe(`Today's chat spend $2.00. Ceiling of the chat models $10.00 → $15.00 (the embeddings are never capped). ${en.admin.limits.budgetAllows}`);
     }
   });
 
@@ -372,8 +373,12 @@ describe("the confirmation of a change", () => {
     // The reset of an override "on" to a server value "off" says it too.
     expect(resetConfirmationText({ ...pulled, source: "override" }, held, t))
       .toBe(en.admin.limits.confirmBrakeOffCeilingHolds);
-    // In French as well, with no promise that calls resume.
-    expect(fr.admin.limits.confirmBrakeOffCeilingHolds).not.toContain("reprennent immédiatement");
+    // In French as well: the embeddings resume (the ceiling never caps them), with no promise
+    // that the chat calls do.
+    expect(fr.admin.limits.confirmBrakeOffCeilingHolds).toContain("les embeddings reprennent immédiatement");
+    expect(fr.admin.limits.confirmBrakeOffCeilingHolds).not.toContain("appels de chat reprennent");
+    expect(text).toContain("embeddings resume at once");
+    expect(text).not.toContain("chat calls resume");
   });
 
   it("says how many waiting pipelines a release of the brake relaunches, each with its paid steps", () => {
@@ -429,5 +434,36 @@ describe("the confirmation of a change", () => {
     expect(t(sourceBadgeKey("override"))).toBe("set here");
     expect(t(sourceBadgeKey("env"))).toBe("server file");
     expect(t(sourceBadgeKey("default"))).toBe("default");
+  });
+});
+
+describe("the ceiling counts the chat models only (29 October 2026)", () => {
+  it("groups the chat roles a ceiling's refusal pauses together, and keeps another pause apart", () => {
+    const ceiling = "calls refused: daily OpenAI budget reached ($10.02 of $10.00 today); calls resume at midnight Geneva time";
+    const groups = groupRolePauses([
+      { role: "bulk", reason: ceiling, until: "2026-10-29T23:00:00+00:00" },
+      { role: "chat", reason: ceiling, until: "2026-10-29T23:00:00+00:00" },
+      { role: "embedding", reason: "calls refused by the provider (configuration): 404", until: "2026-10-29T10:01:00+00:00" },
+      { role: "write", reason: ceiling, until: "2026-10-29T23:00:00+00:00" },
+    ]);
+    expect(groups.map((g) => g.roles)).toEqual([["bulk", "chat", "write"], ["embedding"]]);
+    expect(groups[0].reason).toBe(ceiling);
+    // The same reason with another deadline (a longer pause was kept on one role) stays apart.
+    expect(groupRolePauses([{ role: "bulk", reason: ceiling, until: "a" }, { role: "chat", reason: ceiling, until: "b" }])
+      .map((g) => g.roles)).toEqual([["bulk"], ["chat"]]);
+    expect(groupRolePauses(undefined)).toEqual([]);
+  });
+
+  it("says in both languages that the ceiling covers the chat models and never the embeddings", () => {
+    for (const locale of [en, fr]) {
+      const L = locale.admin;
+      for (const text of [L.limits.settings.LLM_DAILY_COST_BUDGET_USD.effect, L.limits.confirmBudget,
+                          L.spend.embeddingNotCapped, L.pauses.refusingChat]) {
+        expect(text).toMatch(/chat/);
+        expect(text).toMatch(/embedding/i);
+      }
+      expect(L.spend.embeddingNotCapped).toContain("{usd}");
+      expect(L.spend.rateChat).toMatch(/chat/);
+    }
   });
 });
