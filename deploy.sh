@@ -327,6 +327,76 @@ fi
 echo "  Service : $(systemctl is-active literev-api)"
 echo "  Health  : $HEALTH"
 
+# >>> proxy_report : le proxy que l'API croit (revue de WP-15), en lecture seule
+# client_ip (api/core.py) lit l'adresse du visiteur au dernier rang de X-Forwarded-For. Il
+# faut que nginx l'y pose ($proxy_add_x_forwarded_for) et que personne n'atteigne l'API sans
+# passer par nginx (écoute sur la boucle locale seule) ; sinon chaque visiteur choisit son
+# adresse, ou tous partagent celle de nginx et une seule limite de débit. Chaque déploiement
+# lit ce que le serveur dit de ces deux points et des options d'uvicorn, et l'écrit dans son
+# journal, sans rien changer. Ce journal est public : il ne reçoit que les lignes proxy_pass
+# et X-Forwarded-* de nginx, l'adresse d'écoute, les options --host et
+# --forwarded-allow-ips de l'unité, et la PRÉSENCE de FORWARDED_ALLOW_IPS dans
+# l'environnement du service, jamais une valeur de cet environnement.
+proxy_report() {
+  local nginx_proxy="" listen="" addr bad="" flags="" pid="" fwd="?" line
+  local -a addrs=()
+  echo "  Proxy (lecture seule ; docs/INFRASTRUCTURE.md, « Le proxy que l'API croit ») :"
+  # a) nginx : ce qu'il envoie à l'API, depuis nginx.conf, inclusions (proxy_params) et
+  # héritage des proxy_set_header compris.
+  if [ -f /etc/nginx/nginx.conf ]; then
+    nginx_proxy=$("$VENV_PY" -I "$NGINX_SITE_TOOL" proxy --conf-dir /etc/nginx --port 8000 \
+      /etc/nginx/nginx.conf 2>/dev/null) || true
+    [ -n "$nginx_proxy" ] || nginx_proxy="NOTE - lecture de la configuration en échec : X-Forwarded-For non vérifié"
+  else
+    nginx_proxy="NOTE - /etc/nginx/nginx.conf absent : X-Forwarded-For non vérifié"
+  fi
+  while IFS= read -r line; do echo "    nginx : $line"; done <<< "$nginx_proxy"
+  # b) L'adresse d'écoute de l'API.
+  if command -v ss >/dev/null 2>&1; then
+    listen=$(ss -ltnH 'sport = :8000' 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ' || true)
+  else
+    echo "    uvicorn : NOTE - ss introuvable : adresse d'écoute non lue"
+  fi
+  read -ra addrs <<< "$listen" || true        # sans glob : « [::1]:8000 » en est un
+  for addr in ${addrs[@]+"${addrs[@]}"}; do
+    case "$addr" in
+      127.*:8000|"[::1]:8000"|localhost:8000) ;;
+      *) bad="$bad $addr" ;;
+    esac
+  done
+  if [ -n "$bad" ]; then
+    echo "    uvicorn : ATTENTION - écoute sur$bad : joignable sans nginx si le pare-feu laisse"
+    echo "    passer le port 8000, et le client y écrit lui-même le dernier rang de X-Forwarded-For"
+  elif [ -n "$listen" ]; then
+    echo "    uvicorn : OK - écoute sur ${listen% } seulement : nginx seul l'atteint"
+  elif command -v ss >/dev/null 2>&1; then
+    echo "    uvicorn : NOTE - rien en écoute sur le port 8000 d'après ss : adresse d'écoute non lue"
+  fi
+  # c) Les options de l'unité (deux seulement, par grep -o : le reste de la ligne n'est pas
+  # affiché) et la présence de FORWARDED_ALLOW_IPS dans l'environnement du processus.
+  flags=$(systemctl show literev-api -p ExecStart --value 2>/dev/null \
+    | grep -o -- '--host[= ][^ ;]*\|--forwarded-allow-ips[= ][^ ;]*' | tr '\n' ' ' || true)
+  flags=${flags% }
+  pid=$(systemctl show literev-api -p MainPID --value 2>/dev/null || true)
+  if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ]; then
+    fwd=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -c '^FORWARDED_ALLOW_IPS=' || true)
+  fi
+  echo "    uvicorn : options de l'unité : ${flags:-ni --host ni --forwarded-allow-ips}"
+  case "$flags" in
+    *--forwarded-allow-ips*) ;;
+    *)
+      case "$fwd" in
+        0) echo "    uvicorn : OK - FORWARDED_ALLOW_IPS absent : il ne croit X-Forwarded-* que de la boucle locale" ;;
+        "?"|"") echo "    uvicorn : NOTE - environnement du service non lu : FORWARDED_ALLOW_IPS non vérifié" ;;
+        *) echo "    uvicorn : NOTE - FORWARDED_ALLOW_IPS posé dans l'environnement du service (valeur non"
+           echo "    affichée) : --forwarded-allow-ips 127.0.0.1 dans l'unité ramènerait sa confiance à nginx" ;;
+      esac
+      ;;
+  esac
+}
+# <<< proxy_report
+proxy_report || true
+
 echo ""
 echo "========================================"
 echo "  DEPLOY OK - $(date '+%Y-%m-%d %H:%M:%S')"
