@@ -1,4 +1,4 @@
-"""The owner sees the OpenAI spend and the backend processes live, behind a key of her own.
+"""The owner sees the OpenAI spend and the backend processes live, behind a key of their own.
 
 Asked for on 29 October 2026: "a live monitor of how much is spent on OpenAI, live, only for
 me: a more superior admin key with which I see it directly in the app". What these tests pin:
