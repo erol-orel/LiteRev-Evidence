@@ -186,6 +186,39 @@ def test_three_failed_batches_in_a_row_stop_the_fallback_and_say_so(corpus, monk
     assert scheduled and scheduled[-1][0] == SID
 
 
+def test_a_pass_whose_batches_all_timed_out_keeps_the_error_for_its_reason(corpus, monkeypatch):
+    """A timeout on a fallback batch sets no pause (core._pause_after_llm_error leaves it to
+    the ProviderWatch) and was only logged: the pass ended with no score, no error and no
+    pause, and the unranked search said "a failure the server could not identify" while the
+    log held the APITimeoutError. The report now keeps it (`last_error`, without its key),
+    and the reason names it."""
+    import llm_usage
+
+    class APITimeoutError(Exception):
+        """Named as the SDK names it: a transient failure (llm_usage._TRANSIENT_CLASSES)."""
+
+    secret = "sk-live-timeout-0123456789"
+    make, _ = corpus
+    conn = make(30)
+    calls: list = []
+    err = APITimeoutError(f"Request timed out (https://api.openai.com/v1/embeddings?api_key={secret})")
+    assert llm_usage.is_transient_llm_error(err)
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _fake_openai(calls, always_fail=True, error=err))
+    monkeypatch.setattr(R, "_FALLBACK_BATCH", 5)
+    monkeypatch.setitem(main.core._OPENAI_ROLE_PAUSE, "embedding", (0.0, None))
+    rep: dict = {}
+    assert R._run_semantic_rerank_inline(SID, "avian influenza", report=rep) == 0
+    assert len(calls) == R._FALLBACK_MAX_STALLED and rep["partial_reason"] == "failures"
+    assert main.core._openai_pause_reason("embedding") is None, "a timeout pauses nothing"
+    assert rep["error"] is None, "the pass was not stopped outright"
+    assert rep["last_error"].startswith("APITimeoutError: Request timed out")
+    assert secret not in rep["last_error"]
+    out = R.empty_scoring_reason(rep, 30, "en")
+    assert out["reason_code"] == "no_scores" and out["detail"] == rep["last_error"]
+    assert secret not in out["reason"]
+    assert _unscored(conn) == 30
+
+
 def test_the_cooldown_ends_the_pass_partial_and_rearms_after_it(corpus, monkeypatch):
     """It used to skip the fallback without a word, leaving those articles at 0."""
     make, scheduled = corpus

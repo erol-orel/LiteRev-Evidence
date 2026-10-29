@@ -316,7 +316,7 @@ export const en: Translations = {
     corpusBuildFailed: "Corpus build failed.",
     corpusUnranked: "Corpus built, but not ranked: the semantic scoring produced no score, because {cause}. The articles below are the ones your query matched, in no particular order of relevance, and the similarity threshold does not apply to them.",
     unrankedCause: {
-      nothingToEmbed: "no article of this corpus has an abstract to compare with the question: each one is screened on its title",
+      nothingToEmbed: "no article of this corpus has an abstract, and only an article with one enters the relevant subset on its similarity score: each one is screened on its title",
       noOpenaiKey: "no OpenAI key is configured on the server (OPENAI_API_KEY): run the search again once an administrator has set it",
       costCeiling: "the daily OpenAI budget is spent (${spent} of ${budget} today) and the cost ceiling refused the embeddings; calls resume at midnight, Geneva time: run the search again then",
       costCeilingNoFigures: "the daily OpenAI budget is spent and the cost ceiling refused the embeddings; calls resume at midnight, Geneva time: run the search again then",

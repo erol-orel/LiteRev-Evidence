@@ -110,7 +110,9 @@ In platform.openai.com:
   (`api/relevance.empty_scoring_reason`): `cost_ceiling`, with its figures and
   `resumes_at`; `openai_paused`, with the pause's kind (`pause_kind`: `quota`, `disabled`,
   `token_budget`, `refused`, `other`) and its raw reason; `no_openai_key`;
-  `nothing_to_embed`; or `no_scores`, with the pass's error. It used to say "OpenAI key
+  `nothing_to_embed` (no article has an abstract, never said of a pass that failed); or
+  `no_scores`, with the pass's error, or the last error of its batches (`last_error`: a
+  timeout or a 5xx sets no pause, and is still named). It used to say "OpenAI key
   unavailable?" whatever had happened. The search page says each kind of pause in its own
   language and keeps the raw English reason only as a technical detail, where it alone
   says which key, model or pause.
