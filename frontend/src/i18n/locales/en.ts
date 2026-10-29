@@ -48,6 +48,7 @@ export const en: Translations = {
       notBeforeReset: "not before the reset",
       alreadyReached: "already reached",
       nothingLastHour: "nothing spent in the last hour",
+      noChatLastHour: "no chat spend in the last hour",
       resetsAt: "Resets at",
       calls5: "Calls, last 5 minutes",
       byPurpose: "Today's cost by purpose",

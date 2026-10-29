@@ -373,6 +373,24 @@ describe("the admin monitor", () => {
     expect(screen.getByTestId("admin-refusal")).toHaveTextContent("The embeddings go through.");
   });
 
+  it("says there was no chat spend, never nothing spent, when the last hour was embeddings alone", async () => {
+    // $50 of embeddings in the last minutes and no chat call: the last 15 minutes and the last
+    // hour count every call ($50.00), the rate and the projection the chat models only ($0.00).
+    // The projection's hint must not say nothing was spent beside a last hour of $50.00.
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const payload = { ...BASE,
+      spend: { ...BASE.spend, cost_today_usd: 0, share_used: 0, embedding_cost_today_usd: 50,
+               cost_last_15m_usd: 50, cost_last_hour_usd: 50, hourly_rate_usd: 0, ceiling_reached_at: null } };
+    vi.stubGlobal("fetch", serve(payload));
+    withLang(<AdminMonitor />);
+    const reached = (await screen.findByText(en.admin.spend.reachedAt)).parentElement as HTMLElement;
+    expect(reached).toHaveTextContent(en.admin.spend.noChatLastHour);
+    expect(screen.queryByText(en.admin.spend.nothingLastHour)).toBeNull();
+    const lastHour = screen.getByText(en.admin.spend.lastHour).parentElement as HTMLElement;
+    expect(lastHour).toHaveTextContent("$50.00");
+  });
+
   it("shows a scoring sweep's last error muted, not as a pause, and names the epidemiological extraction", async () => {
     setAdminKey("a".repeat(64));
     window.location.hash = "#admin";

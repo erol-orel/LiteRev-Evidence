@@ -361,17 +361,23 @@ export function formatAge(seconds: number | null | undefined, lang: "fr" | "en" 
   return `${d} ${lang === "fr" ? "j" : "d"} ${h % 24} h`;
 }
 
-/** Why the "ceiling reached around" tile has no time: no ceiling, already reached, nothing
- *  spent in the last hour, or a rate that does not reach it before the reset. Null when the
- *  server gave a time. The key is under `admin.` */
-export type CeilingHint = "noCeiling" | "spend.alreadyReached" | "spend.nothingLastHour" | "spend.notBeforeReset";
+/** Why the "ceiling reached around" tile has no time: no ceiling, already reached, no chat spend
+ *  in the last hour (nothing at all, or the embeddings alone), or a rate that does not reach it
+ *  before the reset. Null when the server gave a time. The key is under `admin.` */
+export type CeilingHint = "noCeiling" | "spend.alreadyReached" | "spend.nothingLastHour"
+  | "spend.noChatLastHour" | "spend.notBeforeReset";
 
 export function ceilingHint(spend: Pick<MonitorSpend, "ceiling_reached_at" | "daily_cost_budget_usd"
-  | "cost_today_usd" | "hourly_rate_usd">): CeilingHint | null {
+  | "cost_today_usd" | "hourly_rate_usd" | "cost_last_hour_usd">): CeilingHint | null {
   if (spend.ceiling_reached_at) return null;
   if (!(spend.daily_cost_budget_usd > 0)) return "noCeiling";
   if (spend.cost_today_usd >= spend.daily_cost_budget_usd) return "spend.alreadyReached";
-  if (!(spend.hourly_rate_usd > 0)) return "spend.nothingLastHour";
+  // The rate is the chat models' last hour, the only spend the ceiling counts, while the tiles
+  // beside it count every call: an hour of embeddings alone leaves the rate at zero, and
+  // "nothing spent" would contradict the last hour's figure next to it.
+  if (!(spend.hourly_rate_usd > 0)) {
+    return spend.cost_last_hour_usd > 0 ? "spend.noChatLastHour" : "spend.nothingLastHour";
+  }
   return "spend.notBeforeReset";
 }
 

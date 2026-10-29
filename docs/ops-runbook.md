@@ -132,6 +132,20 @@ In platform.openai.com:
   curl -sS -H "x-api-key: $WRITE_API_KEY" 'localhost:8000/llm-usage?hours=24' \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["cost_today_usd"], d["embedding_cost_today_usd"], d["daily_cost_budget_usd"], d["budget_resets_at"])'
   ```
+- **What the embeddings can cost, with no ceiling.** Nothing automatic stops them any more:
+  only the brake (`OPENAI_PAUSED`, section 10a) or `OPENAI_ENABLED=0` does, and the day's
+  figure is limited only by the throughput of the embedding writers (the pipeline, the scoring
+  pass, the full-text download, the background worker). They embed what has no vector yet
+  (`embedding IS NULL`), so the spend follows what is ingested and downloaded. Measured in
+  production over the 24 hours to the morning of 29 October 2026: 74.4 million tokens of
+  `text-embedding-3-small` at 0.02 dollar per million, about 1.49 dollars (the full pipeline
+  29.2M, the scoring pass 21.9M, the full-text download 15.6M, the background worker 7.2M, the
+  pipeline's embed step 0.5M). An abstract is about 234 tokens (the scoring pass's 21.9M over
+  935 batches of up to 100), so embedding all the abstracts of the largest scenario (about
+  100,700 articles) again is about 24 million tokens, about 0.47 dollar; a full-text section
+  (4,000 characters, about 1,000 tokens) is about 0.00002 dollar. Watch
+  `embedding_cost_today_usd` (on `/llm-usage`, and beside the bar in the monitor), and pull
+  the brake if it runs away.
 - Belt-and-suspenders already in code: set `PICO_AUTOEXTRACT_ENABLED=0` in
   `/etc/literev-api.env` (+ restart) to hard-stop the background PICO worker instantly.
 - Faster, from the app: the owner's admin monitor (section 10a) shows the spend live and has

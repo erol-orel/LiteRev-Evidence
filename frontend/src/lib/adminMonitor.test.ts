@@ -142,17 +142,35 @@ describe("formatting", () => {
   });
 
   it("says why the ceiling has no projected time, from the figures", () => {
-    const base = { ceiling_reached_at: null, daily_cost_budget_usd: 10, cost_today_usd: 4, hourly_rate_usd: 0.5 };
+    const base = { ceiling_reached_at: null, daily_cost_budget_usd: 10, cost_today_usd: 4, hourly_rate_usd: 0.5,
+                   cost_last_hour_usd: 0.5 };
     expect(ceilingHint({ ...base, ceiling_reached_at: "2026-10-29T15:00:00+00:00" })).toBeNull();
     expect(ceilingHint({ ...base, daily_cost_budget_usd: 0 })).toBe("noCeiling");
     expect(ceilingHint({ ...base, cost_today_usd: 10.02 })).toBe("spend.alreadyReached");
     expect(ceilingHint({ ...base, cost_today_usd: 10 })).toBe("spend.alreadyReached");
-    expect(ceilingHint({ ...base, hourly_rate_usd: 0 })).toBe("spend.nothingLastHour");
+    expect(ceilingHint({ ...base, hourly_rate_usd: 0, cost_last_hour_usd: 0 })).toBe("spend.nothingLastHour");
     expect(ceilingHint(base)).toBe("spend.notBeforeReset");
-    // Each hint is a string of the locale, under admin.
-    for (const key of ["noCeiling", "spend.alreadyReached", "spend.nothingLastHour", "spend.notBeforeReset"]) {
+    // Each hint is a string of the locale, under admin, in both languages.
+    for (const key of ["noCeiling", "spend.alreadyReached", "spend.nothingLastHour", "spend.noChatLastHour",
+                       "spend.notBeforeReset"]) {
       expect(t(`admin.${key}`)).not.toBe(`admin.${key}`);
     }
+    expect(fr.admin.spend.noChatLastHour).toMatch(/chat/);
+  });
+
+  it("never says nothing was spent in the last hour when the embeddings alone were", () => {
+    // The rate is the chat models' (the ceiling counts them only), while the last hour's tile
+    // beside it counts every call: $50 of embeddings and no chat call leave the rate at zero,
+    // and the hint says there was no CHAT spend, true next to a last hour of $50.00.
+    const embeddingsOnly = { ceiling_reached_at: null, daily_cost_budget_usd: 10, cost_today_usd: 0,
+                             hourly_rate_usd: 0, cost_last_hour_usd: 50 };
+    expect(ceilingHint(embeddingsOnly)).toBe("spend.noChatLastHour");
+    expect(en.admin.spend.noChatLastHour).toBe("no chat spend in the last hour");
+    expect(en.admin.spend.noChatLastHour).not.toBe(en.admin.spend.nothingLastHour);
+    // The other reasons come first, as before.
+    expect(ceilingHint({ ...embeddingsOnly, daily_cost_budget_usd: 0 })).toBe("noCeiling");
+    expect(ceilingHint({ ...embeddingsOnly, cost_today_usd: 10 })).toBe("spend.alreadyReached");
+    expect(ceilingHint({ ...embeddingsOnly, hourly_rate_usd: 0.2 })).toBe("spend.notBeforeReset");
   });
 
   it("reads a typed number as the server will take it", () => {
