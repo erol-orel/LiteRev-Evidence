@@ -36,6 +36,14 @@ And its second review:
 - A date written after its move is a date a restart can lose: the search dated its move
   tens of seconds after the freeze, the scoring pass after its last batch. Each bulk
   write now dates its own move in its own transaction.
+
+And its third review:
+
+- The freeze dated moves it did not make: it compared the relevant subset with a digest
+  the search took at its start, minutes earlier, so a hand inclusion dated during the
+  federation was dated again at the freeze, and actions paid for in between read STALE.
+  Each bulk write now reads the gate on the rows it writes (`gate_rows_written`, the
+  dedup's own links), and the net dates only a date one of them could not write.
 """
 from __future__ import annotations
 
@@ -384,36 +392,94 @@ def test_an_arrival_dates_the_corpus_only_when_it_enters_the_relevant_subset(arr
         assert _moved_at(arrivals) is None
 
 
-def test_the_search_dates_the_corpus_only_when_its_relevant_subset_moved(arrivals):
-    """The populate's own comparison (`_date_a_moved_corpus`): the relevant subset before
-    the search against the one after, not the raw link set."""
-    from api import pipeline as P
-    with main.engine.connect() as c:
-        before = main.relevant_subset_digest(c, ARR_SID)
-    assert before[0] == 2
-    dated = [before]
-    with arrivals.cursor() as cur:                     # a link that arrives unscored
-        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
-                    " VALUES (%s, %s, NULL)", (ARR_SID, NEW_ID))
-    assert P._date_a_moved_corpus(ARR_SID, dated) is False
+def _set_threshold(conn, thr: float) -> None:
+    with conn.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET similarity_threshold = %s,"
+                    " similarity_threshold_set_at = NOW(), corpus_moved_at = NULL"
+                    " WHERE scenario_id = %s", (thr, ARR_SID))
+
+
+def test_the_freeze_dates_the_corpus_only_when_its_own_rows_cross_the_gate(arrivals):
+    """The search's freeze (`_set_scenario_corpus`) reads the gate on the links it lays
+    down and removes (`gate_rows_written`), not on the raw link set."""
+    undated = [False]
+    # The search matches the new paper too: its link arrives unscored, outside the gate.
+    main._set_scenario_corpus(ARR_SID, [99711, 99712, NEW_ID], undated=undated)
     assert _moved_at(arrivals) is None, "a link outside the gate dated the corpus"
-    with arrivals.cursor() as cur:                     # a relevant link the search dropped
-        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s AND document_id = 99712",
-                    (ARR_SID,))
-    assert P._date_a_moved_corpus(ARR_SID, dated) is True
-    assert _moved_at(arrivals) is not None
-    assert P._date_a_moved_corpus(ARR_SID, dated) is False, "the same move is dated once"
-    # Swapping one relevant article for another keeps the count: the digest still moves.
-    with main.engine.connect() as c:
-        swapped = main.relevant_subset_digest(c, ARR_SID)
+    # It no longer matches 99712, a relevant paper: its link leaves the gate.
+    main._set_scenario_corpus(ARR_SID, [99711, NEW_ID], undated=undated)
+    first = _moved_at(arrivals)
+    assert first is not None
+    # The same corpus again moves nothing, and dates nothing more.
+    main._set_scenario_corpus(ARR_SID, [99711, NEW_ID], undated=undated)
+    assert _moved_at(arrivals) == first and undated == [False]
+    # Under a zero threshold an unscored link with an abstract is inside the gate: the
+    # link the freeze lays down again enters it, and the freeze dates that.
+    _set_threshold(arrivals, 0.0)
+    main._set_scenario_corpus(ARR_SID, [99711, 99712, NEW_ID], undated=undated)
+    assert _moved_at(arrivals) is not None, "a link laid inside the gate left the corpus undated"
+
+
+def test_a_move_another_writer_dated_during_the_search_is_not_dated_again(arrivals):
+    """The review's case. 09:55, a search starts. 10:00, a reviewer includes a paper below
+    the threshold: it enters the relevant subset, and the corpus is dated 10:00. 10:05,
+    the clustering is rebuilt and reads READY. 10:15, the search freezes: it brings one
+    unscored link, outside the gate. The freeze compared the subset with a digest the
+    search took at 09:55, saw the inclusion, and dated it again as its own, so the paid
+    artefact rebuilt at 10:05 read STALE. Each write now reads its own rows."""
+    from api import double_blind as DB
+    from api.outputs import READY, scenario_outputs
     with arrivals.cursor() as cur:
-        cur.execute("UPDATE article_scenarios SET similarity_score = 0.95 WHERE scenario_id = %s"
-                    " AND document_id = %s", (ARR_SID, NEW_ID))
-        cur.execute("UPDATE article_scenarios SET similarity_score = 0.05 WHERE scenario_id = %s"
-                    " AND document_id = 99711", (ARR_SID,))
-    with main.engine.connect() as c:
-        after = main.relevant_subset_digest(c, ARR_SID)
-    assert after[0] == swapped[0] == 1 and after != swapped
+        for col in ("doi", "title_norm", "external_id"):     # what the dedup reads
+            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} TEXT")
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
+                    " VALUES (%s, %s, 0.1)", (ARR_SID, NEW_ID))
+        cur.execute("DELETE FROM literature_document WHERE id = 99714")
+        cur.execute("INSERT INTO literature_document (id, title, abstract, source, is_duplicate,"
+                    " project_context) VALUES (99714, 'Late arrival', 'A paper the search brings"
+                    " back at its freeze, never scored yet.', 'pubmed', FALSE, 'literev')")
+    try:
+        undated = [False]                                    # 09:55: the search starts
+        with main.engine.begin() as c:                       # 10:00: a hand inclusion
+            DB._write_ars_screening(c, ARR_SID, NEW_ID, "included", "on topic after all")
+        dated_by_the_reviewer = _moved_at(arrivals)
+        assert dated_by_the_reviewer is not None, "the inclusion crossed the gate"
+        with arrivals.cursor() as cur:                       # 10:05: rebuilt, READY
+            cur.execute("UPDATE scenario_settings SET clustering_generated_at = NOW()"
+                        " WHERE scenario_id = %s", (ARR_SID,))
+        assert _by_key(scenario_outputs(ARR_SID, lang="en"))["clustering"]["state"] == READY
+        # 10:15: the freeze, the dedup and the net of the search.
+        main._set_scenario_corpus(ARR_SID, [99711, 99712, NEW_ID, 99714], undated=undated)
+        main._dedup_scenario_links(ARR_SID, undated=undated)
+        assert main.date_left_undated(ARR_SID, undated) is False
+        assert _moved_at(arrivals) == dated_by_the_reviewer, "the freeze dated a move it did not make"
+        row = _by_key(scenario_outputs(ARR_SID, lang="en"))["clustering"]
+        assert row["state"] == READY, row
+    finally:
+        with arrivals.cursor() as cur:
+            cur.execute("DELETE FROM article_scenarios WHERE document_id = 99714")
+            cur.execute("DELETE FROM literature_document WHERE id = 99714")
+
+
+def test_a_date_the_freeze_could_not_write_is_written_by_the_net_and_only_it(arrivals, monkeypatch):
+    """The freeze's date is written under a savepoint: when it fails, the freeze still
+    commits and the search's witness says so, and the net writes that date, once."""
+    from api import scenario_store as S
+    real = S.mark_corpus_moved
+
+    def _locked(conn, sid):
+        raise RuntimeError("scenario_settings locked")
+    monkeypatch.setattr(S, "mark_corpus_moved", _locked)
+    undated = [False]
+    main._set_scenario_corpus(ARR_SID, [99711], undated=undated)       # 99712, relevant, leaves
+    assert undated == [True] and _moved_at(arrivals) is None
+    with arrivals.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = %s", (ARR_SID,))
+        assert cur.fetchone()[0] == 1, "a failed date undid the freeze"
+    monkeypatch.setattr(S, "mark_corpus_moved", real)
+    assert main.date_left_undated(ARR_SID, undated) is True
+    assert _moved_at(arrivals) is not None and undated == [False]
+    assert main.date_left_undated(ARR_SID, undated) is False, "the same move is dated once"
 
 
 def test_the_freeze_dates_its_own_move_so_a_restart_cannot_lose_it(arrivals):
@@ -422,40 +488,43 @@ def test_the_freeze_dates_its_own_move_so_a_restart_cannot_lose_it(arrivals):
     API in between kept the freeze and lost the date: the relaunched search reads its
     "before" on the corpus the first run froze, rebuilds the same one, and sees nothing
     move. The freeze now dates in its own transaction, so the two commit together."""
-    with main.engine.connect() as c:
-        before = main.relevant_subset_digest(c, ARR_SID)
-    dated = [before]
+    undated = [False]
     # The search no longer matches 99712, a relevant paper: the freeze drops its link.
-    main._set_scenario_corpus(ARR_SID, [99711], dated=dated)
+    main._set_scenario_corpus(ARR_SID, [99711], undated=undated)
     # The process dies here: no dedup, no PRISMA figures, no net, no scoring.
     assert _moved_at(arrivals) is not None, "the freeze committed without its date"
-    with main.engine.connect() as c:
-        frozen = main.relevant_subset_digest(c, ARR_SID)
-    assert frozen[0] == 1 and dated == [frozen]
-    # The relaunch reads its "before" on the frozen corpus and freezes the same one:
-    # nothing more to date.
+    assert undated == [False], "nothing is left for the net"
+    # The relaunch freezes the same corpus: nothing more to date.
     with arrivals.cursor() as cur:
         cur.execute("UPDATE scenario_settings SET corpus_moved_at = NULL WHERE scenario_id = %s",
                     (ARR_SID,))
-    main._set_scenario_corpus(ARR_SID, [99711], dated=[frozen])
+    main._set_scenario_corpus(ARR_SID, [99711], undated=[False])
     assert _moved_at(arrivals) is None
 
 
 def test_the_dedup_dates_the_relevant_link_it_merges_away(arrivals):
     """Two copies of one work, both relevant: the dedup keeps the smaller id and deletes
     the other link, so a relevant article left the subset. Dated in the dedup's own
-    transaction, like the freeze."""
+    transaction, like the freeze. A copy merged away from outside the gate dates nothing."""
     with arrivals.cursor() as cur:
         for col in ("doi", "title_norm", "external_id"):     # what the dedup reads
             cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} TEXT")
+        for col, typ in (("reviewer_1_reason", "TEXT"), ("reviewer_2_reason", "TEXT"),
+                         ("cluster_id", "INTEGER"), ("cluster_label", "TEXT")):   # what it merges
+            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
+                    " VALUES (%s, %s, 0.1)", (ARR_SID, NEW_ID))
         cur.execute("UPDATE literature_document SET doi = '10.5555/wp13.same.work'"
-                    " WHERE id IN (99711, 99712)")
-    with main.engine.connect() as c:
-        before = main.relevant_subset_digest(c, ARR_SID)
-    dated = [before]
-    assert main._dedup_scenario_links(ARR_SID, dated=dated) == 1
-    assert _moved_at(arrivals) is not None
-    assert dated[0][0] == 1
+                    " WHERE id IN (99712, %s)", (NEW_ID,))
+    undated = [False]
+    # 99712 (relevant) survives its copy 99713 (below the threshold): nothing crossed.
+    assert main._dedup_scenario_links(ARR_SID, undated=undated) == 1
+    assert _moved_at(arrivals) is None, "a copy merged away from outside the gate dated the corpus"
+    with arrivals.cursor() as cur:
+        cur.execute("UPDATE literature_document SET doi = '10.5555/wp13.same.work' WHERE id = 99711")
+    # 99711 survives 99712, both relevant: one relevant article left the subset.
+    assert main._dedup_scenario_links(ARR_SID, undated=undated) == 1
+    assert _moved_at(arrivals) is not None and undated == [False]
 
 
 def test_a_scoring_pass_cut_short_has_already_dated_what_crossed(arrivals, monkeypatch):
@@ -524,8 +593,9 @@ def test_a_rescore_inside_the_gate_refreshes_the_graph_and_dates_nothing(arrival
 
 def test_every_writer_of_the_move_date_applies_the_one_rule():
     """No path dates the corpus on its own idea of "something changed": each one asks the
-    gate (`in_gate_sql`, `relevant_ids_among`, `relevant_subset_digest`), the threshold
-    setting aside, which dates itself."""
+    gate on the rows it writes (`in_gate_sql`, `relevant_ids_among`, `gate_rows_written`),
+    the threshold setting aside, which dates itself. None compares the whole subset with a
+    digest taken before it: that dated what other writers moved in between."""
     import living_review_scheduler as L
 
     from api import additions, double_blind, pipeline as P, relevance as R, search, sources, subsets
@@ -538,15 +608,24 @@ def test_every_writer_of_the_move_date_applies_the_one_rule():
     scoring = inspect.getsource(R._run_semantic_rerank_inline)
     assert scoring.count('rep["crossed_gate"] +=') == 3      # fast path, cleared, fallback
     assert scoring.count("_mark_scored(_c, scenario_id,") == 3, "each write marks in its transaction"
-    assert "relevant_subset_digest" in inspect.getsource(R.rebuild_corpus)
-    assert inspect.getsource(R.rebuild_corpus).count("dated=_dated") == 2
-    assert "date_if_moved" in inspect.getsource(P._date_a_moved_corpus)
-    assert "date_if_moved(_c, scenario_id, dated)" in inspect.getsource(search._set_scenario_corpus)
-    assert "date_if_moved(_c, scenario_id, dated)" in inspect.getsource(search._dedup_scenario_links)
+    rebuild = inspect.getsource(R.rebuild_corpus)
+    assert rebuild.count("undated=_undated") == 2 and "date_left_undated(scenario_id, _undated)" in rebuild
+    freeze = inspect.getsource(search._set_scenario_corpus)
+    assert freeze.count("gate_rows_written(") == 2, "the freeze reads the gate on its DELETE and its INSERT"
+    assert "date_own_move(_c, scenario_id," in freeze
+    dedup = inspect.getsource(search._dedup_scenario_links)
+    assert dedup.count("relevant_ids_among(") == 2 and "FOR UPDATE" in dedup
+    assert "date_own_move(_c, scenario_id," in dedup
     populate = inspect.getsource(P._run_user_scenario_populate)
-    assert "_date_a_moved_corpus(scenario_id, _relevant_dated)" in populate
-    assert populate.count("dated=_relevant_dated") == 2
+    assert populate.count("date_left_undated(scenario_id, _move_undated)") == 2   # the net, the fatal path
+    assert populate.count("undated=_move_undated") == 2                           # the freeze, the dedup
+    # The links laid down during the federation (the local match, the native sources).
+    assert populate.count("gate_rows_written(") == 2
+    assert populate.count("date_own_move(") == 2
     assert "!= set(_previous_links)" not in populate, "the raw link set is not the relevant subset"
+    for src in (populate, rebuild):
+        assert "relevant_subset_digest" not in src and "date_if_moved" not in src, (
+            "a digest taken before the write dates what other writers moved in between")
     assert "in_gate_sql" in inspect.getsource(double_blind._write_ars_screening)
     assert "in_gate_sql" in inspect.getsource(sources.ingest_live_records)
     assert "in_gate_sql" in inspect.getsource(additions._add_one_record)

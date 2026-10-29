@@ -24,9 +24,9 @@ from .documents import (
     sanitize_db_text,
 )
 from .scenario_store import (ScenarioDeleted, _get_scenario_threshold, _get_user_scenario_or_404,
-                             clean_after_deleted_scenario, date_if_moved, has_abstract_sql,
-                             has_fulltext_chunk_sql, pipeline_enrich_scope, relevant_subset_digest,
-                             scenario_deleted, scenario_row_exists,
+                             clean_after_deleted_scenario, date_left_undated, date_own_move,
+                             gate_rows_written, has_abstract_sql, has_fulltext_chunk_sql,
+                             pipeline_enrich_scope, scenario_deleted, scenario_row_exists,
                              scenario_scope_sql, scenario_threshold_info)
 from .search import (
     DOAJ_MAX_QUERY_CHARS,
@@ -1813,9 +1813,27 @@ def _run_user_scenario_populate(
     # dernier lot écrit. Lus et écrits sous `_corpus_lock`, comme le gel qui les suit.
     _pending_links: list[int] = []
     _links_flushed_at = [_time.time()]
+    # UNE RECHERCHE QUI DÉPLACE LE SOUS-ENSEMBLE PERTINENT LE DATE, comme les autres chemins
+    # qui le déplacent. Elle ne le faisait pas, et c'est le plus gros mouvement de tous :
+    # mesuré sur la revue exposition COVID, la reprise a porté le corpus de 86 716 à 112 182
+    # liens sans que `corpus_moved_at` bouge. Chacune de ses écritures de liens (ceux de la
+    # base locale et des sources booléennes-natives posés en route, le gel, la dédup) date
+    # SON mouvement dans sa transaction (`date_own_move`), lu sur ses propres lignes : un
+    # article qui entre dans la porte ou en sort. Un lien posé sans score reste dehors sous
+    # un seuil non nul et ne date rien ; comparer l'ensemble BRUT des liens rendait
+    # « périmés » tous les résultats payés à chaque recherche (audit A3-18), et ceux qui
+    # entrent par leur score, le passage de scoring les date. Elle comparait ensuite le
+    # sous-ensemble à une empreinte relevée à son départ, si bien que son gel, des minutes
+    # plus tard, datait aussi ce qu'une inclusion à la main ou un score avait déplacé, et
+    # déjà daté, pendant la fédération : les actions payées entre les deux lisaient
+    # « périmées » (revue de WP-13). Ce témoin passe à [True] quand une de ses dates n'a pas
+    # pu s'écrire, et le filet (`date_left_undated`) la rattrape.
+    _move_undated: list[bool] = [False]
 
     def _flush_links_unlocked() -> None:
-        """Écrit les liens en attente, en UNE instruction. Appelé sous `_corpus_lock`."""
+        """Écrit les liens en attente, en UNE instruction. Appelé sous `_corpus_lock`.
+        Sans score, un lien n'entre dans la porte que sous un seuil nul : il date alors son
+        mouvement (`gate_rows_written`)."""
         if not _pending_links:
             return
         _ids = sorted(set(_pending_links))
@@ -1823,13 +1841,15 @@ def _run_user_scenario_populate(
         _links_flushed_at[0] = _time.time()
         try:
             with engine.begin() as _lc:
-                _lc.execute(text(
+                _in = gate_rows_written(
+                    _lc,
                     "INSERT INTO article_scenarios (document_id, scenario_id, similarity_score) "
-                    "SELECT d.id, :s, NULL FROM literature_document d "
+                    "SELECT d.id, :sid, NULL FROM literature_document d "
                     "WHERE d.id = ANY(CAST(:ids AS bigint[]))"
                     + (f" AND NOT {preprint_sql('d')}" if _no_preprints else "")
-                    + " ON CONFLICT (document_id, scenario_id) DO NOTHING"),
-                    {"ids": _ids, "s": scenario_id})
+                    + " ON CONFLICT (document_id, scenario_id) DO NOTHING",
+                    {"ids": _ids, "sid": scenario_id})
+                date_own_move(_lc, scenario_id, _in != 0, _move_undated)
         except Exception as _le:                             # noqa: BLE001 - best-effort
             logger.debug(f"Populate {scenario_id}: {len(_ids)} liens source-union non écrits ({_le})")
 
@@ -1944,18 +1964,6 @@ def _run_user_scenario_populate(
                 {"sid": scenario_id}).scalars().all()]
     except Exception as _e_prev:
         logger.warning(f"Populate {scenario_id}: corpus précédent non relevé ({_e_prev})")
-    # Et le sous-ensemble PERTINENT d'avant, à son empreinte : c'est lui, et non l'ensemble
-    # brut des liens, que la recherche compare pour dater le corpus. Illisible, il reste
-    # None, et la recherche date. `_relevant_dated` porte la dernière empreinte datée : le
-    # gel et la dédup datent leur mouvement DANS leur transaction et la mettent à jour, et
-    # `_date_a_moved_corpus` rattrape ensuite ce qu'ils n'ont pas pu dater.
-    _previous_relevant: tuple[int, str] | None = None
-    try:
-        with engine.connect() as _plc:
-            _previous_relevant = relevant_subset_digest(_plc, scenario_id)
-    except Exception as _e_prev:
-        logger.warning(f"Populate {scenario_id}: sous-ensemble pertinent précédent non relevé ({_e_prev})")
-    _relevant_dated: list = [_previous_relevant]
 
     # ── Étape 0 : Linking depuis la base locale (séquentiel, rapide) ─────────
     # Le CORPUS est défini par une correspondance LEXICALE (requête booléenne),
@@ -2336,12 +2344,14 @@ def _run_user_scenario_populate(
                 # (_set_scenario_corpus).
                 # Insertion en masse (un seul aller-retour), tableau côté serveur : le
                 # corpus local doit être lié quasi instantanément, sans une requête ni
-                # un paramètre par document.
-                _lc2.execute(text("""
+                # un paramètre par document. Sans score, un lien n'entre dans la porte que
+                # sous un seuil nul : il date alors son mouvement, ici, et non au gel.
+                _in = gate_rows_written(_lc2, """
                     INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
                     SELECT unnest(CAST(:ids AS bigint[])), :sid, NULL
                     ON CONFLICT (document_id, scenario_id) DO NOTHING
-                """), {"ids": list(_local_ids), "sid": scenario_id})
+                """, {"ids": list(_local_ids), "sid": scenario_id})
+                date_own_move(_lc2, scenario_id, _in != 0, _move_undated)
                 local_linked = len(_local_ids)
             _inc("db_cache", local_linked)
             # La base locale est une source interrogée comme les autres : ses
@@ -3621,7 +3631,7 @@ def _run_user_scenario_populate(
                         {"sid": scenario_id}).scalars().all()]
             _keep = _ids_within_criteria(_before, filters)
         _n_corpus = _set_scenario_corpus(scenario_id, _matched, allow_empty=_allow_empty, keep=_keep,
-                                         dated=_relevant_dated)
+                                         undated=_move_undated)
         # « assemblé, AVANT nettoyage » : les lignes doublons sont retirées juste après -
         # le corpus retenu (article_count, « passés au screening » du PRISMA) est
         # journalisé plus bas avec les chiffres PRISMA. Étiqueté « final » auparavant, ce
@@ -3654,7 +3664,7 @@ def _run_user_scenario_populate(
         # Fige le compte de façon déterministe (cf. _dedup_scenario_links). Une copie
         # sans résumé gardée au détriment d'une copie complète du même article reçoit le
         # résumé de l'autre : la dédup le recopie sur le survivant.
-        _n_dup_rows = _dedup_scenario_links(scenario_id, dated=_relevant_dated)
+        _n_dup_rows = _dedup_scenario_links(scenario_id, undated=_move_undated)
 
         # ── Mettre à jour article_count (avant rerank) ──────────────────────
         # NB : on ne marque PAS encore populate_status='done' ici - le scoring
@@ -3809,11 +3819,12 @@ def _run_user_scenario_populate(
             logger.warning(f"Populate {scenario_id}: chiffres PRISMA non stockés: {_e_pi}")
 
         # ── Une recherche qui déplace le sous-ensemble pertinent le date ─────
-        # Le gel et la dédup l'ont daté dans leur transaction ; ici le filet, avant le
-        # scoring, qui date lui-même ce qu'il fait entrer (cf. `_date_a_moved_corpus`). Pas
-        # pour un scénario supprimé : la date recréerait sa ligne de réglages.
-        if not _scenario_gone():
-            _date_a_moved_corpus(scenario_id, _relevant_dated)
+        # Ses écritures l'ont daté dans leur transaction ; ici le filet, avant le scoring,
+        # qui date lui-même ce qu'il fait entrer : la date qu'une d'elles n'a pas pu écrire
+        # (cf. `_move_undated`), et rien d'autre. Pas pour un scénario supprimé : la date
+        # recréerait sa ligne de réglages.
+        if _move_undated[0] and not _scenario_gone():
+            date_left_undated(scenario_id, _move_undated)
 
         # ── Scores sémantiques (cosinus) - SANS suppression ─────────────────
         # Soft filter : le seuil filtre l'affichage et l'aval, JAMAIS par
@@ -3984,10 +3995,11 @@ def _run_user_scenario_populate(
 
     except Exception as e:
         logger.error(f"Populate user_scenario {scenario_id} fatal: {e}", exc_info=True)
-        # Le gel a pu déplacer le sous-ensemble pertinent avant l'erreur sans le dater :
-        # il l'est, sauf pour un scénario supprimé (la date recréerait sa ligne de réglages).
-        if not _scenario_gone():
-            _date_a_moved_corpus(scenario_id, _relevant_dated)
+        # Le gel a pu déplacer le sous-ensemble pertinent avant l'erreur sans pouvoir le
+        # dater : il l'est, sauf pour un scénario supprimé (la date recréerait sa ligne de
+        # réglages).
+        if _move_undated[0] and not _scenario_gone():
+            date_left_undated(scenario_id, _move_undated)
         if _pipeline_callback is None:
             _user_scenario_populate_jobs[scenario_id] = {
                 **(_user_scenario_populate_jobs.get(scenario_id) or {}),   # complétée, pas remplacée
@@ -4004,37 +4016,6 @@ def _run_user_scenario_populate(
         except Exception as _e2:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"populate_status=error {scenario_id}: {_e2}")
         return 0
-
-
-def _date_a_moved_corpus(scenario_id: str, dated: list) -> bool:
-    """UNE RECHERCHE QUI DÉPLACE LE SOUS-ENSEMBLE PERTINENT LE DATE, comme les autres
-    chemins qui le déplacent. Elle ne le faisait pas, et c'est le plus gros mouvement de
-    tous : mesuré sur la revue exposition COVID, la reprise a porté le corpus de 86 716 à
-    112 182 liens sans que `corpus_moved_at` bouge.
-
-    `dated` porte l'empreinte du sous-ensemble pertinent (`relevant_subset_digest`) la
-    dernière fois qu'il a été daté : relevée avant la recherche, puis mise à jour par le
-    gel et la dédup, qui datent leur propre mouvement dans leur transaction. Elle est
-    comparée à celle d'après : le sous-ensemble tel qu'il est, relu
-    (`_set_scenario_corpus` décide, et garde les liens qu'un relecteur a jugés), et à son
-    empreinte, non à son nombre, parce qu'une recherche peut échanger un article contre
-    un autre. La comparaison portait sur l'ensemble BRUT des liens : deux cents liens
-    arrivés sans score, donc hors de la porte, rendaient « périmés » tous les résultats
-    payés, et le panneau proposait de les repayer (audit A3-18). Ceux qui entrent par leur
-    score, le passage de scoring les date. Un rejeu qui ne change rien ne date rien, et
-    n'efface pas les caches gratuits pour rien ; une empreinte d'avant illisible (None)
-    date, faute de pouvoir dire que rien n'a bougé.
-
-    Le FILET, appelé à la fin de l'assemblage et sur le chemin fatal : il rattrape ce que
-    le gel ou la dédup n'ont pas pu dater (une erreur, un gel sauté). Il était la seule
-    datation de la recherche, des dizaines de secondes après le gel : un redémarrage entre
-    les deux perdait la date (revue de WP-13). Jamais bloquant."""
-    try:
-        with engine.begin() as _mc:
-            return date_if_moved(_mc, scenario_id, dated)
-    except Exception as _e_moved:                            # noqa: BLE001 - jamais bloquant
-        logger.warning(f"Populate {scenario_id}: corpus non daté ({_e_moved})")
-        return False
 
 
 def _populate_heartbeat(scenario_id: str, pipeline_callback, progress: dict | None = None) -> None:

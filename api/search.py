@@ -18,8 +18,9 @@ import lexical_search as _lex
 
 from .core import _norm_lang, app, engine, key_is_valid, logger, require_api_key
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors
-from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_if_moved,
-                             has_abstract_sql, reviewer_decision_sql)
+from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move,
+                             gate_rows_written, has_abstract_sql, relevant_ids_among,
+                             reviewer_decision_sql)
 from llm_usage import model_for as _model
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1268,7 +1269,7 @@ def _multi_query_corpus_ids(sub_queries: list[dict], combinator: str, filters: d
 
 
 def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
-                         keep: list | None = None, dated: list | None = None) -> int:
+                         keep: list | None = None, undated: list | None = None) -> int:
     """Fixe le corpus d'un scénario à `ids` (appartenance booléenne) : insère les liens
     manquants et supprime ceux qui n'en font plus partie, SAUF trois sortes de liens.
 
@@ -1294,10 +1295,14 @@ def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
     légitimement vide (deux facettes sans document commun), où le corpus DOIT être
     vidé, les deux sortes de liens ci-dessus exceptées.
 
-    `dated` : [l'empreinte du sous-ensemble pertinent la dernière fois qu'il a été daté].
-    Le mouvement que ce gel fait au sous-ensemble est daté DANS sa transaction
-    (`date_if_moved`) : daté après elle, il se perdait quand un redémarrage tombait entre
-    les deux (revue de WP-13)."""
+    Le mouvement que ce gel fait au sous-ensemble pertinent est daté DANS sa transaction
+    (`date_own_move`), et c'est le SIEN : les liens qu'il retire de la porte et ceux qu'il
+    y pose, lus sur ses propres lignes (`gate_rows_written`). Daté après elle, il se
+    perdait quand un redémarrage tombait entre les deux ; comparé à l'empreinte que la
+    recherche relevait à son départ, il datait aussi, des minutes plus tard, ce qu'une
+    décision ou un score avait déplacé et déjà daté pendant la fédération (revue de
+    WP-13). `undated` : le témoin d'une recherche ([False]), passé à [True] quand la date
+    n'a pas pu s'écrire, pour son filet (`date_left_undated`)."""
     if not ids and not allow_empty:
         return 0
     with engine.begin() as _c:
@@ -1307,24 +1312,26 @@ def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
         # de ~65 000 articles, l'exception était avalée par l'appelant, et la recherche
         # s'annonçait terminée sur un corpus dont les liens obsolètes étaient restés.
         # Même forme que l'INSERT juste en dessous, qui utilisait déjà un tableau.
-        _c.execute(text(f"""
+        _out = gate_rows_written(_c, f"""
             DELETE FROM article_scenarios a
             WHERE a.scenario_id = :sid
               AND NOT (a.document_id = ANY(CAST(:ids AS bigint[])))
               AND NOT (a.document_id = ANY(CAST(:keep AS bigint[])))
               AND NOT {reviewer_decision_sql('a')}
               AND NOT {_added_by_hand_predicate('a')}
-        """), {"sid": scenario_id, "ids": list(ids), "keep": [int(k) for k in (keep or [])]})
+        """, {"sid": scenario_id, "ids": list(ids), "keep": [int(k) for k in (keep or [])]})
+        _in = 0
         if ids:
             # Insertion en masse (un seul aller-retour) plutôt qu'une requête par
             # document : la (ré)construction du corpus local doit être quasi immédiate.
-            _c.execute(text("""
+            # Sans score, un lien posé n'entre dans la porte que sous un seuil nul.
+            _in = gate_rows_written(_c, """
                 INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
-                SELECT unnest(CAST(:ids AS bigint[])), :s, NULL
+                SELECT unnest(CAST(:ids AS bigint[])), :sid, NULL
                 ON CONFLICT (document_id, scenario_id) DO NOTHING
-            """), {"ids": list(ids), "s": scenario_id})
-        if dated is not None:
-            date_if_moved(_c, scenario_id, dated)
+            """, {"ids": list(ids), "sid": scenario_id})
+        # None : la porte n'a pas pu être lue, et l'on date faute de savoir.
+        date_own_move(_c, scenario_id, _out != 0 or _in != 0, undated)
     return len(ids)
 
 
@@ -1409,7 +1416,7 @@ def _kept_link_counts(scenario_id: str, matched) -> dict[str, int]:
             "previous": int(row.get("previous") or 0)}
 
 
-def _dedup_scenario_links(scenario_id: str, dated: list | None = None) -> int:
+def _dedup_scenario_links(scenario_id: str, undated: list | None = None) -> int:
     """Supprime les liens `article_scenarios` DOUBLONS d'un scénario : un seul lien
     par article distinct, pour que le « corpus » affiché soit stable entre écrans et
     dans le temps.
@@ -1454,9 +1461,12 @@ def _dedup_scenario_links(scenario_id: str, dated: list | None = None) -> int:
     résumé et qu'un de ses doublons en a un, le résumé est recopié sur le survivant (on
     comble un champ vide, on ne remplace rien), et son chunk titre+résumé reconstruit.
 
-    Une fusion peut déplacer le sous-ensemble pertinent (un lien pertinent supprimé, un
-    résumé recopié qui fait entrer le survivant) : avec `dated`, le mouvement est daté
-    dans la transaction de la dédup, comme celui du gel (`_set_scenario_corpus`)."""
+    Une fusion peut déplacer le sous-ensemble pertinent (un lien pertinent supprimé, une
+    décision ou un résumé recopiés sur le survivant) : le mouvement est daté dans la
+    transaction de la dédup, comme celui du gel (`_set_scenario_corpus`), et c'est le
+    sien : le côté de la porte des seuls liens qu'elle écrit, doublons et survivants,
+    verrouillés puis lus avant et après ses écritures. `undated` : le témoin d'une
+    recherche, comme pour le gel."""
     from .sources import _refresh_title_abstract_chunks  # lazy: sources is loaded after this module
     _MERGED = ("similarity_score", "rerank_score", "screening_status", "screening_reason",
                "screening_notes", "screened_at", "reviewer_1_status", "reviewer_1_reason",
@@ -1483,7 +1493,19 @@ def _dedup_scenario_links(scenario_id: str, dated: list | None = None) -> int:
             return 0
         _p = {"sid": scenario_id, "pairs": json.dumps(
             [{"document_id": d, "keep_id": k} for d, k in sorted(_survivor.items())])}
+        # Les liens que la dédup écrit : les doublons, qu'elle retire, et leurs survivants,
+        # qu'elle comble.
+        _touched = sorted(set(_survivor) | set(_survivor.values()))
         with engine.begin() as _c:
+            # Verrouillés dans l'ordre, puis leur côté de la porte relu avant et après les
+            # écritures : une décision écrite entre les deux lectures attend la fin de la
+            # dédup, et n'est pas datée une seconde fois comme si la dédup l'avait faite.
+            _c.execute(text("""
+                SELECT 1 FROM article_scenarios
+                WHERE scenario_id = :sid AND document_id = ANY(CAST(:ids AS bigint[]))
+                ORDER BY document_id FOR UPDATE
+            """), {"sid": scenario_id, "ids": _touched})
+            _was = relevant_ids_among(_c, scenario_id, _touched, quiet=True)
             # ── Fusion AVANT suppression ─────────────────────────────────────
             # Un seul donneur par survivant : celui qui porte le plus d'information
             # (une décision de screening d'abord, puis un score de rerank, puis un
@@ -1534,8 +1556,9 @@ def _dedup_scenario_links(scenario_id: str, dated: list | None = None) -> int:
                   AND a.document_id = r.document_id
                   AND r.document_id <> r.keep_id
             """), _p).rowcount
-            if dated is not None:
-                date_if_moved(_c, scenario_id, dated)
+            _now = relevant_ids_among(_c, scenario_id, _touched, quiet=True)
+            # None : la porte n'a pas pu être lue, et l'on date faute de savoir.
+            date_own_move(_c, scenario_id, _was is None or _now is None or _was != _now, undated)
         if n:
             logger.info(f"Dédup intra-scénario {scenario_id}: {n} lien(s) doublon(s) "
                         f"supprimé(s) (même travail : DOI, PMID ou titre).")

@@ -851,6 +851,12 @@ FREE_CACHE_RESET = """
 # s'écrit DANS la transaction de l'écriture qui a fait bouger la porte, jamais après elle :
 # un redémarrage entre les deux gardait le mouvement et perdait la date.
 #
+# Chaque écriture ne date que SON mouvement, lu sur les lignes qu'elle écrit, jamais sur le
+# sous-ensemble entier comparé à une empreinte relevée avant elle : une recherche relevait
+# la sienne à son départ, et son gel, des minutes plus tard, datait comme le sien ce qu'une
+# décision avait déplacé et daté entre-temps. Les actions payées dans l'intervalle
+# lisaient « périmées » sans qu'un article ait bougé depuis (revue de WP-13).
+#
 # Ce qu'une écriture a fait, du plus faible au plus fort : rien, l'ordre, le contenu.
 # Rangés, pour qu'une boucle de décisions garde le plus fort (`max`) et le marque UNE fois
 # après elle (`mark_corpus_change`).
@@ -878,36 +884,59 @@ def in_gate_sql(link: str = "ars", thr: str | None = None) -> str:
             f" AND {relevant_gate_sql('_gd', link, t)})")
 
 
-def relevant_ids_among(conn, scenario_id: str, ids) -> set[int]:
+def relevant_ids_among(conn, scenario_id: str, ids, *, quiet: bool = False) -> set[int] | None:
     """Ceux des articles `ids` du scénario qui sont DANS la porte, à cet instant de la
     transaction `conn`. Lu avant puis après une écriture sur ces lignes : la différence
     symétrique, ce sont les articles qui ont changé de côté. Deux lectures indexées sur
-    les seules lignes écrites, et non un balayage du corpus."""
+    les seules lignes écrites, et non un balayage du corpus.
+
+    `quiet` : sous un point de sauvegarde, pour une écriture que sa date ne doit jamais
+    défaire (la dédup d'une recherche) : une porte illisible rend None, journalisé, et la
+    transaction de l'appelant continue."""
     ids = sorted({int(i) for i in (ids or [])})
     if not ids:
         return set()
-    return {int(x) for x in conn.execute(text(f"""
+    sql = text(f"""
         SELECT ars.document_id FROM article_scenarios ars
         WHERE ars.scenario_id = :sid AND ars.document_id = ANY(CAST(:ids AS bigint[]))
           AND {in_gate_sql('ars')}
-    """), {"sid": scenario_id, "ids": ids}).scalars().all()}
+    """)
+    if not quiet:
+        return {int(x) for x in conn.execute(sql, {"sid": scenario_id, "ids": ids}).scalars().all()}
+    try:
+        with conn.begin_nested():
+            return {int(x) for x in conn.execute(sql, {"sid": scenario_id, "ids": ids}).scalars().all()}
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"relevant_ids_among {scenario_id}: porte illisible ({e})")
+        return None
 
 
-def relevant_subset_digest(conn, scenario_id: str) -> tuple[int, str]:
-    """L'empreinte du sous-ensemble pertinent ENTIER : son nombre d'articles et le md5 de
-    leurs identifiants triés. Pour les chemins qui changent l'appartenance en bloc (une
-    recherche, une reconstruction du corpus) : ils la relèvent avant et après, et ne
-    datent le corpus que si elle a changé. Le nombre seul ne suffit pas, une recherche
-    peut échanger un article pertinent contre un autre."""
-    row = conn.execute(text(f"""
-        SELECT COUNT(*) AS n,
-               md5(COALESCE(string_agg(ars.document_id::text, ',' ORDER BY ars.document_id), '')) AS h
-        FROM article_scenarios ars
-        JOIN literature_document d ON d.id = ars.document_id
-        WHERE ars.scenario_id = :sid
-          AND {relevant_gate_sql('d', 'ars', scenario_threshold_sql(':sid'))}
-    """), {"sid": scenario_id}).mappings().first() or {}
-    return int(row.get("n") or 0), str(row.get("h") or "")
+def gate_rows_written(conn, write_sql: str, params: dict) -> int | None:
+    """Exécute, dans la transaction `conn`, une écriture EN BLOC de liens (`write_sql` : un
+    INSERT ou un DELETE sur article_scenarios, sans RETURNING, le scénario lié en `:sid`)
+    et rend combien des lignes qu'ELLE a posées ou retirées sont DANS la porte
+    (`in_gate_sql`) : un lien posé dedans y fait entrer un article, un lien retiré de
+    dedans l'en fait sortir.
+
+    La porte est lue sur les lignes de l'instruction même (son RETURNING : la ligne
+    retirée telle qu'elle était), et non sur le sous-ensemble entier comparé à une
+    empreinte d'avant : une recherche relevait la sienne à son départ, et son gel, des
+    minutes plus tard, datait comme le sien le mouvement qu'une décision avait fait et
+    daté pendant la fédération (revue de WP-13). Ce que d'autres écrivent pendant ce
+    temps n'entre pas dans ce compte.
+
+    Une porte illisible (un schéma incomplet) ne bloque pas l'écriture : elle est faite
+    sans elle, hors du point de sauvegarde, et la réponse est None, que l'appelant date
+    faute de pouvoir dire que rien n'a bougé."""
+    try:
+        with conn.begin_nested():
+            return int(conn.execute(text(
+                f"WITH w AS ({write_sql} RETURNING *) SELECT COUNT(*) FROM w"
+                f" WHERE {in_gate_sql('w', scenario_threshold_sql(':sid'))}"), params).scalar() or 0)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"gate_rows_written {params.get('sid')}: porte illisible, écrit sans elle ({e})")
+    conn.execute(text(write_sql), params)
+    return None
 
 
 def mark_corpus_moved(conn, scenario_id: str) -> None:
@@ -983,39 +1012,56 @@ def mark_corpus_change(conn, scenario_id: str, change: int, *, quiet: bool = Fal
         logger.warning(f"mark_corpus_change {scenario_id}: corpus non marqué ({e})")
 
 
-def date_if_moved(conn, scenario_id: str, dated: list) -> bool:
-    """Date le corpus, DANS la transaction `conn` d'une écriture en bloc de l'appartenance
-    (le gel d'une recherche, sa dédup, une reconstruction), si le sous-ensemble pertinent
-    n'a plus l'empreinte `dated[0]` : celle de la dernière fois qu'il a été daté ou trouvé
-    inchangé (None : inconnue, et l'on date). `dated` reçoit la nouvelle empreinte, pour
-    que l'écriture suivante ne date pas une seconde fois le même mouvement.
+def date_own_move(conn, scenario_id: str, moved: bool, undated: list | None = None) -> bool:
+    """Date, DANS la transaction `conn` d'une écriture en bloc de l'appartenance (le gel
+    d'une recherche, sa dédup, les liens qu'elle pose en route, une reconstruction), le
+    mouvement que CETTE écriture a fait au sous-ensemble pertinent : `moved`, lu sur ses
+    propres lignes (`gate_rows_written`, `relevant_ids_among`).
 
     Dans la transaction, et non après elle : une recherche datait le corpus au bout de son
-    assemblage, après la dédup et les chiffres PRISMA, des dizaines de secondes après le
-    gel sur un gros scénario. Un déploiement qui redémarrait l'API entre les deux gardait
-    le gel sans la date, et la recherche relancée, qui relève le sous-ensemble d'avant à
-    son départ, le relevait sur le corpus déjà gelé : elle ne voyait rien bouger, et les
-    articles pertinents retirés restaient décrits par des résultats lus « à jour » (revue
-    de WP-13). Le gel et sa date sont maintenant validés ensemble, ou pas du tout.
+    assemblage, des dizaines de secondes après le gel sur un gros scénario, et un
+    déploiement qui redémarrait l'API entre les deux gardait le gel sans la date. La
+    recherche relancée ne voyait plus rien bouger, et les articles pertinents retirés
+    restaient décrits par des résultats lus « à jour » (revue de WP-13). L'écriture et sa
+    date sont validées ensemble, ou pas du tout.
 
-    Sous un point de sauvegarde : une erreur ici est journalisée, ne défait pas l'écriture
-    qu'elle accompagne (jamais bloquant) et laisse `dated` tel quel, si bien que la
-    comparaison suivante rattrape le mouvement. Renvoie si le corpus a été daté."""
+    Sous un point de sauvegarde : une erreur est journalisée, ne défait pas l'écriture
+    qu'elle accompagne (jamais bloquant), et passe le témoin `undated` à [True], pour que
+    le filet (`date_left_undated`) date ce mouvement-là, et lui seul. Renvoie si le corpus
+    a été daté."""
+    if not moved:
+        return False
     try:
         with conn.begin_nested():
-            now = relevant_subset_digest(conn, scenario_id)
-            moved = now != dated[0]
-            if moved:
-                mark_corpus_moved(conn, scenario_id)
+            mark_corpus_moved(conn, scenario_id)
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant
-        logger.warning(f"date_if_moved {scenario_id}: corpus non daté ({e})")
+        logger.warning(f"date_own_move {scenario_id}: corpus non daté ({e})")
+        if undated is not None:
+            undated[0] = True
         return False
-    if moved:
-        before = dated[0]
-        logger.info(f"Corpus {scenario_id} daté comme déplacé "
-                    f"({before[0] if before else '?'} → {now[0]} articles pertinents)")
-    dated[0] = now
-    return moved
+    logger.info(f"Corpus {scenario_id} daté comme déplacé par une écriture en bloc")
+    return True
+
+
+def date_left_undated(scenario_id: str, undated: list) -> bool:
+    """LE FILET des écritures en bloc d'une recherche ou d'une reconstruction : date, dans
+    sa propre transaction, le mouvement qu'une d'elles a fait sans pouvoir le dater
+    (`date_own_move` a échoué, le témoin `undated` vaut [True]), et rien d'autre.
+
+    Il comparait l'empreinte du sous-ensemble pertinent à celle relevée au départ de la
+    recherche, et datait donc aussi ce que d'autres avaient déplacé, et déjà daté, pendant
+    la fédération : une inclusion à la main, un score qui franchit le seuil (revue de
+    WP-13). Jamais bloquant ; renvoie si le corpus a été daté."""
+    if not (undated and undated[0]):
+        return False
+    try:
+        with engine.begin() as c:
+            mark_corpus_moved(c, scenario_id)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"date_left_undated {scenario_id}: corpus non daté ({e})")
+        return False
+    undated[0] = False
+    return True
 
 
 def corpus_moved_at(conn, scenario_id: str):
