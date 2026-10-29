@@ -22,6 +22,7 @@ import {
   limitErrors,
   putAdminLimits,
   resetAdminLimit,
+  ripeLookupUrl,
   setAdminKey,
   shareTone,
   spendLabel,
@@ -57,6 +58,22 @@ function Figure({ label, value, hint }: { label: string; value: string; hint?: s
   );
 }
 
+/** The address a scenario was created from, small and muted, linked to its RIPE lookup; nothing
+ *  at all when it was not recorded. Only here: the public scenario no longer carries it. */
+function CreatorAddress({ ip }: { ip: string | null | undefined }) {
+  const { t } = useI18n();
+  if (!ip) return null;
+  const [before, after = ""] = t("admin.processes.createdFrom").split("{ip}");
+  return (
+    <span className="font-mono text-[10px] text-white/40" data-testid="creator-address">
+      {before}
+      <a href={ripeLookupUrl(ip)} target="_blank" rel="noopener noreferrer" title={t("admin.processes.ripeLookup")}
+        className="underline decoration-white/20 underline-offset-2 hover:text-white/70">{ip}</a>
+      {after}
+    </span>
+  );
+}
+
 function ProcessLine({ p }: { p: MonitorProcess }) {
   const { t, lang } = useI18n();
   const P = (k: string) => t(`admin.processes.${k}`);
@@ -72,6 +89,7 @@ function ProcessLine({ p }: { p: MonitorProcess }) {
         <span className="min-w-0 truncate text-white/70" title={p.scenario_id ?? ""}>
           {p.scenario_name ?? p.scenario_id ?? P("corpus")}
         </span>
+        {p.scenario_id && <CreatorAddress ip={p.created_ip} />}
         <span className="ml-auto text-white/45">{P("age").replace("{age}", formatAge(p.age_s, lang))}</span>
       </div>
       <div className="mt-0.5 flex flex-wrap gap-x-2 text-white/50">
@@ -508,7 +526,8 @@ export function AdminMonitor() {
                         <li key={w.scenario_id}>{w.scenario_name ?? w.scenario_id}
                           <span className="text-white/45"> · {w.by === "brake"
                             ? (w.resumes_alone ? A("processes.waitingBrakeAuto") : A("processes.waitingBrakeManual"))
-                            : (w.resumes_alone ? A("processes.waitingAuto") : A("processes.waitingManual"))}</span></li>
+                            : (w.resumes_alone ? A("processes.waitingAuto") : A("processes.waitingManual"))}</span>
+                          {w.created_ip && <> · <CreatorAddress ip={w.created_ip} /></>}</li>
                       ))}
                     </ul>
                   </div>
@@ -519,7 +538,8 @@ export function AdminMonitor() {
                     <ul className="mt-0.5 space-y-0.5 text-white/65">
                       {proc.interrupted.map((w) => (
                         <li key={`${w.scenario_id}-${w.what}`}>{w.scenario_name ?? w.scenario_id}
-                          <span className="text-white/45"> · {w.what === "pipeline" ? A("processes.interruptedPipeline") : A("processes.interruptedSearch")}</span></li>
+                          <span className="text-white/45"> · {w.what === "pipeline" ? A("processes.interruptedPipeline") : A("processes.interruptedSearch")}</span>
+                          {w.created_ip && <> · <CreatorAddress ip={w.created_ip} /></>}</li>
                       ))}
                     </ul>
                   </div>

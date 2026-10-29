@@ -556,7 +556,8 @@ def _user_scenario_to_gesica_format(
         "result_count": row.get("result_count", 0),
         "folder_id": row.get("folder_id"),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
-        "created_ip": row.get("created_ip"),
+        # Never `created_ip`: the creator's address is read through the admin key only, in
+        # the monitor (api/admin.py). This card is served to anyone.
         "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
         "is_user_scenario": True,
         "populate_status": row.get("populate_status", "idle"),
@@ -652,7 +653,7 @@ def list_user_scenarios() -> list[dict[str, Any]]:
         rows = conn.execute(text(f"""
             SELECT
                 us.id, us.name, us.query, us.mode, us.kind, us.filters,
-                us.pinned, us.folder_id, us.created_at, us.created_ip, us.updated_at,
+                us.pinned, us.folder_id, us.created_at, us.updated_at,
                 us.populate_status, us.pipeline_status, us.pipeline_step, us.pipeline_progress,
                 us.pipeline_done_at, us.pipeline_budget_paused_at, us.pipeline_budget_paused_by,
                 us.populate_interrupted_at,
@@ -1157,7 +1158,6 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -
         "filters": row.get("filters") or {},
         "pinned": bool(row.get("pinned", False)),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
-        "created_ip": row.get("created_ip"),
     }
 
 

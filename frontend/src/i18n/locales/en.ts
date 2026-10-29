@@ -102,6 +102,8 @@ export const en: Translations = {
       corpus: "whole corpus",
       pausedBy: "paused: {reason}",
       lastError: "last error: {error}",
+      createdFrom: "created from {ip}",
+      ripeLookup: "Look up this address in the RIPE database",
       worker: "Background worker",
       workerPhase: "Phase: {phase}",
       phases: {
@@ -498,7 +500,6 @@ export const en: Translations = {
     allScenarios: "All scenarios",
     kindAll: "All kinds",
     createdOn: "Created on {date}",
-    createdFrom: "from {ip}",
     searchPlaceholder: "Search the scenarios: name, query, description",
     searchMatches: "{n} of {total}",
     searchClear: "Clear",

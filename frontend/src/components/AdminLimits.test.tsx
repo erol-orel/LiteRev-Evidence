@@ -1,13 +1,13 @@
 import type { ReactNode } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SettingRow, LimitsSection } from "./AdminLimits";
 import { AdminMonitor } from "./AdminMonitor";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { fr } from "../i18n/locales/fr";
-import { CONFIRM_BUTTON, SAVE_KEY_BUTTON, clearAdminKey, setAdminKey, switchTone, type LimitSetting,
-  type LimitsPayload } from "../lib/adminMonitor";
+import { CONFIRM_BUTTON, SAVE_KEY_BUTTON, clearAdminKey, ripeLookupUrl, setAdminKey, switchTone,
+  type LimitSetting, type LimitsPayload } from "../lib/adminMonitor";
 
 const L = en.admin.limits;
 
@@ -341,6 +341,33 @@ describe("the admin monitor", () => {
     expect(err.className).not.toContain("amber");
     expect(screen.queryByText(new RegExp(en.admin.processes.pausedBy.replace("{reason}", "")))).toBeNull();
     expect(screen.getByText(en.admin.processes.kinds.epi_parameters)).toBeInTheDocument();
+  });
+
+  it("shows the creator's address on a process row, linked to its RIPE lookup, and nothing when unknown", async () => {
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const item = { kind: "pipeline", step: "pico", progress: null, started_at: null, age_s: 60, heartbeat: null,
+                   paused: null, detail: null };
+    const payload = { ...BASE, processes: { ...BASE.processes, count: 2, items: [
+      { ...item, scenario_id: "s1", scenario_name: "Known origin", created_ip: "198.51.100.77" },
+      { ...item, scenario_id: "s2", scenario_name: "Unknown origin", created_ip: null }] } };
+    vi.stubGlobal("fetch", serve(payload));
+    withLang(<AdminMonitor />);
+    const known = (await screen.findByText("Known origin")).closest("li") as HTMLElement;
+    const address = within(known).getByTestId("creator-address");
+    expect(address).toHaveTextContent(en.admin.processes.createdFrom.replace("{ip}", "198.51.100.77"));
+    const link = within(known).getByRole("link", { name: "198.51.100.77" });
+    expect(link).toHaveAttribute("href", "https://apps.db.ripe.net/db-web-ui/query?searchtext=198.51.100.77");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(link).toHaveAttribute("title", en.admin.processes.ripeLookup);
+    // Nothing at all for a scenario whose address was not recorded: no label, no empty link.
+    const unknown = screen.getByText("Unknown origin").closest("li") as HTMLElement;
+    expect(within(unknown).queryByTestId("creator-address")).toBeNull();
+    expect(within(unknown).queryByRole("link")).toBeNull();
+    expect(unknown).not.toHaveTextContent(en.admin.processes.createdFrom.replace(" {ip}", ""));
+    // An IPv6 address goes into the lookup encoded.
+    expect(ripeLookupUrl("2001:db8::1")).toBe("https://apps.db.ripe.net/db-web-ui/query?searchtext=2001%3Adb8%3A%3A1");
   });
 
   it("says the limits could not be read in the interface's words, a 429 included", async () => {

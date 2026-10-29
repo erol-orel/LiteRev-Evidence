@@ -100,6 +100,8 @@ export const fr = {
       corpus: "corpus entier",
       pausedBy: "en pause : {reason}",
       lastError: "dernière erreur : {error}",
+      createdFrom: "créé depuis {ip}",
+      ripeLookup: "Chercher cette adresse dans la base RIPE",
       worker: "Worker de fond",
       workerPhase: "Phase : {phase}",
       phases: {
@@ -498,7 +500,6 @@ export const fr = {
     allScenarios: "Tous les scénarios",
     kindAll: "Toutes natures",
     createdOn: "Créée le {date}",
-    createdFrom: "depuis {ip}",
     searchPlaceholder: "Chercher parmi les scénarios : nom, requête, description",
     searchMatches: "{n} sur {total}",
     searchClear: "Effacer",

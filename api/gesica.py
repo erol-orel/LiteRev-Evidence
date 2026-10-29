@@ -498,7 +498,15 @@ def _get_db_gesica_scenario_or_404(scenario_id: str, conn=None) -> dict[str, Any
         row = conn.execute(sql, params).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail=f"Scénario '{scenario_id}' non trouvé")
-    return dict(row)
+    return _without_creator_address(dict(row))
+
+
+def _without_creator_address(row: dict[str, Any]) -> dict[str, Any]:
+    """Une ligne `SELECT *` de user_scenarios sans `created_ip` : l'adresse du poste qui a
+    créé un scénario ne se lit que par la clé d'administration (api/admin.py), et ces lignes
+    nourrissent des réponses publiques."""
+    row.pop("created_ip", None)
+    return row
 
 
 def _list_db_gesica_scenarios(conn) -> list[dict[str, Any]]:
@@ -511,7 +519,7 @@ def _list_db_gesica_scenarios(conn) -> list[dict[str, Any]]:
           AND COALESCE(hidden, FALSE) = FALSE
         ORDER BY COALESCE(title, name, id) ASC
     """), {"folder_id": GESICA_FOLDER_ID}).mappings().all()
-    return [dict(r) for r in rows]
+    return [_without_creator_address(dict(r)) for r in rows]
 
 
 @app.get("/gesica/scenarios")

@@ -222,7 +222,7 @@ def _item(kind: str, scenario_id: str | None, *, step: Any = None, done: Any = N
           started: Any = None, heartbeat: Any = None, paused: Any = None, detail: Any = None,
           now: float) -> dict[str, Any]:
     return {
-        "kind": kind, "scenario_id": scenario_id, "scenario_name": None,
+        "kind": kind, "scenario_id": scenario_id, "scenario_name": None, "created_ip": None,
         "step": step, "progress": ({"done": int(done or 0), "total": int(total)}
                                    if isinstance(total, (int, float)) and total else None),
         "started_at": _as_iso(started), "age_s": _age_s(started, now), "heartbeat": _as_iso(heartbeat),
@@ -392,20 +392,27 @@ def relaunchable_count() -> int | None:
         return None
 
 
-def _scenario_lists(ids: set[str]) -> tuple[dict[str, str], list[dict], list[dict], int | None]:
-    """The names of the scenarios in `ids`, the pipelines waiting for the budget, how many of
-    those a relaunch by the panel would start now, and the scenarios a restart interrupted,
-    from user_scenarios (three reads of a small table)."""
+def _scenario_lists(ids: set[str]) -> tuple[dict[str, tuple[str, str | None]], list[dict], list[dict],
+                                             int | None]:
+    """The names of the scenarios in `ids`, each with the address its creator wrote from, the
+    pipelines waiting for the budget, how many of those a relaunch by the panel would start
+    now, and the scenarios a restart interrupted, from user_scenarios (three reads of a small
+    table).
+
+    `created_ip`, the creator's address (recorded at creation, `client_ip`), is read here and
+    nowhere a request without the admin key can reach: it was on every scenario card, served
+    to anyone. Read with the name, in the same query."""
     from .schema_boot import INTERRUPTED_STEP, budget_resume_sql, relaunch_new_scenario_hours
-    names: dict[str, str] = {}
+    names: dict[str, tuple[str, str | None]] = {}
     waiting: list[dict] = []
     interrupted: list[dict] = []
     relaunchable: int | None = None
     try:
         with engine.connect() as c:
             if ids:
-                names = {str(r[0]): r[1] for r in c.execute(text(
-                    "SELECT id, name FROM user_scenarios WHERE id = ANY(:ids)"), {"ids": sorted(ids)}).all()}
+                names = {str(r[0]): (r[1], r[2]) for r in c.execute(text(
+                    "SELECT id, name, created_ip FROM user_scenarios WHERE id = ANY(:ids)"),
+                    {"ids": sorted(ids)}).all()}
             # `by`: the ceiling (resumes after midnight) or the admin brake (resumes when it is
             # released): a pipeline the brake stopped waits too, it has not finished. The count
             # over every waiting row (the window, before the LIMIT) is what a release of the
@@ -413,18 +420,18 @@ def _scenario_lists(ids: set[str]) -> tuple[dict[str, str], list[dict], list[dic
             rows = c.execute(text(f"""
                 SELECT id, name, pipeline_budget_paused_at, {budget_resume_sql()},
                        COALESCE(pipeline_budget_paused_by, 'ceiling'),
-                       COUNT(*) FILTER (WHERE {_relaunchable_sql()}) OVER ()
+                       COUNT(*) FILTER (WHERE {_relaunchable_sql()}) OVER (), created_ip
                 FROM user_scenarios
                 WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
                 ORDER BY pipeline_budget_paused_at DESC LIMIT 30
             """), {"new_hours": relaunch_new_scenario_hours()}).all()
-            waiting = [{"scenario_id": r[0], "scenario_name": r[1], "paused_at": _as_iso(r[2]),
-                        "resumes_alone": bool(r[3]), "by": r[4]} for r in rows]
+            waiting = [{"scenario_id": r[0], "scenario_name": r[1], "created_ip": r[6],
+                        "paused_at": _as_iso(r[2]), "resumes_alone": bool(r[3]), "by": r[4]} for r in rows]
             relaunchable = int(rows[0][5]) if rows else 0
-            interrupted = [{"scenario_id": r[0], "scenario_name": r[1],
+            interrupted = [{"scenario_id": r[0], "scenario_name": r[1], "created_ip": r[5],
                             "what": "pipeline" if r[2] == INTERRUPTED_STEP else "search",
                             "at": _as_iso(r[3] or r[4])} for r in c.execute(text("""
-                SELECT id, name, pipeline_step, populate_interrupted_at, updated_at
+                SELECT id, name, pipeline_step, populate_interrupted_at, updated_at, created_ip
                 FROM user_scenarios
                 WHERE (pipeline_step = :step OR populate_interrupted_at IS NOT NULL)
                   AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
@@ -444,7 +451,7 @@ def _processes() -> dict[str, Any]:
     names, waiting, interrupted, relaunchable = _scenario_lists(
         {i["scenario_id"] for i in items if i["scenario_id"]})
     for i in items:
-        i["scenario_name"] = names.get(i["scenario_id"]) if i["scenario_id"] else None
+        i["scenario_name"], i["created_ip"] = names.get(i["scenario_id"] or "", (None, None))
     items.sort(key=lambda i: (-(i["age_s"] or 0), i["kind"]))
     worker = background_worker_state()
     for k in ("cycle_started_at", "last_cycle_started_at", "last_cycle_ended_at"):

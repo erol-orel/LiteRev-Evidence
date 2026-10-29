@@ -1,5 +1,8 @@
 """A saved search records when it was created and from where.
 
+The address is recorded, never served to a request without the admin key: since 29 October
+2026 it is read only in the admin monitor (test_the_creator_address_is_seen_only_through_the_admin_key).
+
 The date and the time were already there (`user_scenarios.created_at`). The address
 was not, and the one place that already resolved it, the rate limiter, did so inside
 its own middleware. Two readings of `X-Forwarded-For` drift, and the one that counts
@@ -103,39 +106,41 @@ def _create(tc, created, **headers):
     return body
 
 
-def test_a_created_search_carries_its_date_and_its_address(client):
+def _stored_ip(db_conn, sid):
+    """The address recorded for `sid`. It is no longer in any public answer (the admin monitor
+    shows it, behind the admin key: test_the_creator_address_is_seen_only_through_the_admin_key)."""
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT created_ip FROM user_scenarios WHERE id = %s", (sid,))
+        return cur.fetchone()[0]
+
+
+def test_a_created_search_records_its_date_and_its_address(client, db_conn):
     tc, created = client
     body = _create(tc, created, **{"X-Forwarded-For": "203.0.113.7, 10.0.0.1"})
     assert body["created_at"]
-    assert body["created_ip"] == "10.0.0.1"
+    assert _stored_ip(db_conn, body["id"]) == "10.0.0.1"
+    assert "created_ip" not in body, "the write key is not the admin key"
 
 
-def test_the_date_and_the_address_are_both_on_the_detail_page(client):
+def test_the_date_is_on_the_detail_page_and_the_address_is_not(client, db_conn):
     tc, created = client
     sid = _create(tc, created, **{"X-Forwarded-For": "10.0.0.2"})["id"]
     d = tc.get(f"/user-scenarios/{sid}/detail").json()
-    assert d["created_at"] and d["created_ip"] == "10.0.0.2"
+    assert d["created_at"] and "created_ip" not in d and "10.0.0.2" not in str(d)
+    assert _stored_ip(db_conn, sid) == "10.0.0.2"
 
 
-def test_the_date_and_the_address_survive_to_the_list(client):
+def test_the_date_survives_to_the_list_and_the_address_does_not(client, db_conn):
     tc, created = client
     sid = _create(tc, created, **{"X-Forwarded-For": "10.0.0.3"})["id"]
     rows = tc.get("/user-scenarios").json()
     mine = [r for r in rows if r["id"] == sid]
-    assert mine and mine[0]["created_ip"] == "10.0.0.3" and mine[0]["created_at"]
+    assert mine and mine[0]["created_at"] and "created_ip" not in mine[0]
+    assert _stored_ip(db_conn, sid) == "10.0.0.3"
 
 
-def test_a_search_created_without_a_forwarded_header_still_records_an_address(client):
+def test_a_search_created_without_a_forwarded_header_still_records_an_address(client, db_conn):
     """Direct access, a local run: the connection address is recorded, not nothing."""
     tc, created = client
     body = _create(tc, created)
-    assert body["created_ip"]
-
-
-def test_a_row_written_before_the_column_existed_reads_as_unknown(client, db_conn):
-    """Absence is said, never invented: an older search has no address to show."""
-    tc, created = client
-    sid = _create(tc, created)["id"]
-    with db_conn.cursor() as cur:
-        cur.execute("UPDATE user_scenarios SET created_ip = NULL WHERE id = %s", (sid,))
-    assert tc.get(f"/user-scenarios/{sid}/detail").json()["created_ip"] is None
+    assert _stored_ip(db_conn, body["id"])

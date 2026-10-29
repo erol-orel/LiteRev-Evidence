@@ -1583,16 +1583,13 @@ function ScenariosView({
 
         {isExpanded && (
           <div className="mt-4 space-y-4 border-t border-white/10 pt-4">
-            {/* Provenance : quand la recherche a été créée, et depuis quel poste.
-                Posée en tête du dépliant plutôt que sur la carte fermée : elle sert
-                à retrouver qui a lancé quoi, pas à lire la liste. */}
+            {/* Provenance : quand la recherche a été créée. Posée en tête du dépliant
+                plutôt que sur la carte fermée. L'adresse du poste qui l'a créée ne s'affiche
+                plus ici : elle ne se lit que par la clé d'administration, dans le moniteur. */}
             {isUser && (scenario as any).created_at && (
               <p className="text-[11px] text-white/35 font-mono">
                 {t("scenarios.createdOn")
                   .replace("{date}", new Date((scenario as any).created_at).toLocaleString())}
-                {(scenario as any).created_ip
-                  ? " · " + t("scenarios.createdFrom").replace("{ip}", (scenario as any).created_ip)
-                  : ""}
               </p>
             )}
 

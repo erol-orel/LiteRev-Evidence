@@ -63,8 +63,11 @@ scenario over all references or over just the relevant ones.
 
 12. **This needs a new search to test.** Existing scenarios record no IP, correctly: the column did not
     exist when they were created. `usr-69cc64786731` and `usr-4757684f5462` both read `created_ip =
-    null`. Create a search now, expand its card in the list, and the provenance line should carry the
-    creation time and "from <ip>".
+    null`. Create a search now and expand its card in the list: the provenance line carries the
+    creation time only. Since 29 October 2026 the address is seen only through the admin key: open
+    the admin monitor (`#admin`) while the new search's pipeline runs, and its process row reads
+    "created from <ip>", linked to the RIPE lookup of that address. No answer without the admin
+    key carries it (`GET /api/user-scenarios`, `/detail`).
 13. Check the IP is the real client address and not the proxy's. The code reads the end of the
     forwarded-for chain according to the configured number of trusted hops.
 

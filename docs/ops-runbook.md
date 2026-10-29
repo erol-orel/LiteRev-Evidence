@@ -519,6 +519,12 @@ A small rectangle then sits in the bottom-right corner (today's spend against th
 the processes running); a click opens the panel. It polls every 5 seconds while open, every 30
 seconds while closed, and not at all while the tab is hidden.
 
+**The creator's address.** `user_scenarios.created_ip`, the address a scenario was created from
+(recorded at creation), is seen only here: on each process row of a scenario, and on the waiting
+and interrupted lists, linked to its RIPE lookup. Until 29 October 2026 the list of scenarios,
+each scenario's detail and every card served it without any key; no answer without the admin
+key carries it now (`tests/test_the_creator_address_is_seen_only_through_the_admin_key.py`).
+
 **Limits.** The panel's third section changes, at run time, a fixed list of settings and
 nothing else: `LLM_DAILY_COST_BUDGET_USD` (0 to 500 dollars, immediate), `OPENAI_PAUSED` (the
 emergency brake: every paid call refused until it is released), `PICO_AUTOEXTRACT_ENABLED`

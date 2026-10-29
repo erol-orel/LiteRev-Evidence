@@ -134,6 +134,9 @@ export interface MonitorProcess {
   kind: string;
   scenario_id: string | null;
   scenario_name: string | null;
+  /** The address the scenario was created from, read with its name; null when it was not
+   *  recorded (seeding, scripts, older rows). Served through the admin key only. */
+  created_ip?: string | null;
   step: string | null;
   progress: { done: number; total: number } | null;
   started_at: string | null;
@@ -171,12 +174,13 @@ export interface MonitorPayload {
     worker: WorkerState;
     /** Pipelines whose paid steps were refused: by the daily ceiling (they resume after midnight)
      *  or by the admin brake (they resume when it is released). */
-    budget_waiting: Array<{ scenario_id: string; scenario_name: string | null; paused_at: string | null;
-      resumes_alone: boolean; by?: "ceiling" | "brake" }>;
+    budget_waiting: Array<{ scenario_id: string; scenario_name: string | null; created_ip?: string | null;
+      paused_at: string | null; resumes_alone: boolean; by?: "ceiling" | "brake" }>;
     /** How many of them a release of the brake (or a raise of the ceiling) relaunches at once,
      *  when calls are allowed then: a new scenario's, not running; null when unreadable. */
     relaunchable?: number | null;
-    interrupted: Array<{ scenario_id: string; scenario_name: string | null; what: "pipeline" | "search"; at: string | null }>;
+    interrupted: Array<{ scenario_id: string; scenario_name: string | null; created_ip?: string | null;
+      what: "pipeline" | "search"; at: string | null }>;
   };
   system: {
     rss_mb?: number; rss_peak_mb?: number; uptime_s?: number; threads?: number;
@@ -377,6 +381,11 @@ export function formatDay(iso: string | null | undefined, lang: "fr" | "en" = "e
     }
   }
   return d.toLocaleDateString(locale);
+}
+
+/** The RIPE database's lookup of an address (who holds the block it belongs to). */
+export function ripeLookupUrl(ip: string): string {
+  return `https://apps.db.ripe.net/db-web-ui/query?searchtext=${encodeURIComponent(ip)}`;
 }
 
 /** A setting's value as the panel shows it. */
