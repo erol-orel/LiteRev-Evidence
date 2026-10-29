@@ -27,6 +27,11 @@ What this file pins:
   so the pages and the bundle left without the headers until someone edited the site by
   hand (WP-15 review). scripts/nginx_site_headers.py reads the file as nginx does, and the
   edit goes through the same validate-or-restore path as the snippets;
+- the proxy the API trusts: every deploy reads nginx's X-Forwarded-For, uvicorn's bind
+  address and its trust into its public log, and pins that trust to nginx with a drop-in of
+  the unit (`FORWARDED_ALLOW_IPS=127.0.0.1`, what uvicorn reads without the flag the plan
+  named), written only when it differs, reloaded before the restart, put back on a failure,
+  without reading or printing the unit (WP-15 review);
 - the home page's tree logo, drawn at 80 CSS pixels, is no longer a 192 KB 1600 px JPEG:
   38% of what the home page transferred (WP-15 review, the 400 KB walk).
 """
@@ -1039,8 +1044,9 @@ def test_the_proxy_report_names_each_fault(proxy_report):
                        api_env={"FORWARDED_ALLOW_IPS": "*"})
     assert "    nginx : ATTENTION - " in out and "X-Forwarded-For non posé" in out, out
     assert "    uvicorn : ATTENTION - écoute sur 0.0.0.0:8000 : joignable sans nginx" in out, out
-    assert "FORWARDED_ALLOW_IPS posé dans l'environnement du service (valeur non" in out, out
-    assert "*" not in out.split("FORWARDED_ALLOW_IPS posé")[1], "its value is never printed"
+    assert "    uvicorn : NOTE - FORWARDED_ALLOW_IPS de l'environnement du service ne vaut pas 127.0.0.1" in out, out
+    assert "/etc/literev-api.env" in out, "it names the file that most likely overrides the drop-in"
+    assert "*" not in out.split("ne vaut pas 127.0.0.1")[1], "its value is never printed"
 
 
 def test_the_proxy_report_says_what_it_could_not_read(proxy_report):
@@ -1051,6 +1057,168 @@ def test_the_proxy_report_says_what_it_could_not_read(proxy_report):
                        api_env={"FORWARDED_ALLOW_IPS": "*"})
     assert "options de l'unité : --host 127.0.0.1 --forwarded-allow-ips=127.0.0.1" in out, out
     assert "FORWARDED_ALLOW_IPS" not in out, "the flag bounds it: nothing more to say"
+
+
+@pytest.mark.parametrize("value,verdict", [
+    ("127.0.0.1", "    uvicorn : OK - FORWARDED_ALLOW_IPS=127.0.0.1 : il ne croit X-Forwarded-* que de nginx"),
+    ("127.0.0.10", "    uvicorn : NOTE - FORWARDED_ALLOW_IPS de l'environnement du service ne vaut pas 127.0.0.1"),
+    ("127.0.0.1,10.9.8.7", "    uvicorn : NOTE - FORWARDED_ALLOW_IPS de l'environnement du service ne vaut pas 127.0.0.1"),
+])
+def test_the_proxy_report_reads_the_drop_in_s_value_without_printing_it(proxy_report, value, verdict):
+    """Once the deploy's drop-in is in force the variable is present: the report says OK when
+    it is exactly 127.0.0.1, and a NOTE otherwise (the environment file overrides a drop-in's
+    Environment=), never the value it found."""
+    out = proxy_report(api_env={"FORWARDED_ALLOW_IPS": value})
+    assert verdict in out, out
+    if verdict.startswith("    uvicorn : OK"):
+        assert "ATTENTION" not in out and "NOTE" not in out, out
+    else:
+        assert "10.9.8.7" not in out and "127.0.0.10" not in out, "its value is never printed"
+
+
+# ── the proxy the API trusts: set on every deploy (WP-15 review) ─────────────────────
+# The plan asked for `--forwarded-allow-ips 127.0.0.1` in the unit; the change left it to a
+# manual edit. uvicorn reads the same setting from FORWARDED_ALLOW_IPS when the flag is
+# absent, so the deploy writes a drop-in that sets it, without reading or printing the unit.
+
+def _unit_step_text() -> str:
+    text = _deploy_text()
+    start, end = text.index("# >>> api_unit_forwarded"), text.index("# <<< api_unit_forwarded")
+    return text[start:end]
+
+
+def _dropin_text() -> str:
+    m = re.search(r"API_UNIT_DROPIN_TEXT=\$\(cat <<'UNIT'\n(.*?)\nUNIT\n\)", _unit_step_text(), flags=re.S)
+    assert m, "the drop-in's text is a quoted heredoc"
+    return m.group(1)
+
+
+def test_the_drop_in_pins_uvicorn_s_trust_to_nginx():
+    lines = [line for line in _dropin_text().splitlines() if line and not line.startswith("#")]
+    assert lines == ["[Service]", "Environment=FORWARDED_ALLOW_IPS=127.0.0.1"], lines
+    assert re.search(r'^API_UNIT_DROPIN="/etc/systemd/system/literev-api\.service\.d/zz-[a-z-]+\.conf"$',
+                     _unit_step_text(), flags=re.M), "a drop-in of the API's unit, read after the others"
+
+
+def test_uvicorn_reads_the_variable_when_the_flag_is_absent(monkeypatch):
+    uvicorn = pytest.importorskip("uvicorn")
+    from uvicorn.main import main as uvicorn_cli
+    option = next(p for p in uvicorn_cli.params if p.name == "forwarded_allow_ips")
+    assert option.default is None, "without the flag, uvicorn falls back on the variable"
+    # log_config=None: the server's logging (and api/core.py's redaction on its handlers) is
+    # left as the other tests set it.
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "10.9.8.7")
+    assert uvicorn.Config(app="main:app", log_config=None).forwarded_allow_ips == "10.9.8.7"
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "127.0.0.1")
+    assert uvicorn.Config(app="main:app", log_config=None).forwarded_allow_ips == "127.0.0.1"
+
+
+def test_the_drop_in_is_set_before_the_restart_and_never_prints_the_unit():
+    text = _deploy_text()
+    step8 = text[text.index('echo "[8/8]'):]
+    call = '\ninstall_api_unit_dropin "$API_UNIT_DROPIN" "$API_UNIT_DROPIN_TEXT" || true\n'
+    assert call in step8, "called once, and never able to fail the deploy"
+    assert step8.index("# >>> api_unit_forwarded") < step8.index(call) \
+        < step8.index("\nsystemctl restart literev-api\n"), "the restart applies it"
+    code = "\n".join(line for line in _unit_step_text().splitlines() if not line.lstrip().startswith("#"))
+    for forbidden in ("systemctl show", "systemctl restart", "systemctl stop", "systemctl cat",
+                      "/proc/", "EnvironmentFile", "sed -i", 'echo "$content', "echo \"$2"):
+        assert forbidden not in code, forbidden
+
+
+_UNIT_SYSTEMCTL_STUB = """#!/bin/bash
+echo "systemctl $*" >> "$CALLS"
+if [ "$1" = "daemon-reload" ] && [ -n "${RELOAD_FAILS:-}" ]; then exit 1; fi
+exit 0
+"""
+
+
+@pytest.fixture()
+def unit_step(tmp_path):
+    """deploy.sh's drop-in step, run by bash against a sandbox /etc/systemd/system and a
+    stand-in systemctl that logs its calls (and can refuse daemon-reload)."""
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash is not available")
+    etc = tmp_path / "etc" / "systemd" / "system"
+    etc.mkdir(parents=True)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "systemctl").write_text(_UNIT_SYSTEMCTL_STUB, encoding="utf-8")
+    (bindir / "systemctl").chmod(0o755)
+    # A PATH with the tools the step uses and no systemctl at all.
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    for tool in ("cat", "cp", "dirname", "mkdir", "mktemp", "mv", "rm"):
+        found = shutil.which(tool)
+        if not found:
+            pytest.skip(f"{tool} is not available")
+        (bare / tool).symlink_to(found)
+    script = tmp_path / "unit.sh"
+    script.write_text("set -euo pipefail\n" + _unit_step_text().replace("/etc/systemd/system", str(etc))
+                      + "echo END\n", encoding="utf-8")
+    calls = tmp_path / "calls.log"
+    dropin = etc / "literev-api.service.d" / "zz-literev-forwarded.conf"
+
+    def run(reload_fails: bool = False, no_systemctl: bool = False) -> tuple[str, list[str]]:
+        calls.write_text("", encoding="utf-8")
+        path = str(bare) if no_systemctl else f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+        env = {"PATH": path, "CALLS": str(calls), "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}
+        if reload_fails:
+            env["RELOAD_FAILS"] = "1"
+        done = subprocess.run([bash, str(script)], env=env, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0 and done.stdout.endswith("END\n"), (done.stdout, done.stderr)
+        assert not list(etc.rglob("*.new")), "no half-written file is left"
+        assert not list(tmp_path.glob("tmp.*")), "the backup copy is removed"
+        return done.stdout, calls.read_text(encoding="utf-8").splitlines()
+
+    return run, dropin
+
+
+def test_the_drop_in_is_written_once_and_reloaded_once(unit_step):
+    run, dropin = unit_step
+    out, calls = run()
+    assert dropin.read_text(encoding="utf-8") == _dropin_text() + "\n"
+    assert calls == ["systemctl daemon-reload"], calls
+    assert "OK - unité : FORWARDED_ALLOW_IPS=127.0.0.1 posé" in out, out
+    # Every deploy runs the step: the second finds it in place and reloads nothing.
+    out, calls = run()
+    assert calls == [], calls
+    assert "OK - unité : FORWARDED_ALLOW_IPS=127.0.0.1 déjà en place" in out, out
+
+
+def test_a_hand_edited_drop_in_is_put_back(unit_step):
+    run, dropin = unit_step
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("[Service]\nEnvironment=FORWARDED_ALLOW_IPS=*\n", encoding="utf-8")
+    out, calls = run()
+    assert dropin.read_text(encoding="utf-8") == _dropin_text() + "\n"
+    assert calls == ["systemctl daemon-reload"], calls
+
+
+def test_a_refused_daemon_reload_puts_the_previous_drop_in_back(unit_step):
+    run, dropin = unit_step
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("# the version before\n", encoding="utf-8")
+    out, calls = run(reload_fails=True)
+    assert dropin.read_text(encoding="utf-8") == "# the version before\n"
+    assert calls == ["systemctl daemon-reload", "systemctl daemon-reload"], "reloaded on the file put back"
+    assert "AVERTISSEMENT : unité : FORWARDED_ALLOW_IPS non posé" in out, out
+    assert "extrait d'avant remis" in out, out
+
+
+def test_a_refused_first_install_leaves_no_drop_in(unit_step):
+    run, dropin = unit_step
+    out, calls = run(reload_fails=True)
+    assert not dropin.exists()
+    assert "AVERTISSEMENT : unité : FORWARDED_ALLOW_IPS non posé" in out, out
+
+
+def test_without_systemctl_nothing_is_written(unit_step):
+    run, dropin = unit_step
+    out, calls = run(no_systemctl=True)
+    assert not dropin.exists() and calls == []
+    assert "AVERTISSEMENT : unité : systemctl introuvable" in out, out
 
 
 # ── the home page's weight ───────────────────────────────────────────────────────────
