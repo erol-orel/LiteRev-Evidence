@@ -5,6 +5,7 @@ import {
   fetchRebuildStatus, fetchScenarioOutputs, hasApiKey, rebuildScenarioOutputs,
 } from "../lib/api";
 import type { ScenarioOutput, ScenarioOutputs } from "../lib/api";
+import { outputsShown, useCrossEncoderOn } from "../lib/crossEncoder";
 
 /** Ce que ce scénario devrait contenir, et ce qu'il contient.
  *
@@ -25,6 +26,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
 }) {
   const { t, lang } = useI18n();
   const T = (k: string) => t(`scenarioDetail.readiness.${k}`);
+  const crossEncoderOn = useCrossEncoderOn();
   const [data, setData] = React.useState<ScenarioOutputs | null>(null);
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
@@ -80,14 +82,17 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
 
   if (!data) return null;
 
+  // Le cross-encoder éteint n'a pas même sa ligne « sans objet » : la page ne dit rien de
+  // lui tant qu'il est éteint (`outputsShown`).
+  const outputs = outputsShown(data.outputs, crossEncoderOn);
   // Les états « sans objet » et « hors nature » ne sont pas des manques : les montrer
   // comme tels apprendrait à ignorer le panneau. Ils restent lisibles dans le détail.
-  const shown = data.outputs.filter((o) => o.state !== "not_applicable");
+  const shown = outputs.filter((o) => o.state !== "not_applicable");
   const priced = data.cost_of_todo.one_pass || 0;
   // Ce que chaque bouton refera, et ce qu'il coûtera. Seuls les ARTEFACTS se refont d'ici
   // (une couverture a son onglet), donc on compte sur eux : annoncer « refaire 11 » puis
   // n'en refaire que 5 serait pire que de ne rien annoncer.
-  const todoArtefacts = data.outputs.filter(
+  const todoArtefacts = outputs.filter(
     (o) => data.todo.includes(o.key) && o.shape === "artefact");
   const free = todoArtefacts.filter((o) => o.cost === "free").length;
   const calls = todoArtefacts.filter((o) => o.cost === "one_call").length;
@@ -100,7 +105,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
   // mesure aucun paramètre et une étude qui ne nomme aucun lieu ont été lus, et aucune
   // dépense n'y changera rien. Les compter ici annonçait 598 appels sur une revue dont les
   // 221 articles candidats sont tous extraits.
-  const perPaperCalls = data.outputs
+  const perPaperCalls = outputs
     .filter((o) => data.todo.includes(o.key) && o.cost === "one_pass" && o.shape === "coverage")
     .reduce((n, o) => n + Math.max((o.of ?? 0) - (o.n_done ?? o.n ?? 0), 0), 0);
   // Une lecture qui échoue se dit : le panneau existe pour supprimer un silence, il ne
@@ -152,7 +157,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-[10px]">
               <tbody>
-                {data.outputs.map((o) => (
+                {outputs.map((o) => (
                   <tr key={o.key} className="border-b border-white/5">
                     <td className="px-1.5 py-1 whitespace-nowrap">
                       <Dot o={o} />

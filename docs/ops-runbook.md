@@ -125,10 +125,12 @@ In platform.openai.com:
   the budget exactly as before; its embed and scoring steps complete. A search whose
   scoring produced no score at all ends `unranked` and says why
   (`api/relevance.empty_scoring_reason`): `brake`, the emergency brake, until it is released;
-  `openai_paused`, with the pause's reason (a quota, a refused key); `no_openai_key`;
-  `nothing_to_embed`; or `no_scores`, with the pass's error. Never the daily ceiling, which
-  does not count the embeddings. It used to say "OpenAI key unavailable?" whatever had
-  happened.
+  `openai_paused`, with the pause's kind (`pause_kind`: `quota`, `disabled`, `refused`,
+  `other`) and its raw reason; `no_openai_key`; `nothing_to_embed`; or `no_scores`, with the
+  pass's error. Never the daily ceiling, which does not count the embeddings. It used to say
+  "OpenAI key unavailable?" whatever had happened. The search page says each kind of pause in
+  its own language and keeps the raw English reason only as a technical detail, where it
+  alone says which key, model or pause.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
   Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`, the chat spend
   the ceiling compares, also `chat_cost_today_usd`; `embedding_cost_today_usd`, never capped;
@@ -914,8 +916,9 @@ The interface says nothing of it while it is off (owner's request, 29 October 20
 pages read the switch from the payloads they already load, `cross_encoder_enabled` in a
 scenario's detail and in `/search/limits` (`frontend/src/lib/crossEncoder.ts`), and then
 show no rerank line, no "Cohere (rerank)" light, no rerank slider, coverage line or footer,
-no rerank score on an article, no rerank curve, no "refining the ranking" step or notice on
-the search page, and no "off" badge either. The texts that spoke of two scores (the scoring
+no rerank score on an article, no rerank curve, no cross-encoder row in the readiness
+strip's detail, no "refining the ranking" step or notice on the search page, and no "off"
+badge either. The texts that spoke of two scores (the scoring
 question's hint, the rescore button's tooltip, the scoring progress and end messages) have
 a variant that speaks of the semantic score alone. Switched back on, the interface is as it
 was.

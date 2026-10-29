@@ -1,10 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ReviewTab } from "./ScenarioDetailPage";
+import { ReadinessStrip } from "./ReadinessStrip";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { CrossEncoderContext } from "../lib/crossEncoder";
-import type { ScenarioDetail } from "../lib/api";
+import type { ScenarioDetail, ScenarioOutput, ScenarioOutputs } from "../lib/api";
 
 // The relevance section of a scenario (the "Relevance scores" card, the threshold section and
 // its curve, the article rows) while the cross-encoder is switched off on the server. The
@@ -167,5 +168,68 @@ describe("the relevance section with the cross-encoder on", () => {
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => (c[1] as RequestInit | undefined)?.method === "PATCH")).toBe(true));
     const patch = fetchMock.mock.calls.find((c) => (c[1] as RequestInit | undefined)?.method === "PATCH")!;
     expect(JSON.parse(String((patch[1] as RequestInit).body))).toEqual({ similarity_threshold: 0.5, rerank_threshold: 0.6412 });
+  });
+});
+
+// The readiness strip sits above the tabs of the same page. The server still lists the
+// cross-encoder's coverage row while the switch is off, as `not_applicable` (api/outputs.py,
+// tests/test_a_scenario_says_what_it_is_missing.py), and the strip's detail table showed it:
+// "Cross-encoder scores, not for this review", the "off" badge the page must not carry.
+
+const R = en.scenarioDetail.readiness;
+
+/** The outputs answer of the server on each side of the switch (api/outputs.scenario_outputs). */
+function outputsAnswer(on: boolean): ScenarioOutputs {
+  const row = (o: Partial<ScenarioOutput>): ScenarioOutput => ({
+    key: "", name: "", shape: "coverage", state: "ready", n: null, of: null, n_done: null,
+    over: "corpus", generated_at: null, why: null, cost: "free", stage: "", tab: "review",
+    needs: null, rebuild: null, ...o,
+  });
+  const scores = row({ key: "scores", name: "Relevance scores", n: 10, of: 10, n_done: 10,
+    stage: "semantic_scoring", rebuild: "POST /scenarios/{id}/rerank?missing_only=true" });
+  const crossEncoder = on
+    ? row({ key: "rerank", name: "Cross-encoder scores", state: "partial", n: 6, of: 10, n_done: 6,
+        cost: "one_pass", stage: "cross_encoder", rebuild: "POST /scenarios/{id}/rerank?missing_only=true" })
+    : row({ key: "rerank", name: "Cross-encoder scores", state: "not_applicable", cost: "one_pass",
+        stage: "cross_encoder" });
+  return {
+    scenario_id: SID, kind: "review", n_corpus: 10, n_relevant: 6, corpus_touched_at: null,
+    outputs: [scores, crossEncoder], tally: {}, todo: on ? ["rerank"] : [], complete: !on,
+    errors: {}, cost_of_todo: { free: 0, one_call: 0, one_pass: on ? 1 : 0 },
+  };
+}
+
+async function showStrip(on: boolean) {
+  localStorage.setItem("literev-lang", "en");
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    answer(String(input).includes("/outputs") ? outputsAnswer(on) : {})));
+  const view = render(
+    <LanguageProvider>
+      <CrossEncoderContext.Provider value={on}>
+        <ReadinessStrip scenarioId={SID} onGoTo={() => {}} />
+      </CrossEncoderContext.Provider>
+    </LanguageProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: new RegExp(R.title) }));
+  await screen.findByRole("button", { name: "Relevance scores" });
+  return view;
+}
+
+describe("the readiness strip of the same page", () => {
+  it("lists no cross-encoder row while the switch is off, neither as a dot nor in its table", async () => {
+    const view = await showStrip(false);
+    expect(rerankMentions(view.container)).toEqual([]);
+    // The rest of the strip is as it was: the semantic scores are there.
+    expect(screen.getByText("10 / 10")).toBeInTheDocument();
+    // One row: the cross-encoder's is gone, not shown as "not for this review".
+    expect(view.container.querySelectorAll("tbody tr")).toHaveLength(1);
+  });
+
+  it("lists it as before while the switch is on", async () => {
+    const view = await showStrip(true);
+    expect(screen.getByText("Cross-encoder scores")).toBeInTheDocument();
+    expect(screen.getByText("6 / 10")).toBeInTheDocument();
+    expect(view.container.querySelectorAll("tbody tr")).toHaveLength(2);
+    expect(rerankMentions(view.container).length).toBeGreaterThan(0);
   });
 });

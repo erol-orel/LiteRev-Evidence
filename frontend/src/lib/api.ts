@@ -3431,12 +3431,17 @@ export async function populateUserScenario(
 /** Why a search's semantic scoring produced no score (api/relevance.empty_scoring_reason).
  *  `reason_code`: `nothing_to_embed` (no article has an abstract), `no_openai_key`,
  *  `cost_ceiling` (the daily OpenAI cost ceiling refused the embeddings, with its figures and
- *  `resumes_at`, midnight in Geneva), `openai_paused` (another pause, `detail` says which), or
- *  `no_scores` (no known fact names it, `detail` carries the pass's error when there is one). */
+ *  `resumes_at`, midnight in Geneva), `openai_paused` (another pause: `pause_kind` names it,
+ *  `detail` is its raw English reason), or `no_scores` (no known fact names it, `detail`
+ *  carries the pass's error when there is one). */
 export interface UnrankedScoring {
   ok: boolean;
   reason_code: 'nothing_to_embed' | 'no_openai_key' | 'cost_ceiling' | 'openai_paused' | 'no_scores' | string;
   reason: string;
+  /** With `openai_paused` (api/relevance.OPENAI_PAUSE_KINDS): `quota` (the quota breaker),
+   *  `disabled` (OPENAI_ENABLED=0), `token_budget` (LLM_DAILY_TOKEN_BUDGET), `refused` (a key or
+   *  model refused by the provider), `other`. */
+  pause_kind?: 'quota' | 'disabled' | 'token_budget' | 'refused' | 'other' | string | null;
   detail?: string | null;
   resumes_at?: string | null;
   spent?: number | null;

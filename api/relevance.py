@@ -974,6 +974,38 @@ EMPTY_SCORING_CAUSES = ("nothing_to_embed", "no_openai_key", "cost_ceiling", "op
 #: Les chiffres du refus du plafond, tels que `llm_usage.cost_ceiling_message` les écrit.
 _CEILING_FIGURES_RE = re.compile(r"\(\$(\d+(?:\.\d+)?) of \$(\d+(?:\.\d+)?) today\)")
 
+#: Les pauses que l'interface dit dans sa langue (`pause_kind`), reconnues à la raison que
+#: `core._openai_pause_reason` rend : une phrase ANGLAISE, écrite par qui pose la pause, que
+#: la page française recopiait telle quelle au milieu de sa phrase. Dans l'ordre :
+#:   quota         le disjoncteur du quota (core._trip_openai_cooldown, sans raison propre :
+#:                 OpenAI a dit le crédit du compte épuisé) ;
+#:   disabled      l'interrupteur OPENAI_ENABLED=0 (llm_usage._refusal) ;
+#:   token_budget  le budget de jetons du jour, LLM_DAILY_TOKEN_BUDGET (llm_usage._refusal) ;
+#:   refused       la clé ou le modèle refusé par le fournisseur (core._pause_after_llm_error).
+#: Une pause qu'aucune ne reconnaît est `other`, dite avec sa raison brute en détail
+#: technique. Le plafond de dépense n'en est pas : il a sa propre cause, `cost_ceiling`.
+OPENAI_PAUSE_KINDS: tuple[tuple[str, str], ...] = (
+    ("quota", "quota circuit breaker"),
+    ("disabled", "OPENAI_ENABLED=0"),
+    ("token_budget", "daily LLM budget reached"),
+    ("refused", "refused by the provider"),
+)
+
+
+def openai_pause_kind(reason: str | None) -> str:
+    """Le genre d'une pause des appels OpenAI, d'après sa raison (`OPENAI_PAUSE_KINDS`)."""
+    text = reason or ""
+    return next((kind for kind, marker in OPENAI_PAUSE_KINDS if marker in text), "other")
+
+
+def _usd(amount: float, lang: str | None) -> str:
+    """Un montant en dollars dans la langue de la phrase : « 10,02 » en français, comme le
+    reste de l'interface française (« AUC 0,585 »), « 10.02 » en anglais."""
+    en = f"{amount:,.2f}"
+    if isinstance(lang, str) and lang.strip().lower().startswith("en"):
+        return en
+    return en.replace(",", "\u202f").replace(".", ",")
+
 
 def empty_scoring_reason(report: dict | None, scorable: int | None,
                          lang: str | None = None) -> dict[str, Any]:
@@ -989,9 +1021,10 @@ def empty_scoring_reason(report: dict | None, scorable: int | None,
 
     Dans l'ordre : rien à comparer (aucun résumé), aucune clé configurée, le plafond
     quotidien (avec sa remise à zéro, `resumes_at`, et ses chiffres), une autre pause en
-    vigueur (avec sa raison, `detail`), et sinon `no_scores`, avec l'erreur du passage
-    quand il en a une. Ce qu'un fournisseur a répondu passe par `redact_keys` : il peut
-    citer une URL, donc une clé.
+    vigueur (avec son genre, `pause_kind`, que l'interface dit dans sa langue, et sa raison
+    brute, `detail`), et sinon `no_scores`, avec l'erreur du passage quand il en a une. Les
+    montants s'écrivent dans la langue de la phrase (« 10,02 $ » en français). Ce qu'un
+    fournisseur a répondu passe par `redact_keys` : il peut citer une URL, donc une clé.
 
     Rend {"ok": False, "reason_code", "reason", ...} : `reason` en clair dans la langue
     demandée (le journal, l'API), `reason_code` pour l'interface, qui le traduit."""
@@ -1038,8 +1071,9 @@ def empty_scoring_reason(report: dict | None, scorable: int | None,
             "resumes_at": resets.isoformat(),
             "spent": spent, "ceiling": ceiling,
         })
-        _fig_fr = f" ({spent:.2f} $ sur {ceiling:.2f} $ aujourd'hui)" if spent is not None else ""
-        _fig_en = f" (${spent:.2f} of ${ceiling:.2f} today)" if spent is not None else ""
+        _fig_fr = (f" ({_usd(spent, 'fr')} $ sur {_usd(ceiling, 'fr')} $ aujourd'hui)"
+                   if spent is not None else "")
+        _fig_en = f" (${_usd(spent, 'en')} of ${_usd(ceiling, 'en')} today)" if spent is not None else ""
         out["reason"] = _msg(
             lang,
             f"Le budget OpenAI du jour est épuisé{_fig_fr} : le plafond quotidien de dépense a "
@@ -1051,17 +1085,37 @@ def empty_scoring_reason(report: dict | None, scorable: int | None,
         return out
     if pause_text:
         retry = rep.get("retry_after_s")
+        kind = openai_pause_kind(pause_text)
         out.update({
             "reason_code": "openai_paused",
+            "pause_kind": kind,
             "detail": pause_text,
             "retry_after_s": int(retry) if retry else _embedding_pause_left_s(),
         })
+        # La pause dite dans la langue demandée ; la raison brute, anglaise, ne reste qu'en
+        # détail technique, là où elle est la seule à dire quoi (une clé, un modèle refusés).
+        fr_why, en_why = {
+            "quota": ("OpenAI a signalé le quota du compte épuisé (disjoncteur du quota ouvert)",
+                      "OpenAI reported the account's quota as spent (the quota circuit breaker "
+                      "is open)"),
+            "disabled": ("les appels OpenAI sont coupés sur ce serveur (OPENAI_ENABLED=0)",
+                         "OpenAI calls are switched off on this server (OPENAI_ENABLED=0)"),
+            "token_budget": ("le budget quotidien de jetons du serveur est épuisé "
+                             "(LLM_DAILY_TOKEN_BUDGET), jusqu'au changement de jour UTC",
+                             "the server's daily token budget is spent (LLM_DAILY_TOKEN_BUDGET), "
+                             "until the UTC day rolls over"),
+            "refused": ("OpenAI a refusé la clé ou le modèle d'embedding configuré "
+                        f"(détail technique : {pause_text})",
+                        "OpenAI refused the configured key or embedding model "
+                        f"(technical detail: {pause_text})"),
+        }.get(kind, (f"pause sans cause reconnue (détail technique : {pause_text})",
+                     f"a pause of no known cause (technical detail: {pause_text})"))
         out["reason"] = _msg(
             lang,
-            f"Les appels d'embedding OpenAI sont en pause ({pause_text}) : le scoring "
-            "sémantique n'a rien pu plonger. Corpus construit mais non classé.",
-            f"OpenAI embedding calls are paused ({pause_text}): the semantic scoring could "
-            "not embed anything. Corpus built but not ranked.")
+            f"Les appels d'embedding OpenAI sont en pause : {fr_why}. Le scoring sémantique "
+            "n'a rien pu plonger. Corpus construit mais non classé.",
+            f"OpenAI embedding calls are paused: {en_why}. The semantic scoring could not "
+            "embed anything. Corpus built but not ranked.")
         return out
     out["reason_code"] = "no_scores"
     out["detail"] = error or None
