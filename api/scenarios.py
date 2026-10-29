@@ -170,6 +170,13 @@ def _ensure_user_scenarios_table() -> None:
             # n'est pas écrit quand le sous-ensemble pertinent a bougé après que le passage a
             # commencé à le lire (cf. pipeline._sha_of_what_was_read).
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_sha VARCHAR(40)",
+            # L'heure de la base à laquelle ce passage a commencé à LIRE le sous-ensemble
+            # pertinent (pipeline._pipeline_read_mark), écrite et effacée avec son empreinte :
+            # l'épinglage compare le dernier mouvement du corpus à elle, et non à la fin du
+            # passage. Un mouvement daté pendant le passage mais visible seulement après sa
+            # fin (une recherche relancée, dont la transaction de liens finit après la sienne)
+            # est ainsi un mouvement que le passage n'a pas lu (revue de l'intégration de WP-08).
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_read_at TIMESTAMP",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
             # La MÊME question écrite en une phrase, pour les deux scores de pertinence :
@@ -1428,6 +1435,13 @@ _pipeline_jobs_lock = threading.Lock()
 
 _user_scenario_populate_jobs: dict[str, dict] = {}
 _user_scenario_pipeline_jobs: dict[str, dict] = {}
+#: Un pipeline qui a fini ses étapes en laissant son extraction tourner en arrière-plan :
+#: son job (`job`, le dict de ce passage-là), ce qu'il a lu (`sha`) et depuis quand
+#: (`read_from`), jusqu'à ce que la fin de l'extraction écrive sa date et son empreinte
+#: (pipeline._close_pipeline_after_extraction). Lu par l'épinglage
+#: (`_pipeline_awaits_its_extraction`), sous `_pipeline_jobs_lock`. À côté du job et non
+#: dedans : la route de statut sert le job tel quel.
+_pipelines_awaiting_extraction: dict[str, dict] = {}
 
 #: Silence au-delà duquel une entrée « en cours » est tenue pour morte : un fil tué ou
 #: pendu sur une socket répondait « already_running » jusqu'au redémarrage suivant (audit
@@ -1812,17 +1826,19 @@ def _pipeline_is_current(scenario_id: str, query: str | None, lang: str | None) 
     empreinte n'est alors pas écrite, cf. `pipeline.pipeline_produced_its_outputs`), un
     corpus qui a bougé.
 
-    « Depuis » se lit à `pipeline_done_at`, la fin du dernier passage allé au bout (la même
-    colonne qui dit qu'un scénario n'est plus neuf, cf. schema_boot.new_scenario_sql) : un
-    mouvement d'après la rend périmée. Un mouvement fait par un autre PENDANT le passage,
-    après qu'il a commencé à lire le sous-ensemble pertinent, compte aussi : la fin du
-    passage n'écrit alors pas d'empreinte (pipeline._sha_of_what_was_read), et l'épinglage
-    relance."""
+    « Depuis » se lit à `pipeline_done_read_at`, l'heure à laquelle ce passage a commencé à
+    LIRE le sous-ensemble pertinent, écrite avec son empreinte, et non à `pipeline_done_at`,
+    la fin du passage (la colonne qui dit aussi qu'un scénario n'est plus neuf, cf.
+    schema_boot.new_scenario_sql). Un mouvement fait par un autre PENDANT le passage est
+    daté de sa propre transaction : commencée avant la fin du passage et validée après, elle
+    restait invisible à la fin et datée avant elle, et l'épinglage répondait « à jour » sur
+    un brief qui ne l'avait pas lue. Comparé à l'heure de lecture, il la suit et relance.
+    Une empreinte sans heure de lecture ne dit pas depuis quand : faux."""
     try:
         from .scenario_store import corpus_moved_at, is_stale
         with engine.connect() as _c:
             row = _c.execute(text(
-                "SELECT pipeline_status, pipeline_done_at, pipeline_done_sha "
+                "SELECT pipeline_status, pipeline_done_sha, pipeline_done_read_at "
                 "FROM user_scenarios WHERE id = :sid"), {"sid": scenario_id}).mappings().first()
             moved = corpus_moved_at(_c, scenario_id)
     except Exception as _e:                                  # noqa: BLE001 - dans le doute, on relance
@@ -1830,9 +1846,44 @@ def _pipeline_is_current(scenario_id: str, query: str | None, lang: str | None) 
         return False
     if not row or row.get("pipeline_status") != "done" or not row.get("pipeline_done_sha"):
         return False
+    if row.get("pipeline_done_read_at") is None:
+        return False
     if row["pipeline_done_sha"] != pipeline_run_sha(scenario_id, query, lang):
         return False
-    return not is_stale(row.get("pipeline_done_at"), moved)
+    return not is_stale(row["pipeline_done_read_at"], moved)
+
+
+def _pipeline_awaits_its_extraction(scenario_id: str, query: str | None, lang: str | None) -> bool:
+    """Le dernier pipeline a fini ses étapes en laissant son extraction tourner en
+    arrière-plan, il a lu la même question, le même seuil, la même langue et la même
+    nature, et le sous-ensemble pertinent n'a pas bougé depuis qu'il a commencé à le lire :
+    la fin de l'extraction écrira sa date et son empreinte
+    (pipeline._close_pipeline_after_extraction).
+
+    Jusque-là, la base ne porte ni l'une ni l'autre (#419 : un passage dont l'extraction
+    tourne n'est pas allé au bout), et un épinglage sans changement relançait un pipeline
+    complet à côté de l'extraction, des heures durant sur un grand corpus : la recherche
+    de nouveau, le PICO et les métadonnées des nouveaux liens, le clustering et les
+    générateurs, pour retrouver la même extraction partielle et finir de la même façon
+    (audit A4-22). Lu en mémoire : l'entrée n'existe que tant que la fin de l'extraction n'a
+    pas tout écrit, et seulement pour le job de ce passage-là ; un redémarrage l'efface avec
+    l'extraction, et l'épinglage relance. Faux au moindre doute."""
+    with _pipeline_jobs_lock:
+        entry = _pipelines_awaiting_extraction.get(scenario_id)
+        job = _user_scenario_pipeline_jobs.get(scenario_id)
+    if not entry or job is None or entry.get("job") is not job or job.get("overall_status") != "done":
+        return False
+    sha, read_from = entry.get("sha"), entry.get("read_from")
+    if not sha or read_from is None or sha != pipeline_run_sha(scenario_id, query, lang):
+        return False
+    try:
+        from .scenario_store import corpus_moved_at, is_stale
+        with engine.connect() as _c:
+            moved = corpus_moved_at(_c, scenario_id)
+    except Exception as _e:                                  # noqa: BLE001 - dans le doute, on relance
+        logger.warning(f"_pipeline_awaits_its_extraction {scenario_id}: {_e}")
+        return False
+    return not is_stale(read_from, moved)
 
 
 def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOURCE,
@@ -1851,8 +1902,10 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
 
     `only_if_changed` (l'épinglage) : rien n'est lancé, et 'up_to_date' est rendu, quand le
     dernier pipeline fini a lu la même question, le même seuil, la même langue et la même
-    nature, et produit ses sorties, sur un corpus qui n'a pas bougé (audit A4-22). Un POST
-    /pipeline explicite relance toujours."""
+    nature, et produit ses sorties, sur un corpus qui n'a pas bougé (audit A4-22), et
+    aussi quand ce dernier pipeline a fini ses étapes et que seule son extraction tourne
+    encore, sur ce même état (`_pipeline_awaits_its_extraction`). Un POST /pipeline
+    explicite relance toujours."""
     from .pipeline import _run_user_scenario_full_pipeline  # lazy: pipeline is loaded after this module
     import threading
     try:
@@ -1864,6 +1917,10 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
         return "no_query"
     if only_if_changed and _pipeline_is_current(scenario_id, query, lang):
         logger.info(f"Pipeline {scenario_id}: rien n'a changé depuis le dernier passage fini, pas de relance.")
+        return "up_to_date"
+    if only_if_changed and _pipeline_awaits_its_extraction(scenario_id, query, lang):
+        logger.info(f"Pipeline {scenario_id}: rien n'a changé depuis le dernier passage, dont seule "
+                    f"l'extraction tourne encore : sa fin l'écrira, pas de relance.")
         return "up_to_date"
     import time as _t
     with _pipeline_jobs_lock:

@@ -60,10 +60,12 @@ REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_at
 # created with its one-time backfill by api/scenarios.py `_ensure_pipeline_done_at`), the
 # mark of a pipeline the daily cost ceiling stopped (`pipeline_budget_paused_at`) and that of
 # a search a restart cut and did not relaunch (`populate_interrupted_at`); what the last
-# finished pipeline read (`pipeline_done_sha`, written with `pipeline_done_at`): the pin reads
-# both to decide whether a run is needed at all.
+# finished pipeline read (`pipeline_done_sha`, written with `pipeline_done_at`) and when it
+# began reading it (`pipeline_done_read_at`, written and cleared with the sha): the pin reads
+# them to decide whether a run is needed at all.
 REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "pipeline_restarts",
-                             "created_at", "populate_interrupted_at", "pipeline_done_sha"}
+                             "created_at", "populate_interrupted_at", "pipeline_done_sha",
+                             "pipeline_done_read_at"}
 
 # The score-pass table, created at startup by api/schema_boot.py, and the column that keeps
 # the question's vector between passes.
