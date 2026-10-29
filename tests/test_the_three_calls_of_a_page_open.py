@@ -1,0 +1,326 @@
+"""The calls behind every page open (WP-14).
+
+Production, 28 October 2026, measured by the browser walk: the home page reached network
+idle after 9 to 20 s and the scenario page after 13 to 16 s, each dominated by one call.
+
+- `/filters-options` (every page): seven `SELECT DISTINCT` scans of the library for seven
+  lists, six of which no screen read, to frame a year slider with two integers: 6 to 17 s,
+  141 KB (audit A0-03, A4-12). Replaced by `/corpus/year-bounds`, one statement, cached.
+- `/user-scenarios/{id}/embedding-status` (every scenario page): a correlated NOT EXISTS
+  per summary chunk, an aggregate over every full-text chunk of the library, and a pending
+  rule of its own: 5 to 10 s (audit A0-05, A4-23). Pinned here by the shape of its SQL and
+  by what it counts; the screen reads it only while its panel is visible
+  (frontend/src/components/useEmbeddingStatus.test.tsx).
+- The scenario list is pinned in tests/test_scenario_list_payload.py.
+
+And, read on the same page opens: the corpus route's later pages, which recomputed the
+scenario's counters and distributions for each page (the distributions part of A4-20);
+`GET /settings`, which ran `SELECT *` and dragged the cached JSON blobs out of the database
+(A3-25); and the dormant flag of the rerank threshold, computed by two formulas (A3-27).
+"""
+from contextlib import contextmanager
+import inspect
+import re
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+
+import main  # noqa: E402
+from api import corpus as C  # noqa: E402
+from api import relevance as R  # noqa: E402
+from api import scenarios as SC  # noqa: E402
+from api import schema_boot as SB  # noqa: E402
+from api.scenario_store import DEFAULT_RERANK_THRESHOLD, rerank_threshold_view  # noqa: E402
+from conftest import ensure_document_columns  # noqa: E402
+
+SID = "usr-page-open-test"
+DOCS = range(9700, 9720)
+
+
+def _engine_ok() -> bool:
+    try:
+        with main.engine.connect():
+            return True
+    except Exception:
+        return False
+
+
+@contextmanager
+def _statements():
+    """Every SQL statement `main.engine` sends while the block runs."""
+    from sqlalchemy import event
+    seen: list[str] = []
+
+    def _on(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+    event.listen(main.engine, "before_cursor_execute", _on)
+    try:
+        yield seen
+    finally:
+        event.remove(main.engine, "before_cursor_execute", _on)
+
+
+def _client():
+    from fastapi.testclient import TestClient
+    return TestClient(main.app)
+
+
+# ── /corpus/year-bounds ──────────────────────────────────────────────────────
+
+@pytest.fixture()
+def years(db_conn):
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    ensure_document_columns(db_conn.cursor())
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9690 AND 9699")
+        # Two implausible years (a parsing accident) and one without a year: none of them
+        # may frame the slider.
+        cur.execute("INSERT INTO literature_document (id, title, source, year) VALUES "
+                    "(9690, 'Too old', 'pubmed', 1500), (9691, 'Too new', 'pubmed', 2999), "
+                    "(9692, 'No year', 'pubmed', NULL), (9693, 'Old', 'pubmed', 1801), "
+                    "(9694, 'Recent', 'pubmed', 2024)")
+    C._YEAR_BOUNDS_CACHE.update(at=None, value=None)
+    yield db_conn
+    C._YEAR_BOUNDS_CACHE.update(at=None, value=None)
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9690 AND 9699")
+
+
+def test_the_year_bounds_are_one_statement_then_none(years):
+    with years.cursor() as cur:
+        cur.execute("SELECT MIN(year), MAX(year) FROM literature_document "
+                    "WHERE year >= 1800 AND year <= EXTRACT(YEAR FROM CURRENT_DATE)::int")
+        expected = cur.fetchone()
+    with _statements() as first:
+        got = main.get_corpus_year_bounds()
+    assert len(first) == 1 and "MIN(year)" in first[0], first
+    assert (got["year_min"], got["year_max"]) == tuple(expected)
+    assert got["year_min"] <= 1801 and 2024 <= got["year_max"] < 2999
+    with _statements() as again:
+        assert main.get_corpus_year_bounds() == got
+    assert again == [], "served from memory for ten minutes"
+
+
+def test_the_year_bounds_route_answers_two_integers(years):
+    r = _client().get("/corpus/year-bounds")
+    assert r.status_code == 200, r.text
+    assert set(r.json()) == {"year_min", "year_max"}
+    assert len(r.content) < 100
+
+
+def test_the_year_bounds_are_read_from_an_index():
+    assert "ix_litdoc_year" in dict(SB.PAGE_OPEN_INDEXES)
+    assert dict(SB.PAGE_OPEN_INDEXES)["ix_litdoc_year"] == (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_litdoc_year ON literature_document (year)")
+    assert C.YEAR_BOUNDS_TTL_S == 600.0
+
+
+def test_filters_options_is_gone():
+    paths = {getattr(r, "path", None) for r in main.app.routes}
+    assert "/filters-options" not in paths and "/corpus/year-bounds" in paths
+    assert not hasattr(main, "get_filter_options")
+    assert _client().get("/filters-options").status_code == 404
+
+
+# ── /embedding-status ────────────────────────────────────────────────────────
+
+def test_the_embedding_status_sql_has_the_right_shape():
+    sql = SC.embedding_status_sql()
+    from api.pipeline import _EMB_TODO_SQL
+    # No correlated NOT EXISTS per summary chunk: the full-text documents are joined.
+    assert "NOT EXISTS" not in sql and "EXISTS (" not in sql
+    assert "FULL JOIN ft ON ft.document_id = ta.document_id" in sql
+    # Every chunk read is one of the scenario's: both aggregates start from `scen`.
+    assert sql.count("FROM scen s") == 2
+    assert len(re.findall(r"FROM document_chunk\b", sql)) == 0, "the chunks are joined to the scenario"
+    assert ":sid" in sql and sql.count("FROM article_scenarios") == 1
+    # The worker's rule, the same string, for "pending".
+    assert _EMB_TODO_SQL in sql
+    assert "embedding_attempts" in _EMB_TODO_SQL and "LENGTH(c.content) > 20" in _EMB_TODO_SQL
+    # One statement for the chunks: the route runs it, and no other chunk aggregate.
+    route = inspect.getsource(SC.get_user_scenario_embedding_status)
+    assert "embedding_status_sql()" in route and "document_chunk" not in route
+
+
+def test_the_chunk_index_is_built_without_blocking_writes():
+    ddl = dict(SB.PAGE_OPEN_INDEXES)["ix_doc_chunk_doc_type"]
+    assert ddl.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_doc_chunk_doc_type ")
+    assert "ON document_chunk (document_id, chunk_type)" in ddl
+    perf = inspect.getsource(SB._ensure_performance_indexes)
+    assert "for _name, _ddl in PAGE_OPEN_INDEXES:" in perf and "_ensure_concurrent_index(_name, _ddl)" in perf
+
+
+@pytest.fixture()
+def chunks(db_conn):
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    created_chunk_table = ensure_document_columns(db_conn.cursor())
+    with db_conn.cursor() as cur:
+        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
+        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding_attempts INTEGER DEFAULT 0")
+        cur.execute("DELETE FROM document_chunk WHERE document_id BETWEEN 9700 AND 9719")
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9700 AND 9719")
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters) "
+                    "VALUES (%s, 'Page open', 'dengue', 'boolean', '{}')", (SID,))
+        long_text = "A summary long enough for the worker to embed it."
+        for doc in (9700, 9701, 9702, 9703):
+            cur.execute("INSERT INTO literature_document (id, title, source, abstract) "
+                        "VALUES (%s, %s, 'pubmed', %s)", (doc, f"Doc {doc}", long_text))
+            cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) "
+                        "VALUES (%s, %s, 0.9)", (SID, doc))
+        # 9700: abstract-only, embedded.  9701: abstract-only, pending.
+        # 9702: full text; its summary waits (the worker embeds it), one section embedded,
+        #       one pending, one refused three times (given up).
+        # 9703: abstract-only, its summary refused three times: given up, not pending.
+        rows = [
+            (9700, "title_abstract", long_text, "[1]", 0),
+            (9701, "title_abstract", long_text, None, 0),
+            (9702, "title_abstract", long_text, None, 0),
+            (9702, "fulltext_section", long_text, "[1]", 0),
+            (9702, "fulltext_section", long_text, None, 0),
+            (9702, "fulltext_section", long_text, None, 3),
+            (9703, "title_abstract", long_text, None, 3),
+        ]
+        for i, (doc, kind, content, emb, attempts) in enumerate(rows):
+            cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, "
+                        "embedding, embedding_attempts) VALUES (%s, %s, %s, %s, %s, %s)",
+                        (doc, i, content, kind, emb, attempts))
+        # A full-text chunk of ANOTHER scenario's document: never read here.
+        cur.execute("INSERT INTO literature_document (id, title, source, abstract) "
+                    "VALUES (9719, 'Elsewhere', 'pubmed', 'x')")
+        cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
+                    "VALUES (9719, 0, %s, 'fulltext_section')", (long_text,))
+    yield db_conn
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM document_chunk WHERE document_id BETWEEN 9700 AND 9719")
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9700 AND 9719")
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+        if created_chunk_table:
+            cur.execute("DROP TABLE document_chunk")
+
+
+def test_the_embedding_status_counts_what_the_worker_will_do(chunks):
+    st = main.get_user_scenario_embedding_status(SID)
+    ta, ft, ao = st["title_abstract_chunks"], st["fulltext"], st["abstract_only"]
+    # The summary of the full-text document is pending: the worker embeds it.
+    assert (ta["total_docs"], ta["embedded_docs"], ta["pending_docs"]) == (4, 1, 2)
+    assert (ft["total_docs"], ft["total_chunks"], ft["embedded_chunks"], ft["pending_chunks"]) == (1, 3, 1, 1)
+    assert (ft["docs_pending"], ft["docs_fully_embedded"]) == (1, 0)
+    # Abstract-only: the three documents without a full text, by the join, not a subtraction.
+    assert (ao["total_docs"], ao["pending_docs"], ao["embedded_docs"]) == (3, 1, 2)
+    assert st["total_pending_chunks"] == 3                      # 9701, 9702's summary, 9702's section
+    assert st["docs_pending"] == 2                              # 9701 and 9702, each once
+    assert st["given_up_chunks"] == 2                           # refused three times: not waited for
+    assert st["status"] == "partial"
+
+
+def test_a_corpus_whose_only_leftovers_were_given_up_is_complete(chunks):
+    with chunks.cursor() as cur:
+        cur.execute("UPDATE document_chunk SET embedding = '[1]' WHERE document_id BETWEEN 9700 AND 9703 "
+                    "AND COALESCE(embedding_attempts, 0) < 3")
+    st = main.get_user_scenario_embedding_status(SID)
+    assert st["total_pending_chunks"] == 0 and st["status"] == "complete", st["status_label"]
+
+
+# ── the corpus route: a later page reads its articles only ───────────────────
+
+def test_a_later_page_of_the_corpus_skips_the_counters_and_the_distributions(chunks, monkeypatch):
+    calls: list[str] = []
+    real = SC.scenario_counts
+    monkeypatch.setattr(SC, "scenario_counts", lambda *a, **k: calls.append("counts") or real(*a, **k))
+    first = main.get_user_scenario_corpus(SID, limit=2, offset=0, abstract_chars=None)
+    assert calls == ["counts"] and first["page_only"] is False
+    assert first["total"] == 4 and first["year_distribution"] is not None and "counts" in first
+    with _statements() as seen:
+        later = main.get_user_scenario_corpus(SID, limit=2, offset=2, abstract_chars=None)
+    assert calls == ["counts"], "a later page does not recount the scenario"
+    assert later["page_only"] is True and len(later["articles"]) == 2
+    for key in ("total", "counts", "filtered_total", "year_distribution", "source_distribution",
+                "source_breakdown", "above_threshold", "relevant"):
+        assert key not in later, key
+    assert not any("GROUP BY d.year" in s or "GROUP BY d.source" in s for s in seen)
+    assert {a["id"] for a in first["articles"]} | {a["id"] for a in later["articles"]} == {9700, 9701, 9702, 9703}
+
+
+# ── GET /settings ────────────────────────────────────────────────────────────
+
+@pytest.fixture()
+def settings_row(db_conn):
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
+        if cur.fetchone()[0]:
+            main._ensure_scenario_settings_table()
+        for ensure in ("_ensure_variables_columns", "_ensure_model_spec_columns"):
+            if hasattr(main, ensure):
+                getattr(main, ensure)()
+        cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        cur.execute("INSERT INTO scenario_settings (scenario_id, similarity_threshold, rerank_threshold, "
+                    "clustering_json, evidence_brief_json, variables_json, updated_at) "
+                    "VALUES (%s, 0.6, 0.64, %s::jsonb, '{}'::jsonb, 'null'::jsonb, NOW())",
+                    (SID, '{"clusters": [' + ",".join(['{"x": 1}'] * 5000) + "]}"))
+    yield db_conn
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
+
+
+def test_settings_select_the_scalars_and_flag_the_blobs_in_the_database(settings_row):
+    with _statements() as seen:
+        r = _client().get(f"/scenarios/{SID}/settings")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert not any("SELECT *" in s for s in seen), seen
+    read = [s for s in seen if '"has:' in s]
+    assert len(read) == 1, seen
+    # The blobs appear only inside their flags, never as a selected column.
+    assert '"ss"."clustering_json"' not in read[0] and 'ss."clustering_json",' not in read[0]
+    assert 'jsonb_typeof(ss."clustering_json") IS NOT NULL' in read[0]
+    assert body["cached"]["clustering"] is True
+    # An empty object and a JSON null are not a cached artefact, as `bool()` said before.
+    assert body["cached"]["evidence_brief"] is False and body["cached"]["variables"] is False
+    assert "clustering_json" not in body and len(r.content) < 2_000
+    assert body["similarity_threshold"] == 0.6 and body["scenario_id"] == SID
+
+
+# ── one rerank_threshold_view for GET and PATCH ──────────────────────────────
+
+def test_the_rerank_view_is_one_formula(monkeypatch):
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", False)
+    assert rerank_threshold_view(0.64) == {"rerank_threshold": DEFAULT_RERANK_THRESHOLD,
+                                           "rerank_threshold_stored": 0.64,
+                                           "rerank_threshold_dormant": True}
+    assert rerank_threshold_view(None)["rerank_threshold_dormant"] is False
+    assert rerank_threshold_view(0)["rerank_threshold_dormant"] is False
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
+    assert rerank_threshold_view(0.64) == {"rerank_threshold": 0.64, "rerank_threshold_stored": 0.64,
+                                           "rerank_threshold_dormant": False}
+    get_src = inspect.getsource(R.get_scenario_settings)
+    patch_src = inspect.getsource(R.update_scenario_settings)
+    for src in (get_src, patch_src):
+        assert "rerank_threshold_view(" in src
+        assert "rerank_threshold_dormant\"]" not in src and "not CROSS_ENCODER_ENABLED and bool(" not in src
+
+
+def test_get_and_patch_agree_on_a_dormant_threshold(settings_row, monkeypatch):
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", False)
+    with settings_row.cursor() as cur:
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters) "
+                    "VALUES (%s, 'Page open', 'dengue', 'boolean', '{}') ON CONFLICT (id) DO NOTHING", (SID,))
+    try:
+        c = _client()
+        got = c.get(f"/scenarios/{SID}/settings").json()
+        patched = c.patch(f"/scenarios/{SID}/settings", json={"rerank_threshold": 0.64},
+                          headers={"X-API-Key": "test-write-key"}).json()
+        keys = ("rerank_threshold", "rerank_threshold_stored", "rerank_threshold_dormant")
+        assert {k: got[k] for k in keys} == {k: patched[k] for k in keys} == {
+            "rerank_threshold": 0.0, "rerank_threshold_stored": 0.64, "rerank_threshold_dormant": True}
+    finally:
+        with settings_row.cursor() as cur:
+            cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))

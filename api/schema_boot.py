@@ -170,6 +170,28 @@ _DOI_LOWER_INDEX_SQL = (f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {DOI_LOWER_IND
                         "ON literature_document (LOWER(doi)) WHERE doi IS NOT NULL")
 
 
+#: The indexes behind the three calls of every page open (WP-14), each built CONCURRENTLY
+#: by `_ensure_performance_indexes` for the same reason as DOI_LOWER_INDEX: each is new on
+#: the first restart that knows it, over a production table its writers keep busy.
+#:  - `ix_litdoc_year`: `/corpus/year-bounds` reads MIN and MAX of the year from the two
+#:    ends of the index instead of scanning the library;
+#:  - `ix_doc_chunk_doc_type`: `/embedding-status` joins a scenario's documents to their
+#:    summary and full-text chunks, by document and type;
+#:  - `ix_ars_decided`: the scenario list counts the inclusions and exclusions of every
+#:    scenario, and only the decided links are read (a few thousand of the links).
+PAGE_OPEN_INDEXES = (
+    ("ix_litdoc_year",
+     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_litdoc_year ON literature_document (year)"),
+    ("ix_doc_chunk_doc_type",
+     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_doc_chunk_doc_type "
+     "ON document_chunk (document_id, chunk_type)"),
+    ("ix_ars_decided",
+     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_ars_decided "
+     "ON article_scenarios (scenario_id, screening_status) "
+     "WHERE screening_status IN ('included', 'excluded')"),
+)
+
+
 def _ensure_concurrent_index(name: str, ddl: str) -> str:
     """Un index bâti CONCURRENTLY, donc hors de toute transaction (AUTOCOMMIT), sans
     bloquer les écritures, comme les index trigramme. Une construction interrompue (un
@@ -264,6 +286,8 @@ def _ensure_performance_indexes() -> None:
             logger.warning(f"_ensure_performance_indexes (btree) « {ddl[:60]}… » : {e}")
     _ensure_title_doi_unique_index()
     _ensure_concurrent_index(DOI_LOWER_INDEX, _DOI_LOWER_INDEX_SQL)
+    for _name, _ddl in PAGE_OPEN_INDEXES:
+        _ensure_concurrent_index(_name, _ddl)
 
     # 2) Index ANN pgvector (HNSW, cosinus). CONCURRENTLY → hors transaction, ne
     # bloque pas les écritures. Accélère « ORDER BY embedding <=> q LIMIT k » qui

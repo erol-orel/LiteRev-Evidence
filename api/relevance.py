@@ -32,7 +32,6 @@ from .core import (
 )
 from .documents import _truncate_to_tokens
 from .scenario_store import (
-    DEFAULT_RERANK_THRESHOLD,
     _get_scenario_rerank_threshold,
     _get_scenario_threshold,
     _get_user_scenario_or_404,
@@ -45,6 +44,7 @@ from .scenario_store import (
     relevant_ids_among,
     mark_corpus_change,
     mark_corpus_moved,
+    rerank_threshold_view,
     scenario_rerank_threshold_sql,
     scenario_threshold_info,
     scenario_threshold_sql,
@@ -2314,6 +2314,40 @@ def _blob_key(column: str) -> str:
     return column[:-5] if column.endswith("_json") else column
 
 
+#: Les types des colonnes JSON de `scenario_settings` : jamais servies par /settings.
+_JSON_COLUMN_TYPES = ("json", "jsonb")
+
+
+def _settings_columns(conn) -> list[tuple[str, str]]:
+    """Les colonnes VIVANTES de `scenario_settings` (nom, type), lues dans le catalogue.
+    La table reçoit ses colonnes de plusieurs modules, au démarrage ou à leur première
+    utilisation : une liste écrite ici en nommerait une qui manque sur une base, et la
+    lecture répondrait 500. Une lecture de `pg_attribute` par son OID, sans coût."""
+    return [(str(r[0]), str(r[1])) for r in conn.execute(text("""
+        SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+        FROM pg_attribute a
+        WHERE a.attrelid = to_regclass('scenario_settings') AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
+    """)).all()]
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _blob_present_sql(column: str, typ: str) -> str:
+    """Le drapeau « en cache » d'une colonne JSON, calculé DANS la base : la valeur ne
+    voyage pas (`jsonb_typeof(col) IS NOT NULL`, audit A3-25). Il garde le sens du
+    `bool(valeur)` qu'il remplace : NULL, le null JSON et un objet, une liste ou une
+    chaîne vides ne sont pas un artefact en cache."""
+    col = f"ss.{_quote_ident(column)}"
+    if typ not in _JSON_COLUMN_TYPES:
+        return f"COALESCE({col} IS NOT NULL AND CAST({col} AS text) <> '', FALSE)"
+    v = col if typ == "jsonb" else f"CAST({col} AS jsonb)"
+    return (f"COALESCE(jsonb_typeof({v}) IS NOT NULL AND jsonb_typeof({v}) <> 'null'"
+            f" AND {v} NOT IN ('{{}}'::jsonb, '[]'::jsonb, '\"\"'::jsonb), FALSE)")
+
+
 @app.get("/scenarios/{scenario_id}/settings")
 def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
     """Retourne les paramètres du scénario (seuil, dates de génération, variables validées).
@@ -2321,7 +2355,10 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
     Les artefacts JSON en cache (brief, variables, clustering, graphe, actions) ne sont
     PAS renvoyés : chacun a son endpoint. Avec `SELECT *`, la page scénario téléchargeait
     à chaque ouverture, pour lire un seul seuil, le clustering complet et le graphe de
-    connaissances (2,5 Mo pour 25 000 articles). Seule leur présence est indiquée.
+    connaissances (2,5 Mo pour 25 000 articles). Seule leur présence est indiquée, et elle
+    est calculée DANS la base : la requête ne lit que les colonnes scalaires et, pour
+    chaque colonne JSON, un booléen (audit A3-25). Le `SELECT *` les faisait encore sortir
+    de la base à chaque ouverture de page, pour les jeter dans Python.
 
     `similarity_threshold` est le seuil EN VIGUEUR (jamais un NULL ni une valeur stockée
     d'office), et `threshold_chosen` dit si une personne l'a réglé : un seuil de départ
@@ -2329,13 +2366,23 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
 
     `rerank_threshold` est de même celui EN VIGUEUR, donc 0 quand le cross-encoder est
     éteint ; `rerank_threshold_stored` garde la valeur réglée et `rerank_threshold_dormant`
-    dit que les deux diffèrent. Trois clés plutôt qu'une parce qu'un curseur qui montre
-    0,6412 sans filtrer rien, ou un 0 qui effacerait de l'écran un réglage que la base
-    porte encore, mentent tous les deux."""
+    dit que les deux diffèrent (`rerank_threshold_view`, la même lecture que le PATCH).
+    Trois clés plutôt qu'une parce qu'un curseur qui montre 0,6412 sans filtrer rien, ou
+    un 0 qui effacerait de l'écran un réglage que la base porte encore, mentent tous les
+    deux."""
     with engine.connect() as conn:
-        row = conn.execute(text("""
-            SELECT * FROM scenario_settings WHERE scenario_id = :sid
-        """), {"sid": scenario_id}).mappings().first()
+        columns = _settings_columns(conn)
+        blobs = [(n, t) for n, t in columns if t in _JSON_COLUMN_TYPES or n in _SETTINGS_BLOB_COLUMNS]
+        blob_names = {n for n, _ in blobs}
+        scalars = [n for n, _ in columns if n not in blob_names]
+        row = None
+        if scalars:
+            select = ", ".join([f"ss.{_quote_ident(n)}" for n in scalars]
+                               + [f"{_blob_present_sql(n, t)} AS {_quote_ident('has:' + n)}"
+                                  for n, t in blobs])
+            row = conn.execute(text(f"""
+                SELECT {select} FROM scenario_settings ss WHERE ss.scenario_id = :sid
+            """), {"sid": scenario_id}).mappings().first()
     info = scenario_threshold_info(scenario_id)
     if not row:
         return {
@@ -2343,27 +2390,21 @@ def get_scenario_settings(scenario_id: str) -> dict[str, Any]:
             "similarity_threshold": info["threshold"],
             "threshold_chosen": False,
             "similarity_threshold_set_at": None,
-            "rerank_threshold": DEFAULT_RERANK_THRESHOLD,
-            "rerank_threshold_stored": DEFAULT_RERANK_THRESHOLD,
-            "rerank_threshold_dormant": False,
+            **rerank_threshold_view(None),
             "double_blind_below_sample": 0,
             "brief_generated_at": None,
             "variables_validated": False,
             "variables_generated_at": None,
             "cached": {_blob_key(c): False for c in _SETTINGS_BLOB_COLUMNS},
         }
-    out = {k: v for k, v in dict(row).items() if k not in _SETTINGS_BLOB_COLUMNS}
+    out = {k: v for k, v in dict(row).items() if not k.startswith("has:")}
     out["similarity_threshold"] = info["threshold"]
     out["threshold_chosen"] = info["chosen"]
     # NULL en base veut dire « jamais réglé », et la porte le lit comme 0. L'interface doit
     # lire la même chose, sans quoi le curseur s'afficherait vide sur un corpus non filtré.
-    _stored = out.get("rerank_threshold")
-    _stored = DEFAULT_RERANK_THRESHOLD if _stored is None else float(_stored)
-    out["rerank_threshold"] = _get_scenario_rerank_threshold(scenario_id)
-    out["rerank_threshold_stored"] = _stored
-    out["rerank_threshold_dormant"] = _stored != out["rerank_threshold"]
+    out.update(rerank_threshold_view(out.get("rerank_threshold")))
     out["double_blind_below_sample"] = int(out.get("double_blind_below_sample") or 0)
-    out["cached"] = {_blob_key(c): bool(row.get(c)) for c in _SETTINGS_BLOB_COLUMNS if c in row}
+    out["cached"] = {_blob_key(n): bool(row[f"has:{n}"]) for n, _ in blobs}
     return out
 
 
@@ -2531,15 +2572,10 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             "similarity_threshold": info["threshold"],
             "threshold_chosen": info["chosen"],
             "similarity_threshold_set_at": info["set_at"],
-            # En vigueur, stocké, et si les deux diffèrent : la même lecture que le GET,
-            # sans quoi l'écran afficherait après un PATCH un seuil que la porte n'applique
-            # pas, et le rechargement le contredirait.
-            "rerank_threshold": _get_scenario_rerank_threshold(scenario_id),
-            "rerank_threshold_stored": (float(updated_row["rerank_threshold"])
-                                        if updated_row["rerank_threshold"] is not None
-                                        else DEFAULT_RERANK_THRESHOLD),
-            "rerank_threshold_dormant": not CROSS_ENCODER_ENABLED and bool(
-                updated_row["rerank_threshold"]),
+            # En vigueur, stocké, et si les deux diffèrent : la même lecture que le GET
+            # (`rerank_threshold_view`), sans quoi l'écran afficherait après un PATCH un
+            # seuil que la porte n'applique pas, et le rechargement le contredirait.
+            **rerank_threshold_view(updated_row["rerank_threshold"]),
             "double_blind_below_sample": int(updated_row["double_blind_below_sample"] or 0),
             "variables_validated": bool(updated_row["variables_validated"]),
             "updated_at": updated_row["updated_at"].isoformat() if updated_row["updated_at"] else None,

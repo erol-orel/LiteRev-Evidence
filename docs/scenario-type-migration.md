@@ -175,11 +175,10 @@ done
       still on Way A; `/search` (and `/ask`) now match corpus/stats/PRISMA/RAG.
       Validated on local PG: identical to Way A where `article_scenarios` mirrors
       `scenario_type` (no cross-scoring), and the correct superset once a document
-      is scored into a scenario it wasn't ingested under. Facet values in
-      `/filters-options` still come from the `scenario_type` column (which equals
-      `article_scenarios.scenario_id` post-backfill), so the dropdown is unchanged.
-      (User-scenario `usr-*` ids remain excluded from the facet - a separate product
-      decision, untouched.)
+      is scored into a scenario it wasn't ingested under. The facet values that
+      `/filters-options` read from the `scenario_type` column are gone with that
+      route (WP-14, 2026-10-29): no screen read them, and the search page now asks
+      `/corpus/year-bounds` for the two years its slider needs.
 - [ ] Document INSERT still **writes** `scenario_type` (provenance, intended) -
       the only remaining use of the column. No reader depends on it now.
 - [ ] Later: `DROP COLUMN scenario_type` once the provenance write is dropped and a

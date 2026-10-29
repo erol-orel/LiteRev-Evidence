@@ -6,6 +6,8 @@ tools and tests.
 from __future__ import annotations
 
 import os
+import threading
+import time
 from typing import Any
 
 from fastapi import Depends, HTTPException
@@ -46,6 +48,46 @@ def _canonical_source(s: str | None) -> str:
     # Source non fédérée : on garde le nom réel (nettoyé) plutôt que de tout
     # masquer derrière « Autre » - l'utilisateur veut voir TOUTES les sources.
     return (s or "").strip()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The years of the library, for the search page's year slider
+# ─────────────────────────────────────────────────────────────────────────────
+#: The plausible years of a document: earlier, or later than this year, is a parsing
+#: accident, which the slider ignored anyway.
+YEAR_BOUNDS_FLOOR = 1800
+#: How long a read of the bounds is served from memory. A new oldest or newest year is a
+#: rare event, and the slider only frames the search: ten minutes late is harmless.
+YEAR_BOUNDS_TTL_S = 600.0
+YEAR_BOUNDS_SQL = (
+    "SELECT MIN(year) AS year_min, MAX(year) AS year_max FROM literature_document "
+    f"WHERE year >= {YEAR_BOUNDS_FLOOR} AND year <= EXTRACT(YEAR FROM CURRENT_DATE)::int")
+_YEAR_BOUNDS_CACHE: dict[str, Any] = {"at": None, "value": None}
+_YEAR_BOUNDS_LOCK = threading.Lock()
+
+
+@app.get("/corpus/year-bounds")
+def get_corpus_year_bounds() -> dict[str, Any]:
+    """The oldest and the newest year of the library: the two integers the search page's
+    year slider needs, `{year_min, year_max}` (null on an empty library).
+
+    They came from `/filters-options`, which every page opened: seven `SELECT DISTINCT`
+    scans of the whole library for seven lists, six of which no screen read, 6 to 17 s
+    and 141 KB per page open (audit A0-03, A4-12). Now ONE statement, which the index
+    `ix_litdoc_year` answers from its two ends, and its answer is kept in memory for
+    YEAR_BOUNDS_TTL_S."""
+    now = time.monotonic()
+    with _YEAR_BOUNDS_LOCK:
+        at, value = _YEAR_BOUNDS_CACHE["at"], _YEAR_BOUNDS_CACHE["value"]
+        if value is not None and at is not None and (now - at) < YEAR_BOUNDS_TTL_S:
+            return dict(value)
+    with engine.connect() as conn:
+        row = conn.execute(text(YEAR_BOUNDS_SQL)).mappings().first()
+    value = {"year_min": int(row["year_min"]) if row and row["year_min"] is not None else None,
+             "year_max": int(row["year_max"]) if row and row["year_max"] is not None else None}
+    with _YEAR_BOUNDS_LOCK:
+        _YEAR_BOUNDS_CACHE.update(at=time.monotonic(), value=value)
+    return dict(value)
 
 
 @app.get("/corpus/stats")
