@@ -6,7 +6,7 @@ import { ReadinessStrip } from "./ReadinessStrip";
 import { StaleNote } from "./StaleNote";
 import { ConceptAnnotationStatus } from "./ConceptAnnotationStatus";
 import { useEmbeddingStatus } from "./useEmbeddingStatus";
-import { indexingPending, scoresPending } from "../lib/embeddingStatus";
+import { indexingCoverage, indexingPending, scoresPending } from "../lib/embeddingStatus";
 import { SourcePlanPanel } from "./SourcePlanPanel";
 import { SourceQueryTable } from "./SourceQueryTable";
 import { formatEpiInterval, formatEpiNumber } from "../lib/epiFormat";
@@ -4840,16 +4840,12 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
           point d'ancrage est toujours rendu : il dit quand la carte entre dans l'écran. */}
       <div ref={indexingAnchorRef} data-testid="indexing-card-anchor">
       {embeddingStatus && (() => {
-        const total = embeddingStatus.corpus_total ?? embeddingStatus.ranking?.total ?? 0;
-        const chunkless = embeddingStatus.chunkless ?? 0;
-        const pendingChunks = embeddingStatus.total_pending_chunks ?? 0;
-        // Progrès réconcilié AU NIVEAU DOCUMENT (somme == total) : un document dont le
-        // résumé et les sections attendent tous deux compte une fois (`docs_pending`).
-        const pendingDocs = (embeddingStatus.docs_pending
-          ?? ((embeddingStatus.title_abstract_chunks?.pending_docs ?? 0)
-              + (embeddingStatus.fulltext?.docs_pending ?? 0))) + chunkless;
-        const indexedDocs = Math.max(0, total - pendingDocs);
-        const complete = pendingChunks === 0 && chunkless === 0;
+        // Progrès réconcilié AU NIVEAU DOCUMENT (indexés + en cours + abandonnés ==
+        // total) : un document dont le résumé et les sections attendent tous deux compte
+        // une fois (`docs_pending`), et un document sans vecteur que le worker ne
+        // reprendra plus n'est ni indexé ni en cours (`given_up_docs`).
+        const { total, chunkless, pendingChunks, pendingDocs, givenUpDocs, indexedDocs, complete } =
+          indexingCoverage(embeddingStatus);
         return (
           <div className={`rounded-2xl border px-4 py-3 flex items-start gap-3 ${complete ? 'border-forest-500/20 bg-forest-500/5' : 'border-gold-500/20 bg-gold-500/5'}`}>
             <div className="shrink-0 mt-0.5">
@@ -4867,6 +4863,11 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
                   <span className="text-white/40">{t("scenarioDetail.rag.inFulltextPrefix")}{embeddingStatus.fulltext?.docs_fully_embedded}/{embeddingStatus.fulltext?.total_docs}{t("scenarioDetail.rag.inFulltextSuffix")}</span>
                 )}
               </p>
+              {givenUpDocs > 0 && (
+                <p className="text-[10px] text-gold-300" data-testid="indexing-given-up">
+                  {t("scenarioDetail.rag.givenUpDocs").replace("{n}", givenUpDocs.toLocaleString())}
+                </p>
+              )}
               {chunkless > 0 ? (
                 <p className="text-[10px] text-gold-300">{t("scenarioDetail.rag.chunklessWarningPrefix")}{chunkless}{t("scenarioDetail.rag.chunklessWarningSuffix")}</p>
               ) : complete ? (
