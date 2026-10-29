@@ -55,6 +55,91 @@ Après modification : `systemctl restart literev-api`.
 cd /opt/literev-api && ./deploy.sh
 ```
 
+## nginx, le proxy de l'API et les en-têtes
+
+### Ce que l'on voit de l'extérieur (29 octobre 2026)
+
+- nginx 1.18.0 (Ubuntu) sert les pages et `/assets/` depuis `/var/www/literev-frontend/`,
+  et relaie `/api/` vers l'API en retirant le préfixe (`/api/health` → `/health`).
+- `gzip on;` vient du `nginx.conf` d'Ubuntu, avec la liste de types par défaut : le seul
+  HTML était compressé, pas le bundle de 862 ko ni le JSON de l'API (audit A0-07).
+- Les blocs `location` de `/`, de `/assets/` et des images posent leurs propres
+  `add_header` (`Cache-Control`, `Pragma`, `Expires`). Règle de nginx : un bloc qui pose
+  un seul `add_header` n'hérite d'AUCUN `add_header` des niveaux au-dessus.
+
+### Ce que `deploy.sh` écrit à chaque déploiement (étape 7)
+
+Chaque fichier n'est écrit que s'il a changé ; `nginx -t` le valide avant tout
+`systemctl reload nginx` ; sur un refus, la version précédente est remise en place (un
+fichier qui n'existait pas est retiré), nginx n'est pas rechargé, et le journal du
+déploiement donne la ligne d'erreur de `nginx -t`. nginx n'est jamais redémarré.
+
+| Fichier | Contenu |
+|---|---|
+| `/etc/nginx/conf.d/literev-uploads.conf` | `client_max_body_size 32m;` (au-dessus de la limite de l'API, pour que ce soit elle qui réponde) |
+| `/etc/nginx/conf.d/literev-headers.conf` | niveau http : `server_tokens off;`, `gzip_vary on;`, `gzip_proxied any;`, `gzip_comp_level 5;`, `gzip_min_length 1024;`, `gzip_types` du JavaScript, du CSS, du JSON et du SVG ; une `map` par en-tête ; l'inclusion de l'extrait ci-dessous |
+| `/etc/nginx/snippets/literev-headers.conf` | les cinq `add_header ... always;` : `Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy: frame-ancestors 'self'` |
+
+- Une directive que `nginx.conf` (ou un autre fichier de `conf.d`) pose déjà n'est pas
+  réécrite : posée deux fois au même niveau, `nginx -t` refuserait le fichier entier. Le
+  fichier écrit le dit en commentaire (`# gzip : déjà posé par /etc/nginx/nginx.conf`).
+- Chaque `map` vaut la valeur de l'en-tête quand la réponse n'en a pas, et une chaîne vide
+  quand l'API l'a déjà posé (`api/core.py`, `SECURITY_HEADERS`, les quatre mêmes valeurs) ;
+  un `add_header` vide n'est pas envoyé. Sur `/api`, chaque en-tête sort donc une fois.
+- `frame-ancestors 'self'` est la seule directive de la politique : elle ne touche à aucun
+  script. L'inventaire des scripts en ligne, pour le jour où la politique en couvrira :
+  un seul, celui qui pose le thème avant le premier rendu (`frontend/index.html`).
+
+**À faire une fois à la main** : dans le fichier du site (`/etc/nginx/sites-enabled/`),
+ajouter `include /etc/nginx/snippets/literev-headers.conf;` dans chaque bloc `location` qui
+pose ses propres `add_header`, puis `nginx -t && systemctl reload nginx`. Tant que ce
+n'est pas fait, le journal du déploiement le rappelle par une ligne `NOTE`.
+
+### Le proxy que l'API croit
+
+`client_ip` (`api/core.py`) lit l'adresse du client dans `X-Forwarded-For`, au
+`TRUSTED_PROXY_HOPS`-ième rang en partant de la fin (1 par défaut : nginx seul devant). La
+limite de débit et la provenance d'un scénario en dépendent. Ce que le code suppose :
+
+- nginx, dans le bloc `location /api/` : `proxy_pass http://127.0.0.1:8000/;`,
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` (nginx ajoute l'adresse
+  qu'il voit, la seule que le client ne peut pas écrire), `proxy_set_header Host $host;`,
+  `proxy_set_header X-Forwarded-Proto $scheme;` ;
+- uvicorn n'écoute que sur `127.0.0.1:8000` : personne ne l'atteint sans passer par nginx,
+  donc personne n'écrit seul le dernier rang de `X-Forwarded-For` ;
+- uvicorn lancé avec `--forwarded-allow-ips 127.0.0.1` : il ne croit les en-têtes
+  `X-Forwarded-*` que de nginx (c'est sa valeur par défaut, écrite pour qu'aucune variable
+  `FORWARDED_ALLOW_IPS` ne l'élargisse).
+
+À confirmer sur le serveur après chaque changement du site ou de l'unité, sans jamais
+afficher l'unité entière (son fichier `override.conf` porte des secrets) :
+
+```bash
+grep -rn "X-Forwarded-For\|X-Forwarded-Proto\|proxy_pass" /etc/nginx/sites-enabled/
+ss -ltnp 'sport = :8000'                     # attendu : 127.0.0.1:8000, pas 0.0.0.0
+systemctl show literev-api -p ExecStart --value | grep -o -- '--host[= ][^ ;]*\|--forwarded-allow-ips[= ][^ ;]*'
+```
+
+### CORS
+
+Le navigateur appelle l'API sur l'origine du site (`/api`), sans CORS. La liste ne sert
+qu'à une page servie d'une autre origine : `FRONTEND_URL` (par défaut
+`https://literev-scenario.com`, plusieurs origines séparées par des virgules). Les origines
+locales (`http://localhost` et `http://127.0.0.1`, tout port) n'y entrent qu'avec
+`CORS_DEV_ORIGINS=1`, jamais en production ; `npm run dev` et `vite preview` n'en ont pas
+besoin, ils relaient `/api` eux-mêmes.
+
+### Vérifier depuis n'importe où (sans clé)
+
+```bash
+# Compression : l'API (GET, pas -I : une route GET de l'API répond 405 à HEAD) et le bundle
+curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' https://literev-scenario.com/api/user-scenarios | grep -i '^content-encoding'
+JS=$(curl -s https://literev-scenario.com/ | grep -o 'assets/index-[^"]*\.js' | head -1)
+curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' "https://literev-scenario.com/$JS" | grep -i '^content-encoding'
+# En-têtes et version de nginx
+curl -sI https://literev-scenario.com/ | grep -i '^server\|^strict-transport\|^x-content-type\|^x-frame\|^referrer-policy\|^content-security'
+```
+
 ## Stack
 
 - **Backend** : FastAPI + SQLAlchemy + pgvector (Python 3.10)
