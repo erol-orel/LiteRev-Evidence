@@ -14,8 +14,9 @@ Precedence, for every setting of the allowlist:
 
 `value(name)` is THE reader, used by every allowlisted setting. It is cached in memory a few
 seconds (`CACHE_TTL_S`) and refreshed from the database, so several processes converge, and it
-NEVER raises: a database that cannot be read (down, the table missing) means the environment
-value, with one warning per outage. Each write is logged in `runtime_setting_change`
+NEVER raises: a database that cannot be read (down, the table missing) keeps the overrides
+this process last knew, and means the environment value only in a process that never read
+them, with one warning per outage. Each write is logged in `runtime_setting_change`
 (append-only: the name, the old and new values, when), never a key and never an address.
 
 A top-level module, like llm_usage, which imports it: it imports nothing of the application at
@@ -66,10 +67,14 @@ _TRUTHY = ("1", "true", "yes", "on")
 
 
 def configure(engine) -> None:
-    """Give the layer the SQLAlchemy engine to read and write overrides with. Idempotent."""
+    """Give the layer the SQLAlchemy engine to read and write overrides with. Idempotent.
+
+    Every process that pays for OpenAI calls must call it, or it never sees the overrides (the
+    brake, a lowered ceiling): `llm_usage.configure` does, so any process that meters its
+    calls reads them (the API, embed_corpus.py, scripts/extract_pico_batch.py)."""
     global _engine
     _engine = engine
-    reset_cache()
+    _forget_everything()
 
 
 # ── Readers of the environment ───────────────────────────────────────────────
@@ -130,7 +135,12 @@ class Setting:
             return raw.strip().lower()
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             raise ValueError("expected a number")
-        number = float(raw)
+        try:
+            number = float(raw)
+        except OverflowError:
+            # A JSON integer too large for a float (a 1 followed by 400 zeros): beyond every
+            # bound of the allowlist, refused like any value out of bounds, never a 500.
+            raise ValueError(self._bounds_text()) from None
         if not math.isfinite(number):
             raise ValueError("expected a finite number")
         if self.kind == "int":
@@ -141,8 +151,13 @@ class Setting:
             number = round(number, 2)
         if (self.minimum is not None and number < self.minimum) or \
                 (self.maximum is not None and number > self.maximum):
-            raise ValueError(f"expected a value from {_fmt(self.minimum)} to {_fmt(self.maximum)}")
+            raise ValueError(self._bounds_text())
         return number
+
+    def _bounds_text(self) -> str:
+        if self.minimum is None and self.maximum is None:
+            return "expected a finite number"
+        return f"expected a value from {_fmt(self.minimum)} to {_fmt(self.maximum)}"
 
     def env_value(self) -> Any:
         """The value without an override: the environment's, else the default. Never raises."""
@@ -203,15 +218,41 @@ SETTINGS: dict[str, Setting] = {s.name: s for s in (
 # ── The override cache ───────────────────────────────────────────────────────
 _cache_lock = threading.Lock()
 _load_lock = threading.Lock()
-_cache: dict[str, Any] = {"values": {}, "loaded_at": None}
+#: `values` the overrides served until `loaded_at` (monotonic) is CACHE_TTL_S old; `known` the
+#: last overrides this process knows for sure (a successful read, then its own writes), or None
+#: while it knows none; `gen` counts the invalidations, so that a read begun before a write does
+#: not pass for fresh after it.
+_cache: dict[str, Any] = {"values": {}, "loaded_at": None, "known": None, "gen": 0}
 #: True while the table cannot be read: the outage is logged once, not at every refresh.
 _failing = [False]
 
 
 def reset_cache() -> None:
-    """Forget the cached overrides: the next read goes to the table. After every write."""
+    """Make the next read go to the table: after every write. What this process last knew of
+    the overrides (`known`) is kept, for a read that fails meanwhile."""
     with _cache_lock:
-        _cache.update(values={}, loaded_at=None)
+        _cache.update(values={}, loaded_at=None, gen=_cache["gen"] + 1)
+
+
+def _forget_everything() -> None:
+    """A new engine (`configure`): nothing read before it counts any more."""
+    with _cache_lock:
+        _cache.update(values={}, loaded_at=None, known=None, gen=_cache["gen"] + 1)
+
+
+def _remember(written: dict[str, Any] | None = None, removed: str | None = None) -> None:
+    """A write of this process went through: what it knows of the overrides follows it, so a
+    read that fails right after it (a pool timed out, Postgres restarting) does not bring back
+    the values from before it, a brake released or a ceiling at the file's value."""
+    from datetime import datetime, timezone
+    stamp = datetime.now(timezone.utc).isoformat()
+    with _cache_lock:
+        known = dict(_cache["known"] or {})
+        for name, new in (written or {}).items():
+            known[name] = {"value": new, "updated_at": stamp}
+        if removed is not None:
+            known.pop(removed, None)
+        _cache["known"] = known
 
 
 def _load() -> dict[str, dict[str, Any]] | None:
@@ -226,8 +267,9 @@ def _load() -> dict[str, dict[str, Any]] | None:
     except Exception as e:                                  # noqa: BLE001 - never raises
         if not _failing[0]:
             _failing[0] = True
-            logger.warning(f"runtime settings unreadable ({type(e).__name__}): the server's file values "
-                           "apply until the table can be read again")
+            logger.warning(f"runtime settings unreadable ({type(e).__name__}): the overrides last read "
+                           "apply (the server's file values where none was ever read) until the table "
+                           "can be read again")
         return None
     if _failing[0]:
         _failing[0] = False
@@ -245,23 +287,51 @@ def _load() -> dict[str, dict[str, Any]] | None:
     return out
 
 
+def _fresh() -> dict[str, dict[str, Any]] | None:
+    """The cached overrides while they are fresh, else None. Under `_cache_lock`."""
+    loaded_at = _cache["loaded_at"]
+    if loaded_at is not None and time.monotonic() - loaded_at < CACHE_TTL_S:
+        return _cache["values"]
+    return None
+
+
 def overrides() -> dict[str, dict[str, Any]]:
-    """The overrides in force, cached `CACHE_TTL_S` seconds. Never raises: a table that cannot
-    be read gives none (the environment applies), and is read again after the TTL. One thread
-    reads the table at a time; the others keep the last values meanwhile."""
-    now = time.monotonic()
+    """The overrides in force, cached `CACHE_TTL_S` seconds. Never raises.
+
+    A table that cannot be read keeps what this process last knew of the overrides (`known`: a
+    successful read, then its own writes), as `llm_usage.spend_today_usd` keeps the last known
+    spend: one failed refresh must not release the brake or put a lowered ceiling back to the
+    file's value. Only a process that has never read the table falls back to the environment.
+    The table is tried again after the TTL.
+
+    One thread reads the table at a time. While a value is cached, the others keep it meanwhile;
+    when none is (at start, after a write), they wait for that read and take its result,
+    instead of each reading the table again in turn behind the lock."""
     with _cache_lock:
-        loaded_at = _cache["loaded_at"]
-        if loaded_at is not None and now - loaded_at < CACHE_TTL_S:
-            return _cache["values"]
-        stale = _cache["values"]
+        fresh = _fresh()
+        if fresh is not None:
+            return fresh
+        loaded_at, stale = _cache["loaded_at"], _cache["values"]
     if not _load_lock.acquire(blocking=loaded_at is None):
         return stale
     try:
-        loaded = _load()
-        values = loaded if loaded is not None else {}
         with _cache_lock:
-            _cache.update(values=values, loaded_at=time.monotonic())
+            fresh = _fresh()                                 # filled while this thread waited
+            if fresh is not None:
+                return fresh
+            gen = _cache["gen"]
+        loaded = _load()
+        with _cache_lock:
+            current = _cache["gen"] == gen
+            if loaded is None:
+                values = _cache["known"] if _cache["known"] is not None else {}
+            else:
+                values = loaded
+                if current:
+                    _cache["known"] = loaded
+            # A write since this read began (`gen` moved on): what it read may predate the
+            # write, so it is served to this caller only, never cached as fresh nor known.
+            _cache.update(values=values, loaded_at=time.monotonic() if current else None)
         return values
     finally:
         _load_lock.release()
@@ -384,9 +454,10 @@ def apply(changes: Any) -> list[dict[str, Any]]:
                     {"n": name, "o": json.dumps(old), "v": json.dumps(new)})
                 done.append({"name": name, "action": "set", "old": old, "new": new})
     except Exception as e:                                  # noqa: BLE001 - said to the caller
-        raise SettingsUnavailable(f"{type(e).__name__}") from None
-    finally:
         reset_cache()
+        raise SettingsUnavailable(f"{type(e).__name__}") from None
+    _remember(written=clean)
+    reset_cache()
     return done
 
 
@@ -399,22 +470,24 @@ def reset(name: str) -> dict[str, Any] | None:
     if _engine is None:
         raise SettingsUnavailable("no database configured")
     from sqlalchemy import text
+    done: dict[str, Any] | None = None
     try:
         with _engine.begin() as c:
             before = _stored(c, [name])
-            if name not in before:
-                return None
-            c.execute(text("DELETE FROM runtime_setting WHERE name = :n"), {"n": name})
-            new = setting.env_value()
-            c.execute(text(
-                "INSERT INTO runtime_setting_change (name, action, old_value_json, new_value_json) "
-                "VALUES (:n, 'reset', CAST(:o AS jsonb), CAST(:v AS jsonb))"),
-                {"n": name, "o": json.dumps(before[name]), "v": json.dumps(new)})
-            return {"name": name, "action": "reset", "old": before[name], "new": new}
+            if name in before:
+                c.execute(text("DELETE FROM runtime_setting WHERE name = :n"), {"n": name})
+                new = setting.env_value()
+                c.execute(text(
+                    "INSERT INTO runtime_setting_change (name, action, old_value_json, new_value_json) "
+                    "VALUES (:n, 'reset', CAST(:o AS jsonb), CAST(:v AS jsonb))"),
+                    {"n": name, "o": json.dumps(before[name]), "v": json.dumps(new)})
+                done = {"name": name, "action": "reset", "old": before[name], "new": new}
     except Exception as e:                                  # noqa: BLE001 - said to the caller
-        raise SettingsUnavailable(f"{type(e).__name__}") from None
-    finally:
         reset_cache()
+        raise SettingsUnavailable(f"{type(e).__name__}") from None
+    _remember(removed=name)
+    reset_cache()
+    return done
 
 
 def recent_changes(limit: int = 20) -> list[dict[str, Any]]:

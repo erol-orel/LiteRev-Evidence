@@ -94,6 +94,36 @@ describe("a limit's row", () => {
     await waitFor(() => expect(onSave).toHaveBeenCalledWith("OPENAI_PAUSED", true));
   });
 
+  it("closes its confirmation once a reset went through, even when the value stays the same", async () => {
+    // The brake pulled then released: an override "off" over a server value "off".
+    const released = { ...BRAKE, source: "override" as const };
+    const onReset = vi.fn().mockResolvedValue(true);
+    const { rerender } = withLang(<SettingRow setting={released} context={CTX} busy={false} error={null}
+      onSave={vi.fn()} onReset={onReset} emphasis />);
+    fireEvent.click(screen.getByRole("button", { name: L.backToServer.replace("{value}", L.off) }));
+    const box = screen.getByTestId("limit-confirmation");
+    expect(box).toHaveTextContent(L.confirmResetSame.replace("{value}", L.off));
+    expect(box).not.toHaveTextContent(L.confirmBrakeOff);               // the brake is already off
+    fireEvent.click(screen.getByRole("button", { name: L.confirm }));
+    await waitFor(() => expect(onReset).toHaveBeenCalledWith("OPENAI_PAUSED"));
+    // The server answers the same value from another source: nothing left to confirm.
+    rerender(<LanguageProvider><SettingRow setting={{ ...released, source: "default" }} context={CTX} busy={false}
+      error={null} onSave={vi.fn()} onReset={onReset} emphasis /></LanguageProvider>);
+    await waitFor(() => expect(screen.queryByTestId("limit-confirmation")).toBeNull());
+    expect(screen.queryByRole("button", { name: L.confirm })).toBeNull();
+  });
+
+  it("keeps its confirmation open when the server refused the change", async () => {
+    const onSave = vi.fn().mockResolvedValue(false);
+    withLang(<SettingRow setting={BUDGET} context={CTX} busy={false} error="expected a value from 0 to 500"
+      onSave={onSave} onReset={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(L.settings.LLM_DAILY_COST_BUDGET_USD.label), { target: { value: "15" } });
+    fireEvent.click(screen.getByRole("button", { name: L.save }));
+    fireEvent.click(screen.getByRole("button", { name: L.confirm }));
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(screen.getByTestId("limit-confirmation")).toBeInTheDocument();
+  });
+
   it("shows the server's error in place", () => {
     withLang(<SettingRow setting={BUDGET} context={CTX} busy={false} error="expected a value from 0 to 500"
       onSave={vi.fn()} onReset={vi.fn()} />);
@@ -142,6 +172,58 @@ describe("the admin monitor", () => {
     withLang(<AdminMonitor />);
     expect(await screen.findByText(en.admin.refused)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: en.admin.reenter })).toBeInTheDocument();
+  });
+
+  it("says in the key prompt that the address is refused for a while, instead of loading forever", async () => {
+    window.location.hash = "#admin";
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 429,
+      json: async () => ({ detail: "Too many refused admin keys; try again later." }) }));
+    withLang(<AdminMonitor />);
+    fireEvent.change(screen.getByPlaceholderText(en.admin.promptPlaceholder), { target: { value: "b".repeat(64) } });
+    fireEvent.click(screen.getByRole("button", { name: en.admin.promptSave }));
+    expect(await screen.findByText(en.admin.tooManyRefused)).toBeInTheDocument();
+    expect(screen.queryByText(en.admin.loading)).toBeNull();
+    expect(screen.getByRole("dialog", { name: en.admin.promptTitle })).toBeInTheDocument();
+  });
+
+  it("says any other failure in the key prompt too", async () => {
+    window.location.hash = "#admin";
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
+    withLang(<AdminMonitor />);
+    fireEvent.change(screen.getByPlaceholderText(en.admin.promptPlaceholder), { target: { value: "b".repeat(64) } });
+    fireEvent.click(screen.getByRole("button", { name: en.admin.promptSave }));
+    expect(await screen.findByText(en.admin.readError.replace("{error}", "network down"))).toBeInTheDocument();
+    expect(screen.queryByText(en.admin.loading)).toBeNull();
+  });
+
+  it("says why the ceiling has no projected time, and keeps the running cycle apart from the last one", async () => {
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const payload = {
+      generated_at: "2026-10-29T10:00:00+00:00",
+      spend: { cost_today_usd: 10.02, daily_cost_budget_usd: 10, budget_source: "env", share_used: 1.002,
+               budget_resets_at: "2026-10-29T23:00:00+00:00", budget_timezone: "Europe/Zurich",
+               cost_last_15m_usd: 0.1, cost_last_hour_usd: 0.4, hourly_rate_usd: 0.4, ceiling_reached_at: null,
+               calls_last_5m: 3, by_purpose: [] },
+      pauses: { openai_pause: null, ceiling_refusing: true, brake_on: false, calls_allowed: false, refusal: null },
+      processes: { count: 0, items: [], budget_waiting: [], interrupted: [],
+                   worker: { running: true, phase: "pico", cycle_started_at: "2026-10-29T10:05:00+00:00",
+                             last_cycle_started_at: "2026-10-29T10:00:00+00:00",
+                             last_cycle_ended_at: "2026-10-29T10:04:00+00:00", cycles: 3, last_cycle: null,
+                             pause: null, pico_enabled: true } },
+      system: {},
+    };
+    vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve(url.endsWith("/admin/monitor")
+      ? { ok: true, status: 200, json: async () => payload }
+      : { ok: false, status: 503, json: async () => ({ detail: "later" }) })));
+    withLang(<AdminMonitor />);
+    expect(await screen.findByText(en.admin.spend.alreadyReached)).toBeInTheDocument();
+    expect(screen.queryByText(en.admin.spend.notBeforeReset)).toBeNull();
+    const clock = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+    expect(screen.getByText(en.admin.processes.currentCycle.replace("{time}", clock("2026-10-29T10:05:00+00:00"))))
+      .toBeInTheDocument();
+    expect(screen.getByText(en.admin.processes.lastCycle.replace("{start}", clock("2026-10-29T10:00:00+00:00"))
+      .replace("{end}", clock("2026-10-29T10:04:00+00:00")))).toBeInTheDocument();
   });
 
   it("shows today's spend against the ceiling and a distinct state while the brake is on", async () => {

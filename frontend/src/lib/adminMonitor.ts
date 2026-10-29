@@ -61,7 +61,9 @@ export class AdminNotConfigured extends Error {
   constructor() { super("admin monitor not configured"); this.name = "AdminNotConfigured"; }
 }
 
-/** Any other failure, with the server's `detail` when it sent one. */
+/** Any other failure, with the server's `detail` when it sent one. A 429 is one: past ten
+ *  refused keys in ten minutes the server refuses every key from this address, the right one
+ *  included, until the window has passed (`isRateLimited`). */
 export class AdminRequestError extends Error {
   status: number;
   detail: unknown;
@@ -71,6 +73,11 @@ export class AdminRequestError extends Error {
     this.status = status;
     this.detail = detail;
   }
+}
+
+/** True for the server's 429: too many refused admin keys from this address. */
+export function isRateLimited(err: unknown): boolean {
+  return err instanceof AdminRequestError && err.status === 429;
 }
 
 async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -136,8 +143,11 @@ export interface MonitorProcess {
 export interface WorkerState {
   running: boolean;
   phase: string;
+  /** The cycle running now, or null between two cycles. */
   cycle_started_at: string | null;
-  cycle_ended_at: string | null;
+  /** The last cycle that ended: its start and its end, never mixed with the running one. */
+  last_cycle_started_at: string | null;
+  last_cycle_ended_at: string | null;
   cycles: number;
   last_cycle: {
     relaunched: number; abstracts_filled: number; embedded: number; embed_failed: number;
@@ -281,6 +291,20 @@ export function formatAge(seconds: number | null | undefined, lang: "fr" | "en" 
   return `${d} ${lang === "fr" ? "j" : "d"} ${h % 24} h`;
 }
 
+/** Why the "ceiling reached around" tile has no time: no ceiling, already reached, nothing
+ *  spent in the last hour, or a rate that does not reach it before the reset. Null when the
+ *  server gave a time. The key is under `admin.` */
+export type CeilingHint = "noCeiling" | "spend.alreadyReached" | "spend.nothingLastHour" | "spend.notBeforeReset";
+
+export function ceilingHint(spend: Pick<MonitorSpend, "ceiling_reached_at" | "daily_cost_budget_usd"
+  | "cost_today_usd" | "hourly_rate_usd">): CeilingHint | null {
+  if (spend.ceiling_reached_at) return null;
+  if (!(spend.daily_cost_budget_usd > 0)) return "noCeiling";
+  if (spend.cost_today_usd >= spend.daily_cost_budget_usd) return "spend.alreadyReached";
+  if (!(spend.hourly_rate_usd > 0)) return "spend.nothingLastHour";
+  return "spend.notBeforeReset";
+}
+
 /** A time of day in the interface's language, or "-". */
 export function formatClock(iso: string | null | undefined, lang: "fr" | "en" = "en"): string {
   if (!iso) return "-";
@@ -391,13 +415,17 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
   if (s.name === "LLM_DAILY_COST_BUDGET_USD") {
     const spent = ctx?.cost_today_usd ?? null;
     const n = Number(next);
-    const outcome = n <= 0
-      ? t("admin.limits.budgetNoCeiling")
-      : spent != null && spent >= n
-        ? t("admin.limits.budgetRefuses")
-        : ctx?.ceiling_refusing
-          ? t("admin.limits.budgetResumes")
-          : t("admin.limits.budgetAllows");
+    // The brake holds every call whatever the ceiling: a ceiling raised then lifts nothing
+    // until it is released, which relaunches what the ceiling stopped today.
+    const outcome = n > 0 && spent != null && spent >= n
+      ? t("admin.limits.budgetRefuses")
+      : ctx?.brake_on
+        ? t("admin.limits.budgetBrakeHolds")
+        : n <= 0
+          ? t("admin.limits.budgetNoCeiling")
+          : ctx?.ceiling_refusing
+            ? t("admin.limits.budgetResumes")
+            : t("admin.limits.budgetAllows");
     return t("admin.limits.confirmBudget")
       .replace("{spent}", formatUsd(spent))
       .replace("{old}", Number(s.value) > 0 ? formatUsd(Number(s.value)) : t("admin.noCeiling"))
@@ -409,6 +437,16 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     .replace("{old}", oldText)
     .replace("{new}", newText)
     .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
+}
+
+/** What going back to the server value will do: the change it makes, or, when the server value
+ *  is the one in force already, that nothing changes but the source. */
+export function resetConfirmationText(s: LimitSetting, ctx: LimitsContext | null, t: Translate): string {
+  if (s.fallback.value === s.value) {
+    const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
+    return t("admin.limits.confirmResetSame").replace("{value}", formatSettingValue(s, s.value, onOff));
+  }
+  return confirmationText(s, s.fallback.value, ctx, t);
 }
 
 /** The words of a setting's source badge. */

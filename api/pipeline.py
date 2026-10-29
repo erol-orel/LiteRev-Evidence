@@ -152,6 +152,14 @@ def _auto_pipeline_after_search() -> bool:
     return bool(_rs.value("AUTO_PIPELINE_AFTER_SEARCH"))
 
 
+#: Les tâches d'arrière-plan qu'une recherche finie lance avant le pipeline complet
+#: (reclassement, clustering et ses résumés payants, knowledge graph : cf. la fin de
+#: `_run_user_scenario_populate`), par scénario : {"started_at", "phase"}. Sa recherche se
+#: lit déjà « done » et aucun autre registre ne les tient ; le moniteur d'administration les
+#: lit ici (GET /admin/monitor).
+_POST_SEARCH_JOBS: dict[str, dict] = {}
+
+
 # ── Une page qui échoue se réessaie, un nombre BORNÉ de fois ─────────────────────
 # Neuf boucles de pagination sur onze s'arrêtaient au premier délai dépassé, au premier
 # 429 ou 5xx d'une page N : la source finissait en `error` avec les pages d'avant N, et
@@ -3492,6 +3500,19 @@ def _run_user_scenario_populate(
         # voyait donc une étape de rerank réussir sans qu'un seul score soit produit.
         if True:
             def _post_done_bg(_sid, _query):
+                # Inscrite au registre que lit le moniteur d'administration le temps de ses
+                # étapes : la recherche se lit déjà « done », et ce qui suit paie (Cohere,
+                # puis les résumés de clusters) avant même le pipeline complet.
+                import time as _pclock
+                _me = {"started_at": _pclock.time(), "phase": "rerank"}
+                _POST_SEARCH_JOBS[_sid] = _me
+                try:
+                    _post_done_steps(_sid, _query, _me)
+                finally:
+                    if _POST_SEARCH_JOBS.get(_sid) is _me:
+                        _POST_SEARCH_JOBS.pop(_sid, None)
+
+            def _post_done_steps(_sid, _query, _me):
                 _ce = None
                 try:
                     # Après une recherche, la question n'a pas changé : seuls les articles
@@ -3516,12 +3537,14 @@ def _run_user_scenario_populate(
                         # page de recherche lisait « done » pour un reclassement qui
                         # n'avait rien écrit (audit A3-17).
                         _job["rerank_status"] = _rerank_status_after(_ce)
+                _me["phase"] = "clustering"
                 try:
                     # clustering → cache DB, résumés dans la langue de l'interface qui a
                     # lancé la recherche (sinon la première ouverture attendait le LLM)
                     _run_clustering_background(_sid, True, lang)
                 except Exception as _e1:
                     logger.warning(f"Précalcul clustering {_sid}: {_e1}")
+                _me["phase"] = "knowledge_graph"
                 try:
                     _precompute_user_kg(_sid)                # knowledge graph → cache DB
                 except Exception as _e2:
@@ -3533,6 +3556,7 @@ def _run_user_scenario_populate(
                 # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
                 # enrichit soi-même le sous-ensemble pertinent, par exemple).
                 if _auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline:
+                    _me["phase"] = "auto_pipeline"
                     try:
                         from .scenarios import _launch_full_pipeline
                         _st = _launch_full_pipeline(_sid, lang=lang)

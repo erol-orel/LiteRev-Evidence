@@ -27,6 +27,7 @@ export const fr = {
     ceilingReached: "Plafond atteint",
     loading: "Chargement…",
     readError: "Lecture impossible : {error}",
+    tooManyRefused: "Trop de clés d'administration refusées depuis cette adresse : réessayez dans quelques minutes.",
     spend: {
       title: "Dépense OpenAI",
       today: "Aujourd'hui (jour de Genève)",
@@ -38,6 +39,8 @@ export const fr = {
       perHour: "{usd} / h",
       reachedAt: "Plafond atteint vers",
       notBeforeReset: "pas avant la remise à zéro",
+      alreadyReached: "déjà atteint",
+      nothingLastHour: "rien dépensé dans la dernière heure",
       resetsAt: "Remise à zéro",
       calls5: "Appels, 5 dernières minutes",
       byPurpose: "Coût du jour par usage",
@@ -77,6 +80,7 @@ export const fr = {
         abstracts: "Résumés manquants",
         living_review: "Living review",
         learning: "Classement appris",
+        post_search: "Après la recherche",
       },
       step: "étape {step}",
       age: "depuis {age}",
@@ -96,6 +100,7 @@ export const fr = {
         no_openai_key: "sans clé OpenAI",
       },
       lastCycle: "Dernier cycle : {start} à {end}",
+      currentCycle: "Cycle en cours depuis {time}",
       cycleSummary: "{embedded} embeddings, {pico} PICO, {abstracts} résumés, {relaunched} relancés",
       picoInFlight: "{n} articles réservés en ce moment par un passage PICO",
       picoDisabled: "PICO automatique désactivé",
@@ -147,8 +152,10 @@ export const fr = {
       budgetRefuses: "Le nouveau plafond est sous la dépense du jour : le prochain appel sera refusé, jusqu'à minuit à Genève.",
       budgetAllows: "Les appels continuent ; le nouveau plafond s'applique dès le prochain appel.",
       budgetNoCeiling: "Plus aucun plafond : aucun appel ne sera refusé pour la dépense.",
+      budgetBrakeHolds: "Le frein d'urgence refuse encore tous les appels : le nouveau plafond s'appliquera quand il sera desserré, et les pipelines des scénarios neufs que le plafond a arrêtés aujourd'hui seront relancés à ce moment-là.",
       confirmBrakeOn: "Serrer le frein : chaque appel OpenAI payant (chat et embeddings) sera refusé tout de suite. Les pipelines, extractions, passes et le worker de fond s'arrêtent à leur prochain appel, et l'assistant ne répond plus, jusqu'à ce que le frein soit desserré.",
       confirmBrakeOff: "Desserrer le frein : les appels OpenAI reprennent immédiatement (dans la limite du plafond quotidien).",
+      confirmResetSame: "Retour à la valeur du serveur ({value}) : rien ne change maintenant, le panneau cesse seulement de la remplacer.",
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
           label: "Plafond quotidien de dépense",

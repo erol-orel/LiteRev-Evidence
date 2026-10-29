@@ -890,19 +890,30 @@ def _mark_interrupted_runs() -> int:
 # ─── Ce que fait le worker de fond, pour le moniteur d'administration ────────────────
 #: L'état du worker d'enrichissement de fond (startup_event), qu'il tient à jour lui-même :
 #: sa phase en cours (relaunch, abstract_backfill, embedding, pico, sleeping, no_openai_key),
-#: le début et la fin de son dernier cycle, ce que ce cycle a fait, et la pause des appels
-#: OpenAI à sa fin. Lu par GET /admin/monitor ; rien n'est persisté.
+#: le début du cycle EN COURS (`cycle_started_at`, None entre deux cycles), le début et la fin
+#: du dernier cycle FINI (`last_cycle_started_at`, `last_cycle_ended_at`), ce que ce cycle
+#: fini a fait (`last_cycle`), et la pause des appels OpenAI à sa fin. Les deux cycles restent
+#: à part : mêlés, le panneau lisait pendant un cycle « dernier cycle : 10 h 05 à 10 h 04 »,
+#: le début du cycle en cours et la fin du précédent. Lu par GET /admin/monitor ; rien n'est
+#: persisté.
 _WORKER_STATE_LOCK = threading.Lock()
 _WORKER_STATE: dict = {"running": False, "phase": "not_started", "cycle_started_at": None,
-                       "cycle_ended_at": None, "cycles": 0, "last_cycle": None, "pause": None}
+                       "last_cycle_started_at": None, "last_cycle_ended_at": None, "cycles": 0,
+                       "last_cycle": None, "pause": None}
 
 
 def _worker_note(**fields) -> None:
-    """Le worker de fond dit où il en est. Une fin de cycle (`cycle_ended_at`) compte un cycle."""
+    """Le worker de fond dit où il en est. `cycle_ended_at` clôt le cycle en cours : son
+    début et cette fin deviennent ceux du dernier cycle fini, il compte un cycle, et aucun
+    cycle n'est plus en cours jusqu'au prochain `cycle_started_at`."""
     with _WORKER_STATE_LOCK:
-        if fields.get("cycle_ended_at") is not None:
-            _WORKER_STATE["cycles"] = int(_WORKER_STATE.get("cycles") or 0) + 1
+        ended = fields.pop("cycle_ended_at", None)
         _WORKER_STATE.update(fields)
+        if ended is not None:
+            _WORKER_STATE["cycles"] = int(_WORKER_STATE.get("cycles") or 0) + 1
+            _WORKER_STATE["last_cycle_started_at"] = _WORKER_STATE.get("cycle_started_at") or ended
+            _WORKER_STATE["last_cycle_ended_at"] = ended
+            _WORKER_STATE["cycle_started_at"] = None
 
 
 def background_worker_state() -> dict:

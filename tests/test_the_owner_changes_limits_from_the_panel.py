@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
 import subprocess
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -123,6 +126,41 @@ def test_the_layer_imports_nothing_of_the_application():
     assert out.stdout.split() == ["none", "7.0"]
 
 
+#: A process that pays for OpenAI calls and only meters them, as embed_corpus.py (a daily cron
+#: task) and scripts/extract_pico_batch.py do: `llm_usage.configure(engine)` and nothing else.
+_METERED_ONLY = '''
+import os
+from sqlalchemy import create_engine
+import llm_usage
+llm_usage.configure(create_engine(os.environ["LITEREV_TEST_DB"]))
+try:
+    llm_usage.check_allowed("embed_corpus")
+    print("allowed")
+except llm_usage.LLMCallBlocked as e:
+    print(type(e).__name__)
+'''
+
+
+def test_a_process_that_only_meters_its_calls_obeys_the_brake(admin):
+    """The brake promises that EVERY paid call is refused: a process outside the API that only
+    calls llm_usage.configure(engine) read no override at all, and kept paying under the file's
+    values while the brake was on."""
+    def run() -> str:
+        out = subprocess.run([sys.executable, "-c", _METERED_ONLY], cwd=ROOT, capture_output=True, text=True,
+                             timeout=120, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                               "LITEREV_TEST_DB": main.engine.url.render_as_string(hide_password=False),
+                                               "LLM_DAILY_COST_BUDGET_USD": "0"})
+        assert out.returncode == 0, out.stderr[-2000:]
+        return out.stdout.strip()
+    assert run() == "allowed"
+    RS.apply({"OPENAI_PAUSED": True})
+    assert run() == "LLMAdminPaused", "the brake reaches a process that only meters its calls"
+    RS.reset("OPENAI_PAUSED")
+    assert run() == "allowed"
+    # And llm_usage gives its engine to the layer, in the API as anywhere else.
+    assert RS._engine is llm_usage._engine
+
+
 # ── Override, then environment, then default ─────────────────────────────────
 
 READERS = {
@@ -210,6 +248,8 @@ def test_the_extraction_text_limit_applies_to_the_next_article_read(admin, monke
     {"EXTRACTION_WORKERS": 17},
     {"EXTRACTION_MAX_CHARS": 3999},
     {"RELAUNCH_NEW_SCENARIO_HOURS": 721},
+    {"EXTRACTION_WORKERS": 10 ** 400},                   # an integer too large for a float
+    {"LLM_DAILY_COST_BUDGET_USD": -(10 ** 400)},
     {"OPENAI_PAUSED": 1},                                # a number is not a switch
     {"PICO_AUTOEXTRACT_ENABLED": "on"},
     {"LLM_REASONING_EFFORT": "turbo"},
@@ -417,11 +457,64 @@ def test_the_brake_refuses_chat_and_embeddings_and_releasing_it_lets_the_next_th
     assert pauses["brake_on"] is True and pauses["calls_allowed"] is False
 
     r = _put({"OPENAI_PAUSED": False})
-    assert r.json()["effects"]["brake"] == {"on": False, "pause_lifted": True}
+    released = r.json()["effects"]["brake"]
+    assert released["on"] is False and released["pause_lifted"] is True and "relaunched" in released
     assert C._openai_pause_reason() is None
     client.chat.completions.create(model="gpt-5.6-luna", messages=[])
     client.embeddings.create(model="text-embedding-3-small", input="x")
     assert calls == ["gpt-5.6-luna", "gpt-5.6-luna", "text-embedding-3-small"]
+
+
+def test_a_ceiling_raised_under_the_brake_relaunches_when_the_brake_is_released(paused_scenarios, monkeypatch):
+    """Brake on, the ceiling raised above the spend, then the brake released: the pipelines the
+    ceiling stopped today are relaunched then (new scenarios only). The panel sends one setting
+    per request, so the release is the moment they can go on; before, they waited for midnight."""
+    conn = paused_scenarios
+    started: list = []
+    monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
+    _spend_today(conn, 1.20)
+    llm_usage.forget_ceiling_refusal()
+    with pytest.raises(llm_usage.LLMCostCeilingReached) as refused:
+        llm_usage.check_allowed("test")
+    C._pause_after_llm_error(refused.value)
+    try:
+        assert _put({"OPENAI_PAUSED": True}).status_code == 200
+        # The ceiling's refusal is seen apart from the brake, which _refusal() answers first.
+        ctx = _client().get("/admin/limits", headers={"X-Admin-Key": KEY}).json()["context"]
+        assert ctx["brake_on"] is True and ctx["ceiling_refusing"] is True
+        AD.bust_monitor_cache()
+        pauses = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["pauses"]
+        assert pauses["ceiling_refusing"] is True and pauses["brake_on"] is True
+
+        r = _put({"LLM_DAILY_COST_BUDGET_USD": 20})
+        budget = r.json()["effects"]["budget"]
+        assert budget["calls_resume"] is False and budget["brake_holds"] is True and budget["relaunched"] == []
+        assert r.json()["context"]["ceiling_refusing"] is False
+        assert started == [], "the brake still holds every call"
+        assert llm_usage.is_admin_pause_reason(C._openai_pause_reason()), "the brake's pause, not the ceiling's"
+
+        r = _put({"OPENAI_PAUSED": False})
+        brake = r.json()["effects"]["brake"]
+        assert brake["on"] is False and brake["pause_lifted"] is True
+        assert NEW in brake["relaunched"] and OLD not in brake["relaunched"]
+        assert started == [NEW], "only a scenario new at the refusal, once"
+        assert C._openai_pause_reason() is None and llm_usage.calls_allowed() is True
+    finally:
+        C.lift_openai_pause(lambda reason: True)
+
+
+def test_releasing_the_brake_relaunches_nothing_while_the_ceiling_still_refuses(paused_scenarios, monkeypatch):
+    started: list = []
+    monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
+    _spend_today(paused_scenarios, 1.20)
+    try:
+        _put({"OPENAI_PAUSED": True})
+        r = _put({"OPENAI_PAUSED": False})
+        assert r.json()["effects"]["brake"]["relaunched"] == [] and started == []
+    finally:
+        C.lift_openai_pause(lambda reason: True)
 
 
 def test_a_reset_of_the_brake_releases_it_too(admin):
@@ -443,16 +536,17 @@ class _BrokenEngine:
 
 
 def test_a_database_failure_in_the_reader_falls_back_to_env_without_raising(admin, monkeypatch, caplog):
+    """A process that never could read the table: the server's file values, never an exception."""
     assert _put({"LLM_DAILY_COST_BUDGET_USD": 99, "OPENAI_PAUSED": True}).status_code == 200
     _put({"OPENAI_PAUSED": False})
     monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "7")
-    monkeypatch.setattr(RS, "_engine", _BrokenEngine())
+    monkeypatch.setattr(RS, "_engine", RS._engine)               # given back at the end
     monkeypatch.setattr(RS, "CACHE_TTL_S", 0.0)
     monkeypatch.setattr(RS, "_failing", [False])
-    RS.reset_cache()
+    RS.configure(_BrokenEngine())                                # a process starting on a broken database
     with caplog.at_level(logging.WARNING, logger="runtime-settings"):
         for _ in range(3):
-            assert llm_usage.daily_cost_budget_usd() == 7.0, "the override is unreadable: the file applies"
+            assert llm_usage.daily_cost_budget_usd() == 7.0, "nothing ever read: the file applies"
             assert RS.source("LLM_DAILY_COST_BUDGET_USD") == "env"
             assert EX.extraction_workers() == EX._EXTRACTION_WORKERS
     warnings = [r for r in caplog.records if r.name == "runtime-settings"]
@@ -462,6 +556,79 @@ def test_a_database_failure_in_the_reader_falls_back_to_env_without_raising(admi
         RS.apply({"EXTRACTION_WORKERS": 5})
     r = _put({"EXTRACTION_WORKERS": 5})
     assert r.status_code == 503
+
+
+def test_a_failed_refresh_keeps_the_overrides_last_read(admin, monkeypatch, caplog):
+    """One failed read (a pool timed out while pipelines hold it, Postgres restarting) must not
+    release the brake nor put a lowered ceiling back to the file's value for the next seconds:
+    the overrides last read stay, as llm_usage keeps the last known spend."""
+    RS.apply({"OPENAI_PAUSED": True, "LLM_DAILY_COST_BUDGET_USD": 3})
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "10")
+    assert llm_usage.openai_paused() is True and llm_usage.daily_cost_budget_usd() == 3.0
+    monkeypatch.setattr(RS, "_engine", _BrokenEngine())
+    monkeypatch.setattr(RS, "CACHE_TTL_S", 0.0)
+    monkeypatch.setattr(RS, "_failing", [False])
+    RS.reset_cache()
+    with caplog.at_level(logging.WARNING, logger="runtime-settings"):
+        for _ in range(3):
+            assert llm_usage.openai_paused() is True, "the brake holds through the outage"
+            assert llm_usage.daily_cost_budget_usd() == 3.0, "and so does the lowered ceiling"
+            assert RS.source("OPENAI_PAUSED") == "override"
+            assert isinstance(llm_usage._refusal("test"), llm_usage.LLMAdminPaused)
+    assert len([r for r in caplog.records if r.name == "runtime-settings"]) == 1
+
+
+def test_a_write_is_known_even_when_the_read_after_it_fails(admin, monkeypatch):
+    """The brake pulled, then the next read fails: what was just written stands, not the values
+    from before it."""
+    assert llm_usage.openai_paused() is False                    # read: no override
+    RS.apply({"OPENAI_PAUSED": True})
+    monkeypatch.setattr(RS, "_engine", _BrokenEngine())
+    monkeypatch.setattr(RS, "_failing", [False])
+    assert llm_usage.openai_paused() is True
+    monkeypatch.setattr(RS, "_engine", main.engine)
+    RS.reset("OPENAI_PAUSED")
+    monkeypatch.setattr(RS, "_engine", _BrokenEngine())
+    assert llm_usage.openai_paused() is False, "a reset is known too"
+
+
+def test_readers_waiting_for_a_read_take_its_result(admin, monkeypatch):
+    """When nothing is cached (at start, after every write), the threads that wait for the one
+    reading the table take what it read, instead of each reading it again behind the lock: with
+    the pool exhausted, the k-th waiter on a paid call waited k times the pool timeout."""
+    real, calls, gate = RS._load, [], threading.Event()
+
+    def slow_load():
+        calls.append(1)
+        gate.wait(10)
+        return real()
+    monkeypatch.setattr(RS, "_load", slow_load)
+    RS.apply({"EXTRACTION_WORKERS": 6})                         # a write: the cache is empty
+    got: list = []
+    threads = [threading.Thread(target=lambda: got.append(RS.value("EXTRACTION_WORKERS"))) for _ in range(6)]
+    for th in threads:
+        th.start()
+    time.sleep(0.3)
+    gate.set()
+    for th in threads:
+        th.join(15)
+    assert got == [6] * 6
+    assert len(calls) == 1, "one read of the table for all of them"
+
+
+def test_a_read_begun_before_a_write_does_not_hide_it(admin, monkeypatch):
+    real = RS._load
+
+    def load_then_write():
+        before = real()
+        if not getattr(load_then_write, "done", False):
+            load_then_write.done = True
+            RS.apply({"EXTRACTION_WORKERS": 9})                 # lands while this read is in flight
+        return before
+    monkeypatch.setattr(RS, "_load", load_then_write)
+    RS.reset_cache()
+    assert RS.value("EXTRACTION_WORKERS") == 4, "this read began before the write: served to its caller"
+    assert RS.value("EXTRACTION_WORKERS") == 9, "but never cached as fresh: the next read sees the write"
 
 
 # ── The monitor follows ──────────────────────────────────────────────────────

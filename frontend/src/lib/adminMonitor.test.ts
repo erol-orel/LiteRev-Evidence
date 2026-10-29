@@ -5,9 +5,11 @@ import {
   ADMIN_POLL_OPEN_MS,
   AdminKeyRefused,
   AdminNotConfigured,
+  AdminRequestError,
   TONE_BAR,
   adminHashRequested,
   barPercent,
+  ceilingHint,
   clearAdminKey,
   confirmationText,
   createAdminPoller,
@@ -15,8 +17,10 @@ import {
   formatAge,
   formatUsd,
   getAdminKey,
+  isRateLimited,
   parseSettingInput,
   putAdminLimits,
+  resetConfirmationText,
   setAdminKey,
   shareTone,
   sourceBadgeKey,
@@ -77,6 +81,18 @@ describe("the admin key", () => {
     expect(JSON.parse(String((putInit as RequestInit).body))).toEqual({ LLM_DAILY_COST_BUDGET_USD: 12.5 });
     expect(((putInit as RequestInit).headers as Record<string, string>)["X-API-Key"]).toBeUndefined();
   });
+
+  it("tells a 429 (too many refused keys from this address) from any other failure", async () => {
+    setAdminKey("k".repeat(64));
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 429, json: async () => ({ detail: "Too many refused admin keys" }) })
+      .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) }));
+    const limited = await fetchAdminMonitor().catch((e: unknown) => e);
+    expect(limited).toBeInstanceOf(AdminRequestError);
+    expect(isRateLimited(limited)).toBe(true);
+    expect(isRateLimited(await fetchAdminMonitor().catch((e: unknown) => e))).toBe(false);
+    expect(isRateLimited(new AdminKeyRefused())).toBe(false);
+  });
 });
 
 describe("formatting", () => {
@@ -113,6 +129,20 @@ describe("formatting", () => {
     expect(barPercent(0.42)).toBe(42);
     expect(barPercent(1.7)).toBe(100);
     expect(barPercent(null)).toBe(0);
+  });
+
+  it("says why the ceiling has no projected time, from the figures", () => {
+    const base = { ceiling_reached_at: null, daily_cost_budget_usd: 10, cost_today_usd: 4, hourly_rate_usd: 0.5 };
+    expect(ceilingHint({ ...base, ceiling_reached_at: "2026-10-29T15:00:00+00:00" })).toBeNull();
+    expect(ceilingHint({ ...base, daily_cost_budget_usd: 0 })).toBe("noCeiling");
+    expect(ceilingHint({ ...base, cost_today_usd: 10.02 })).toBe("spend.alreadyReached");
+    expect(ceilingHint({ ...base, cost_today_usd: 10 })).toBe("spend.alreadyReached");
+    expect(ceilingHint({ ...base, hourly_rate_usd: 0 })).toBe("spend.nothingLastHour");
+    expect(ceilingHint(base)).toBe("spend.notBeforeReset");
+    // Each hint is a string of the locale, under admin.
+    for (const key of ["noCeiling", "spend.alreadyReached", "spend.nothingLastHour", "spend.notBeforeReset"]) {
+      expect(t(`admin.${key}`)).not.toBe(`admin.${key}`);
+    }
   });
 
   it("reads a typed number as the server will take it", () => {
@@ -214,6 +244,25 @@ describe("the confirmation of a change", () => {
     expect(confirmationText(budget, 0, ctx, t)).toContain(en.admin.limits.budgetNoCeiling);
     expect(confirmationText(budget, 15, { ...ctx, cost_today_usd: 2, ceiling_refusing: false }, t))
       .toContain(en.admin.limits.budgetAllows);
+  });
+
+  it("says the brake still holds the calls when the ceiling is raised under it", () => {
+    const braked = { ...ctx, brake_on: true };
+    expect(confirmationText(budget, 15, braked, t)).toContain(en.admin.limits.budgetBrakeHolds);
+    expect(confirmationText(budget, 15, braked, t)).not.toContain(en.admin.limits.budgetAllows);
+    expect(confirmationText(budget, 0, braked, t)).toContain(en.admin.limits.budgetBrakeHolds);
+    expect(confirmationText(budget, 8, braked, t)).toContain(en.admin.limits.budgetRefuses);
+  });
+
+  it("says a reset to a server value equal to the override changes nothing", () => {
+    const brake: LimitSetting = { ...budget, name: "OPENAI_PAUSED", kind: "bool", value: false, unit: "",
+                                  source: "override", fallback: { value: false, source: "default" }, min: null, max: null };
+    const same = resetConfirmationText(brake, ctx, t);
+    expect(same).toBe(en.admin.limits.confirmResetSame.replace("{value}", en.admin.limits.off));
+    expect(same).not.toContain(en.admin.limits.confirmBrakeOff);
+    // A reset that does change the value says what the change does.
+    expect(resetConfirmationText({ ...brake, value: true }, ctx, t)).toBe(en.admin.limits.confirmBrakeOff);
+    expect(resetConfirmationText({ ...budget, value: 25, source: "override" }, ctx, t)).toContain("$25.00");
   });
 
   it("says what the brake stops, and that releasing it lets calls through", () => {

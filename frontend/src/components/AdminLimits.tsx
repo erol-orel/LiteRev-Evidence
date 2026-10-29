@@ -6,6 +6,7 @@ import {
   formatClock,
   formatSettingValue,
   parseSettingInput,
+  resetConfirmationText,
   sourceBadgeKey,
   type LimitChange,
   type LimitSetting,
@@ -33,13 +34,17 @@ export function SourceBadge({ source }: { source: LimitSetting["source"] }) {
 
 type Pending = { kind: "set"; value: SettingValue } | { kind: "reset" };
 
+/** Saves a change or a reset; false when the server refused it (its error is shown in place),
+ *  anything else when it went through. */
+export type LimitAction<A extends unknown[]> = (...args: A) => Promise<boolean | void> | boolean | void;
+
 export interface SettingRowProps {
   setting: LimitSetting;
   context: LimitsContext | null;
   busy: boolean;
   error: string | null;
-  onSave: (name: string, value: SettingValue) => Promise<void> | void;
-  onReset: (name: string) => Promise<void> | void;
+  onSave: LimitAction<[name: string, value: SettingValue]>;
+  onReset: LimitAction<[name: string]>;
   /** The emergency brake, drawn larger at the top of the panel. */
   emphasis?: boolean;
 }
@@ -70,7 +75,8 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
   const id = `limit-${s.name}`;
 
   const confirmText = pending == null ? ""
-    : confirmationText(s, pending.kind === "set" ? pending.value : s.fallback.value, context, t);
+    : pending.kind === "set" ? confirmationText(s, pending.value, context, t)
+      : resetConfirmationText(s, context, t);
 
   return (
     <div data-testid={`setting-${s.name}`}
@@ -141,8 +147,11 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
             <button type="button" disabled={busy}
               onClick={async () => {
                 const p = pending;
-                if (p.kind === "set") await onSave(s.name, p.value);
-                else await onReset(s.name);
+                const ok = p.kind === "set" ? await onSave(s.name, p.value) : await onReset(s.name);
+                // Closed once the server took it, whether or not the value changed: a reset to
+                // a server value equal to the override changes only the source, and the
+                // confirmation stayed open with a live Confirm for nothing.
+                if (ok !== false) setPending(null);
               }}
               className="rounded-lg bg-amber-500 px-2.5 py-1 font-semibold text-onsolid transition hover:bg-amber-400 disabled:opacity-50">
               {busy ? T("saving") : T("confirm")}
@@ -183,8 +192,8 @@ export interface LimitsSectionProps {
   busyName: string | null;
   errors: Record<string, string>;
   generalError: string | null;
-  onSave: (name: string, value: SettingValue) => Promise<void> | void;
-  onReset: (name: string) => Promise<void> | void;
+  onSave: LimitAction<[name: string, value: SettingValue]>;
+  onReset: LimitAction<[name: string]>;
 }
 
 /** Every limit but the brake (drawn at the top of the panel), then the change history,

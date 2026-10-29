@@ -29,6 +29,7 @@ import main  # noqa: E402
 from api import admin as AD  # noqa: E402
 from api import core as C  # noqa: E402
 from api import extraction as EX  # noqa: E402
+from api import pipeline as P  # noqa: E402
 from api import scenarios as SC  # noqa: E402
 from api import schema_boot as SB  # noqa: E402
 
@@ -72,6 +73,56 @@ def test_the_admin_routes_do_not_exist_without_a_long_enough_key(monkeypatch):
     monkeypatch.setattr(C, "ADMIN_API_KEY", long_write)
     assert C.admin_key_state() == "same_as_write_key"
     assert client.get("/admin/monitor", headers={"X-Admin-Key": long_write}).status_code == 404
+
+
+BAD_BODIES = (b"{not json", b"", b'{"OPENAI_PAUSED": tru', b"\xff\xfe", b"[" * 100_000)
+
+
+def test_a_malformed_body_without_the_key_learns_nothing_of_the_route(monkeypatch):
+    """The PUT reads its body only once the key has passed: a declared body was parsed before
+    the dependencies, and a malformed one answered 422 "JSON decode error" without any key,
+    where a route that does not exist answers 404."""
+    client = _client()
+    C.admin_failures.clear()
+    monkeypatch.setattr(C, "ADMIN_API_KEY", "")
+    for body in BAD_BODIES:
+        r = client.put("/admin/limits", content=body, headers={"Content-Type": "application/json"})
+        assert r.status_code == 404, (body, r.status_code, r.text)
+    monkeypatch.setattr(C, "ADMIN_API_KEY", KEY)
+    for body in BAD_BODIES:
+        r = client.put("/admin/limits", content=body, headers={"Content-Type": "application/json"})
+        assert r.status_code == 401, (body, r.status_code, r.text)
+        r = client.put("/admin/limits", content=body,
+                       headers={"Content-Type": "application/json", "X-Admin-Key": "wrong"})
+        assert r.status_code == 401, (body, r.status_code, r.text)
+        C.admin_failures.clear()
+    # With the key, a malformed body (too deep included) is refused in the shape of every
+    # refusal, before anything is written.
+    for body in BAD_BODIES:
+        r = client.put("/admin/limits", content=body,
+                       headers={"Content-Type": "application/json", "X-Admin-Key": KEY})
+        assert r.status_code == 422, (body[:20], r.status_code, r.text[:200])
+        assert r.json()["detail"]["errors"] == {"*": "the body is not valid JSON"}
+    C.admin_failures.clear()
+
+
+ADMIN_PATHS = {"/admin/monitor", "/admin/limits", "/admin/limits/{name}"}
+
+
+def test_the_admin_routes_are_not_in_the_public_schema(monkeypatch):
+    """/openapi.json and /docs are public: they listed the three admin paths with their
+    docstrings and the X-Admin-Key header, on a deployment without the key too. (The older
+    /admin/* maintenance routes take the write key and stay documented.)"""
+    for key in ("", KEY):
+        monkeypatch.setattr(C, "ADMIN_API_KEY", key)
+        main.app.openapi_schema = None                     # built again, as at a start
+        r = _client().get("/openapi.json")
+        assert r.status_code == 200
+        assert not ADMIN_PATHS & set(r.json()["paths"]), sorted(ADMIN_PATHS & set(r.json()["paths"]))
+        assert "x-admin-key" not in r.text.lower()
+    routes = [rt for rt in main.app.routes if getattr(rt, "path", "") in ADMIN_PATHS]
+    assert {rt.path for rt in routes} == ADMIN_PATHS and len(routes) == 4
+    assert all(rt.include_in_schema is False for rt in routes)
 
 
 def test_the_startup_warning_says_why_without_the_value(monkeypatch, caplog):
@@ -158,8 +209,8 @@ def test_the_monitor_payload_has_its_four_parts(admin_key):
     assert set(body["processes"]) >= {"count", "items", "worker", "budget_waiting", "interrupted"}
     assert set(body["system"]) >= {"rss_mb", "uptime_s", "threads", "db_pool", "commit"}
     assert body["spend"]["budget_timezone"] == llm_usage.budget_timezone_name()
-    assert set(body["processes"]["worker"]) >= {"phase", "cycle_started_at", "cycle_ended_at", "last_cycle",
-                                                 "pause", "pico_enabled"}
+    assert set(body["processes"]["worker"]) >= {"phase", "cycle_started_at", "last_cycle_started_at",
+                                                 "last_cycle_ended_at", "last_cycle", "pause", "pico_enabled"}
 
 
 def test_the_ceiling_projection_is_null_unless_reached_before_the_reset():
@@ -315,6 +366,25 @@ def test_a_running_pipeline_search_and_extraction_appear_in_processes(admin_key,
     assert body["count"] >= 3
 
 
+def test_the_paid_work_after_a_search_appears_in_processes(admin_key, a_scenario, monkeypatch):
+    """A finished search runs the rerank, the clustering with its paid summaries and the
+    knowledge graph in the background before the full pipeline: its search reads `done`, and
+    the panel said that nothing ran while cluster summaries were being paid for."""
+    monkeypatch.setitem(P._POST_SEARCH_JOBS, SID, {"started_at": time.time() - 40, "phase": "clustering"})
+    AD.bust_monitor_cache()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]
+    mine = [p for p in body["items"] if p["scenario_id"] == SID and p["kind"] == "post_search"]
+    assert len(mine) == 1 and mine[0]["step"] == "clustering" and 35 <= mine[0]["age_s"] <= 100
+    assert mine[0]["scenario_name"] == "Avian flu, monitored" and body["count"] >= 1
+    # The background work registers itself for its whole span, each step named, and leaves.
+    src = inspect.getsource(P._run_user_scenario_populate)
+    body_src = src[src.index("def _post_done_bg(_sid, _query):"):src.index("_vth.Thread(target=_post_done_bg")]
+    assert "_POST_SEARCH_JOBS[_sid] = _me" in body_src and "_POST_SEARCH_JOBS.pop(_sid, None)" in body_src
+    for phase in ("rerank", "clustering", "knowledge_graph", "auto_pipeline"):
+        assert f'"{phase}"' in body_src, phase
+    assert body_src.index('_me["phase"] = "clustering"') < body_src.index("_run_clustering_background(_sid, True, lang)")
+
+
 def test_the_waiting_and_interrupted_scenarios_are_listed(admin_key, a_scenario, db_conn):
     with db_conn.cursor() as cur:
         cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', pipeline_budget_paused_at = NOW() "
@@ -337,17 +407,31 @@ def test_the_waiting_and_interrupted_scenarios_are_listed(admin_key, a_scenario,
 def test_the_background_worker_keeps_a_state_record_the_monitor_reads(admin_key, monkeypatch):
     saved = SB.background_worker_state()
     try:
-        SB._worker_note(running=True, phase="embedding", cycle_started_at=time.time() - 3)
-        SB._worker_note(phase="sleeping", cycle_ended_at=time.time(), pause=None,
+        first_start = time.time() - 300
+        SB._worker_note(running=True, phase="embedding", cycle_started_at=first_start)
+        first_end = first_start + 60
+        SB._worker_note(phase="sleeping", cycle_ended_at=first_end, pause=None,
                         last_cycle={"relaunched": 0, "abstracts_filled": 2, "embedded": 100, "embed_failed": 0,
                                     "pico_done": 7, "pico": "ran", "error": None})
         state = SB.background_worker_state()
         assert state["phase"] == "sleeping" and state["last_cycle"]["pico_done"] == 7
         assert state["cycles"] == int(saved.get("cycles") or 0) + 1, "an ended cycle counts one"
+        assert (state["last_cycle_started_at"], state["last_cycle_ended_at"]) == (first_start, first_end)
+        assert state["cycle_started_at"] is None, "no cycle runs between two cycles"
+        # A new cycle starts: the last FINISHED cycle stays whole, never its end beside the new start.
+        second_start = first_end + 30
+        SB._worker_note(phase="pico", cycle_started_at=second_start)
+        state = SB.background_worker_state()
+        assert state["cycle_started_at"] == second_start
+        assert (state["last_cycle_started_at"], state["last_cycle_ended_at"]) == (first_start, first_end)
+        assert state["last_cycle_started_at"] <= state["last_cycle_ended_at"]
         AD.bust_monitor_cache()
         worker = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]["worker"]
-        assert worker["phase"] == "sleeping" and worker["last_cycle"]["embedded"] == 100
-        assert worker["cycle_started_at"] and worker["cycle_ended_at"]
+        assert worker["phase"] == "pico" and worker["last_cycle"]["embedded"] == 100
+        assert worker["cycle_started_at"] == datetime.fromtimestamp(second_start, tz=timezone.utc).isoformat()
+        assert worker["last_cycle_started_at"] == datetime.fromtimestamp(first_start, tz=timezone.utc).isoformat()
+        assert worker["last_cycle_ended_at"] == datetime.fromtimestamp(first_end, tz=timezone.utc).isoformat()
+        assert "cycle_ended_at" not in worker
         assert worker["pico_enabled"] is True
     finally:
         with SB._WORKER_STATE_LOCK:
