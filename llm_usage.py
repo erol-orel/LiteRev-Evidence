@@ -37,6 +37,11 @@ average, that a day of OpenAI calls must never cost more than ten dollars:
                                value that cannot be read means the default, never no
                                ceiling. Calls resume by themselves at the next midnight.
 
+And a fifth, off by default: OPENAI_PAUSED, the emergency brake of the admin panel, which
+refuses every call while it is on (`LLMAdminPaused`). The brake, the cost ceiling and the
+reasoning effort can be changed from the admin panel at run time (runtime_settings, PUT
+/admin/limits): an override there wins over the environment until it is reset.
+
 A refusal raises `LLMCallBlocked` (`LLMCostCeilingReached` for the ceiling, which says
 when calls resume). Call sites already wrap their LLM calls in
 `try/except Exception`, so a blocked call degrades to "this feature is unavailable"
@@ -61,6 +66,11 @@ import re
 import threading
 import time
 from datetime import date, datetime, time as dtime, timedelta, timezone
+
+# The admin panel's overrides (PUT /admin/limits): the daily cost ceiling, the emergency brake
+# and the reasoning effort are read through it. A top-level module that imports nothing of the
+# application at module level, so this import cannot form a cycle.
+import runtime_settings
 
 logger = logging.getLogger("llm-usage")
 
@@ -181,7 +191,17 @@ def reasoning_effort() -> str:
 
     Raise it (LLM_REASONING_EFFORT=low|medium|high|xhigh|max) for prose, knowing that it
     strips the temperature from every call and needs larger ceilings. The value `default`
-    sends nothing at all and accepts the API's own choice."""
+    sends nothing at all and accepts the API's own choice.
+
+    The admin panel can override it (runtime_settings, PUT /admin/limits): read at every
+    call, so a change applies to the next one."""
+    chosen = runtime_settings.value("LLM_REASONING_EFFORT")
+    return "" if chosen == "default" else chosen
+
+
+def _env_reasoning_effort() -> str:
+    """LLM_REASONING_EFFORT as the server's environment sets it ("" for `default`): the value
+    `reasoning_effort` falls back to when the admin panel sets none."""
     raw = (os.getenv("LLM_REASONING_EFFORT") or "none").strip().lower()
     if raw in _REASONING_EFFORTS:
         return raw
@@ -361,6 +381,51 @@ class LLMCostCeilingReached(LLMCallBlocked):
         self.ceiling = ceiling
 
 
+#: The words every refusal by the admin panel's emergency brake (OPENAI_PAUSED) starts with.
+#: The interface recognises it by them (frontend/src/lib/llmPause.ts).
+ADMIN_PAUSE_MARKER = "OpenAI calls paused from the admin panel"
+
+
+class LLMAdminPaused(LLMCallBlocked):
+    """Refused by the emergency brake of the admin panel (OPENAI_PAUSED). An `LLMCallBlocked`,
+    so every pass stops on it the way it stops on any refusal (WP-07). `resumes_at` is a day
+    away: the application's pause after it lasts until the next midnight at most, and the
+    panel lifts it at once when the brake is released."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.resumes_at = time.time() + 24 * 3600
+
+
+def is_admin_pause_reason(reason: object) -> bool:
+    """True for the brake's refusal, or a reason that reports it (a paused job, the pause of the
+    application after it)."""
+    return isinstance(reason, LLMAdminPaused) or (isinstance(reason, str) and ADMIN_PAUSE_MARKER in reason)
+
+
+def is_hold_reason(reason: object) -> bool:
+    """True for a refusal after which the work WAITS for calls to be allowed again, rather than
+    fails: the daily cost ceiling's (calls resume at midnight, or when the ceiling is raised)
+    and the admin brake's (calls resume when it is released). A pipeline whose paid steps one of
+    them refused has not finished: it waits (`CeilingScope`, api/pipeline.py)."""
+    return is_cost_ceiling_reason(reason) or is_admin_pause_reason(reason)
+
+
+def hold_kind(reason: object) -> str | None:
+    """"brake", "ceiling", or None: which hold `reason` reports. The brake first: its pause
+    can be on while the ceiling refuses too, and it is the one the owner releases."""
+    if is_admin_pause_reason(reason):
+        return "brake"
+    if is_cost_ceiling_reason(reason):
+        return "ceiling"
+    return None
+
+
+def openai_paused() -> bool:
+    """The emergency brake of the admin panel: OPENAI_PAUSED, off by default, read at every call."""
+    return bool(runtime_settings.value("OPENAI_PAUSED"))
+
+
 class LLMTruncated(RuntimeError):
     """The model filled its token ceiling and the answer stops mid-sentence.
 
@@ -480,15 +545,29 @@ class ProviderWatch:
     def __init__(self, limit: int = TRANSIENT_STREAK_LIMIT, cooldown=None):
         self.limit = max(1, int(limit))
         self.n_transient = 0
-        self.reason: str | None = None
+        self._reason: str | None = None
+        #: The epoch second the job was stopped (`reason` first set), or None while it runs on.
+        #: A job that drains its calls in flight ends later: its end is not when it was refused.
+        self.reason_at: float | None = None
         self._streak = 0
         self._cooldown = cooldown
         self._lock = threading.Lock()
         self._scope = current_ceiling_scope()
 
+    @property
+    def reason(self) -> str | None:
+        return self._reason
+
+    @reason.setter
+    def reason(self, value: str | None) -> None:
+        if value is not None and self._reason is None:
+            self.reason_at = time.time()
+        self._reason = value
+
     def _tell_scope(self) -> None:
-        """Called with the lock held, after `reason` was set."""
-        if self._scope is not None and is_cost_ceiling_reason(self.reason):
+        """Called with the lock held, after `reason` was set. The ceiling's refusal and the
+        brake's (`is_hold_reason`): either leaves the work waiting, not finished."""
+        if self._scope is not None and is_hold_reason(self.reason):
             self._scope.note(self.reason)
 
     def preflight(self, purpose: str = "") -> bool:
@@ -537,9 +616,15 @@ class ProviderWatch:
 # ── configuration ────────────────────────────────────────────────────────────
 
 def configure(engine) -> None:
-    """Give the module the SQLAlchemy engine to record into. Idempotent."""
+    """Give the module the SQLAlchemy engine to record into. Idempotent.
+
+    The admin panel's overrides (runtime_settings) get the same engine: every process that
+    meters its calls (the API, embed_corpus.py, scripts/extract_pico_batch.py) then reads the
+    emergency brake and a ceiling changed from the panel, not only the server's file. The
+    layer imports nothing of the application, so this forms no cycle."""
     global _engine
     _engine = engine
+    runtime_settings.configure(engine)
 
 
 def _flag(name: str, default: str = "1") -> bool:
@@ -600,6 +685,15 @@ def _warn_once(key: str, message: str) -> None:
 
 def daily_cost_budget_usd() -> float:
     """Dollars allowed per budget day: 10 by default, 0 for no ceiling.
+
+    The admin panel's override first (runtime_settings, PUT /admin/limits, 0 to 500 dollars),
+    read at every call: a ceiling raised there lets the next call through, one lowered below
+    today's spend refuses it. Without one, the server's environment (`_env_daily_cost_budget_usd`)."""
+    return float(runtime_settings.value("LLM_DAILY_COST_BUDGET_USD"))
+
+
+def _env_daily_cost_budget_usd() -> float:
+    """LLM_DAILY_COST_BUDGET_USD as the server's environment sets it.
 
     A value that cannot be read (a typo, a negative or infinite number) means the DEFAULT,
     never no ceiling: the token budget reads a typo as "no budget", which is the right
@@ -840,6 +934,15 @@ def spend_today_usd(force: bool = False) -> float:
         return float(usd + _cost_cache["unrecorded"])
 
 
+def forget_ceiling_refusal() -> None:
+    """The ceiling was raised from the admin panel above today's spend: the refusal noted today
+    is forgotten (a new one, after a later lowering, is logged again), and the spend is read
+    from the table at the next check."""
+    with _cost_lock:
+        _ceiling_refusals["day"] = None
+        _cost_cache["checked_at"] = 0.0
+
+
 def _note_ceiling_refusal(refusal: "LLMCostCeilingReached") -> None:
     """Say once a day in the log that the ceiling refuses calls, with its figures."""
     day = budget_day().isoformat()
@@ -863,10 +966,16 @@ def _note_ceiling_refusal(refusal: "LLMCostCeilingReached") -> None:
 #   - of a `ProviderWatch` created in that thread, stopped by the ceiling, or by the pause the
 #     application sets after a refusal by the ceiling (its reason carries COST_CEILING_MARKER).
 # Nothing else: a refusal of someone else's call is not this work's.
+#
+# The admin panel's emergency brake (`LLMAdminPaused`, its pause carrying ADMIN_PAUSE_MARKER)
+# is heard the same way (`is_hold_reason`): a pipeline whose paid steps it refused went to its
+# end with those steps skipped, and was recorded as finished, no longer new, never relaunched.
+# It now waits like a pipeline the ceiling stopped, until the brake is released.
 
 class CeilingScope:
-    """The refusals by the daily cost ceiling of one unit of work. `refused_at` is the epoch
-    second of the first one, `reason` its words; both None while none happened."""
+    """The refusals by the daily cost ceiling, or by the admin brake, of one unit of work.
+    `refused_at` is the epoch second of the first one, `reason` its words (`hold_kind` says
+    which hold); both None while none happened."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -1023,6 +1132,9 @@ def _refusal(purpose: str = "") -> LLMCallBlocked | None:
     if not openai_enabled():
         return LLMCallBlocked(
             f"OpenAI calls are disabled (OPENAI_ENABLED=0){f' [{purpose}]' if purpose else ''}")
+    if openai_paused():
+        return LLMAdminPaused(f"{ADMIN_PAUSE_MARKER}{f' [{purpose}]' if purpose else ''}; "
+                              "calls resume when the brake is released")
     budget = daily_token_budget()
     if budget:
         spent = spend_today()
@@ -1053,12 +1165,15 @@ def check_allowed(purpose: str = "") -> None:
     """Raise `LLMCallBlocked` if the master switch is off, the day's token budget is spent,
     or the day's cost ceiling is reached (`LLMCostCeilingReached`). Every metered call asks
     first (chat, embeddings, streams, the assistant), before any request is sent. A refusal
-    by the ceiling is told to the scope open in this thread (`CeilingScope`)."""
+    by the ceiling, or by the admin brake, is told to the scope open in this thread
+    (`CeilingScope`): the work waits for calls to be allowed again."""
     refusal = _refusal(purpose)
     if refusal is None:
         return
     if isinstance(refusal, LLMCostCeilingReached):
         _note_ceiling_refusal(refusal)
+        _note_scopes(refusal, current_ceiling_scope())
+    elif isinstance(refusal, LLMAdminPaused):
         _note_scopes(refusal, current_ceiling_scope())
     raise refusal
 
@@ -1230,11 +1345,11 @@ class _MeteredAsyncStream:
 
 
 def _check_for(purpose: str, scope: CeilingScope | None) -> None:
-    """`check_allowed`, and a refusal by the ceiling told to the scope of the work that created
-    the client as well as to the scope of this thread (`CeilingScope`)."""
+    """`check_allowed`, and a refusal by the ceiling or the admin brake told to the scope of the
+    work that created the client as well as to the scope of this thread (`CeilingScope`)."""
     try:
         check_allowed(purpose)
-    except LLMCostCeilingReached as exc:
+    except (LLMCostCeilingReached, LLMAdminPaused) as exc:
         _note_scopes(exc, scope)
         raise
 

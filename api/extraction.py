@@ -51,6 +51,7 @@ from .digest import _rows
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql, screening_status_sql)
 from .schema_boot import _exec_ddl_isolated
+import runtime_settings
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
@@ -68,6 +69,21 @@ EXTRACTION_MAX_CHARS = _env_int("EXTRACTION_MAX_CHARS", 300000, 4000)
 #: recorded): such a cut paper is read again once the limit is above it.
 _LEGACY_MAX_CHARS = 60000
 _EXTRACTION_WORKERS = _env_int("EXTRACTION_WORKERS", 4, 1)
+
+
+def extraction_max_chars() -> int:
+    """The limit in force: the admin panel's override (runtime_settings, 4,000 to 1,000,000),
+    else EXTRACTION_MAX_CHARS, the server's value. Read at every call, so a change applies to
+    the next article read."""
+    return int(runtime_settings.value("EXTRACTION_MAX_CHARS", EXTRACTION_MAX_CHARS))
+
+
+def extraction_workers() -> int:
+    """Articles a run reads in parallel: the admin panel's override (1 to 16), else
+    EXTRACTION_WORKERS. Read when a run starts: a change applies to the next run."""
+    return int(runtime_settings.value("EXTRACTION_WORKERS", _EXTRACTION_WORKERS))
+
+
 #: Failed attempts after which an article is left alone (a deterministic failure would
 #: otherwise be paid for again at every run). A success resets the counter. A transient
 #: failure (an outage, a refused call, a quota) is never charged.
@@ -532,7 +548,7 @@ def _article_text_info(conn, row: dict) -> dict[str, Any]:
         ORDER BY chunk_index, id
     """), {"id": row["id"]}).all()]
     full = _join_fulltext_chunks(chunks)
-    limit = EXTRACTION_MAX_CHARS
+    limit = extraction_max_chars()
     if full and len(full) > 500:
         body, refs = _drop_references(full)
         read = body[:limit]
@@ -664,7 +680,7 @@ def _cut_under_smaller_limit(ex: dict) -> bool:
         cut_at = int(ex.get("max_chars") or _LEGACY_MAX_CHARS)
     except (TypeError, ValueError):
         cut_at = _LEGACY_MAX_CHARS
-    return cut_at < EXTRACTION_MAX_CHARS
+    return cut_at < extraction_max_chars()
 
 
 def _vars_asked_of(ex: Any) -> list[str] | None:
@@ -844,7 +860,8 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
     if cap > 0:
         rows = rows[:cap]
     with _jobs_lock:
-        _jobs[scenario_id].update({**{k: 0 for k in _JOB_COUNTS}, "total": len(rows), "paused": None})
+        _jobs[scenario_id].update({**{k: 0 for k in _JOB_COUNTS}, "total": len(rows), "paused": None,
+                                   "paused_at": None})
     if not rows:
         return {"total": 0, "done": 0, "failed": 0}
     client = _llm_client()
@@ -904,13 +921,16 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                 logger.warning(f"extraction attempts {row.get('id')}: {e2}")
             return "failed"
 
-    with ThreadPoolExecutor(max_workers=_EXTRACTION_WORKERS) as ex:
+    with ThreadPoolExecutor(max_workers=extraction_workers()) as ex:
         for outcome in ex.map(_work, rows):
             with _jobs_lock:
                 _jobs[scenario_id][outcome] += 1
     with _jobs_lock:
         if watch.reason:
+            # `paused_at`: when the job was stopped, not when its calls in flight drained. The
+            # pipeline that waits for it dates its own wait from it (pipeline._step_record).
             _jobs[scenario_id]["paused"] = watch.reason
+            _jobs[scenario_id]["paused_at"] = watch.reason_at
             logger.warning(f"extraction {scenario_id} paused, provider unavailable: {watch.reason}")
         return {k: _jobs[scenario_id][k] for k in ("total", "done", "failed")}
 
@@ -986,6 +1006,14 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
     return {"status": "started"}
 
 
+def extraction_paused_at(scenario_id: str) -> float | None:
+    """The epoch second the scenario's last extraction run was stopped early (its watch), or
+    None: not stopped, or no run in memory."""
+    with _jobs_lock:
+        value = (_jobs.get(scenario_id) or {}).get("paused_at")
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def when_extraction_ends(scenario_id: str, callback) -> bool:
     """Call `callback(paused)` once the scenario's running extraction ends, from its thread,
     with the reason it stopped early (`paused`, None when it went to the end). At once, from
@@ -1050,11 +1078,12 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
         "n_condensed": sum(1 for r in done if r["extraction_json"].get("condensed") is True),
         # Read from a text cut at the size limit: the end of the paper was not read.
         "n_truncated": sum(1 for r in done if r["extraction_json"].get("truncated") is True),
-        "max_chars": EXTRACTION_MAX_CHARS,
+        "max_chars": extraction_max_chars(),
         # Rows of the answers that named no sheet the template has, or no covariate.
         "n_rows_dropped": sum(int(r["extraction_json"].get("n_rows_dropped") or 0) for r in done),
         "running": bool(job.get("running")),
-        "job": ({**{k: job.get(k, 0) for k in _JOB_COUNTS}, "paused": job.get("paused")}
+        "job": ({**{k: job.get(k, 0) for k in _JOB_COUNTS}, "paused": job.get("paused"),
+                 "paused_at": job.get("paused_at")}
                 if job else None),
         # A start without an end, and no job in memory: an API restart cut the run (A5-27).
         "interrupted": bool(_started and not _finished and not job.get("running")),
@@ -1146,7 +1175,7 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
             # condensed retry (at most 50 rows kept): fewer rows than the paper reports.
             out["n_truncated"] = int(head["n_truncated"] or 0)
             out["n_condensed"] = int(head["n_condensed"] or 0)
-            out["max_chars"] = EXTRACTION_MAX_CHARS
+            out["max_chars"] = extraction_max_chars()
             out["n_unread"] = out["n_relevant"] - out["n_extracted"]
             # Pourquoi un article pertinent n'est pas extrait. Sans ces deux lignes les
             # tuiles ne tombaient pas juste : « 1 011 pertinents, 539 extraits, 338 texte
@@ -1462,7 +1491,7 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = "L
         "check that row first.",
         "'Extracted from' = abstract means the paper's full text was not available: tables "
         "are not in abstracts, so most values are missing, not absent from the paper.",
-        f"{n_cut} papers were read from a text cut at the size limit ({EXTRACTION_MAX_CHARS:,} characters "
+        f"{n_cut} papers were read from a text cut at the size limit ({extraction_max_chars():,} characters "
         "per paper today): the end of their text, often tables and supplementary material, was not "
         "read. REF says which ('Text cut at the size limit') and how much was read ('Characters "
         "read'). The reference list of a full text is not read.",

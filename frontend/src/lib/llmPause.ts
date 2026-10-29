@@ -19,9 +19,19 @@ export function costCeilingOf(reason: string | null | undefined): { spent: strin
   return m ? { spent: m[1], budget: m[2] } : null;
 }
 
-/** The paused reason to show: the cost ceiling in the interface's language, anything else as
- *  the server wrote it. `t` is the translator of `useI18n`. */
+/** The words every refusal by the admin panel's emergency brake starts with
+ *  (llm_usage.ADMIN_PAUSE_MARKER). */
+const ADMIN_PAUSE = "OpenAI calls paused from the admin panel";
+
+/** True when `reason` is, or reports, a refusal by the admin panel's emergency brake. */
+export function isAdminPause(reason: string | null | undefined): boolean {
+  return (reason ?? "").includes(ADMIN_PAUSE);
+}
+
+/** The paused reason to show: the cost ceiling and the admin panel's brake in the interface's
+ *  language, anything else as the server wrote it. `t` is the translator of `useI18n`. */
 export function pauseReasonText(reason: string | null | undefined, t: (key: string) => string): string {
+  if (isAdminPause(reason)) return t("common.adminPaused");
   const hit = costCeilingOf(reason);
   if (!hit) return reason ?? "";
   return t("common.dailyCostCeiling").replace("{spent}", hit.spent).replace("{budget}", hit.budget);

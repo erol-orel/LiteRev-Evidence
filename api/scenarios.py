@@ -35,8 +35,8 @@ from .scenario_store import (
     screening_status_sql,
     set_scenario_exclude_preprints,
 )
-from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_sql,
-                          relaunch_new_scenario_hours)
+from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_decision_sql,
+                          budget_resume_sql, relaunch_new_scenario_hours)
 from .search import (
     LIVE_MAX_PER_SOURCE,
     _combined_query_text,
@@ -157,6 +157,13 @@ def _ensure_user_scenarios_table() -> None:
             # (schema_boot.relaunch_budget_paused_pipelines), celui d'un scénario existant
             # attend qu'on le relance. Effacée au lancement suivant et par un pipeline qui finit.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ",
+            # Ce qui a refusé ces étapes, lu avec la marque ci-dessus et seulement avec elle :
+            # `ceiling` (NULL avant cette colonne), le plafond, qui reprend le lendemain ;
+            # `brake`, le frein d'urgence du panneau d'administration (OPENAI_PAUSED), qui
+            # reprend dès qu'il est relâché, quel que soit le jour.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_by VARCHAR(16)",
+            # `pipeline_budget_resumes_alone`, la décision prise à ce refus (reprendra-t-il
+            # seul ?), est créée À PART, avec son rattrapage : cf. _ensure_budget_resumes_alone.
             # Une recherche qu'un redémarrage a coupée et n'a pas relancée (scénario existant,
             # schema_boot._mark_orphan_stopped) : la carte le dit. Effacée par la recherche ou
             # le pipeline suivants. Le pipeline interrompu, lui, a `pipeline_step`.
@@ -285,6 +292,7 @@ def _ensure_user_scenarios_table() -> None:
         logger.warning(f"_ensure_user_scenarios_table: {len(_failed)} DDL ignorée(s) - "
                        f"la base est peut-être incomplète : {_failed[:3]}")
     _ensure_pipeline_done_at()
+    _ensure_budget_resumes_alone()
     logger.info("Tables user_scenarios et user_scenario_folders vérifiées/créées.")
 
 
@@ -367,6 +375,45 @@ def _ensure_pipeline_done_at() -> str:
         logger.warning(f"_ensure_pipeline_done_at : rattrapage impossible ({_e}) ; colonne posée seule.")
         _exec_ddl_isolated(["ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_at TIMESTAMP"],
                            "_ensure_pipeline_done_at")
+        return "failed"
+
+
+def _ensure_budget_resumes_alone() -> str:
+    """La colonne `user_scenarios.pipeline_budget_resumes_alone`, et son rattrapage, UNE fois.
+
+    Elle porte la décision prise au refus du plafond quotidien ou du frein du panneau, écrite
+    avec `pipeline_budget_paused_at` par la fin du pipeline : le scénario était-il neuf à cet
+    instant, donc son pipeline reprend-il seul (schema_boot.budget_resume_sql) ? Sans elle,
+    la décision se recalculait à chaque lecture avec l'âge du moment
+    (RELAUNCH_NEW_SCENARIO_HOURS), et un changement de cet âge depuis le panneau relançait, au
+    cycle suivant du worker, des pipelines que leurs cartes disaient à relancer à la main.
+
+    Le rattrapage fige, dans la MÊME transaction que l'ajout de la colonne, la décision des
+    pipelines qui attendent déjà, avec l'âge en vigueur à ce démarrage : ce que leurs cartes
+    disaient jusque-là. Il ne passe qu'une fois. Renvoie « present », « backfilled » ou
+    « failed » (la colonne est alors posée sans rattrapage, et une marque sans décision relit
+    la règle avec l'âge du moment, comme avant)."""
+    _probe = ("SELECT column_name FROM information_schema.columns "
+              "WHERE table_schema = current_schema() AND table_name = 'user_scenarios' "
+              "AND column_name = 'pipeline_budget_resumes_alone'")
+    _ddl = "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_resumes_alone BOOLEAN"
+    try:
+        with engine.connect() as conn:
+            if conn.execute(text(_probe)).first():
+                return "present"
+        with engine.begin() as conn:
+            conn.execute(text(_ddl))
+            n = conn.execute(text(f"""
+                UPDATE user_scenarios
+                SET pipeline_budget_resumes_alone = {budget_resume_decision_sql('pipeline_budget_paused_at')}
+                WHERE pipeline_budget_paused_at IS NOT NULL
+            """), {"new_hours": relaunch_new_scenario_hours()}).rowcount or 0
+        logger.warning(f"pipeline_budget_resumes_alone : colonne créée, la décision de {n} pipeline(s) "
+                       f"en attente du budget ou du frein figée.")
+        return "backfilled"
+    except Exception as _e:                                    # noqa: BLE001 - jamais bloquant
+        logger.warning(f"_ensure_budget_resumes_alone : rattrapage impossible ({_e}) ; colonne posée seule.")
+        _exec_ddl_isolated([_ddl], "_ensure_budget_resumes_alone")
         return "failed"
 
 
@@ -551,7 +598,8 @@ def _user_scenario_to_gesica_format(
         "result_count": row.get("result_count", 0),
         "folder_id": row.get("folder_id"),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
-        "created_ip": row.get("created_ip"),
+        # Never `created_ip`: the creator's address is read through the admin key only, in
+        # the monitor (api/admin.py). This card is served to anyone.
         "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
         "is_user_scenario": True,
         "populate_status": row.get("populate_status", "idle"),
@@ -577,6 +625,10 @@ def _user_scenario_to_gesica_format(
         "pipeline_budget_resume": ((("auto" if row["budget_resumes_alone"] else "manual")
                                     if "budget_resumes_alone" in row else None)
                                    if row.get("pipeline_budget_paused_at") else None),
+        # Ce qui l'a arrêté : `ceiling`, le plafond (reprise après minuit), ou `brake`, le
+        # frein du panneau d'administration (reprise quand il est relâché). La carte le dit.
+        "pipeline_budget_paused_by": ((row.get("pipeline_budget_paused_by") or "ceiling")
+                                      if row.get("pipeline_budget_paused_at") else None),
     }
 
 
@@ -643,9 +695,10 @@ def list_user_scenarios() -> list[dict[str, Any]]:
         rows = conn.execute(text(f"""
             SELECT
                 us.id, us.name, us.query, us.mode, us.kind, us.filters,
-                us.pinned, us.folder_id, us.created_at, us.created_ip, us.updated_at,
+                us.pinned, us.folder_id, us.created_at, us.updated_at,
                 us.populate_status, us.pipeline_status, us.pipeline_step, us.pipeline_progress,
-                us.pipeline_done_at, us.pipeline_budget_paused_at, us.populate_interrupted_at,
+                us.pipeline_done_at, us.pipeline_budget_paused_at, us.pipeline_budget_paused_by,
+                us.populate_interrupted_at,
                 {budget_resume_sql('us')} AS budget_resumes_alone,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
@@ -1147,7 +1200,6 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -
         "filters": row.get("filters") or {},
         "pinned": bool(row.get("pinned", False)),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
-        "created_ip": row.get("created_ip"),
     }
 
 
@@ -1956,7 +2008,8 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
     # À part, pour qu'une base sans la colonne garde au moins l'état ci-dessus.
     try:
         with engine.begin() as _c:
-            _c.execute(text("UPDATE user_scenarios SET pipeline_budget_paused_at = NULL "
+            _c.execute(text("UPDATE user_scenarios SET pipeline_budget_paused_at = NULL, "
+                            "pipeline_budget_paused_by = NULL, pipeline_budget_resumes_alone = NULL "
                             "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL"), {"sid": scenario_id})
     except Exception as _e:                              # noqa: BLE001 - jamais bloquant
         logger.warning(f"pipeline_budget_paused_at {scenario_id}: {_e}")

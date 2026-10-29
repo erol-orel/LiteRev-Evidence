@@ -51,6 +51,13 @@ REQUIRED_TABLES = {
 # query on the production corpus) and /health merely reports engine="like".
 EXPECTED_TABLES = {"llm_usage", "document_search"}
 
+# The admin panel's limits (runtime_settings.py), created once at startup by the app's own DDL
+# (api/schema_boot.py `_ensure_runtime_setting_tables`). Without them every setting quietly
+# reads its environment value, every PUT /admin/limits answers 503, and the emergency brake
+# cannot be pulled. The limits tests create them themselves, so only this test proves the
+# startup does.
+RUNTIME_SETTING_TABLES = {"runtime_setting", "runtime_setting_change"}
+
 # The per-article attempt counters of the paid passes, all created by the startup DDL
 # (api/schema_boot.py and api/extraction.py), never by a worker thread.
 REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_attempts",
@@ -58,14 +65,17 @@ REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_at
 
 # The columns a restart reads to tell a new scenario from an existing one (`pipeline_done_at`,
 # created with its one-time backfill by api/scenarios.py `_ensure_pipeline_done_at`), the
-# mark of a pipeline the daily cost ceiling stopped (`pipeline_budget_paused_at`) and that of
-# a search a restart cut and did not relaunch (`populate_interrupted_at`); what the last
-# finished pipeline read (`pipeline_done_sha`, written with `pipeline_done_at`) and when it
-# began reading it (`pipeline_done_read_at`, written and cleared with the sha): the pin reads
-# them to decide whether a run is needed at all.
-REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "pipeline_restarts",
-                             "created_at", "populate_interrupted_at", "pipeline_done_sha",
-                             "pipeline_done_read_at"}
+# mark of a pipeline the daily cost ceiling or the admin brake stopped (`pipeline_budget_paused_at`,
+# and which of the two, `pipeline_budget_paused_by`, and whether it resumes on its own, decided at
+# that refusal, `pipeline_budget_resumes_alone`, created with its one-time backfill by
+# `_ensure_budget_resumes_alone`) and that of a search a restart cut and did
+# not relaunch (`populate_interrupted_at`); what the last finished pipeline read
+# (`pipeline_done_sha`, written with `pipeline_done_at`) and when it began reading it
+# (`pipeline_done_read_at`, written and cleared with the sha): the pin reads them to decide
+# whether a run is needed at all.
+REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "pipeline_budget_paused_by",
+                             "pipeline_budget_resumes_alone", "pipeline_restarts", "created_at",
+                             "populate_interrupted_at", "pipeline_done_sha", "pipeline_done_read_at"}
 
 # The score-pass table, created at startup by api/schema_boot.py, and the column that keeps
 # the question's vector between passes.
@@ -205,6 +215,9 @@ print("RESULT " + json.dumps(out))
     tables = set(got.pop("_tables"))
     missing = REQUIRED_TABLES - tables
     assert not missing, f"a fresh database is missing required tables: {sorted(missing)}"
+    missing = RUNTIME_SETTING_TABLES - tables
+    assert not missing, (f"a fresh database is missing the admin panel's limits tables {sorted(missing)}: "
+                         "the emergency brake could not be pulled")
 
     # The attempt counters every paid pass reads from its selection: a missing one makes
     # the whole selection fail, and the panel with it (a worker thread used to create

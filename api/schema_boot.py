@@ -7,21 +7,30 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 
 from sqlalchemy import text, bindparam
 
 import lexical_search as _lex
 import llm_usage as _llm_usage
+import runtime_settings as _runtime_settings
 
 from .core import (
     _msg,
     _openai_pause_reason,
     _pause_after_llm_error,
     app,
+    ceiling_lifted_at,
     engine,
     install_log_redaction,
     logger,
+    openai_pause_summary,
+    redact_keys,
 )
+
+#: The model roles the background worker calls: the embeddings, then the PICO's chat. Its
+#: record names the pause of either (`openai_pause_summary`), not the "bulk" role's alone.
+_WORKER_ROLES = ("embedding", "bulk")
 from .documents import EmbeddingStopped, _embed_chunks_resilient
 from llm_usage import model_for as _model
 
@@ -86,6 +95,20 @@ try:
     _ensure_llm_usage_table()
 except Exception as _e:                               # jamais bloquant : c'est de la mesure
     logger.warning(f"_ensure_llm_usage_table: {_e}")
+
+
+def _ensure_runtime_setting_tables() -> None:
+    """Les réglages que le panneau d'administration change à chaud (runtime_settings.py) : la
+    table des surcharges et le journal de leurs changements. `configure()` donne l'engine au
+    module ; sans les tables, chaque réglage garde la valeur du fichier du serveur."""
+    _runtime_settings.configure(engine)
+    _exec_ddl_isolated(_runtime_settings.DDL, "_ensure_runtime_setting_tables")
+
+
+try:
+    _ensure_runtime_setting_tables()
+except Exception as _e:                               # jamais bloquant : le fichier s'applique
+    logger.warning(f"_ensure_runtime_setting_tables: {_e}")
 
 
 def _ensure_document_search() -> None:
@@ -545,11 +568,13 @@ INTERRUPTED_STEP = "interrupted"
 
 
 def relaunch_new_scenario_hours() -> int:
-    """L'âge, en heures, au-delà duquel un scénario n'est plus neuf (48 par défaut)."""
-    try:
-        return max(0, int(os.getenv("RELAUNCH_NEW_SCENARIO_HOURS", "48")))
-    except (TypeError, ValueError):
-        return 48
+    """L'âge, en heures, au-delà duquel un scénario n'est plus neuf (48 par défaut). Le
+    panneau d'administration peut le changer (runtime_settings, 0 à 720) : lu à chaque
+    décision, il vaut pour le prochain redémarrage et pour les prochains refus du plafond ou
+    du frein. Un pipeline qui attend déjà garde la décision écrite à son refus
+    (`pipeline_budget_resumes_alone`, cf. `budget_resume_sql`) : changer l'âge ne relance
+    rien et ne retire rien de ce que sa carte a promis."""
+    return int(_runtime_settings.value("RELAUNCH_NEW_SCENARIO_HOURS"))
 
 
 def new_scenario_sql(alias: str = "") -> str:
@@ -572,21 +597,40 @@ def scenario_is_new(scenario_id: str) -> bool:
         return False
 
 
+def budget_resume_decision_sql(paused_at: str, alias: str = "") -> str:
+    """La règle « neuf à l'instant du refus » : aucun pipeline complet fini, et créé moins de
+    `:new_hours` heures avant `paused_at` (une expression SQL, l'instant du refus). La même
+    règle que `new_scenario_sql`, à cet instant-là. `created_at` est l'heure locale de la
+    session (DEFAULT NOW()), l'instant du refus est ramené à la même horloge."""
+    p = f"{alias}." if alias else ""
+    return (f"({p}pipeline_done_at IS NULL AND {p}created_at IS NOT NULL AND {p}created_at >= "
+            f"CAST({paused_at} - make_interval(hours => :new_hours) AS TIMESTAMP))")
+
+
 def budget_resume_sql(alias: str = "") -> str:
     """La condition SQL « ce pipeline arrêté par le plafond quotidien reprendra seul » :
     le scénario était NEUF À L'INSTANT DU REFUS (`pipeline_budget_paused_at`), paramètre
-    `:new_hours`. La même règle que `new_scenario_sql`, lue au refus et non à la relance.
+    `:new_hours`. La même règle que `new_scenario_sql`, décidée au refus et non à la relance.
 
     Lue à la relance, elle trahissait la promesse faite au refus : un scénario créé 45 heures
     avant le refus était dit « reprendra de lui-même après minuit », et à minuit, 49 heures
     après sa création, la relance le sautait ; il n'était plus jamais relancé. La décision
-    est prise une fois, au refus, et la fin du pipeline, la liste des scénarios et la relance
-    la lisent toutes trois ici. `created_at` est l'heure locale de la session (DEFAULT
-    NOW()), l'instant du refus est ramené à la même horloge."""
+    est prise une fois, au refus, et la fin du pipeline, la liste des scénarios, le panneau
+    d'administration et la relance la lisent tous ici.
+
+    Prise une fois, elle est aussi ÉCRITE une fois : la fin du pipeline l'enregistre avec la
+    marque (`pipeline_budget_resumes_alone`, `budget_resume_decision_sql` avec l'âge en
+    vigueur à ce refus). Recalculée à chaque lecture avec l'âge du moment, elle suivait le
+    panneau : RELAUNCH_NEW_SCENARIO_HOURS porté de 48 à 720 heures, le worker relançait à son
+    cycle suivant, chacun avec ses étapes payantes, tous les pipelines arrêtés par le plafond
+    depuis trente jours, que leurs cartes disaient « à relancer depuis le scénario » ;
+    abaissé, il laissait en plan ceux dont la carte promettait une reprise seule. Une marque
+    sans décision écrite (posée avant la colonne, que son ajout rattrape, cf.
+    scenarios._ensure_budget_resumes_alone) relit la règle avec l'âge du moment."""
     p = f"{alias}." if alias else ""
     return (f"({p}pipeline_budget_paused_at IS NOT NULL AND {p}pipeline_done_at IS NULL "
-            f"AND {p}created_at IS NOT NULL AND {p}created_at >= "
-            f"CAST({p}pipeline_budget_paused_at - make_interval(hours => :new_hours) AS TIMESTAMP))")
+            f"AND COALESCE({p}pipeline_budget_resumes_alone, "
+            f"{budget_resume_decision_sql(p + 'pipeline_budget_paused_at', alias)}))")
 
 
 def budget_pause_resumes_alone(scenario_id: str) -> bool:
@@ -802,7 +846,7 @@ def _start_full_pipeline(scenario_id: str, lang: str | None) -> str:
     return _launch_full_pipeline(scenario_id, lang=lang)
 
 
-def relaunch_budget_paused_pipelines(now=None, only: str | None = None) -> list[str]:
+def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day: bool = False) -> list[str]:
     """Relance UNE fois, le jour suivant, le pipeline d'un scénario NEUF dont les étapes
     payantes ont été refusées par le plafond quotidien de dépense OpenAI.
 
@@ -818,17 +862,44 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None) -> list[
     relancé ici : sa carte dit qu'il attend le budget, et on le relance depuis le scénario.
 
     Appelée à chaque cycle du worker de fond. Tant que les appels sont refusés, elle ne lit
-    même pas la base. Renvoie les scénarios relancés."""
+    même pas la base. Renvoie les scénarios relancés.
+
+    `same_day` : le plafond vient d'être relevé depuis le panneau d'administration au-dessus
+    de la dépense du jour (PUT /admin/limits). Les pipelines arrêtés AUJOURD'HUI par le
+    plafond sont alors relancés tout de suite, par la même règle (scénario neuf au refus, une
+    fois, par le lanceur de l'application), au lieu d'attendre minuit.
+
+    Un pipeline arrêté par le FREIN d'urgence du panneau (`pipeline_budget_paused_by =
+    'brake'`) n'attend pas minuit : il est relancé, par la même règle, dès que les appels sont
+    de nouveau permis, c'est-à-dire au premier cycle du worker après que le frein est relâché
+    (ou tout de suite, par le panneau qui le relâche). Ce n'est pas le budget qui manquait.
+
+    Sans `same_day`, la coupure n'est pas toujours minuit : quand le panneau a levé le refus
+    du plafond AUJOURD'HUI (`ceiling_lifted_at`, un plafond relevé ou le frein relâché, les
+    appels permis), un pipeline que le plafond avait refusé AVANT cet instant est relancé au
+    cycle suivant. Encore en cours au relèvement (ses étapes gratuites, le rerank Cohere), il
+    échappait à la relance du panneau (`pipeline_status` à `running`) et, fini peu après avec
+    l'instant du refus, attendait minuit alors que les appels étaient permis."""
     if _openai_pause_reason() is not None or not _llm_usage.calls_allowed():
         return []
     _only_sql = " AND id = :only" if only else ""
-    _params: dict = {"day_start": _llm_usage.budget_day_start(now),
+    from datetime import datetime as _dt, timezone as _tz
+    if same_day:
+        _cutoff = _dt.now(_tz.utc)
+    else:
+        _cutoff = _llm_usage.budget_day_start(now)
+        _lifted = ceiling_lifted_at()
+        if _lifted > 0:
+            _cutoff = max(_cutoff, _dt.fromtimestamp(_lifted, tz=_tz.utc))
+    _params: dict = {"day_start": _cutoff,
                      "new_hours": relaunch_new_scenario_hours(), **({"only": only} if only else {})}
     with engine.connect() as _c:
         rows = _c.execute(text(f"""
-            SELECT id, pipeline_lang FROM user_scenarios
+            SELECT id, pipeline_lang, COALESCE(pipeline_budget_paused_by, 'ceiling') AS paused_by
+            FROM user_scenarios
             WHERE pipeline_budget_paused_at IS NOT NULL
-              AND pipeline_budget_paused_at < :day_start
+              AND (pipeline_budget_paused_at < :day_start
+                   OR COALESCE(pipeline_budget_paused_by, 'ceiling') = 'brake')
               AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
               AND COALESCE(populate_status, '') <> 'running'
               AND COALESCE(is_system, FALSE) = FALSE
@@ -839,14 +910,21 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None) -> list[
     for r in rows:
         with engine.begin() as _c:
             claimed = _c.execute(text(
-                "UPDATE user_scenarios SET pipeline_budget_paused_at = NULL "
+                "UPDATE user_scenarios SET pipeline_budget_paused_at = NULL, pipeline_budget_paused_by = NULL, "
+                "pipeline_budget_resumes_alone = NULL "
                 "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL RETURNING id"),
                 {"sid": r["id"]}).first()
         if not claimed:
             continue
         status = _start_full_pipeline(r["id"], r.get("pipeline_lang"))
-        logger.warning(f"Budget: pipeline {r['id']} (scénario neuf) arrêté par le plafond quotidien de "
-                       f"dépense OpenAI, journée de Genève passée → relancé ({status}).")
+        if r.get("paused_by") == "brake":
+            logger.warning(f"Budget: pipeline {r['id']} (scénario neuf) arrêté par le frein du panneau "
+                           f"d'administration, frein relâché → relancé ({status}).")
+        else:
+            _why = ("plafond relevé depuis le panneau d'administration" if same_day
+                    else "journée de Genève passée")
+            logger.warning(f"Budget: pipeline {r['id']} (scénario neuf) arrêté par le plafond quotidien de "
+                           f"dépense OpenAI, {_why} → relancé ({status}).")
         started.append(r["id"])
     return started
 
@@ -860,6 +938,44 @@ def _mark_interrupted_runs() -> int:
             return 0
         return int(_c.execute(text(
             "UPDATE scenario_model_run SET status = 'interrupted' WHERE status = 'running'")).rowcount or 0)
+
+
+# ─── Ce que fait le worker de fond, pour le moniteur d'administration ────────────────
+#: L'état du worker d'enrichissement de fond (startup_event), qu'il tient à jour lui-même :
+#: sa phase en cours (relaunch, abstract_backfill, embedding, pico, sleeping, no_openai_key),
+#: le début du cycle EN COURS (`cycle_started_at`, None entre deux cycles), le début et la fin
+#: du dernier cycle FINI (`last_cycle_started_at`, `last_cycle_ended_at`), ce que ce cycle
+#: fini a fait (`last_cycle`), et la pause des appels OpenAI à sa fin. Les deux cycles restent
+#: à part : mêlés, le panneau lisait pendant un cycle « dernier cycle : 10 h 05 à 10 h 04 »,
+#: le début du cycle en cours et la fin du précédent. Lu par GET /admin/monitor ; rien n'est
+#: persisté.
+_WORKER_STATE_LOCK = threading.Lock()
+_WORKER_STATE: dict = {"running": False, "phase": "not_started", "cycle_started_at": None,
+                       "last_cycle_started_at": None, "last_cycle_ended_at": None, "cycles": 0,
+                       "last_cycle": None, "pause": None}
+
+
+def _worker_note(**fields) -> None:
+    """Le worker de fond dit où il en est. `cycle_ended_at` clôt le cycle en cours : son
+    début et cette fin deviennent ceux du dernier cycle fini, il compte un cycle, et aucun
+    cycle n'est plus en cours jusqu'au prochain `cycle_started_at`."""
+    with _WORKER_STATE_LOCK:
+        ended = fields.pop("cycle_ended_at", None)
+        _WORKER_STATE.update(fields)
+        if ended is not None:
+            _WORKER_STATE["cycles"] = int(_WORKER_STATE.get("cycles") or 0) + 1
+            _WORKER_STATE["last_cycle_started_at"] = _WORKER_STATE.get("cycle_started_at") or ended
+            _WORKER_STATE["last_cycle_ended_at"] = ended
+            _WORKER_STATE["cycle_started_at"] = None
+
+
+def background_worker_state() -> dict:
+    """Une copie de l'état du worker de fond (`_worker_note`)."""
+    with _WORKER_STATE_LOCK:
+        out = dict(_WORKER_STATE)
+        if isinstance(out.get("last_cycle"), dict):
+            out["last_cycle"] = dict(out["last_cycle"])
+        return out
 
 
 @app.on_event("startup")
@@ -973,10 +1089,17 @@ def startup_event() -> None:
         # appel ; un environnement sans ce worker ne les aurait jamais eues.
 
         logger.info("Background enrichment worker started (abstract backfill + embedding + PICO).")
+        _worker_note(running=True, phase="starting")
         while True:
+            # Ce que ce cycle a fait, pour le moniteur d'administration (GET /admin/monitor).
+            _did: dict = {"relaunched": 0, "abstracts_filled": 0, "embedded": 0, "embed_failed": 0,
+                          "pico_done": 0, "pico": None, "error": None}
+            _worker_note(phase="cycle", cycle_started_at=_time.time())
             try:
                 openai_key = os.getenv("OPENAI_API_KEY")
                 if not openai_key:
+                    _worker_note(phase="no_openai_key", cycle_ended_at=_time.time(),
+                                 last_cycle={**_did, "pico": "no_openai_key"}, pause=openai_pause_summary(_WORKER_ROLES))
                     _time.sleep(_CYCLE_SLEEP)
                     continue
 
@@ -985,8 +1108,9 @@ def startup_event() -> None:
                 # ── 0 bis. PIPELINES ARRÊTÉS PAR LE PLAFOND (scénarios neufs) ─────
                 # Une fois la journée de Genève passée et les appels de nouveau permis ;
                 # tant qu'ils sont refusés, aucune lecture de la base.
+                _worker_note(phase="relaunch")
                 try:
-                    relaunch_budget_paused_pipelines()
+                    _did["relaunched"] = len(relaunch_budget_paused_pipelines() or [])
                 except Exception as _bpe:                     # noqa: BLE001 - jamais bloquant
                     logger.warning(f"BG relance des pipelines arrêtés par le plafond: {_bpe}")
 
@@ -996,8 +1120,9 @@ def startup_event() -> None:
                 # rendre exploitables (puis embedding + PICO par les étapes suivantes).
                 # Cf. _backfill_abstracts_once : seules les notices répondues sont
                 # marquées tentées, et le chunk titre+résumé est reconstruit.
+                _worker_note(phase="abstract_backfill")
                 try:
-                    _backfill_abstracts_once(_ABS_BATCH)
+                    _did["abstracts_filled"] = int((_backfill_abstracts_once(_ABS_BATCH) or {}).get("filled") or 0)
                 except Exception as _abe:
                     logger.warning(f"BG abstract backfill error: {_abe}")
 
@@ -1008,6 +1133,7 @@ def startup_event() -> None:
                 # pour un coût négligeable. (Avant, on le sautait pour les docs full-text
                 # → incohérence : la plupart embeddés, ~153 non, et clustering par 1re
                 # section au lieu du résumé.)
+                _worker_note(phase="embedding")
                 with engine.connect() as _conn:
                     _chunks = _conn.execute(text("""
                         SELECT c.id, c.content
@@ -1041,19 +1167,24 @@ def startup_event() -> None:
                                 .bindparams(bindparam("ids", expanding=True)),
                                 {"ids": _failed},
                             )
+                    _did["embedded"], _did["embed_failed"] = int(_emb_done or 0), len(_failed or [])
                     if _emb_done:
                         logger.info(f"BG worker: {_emb_done} chunks embedded.")
 
                 # ── 2. PICO ───────────────────────────────────────────────────
+                _worker_note(phase="pico")
                 with engine.connect() as _conn:
                     _pico_rows = _conn.execute(text(background_pico_sql()), {
                         "lim": _PICO_BATCH,
                     }).mappings().fetchall()
 
-                # Coupe-circuit : PICO_AUTOEXTRACT_ENABLED=0 dans /etc/literev-api.env
-                # (puis restart) met en pause l'extraction PICO automatique sans
+                # Coupe-circuit : PICO_AUTOEXTRACT_ENABLED=0 dans /etc/literev-api.env, ou
+                # l'interrupteur du panneau d'administration (runtime_settings, lu à chaque
+                # cycle, sans redémarrage), met en pause l'extraction PICO automatique sans
                 # toucher au code - utile pour stopper net la dépense OpenAI.
-                _pico_enabled = os.getenv("PICO_AUTOEXTRACT_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+                _pico_enabled = bool(_runtime_settings.value("PICO_AUTOEXTRACT_ENABLED"))
+                _did["pico"] = ("disabled" if not _pico_enabled else "paused" if _openai_pause_reason("bulk") is not None
+                                else "nothing_to_do" if not _pico_rows else "ran")
                 if _pico_rows and _pico_enabled and _openai_pause_reason("bulk") is None:
                     # Réservés le temps du cycle : l'étape PICO d'un pipeline qui tourne en
                     # même temps laisse ces articles au worker, et réciproquement.
@@ -1068,12 +1199,16 @@ def startup_event() -> None:
                                     _pico_done += 1
                     finally:
                         release_pico_rows(_mine)
+                    _did["pico_done"] = _pico_done
                     if _pico_done:
                         logger.info(f"BG worker: {_pico_done} PICO extracted.")
 
             except Exception as _we:
                 logger.error(f"BG enrichment worker error: {_we}")
+                _did["error"] = redact_keys(_we)[:200]
 
+            _worker_note(phase="sleeping", cycle_ended_at=_time.time(), last_cycle=_did,
+                         pause=openai_pause_summary(_WORKER_ROLES))
             _time.sleep(_CYCLE_SLEEP)
 
     threading.Thread(target=_background_enrichment_worker, daemon=True, name="bg-enrichment").start()

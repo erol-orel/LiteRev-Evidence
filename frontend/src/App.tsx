@@ -85,6 +85,7 @@ import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
 import { QueryProposal } from "./components/QueryProposal";
 import { SourcePlanPanel } from "./components/SourcePlanPanel";
 import { ThemeSwitch } from "./components/ThemeSwitch";
+import { AdminMonitor } from "./components/AdminMonitor";
 import {
   combinedQueryText,
   effectiveKind,
@@ -1541,16 +1542,20 @@ function ScenariosView({
 
         {/* Le plafond quotidien de dépense OpenAI a refusé des étapes payantes : le pipeline
             d'un scénario neuf reprend seul le lendemain, celui d'un scénario existant attend
-            qu'on le relance. Lu dans le statut suivi pendant cette session, sinon dans la liste. */}
+            qu'on le relance. Le frein d'urgence du panneau d'administration de même, mais la
+            reprise vient quand il est desserré, pas à minuit. Lu dans le statut suivi pendant
+            cette session, sinon dans la liste. */}
         {isUser && (() => {
           const live = pipelineStatuses[scenario.id];
           const resume = live
             ? (live.overall_status === 'done' ? live.waiting_budget : null)
             : ((scenario as any).pipeline_budget_paused_at ? ((scenario as any).pipeline_budget_resume ?? 'manual') : null);
+          const brake = (live ? live.waiting_for : (scenario as any).pipeline_budget_paused_by) === 'brake';
+          const key = brake
+            ? (resume === 'auto' ? "scenarios.pipelineWaitingBrakeAuto" : "scenarios.pipelineWaitingBrakeManual")
+            : (resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual");
           return resume ? (
-            <div className="mt-2 pl-12 text-[11px] text-amber-300/90">
-              {t(resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual")}
-            </div>
+            <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t(key)}</div>
           ) : null;
         })()}
 
@@ -1578,16 +1583,13 @@ function ScenariosView({
 
         {isExpanded && (
           <div className="mt-4 space-y-4 border-t border-white/10 pt-4">
-            {/* Provenance : quand la recherche a été créée, et depuis quel poste.
-                Posée en tête du dépliant plutôt que sur la carte fermée : elle sert
-                à retrouver qui a lancé quoi, pas à lire la liste. */}
+            {/* Provenance : quand la recherche a été créée. Posée en tête du dépliant
+                plutôt que sur la carte fermée. L'adresse du poste qui l'a créée ne s'affiche
+                plus ici : elle ne se lit que par la clé d'administration, dans le moniteur. */}
             {isUser && (scenario as any).created_at && (
               <p className="text-[11px] text-white/35 font-mono">
                 {t("scenarios.createdOn")
                   .replace("{date}", new Date((scenario as any).created_at).toLocaleString())}
-                {(scenario as any).created_ip
-                  ? " · " + t("scenarios.createdFrom").replace("{ip}", (scenario as any).created_ip)
-                  : ""}
               </p>
             )}
 
@@ -3066,6 +3068,10 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* The owner's admin monitor: renders nothing without an admin key stored in this
+          browser (set by opening the app with #admin). Fixed in the bottom-right corner. */}
+      <AdminMonitor />
 
       {showDemo && (
         <div

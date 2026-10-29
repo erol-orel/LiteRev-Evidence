@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets as _secrets
+import threading
 import time
 import time as _time_mod
 from collections import defaultdict
@@ -38,23 +39,33 @@ logger = logging.getLogger("literev-api")
 URL_KEY_SETTINGS = ("OPENALEX_API_KEY", "NCBI_API_KEY", "SEMANTIC_SCHOLAR_API_KEY", "CORE_API_KEY")
 #: Les autres secrets du processus : jamais dans une URL, mais une ligne de journal qui en
 #: porterait un par accident sort caviardée elle aussi.
-_OTHER_KEY_SETTINGS = ("WRITE_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY")
+_OTHER_KEY_SETTINGS = ("WRITE_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY", "ADMIN_API_KEY")
 _URL_KEY_PARAM_RE = re.compile(r"(?i)\b(api[_-]?key=)[^&\s'\"<>]+")
 #: Le champ `api-key` (ou `api_key`, `apiKey`) d'un corps JSON : NCBI répond à un dépassement
 #: de quota par `{"error": "API rate limit exceeded", "api-key": "<valeur>", ...}`.
 _KEY_FIELD_RE = re.compile(r"(?i)(\"api[_-]?key\"\s*:\s*\")[^\"]*(\")")
+#: The key headers themselves, however a line prints them: `X-Admin-Key: v`, `x-api-key=v`,
+#: `"x-admin-key": "v"`, `(b'x-admin-key', b'v')`. A refused key is not the configured one,
+#: so its value is unknown to the process and only its name can catch it: a typo of the real
+#: key is still most of the real key.
+_KEY_HEADER_RE = re.compile(
+    r"(?i)((?:\bx[-_])?(?:admin|api)[-_]?key['\"]?\s*(?:[:=]|,)\s*(?:b?['\"])?)([^\s&'\"<>,;)}\]]+)")
 
 
 def redact_keys(text: object) -> str:
     """`text` sans aucune valeur de clé : le paramètre `api_key` d'une URL, le champ
-    `api-key` d'un corps JSON, et la valeur de chaque réglage de URL_KEY_SETTINGS et
-    _OTHER_KEY_SETTINGS où qu'elle apparaisse, brute ou encodée pour une URL. À appliquer
+    `api-key` d'un corps JSON, les en-têtes X-API-Key et X-Admin-Key sous toutes leurs
+    formes, et la valeur de chaque réglage de URL_KEY_SETTINGS et _OTHER_KEY_SETTINGS (la
+    clé admin comprise) où qu'elle apparaisse, brute ou encodée pour une URL. À appliquer
     AVANT de tronquer : une clé coupée en deux ne se reconnaît plus."""
     from urllib.parse import quote, quote_plus
     out = _URL_KEY_PARAM_RE.sub(r"\1<redacted>", "" if text is None else str(text))
     out = _KEY_FIELD_RE.sub(r"\1<redacted>\2", out)
-    for name in URL_KEY_SETTINGS + _OTHER_KEY_SETTINGS:
-        value = (os.getenv(name) or "").strip()
+    out = _KEY_HEADER_RE.sub(r"\1<redacted>", out)
+    values = [(name, (os.getenv(name) or "").strip()) for name in URL_KEY_SETTINGS + _OTHER_KEY_SETTINGS]
+    # The admin key as this process holds it, should the environment no longer carry it.
+    values.append(("ADMIN_API_KEY", (globals().get("ADMIN_API_KEY") or "").strip()))
+    for name, value in values:
         if len(value) >= 8:
             for form in {value, quote(value, safe=""), quote_plus(value)}:
                 out = out.replace(form, f"<{name}>")
@@ -145,6 +156,14 @@ WRITE_API_KEY = os.getenv("WRITE_API_KEY")
 if not WRITE_API_KEY:
     raise RuntimeError("La variable d'environnement WRITE_API_KEY est requise et n'est pas configurée.")
 
+# The owner's key to the admin monitor (GET /admin/monitor, /admin/limits), asked for on 29
+# October 2026: a live view of the OpenAI spend and of the processes running, and the limits
+# that can be changed from it. Distinct from the write key, which does NOT open it. Optional:
+# unset, shorter than ADMIN_KEY_MIN_CHARS or equal to the write key, the admin routes answer
+# 404, as if they did not exist on this deployment. Never logged: `redact_keys` masks it.
+ADMIN_API_KEY = (os.getenv("ADMIN_API_KEY") or "").strip()
+ADMIN_KEY_MIN_CHARS = 32
+
 # Configurer le pool DB de manière optimale pour éviter la saturation (M-3)
 engine = create_engine(
     DB_URL,
@@ -158,18 +177,86 @@ engine = create_engine(
 # Activé UNIQUEMENT si SENTRY_DSN est défini dans l'environnement. Sans DSN c'est
 # un no-op ; si le paquet sentry-sdk n'est pas installé on dégrade proprement
 # (les erreurs restent visibles via le middleware de logs + journalctl).
-_SENTRY_DSN = os.getenv("SENTRY_DSN")
-if _SENTRY_DSN:
+#: The headers whose VALUE never leaves the server, in Sentry's spellings (lower case, `-` or
+#: `_`, an `http_` prefix for a WSGI environment). Sentry's own filter masks Authorization,
+#: Cookie and X-Api-Key, not X-Admin-Key, and its default scrubber knows `x_api_key` only.
+_SENTRY_SECRET_HEADERS = frozenset({"x_admin_key", "x_api_key", "authorization", "cookie", "set_cookie",
+                                    "admin_api_key", "write_api_key"})
+_SENTRY_FILTERED = "[Filtered]"
+
+
+def _sentry_secret_name(name: object) -> bool:
+    if not isinstance(name, str):
+        return False
+    norm = name.strip().lower().replace("-", "_")
+    return norm in _SENTRY_SECRET_HEADERS or norm.removeprefix("http_") in _SENTRY_SECRET_HEADERS
+
+
+def _scrub_sentry_value(value: Any, depth: int = 0) -> Any:
+    """`value` with every secret header masked and every string through `redact_keys`, however
+    deep (request headers, cookies, body, query string, messages, exception values, the local
+    variables of each frame, breadcrumbs). A header list of pairs is masked by its name."""
+    if depth > 40:
+        return value
+    if isinstance(value, str):
+        return redact_keys(value)
+    if isinstance(value, dict):
+        return {k: (_SENTRY_FILTERED if _sentry_secret_name(k) else _scrub_sentry_value(v, depth + 1))
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and _sentry_secret_name(item[0]):
+                out.append(type(item)((item[0], _SENTRY_FILTERED)))
+            else:
+                out.append(_scrub_sentry_value(item, depth + 1))
+        return type(value)(out) if isinstance(value, tuple) else out
+    return value
+
+
+def _scrub_sentry_event(event: dict, hint: dict | None = None) -> dict | None:
+    """Sentry's `before_send` and `before_send_transaction`: the event leaves without the admin
+    key, the write key or any key `redact_keys` knows. A 503 of PUT /admin/limits, or any 500,
+    is captured with the request's headers, and the Starlette integration reads them from the
+    request itself, not from a log line: `_RedactKeysFilter` never sees them. Never raises: a
+    scrub that fails drops the event rather than send it unscrubbed."""
+    try:
+        return _scrub_sentry_value(event)
+    except Exception:                                       # noqa: BLE001 - never sent unscrubbed
+        return None
+
+
+def _init_sentry(dsn: str | None) -> bool:
+    """Sentry, only when SENTRY_DSN is set, with the scrub above on every event and transaction,
+    and the admin header added to the denylist of its own scrubber where the SDK has one."""
+    if not dsn:
+        return False
     try:
         import sentry_sdk
-        sentry_sdk.init(
-            dsn=_SENTRY_DSN,
-            environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
-            traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0") or 0),
-        )
+        options: dict[str, Any] = {
+            "dsn": dsn,
+            "environment": os.getenv("SENTRY_ENVIRONMENT", "production"),
+            "traces_sample_rate": float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0") or 0),
+            "send_default_pii": False,
+            "before_send": _scrub_sentry_event,
+            "before_send_transaction": _scrub_sentry_event,
+        }
+        try:
+            from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
+            options["event_scrubber"] = EventScrubber(denylist=list(DEFAULT_DENYLIST) + sorted(
+                {"x-admin-key", "x_admin_key", "http_x_admin_key", "x-api-key", "admin_api_key"}))
+        except Exception:                                   # noqa: BLE001 - an SDK without it: before_send does it
+            pass
+        sentry_sdk.init(**options)
         logger.info("Sentry activé (capture des erreurs backend).")
+        return True
     except Exception as _se:
-        logger.warning(f"Sentry non initialisé ({_se}) ; erreurs via journalctl uniquement.")
+        logger.warning(f"Sentry non initialisé ({redact_keys(_se)}) ; erreurs via journalctl uniquement.")
+        return False
+
+
+_SENTRY_DSN = os.getenv("SENTRY_DSN")
+_init_sentry(_SENTRY_DSN)
 
 app = FastAPI(title="LiteRev API", version="0.4.0")
 
@@ -348,6 +435,22 @@ def client_ip(request: Request) -> str:
     return ip[:45]                     # une adresse IPv6 tient en 45 signes
 
 
+#: Every path of the admin monitor's routes (api/admin.py), with any method or trailing part:
+#: the middleware gates them before the router (`admin_refusal`). The older /admin/*
+#: maintenance routes take the write key and are not matched.
+ADMIN_PATH = re.compile(r"^/admin/(?:monitor|limits)(?:/.*)?$")
+
+
+def _route_path(request: Request) -> str:
+    """The path the router matches: the request's path without the application's root path,
+    as Starlette's router reads it."""
+    path = request.scope.get("path") or ""
+    root = request.scope.get("root_path") or ""
+    if root and path.startswith(root) and path[len(root):len(root) + 1] in ("", "/"):
+        return path[len(root):] or "/"
+    return path
+
+
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     client_ip_value = client_ip(request)
@@ -376,6 +479,20 @@ async def rate_limit_middleware(request: Request, call_next):
             content={"detail": "Too many requests. Please try again later."},
             headers={"Retry-After": str(limiter.window_seconds)},
         )
+
+    # The admin monitor's routes are gated BEFORE the router: the router answers a wrong
+    # method (405 with its Allow header) and a trailing slash (307 to the real path) before
+    # any dependency runs, so a request without the key learnt that the routes exist and which
+    # methods they take, on a deployment without the key too. Here every method and every
+    # sub-path of /admin/monitor and /admin/limits meets the gate first: 404 where the feature
+    # does not exist, 429 or 401 without the key, and the router only once the key has passed.
+    # A CORS preflight never reaches this point (CORSMiddleware is the outer one).
+    if ADMIN_PATH.match(_route_path(request)):
+        refused = admin_refusal(request, request.headers.get("x-admin-key"))
+        if refused is not None:
+            from starlette.responses import JSONResponse as _JSONResponse
+            status, detail, headers = refused
+            return _JSONResponse(status_code=status, content={"detail": detail}, headers=headers or None)
 
     # Le plafond du processus sur les routes coûteuses : une adresse qui change ne le remet
     # pas à zéro. La clé d'écriture en dispense (le travail de l'exploitant n'attend pas
@@ -486,6 +603,137 @@ def key_is_valid(x_api_key: str | None) -> bool:
     return _secrets.compare_digest(x_api_key.encode("utf-8"), WRITE_API_KEY.encode("utf-8"))
 
 
+# ─── The admin key ───────────────────────────────────────────────────────────────────
+def admin_key_state() -> str:
+    """Whether the admin routes exist on this deployment: `configured`, or why not (`unset`,
+    `too_short`, `same_as_write_key`). Never the value."""
+    key = ADMIN_API_KEY or ""
+    if not key:
+        return "unset"
+    if len(key) < ADMIN_KEY_MIN_CHARS:
+        return "too_short"
+    if WRITE_API_KEY and _secrets.compare_digest(key.encode("utf-8"), WRITE_API_KEY.encode("utf-8")):
+        return "same_as_write_key"
+    return "configured"
+
+
+def warn_admin_key_state() -> str:
+    """One startup line when the admin routes are off, saying why, never the value."""
+    state = admin_key_state()
+    why = {"unset": "ADMIN_API_KEY is not set",
+           "too_short": f"ADMIN_API_KEY is shorter than {ADMIN_KEY_MIN_CHARS} characters",
+           "same_as_write_key": "ADMIN_API_KEY is the write key, which must not open the admin routes"}
+    if state in why:
+        logger.warning(f"{why[state]}: the admin monitor (/admin/*) answers 404 on this deployment. "
+                       "Generate one with: python3 -c \"import secrets; print(secrets.token_hex(32))\"")
+    return state
+
+
+warn_admin_key_state()
+
+
+def admin_key_is_valid(x_admin_key: str | None) -> bool:
+    """True when the header carries the admin key, compared in bytes (like `key_is_valid`)."""
+    if admin_key_state() != "configured" or not isinstance(x_admin_key, str) or not x_admin_key:
+        return False
+    return _secrets.compare_digest(x_admin_key.encode("utf-8"), ADMIN_API_KEY.encode("utf-8"))
+
+
+class _FailedAttempts:
+    """Refused admin keys per client address, in memory: past `limit` in `window_s` seconds,
+    every attempt from that address is refused (429) until the window has passed, the right key
+    included, so that the status itself cannot be used to tell a right guess.
+
+    Bounded in memory AND in time per call, whatever the number of addresses. The expired
+    entries are swept at most once per window (as `InMemoryRateLimiter` does), never at every
+    refused key: a scan of every address at every refusal cost 16 ms a call at 40,000 addresses,
+    under the lock, and a flood of new addresses inside one window expires nothing, so the scan
+    never shrank the table. Past `max_tracked` addresses, the one refused longest ago is
+    forgotten (`OrderedDict`, oldest first): each call is O(1). Forgetting it resets that
+    address's count, which only an attacker holding `max_tracked` other addresses can bring
+    about, and such an attacker is not slowed by a per-address limit anyway; what stands against
+    a guess is the key itself (ADMIN_KEY_MIN_CHARS, 64 hex characters as the runbook makes it)."""
+
+    def __init__(self, limit: int, window_s: float, max_tracked: int = 10_000):
+        from collections import OrderedDict
+        self.limit, self.window_s, self.max_tracked = limit, window_s, max(1, int(max_tracked))
+        self._seen: OrderedDict[str, list[float]] = OrderedDict()
+        self._lock = threading.Lock()
+        self._last_sweep = time.time()
+
+    def _recent(self, ip: str, now: float) -> list[float]:
+        kept = [t for t in self._seen.get(ip, []) if now - t < self.window_s]
+        if kept:
+            self._seen[ip] = kept
+        else:
+            self._seen.pop(ip, None)
+        return kept
+
+    def _sweep(self, now: float) -> None:
+        """Drop every address with no refusal left in the window: once per window at most."""
+        if now - self._last_sweep < self.window_s:
+            return
+        self._last_sweep = now
+        for ip in [ip for ip, times in self._seen.items() if not times or now - times[-1] >= self.window_s]:
+            del self._seen[ip]
+
+    def blocked(self, ip: str) -> bool:
+        with self._lock:
+            return len(self._recent(ip, time.time())) >= self.limit
+
+    def record(self, ip: str) -> None:
+        with self._lock:
+            now = time.time()
+            self._sweep(now)
+            # Moved to the end (the most recent), and no longer than `limit` times: the count
+            # that blocks an address never needs more.
+            times = [t for t in self._seen.pop(ip, []) if now - t < self.window_s]
+            times.append(now)
+            self._seen[ip] = times[-self.limit:]
+            while len(self._seen) > self.max_tracked:
+                self._seen.popitem(last=False)
+
+    def tracked(self) -> int:
+        with self._lock:
+            return len(self._seen)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._seen.clear()
+            self._last_sweep = time.time()
+
+
+ADMIN_FAILURE_LIMIT = 10
+ADMIN_FAILURE_WINDOW_S = 600
+admin_failures = _FailedAttempts(ADMIN_FAILURE_LIMIT, ADMIN_FAILURE_WINDOW_S)
+
+
+def admin_refusal(request: Request, x_admin_key: str | None) -> tuple[int, str, dict[str, str]] | None:
+    """Why a request to an admin route is refused, as (status, detail, headers), or None when
+    its key opens it. 404 when the deployment has no admin key (the feature does not exist
+    there); 429 for an address past ADMIN_FAILURE_LIMIT refused keys in ADMIN_FAILURE_WINDOW_S
+    seconds; 401 for a missing or wrong key, the write key included (and counted)."""
+    if admin_key_state() != "configured":
+        return 404, "Not Found", {}
+    ip = client_ip(request)
+    if admin_failures.blocked(ip):
+        return 429, "Too many refused admin keys; try again later.", {"Retry-After": str(ADMIN_FAILURE_WINDOW_S)}
+    if not admin_key_is_valid(x_admin_key):
+        admin_failures.record(ip)
+        logger.warning("admin: a request with a missing or wrong admin key was refused")
+        return 401, "Invalid admin key", {}
+    return None
+
+
+def require_admin_key(request: Request, x_admin_key: str | None = Header(default=None)) -> None:
+    """The admin routes' gate, as a dependency (`admin_refusal`). The same gate runs before the
+    router, in the middleware (`ADMIN_PATH`), whatever the method or a trailing slash."""
+    refused = admin_refusal(request, x_admin_key)
+    if refused is not None:
+        status, detail, headers = refused
+        raise HTTPException(status_code=status, detail=detail, headers=headers or None)
+
+
 # Seuil minimal de similarité (cosinus) pour qu'un chunk soit jugé pertinent par
 # le RAG question→passage. Volontairement bas : text-embedding-3-small produit des
 # similarités Q→passage modestes, donc un seuil élevé écarterait de bons
@@ -578,11 +826,62 @@ def _openai_pause_reason(role: str = "bulk") -> str | None:
     le sont pas : la pause commune d'abord, puis celle du rôle. La sonde des `ProviderWatch`
     (les passes de chat sont du rôle « bulk », d'où le défaut) : un job arrêté par la pause
     dit laquelle, et une clé refusée ne se lit plus « quota épuisé »."""
-    if _openai_in_cooldown():
-        until, why = _OPENAI_COOLDOWN_REASON[0]
-        return why if (why and until == _OPENAI_QUOTA_COOLDOWN_UNTIL[0]) else "the quota circuit breaker is open"
+    common = _openai_common_pause()
+    if common is not None:
+        return common[1]
     until, why = _OPENAI_ROLE_PAUSE.get(role, (0.0, None))
     return why if time.time() < until else None
+
+
+def _openai_common_pause() -> tuple[float, str] | None:
+    """The common pause in force, as (deadline, reason), or None: the one every role reads
+    first (`_openai_pause_reason`)."""
+    if not _openai_in_cooldown():
+        return None
+    until, why = _OPENAI_COOLDOWN_REASON[0]
+    deadline = _OPENAI_QUOTA_COOLDOWN_UNTIL[0]
+    return deadline, (why if (why and until == deadline) else "the quota circuit breaker is open")
+
+
+def _openai_role_pauses() -> dict[str, tuple[float, str]]:
+    """The pauses of one model's role in force now (`_pause_openai_role`), role -> (deadline,
+    reason). For the admin monitor, which showed only the common pause: a mistyped
+    EMBEDDING_MODEL held every embedding step while the panel said "no pause"."""
+    now = time.time()
+    return {role: (until, why) for role, (until, why) in list(_OPENAI_ROLE_PAUSE.items())
+            if why and now < until}
+
+
+def openai_pause_summary(roles: tuple[str, ...] | None = None) -> str | None:
+    """What holds a process that calls the models of several roles: the common pause's reason,
+    else the pause of each of `roles` (every role when None) in force, named by its role. The
+    background worker calls the embedding model and the PICO's ("bulk"): reading the "bulk"
+    role alone, its record said nothing of a paused embedding step."""
+    common = _openai_common_pause()
+    if common is not None:
+        return common[1]
+    held = [f"{role}: {why}" for role, (_, why) in sorted(_openai_role_pauses().items())
+            if roles is None or role in roles]
+    return "; ".join(held) or None
+
+
+#: The instant (epoch seconds) the admin panel last lifted the daily ceiling's refusal: a
+#: ceiling raised above today's spend, or the brake released while calls are allowed. A
+#: pipeline the ceiling refused BEFORE it, still running its free steps then, ends afterwards
+#: as ceiling-held; the relaunch of the background worker (`relaunch_budget_paused_pipelines`)
+#: takes it from this instant on, instead of midnight. In memory: a restart forgets it, and
+#: such a pipeline waits for midnight as before. A one-element list, cleared by the tests.
+_CEILING_LIFTED_AT: list = [0.0]
+
+
+def note_ceiling_lifted(at: float | None = None) -> None:
+    """The panel lifted the ceiling's refusal now (or at `at`)."""
+    _CEILING_LIFTED_AT[0] = float(at if at is not None else time.time())
+
+
+def ceiling_lifted_at() -> float:
+    """When the panel last lifted the ceiling's refusal, epoch seconds; 0 for never."""
+    return float(_CEILING_LIFTED_AT[0] or 0.0)
 
 
 def _pause_openai_role(role: str, seconds: int, reason: str) -> None:
@@ -593,6 +892,28 @@ def _pause_openai_role(role: str, seconds: int, reason: str) -> None:
         return
     _OPENAI_ROLE_PAUSE[role] = (until, reason)
     logger.warning(f"OpenAI : {reason} → pause des appels « {role} » d'arrière-plan pendant {seconds}s.")
+
+
+def _openai_pause_until() -> float | None:
+    """The epoch second the common pause in force ends, or None when there is none."""
+    return _OPENAI_QUOTA_COOLDOWN_UNTIL[0] if _openai_in_cooldown() else None
+
+
+def lift_openai_pause(matches) -> bool:
+    """End the pause in force at once when its reason satisfies `matches` (a predicate on the
+    reason text); True when one was lifted. For the admin panel: a ceiling raised above today's
+    spend lifts the pause its refusal set (until midnight otherwise), and a brake released lifts
+    its own. Any other pause (a quota, a refused key) is left to run its course, and so is a
+    pause of one model's role (`_OPENAI_ROLE_PAUSE`), which neither of them sets."""
+    if not _openai_in_cooldown():
+        return False
+    reason = _openai_pause_reason()
+    if reason is None or not matches(reason):
+        return False
+    _OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+    _OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+    logger.warning(f"OpenAI : pause levée depuis le panneau d'administration ({reason[:160]}).")
+    return True
 
 
 def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
