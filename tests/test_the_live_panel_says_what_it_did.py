@@ -371,6 +371,22 @@ def test_ingesting_the_preview_adds_those_records_only(scenario, monkeypatch, db
     assert _client().post(f"/user-scenarios/{scenario}/search/live/ingest", json={"records": records[:1]}).status_code in (401, 403)
 
 
+def test_an_inclusion_committed_before_a_failing_record_keeps_its_corpus_mark(scenario, monkeypatch):
+    """Each record commits its own link and inclusion, and the batch's one corpus-moved
+    mark comes after the loop. A record that raised after another had committed its
+    inclusion left the maps built on the relevant subset unmarked (WP-11 review)."""
+    import api.double_blind as DB
+    moved: list = []
+    patch_app(monkeypatch, "mark_corpus_moved", lambda conn, sid: moved.append(sid))
+    monkeypatch.setattr(SRC, "_ingest_doc_direct", lambda **k: (990901, False))
+    monkeypatch.setattr(DB, "_write_ars_screening", lambda *a, **k: True)
+    records = [{"title": "An old paper already in the library", "doi": "10.1/wp09-old"},
+               {"title": "A record whose DOI is not a string", "doi": 12345}]
+    with pytest.raises(AttributeError):
+        SRC.ingest_live_records(scenario, records, include=True)
+    assert moved == [scenario], "the inclusion already committed lost its corpus-moved mark"
+
+
 def test_the_live_panel_no_longer_names_a_populate():
     src = inspect.getsource(SRC.search_live)
     assert "_launch_populate_job" not in src

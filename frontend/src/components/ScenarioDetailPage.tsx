@@ -5571,13 +5571,33 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
               <p className="text-[11px] text-white/45 leading-5">
                 {t("scenarioDetail.prisma.identifiedAllSearchesHint")}
               </p>
+              {/* Une source rejouée du cache, déjà comptée par une recherche précédente de
+                  la même requête, n'est pas recomptée : les recherches ci-dessous, chacune
+                  entière, totalisent alors plus que la somme, et la carte dit de combien. */}
+              {num(ident.records_replayed_not_counted) > 0 && (
+                <p className="text-[11px] text-white/45 leading-5">
+                  {t("scenarioDetail.prisma.identifiedAllSearchesReplayed")
+                    .replace("{n}", num(ident.records_replayed_not_counted).toLocaleString())}
+                </p>
+              )}
               <div className="flex flex-wrap gap-1.5">
-                {(ident.rounds ?? []).map((r, i) => (
-                  <span key={i} className="rounded px-2 py-0.5 text-[10px] font-mono text-white/60 bg-white/5">
-                    {r.computed_at ? new Date(r.computed_at).toLocaleDateString() : `#${i + 1}`}
-                    {" "}{(r.records_identified_databases + r.records_identified_library).toLocaleString()}
-                  </span>
-                ))}
+                {(ident.rounds ?? []).map((r, i) => {
+                  const skipped = Object.entries(r.replayed_not_counted ?? {}).filter(([, n]) => n > 0);
+                  const nSkipped = skipped.reduce((acc, [, n]) => acc + n, 0);
+                  return (
+                    <span key={i} className="rounded px-2 py-0.5 text-[10px] font-mono text-white/60 bg-white/5">
+                      {r.computed_at ? new Date(r.computed_at).toLocaleDateString() : `#${i + 1}`}
+                      {" "}{(r.records_identified_databases + r.records_identified_library).toLocaleString()}
+                      {nSkipped > 0 && (
+                        <span className="text-white/40">
+                          {" · "}{t("scenarioDetail.prisma.identifiedRoundReplayed")
+                            .replace("{n}", nSkipped.toLocaleString())
+                            .replace("{sources}", skipped.map(([s]) => s).join(", "))}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -7193,6 +7213,13 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
     : audit.kappa >= 0.61 ? 'text-brand-300'
     : audit.kappa >= 0.41 ? 'text-gold-400'
     : 'text-rose-300';
+  // Les suggestions du modèle, servies sous le seuil : leur kappa est à part, sinon leurs
+  // paires tombaient dans le sous-ensemble pertinent, dont le libellé les exclut.
+  const suggested = kappa?.strata?.suggested ?? null;
+  const suggestedColor = !suggested?.kappa ? 'text-white/40'
+    : suggested.kappa >= 0.61 ? 'text-brand-300'
+    : suggested.kappa >= 0.41 ? 'text-gold-400'
+    : 'text-rose-300';
 
   return (
     <div className="space-y-5">
@@ -7274,9 +7301,30 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
           </div>
         </div>
       )}
-      {kappa?.n_evaluated === 0 && (audit?.n_evaluated ?? 0) === 0 && (
+      {kappa?.n_evaluated === 0 && (audit?.n_evaluated ?? 0) === 0 && (suggested?.n_evaluated ?? 0) === 0 && (
         <div className="rounded-xl border border-gold-500/20 bg-gold-500/5 p-3 text-xs text-gold-300">
           {t("scenarioDetail.doubleBlind.noEvaluationYet")}
+        </div>
+      )}
+      {suggested && suggested.n_evaluated > 0 && (
+        <div className="rounded-2xl border border-white/8 bg-white/2 px-4 py-3 space-y-2">
+          <div className="space-y-0.5">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.doubleBlind.strataSuggested")}</p>
+            <p className="text-[10px] text-white/35">{t("scenarioDetail.doubleBlind.strataSuggestedNote")}</p>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            {[
+              {label: t("scenarioDetail.doubleBlind.statEvaluated"), value: suggested.n_evaluated, color: 'text-white'},
+              {label: t("scenarioDetail.doubleBlind.statKappa"), value: suggested.kappa != null ? suggested.kappa.toFixed(3) : 'N/A', color: suggestedColor},
+              {label: t("scenarioDetail.doubleBlind.statAgreement"), value: suggested.po_observed != null ? Math.round(suggested.po_observed * 100) + '%' : 'N/A', color: 'text-brand-300'},
+              {label: t("scenarioDetail.doubleBlind.statConflicts"), value: suggested.conflicts, color: suggested.conflicts > 0 ? 'text-gold-400' : 'text-white/40'},
+            ].map(s => (
+              <div key={s.label} className="rounded-2xl border border-white/5 bg-white/3 p-3 text-center">
+                <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
+                <div className="text-[10px] text-white/35 mt-0.5">{s.label}</div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

@@ -1079,59 +1079,66 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
     added = already = failed = 0
     # Le mouvement du sous-ensemble pertinent, marqué UNE fois après la boucle quand une
     # inclusion l'a changé (audit A4-34), et non une écriture de réglages par notice.
+    # Dans un `finally` : une notice qui lève après que d'autres ont validé leur
+    # inclusion (chacune dans sa transaction) ne doit pas leur faire perdre la marque.
     moved = False
-    for i, rec in enumerate(records or []):
-        if not isinstance(rec, dict):
-            continue
-        rec = {k: rec.get(k) for k in _LIVE_RECORD_FIELDS}
-        title = sanitize_db_text(str(rec.get("title") or "").strip())
-        if not title:
-            failed += 1
-            out.append({"status": "failed", "error": "no title"})
-            continue
-        doi = _normalize_doi(rec.get("doi")) if rec.get("doi") else None
-        ext_id = str(rec.get("external_id") or "").strip() or doi or None
-        authors = rec.get("authors")
-        if isinstance(authors, list):
-            authors = ", ".join(str(a) for a in authors if a)
-        try:
-            year = int(rec["year"]) if rec.get("year") not in (None, "") else None
-        except (TypeError, ValueError):
-            year = None
-        try:
-            doc_id, is_new = _ingest_doc_direct(
-                source=_live_record_source(rec.get("source_name")), title=title,
-                abstract=sanitize_db_text(rec.get("abstract")) if rec.get("abstract") else None,
-                year=year, url=rec.get("url"), external_id=ext_id, doi=doi,
-                authors=authors or None, journal=rec.get("journal") or None)
-        except Exception as e:                               # noqa: BLE001 - une notice, dite
-            logger.warning(f"ingest_live_records {scenario_id}: {e}")
-            failed += 1
-            out.append({"title": title, "status": "failed", "error": redact_keys(e)[:200]})
-            continue
-        if doc_id is None:
-            failed += 1
-            out.append({"title": title, "status": "failed", "error": "not ingested"})
-            continue
-        with engine.begin() as c:
-            linked = c.execute(text("""
-                INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
-                VALUES (:d, :s, NULL)
-                ON CONFLICT (document_id, scenario_id) DO NOTHING
-                RETURNING document_id
-            """), {"d": doc_id, "s": scenario_id}).scalar()
-            if include and linked is not None:
-                moved |= _write_ars_screening(c, scenario_id, doc_id, "included", None,
-                                              "Added by hand from the live search panel", mark_moved=False)
-        if linked is not None:
-            added += 1
-        else:
-            already += 1
-        out.append({"id": int(doc_id), "title": title, "doi": doi, "status": "added" if linked is not None
-                    else "already_in_corpus", "new_document": bool(is_new)})
-    if moved:
-        with engine.begin() as c:
-            mark_corpus_moved(c, scenario_id)
+    try:
+        for i, rec in enumerate(records or []):
+            if not isinstance(rec, dict):
+                continue
+            rec = {k: rec.get(k) for k in _LIVE_RECORD_FIELDS}
+            title = sanitize_db_text(str(rec.get("title") or "").strip())
+            if not title:
+                failed += 1
+                out.append({"status": "failed", "error": "no title"})
+                continue
+            doi = _normalize_doi(rec.get("doi")) if rec.get("doi") else None
+            ext_id = str(rec.get("external_id") or "").strip() or doi or None
+            authors = rec.get("authors")
+            if isinstance(authors, list):
+                authors = ", ".join(str(a) for a in authors if a)
+            try:
+                year = int(rec["year"]) if rec.get("year") not in (None, "") else None
+            except (TypeError, ValueError):
+                year = None
+            try:
+                doc_id, is_new = _ingest_doc_direct(
+                    source=_live_record_source(rec.get("source_name")), title=title,
+                    abstract=sanitize_db_text(rec.get("abstract")) if rec.get("abstract") else None,
+                    year=year, url=rec.get("url"), external_id=ext_id, doi=doi,
+                    authors=authors or None, journal=rec.get("journal") or None)
+            except Exception as e:                               # noqa: BLE001 - une notice, dite
+                logger.warning(f"ingest_live_records {scenario_id}: {e}")
+                failed += 1
+                out.append({"title": title, "status": "failed", "error": redact_keys(e)[:200]})
+                continue
+            if doc_id is None:
+                failed += 1
+                out.append({"title": title, "status": "failed", "error": "not ingested"})
+                continue
+            moved_here = False
+            with engine.begin() as c:
+                linked = c.execute(text("""
+                    INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
+                    VALUES (:d, :s, NULL)
+                    ON CONFLICT (document_id, scenario_id) DO NOTHING
+                    RETURNING document_id
+                """), {"d": doc_id, "s": scenario_id}).scalar()
+                if include and linked is not None:
+                    moved_here = _write_ars_screening(c, scenario_id, doc_id, "included", None,
+                                                      "Added by hand from the live search panel", mark_moved=False)
+            # Compté une fois la transaction de la notice validée, pas avant.
+            moved |= moved_here
+            if linked is not None:
+                added += 1
+            else:
+                already += 1
+            out.append({"id": int(doc_id), "title": title, "doi": doi, "status": "added" if linked is not None
+                        else "already_in_corpus", "new_document": bool(is_new)})
+    finally:
+        if moved:
+            with engine.begin() as c:
+                mark_corpus_moved(c, scenario_id)
     # Les liens nouveaux attendent un score : le scoring automatique les note sans délai.
     scored = False
     if added:
