@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import threading
 from typing import Any, Callable
 
@@ -20,6 +21,7 @@ from .core import (
     _env_int,
     _is_openai_quota_error,
     _job_is_active,
+    _msg,
     _openai_in_cooldown,
     _openai_pause_reason,
     _pause_after_llm_error,
@@ -962,6 +964,116 @@ def _close_scoring_report(scenario_id: str, rep: dict) -> None:
         _autoscore_note(scenario_id, rep)
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"Rerank {scenario_id}: réarmement du scoring automatique ({_e}).")
+
+
+#: Les causes d'un passage de scoring sémantique qui n'a écrit AUCUN score, dans l'ordre où
+#: elles sont cherchées. Chacune est un `reason_code` que l'interface traduit
+#: (frontend/src/lib/unranked.ts) ; `no_scores` est celle qu'aucun fait connu ne nomme.
+EMPTY_SCORING_CAUSES = ("nothing_to_embed", "no_openai_key", "cost_ceiling", "openai_paused", "no_scores")
+
+#: Les chiffres du refus du plafond, tels que `llm_usage.cost_ceiling_message` les écrit.
+_CEILING_FIGURES_RE = re.compile(r"\(\$(\d+(?:\.\d+)?) of \$(\d+(?:\.\d+)?) today\)")
+
+
+def empty_scoring_reason(report: dict | None, scorable: int | None,
+                         lang: str | None = None) -> dict[str, Any]:
+    """Pourquoi un passage de scoring sémantique n'a produit aucun score, dit à partir de ce
+    qu'il sait : son compte rendu (`report`, cf. `_run_semantic_rerank_inline`), le nombre
+    d'articles qui ont un résumé à comparer à la question (`scorable`, None s'il n'a pas pu
+    être compté), la clé, et la pause des appels d'embedding en vigueur.
+
+    La raison disait « clé OpenAI indisponible ? » quoi qu'il fût arrivé. Le 28 octobre
+    2026, c'était le plafond quotidien de dépense (#419) qui refusait les embeddings : la
+    page envoyait vérifier une clé qui fonctionnait, et ne disait pas qu'il suffisait
+    d'attendre minuit à Genève.
+
+    Dans l'ordre : rien à comparer (aucun résumé), aucune clé configurée, le plafond
+    quotidien (avec sa remise à zéro, `resumes_at`, et ses chiffres), une autre pause en
+    vigueur (avec sa raison, `detail`), et sinon `no_scores`, avec l'erreur du passage
+    quand il en a une. Ce qu'un fournisseur a répondu passe par `redact_keys` : il peut
+    citer une URL, donc une clé.
+
+    Rend {"ok": False, "reason_code", "reason", ...} : `reason` en clair dans la langue
+    demandée (le journal, l'API), `reason_code` pour l'interface, qui le traduit."""
+    import llm_usage as _lu
+
+    rep = report or {}
+    error = redact_keys(str(rep.get("error") or ""))[:300]
+    pause = _openai_pause_reason("embedding")
+    pause_text = redact_keys(pause)[:300] if pause else ""
+    out: dict[str, Any] = {"ok": False}
+
+    if scorable is not None and int(scorable) <= 0:
+        out["reason_code"] = "nothing_to_embed"
+        out["reason"] = _msg(
+            lang,
+            "Aucun article de ce corpus n'a de résumé à comparer à la question : le scoring "
+            "sémantique n'avait rien à noter. Chaque article se juge sur son titre.",
+            "No article of this corpus has an abstract to compare with the question: the "
+            "semantic scoring had nothing to score. Each article is screened on its title.")
+        return out
+    if not (os.getenv("OPENAI_API_KEY") or "").strip():
+        out["reason_code"] = "no_openai_key"
+        out["reason"] = _msg(
+            lang,
+            "Aucune clé OpenAI n'est configurée sur le serveur (OPENAI_API_KEY) : le scoring "
+            "sémantique ne peut rien plonger. Corpus construit mais non classé.",
+            "No OpenAI key is configured on the server (OPENAI_API_KEY): the semantic "
+            "scoring cannot embed anything. Corpus built but not ranked.")
+        return out
+    ceiling_text = next((t for t in (pause_text, error) if _lu.COST_CEILING_MARKER in t), None)
+    if ceiling_text is not None:
+        spent = ceiling = None
+        hit = _CEILING_FIGURES_RE.search(ceiling_text)
+        if hit:
+            spent, ceiling = float(hit.group(1)), float(hit.group(2))
+        else:
+            try:
+                spent, ceiling = float(_lu.spend_today_usd()), float(_lu.daily_cost_budget_usd())
+            except Exception as _e:                          # noqa: BLE001 - un compte rendu
+                logger.warning(f"empty_scoring_reason: chiffres du plafond illisibles ({_e}).")
+        resets = _lu.budget_resets_at()
+        out.update({
+            "reason_code": "cost_ceiling",
+            "resumes_at": resets.isoformat(),
+            "spent": spent, "ceiling": ceiling,
+        })
+        _fig_fr = f" ({spent:.2f} $ sur {ceiling:.2f} $ aujourd'hui)" if spent is not None else ""
+        _fig_en = f" (${spent:.2f} of ${ceiling:.2f} today)" if spent is not None else ""
+        out["reason"] = _msg(
+            lang,
+            f"Le budget OpenAI du jour est épuisé{_fig_fr} : le plafond quotidien de dépense a "
+            f"refusé les embeddings, et les appels reprennent à minuit, heure de Genève "
+            f"({resets.strftime('%Y-%m-%d %H:%M %Z')}). Corpus construit mais non classé.",
+            f"The daily OpenAI budget is spent{_fig_en}: the daily cost ceiling refused the "
+            f"embeddings, and calls resume at midnight, Geneva time "
+            f"({resets.strftime('%Y-%m-%d %H:%M %Z')}). Corpus built but not ranked.")
+        return out
+    if pause_text:
+        retry = rep.get("retry_after_s")
+        out.update({
+            "reason_code": "openai_paused",
+            "detail": pause_text,
+            "retry_after_s": int(retry) if retry else _embedding_pause_left_s(),
+        })
+        out["reason"] = _msg(
+            lang,
+            f"Les appels d'embedding OpenAI sont en pause ({pause_text}) : le scoring "
+            "sémantique n'a rien pu plonger. Corpus construit mais non classé.",
+            f"OpenAI embedding calls are paused ({pause_text}): the semantic scoring could "
+            "not embed anything. Corpus built but not ranked.")
+        return out
+    out["reason_code"] = "no_scores"
+    out["detail"] = error or None
+    _why_fr = f" ({error})" if error else ""
+    out["reason"] = _msg(
+        lang,
+        f"Le scoring sémantique n'a produit aucun score{_why_fr} : corpus construit mais "
+        "non classé. L'ordre des articles et le seuil de similarité ne s'appliquent pas tant "
+        "qu'il n'a pas tourné.",
+        f"The semantic scoring produced no score{_why_fr}: corpus built but not ranked. The "
+        "order of the articles and the similarity threshold do not apply until it has run.")
+    return out
 
 
 #: Le rerank est limité en débit côté fournisseur, et le dépassement est la panne

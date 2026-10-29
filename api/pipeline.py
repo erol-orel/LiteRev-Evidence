@@ -1489,6 +1489,7 @@ def _run_user_scenario_populate(
     `auto_pipeline=False` : ne pas enchaîner le pipeline complet après la recherche.
     """
     from .relevance import _backfill_title_abstract_chunks, _run_cross_encoder_rerank, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
+    from .relevance import empty_scoring_reason  # lazy, like the line above
     import time as _time
     import xml.etree.ElementTree as ET
     import requests as _requests
@@ -3850,6 +3851,9 @@ def _run_user_scenario_populate(
         except Exception as _e_rr:
             _scoring_failed = True
             logger.warning(f"scoring post-populate {scenario_id}: {_e_rr}")
+            # Ce qui a cassé le passage, pour la raison que le statut donnera.
+            if not _cos_rep.get("error"):
+                _cos_rep["error"] = f"{type(_e_rr).__name__}: {_e_rr}"
 
         # ── Honnêteté de l'état : trois issues DISTINCTES, pas deux ──────────
         # `_run_semantic_rerank_inline` avale ses erreurs et renvoie 0 (OpenAI
@@ -3864,6 +3868,9 @@ def _run_user_scenario_populate(
         # OpenAI, l'utilisateur voyait « la construction du corpus a échoué » alors
         # que ses articles étaient en base. 'done' mentait dans l'autre sens.
         _scoring_state = "ok"
+        # Le nombre d'articles qui ont un résumé à noter : None tant qu'il n'est pas compté,
+        # et la raison d'un corpus non classé ne dit pas « rien à noter » sur un compte raté.
+        _scorable = None
         try:
             with engine.begin() as conn:
                 _scorable = conn.execute(text(f"""
@@ -3884,6 +3891,20 @@ def _run_user_scenario_populate(
                                    f"(corpus construit, non classé).")
         except Exception as _e_st:
             logger.warning(f"populate_status update {scenario_id}: {_e_st}")
+        # Ce qui a vraiment empêché le classement, dit d'après ce que le passage sait : le
+        # plafond quotidien, une pause, une clé absente, rien à noter. La raison disait
+        # « clé OpenAI indisponible ? » en toutes circonstances (cf. empty_scoring_reason).
+        _unranked_scoring = None
+        if not _auto_ok[0]:
+            try:
+                _unranked_scoring = empty_scoring_reason(_cos_rep, _scorable, lang)
+            except Exception as _e_why:                       # noqa: BLE001 - un compte rendu
+                logger.warning(f"Populate {scenario_id}: raison du non-classement illisible ({_e_why}).")
+                _unranked_scoring = {"ok": False, "reason_code": "no_scores", "detail": None,
+                                     "reason": "Le scoring sémantique n'a produit aucun score : "
+                                               "corpus construit mais non classé."}
+            logger.warning(f"Populate {scenario_id}: non classé, {_unranked_scoring['reason_code']} : "
+                           f"{_unranked_scoring['reason']}")
 
         # Supprimé pendant l'assemblage ou le scoring : ce qu'ils ont écrit est effacé, et
         # ni statut final ni travail d'arrière-plan ne part pour un scénario disparu.
@@ -3918,15 +3939,10 @@ def _run_user_scenario_populate(
                 **({} if _auto_ok[0] else {
                     # PAS une erreur de recherche : le corpus est construit et lisible,
                     # c'est son CLASSEMENT qui manque. L'interface l'affiche donc avec un
-                    # avertissement, au lieu de jeter des articles qui sont bien là.
-                    "scoring": {
-                        "ok": False,
-                        "reason_code": "no_scores",
-                        "reason": "Le scoring sémantique n'a produit aucun score : corpus "
-                                  "construit mais non classé (clé OpenAI indisponible ?). "
-                                  "L'ordre des articles et le seuil de similarité ne "
-                                  "s'appliquent pas tant qu'il n'a pas tourné.",
-                    },
+                    # avertissement, au lieu de jeter des articles qui sont bien là, et
+                    # dit pourquoi : `reason_code` ("nothing_to_embed", "no_openai_key",
+                    # "cost_ceiling", "openai_paused", sinon "no_scores"), qu'elle traduit.
+                    "scoring": _unranked_scoring,
                 }),
                 # Sources rejouées depuis le cache : l'état final remplace le dict du job,
                 # la liste serait perdue et la page de résultats ne pourrait plus dire

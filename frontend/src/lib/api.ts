@@ -3428,6 +3428,22 @@ export async function populateUserScenario(
   return r.json();
 }
 
+/** Why a search's semantic scoring produced no score (api/relevance.empty_scoring_reason).
+ *  `reason_code`: `nothing_to_embed` (no article has an abstract), `no_openai_key`,
+ *  `cost_ceiling` (the daily OpenAI cost ceiling refused the embeddings, with its figures and
+ *  `resumes_at`, midnight in Geneva), `openai_paused` (another pause, `detail` says which), or
+ *  `no_scores` (no known fact names it, `detail` carries the pass's error when there is one). */
+export interface UnrankedScoring {
+  ok: boolean;
+  reason_code: 'nothing_to_embed' | 'no_openai_key' | 'cost_ceiling' | 'openai_paused' | 'no_scores' | string;
+  reason: string;
+  detail?: string | null;
+  resumes_at?: string | null;
+  spent?: number | null;
+  ceiling?: number | null;
+  retry_after_s?: number | null;
+}
+
 export async function fetchUserScenarioPopulateStatus(
   scenarioId: string,
 ): Promise<{
@@ -3441,8 +3457,9 @@ export async function fetchUserScenarioPopulateStatus(
   phase?: 'local' | 'federation' | 'scoring' | 'done';
   // Statut du cross-encoder Cohere qui réordonne en arrière-plan après l'affichage.
   rerank_status?: 'idle' | 'running' | 'done' | 'skipped';
-  /** Present only when `status === 'unranked'`: why no score was produced. */
-  scoring?: { ok: boolean; reason_code: string; reason: string };
+  /** Present only when `status === 'unranked'`: why no score was produced. The interface
+   *  says it from `reason_code` (lib/unranked.ts); `reason` is the server's own sentence. */
+  scoring?: UnrankedScoring;
   sources?: Record<string, number>;
   /** Sources replayed from the cache of the last identical search (no network call). */
   cached_sources?: string[];

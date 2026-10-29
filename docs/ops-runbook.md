@@ -122,7 +122,13 @@ In platform.openai.com:
   scoring pass refused for another reason every next batch would meet (the brake, a refused
   key, a quota) stops at the first refused batch, charges no attempt to any article, and
   re-arms after the pause. A pipeline whose chat steps the ceiling refused still waits for
-  the budget exactly as before; its embed and scoring steps complete.
+  the budget exactly as before; its embed and scoring steps complete. A search whose
+  scoring produced no score at all ends `unranked` and says why
+  (`api/relevance.empty_scoring_reason`): `brake`, the emergency brake, until it is released;
+  `openai_paused`, with the pause's reason (a quota, a refused key); `no_openai_key`;
+  `nothing_to_embed`; or `no_scores`, with the pass's error. Never the daily ceiling, which
+  does not count the embeddings. It used to say "OpenAI key unavailable?" whatever had
+  happened.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
   Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`, the chat spend
   the ceiling compares, also `chat_cost_today_usd`; `embedding_cost_today_usd`, never capped;
