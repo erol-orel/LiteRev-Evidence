@@ -697,26 +697,36 @@ def test_the_targeted_recompute_reaches_a_design_that_left_the_old_tier(designs,
 
 def test_the_library_status_counts_the_text_held_with_one_semi_join(designs, db_conn):
     """Two correlated probes of `document_chunk` per row of a million-row library, on every
-    opening of the Corpus panel: the count is one semi-join now, and says the same."""
+    opening of the Corpus panel: the count is one semi-join now, and says the same. The
+    `todo` is what the library's batch takes (WP-10's review, `fulltext_todo_sql`): an
+    article whose text was looked for this week is left out, so `todo` is not the total
+    minus the text held; it is counted in the WHERE, as an anti-join, not per row."""
     from fastapi.testclient import TestClient
+    from api.pipeline import fulltext_todo_sql
     with db_conn.cursor() as cur:
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type)"
                     " VALUES (%s, 0, 'Methods. Results.', 'fulltext_section')", (IDS[0],))
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = NOW() WHERE id = %s", (IDS[1],))
     try:
         with db_conn.cursor() as cur:
-            cur.execute("EXPLAIN " + main.library_fulltext_held_sql())
-            plan = "\n".join(r[0] for r in cur.fetchall())
-            cur.execute(f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {main.has_fulltext_chunk_sql('ld')})"
+            plans = []
+            for sql in (main.library_fulltext_held_sql(), main.library_fulltext_todo_sql()):
+                cur.execute("EXPLAIN " + sql)
+                plans.append("\n".join(r[0] for r in cur.fetchall()))
+            cur.execute(f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {main.has_fulltext_chunk_sql('ld')}),"
+                        f" COUNT(*) FILTER (WHERE {fulltext_todo_sql()})"
                         " FROM literature_document ld WHERE ld.project_context = 'literev'")
-            total, held = cur.fetchone()
-        assert "SubPlan" not in plan, plan
-        assert held >= 1
+            total, held, todo = cur.fetchone()
+        for plan in plans:
+            assert "SubPlan" not in plan, plan
+        assert held >= 1 and todo < total - held, "the article looked for this week is not to do"
         body = TestClient(main.app).get("/enrichment/status").json()
         assert body["total"] == total
-        assert body["fulltext"]["count"] == held and body["fulltext"]["todo"] == total - held, body
+        assert body["fulltext"]["count"] == held and body["fulltext"]["todo"] == todo, body
         assert "has_fulltext_chunk_sql" not in inspect.getsource(main.get_enrichment_status).split(
             "else:")[1], "the library-wide branch probes the chunks per row again"
     finally:
         with db_conn.cursor() as cur:
             cur.execute("DELETE FROM document_chunk WHERE document_id = %s AND chunk_type = 'fulltext_section'",
                         (IDS[0],))
+            cur.execute("UPDATE literature_document SET fulltext_checked_at = NULL WHERE id = %s", (IDS[1],))
