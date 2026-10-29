@@ -2553,8 +2553,10 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
         # Corpus, scorés et rerankés : le comptage COMMUN, donc un seul instantané.
         # Comptés séparément, « scorés » pouvait dépasser « total » (441 sur 433) :
         # en READ COMMITTED, deux instructions d'une même connexion voient deux états
-        # de la base, et le pipeline écrivait entre les deux.
-        counts = scenario_counts(scenario_id, conn=conn)
+        # de la base, et le pipeline écrivait entre les deux. The documents the chunker
+        # will never cut are counted in that same statement, and only here: the other
+        # routes of a page open do not read them.
+        counts = scenario_counts(scenario_id, conn=conn, with_uncuttable=True)
         # Ce que le rerank PEUT couvrir : les articles qui ont un résumé exploitable.
         from .relevance import _rerank_coverage  # lazy: relevance is loaded after this module
         rerank_cov = _rerank_coverage(scenario_id, conn=conn)

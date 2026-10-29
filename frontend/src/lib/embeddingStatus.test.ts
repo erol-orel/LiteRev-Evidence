@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { indexingCoverage, indexingPending, scoresPending } from "./embeddingStatus";
+import { indexingCoverage, indexingPending, scoresPending, scoresPendingWhile } from "./embeddingStatus";
 import type { EmbeddingStatus } from "./api";
 
 function status(over: Partial<EmbeddingStatus>): EmbeddingStatus {
@@ -30,6 +30,25 @@ describe("scoresPending", () => {
 
   it("waits for nothing without a status", () => {
     expect(scoresPending(null)).toBe(false);
+  });
+});
+
+describe("scoresPendingWhile", () => {
+  // A pass paused by the daily ceiling leaves its articles unscored and not failed: with
+  // no pass running, waiting for them read the status every 15 s until midnight.
+  const stalled = status({ ranking: { total: 40000, scored: 37000, reranked: 0, complete: false, failed: 0 } });
+
+  it("waits for unscored articles only while a scoring pass runs", () => {
+    expect(scoresPendingWhile(true)(stalled)).toBe(true);
+    expect(scoresPendingWhile(false)(stalled)).toBe(false);
+    expect(scoresPendingWhile(true)(status({ ranking: { total: 10, scored: 10, reranked: 0, complete: true } })))
+      .toBe(false);
+  });
+
+  it("hands the hook the same function for the same flag, so it restarts only on a change", () => {
+    expect(scoresPendingWhile(true)).toBe(scoresPendingWhile(true));
+    expect(scoresPendingWhile(false)).toBe(scoresPendingWhile(false));
+    expect(scoresPendingWhile(true)).not.toBe(scoresPendingWhile(false));
   });
 });
 
