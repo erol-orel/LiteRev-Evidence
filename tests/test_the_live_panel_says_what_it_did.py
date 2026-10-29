@@ -544,7 +544,10 @@ def test_an_inclusion_committed_before_a_failing_record_keeps_its_corpus_mark(sc
     moved: list = []
     patch_app(monkeypatch, "mark_corpus_moved", lambda conn, sid: moved.append(sid))
     monkeypatch.setattr(SRC, "_ingest_doc_direct", lambda **k: (990901, False))
-    monkeypatch.setattr(DB, "_write_ars_screening", lambda *a, **k: True)
+    # The level of what the inclusion did (WP-13's `_write_ars_screening` returns it): it
+    # moved the relevant subset.
+    from api.scenario_store import CORPUS_MOVED
+    monkeypatch.setattr(DB, "_write_ars_screening", lambda *a, **k: CORPUS_MOVED)
     records = [{"title": "An old paper already in the library", "doi": "10.1/wp09-old"},
                {"title": "A record whose DOI is not a string", "doi": 12345}]
     with pytest.raises(AttributeError):
