@@ -46,6 +46,7 @@ export const fr = {
       notBeforeReset: "pas avant la remise à zéro",
       alreadyReached: "déjà atteint",
       nothingLastHour: "rien dépensé dans la dernière heure",
+      noChatLastHour: "aucune dépense de chat dans la dernière heure",
       resetsAt: "Remise à zéro",
       calls5: "Appels, 5 dernières minutes",
       byPurpose: "Coût du jour par usage",
