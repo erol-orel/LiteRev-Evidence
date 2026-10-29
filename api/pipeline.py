@@ -25,7 +25,8 @@ from .documents import (
 )
 from .scenario_store import (ScenarioDeleted, _get_scenario_threshold, _get_user_scenario_or_404,
                              clean_after_deleted_scenario, date_left_undated, date_own_move,
-                             gate_rows_written, has_abstract_sql, has_fulltext_chunk_sql,
+                             fulltext_settled_sql, gate_rows_written, has_abstract_sql,
+                             has_fulltext_chunk_sql,
                              pipeline_enrich_scope, scenario_deleted, scenario_row_exists,
                              scenario_scope_sql, scenario_threshold_info)
 from .search import (
@@ -706,8 +707,12 @@ def _insert_fulltext_chunks_ft(doc_id, chunks, source_label, emb_client=None):
                 VALUES (:did, :content, :idx, 'fulltext_section', 1.0, CAST(:meta AS jsonb))
             """), {"did": doc_id, "content": sanitize_db_text(_chunk_text),
                    "idx": _i, "meta": _meta})
+        # L'issue du texte intégral est DÉFINITIVE dès qu'un texte est rangé, dépose d'un
+        # relecteur comprise (`fulltext_settled_sql`) : l'extraction peut lire l'article.
         _c.execute(text(
-            "UPDATE literature_document SET has_fulltext = true, open_access = true WHERE id = :did"
+            "UPDATE literature_document SET has_fulltext = true, open_access = true,"
+            " fulltext_outcome = 'stored', fulltext_errors = 0, fulltext_refused_reason = NULL"
+            " WHERE id = :did"
         ), {"did": doc_id})
     # Embedder les nouveaux chunks immédiatement si client OpenAI disponible
     if emb_client and chunks:
@@ -980,7 +985,10 @@ FULLTEXT_RECHECK_AFTER_S = int(os.getenv("FULLTEXT_RECHECK_AFTER_S", "0") or 0) 
 FULLTEXT_ERROR_RETRY_S = int(os.getenv("FULLTEXT_ERROR_RETRY_S", "0") or 0) or 6 * 3600
 #: Les raisons d'un échec qui veulent dire « aucun texte lisible en accès ouvert », par
 #: opposition à une erreur d'un service ou du serveur, qu'un prochain passage peut lever.
-FULLTEXT_NOT_FOUND_REASONS = ("not_found", "0_chunks")
+#: `refused` : un texte rapporté qui n'était pas l'article (une page d'accueil, un mur de
+#: connexion, le résumé seul, un autre article), refusé avant d'être rangé
+#: (api/fulltext_check.py) ; une issue définitive, comme l'absence de texte.
+FULLTEXT_NOT_FOUND_REASONS = ("not_found", "0_chunks", "refused")
 #: La raison d'un article sans texte dont un service n'a pas répondu (`fulltext_unanswered`).
 FULLTEXT_UNANSWERED = "unanswered"
 
@@ -1000,19 +1008,43 @@ def fulltext_error_backdate_s() -> int:
     return max(0, int(FULLTEXT_RECHECK_AFTER_S) - int(FULLTEXT_ERROR_RETRY_S))
 
 
-def _stamp_fulltext_check(doc_id, error: bool = False) -> None:
-    """La date de cette tentative, texte trouvé ou non. Une erreur est datée aussi, mais
+#: Les issues d'une tentative de texte intégral (`fulltext_outcome`) : un texte rangé, aucun
+#: texte lisible en accès ouvert, une erreur d'un service ou du serveur, une page refusée
+#: parce qu'elle n'était pas l'article (api/fulltext_check.py).
+FULLTEXT_OUTCOMES = ("stored", "not_found", "error", "refused")
+
+
+def _stamp_fulltext_check(doc_id, error: bool = False, outcome: str | None = None,
+                          refused_reason: str | None = None) -> None:
+    """La date de cette tentative, texte trouvé ou non, et son issue (`fulltext_outcome`,
+    FULLTEXT_OUTCOMES ; `error` par défaut pour une erreur). Une erreur est datée aussi, mais
     reculée de `fulltext_error_backdate_s()` : le délai de FULLTEXT_RECHECK_AFTER_S, que
     `fulltext_recently_checked_sql` mesure depuis cette date, s'achève alors au bout de
     FULLTEXT_ERROR_RETRY_S. Une seule colonne, un seul prédicat : le lot, son « à faire »
-    et le panneau de complétude la lisent sans savoir s'il s'agissait d'une erreur."""
+    et le panneau de complétude la lisent sans savoir s'il s'agissait d'une erreur.
+
+    L'issue, elle, dit si elle est DÉFINITIVE (`fulltext_settled_sql`) : les erreurs sont
+    comptées d'affilée (`fulltext_errors`, remis à zéro par toute autre issue), et
+    l'extraction attend, pour lire l'article une seule fois, qu'un texte soit rangé, qu'il
+    n'y en ait aucun, qu'une page ait été refusée, ou que FULLTEXT_SETTLE_ERRORS erreurs se
+    soient suivies."""
     _back = fulltext_error_backdate_s() if error else 0
+    _out = outcome or ("error" if error else None)
+    if _out is not None and _out not in FULLTEXT_OUTCOMES:
+        _out = "error"
     try:
         with engine.begin() as _c:
-            _c.execute(text("UPDATE literature_document "
-                            "SET fulltext_checked_at = NOW() - make_interval(secs => CAST(:back AS double precision))"
-                            " WHERE id = :did"),
-                       {"did": int(doc_id), "back": int(_back)})
+            _c.execute(text(
+                "UPDATE literature_document "
+                "SET fulltext_checked_at = NOW() - make_interval(secs => CAST(:back AS double precision)),"
+                " fulltext_outcome = COALESCE(CAST(:out AS TEXT), fulltext_outcome),"
+                " fulltext_errors = CASE WHEN CAST(:out AS TEXT) IS NULL THEN fulltext_errors"
+                "   WHEN CAST(:out AS TEXT) = 'error' THEN COALESCE(fulltext_errors, 0) + 1 ELSE 0 END,"
+                " fulltext_refused_reason = CASE WHEN CAST(:out AS TEXT) IS NULL THEN fulltext_refused_reason"
+                "   WHEN CAST(:out AS TEXT) = 'refused' THEN CAST(:why AS TEXT) ELSE NULL END"
+                " WHERE id = :did"),
+                {"did": int(doc_id), "back": int(_back), "out": _out,
+                 "why": (refused_reason or None) if _out == "refused" else None})
     except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
         logger.debug(f"fulltext_checked_at doc {doc_id}: {_e}")
 
@@ -1033,21 +1065,52 @@ def _recently_checked_ids(ids) -> set[int]:
         return set()
 
 
+def _refusal_of(row, fulltext: str, source: str) -> tuple[str | None, dict]:
+    """(raison, signaux) quand le texte rapporté n'est pas l'article (une page d'accueil, un
+    mur de connexion, le résumé seul, un autre article : api/fulltext_check.py), (None, …)
+    sinon. Le titre et le résumé sont ceux de la ligne, lus en base quand elle ne les porte
+    pas. Une vérification qui échoue ne refuse rien."""
+    from .fulltext_check import fulltext_verdict           # lazy: un module pur, chargé à la demande
+    try:
+        _get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
+        title, abstract = _get("title"), _get("abstract")
+        if title is None and abstract is None:
+            with engine.connect() as _c:
+                _r = _c.execute(text("SELECT title, abstract FROM literature_document WHERE id = :d"),
+                                {"d": int(row["id"])}).first()
+            title, abstract = (_r[0], _r[1]) if _r else (None, None)
+        ok, why, signals = fulltext_verdict(fulltext, title, abstract, source)
+        return (None if ok else why), signals
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.debug(f"fulltext verdict doc {row['id']}: {_e}")
+        return None, {}
+
+
 def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
     """Un article : son texte téléchargé, découpé et rangé ; (succès, raison d'un échec :
-    `not_found` ou `0_chunks` quand aucun texte lisible n'est en accès ouvert,
-    `unanswered` quand un service n'a pas répondu, le message de l'erreur sinon).
+    `not_found` ou `0_chunks` quand aucun texte lisible n'est en accès ouvert, `refused`
+    quand le texte rapporté n'était pas l'article (`_refusal_of`, la raison écrite dans
+    `fulltext_refused_reason`), `unanswered` quand un service n'a pas répondu, le message de
+    l'erreur sinon). Chaque issue est écrite (`fulltext_outcome`) : l'extraction lit
+    l'article une fois, quand elle est définitive.
 
     Chaque tentative est datée (`fulltext_checked_at`), erreurs comprises. Une erreur est
     comptée comme telle et revient au bout de FULLTEXT_ERROR_RETRY_S, non d'une semaine :
     datée comme le reste, une panne d'un après-midi rangeait les articles en vol parmi les
     « sans accès ouvert » et les écartait une semaine (audit A5-26) ; non datée, elle était
     redemandée à chaque passage, sans borne (audit A1-09)."""
+    _refused = None
     try:
         _fulltext, _source_used, _fail = _fulltext_of(row)
         if _fulltext and _source_used:
-            _chunks_ft = _chunk_text_ft(_fulltext)
-            if _chunks_ft:
+            _refused, _signals = _refusal_of(row, _fulltext, _source_used)
+            _chunks_ft = [] if _refused else _chunk_text_ft(_fulltext)
+            if _refused:
+                # Pas l'article : rien n'est rangé, l'extraction ne paiera pas le prix d'un
+                # texte intégral pour une page d'accueil, et l'issue est définitive.
+                logger.info(f"Fulltext doc {row['id']}: refused, {_refused} (source={_source_used}, {_signals})")
+                ok, why = False, "refused"
+            elif _chunks_ft:
                 _insert_fulltext_chunks_ft(row["id"], _chunks_ft, _source_used, emb_client)
                 ok, why = True, None
             else:
@@ -1063,7 +1126,11 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
     except Exception as _ft_e:
         logger.warning(f"Fulltext doc {row['id']}: {_ft_e}")
         ok, why = False, str(_ft_e) or "error"
-    _stamp_fulltext_check(row["id"], error=not (ok or why in FULLTEXT_NOT_FOUND_REASONS))
+    _error = not (ok or why in FULLTEXT_NOT_FOUND_REASONS)
+    _stamp_fulltext_check(row["id"], error=_error,
+                          outcome=("stored" if ok else "refused" if why == "refused"
+                                   else "error" if _error else "not_found"),
+                          refused_reason=_refused)
     return ok, why
 
 
@@ -1088,6 +1155,11 @@ def fulltext_todo_sql(retry_recent: bool = False) -> str:
     return f"({NO_FULLTEXT_CHUNK_SQL} AND NOT ({fulltext_recently_checked_sql('ld')}))"
 
 
+#: Ce qu'une ligne du lot « texte intégral » porte : de quoi chercher le texte, et le titre
+#: et le résumé contre lesquels une page est reconnue pour l'article (api/fulltext_check.py).
+FULLTEXT_ROW_COLUMNS = "ld.id, ld.external_id, ld.doi, ld.pmid, ld.source, ld.url, ld.title, ld.abstract"
+
+
 def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None,
                           retry_recent: bool = False) -> list[dict]:
     """Les articles d'un scénario dont aucun texte intégral n'est rangé, dans la portée
@@ -1096,7 +1168,7 @@ def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None
     `retry_recent` (`fulltext_todo_sql`)."""
     with engine.connect() as conn:
         return [dict(r) for r in conn.execute(text(f"""
-            SELECT ld.id, ld.external_id, ld.doi, ld.pmid, ld.source, ld.url
+            SELECT {FULLTEXT_ROW_COLUMNS}
             FROM literature_document ld
             JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
             WHERE ld.project_context = 'literev'
@@ -1107,11 +1179,33 @@ def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None
         """), {"sid": scenario_id, "lim": limit}).mappings().fetchall()]
 
 
+def rows_waiting_for_fulltext(scenario_id: str) -> list[dict]:
+    """Les articles PERTINENTS d'un scénario que l'extraction attend : sans texte intégral
+    rangé, dont l'issue du texte n'est pas encore définitive (`fulltext_settled_sql`), et
+    que le lot reprendrait (`fulltext_todo_sql` : pas cherchés récemment). Ce que le bouton
+    d'extraction télécharge AVANT de lire, pour qu'un article jamais cherché soit lu une
+    fois, depuis son texte, et non dans son résumé puis de nouveau. Tous, jamais un
+    échantillon."""
+    with engine.connect() as conn:
+        return [dict(r) for r in conn.execute(text(f"""
+            SELECT {FULLTEXT_ROW_COLUMNS}
+            FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE ld.project_context = 'literev'
+              AND ({scenario_scope_sql("relevant", doc="ld", link="asn")})
+              AND NOT ({fulltext_settled_sql('ld')})
+              AND {fulltext_todo_sql()}
+            ORDER BY ld.id
+        """), {"sid": scenario_id}).mappings().fetchall()]
+
+
 def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = False) -> dict[str, int]:
     """Télécharge le texte intégral en accès ouvert de ces articles, en parallèle, et le
     range en chunks (embeddés si une clé OpenAI est réglée). `progress(done, total,
-    failed)` est appelé au fil de l'eau. Un article qui gagne ainsi un texte est relu par
-    la prochaine extraction (`extraction._needs_extraction`).
+    failed)` est appelé au fil de l'eau. Chaque tentative écrit son issue
+    (`fulltext_outcome`) : l'extraction lit un article UNE fois, quand cette issue est
+    définitive (`fulltext_settled_sql`) ; un article déjà lu depuis son résumé ne l'est
+    plus de lui-même quand son texte arrive (une relecture se demande et dit son prix).
 
     Rend `total` (les lignes reçues), `fetched`, `failed` (aucun texte lisible en accès
     ouvert), `errors` (un service n'a pas répondu, ou le serveur a failli : la ligne est
@@ -5265,8 +5359,11 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             elif not os.getenv("OPENAI_API_KEY"):
                 update_step("extraction", "skipped", reason="Clé OpenAI non configurée")
             elif not _ex0.get("n_pending"):
+                # Rien à lire : y compris quand des articles ATTENDENT leur texte intégral
+                # (lus une fois, quand son issue sera définitive, `n_waiting_fulltext`).
                 update_step("extraction", "done", relevant=_ex0.get("n_relevant", 0),
                             extracted=_ex0.get("n_extracted", 0), pending=0,
+                            waiting_fulltext=_ex0.get("n_waiting_fulltext", 0),
                             observations=_ex0.get("n_observations", 0))
             else:
                 # Le nom du scénario sert d'indice de maladie dans le prompt, comme

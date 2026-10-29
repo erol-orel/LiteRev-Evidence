@@ -135,6 +135,9 @@ def separate(text_: str | None) -> str:
 #: double positions. Every other chunk type (fulltext_section, legacy full_text, NULL)
 #: is body text.
 _HEAD_ONLY_CHUNK_TYPE = "title_abstract"
+#: A downloaded "full text" that was not the paper (a landing page, a login wall), relabelled
+#: by api/fulltext_check.py and kept only to be restorable: never part of the vector.
+_REFUSED_CHUNK_TYPE = "fulltext_refused"
 
 # ── DDL: table, function, triggers ───────────────────────────────────────────
 # Each statement runs in its own transaction (main._exec_ddl_isolated) and is idempotent:
@@ -194,7 +197,8 @@ DDL: tuple[str, ...] = (
               INTO v_body
               FROM document_chunk
              WHERE document_id = p_id
-               AND chunk_type IS DISTINCT FROM '{_HEAD_ONLY_CHUNK_TYPE}';
+               AND chunk_type IS DISTINCT FROM '{_HEAD_ONLY_CHUNK_TYPE}'
+               AND chunk_type IS DISTINCT FROM '{_REFUSED_CHUNK_TYPE}';
         EXCEPTION WHEN program_limit_exceeded THEN
             v_body := NULL;                    -- full text too large for one tsvector (1 MB)
         END;

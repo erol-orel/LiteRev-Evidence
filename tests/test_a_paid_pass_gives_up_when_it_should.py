@@ -273,6 +273,9 @@ def seeded(db_conn):
                     "ON CONFLICT (scenario_id) DO UPDATE SET similarity_threshold = 0.45", (SID,))
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) VALUES "
                     "(9802, 0, %s, 'fulltext_section')", ("Methods. " + ABSTRACT * 8,))
+        # Read once (Cost PR C): the full-text step found no open-access text for the others.
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found' "
+                    "WHERE id IN (9801, 9803, 9804)")
     E.release_pico_rows([{"id": i} for i in IDS])
     yield db_conn
     E.release_pico_rows([{"id": i} for i in IDS])
@@ -355,23 +358,29 @@ def test_extract_article_names_the_double_cut():
 
 def test_given_up_covers_the_reread_that_failed():
     from_abstract = {"v": X.EXTRACTION_VERSION, "source": "abstract"}
+    # Read once (Cost PR C): a paper read from its abstract whose text arrived later is no
+    # longer read again by itself, so it is neither pending nor given up.
     row = {"abstract": ABSTRACT, "has_fulltext_chunk": True, "extraction_json": from_abstract,
            "extraction_attempts": X._MAX_ATTEMPTS}
-    assert X._would_need_extraction(row) and not X._needs_extraction(row)
-    assert X._given_up(row), "read from the abstract, re-read from the full text failed: given up"
+    assert not X._would_need_extraction(row) and not X._given_up(row)
+    # A newer version, re-read and failed three times: given up, and counted as a re-read.
+    older = dict(row, extraction_json={**from_abstract, "v": X.EXTRACTION_VERSION - 1})
+    assert X._would_need_extraction(older) and not X._needs_extraction(older)
+    assert X._given_up(older)
     # Extracted from the full text and left alone: nothing to re-read, nothing given up.
     done = dict(row, extraction_json={"v": X.EXTRACTION_VERSION, "source": "fulltext"})
     assert not X._given_up(done)
-    # Never read, attempts spent: given up, as before.
+    # Never read, attempts spent: given up, as before, whatever its full text became.
     assert X._given_up({"abstract": ABSTRACT, "extraction_attempts": X._MAX_ATTEMPTS})
     # Nothing to read: never given up (nothing would be read).
     assert not X._given_up({"abstract": "short", "extraction_attempts": X._MAX_ATTEMPTS})
 
 
 def test_the_panel_splits_the_given_up_and_the_reset_gives_them_back(seeded):
+    # 9802 holds an extraction of an older version that its re-read failed to replace.
     with seeded.cursor() as cur:
         cur.execute("UPDATE literature_document SET extraction_json = %s, extraction_attempts = 3 WHERE id = 9802",
-                    (json.dumps({"v": X.EXTRACTION_VERSION, "source": "abstract", "observations": []}),))
+                    (json.dumps({"v": X.EXTRACTION_VERSION - 1, "source": "abstract", "observations": []}),))
         cur.execute("UPDATE literature_document SET extraction_attempts = 3 WHERE id = 9804")
     status = X.extraction_status(SID)
     assert status["n_given_up"] == 2

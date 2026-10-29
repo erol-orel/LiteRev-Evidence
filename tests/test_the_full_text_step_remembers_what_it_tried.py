@@ -333,7 +333,8 @@ def test_a_known_copy_whose_host_does_not_answer_is_an_error_and_comes_back(seed
     pdfs.clear()
     monkeypatch.setattr(requests, "get", lambda url, **kw: pdfs.append(url) or _Host(200, b"%PDF-1.7\n" + b"x" * 2000))
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(
-        returncode=0, stdout="Avian influenza persists in the environment of poultry farms. " * 40))
+        returncode=0, stdout=("Avian influenza persists in the environment of poultry farms. " * 40
+                              + "Methods. Litter was sampled. Results. 12 of 40 positive. References. 1. Smith J. 2020.")))
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["fetched"], rep["errors"], rep["not_available"], rep["total"]) == (2, 0, 0, 2)
     assert sorted(pdfs) == ["https://oa.example.org/one.pdf", "https://oa.example.org/two.pdf"]

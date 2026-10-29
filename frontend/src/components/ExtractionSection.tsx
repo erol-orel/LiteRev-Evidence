@@ -106,13 +106,13 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
     return () => window.clearInterval(id);
   }, [running, scenarioId, reload]);
 
-  const run = async (retryGivenUp = false) => {
+  const run = async (retryGivenUp = false, rereadFulltext = false) => {
     if (!status) return;
-    const n = retryGivenUp ? status.n_given_up : status.n_pending;
+    const n = retryGivenUp ? status.n_given_up : rereadFulltext ? (status.n_upgradable ?? 0) : status.n_pending;
     if (!window.confirm(T("confirmRun").replace("{n}", String(n)))) return;
     setNotice(null);
     try {
-      const r = await startExtraction(scenarioId, retryGivenUp);
+      const r = await startExtraction(scenarioId, retryGivenUp, rereadFulltext);
       if (r.status === "no_llm") setNotice(T("runNoLlm"));
       else if (r.status === "paused") setNotice(T("runPaused").replace("{reason}", pauseReasonText(r.reason, t)));
       else setStatus(await fetchExtractionStatus(scenarioId));
@@ -248,16 +248,23 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
           {status.running ? (
             <span className="flex items-center gap-1.5 rounded-xl border border-gold-400/30 bg-gold-400/10 px-3 py-1.5 text-[11px] text-gold-400">
               <Loader2 size={12} className="animate-spin" />
-              {T("runningLabel")
-                .replace("{done}", String((status.job?.done ?? 0) + (status.job?.failed ?? 0)))
-                .replace("{total}", String(status.job?.total ?? status.n_pending))}
+              {status.job?.phase === "fulltext"
+                ? T("fetchingFulltext")
+                  .replace("{done}", String(status.job?.fulltext_done ?? 0))
+                  .replace("{total}", String(status.job?.fulltext_total ?? 0))
+                : T("runningLabel")
+                  .replace("{done}", String((status.job?.done ?? 0) + (status.job?.failed ?? 0)))
+                  .replace("{total}", String(status.job?.total ?? status.n_pending))}
             </span>
-          ) : status.n_pending > 0 && hasApiKey() ? (
+          ) : (status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0) && hasApiKey() ? (
             <button onClick={() => run()}
               className="flex items-center gap-1.5 rounded-xl border border-brand-500/40 bg-brand-500/15 px-3 py-1.5 text-[11px] font-medium text-brand-300 hover:bg-brand-500/25 transition">
-              <Sparkles size={12} />{T("runPending").replace("{n}", String(status.n_pending))}
+              <Sparkles size={12} />
+              {status.n_pending > 0
+                ? T("runPending").replace("{n}", String(status.n_pending))
+                : T("runWaiting").replace("{n}", String(status.n_waiting_fulltext ?? 0))}
             </button>
-          ) : status.n_pending > 0 ? (
+          ) : status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0 ? (
             <span className="text-[10px] text-white/40">{T("runNeedsKey")}</span>
           ) : (
             <span className="flex items-center gap-1.5 text-[11px] text-brand-300">
@@ -313,6 +320,18 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         {(status.n_condensed ?? 0) > 0 && (
           <p className="text-[10px] text-white/40">{T("condensedCount").replace("{n}", String(status.n_condensed))}</p>
         )}
+        {(status.n_salvaged ?? 0) > 0 && (
+          <p className="text-[10px] text-white/40">{T("salvagedCount").replace("{n}", String(status.n_salvaged))}</p>
+        )}
+        {/* The relevant subset kept moving during the run: what it did not read waits for the next. */}
+        {status.job?.stopped === "corpus_kept_moving" && !status.running && (
+          <p className="text-[10px] text-amber-300/80">{T("corpusKeptMoving")}</p>
+        )}
+        {((status.job?.stale ?? 0) > 0 || (status.job?.busy ?? 0) > 0) && !status.running && (
+          <p className="text-[10px] text-white/40">
+            {T("staleOrBusy").replace("{stale}", String(status.job?.stale ?? 0)).replace("{busy}", String(status.job?.busy ?? 0))}
+          </p>
+        )}
         {(status.n_truncated ?? 0) > 0 && (
           <p className="text-[10px] text-white/40">
             {T("truncatedCount").replace("{n}", String(status.n_truncated)).replace("{max}", (status.max_chars ?? 0).toLocaleString())}
@@ -320,6 +339,21 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         )}
         {(status.n_to_reread ?? 0) > 0 && !status.running && (
           <p className="text-[10px] text-white/40">{T("rereadCount").replace("{n}", String(status.n_to_reread))}</p>
+        )}
+        {/* Read once: an article whose full text is not settled waits for it, said here. */}
+        {(status.n_waiting_fulltext ?? 0) > 0 && (
+          <p className="text-[10px] text-white/40">{T("waitingFulltext").replace("{n}", String(status.n_waiting_fulltext))}</p>
+        )}
+        {/* Read from the abstract, a full text stored since: read again only on demand, priced. */}
+        {(status.n_upgradable ?? 0) > 0 && !status.running && (
+          <p className="text-[10px] text-white/40">
+            {T("upgradeFulltext").replace("{n}", String(status.n_upgradable))}
+            {hasApiKey() && (
+              <button onClick={() => run(false, true)} className="ml-2 underline text-brand-300 hover:text-brand-200">
+                {T("upgradeFulltextRun").replace("{cost}", (status.upgrade_estimate_usd ?? 0).toFixed(2))}
+              </button>
+            )}
+          </p>
         )}
         {(status.n_rows_dropped ?? 0) > 0 && (
           <p className="text-[10px] text-white/40">{T("rowsDroppedCount").replace("{n}", String(status.n_rows_dropped))}</p>

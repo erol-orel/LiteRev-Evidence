@@ -306,6 +306,15 @@ def get_fulltext_stats() -> dict[str, Any]:
 
 
 # ─── Endpoint : maintenance du corpus (purge doublons + normalisation chunks) ─
+#: Les chunks « Autres » que la maintenance supprime ou reclasse : ni un résumé, ni un
+#: texte intégral, ni un texte refusé. `fulltext_refused` n'en est pas : un « texte intégral »
+#: qui n'était pas l'article, relabellisé par api/fulltext_check.py et gardé pour être
+#: restauré. Compté parmi les « Autres », il serait reclassé en `fulltext_section` (et relu
+#: à prix plein) ou supprimé.
+NONSTD_CHUNKS_SQL = ("(chunk_type IS NULL OR chunk_type NOT IN ('title_abstract','fulltext_section',"
+                     "'fulltext_refused'))")
+
+
 class CorpusMaintenanceIn(BaseModel):
     dry_run: bool = True
 
@@ -355,7 +364,7 @@ def corpus_maintenance(
     # ou NULL) ne sont JAMAIS embeddés par le worker (qui ne traite que les deux types
     # standard) → ils restent « en attente » indéfiniment. On les partitionne en trois
     # ensembles DISJOINTS, tous sûrs (aucune perte de contenu, sauvegardés avant action) :
-    NONSTD = "(chunk_type IS NULL OR chunk_type NOT IN ('title_abstract','fulltext_section'))"
+    NONSTD = NONSTD_CHUNKS_SQL
     # 1) junk : vide / inexploitable (< 20 car., jamais embeddable) → suppression.
     JUNK = f"{NONSTD} AND (content IS NULL OR length(btrim(content)) < 20)"
     # 2) redundant : fragment substantiel dont le TEXTE est déjà contenu dans le chunk
