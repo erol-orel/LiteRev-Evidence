@@ -35,7 +35,7 @@ from .scenario_store import (
     screening_status_sql,
     set_scenario_exclude_preprints,
 )
-from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, new_scenario_sql,
+from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_sql,
                           relaunch_new_scenario_hours)
 from .search import (
     LIVE_MAX_PER_SOURCE,
@@ -287,6 +287,13 @@ def _ensure_pipeline_done_at() -> str:
     Les scénarios d'avant la colonne n'ont pas d'horodatage : ceux dont `pipeline_status`
     est « done », ou qui portent un artefact de pipeline (un brief, un clustering, des
     actions recommandées, des variables), reçoivent leur `updated_at` (à défaut, maintenant).
+    L'artefact ne vaut preuve que pour un scénario créé il y a plus de
+    RELAUNCH_NEW_SCENARIO_HOURS heures : la recherche écrit le clustering (et l'onglet
+    Preuves le portrait) AVANT tout pipeline, si bien qu'un scénario créé une heure avant le
+    déploiement, sa recherche finie et son pipeline en cours, passait pour existant et
+    n'était pas relancé, à ce déploiement-là précisément. Pour un scénario plus jeune, seul
+    le statut « done » le dit ; pour un plus vieux, la borne d'âge le rend existant de toute
+    façon, et l'artefact ne fait que dater la colonne.
     Le rattrapage tourne dans la MÊME transaction que l'ajout de la colonne, et seulement
     quand elle manque : il ne passe qu'une fois. Repassé plus tard, il ferait d'un scénario
     neuf arrêté par le plafond (statut « done », un clustering déjà écrit) un scénario
@@ -309,13 +316,14 @@ def _ensure_pipeline_done_at() -> str:
             evidence = ["us.pipeline_status = 'done'"]
             if artefacts:
                 evidence.append(
-                    "EXISTS (SELECT 1 FROM scenario_settings ss WHERE ss.scenario_id = us.id AND ("
-                    + " OR ".join(f"ss.{c} IS NOT NULL" for c in sorted(artefacts)) + "))")
+                    "((us.created_at IS NULL OR us.created_at < LOCALTIMESTAMP - make_interval(hours => :new_hours))"
+                    " AND EXISTS (SELECT 1 FROM scenario_settings ss WHERE ss.scenario_id = us.id AND ("
+                    + " OR ".join(f"ss.{c} IS NOT NULL" for c in sorted(artefacts)) + ")))")
             n = conn.execute(text(f"""
                 UPDATE user_scenarios us
                 SET pipeline_done_at = COALESCE(us.updated_at, LOCALTIMESTAMP)
                 WHERE us.pipeline_done_at IS NULL AND ({' OR '.join(evidence)})
-            """)).rowcount or 0
+            """), {"new_hours": relaunch_new_scenario_hours()}).rowcount or 0
         logger.warning(f"pipeline_done_at : colonne créée, {n} scénario(s) déjà allés au bout d'un "
                        f"pipeline rattrapé(s) (statut « done » ou artefact : {sorted(artefacts) or 'aucun'}).")
         return "backfilled"
@@ -522,12 +530,13 @@ def _user_scenario_to_gesica_format(
                                  and row.get("pipeline_status") not in ("running", "starting")
                                  and row.get("populate_status") != "running"),
         # Étapes payantes refusées par le plafond quotidien de dépense : « auto », le
-        # pipeline d'un scénario neuf repart seul le lendemain ; « manual », celui d'un
-        # scénario existant attend qu'on le relance. Lu seulement par la liste, qui calcule
-        # la nouveauté (les autres réponses n'en disent rien : null).
+        # pipeline d'un scénario neuf AU REFUS repart seul le lendemain ; « manual », celui
+        # d'un scénario existant attend qu'on le relance. La règle de la relance
+        # (schema_boot.budget_resume_sql), lue seulement par la liste (les autres réponses
+        # n'en disent rien : null).
         "pipeline_budget_paused_at": _iso_or_none(row.get("pipeline_budget_paused_at")),
-        "pipeline_budget_resume": ((("auto" if row["is_new_scenario"] else "manual")
-                                    if "is_new_scenario" in row else None)
+        "pipeline_budget_resume": ((("auto" if row["budget_resumes_alone"] else "manual")
+                                    if "budget_resumes_alone" in row else None)
                                    if row.get("pipeline_budget_paused_at") else None),
     }
 
@@ -598,7 +607,7 @@ def list_user_scenarios() -> list[dict[str, Any]]:
                 us.pinned, us.folder_id, us.created_at, us.created_ip, us.updated_at,
                 us.populate_status, us.pipeline_status, us.pipeline_step, us.pipeline_progress,
                 us.pipeline_done_at, us.pipeline_budget_paused_at,
-                {new_scenario_sql('us')} AS is_new_scenario,
+                {budget_resume_sql('us')} AS budget_resumes_alone,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
                 us.is_system, us.sub_queries, us.combinator

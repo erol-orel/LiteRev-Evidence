@@ -26,3 +26,14 @@ export function pauseReasonText(reason: string | null | undefined, t: (key: stri
   if (!hit) return reason ?? "";
   return t("common.dailyCostCeiling").replace("{spent}", hit.spent).replace("{budget}", hit.budget);
 }
+
+/** A sentence of its own for a run the cost ceiling stopped, or null for any other reason.
+ *  `key` names a template with `{spent}` and `{budget}`. The sentences written for a provider
+ *  that stops answering ("the AI provider looked unavailable") gave the ceiling a false cause,
+ *  and did not say when to start again. */
+export function ceilingSentence(
+  reason: string | null | undefined, t: (key: string) => string, key: string,
+): string | null {
+  const hit = costCeilingOf(reason);
+  return hit ? t(key).replace("{spent}", hit.spent).replace("{budget}", hit.budget) : null;
+}

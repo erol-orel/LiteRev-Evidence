@@ -571,6 +571,36 @@ def scenario_is_new(scenario_id: str) -> bool:
         return False
 
 
+def budget_resume_sql(alias: str = "") -> str:
+    """La condition SQL « ce pipeline arrêté par le plafond quotidien reprendra seul » :
+    le scénario était NEUF À L'INSTANT DU REFUS (`pipeline_budget_paused_at`), paramètre
+    `:new_hours`. La même règle que `new_scenario_sql`, lue au refus et non à la relance.
+
+    Lue à la relance, elle trahissait la promesse faite au refus : un scénario créé 45 heures
+    avant le refus était dit « reprendra de lui-même après minuit », et à minuit, 49 heures
+    après sa création, la relance le sautait ; il n'était plus jamais relancé. La décision
+    est prise une fois, au refus, et la fin du pipeline, la liste des scénarios et la relance
+    la lisent toutes trois ici. `created_at` est l'heure locale de la session (DEFAULT
+    NOW()), l'instant du refus est ramené à la même horloge."""
+    p = f"{alias}." if alias else ""
+    return (f"({p}pipeline_budget_paused_at IS NOT NULL AND {p}pipeline_done_at IS NULL "
+            f"AND {p}created_at IS NOT NULL AND {p}created_at >= "
+            f"CAST({p}pipeline_budget_paused_at - make_interval(hours => :new_hours) AS TIMESTAMP))")
+
+
+def budget_pause_resumes_alone(scenario_id: str) -> bool:
+    """Le pipeline de ce scénario, arrêté par le plafond quotidien, reprendra-t-il seul le
+    lendemain (`budget_resume_sql`) ? Faux s'il est introuvable ou illisible : la carte dit
+    alors de le relancer, ce qui ne promet rien qu'on ne tiendrait pas."""
+    try:
+        with engine.connect() as _c:
+            return bool(_c.execute(text(f"SELECT {budget_resume_sql()} FROM user_scenarios WHERE id = :sid"),
+                                   {"sid": scenario_id, "new_hours": relaunch_new_scenario_hours()}).scalar())
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"reprise seule après le plafond ? {scenario_id}: {_e}")
+        return False
+
+
 def _mark_orphan_stopped(scenario_id: str, lang: str | None = None) -> None:
     """Un pipeline ou une recherche que le redémarrage a tués et qu'on ne relance pas : en
     base, failed (la recherche error), `pipeline_step` à INTERRUPTED_STEP, donc hors de
@@ -762,9 +792,11 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None) -> list[
     appels sont de nouveau permis (ni plafond, ni interrupteur, ni pause en cours), il est
     relancé par le lanceur de l'application, qui respecte le verrou d'un pipeline par
     scénario ; la marque est effacée AVANT, si bien qu'il ne l'est qu'une fois (un nouveau
-    refus le remarquera pour le lendemain, tant que le scénario reste neuf). Le pipeline d'un
-    scénario EXISTANT arrêté par le plafond n'est jamais relancé ici : sa carte dit qu'il
-    attend le budget, et on le relance depuis le scénario.
+    refus le remarquera pour le lendemain, si le scénario est encore neuf à ce refus-là).
+    « Neuf » se lit à l'instant du refus (`budget_resume_sql`), comme la fin du pipeline l'a
+    dit à sa carte : un scénario neuf au refus et passé 48 heures à minuit est relancé, ce
+    que sa carte avait promis. Le pipeline d'un scénario EXISTANT au refus n'est jamais
+    relancé ici : sa carte dit qu'il attend le budget, et on le relance depuis le scénario.
 
     Appelée à chaque cycle du worker de fond. Tant que les appels sont refusés, elle ne lit
     même pas la base. Renvoie les scénarios relancés."""
@@ -781,7 +813,7 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None) -> list[
               AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
               AND COALESCE(populate_status, '') <> 'running'
               AND COALESCE(is_system, FALSE) = FALSE
-              AND {new_scenario_sql()}{_only_sql}
+              AND {budget_resume_sql()}{_only_sql}
             ORDER BY pipeline_budget_paused_at
         """), _params).mappings().fetchall()
     started: list[str] = []

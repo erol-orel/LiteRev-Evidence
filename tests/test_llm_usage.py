@@ -54,7 +54,7 @@ def _clean_env(monkeypatch):
         llm_usage._spend_cache.update(day=None, tokens=0, checked_at=0.0)
     with llm_usage._cost_lock:
         llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
-        llm_usage._ceiling_refusals.update(last=0.0, day=None)
+        llm_usage._ceiling_refusals.update(day=None)
     # Repairs are learned per process and would otherwise leak from one test into the
     # next, which is exactly the kind of order dependence that makes a suite lie.
     with llm_usage._REPAIRS_LOCK:

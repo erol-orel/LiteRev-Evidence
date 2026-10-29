@@ -349,12 +349,16 @@ class LLMCallBlocked(RuntimeError):
 class LLMCostCeilingReached(LLMCallBlocked):
     """Refused by the daily cost ceiling. An `LLMCallBlocked` like the others, so everything
     that reads those (the watches of the batch jobs, `is_transient_llm_error`, the pause of
-    the application) keeps working, with one fact more: `resumes_at`, the epoch second of
-    the next midnight of the budget's day, when calls are allowed again."""
+    the application) keeps working, with facts more: `resumes_at`, the epoch second of the
+    midnight that ends the budget's day whose spend was measured, when calls are allowed
+    again, and the figures of the refusal (`spent`, `ceiling`)."""
 
-    def __init__(self, message: str, resumes_at: float | None = None):
+    def __init__(self, message: str, resumes_at: float | None = None,
+                 spent: float | None = None, ceiling: float | None = None):
         super().__init__(message)
         self.resumes_at = resumes_at
+        self.spent = spent
+        self.ceiling = ceiling
 
 
 class LLMTruncated(RuntimeError):
@@ -456,7 +460,11 @@ class ProviderWatch:
     The job stops (`stopped()` true, `reason` says why) at the first refused call, since every
     next one would be refused the same way, after `limit` transient failures in a row, or while
     `cooldown()` is true (the circuit breaker, which lives with the application). A probe that
-    returns a string gives the reason; a bare True reads as the quota breaker."""
+    returns a string gives the reason; a bare True reads as the quota breaker.
+
+    A watch belongs to the work of the thread that creates it (`CeilingScope`): stopped by the
+    daily cost ceiling, or by the pause the application sets after it, it tells that scope,
+    whichever worker thread saw it first."""
 
     def __init__(self, limit: int = TRANSIENT_STREAK_LIMIT, cooldown=None):
         self.limit = max(1, int(limit))
@@ -465,6 +473,12 @@ class ProviderWatch:
         self._streak = 0
         self._cooldown = cooldown
         self._lock = threading.Lock()
+        self._scope = current_ceiling_scope()
+
+    def _tell_scope(self) -> None:
+        """Called with the lock held, after `reason` was set."""
+        if self._scope is not None and is_cost_ceiling_reason(self.reason):
+            self._scope.note(self.reason)
 
     def preflight(self, purpose: str = "") -> bool:
         """True (and `reason` set) when no call can be made right now: the master switch is
@@ -475,6 +489,7 @@ class ProviderWatch:
         except LLMCallBlocked as exc:
             with self._lock:
                 self.reason = f"calls refused: {str(exc)[:200]}"
+                self._tell_scope()
         return self.stopped()
 
     def success(self) -> None:
@@ -487,6 +502,7 @@ class ProviderWatch:
             self._streak += 1
             if self.reason is None and isinstance(exc, LLMCallBlocked):
                 self.reason = f"calls refused: {str(exc)[:200]}"
+                self._tell_scope()
             elif self.reason is None and is_configuration_llm_error(exc):
                 # The key, its rights or the model name: the next call is refused the same
                 # way, so the job stops here rather than after `limit` identical refusals.
@@ -501,6 +517,7 @@ class ProviderWatch:
                     paused = self._cooldown()
                     if paused:
                         self.reason = paused if isinstance(paused, str) else "the quota circuit breaker is open"
+                        self._tell_scope()
                 except Exception:                      # a broken probe must not stop a job
                     pass
             return self.reason is not None
@@ -762,9 +779,9 @@ def cost_ceiling_message(spent: float, ceiling: float) -> str:
 _cost_lock = threading.Lock()
 _cost_cache = {"day": None, "usd": 0.0, "checked_at": 0.0, "unrecorded": 0.0}
 
-#: The last time the ceiling refused a call in this process (epoch seconds, 0 for never).
-#: A pipeline compares it with its own start to know whether its paid steps were refused.
-_ceiling_refusals = {"last": 0.0, "day": None}
+#: The budget day of the last refusal by the ceiling, so the log says it once a day. Which
+#: WORK a refusal stopped is not a fact of the process: see `CeilingScope`.
+_ceiling_refusals = {"day": None}
 
 
 def _add_cost(usd: float, recorded: bool) -> None:
@@ -812,24 +829,92 @@ def spend_today_usd(force: bool = False) -> float:
         return float(usd + _cost_cache["unrecorded"])
 
 
-def _note_ceiling_refusal(spent: float, ceiling: float) -> None:
-    """Remember when the ceiling last refused a call, and say it once a day in the log."""
+def _note_ceiling_refusal(refusal: "LLMCostCeilingReached") -> None:
+    """Say once a day in the log that the ceiling refuses calls, with its figures."""
     day = budget_day().isoformat()
     with _cost_lock:
-        _ceiling_refusals["last"] = time.time()
         first = _ceiling_refusals["day"] != day
         _ceiling_refusals["day"] = day
     if first:
-        logger.warning(f"{cost_ceiling_message(spent, ceiling)}: every OpenAI call is refused until "
-                       "then (LLM_DAILY_COST_BUDGET_USD).")
+        logger.warning(f"{refusal}: every OpenAI call is refused until then (LLM_DAILY_COST_BUDGET_USD).")
 
 
-def cost_ceiling_refused_since(started_at: float) -> float | None:
-    """The epoch second of the last refusal by the ceiling if it happened at or after
-    `started_at`, else None."""
-    with _cost_lock:
-        last = float(_ceiling_refusals["last"] or 0.0)
-    return last if last and last >= started_at else None
+# ── Whose work the ceiling stopped ───────────────────────────────────────────
+# The ceiling is common to the process: once it is reached, every call is refused, whoever
+# makes it. A pipeline must still know whether ITS paid steps were refused, and not merely
+# whether something was refused while it ran: the background worker, the assistant or another
+# scenario's pipeline can be refused a second after this run's last paid call went through,
+# and that run has finished, not stopped. A scope is that unit of work. It is opened in the
+# thread that runs it (`ceiling_scope`), and it hears a refusal by the ceiling:
+#   - of a call checked in that thread (`check_allowed`);
+#   - of a call made by a metered client created in that thread, from whichever thread the
+#     call is made: the batch passes create their client, then hand it to a pool of workers;
+#   - of a `ProviderWatch` created in that thread, stopped by the ceiling, or by the pause the
+#     application sets after a refusal by the ceiling (its reason carries COST_CEILING_MARKER).
+# Nothing else: a refusal of someone else's call is not this work's.
+
+class CeilingScope:
+    """The refusals by the daily cost ceiling of one unit of work. `refused_at` is the epoch
+    second of the first one, `reason` its words; both None while none happened."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.refused_at: float | None = None
+        self.reason: str | None = None
+
+    def note(self, reason: object) -> None:
+        with self._lock:
+            if self.refused_at is None:
+                self.refused_at = time.time()
+                self.reason = str(reason)[:300]
+
+
+_scope_local = threading.local()
+
+
+def current_ceiling_scope() -> CeilingScope | None:
+    """The scope open in this thread, or None."""
+    return getattr(_scope_local, "scope", None)
+
+
+def enter_ceiling_scope() -> tuple[CeilingScope, CeilingScope | None]:
+    """Open a scope in this thread. Returns (the scope, the one it hides), the second to
+    hand back to `leave_ceiling_scope`."""
+    previous = current_ceiling_scope()
+    scope = CeilingScope()
+    _scope_local.scope = scope
+    return scope, previous
+
+
+def leave_ceiling_scope(previous: CeilingScope | None) -> None:
+    _scope_local.scope = previous
+
+
+class ceiling_scope:                                     # noqa: N801 - used as a context manager
+    """`with ceiling_scope() as scope:` the same as enter / leave."""
+
+    def __enter__(self) -> CeilingScope:
+        self._scope, self._previous = enter_ceiling_scope()
+        return self._scope
+
+    def __exit__(self, *exc) -> None:
+        leave_ceiling_scope(self._previous)
+
+
+def _note_scopes(reason: object, *scopes: CeilingScope | None) -> None:
+    """Tell each distinct scope given that the ceiling refused its work."""
+    seen: set[int] = set()
+    for scope in scopes:
+        if scope is not None and id(scope) not in seen:
+            seen.add(id(scope))
+            scope.note(reason)
+
+
+def is_cost_ceiling_reason(reason: object) -> bool:
+    """True for the ceiling's refusal, or a reason that reports it (a paused job, the pause of
+    the application after it)."""
+    return isinstance(reason, LLMCostCeilingReached) or (
+        isinstance(reason, str) and COST_CEILING_MARKER in reason)
 
 
 # ── recording ────────────────────────────────────────────────────────────────
@@ -937,24 +1022,33 @@ def _refusal(purpose: str = "") -> LLMCallBlocked | None:
                 "for the UTC day to roll over.")
     ceiling = daily_cost_budget_usd()
     if ceiling > 0:
+        # The reset is read BEFORE the spend. The other way round, a midnight passing between
+        # the two readings gave a refusal with the spend of the day that ended and the reset
+        # of the day that had just begun, 24 hours away: the pause of the application then
+        # held every background call, and the next-day relaunch, for a whole day with nothing
+        # spent. In this order a midnight between the two makes the spend that of the new
+        # day, which refuses nothing.
+        resets = budget_resets_at()
         spent_usd = spend_today_usd()
         if spent_usd >= ceiling:
             # The message is the owner's sentence, word for word: the jobs report it, and
             # the interface recognises it (COST_CEILING_MARKER).
             return LLMCostCeilingReached(cost_ceiling_message(spent_usd, ceiling),
-                                         resumes_at=budget_resets_at().timestamp())
+                                         resumes_at=resets.timestamp(), spent=spent_usd, ceiling=ceiling)
     return None
 
 
 def check_allowed(purpose: str = "") -> None:
     """Raise `LLMCallBlocked` if the master switch is off, the day's token budget is spent,
     or the day's cost ceiling is reached (`LLMCostCeilingReached`). Every metered call asks
-    first (chat, embeddings, streams, the assistant), before any request is sent."""
+    first (chat, embeddings, streams, the assistant), before any request is sent. A refusal
+    by the ceiling is told to the scope open in this thread (`CeilingScope`)."""
     refusal = _refusal(purpose)
     if refusal is None:
         return
     if isinstance(refusal, LLMCostCeilingReached):
-        _note_ceiling_refusal(spend_today_usd(), daily_cost_budget_usd())
+        _note_ceiling_refusal(refusal)
+        _note_scopes(refusal, current_ceiling_scope())
     raise refusal
 
 
@@ -1017,26 +1111,81 @@ def _record_quietly(purpose: str, model: str, usage) -> None:
         logger.debug(f"llm_usage stream metering failed ({purpose}): {e}")
 
 
+#: Characters per token for the ESTIMATE of a stream that ended without its usage. A token
+#: of English prose is about four characters, of French a little less: three overestimates
+#: both, and an estimate that feeds a spending ceiling errs on the dear side.
+_CHARS_PER_TOKEN_ESTIMATE = 3
+
+
+def _delta_chars(chunk) -> int:
+    """Characters of answer text a streamed chunk carries (its `delta.content`)."""
+    try:
+        n = 0
+        for choice in getattr(chunk, "choices", None) or []:
+            content = getattr(getattr(choice, "delta", None), "content", None)
+            if isinstance(content, str):
+                n += len(content)
+        return n
+    except Exception:                                    # noqa: BLE001 - accounting never breaks a call
+        return 0
+
+
+def estimated_stream_cost_usd(model: str, request: dict | None, completion_chars: int) -> float:
+    """What a stream that ended without its usage cost, at the dear end: the whole request
+    (its messages and tools, as JSON, keys included) at the input price, and the answer text
+    seen before the end at the output price. Reasoning tokens a model spent and never showed
+    cannot be seen, so they are not in it."""
+    request = request or {}
+    sent = json.dumps({k: request.get(k) for k in ("messages", "tools") if request.get(k) is not None},
+                      ensure_ascii=False, default=str)
+    prompt = math.ceil(len(sent) / _CHARS_PER_TOKEN_ESTIMATE)
+    completion = math.ceil(max(0, int(completion_chars or 0)) / _CHARS_PER_TOKEN_ESTIMATE)
+    return cost_usd(model or "unknown", prompt, completion)
+
+
+def _end_of_stream(purpose: str, model: str, usage, request: dict | None, completion_chars: int) -> None:
+    """A stream has ended, however it ended. Its row is what was seen, nothing invented: the
+    usage when its last chunk brought it. Without it (the client went away mid-answer, the
+    connection dropped), OpenAI still bills the prompt it read and the tokens it wrote, and a
+    row at zero let that spend pass under the daily ceiling: the assistant sends a context of
+    10 to 30 thousand tokens, and every answer a closed tab cut was free for the ceiling. The
+    ceiling now counts an estimate of it, in this process (`_add_cost`, the share no row
+    holds), while the row keeps saying what was seen."""
+    _record_quietly(purpose, model, usage)
+    if usage is not None:
+        return
+    try:
+        usd = estimated_stream_cost_usd(model, request, completion_chars)
+        _add_cost(usd, recorded=False)
+        logger.info(f"llm_usage: stream {purpose} ({model}) ended without its usage; "
+                    f"${usd:.4f} estimated for the daily ceiling")
+    except Exception as e:                               # noqa: BLE001 - accounting never breaks a call
+        logger.debug(f"llm_usage stream estimate failed ({purpose}): {e}")
+
+
 class _MeteredStream:
     """A stream passed through chunk by chunk. The usage sits in the chunk that carries
     it (the last one when the API was asked for it); it is recorded when the iteration
     ends, however it ends: a client that goes away after the first token still leaves a
-    row, at what was seen, and nothing invented. The SDK stream's other surface stays
-    reachable through attribute access."""
+    row, at what was seen, and nothing invented, and the ceiling counts an estimate of what
+    it cost (`_end_of_stream`). The SDK stream's other surface stays reachable through
+    attribute access."""
 
-    def __init__(self, inner, purpose: str, model: str):
-        self._inner, self._purpose, self._model = inner, purpose, model
+    def __init__(self, inner, purpose: str, model: str, request: dict | None = None):
+        self._inner, self._purpose, self._model, self._request = inner, purpose, model, request
 
     def __iter__(self):
         usage = None
+        chars = 0
         try:
             for chunk in self._inner:
                 seen = getattr(chunk, "usage", None)
                 if seen is not None:
                     usage = seen
+                chars += _delta_chars(chunk)
                 yield chunk
         finally:
-            _record_quietly(self._purpose, self._model, usage)
+            _end_of_stream(self._purpose, self._model, usage, self._request, chars)
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -1047,19 +1196,21 @@ class _MeteredStream:
 class _MeteredAsyncStream:
     """Async twin of `_MeteredStream`."""
 
-    def __init__(self, inner, purpose: str, model: str):
-        self._inner, self._purpose, self._model = inner, purpose, model
+    def __init__(self, inner, purpose: str, model: str, request: dict | None = None):
+        self._inner, self._purpose, self._model, self._request = inner, purpose, model, request
 
     async def __aiter__(self):
         usage = None
+        chars = 0
         try:
             async for chunk in self._inner:
                 seen = getattr(chunk, "usage", None)
                 if seen is not None:
                     usage = seen
+                chars += _delta_chars(chunk)
                 yield chunk
         finally:
-            _record_quietly(self._purpose, self._model, usage)
+            _end_of_stream(self._purpose, self._model, usage, self._request, chars)
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -1067,9 +1218,23 @@ class _MeteredAsyncStream:
         return getattr(self._inner, name)
 
 
-def _wrap(create, purpose: str, kind: str):
-    def metered(*args, **kwargs):
+def _check_for(purpose: str, scope: CeilingScope | None) -> None:
+    """`check_allowed`, and a refusal by the ceiling told to the scope of the work that created
+    the client as well as to the scope of this thread (`CeilingScope`)."""
+    try:
         check_allowed(purpose)
+    except LLMCostCeilingReached as exc:
+        _note_scopes(exc, scope)
+        raise
+
+
+def _wrap(create, purpose: str, kind: str):
+    # The work this client was created for: a pass creates its client, then hands it to a pool
+    # of workers whose threads have no scope of their own.
+    scope = current_ceiling_scope()
+
+    def metered(*args, **kwargs):
+        _check_for(purpose, scope)
         kwargs = _ask_for_stream_usage(kwargs)
         resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
                 else create(*args, **kwargs))
@@ -1078,7 +1243,7 @@ def _wrap(create, purpose: str, kind: str):
             if kwargs.get("stream"):
                 # A stream is an iterator, not a response object: its usage comes with its
                 # last chunk, so the wrapper handed back records it when the stream ends.
-                return _MeteredStream(resp, f"{purpose}:{kind}", model)
+                return _MeteredStream(resp, f"{purpose}:{kind}", model, kwargs)
             record(f"{purpose}:{kind}", model, getattr(resp, "usage", None))
             # A truncated answer, named at the moment it happens. Every call site here is
             # wrapped in `except Exception`, so a completion cut off at the ceiling used to
@@ -1146,16 +1311,18 @@ async def _acreate_with_repair(create, a: tuple, kw: dict):
 def instrument_async(client, purpose: str):
     """Async twin of `instrument`: the same two surfaces, awaited, and a streamed call
     handed back as a metered async iterator (see `_MeteredAsyncStream`)."""
+    scope = current_ceiling_scope()
+
     def _wrap_async(create, kind: str):
         async def metered(*a, **kw):
-            check_allowed(purpose)
+            _check_for(purpose, scope)
             kw = _ask_for_stream_usage(kw)
             resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"
                     else await create(*a, **kw))
             try:
                 model = kw.get("model") or getattr(resp, "model", "") or "unknown"
                 if kw.get("stream"):
-                    return _MeteredAsyncStream(resp, f"{purpose}:{kind}", model)
+                    return _MeteredAsyncStream(resp, f"{purpose}:{kind}", model, kw)
                 record(f"{purpose}:{kind}", model, getattr(resp, "usage", None))
             except Exception as e:
                 logger.debug(f"llm_usage async metering failed ({purpose}/{kind}): {e}")

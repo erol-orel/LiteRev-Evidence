@@ -37,7 +37,7 @@ def _clean(monkeypatch):
             llm_usage._spend_cache.update(day=None, tokens=0, checked_at=0.0)
         with llm_usage._cost_lock:
             llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
-            llm_usage._ceiling_refusals.update(last=0.0, day=None)
+            llm_usage._ceiling_refusals.update(day=None)
         with llm_usage._warned_lock:
             llm_usage._warned.clear()
     _reset()
@@ -149,13 +149,15 @@ def test_the_ceiling_refuses_with_the_owners_words_and_says_when_calls_resume(mo
     llm_usage.check_allowed("pico")                           # still under
     monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.0)
     before = time.time()
-    with pytest.raises(llm_usage.LLMCostCeilingReached) as e:
+    with llm_usage.ceiling_scope() as scope, pytest.raises(llm_usage.LLMCostCeilingReached) as e:
         llm_usage.check_allowed("pico")
     assert str(e.value) == TEN
     assert isinstance(e.value, llm_usage.LLMCallBlocked), "everything that reads a refusal still does"
     assert e.value.resumes_at == llm_usage.budget_resets_at().timestamp()
     assert e.value.resumes_at > before
-    assert llm_usage.cost_ceiling_refused_since(before) is not None
+    assert (e.value.spent, e.value.ceiling) == (10.0, 10.0)
+    assert scope.refused_at is not None and scope.refused_at >= before, "the work of this thread hears it"
+    assert llm_usage.current_ceiling_scope() is None, "and the scope closes with it"
     assert llm_usage.calls_allowed() is False
     # 0 lifts the ceiling, whatever the day cost.
     monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "0")
@@ -164,12 +166,165 @@ def test_the_ceiling_refuses_with_the_owners_words_and_says_when_calls_resume(mo
     assert llm_usage.calls_allowed() is True
 
 
+def _clock(monkeypatch, *instants):
+    """`llm_usage`'s clock reads `instants` one after the other, then stays on the last."""
+    ticks = list(instants)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return ticks.pop(0) if len(ticks) > 1 else ticks[0]
+    monkeypatch.setattr(llm_usage, "datetime", _Clock)
+
+
+def test_a_refusal_across_midnight_never_points_a_day_too_far(monkeypatch):
+    """The reset used to be read after the spend: a midnight between the two readings gave the
+    spend of the day that ended with the reset of the next one, 24 hours away, and the pause
+    that follows held every background call, and the next-day relaunch, for a whole day."""
+    with llm_usage._cost_lock:
+        llm_usage._cost_cache.update(day="2026-01-15", usd=10.4, checked_at=time.time(), unrecorded=0.0)
+    # 23:59:59.9 in Geneva, then 00:00:00.1: the new day has spent nothing, nothing is refused.
+    _clock(monkeypatch, datetime(2026, 1, 15, 22, 59, 59, 900000, tzinfo=timezone.utc),
+           datetime(2026, 1, 15, 23, 0, 0, 100000, tzinfo=timezone.utc))
+    assert llm_usage._refusal("probe") is None
+    # Both readings in the day that spent it: refused until ITS midnight.
+    with llm_usage._cost_lock:
+        llm_usage._cost_cache.update(day="2026-01-15", usd=10.4, checked_at=time.time(), unrecorded=0.0)
+    _clock(monkeypatch, datetime(2026, 1, 15, 22, 59, 59, 800000, tzinfo=timezone.utc))
+    refusal = llm_usage._refusal("probe")
+    assert isinstance(refusal, llm_usage.LLMCostCeilingReached)
+    assert refusal.resumes_at == datetime(2026, 1, 15, 23, 0, tzinfo=timezone.utc).timestamp()
+
+
+def test_the_pause_never_outlasts_the_next_midnight_and_ends_after_it(monkeypatch):
+    from api import core as C
+    midnight = time.time() + 2 * 3600 + 0.4
+    monkeypatch.setattr(llm_usage, "budget_resets_at",
+                        lambda now=None: datetime.fromtimestamp(midnight, timezone.utc))
+    try:
+        # A refusal that names a reset a day too far is held to the next midnight seen from here.
+        C._pause_after_llm_error(llm_usage.LLMCostCeilingReached(TEN, resumes_at=midnight + 86400))
+        until = C._OPENAI_QUOTA_COOLDOWN_UNTIL[0]
+        assert midnight <= until < midnight + 2, "rounded up: the pause ends at midnight, never just before"
+    finally:
+        C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+        C._OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+
+
+# ── whose work the ceiling refused ───────────────────────────────────────────
+
+def test_a_scope_hears_its_own_refusals_and_no_one_elses(monkeypatch):
+    """A pipeline must know whether ITS paid steps were refused, not merely whether the process
+    was refused something while it ran: its own thread, the workers of a client it created, and
+    a watch it created stopped by the ceiling or by the pause after it. Nothing else."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
+
+    def _refused_elsewhere():
+        try:
+            llm_usage.check_allowed("bg")
+        except llm_usage.LLMCallBlocked:
+            pass
+
+    with llm_usage.ceiling_scope() as scope:
+        t = threading.Thread(target=_refused_elsewhere)
+        t.start()
+        t.join()
+        stranger = _client(lambda **kw: None)
+    assert scope.refused_at is None, "a refusal in another thread, with no scope, is not this work's"
+    with pytest.raises(llm_usage.LLMCostCeilingReached):
+        stranger.chat.completions.create(model="gpt-5.6-luna", messages=[])
+    assert scope.refused_at is not None, "a client created in the scope reports to it from anywhere"
+
+    with llm_usage.ceiling_scope() as pooled:
+        client = _client(lambda **kw: None)
+
+        def _work(_):
+            try:
+                client.embeddings.create(model="text-embedding-3-small", input="x")
+            except llm_usage.LLMCallBlocked:
+                return "transient"
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            assert list(ex.map(_work, range(3))) == ["transient"] * 3
+    assert pooled.refused_at is not None
+
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 0.0)
+    with llm_usage.ceiling_scope() as watched:
+        other = llm_usage.ProviderWatch(cooldown=lambda: "calls refused: a refused key")
+        ceiling = llm_usage.ProviderWatch(cooldown=lambda: f"calls refused: {TEN}")
+    assert other.stopped() and watched.refused_at is None, "another pause is not the ceiling"
+    t = threading.Thread(target=ceiling.stopped)
+    t.start()
+    t.join()
+    assert watched.refused_at is not None and llm_usage.COST_CEILING_MARKER in watched.reason, \
+        "a watch stopped by the pause after the ceiling tells the work that created it"
+    assert llm_usage.current_ceiling_scope() is None
+
+
+# ── a stream cut before its usage ────────────────────────────────────────────
+
+class _Chunk:
+    def __init__(self, text=None, usage=None):
+        self.choices = [types.SimpleNamespace(delta=types.SimpleNamespace(content=text))] if text else []
+        self.usage = usage
+
+
+def test_a_stream_cut_before_its_usage_still_counts_against_the_ceiling(monkeypatch):
+    """The assistant's answer arrives as a stream, and its usage only with the last chunk. A tab
+    closed mid-answer left a row at zero: OpenAI bills the prompt it read (the RAG context, 10 to
+    30 thousand tokens) and what it wrote, and the ceiling saw none of it. The row still says
+    what was seen; the ceiling counts an estimate."""
+    context = "x" * 30_000                                   # 10 000 tokens at three characters each
+    messages = [{"role": "system", "content": context}, {"role": "user", "content": "why?"}]
+
+    def _create(**kw):
+        return iter([_Chunk("a" * 300), _Chunk("b" * 300), _Chunk(usage=_Usage(12_000, 400))])
+    cl = _client(_create)
+    chunks = iter(cl.chat.completions.create(model="gpt-5.6-luna", stream=True, messages=messages))
+    next(chunks)
+    chunks.close()                                           # the client went away after one chunk
+    spent = llm_usage.spend_today_usd()
+    expected = llm_usage.estimated_stream_cost_usd("gpt-5.6-luna", {"messages": messages}, 300)
+    assert expected >= 10_000 * 0.20 / 1_000_000, "at least the prompt it read"
+    assert spent == pytest.approx(expected)
+    # A stream that ends with its usage is charged that, and nothing estimated.
+    with llm_usage._cost_lock:
+        llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
+    for _ in cl.chat.completions.create(model="gpt-5.6-luna", stream=True, messages=messages):
+        pass
+    assert llm_usage.spend_today_usd() == pytest.approx(llm_usage.cost_usd("gpt-5.6-luna", 12_000, 400))
+
+
+def test_an_async_stream_cut_before_its_usage_counts_too():
+    async def _chunks():
+        yield _Chunk("a" * 90)
+        yield _Chunk(usage=_Usage(5_000, 30))
+
+    async def _create(**kw):
+        return _chunks()
+    a = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_create)),
+                              embeddings=types.SimpleNamespace(create=_create))
+    llm_usage.instrument_async(a, "assistant")
+    messages = [{"role": "user", "content": "y" * 3_000}]
+
+    async def _read_one():
+        stream = await a.chat.completions.create(model="gpt-5.6-luna", stream=True, messages=messages)
+        agen = stream.__aiter__()
+        await agen.__anext__()
+        await agen.aclose()                                   # the client went away
+    asyncio.run(_read_one())
+    assert llm_usage.spend_today_usd() == pytest.approx(
+        llm_usage.estimated_stream_cost_usd("gpt-5.6-luna", {"messages": messages}, 90))
+
+
 def test_a_probe_is_not_a_refusal(monkeypatch):
     """The relaunch of paused pipelines asks whether calls are allowed every thirty seconds:
     that must not count as the ceiling refusing a call of a pipeline running meanwhile."""
     monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 11.0)
-    assert llm_usage.calls_allowed() is False
-    assert llm_usage.cost_ceiling_refused_since(0) is None
+    with llm_usage.ceiling_scope() as scope:
+        assert llm_usage.calls_allowed() is False
+    assert scope.refused_at is None
 
 
 def test_the_token_budget_still_works_beside_the_ceiling(monkeypatch):
@@ -305,12 +460,15 @@ def test_get_llm_usage_serves_the_cost_figures(usage_table):
 
 # ── after a refusal: the application pauses until midnight, and says why ─────
 
-def test_a_ceiling_refusal_pauses_the_background_calls_until_midnight_not_a_minute():
+def test_a_ceiling_refusal_pauses_the_background_calls_until_midnight_not_a_minute(monkeypatch):
     """With a one-minute pause the background worker asked again every minute for hours: every
     call refused before it was sent, so nothing spent, but a warning a minute. It now stops once,
     with the reason, and resumes by itself at midnight."""
     from api import core as C
     resumes = time.time() + 3 * 3600
+    # Midnight three hours from now, whatever the clock of the machine running this says.
+    monkeypatch.setattr(llm_usage, "budget_resets_at",
+                        lambda now=None: datetime.fromtimestamp(resumes, timezone.utc))
     C._pause_after_llm_error(llm_usage.LLMCostCeilingReached(TEN, resumes_at=resumes))
     assert C._openai_in_cooldown()
     assert abs(C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] - resumes) < 5

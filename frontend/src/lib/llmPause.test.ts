@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { costCeilingOf, pauseReasonText } from "./llmPause";
+import { ceilingSentence, costCeilingOf, pauseReasonText } from "./llmPause";
 import { en } from "../i18n/locales/en";
 import { fr } from "../i18n/locales/fr";
 
@@ -7,8 +7,14 @@ import { fr } from "../i18n/locales/fr";
 const REFUSED =
   "calls refused: daily OpenAI budget reached ($10.02 of $10.00 today); calls resume at midnight Geneva time";
 
+/** The locale's string at a dotted key, or the key itself, as the app's translator does. */
 function translator(locale: typeof en) {
-  return (key: string) => (key === "common.dailyCostCeiling" ? locale.common.dailyCostCeiling : key);
+  return (key: string) => {
+    const hit = key.split(".").reduce<unknown>(
+      (node, part) => (node && typeof node === "object" ? (node as Record<string, unknown>)[part] : undefined),
+      locale);
+    return typeof hit === "string" ? hit : key;
+  };
 }
 
 describe("the daily cost ceiling's reason", () => {
@@ -35,5 +41,30 @@ describe("the daily cost ceiling's reason", () => {
     const other = "calls refused by the provider (configuration): 401";
     expect(pauseReasonText(other, translator(fr))).toBe(other);
     expect(pauseReasonText(undefined, translator(fr))).toBe("");
+  });
+
+  it("has a sentence of its own where a stopped run blamed the provider", () => {
+    for (const key of ["scenarioDetail.extraction.pausedCeiling",
+                       "scenarioDetail.knowledgeGraph.annotation.lastPausedCeiling"]) {
+      const inEnglish = ceilingSentence(REFUSED, translator(en), key);
+      const inFrench = ceilingSentence(REFUSED, translator(fr), key);
+      for (const text of [inEnglish, inFrench]) {
+        expect(text).not.toBeNull();
+        expect(text).toContain("10.02");
+        expect(text).toContain("10.00");
+        expect(text).not.toContain("{");
+        expect(text).not.toContain(key);
+      }
+      // The cause is the budget, and it says when to start again; never the provider.
+      expect(inEnglish).toContain("budget");
+      expect(inEnglish).toContain("midnight");
+      expect(inEnglish).not.toMatch(/provider|unavailable/i);
+      expect(inFrench).toContain("budget");
+      expect(inFrench).toContain("minuit");
+      expect(inFrench).not.toMatch(/fournisseur|indisponible|ne répondait pas/i);
+      // Any other reason keeps the caller's own sentence.
+      expect(ceilingSentence("calls refused by the provider (configuration): 401", translator(en), key)).toBeNull();
+      expect(ceilingSentence(null, translator(en), key)).toBeNull();
+    }
   });
 });

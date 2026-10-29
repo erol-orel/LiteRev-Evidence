@@ -1591,7 +1591,10 @@ function ScenariosView({
             {folderError && <p className="text-[11px] text-rose-300">{folderError}</p>}
           </div>
         )}
-        {isUser && pipelineStatuses[scenario.id] && pipelineStatuses[scenario.id].overall_status !== 'done' && (
+        {/* Un pipeline interrompu par un redémarrage et non relancé n'est ni en cours ni en
+            erreur : il a sa propre note, plus bas, sans roue qui tourne. */}
+        {isUser && pipelineStatuses[scenario.id] && pipelineStatuses[scenario.id].overall_status !== 'done'
+          && !pipelineStatuses[scenario.id].interrupted && (
           <div className="mt-2 flex items-center gap-2 pl-12">
             <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
             <span className="text-xs text-brand-300">
@@ -1627,8 +1630,13 @@ function ScenariosView({
         })()}
 
         {/* Coupé par un redémarrage du serveur et non relancé (scénario existant : seuls les
-            scénarios neufs le sont) : la carte le dit, et « Tout recalculer » le relance. */}
-        {isUser && !pipelineStatuses[scenario.id] && (scenario as any).pipeline_interrupted && (
+            scénarios neufs le sont) : la carte le dit, et « Tout recalculer » le relance. Lu
+            dans le statut suivi pendant cette session (une page restée ouverte pendant le
+            déploiement suivait ce pipeline, et le serveur lui répond `interrupted`), sinon
+            dans la liste. */}
+        {isUser && (pipelineStatuses[scenario.id]
+          ? pipelineStatuses[scenario.id].interrupted === true
+          : (scenario as any).pipeline_interrupted) && (
           <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineInterrupted")}</div>
         )}
 

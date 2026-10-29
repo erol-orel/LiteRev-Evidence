@@ -207,8 +207,10 @@ erDiagram
   `llm_usage.check_allowed` first; once the calls recorded since midnight in Geneva
   cost `LLM_DAILY_COST_BUDGET_USD` (10) at the prices of `llm_usage.prices()`, every
   call is refused until the next midnight there. The background worker pauses until
-  then and resumes by itself; a new scenario's pipeline whose paid steps were refused
-  is marked `pipeline_budget_paused_at` and relaunched once the next day.
+  then and resumes by itself; a pipeline whose own paid steps were refused (its
+  `llm_usage.CeilingScope`, or a step that reports the ceiling) is marked
+  `pipeline_budget_paused_at`, and relaunched once the next day if the scenario was new
+  at that refusal (`schema_boot.budget_resume_sql`).
 - **Every extraction reads all the relevant articles.** Above the threshold or included
   by a reviewer, never the excluded, never a sample. Since a corpus of thousands of
   abstracts does not fit in one prompt, the rule is kept by map then reduce: the

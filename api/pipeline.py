@@ -3688,17 +3688,35 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                            f"non écrite: {_e}")
 
 
-def _budget_refusal_during(started_at: float) -> float | None:
-    """L'instant (secondes) où le plafond quotidien de dépense OpenAI a refusé un appel
-    pendant ce passage, ou None. Le plafond est commun au processus : une fois atteint, il
-    refuse chaque appel jusqu'à minuit à Genève, donc un refus après le départ du passage
-    veut dire que ses étapes payantes suivantes l'ont été aussi (elles s'arrêtent en le
-    disant : `paused`, `stopped`, `reason`)."""
+def _budget_refusal_of_this_run(scope, job: dict | None) -> float | None:
+    """L'instant (secondes) où le plafond quotidien de dépense OpenAI a refusé du travail de
+    CE passage, ou None.
+
+    Décidé par passage, jamais par processus. Le plafond est commun au processus, et un
+    refus du worker de fond, de l'assistant ou du pipeline d'un autre scénario, une seconde
+    après le dernier appel payant de ce passage (souvent celui qui a fait franchir les dix
+    dollars), marquait ce passage « en attente du budget » : sa carte le disait en pause,
+    et un scénario neuf restait neuf, relancé le lendemain (brief, actions et variables
+    repayés) et à chaque redémarrage pendant 48 heures. Deux témoins, tous deux de ce
+    passage :
+      - sa portée (`llm_usage.CeilingScope`, ouverte au départ du passage dans son fil) :
+        un appel vérifié dans ce fil, un client créé dans ce fil (les lots le passent à
+        leurs ouvriers), ou un `ProviderWatch` créé dans ce fil, arrêtés par le plafond ou
+        par la pause qu'il pose ;
+      - ses étapes : une étape dont un champ (`error`, `reason`, `paused`, `stopped`) porte
+        la raison du plafond, pour le travail qu'elle attend dans un autre fil, avec son
+        propre client (l'extraction structurée)."""
+    import time as _t
     try:
         import llm_usage as _lu
-        return _lu.cost_ceiling_refused_since(started_at)
+        if scope is not None and scope.refused_at:
+            return float(scope.refused_at)
+        for _st in ((job or {}).get("steps") or {}).values():
+            if isinstance(_st, dict) and any(_lu.is_cost_ceiling_reason(v) for v in _st.values()):
+                return _t.time()
     except Exception:                                         # noqa: BLE001 - jamais bloquant
         return None
+    return None
 
 
 def _end_pipeline_job(job: dict, status: str, **fields) -> None:
@@ -3760,9 +3778,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     # `tests/test_no_undefined_names.py` passe désormais tout le paquet au crible.
     from .relevance import _run_cross_encoder_rerank, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
     import time as _time
-    # Le départ du passage : un refus du plafond quotidien de dépense après cet instant veut
-    # dire que des étapes payantes de CE passage ont été refusées (cf. _budget_refusal_during).
-    _run_t0 = _time.time()
+    import llm_usage as _llm_usage
 
     # L'étape 4 s'appelait « rerank » et n'était qu'un cosinus sur les embeddings
     # stockés : elle n'écrivait JAMAIS rerank_score. L'utilisateur voyait donc une étape
@@ -3817,6 +3833,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         "steps": {k: {"status": "pending"} for k in STEP_ORDER},
     }
 
+    # La portée de CE passage, dans son fil : un refus du plafond quotidien de dépense
+    # qu'elle entend est un refus de ses étapes payantes, et de rien d'autre (cf.
+    # _budget_refusal_of_this_run). Refermée en sortant, quelle que soit la sortie.
+    _ceiling_scope, _ceiling_scope_before = _llm_usage.enter_ceiling_scope()
     try:
         # ── Étape 1 : Ingestion multi-sources ────────────────────────────────────
         update_step("ingest", "running")
@@ -4268,13 +4288,16 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                     pct=round(_dn / _tot * 100, 1) if _tot else 0)
                         if _time.time() - _ex_t0 > _ex_budget:
                             break
+                    # `paused` : la raison qui a arrêté l'extraction avant la fin (son job tourne
+                    # dans son propre fil, avec son propre client), lue par la fin du passage.
                     update_step("extraction",
                                 "running" if _ex.get("running") else "done",
                                 relevant=_ex.get("n_relevant", 0),
                                 extracted=_ex.get("n_extracted", 0),
                                 pending=_ex.get("n_pending", 0),
                                 observations=_ex.get("n_observations", 0),
-                                still_running=bool(_ex.get("running")))
+                                still_running=bool(_ex.get("running")),
+                                paused=(_ex.get("job") or {}).get("paused"))
         except Exception as e:
             update_step("extraction", "error", error=str(e))
 
@@ -4432,10 +4455,11 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 """), {"sid": scenario_id}).scalar() or 0)
         except Exception as _e:
             logger.warning(f"Pipeline {scenario_id}: compte final non lu: {_e}")
-        # Le plafond quotidien de dépense a-t-il refusé des étapes payantes de ce passage ?
+        # Le plafond quotidien de dépense a-t-il refusé des étapes payantes de CE passage ?
         # Alors il n'est pas allé au bout : il attend le budget du lendemain, et le scénario
         # reste neuf (cf. _persist_pipeline_end, schema_boot.relaunch_budget_paused_pipelines).
-        _budget_refused = _budget_refusal_during(_run_t0)
+        _budget_refused = _budget_refusal_of_this_run(_ceiling_scope,
+                                                      _user_scenario_pipeline_jobs.get(scenario_id))
         # Persister pipeline_status = done et mettre à jour article_count (source de vérité = DB)
         _persist_pipeline_end(scenario_id, "done", step="done", progress=100, article_count=_final_count,
                               budget_paused_at=_budget_refused)
@@ -4460,10 +4484,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                          "pertinence : réglez-le, puis relancez.")
         _budget_fields: dict[str, Any] = {}
         if _budget_refused:
-            # « auto » : un scénario neuf repart seul le lendemain ; « manual » : un scénario
-            # existant attend qu'on le relance. La carte du scénario le dit dans sa langue.
-            from .schema_boot import scenario_is_new  # lazy: keeps the import list short
-            _resume = "auto" if scenario_is_new(scenario_id) else "manual"
+            # « auto » : un scénario NEUF À L'INSTANT DU REFUS repart seul le lendemain ;
+            # « manual » : un scénario existant attend qu'on le relance. La carte du scénario
+            # le dit dans sa langue. Lu dans la base, sur la marque qui vient d'y être
+            # écrite, par la même règle que la relance (schema_boot.budget_resume_sql) :
+            # la nouveauté se décide une fois, au refus, et ce que la carte promet ici est
+            # ce que la relance fera.
+            from .schema_boot import budget_pause_resumes_alone  # lazy: keeps the import list short
+            _resume = "auto" if budget_pause_resumes_alone(scenario_id) else "manual"
             _budget_fields = {"waiting_budget": _resume}
             _message += (" Des étapes payantes ont été refusées par le plafond quotidien de dépense "
                          "OpenAI : " + ("le pipeline reprendra de lui-même après minuit, heure de Genève."
@@ -4498,6 +4526,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _persist_pipeline_end(scenario_id, "failed")
         _end_pipeline_job(_user_scenario_pipeline_jobs.setdefault(scenario_id, {}), "error",
                           error=redact_keys(e)[:500])
+    finally:
+        _llm_usage.leave_ceiling_scope(_ceiling_scope_before)
 
 
 # ─── PIPELINE COMPLET AVEC BRIEF LLM ─────────────────────────────────────────

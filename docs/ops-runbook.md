@@ -90,13 +90,18 @@ In platform.openai.com:
   five times the weekly average. The day is the Geneva day (midnight Europe/Zurich,
   `LLM_BUDGET_TIMEZONE`); the cost is the `llm_usage` rows of that day priced by model
   (`llm_usage.DEFAULT_PRICES_USD_PER_MTOK`, overridable with `LLM_PRICES_JSON`; an unpriced
-  model is charged the dearest chat price, with one warning). Once reached, every call is
+  model is charged the dearest chat price, with one warning). A stream cut before its last
+  chunk (a tab closed mid-answer) brings no usage: its row says what was seen, and the
+  ceiling counts an estimate of it, in the API process (the request at the input price, the
+  text seen at the output price, three characters a token). Once reached, every call is
   refused before it is sent with "daily OpenAI budget reached ($X.XX of $10.00 today); calls
   resume at midnight Geneva time", which the paused jobs report and the interface says in
-  its language. The background worker pauses until midnight and resumes by itself. A
-  pipeline whose paid steps were refused ends with `pipeline_budget_paused_at`: a NEW
-  scenario's is relaunched once the next day by the background worker, an existing
-  scenario's card says it waits for the budget and "Rebuild everything" resumes it.
+  its language. The background worker pauses until the next midnight, never later, and
+  resumes by itself. A pipeline whose OWN paid steps were refused (a refusal of another
+  caller's call while it ran does not count) ends with `pipeline_budget_paused_at`: if the
+  scenario was new at that refusal, it is relaunched once the next day by the background
+  worker; otherwise its card says it waits for the budget and "Rebuild everything" resumes
+  it.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
   Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`,
   `daily_cost_budget_usd`, `budget_resets_at`, and `estimated_usd` per row):
