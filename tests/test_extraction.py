@@ -171,10 +171,17 @@ def test_one_article_goes_through_one_call_and_comes_back_stamped():
     assert out["observations"][0]["quote_verified"] is True
 
 
+def _cut_raw() -> str:
+    """An answer cut at its ceiling before its coverage: nothing of it can be kept."""
+    full = json.dumps(_raw())
+    return full[:full.index('"coverage"') + 10]
+
+
 def test_a_truncated_or_failed_call_raises_instead_of_caching_an_empty_answer():
     seen: list = []
     with pytest.raises(Exception):
-        extraction.extract_article(_fake_client(_raw(), finish="length", seen=seen), {"id": 1}, PAPER, "abstract", False)
+        extraction.extract_article(_seq_client(["length", "length"], seen, content=_cut_raw()),
+                                   {"id": 1}, PAPER, "abstract", False)
     assert len(seen) == 2, "a cut answer gets one condensed retry, and no more"
     with pytest.raises(RuntimeError):
         extraction.extract_article(_fake_client(boom=RuntimeError("down")), {"id": 1}, PAPER, "abstract", False)
@@ -185,19 +192,24 @@ def test_a_truncated_or_failed_call_raises_instead_of_caching_an_empty_answer():
 # every attempt, given up after three. On HPAI_last the 8 articles that failed that way were
 # among the richest for the review, and no extracted article held more than 72 rows.
 
-def _seq_client(finishes, seen):
-    """A client whose successive answers end with the given finish reasons."""
+def _seq_client(finishes, seen, content=None):
+    """A client whose successive answers end with the given finish reasons. A cut answer
+    (`length`) carries `content` when given, the text up to the cut."""
     def create(**kw):
         seen.append(kw)
         finish = finishes[min(len(seen), len(finishes)) - 1]
-        msg = types.SimpleNamespace(content=json.dumps(_raw()))
+        body = content if (content is not None and finish == "length") else json.dumps(_raw())
+        msg = types.SimpleNamespace(content=body)
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason=finish)])
     return types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
 
 
 def test_a_cut_answer_is_asked_again_condensed_and_says_so():
+    """When nothing of the cut answer can be kept (cut before its coverage); one whose
+    complete rows can be kept is not asked again (tests/test_fewer_calls_per_paper.py)."""
     seen: list = []
-    out = extraction.extract_article(_seq_client(["length", "stop"], seen), {"id": 1}, PAPER, "fulltext", False)
+    out = extraction.extract_article(_seq_client(["length", "stop"], seen, content=_cut_raw()),
+                                     {"id": 1}, PAPER, "fulltext", False)
     assert len(seen) == 2
     first, second = seen[0]["messages"][0]["content"], seen[1]["messages"][0]["content"]
     assert second == first + extraction._CONDENSED_RULE
@@ -240,7 +252,7 @@ def test_the_workbook_has_the_templates_sheets_columns_and_the_review_columns_on
     # The template's columns to the letter, then what was read of each paper on the right.
     assert ref[:len(extraction.REF_COLUMNS)] == [t for t, _ in extraction.REF_COLUMNS]
     assert ref[len(extraction.REF_COLUMNS):] == ["Extracted from", "Characters read", "Text cut at the size limit (Y/N)",
-                                                 "Condensed answer (Y/N)"]
+                                                 "Condensed answer (Y/N)", "Answer cut, complete rows kept (Y/N)"]
     row = {h: c.value for h, c in zip(ref, wb["REF"][2])}
     assert row["ID"] == "AB77" and row["first author name"] == "Dressler"
     assert row["reference"] == "https://doi.org/10.2807/x" and row["Mathematical model (Y/N)"] == "Y"

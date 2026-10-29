@@ -40,11 +40,11 @@ from fastapi import Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy import text
 
-from .codebook import (annotate, asked_variable_keys, asked_variables_prompt, get_codebook,
-                       get_index, normalise, sheet_key, vocabulary_prompt)
+from .codebook import (annotate, asked_variable_keys, codebook_prompt, get_codebook,
+                       get_index, normalise, sheet_key)
 from .diseases import disease_key
-from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
-                   require_api_key)
+from .core import (_env_int, _is_openai_quota_error, _openai_pause_reason, _pause_after_llm_error, app,
+                   engine, logger, require_api_key)
 from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
 from .digest import _rows
@@ -138,8 +138,34 @@ _EXTRACTION_MAX_TOKENS = _env_int("EXTRACTION_MAX_TOKENS", 24000, 4000)
 _FALLBACK_MAX_TOKENS = 8000
 #: A 24,000-token answer takes minutes to write: the client waits for it.
 _LLM_TIMEOUT_S = 600.0
-#: When the answer is cut, ONE more call asks for a condensed answer that fits.
+#: The openai SDK retries a timeout, a lost connection, a 408, 409, 429 and every 5xx by
+#: itself, twice by default (`DEFAULT_MAX_RETRIES = 2`), out of sight of the meter: with a
+#: 600 s timeout, one call recorded in llm_usage could hide three generations of a long
+#: answer, each billed. The extraction client is built with no SDK retry
+#: (`_llm_client`): a timeout or a 5xx is counted once by the run's ProviderWatch (no
+#: attempt charged), and the article waits for the next run.
+_SDK_MAX_RETRIES = 0
+#: A 429 that is not a quota is a rate limit, refused BEFORE any generation, so asking again
+#: costs nothing: it is retried here, at most this many times, after the wait its
+#: `Retry-After` asks (bounded), so a burst does not pause a run of four workers
+#: (`TRANSIENT_STREAK_LIMIT`). A quota 429 is not retried: it pauses the run.
+_RATE_LIMIT_RETRIES = 2
+_RATE_LIMIT_WAIT_CAP_S = 30.0
+_RATE_LIMIT_WAIT_DEFAULT_S = 2.0
+#: The sleep of the rate-limit retry, a seam the tests replace.
+_sleep = time.sleep
+#: When the answer is cut and its complete part cannot be kept (`salvage_cut_answer`), ONE
+#: more call asks for a condensed answer that fits.
 _CONDENSED_MAX_OBSERVATIONS = 50
+#: Off by default (0): a text at least this long is asked the condensed form at once. The
+#: cut answers of production do not come from the longest texts (40 of 7,089 full-text
+#: extractions were condensed, their median 52k characters against 36k for all; 8 of the 40
+#: at 100k or more), so a size rule saves 1 to 8 calls for 122 to 887 rows lost on uncut
+#: papers. Keeping the complete rows of the cut answer does it in one call, for every size.
+EXTRACTION_CONDENSED_FIRST_CHARS = _env_int("EXTRACTION_CONDENSED_FIRST_CHARS", 0, 0)
+#: A cut answer is kept only when it is not a loop: over this share of its rows repeating
+#: another, the model was writing the same rows until the ceiling.
+_SALVAGE_MAX_DUPLICATE_SHARE = 0.3
 _CONDENSED_RULE = (
     "\n\nTHIS PAPER HOLDS MORE DATA THAN ONE ANSWER CAN CARRY: a first answer was cut off. "
     "Return at most " + str(_CONDENSED_MAX_OBSERVATIONS) + " observations, each quote at most "
@@ -206,7 +232,8 @@ REVIEW_COLUMNS = (("Page/section", "page_section"), ("Codebook label", "label_pa
                   ("Quote found in text", "quote_verified"), ("Extracted from", "source"))
 #: On the right of REF: what was read of each paper, and whether the answer was condensed.
 REF_READ_COLUMNS = (("Extracted from", "source"), ("Characters read", "chars_read"),
-                    ("Text cut at the size limit (Y/N)", "text_cut"), ("Condensed answer (Y/N)", "condensed"))
+                    ("Text cut at the size limit (Y/N)", "text_cut"), ("Condensed answer (Y/N)", "condensed"),
+                    ("Answer cut, complete rows kept (Y/N)", "salvaged"))
 
 
 def _ensure_extraction_columns() -> None:
@@ -586,9 +613,116 @@ _RE_CEILING = re.compile(r"max_completion_tokens|max_tokens|max(?:imum)? (?:numb
                          re.I)
 
 
+def salvage_cut_answer(content: str | None) -> dict[str, Any] | None:
+    """The complete part of an answer cut at its token ceiling, or None. PURE.
+
+    The extraction answer is one JSON object written in the order of the prompt's shape:
+    "ref", then "coverage", then "observations". When the ceiling cuts it, everything
+    before the cut was paid for and most of it is whole. This reads it member by member
+    (`json.JSONDecoder.raw_decode`), keeps "ref", "coverage" and each COMPLETE object of
+    "observations" up to the cut, drops identical repeats, and returns
+    {"ref", "coverage", "observations", "n_cut_rows_kept", "n_duplicates"}.
+
+    None, so the caller asks the condensed form instead, when "ref" or "coverage" is
+    missing or not an object, when no observation is whole, or when more than
+    _SALVAGE_MAX_DUPLICATE_SHARE of the rows repeat another (a looping answer)."""
+    if not isinstance(content, str) or not content.strip():
+        return None
+    dec = json.JSONDecoder()
+    s, n = content, len(content)
+
+    def ws(i: int) -> int:
+        while i < n and s[i] in " \t\r\n":
+            i += 1
+        return i
+
+    i = ws(0)
+    if i >= n or s[i] != "{":
+        return None
+    i += 1
+    out: dict[str, Any] = {}
+    rows: list = []
+    while True:
+        i = ws(i)
+        if i >= n or s[i] == "}":
+            break
+        try:
+            key, i = dec.raw_decode(s, i)
+        except ValueError:
+            break
+        i = ws(i)
+        if not isinstance(key, str) or i >= n or s[i] != ":":
+            break
+        i = ws(i + 1)
+        if key == "observations":
+            if i >= n or s[i] != "[":
+                break
+            i += 1
+            while True:
+                i = ws(i)
+                if i >= n or s[i] == "]":
+                    break
+                try:
+                    row, i = dec.raw_decode(s, i)
+                except ValueError:
+                    break                                    # the cut: this row is not whole
+                rows.append(row)
+                i = ws(i)
+                if i < n and s[i] == ",":
+                    i += 1
+            break                                            # the cut lies in or after the rows
+        try:
+            value, i = dec.raw_decode(s, i)
+        except ValueError:
+            break
+        out[key] = value
+        i = ws(i)
+        if i < n and s[i] == ",":
+            i += 1
+    if not isinstance(out.get("ref"), dict) or not isinstance(out.get("coverage"), dict):
+        return None
+    seen: set[str] = set()
+    kept: list = []
+    for row in rows:
+        k = json.dumps(row, sort_keys=True, ensure_ascii=False)
+        if k not in seen:
+            seen.add(k)
+            kept.append(row)
+    n_dup = len(rows) - len(kept)
+    if not kept or (rows and n_dup / len(rows) > _SALVAGE_MAX_DUPLICATE_SHARE):
+        return None
+    return {"ref": out["ref"], "coverage": out["coverage"], "observations": kept,
+            "n_cut_rows_kept": len(kept), "n_duplicates": n_dup}
+
+
 class ExtractionCutTwice(LLMTruncated):
     """The answer was cut at its ceiling, then cut again condensed. Deterministic: the paper
     will not fit, and its remaining attempts are spent at once instead of one per run."""
+
+
+def _is_rate_limit(exc: BaseException) -> bool:
+    """A 429 (or the SDK's RateLimitError) that is NOT an exhausted quota: refused before any
+    generation, so retrying it is free. A quota is not retried (`_is_openai_quota_error`)."""
+    if _is_openai_quota_error(exc):
+        return False
+    if any(c.__name__ == "RateLimitError" for c in type(exc).__mro__):
+        return True
+    return getattr(exc, "status_code", None) == 429
+
+
+def _retry_after_s(exc: BaseException) -> float:
+    """The wait a rate limit asks (`retry-after-ms` or `Retry-After`), bounded by
+    _RATE_LIMIT_WAIT_CAP_S; _RATE_LIMIT_WAIT_DEFAULT_S when it says none. Pure."""
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    try:
+        ms = headers.get("retry-after-ms")
+        if ms is not None:
+            return max(0.0, min(float(ms) / 1000.0, _RATE_LIMIT_WAIT_CAP_S))
+        raw = headers.get("retry-after")
+        wait = float(raw) if raw is not None else _RATE_LIMIT_WAIT_DEFAULT_S
+    except (TypeError, ValueError, AttributeError):
+        wait = _RATE_LIMIT_WAIT_DEFAULT_S
+    return max(0.0, min(wait, _RATE_LIMIT_WAIT_CAP_S))
 
 
 def _refuses_ceiling(exc: BaseException) -> bool:
@@ -602,10 +736,12 @@ def _refuses_ceiling(exc: BaseException) -> bool:
 
 def extract_article(client, row: dict, source_text: str, source: str, truncated: bool,
                     disease_hint: str | None = None, system: str | None = None,
-                    text_info: dict | None = None) -> dict[str, Any]:
+                    text_info: dict | None = None, on_answer=None) -> dict[str, Any]:
     """One LLM call for one article, parsed and checked. Raises on any failure, so the
     caller counts an attempt instead of caching an empty result as if it were an answer.
-    `text_info` (from `_article_text_info`) says how much of the paper `source_text` is."""
+    `text_info` (from `_article_text_info`) says how much of the paper `source_text` is.
+    `on_answer()` is called once per answer the provider returned (the calls llm_usage
+    meters), so a run can say how many calls it paid per article."""
     system = system or _EXTRACTION_SYSTEM
     payload = {"disease_of_interest": disease_hint or None, "text_is": source, "text": source_text}
     model = _model("bulk")
@@ -613,7 +749,7 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
                else _EXTRACTION_MAX_TOKENS]
 
     def _ask(system_prompt: str):
-        def call(max_tokens: int):
+        def create(max_tokens: int):
             return client.chat.completions.create(
                 model=model,
                 messages=[{"role": "system", "content": system_prompt},
@@ -621,6 +757,25 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
                 temperature=0, seed=42, max_tokens=max_tokens,
                 response_format={"type": "json_object"},
             )
+
+        def call(max_tokens: int):
+            # A rate limit is refused before any generation: asked again here, a bounded
+            # number of times, since the SDK no longer retries anything (`_SDK_MAX_RETRIES`).
+            for attempt in range(_RATE_LIMIT_RETRIES + 1):
+                try:
+                    resp = create(max_tokens)
+                except Exception as e:
+                    if attempt >= _RATE_LIMIT_RETRIES or not _is_rate_limit(e):
+                        raise
+                    wait = _retry_after_s(e)
+                    logger.warning(f"extraction {row.get('id')}: rate limited, asking again in {wait:.1f} s "
+                                   f"({attempt + 1}/{_RATE_LIMIT_RETRIES})")
+                    _sleep(wait)
+                    continue
+                if on_answer is not None:
+                    on_answer()
+                return resp
+
         try:
             return call(ceiling[0])
         except Exception as e:
@@ -638,27 +793,43 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
     # paper carried a different `prompt_sha`, so one register showed two prompts for one
     # prompt (audit A5-30). `condensed` already says which papers took the second road.
     prompt_sha = hashlib.sha256(system.encode("utf-8")).hexdigest()[:10]
-    # An answer cut at its ceiling is no answer (json_content raises), and asking the same
-    # question again gives the same cut. The paper is asked once more for a condensed answer,
-    # and the extraction says so: fewer rows were kept than the paper reports.
-    condensed = False
-    try:
-        content = _json_content(_ask(system), f"extraction {row.get('id')}")
-    except LLMTruncated:
+    # An answer cut at its ceiling is no whole answer (json_content raises), and asking the
+    # same question again gives the same cut. Its complete rows, written before the cut and
+    # already paid for, are kept when they can be (`salvage_cut_answer`): ONE call. Only
+    # when they cannot is the paper asked once more for a condensed answer, and the
+    # extraction says which road it took: fewer rows were kept than the paper reports.
+    condensed = cut_answer = False
+    raw: Any = None
+    if EXTRACTION_CONDENSED_FIRST_CHARS and len(source_text) >= EXTRACTION_CONDENSED_FIRST_CHARS:
         system = system + _CONDENSED_RULE
         condensed = True
-        try:
-            content = _json_content(_ask(system), f"extraction {row.get('id')} (condensed)")
-        except LLMTruncated as cut:
-            # Cut even condensed: the same two calls give the same two cuts at temperature 0,
-            # and the next two runs asked them again identically (audit A5-06). The caller
-            # spends the article's remaining attempts at once.
-            raise ExtractionCutTwice(str(cut)) from None
-    parsed = parse_extraction(json.loads(content), source_text)
+    try:
+        content = _json_content(_ask(system), f"extraction {row.get('id')}")
+    except LLMTruncated as first_cut:
+        cut_answer = True
+        raw = salvage_cut_answer(getattr(first_cut, "partial", None))
+        if raw is None and condensed:
+            raise ExtractionCutTwice(str(first_cut)) from None
+        if raw is None:
+            system = system + _CONDENSED_RULE
+            condensed = True
+            try:
+                content = _json_content(_ask(system), f"extraction {row.get('id')} (condensed)")
+            except LLMTruncated as cut:
+                # Cut even condensed: the same two calls give the same two cuts at temperature
+                # 0, and the next two runs asked them again identically (audit A5-06). The
+                # caller spends the article's remaining attempts at once.
+                raise ExtractionCutTwice(str(cut)) from None
+    salvaged = raw is not None
+    parsed = parse_extraction(raw if salvaged else json.loads(content), source_text)
     # The record of how this was made: the model, the prompt, and when. An extraction that
     # cannot say which model and prompt produced it cannot be reproduced or compared.
     parsed.update({"v": EXTRACTION_VERSION, "source": source, "truncated": truncated,
                    "condensed": condensed,
+                   # The answer was cut at its ceiling: `salvaged` when its complete rows were
+                   # kept from that one call, otherwise the condensed answer replaced it.
+                   "cut_answer": cut_answer, "salvaged": salvaged,
+                   **({"duplicates_dropped": raw["n_duplicates"]} if salvaged else {}),
                    "n_chars": len(source_text), "model": model, "max_tokens": ceiling[0],
                    "prompt_sha": prompt_sha,
                    "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
@@ -832,9 +1003,11 @@ _jobs: dict[str, dict[str, Any]] = {}
 
 def _llm_client():
     """The LLM client, in one place that the tests replace. Metered under the pass's name:
-    a client built through a helper was metered under the helper's (audit A5-28)."""
+    a client built through a helper was metered under the helper's (audit A5-28). No SDK
+    retry (`_SDK_MAX_RETRIES`, the SDK's default is 2): a retried long answer is billed
+    again, out of sight of the meter."""
     from llm_usage import MeteredOpenAI as _OAI
-    return _OAI(timeout=_LLM_TIMEOUT_S, purpose="extraction")
+    return _OAI(timeout=_LLM_TIMEOUT_S, purpose="extraction", max_retries=_SDK_MAX_RETRIES)
 
 
 #: The per-job counters: `transient` failures cost no attempt, `skipped` articles were not
@@ -868,7 +1041,9 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
     # qu'ajouter une variable soit un travail qu'on peut compter et qu'en retirer une ne
     # coûte rien.
     _nodes = get_codebook(scenario_id)["nodes"]
-    system = (_EXTRACTION_SYSTEM + vocabulary_prompt(_nodes) + asked_variables_prompt(_nodes))
+    # ONE codebook block (`codebook_prompt`): the vocabulary and the asked variables said the
+    # same group names twice, in overlapping forms, on every call.
+    system = _EXTRACTION_SYSTEM + codebook_prompt(_nodes)
     asked_now = asked_variable_keys(_nodes)
     # An outage is not the article's fault. A refused call (the switch, the budget), a quota,
     # a timeout or a 5xx used to count as one of the article's three attempts, so one bad
@@ -1072,6 +1247,8 @@ def extraction_status(scenario_id: str) -> dict[str, Any]:
                                  and isinstance(r.get("extraction_json"), dict)),
         # Read through the condensed retry: at most _CONDENSED_MAX_OBSERVATIONS rows kept.
         "n_condensed": sum(1 for r in done if r["extraction_json"].get("condensed") is True),
+        # Answers cut at their ceiling whose complete rows were kept, from that one call.
+        "n_salvaged": sum(1 for r in done if r["extraction_json"].get("salvaged") is True),
         # Read from a text cut at the size limit: the end of the paper was not read.
         "n_truncated": sum(1 for r in done if r["extraction_json"].get("truncated") is True),
         "max_chars": extraction_max_chars(),
@@ -1153,6 +1330,7 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
                        COUNT(*) FILTER (WHERE d.extraction_json->>'source' = 'abstract') AS n_abstract,
                        COUNT(*) FILTER (WHERE d.extraction_json->>'truncated' = 'true') AS n_truncated,
                        COUNT(*) FILTER (WHERE d.extraction_json->>'condensed' = 'true') AS n_condensed,
+                       COUNT(*) FILTER (WHERE d.extraction_json->>'salvaged' = 'true') AS n_salvaged,
                        COUNT(*) FILTER (WHERE jsonb_typeof(d.extraction_json) IS DISTINCT FROM 'object'
                            AND NOT ({extraction_text_sql('d')})) AS n_title_only,
                        COUNT(*) FILTER (WHERE jsonb_typeof(d.extraction_json) IS DISTINCT FROM 'object'
@@ -1171,6 +1349,8 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
             # condensed retry (at most 50 rows kept): fewer rows than the paper reports.
             out["n_truncated"] = int(head["n_truncated"] or 0)
             out["n_condensed"] = int(head["n_condensed"] or 0)
+            # Cut at the model's ceiling, the complete rows kept from that one call.
+            out["n_salvaged"] = int(head["n_salvaged"] or 0)
             out["max_chars"] = extraction_max_chars()
             out["n_unread"] = out["n_relevant"] - out["n_extracted"]
             # Pourquoi un article pertinent n'est pas extrait. Sans ces deux lignes les
@@ -1416,6 +1596,7 @@ def template_rows(articles: list[dict], id_prefix: str = "LR", index=None, revie
             "exclusion": (a.get("screening_reason") if a.get("screening_status") == "excluded" else None),
             "source": ex.get("source"), "chars_read": ex.get("chars_read", ex.get("n_chars")),
             "text_cut": ex.get("truncated") is True, "condensed": ex.get("condensed") is True,
+            "salvaged": ex.get("salvaged") is True,
         })
         observations = [o for o in (ex.get("observations") or []) if isinstance(o, dict)]
         if reviews is not None:
@@ -1494,6 +1675,9 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = "L
         f"{n_condensed} papers held more data than one answer of the model can carry and were read "
         f"in a condensed form (at most {_CONDENSED_MAX_OBSERVATIONS} rows each, rows with counts "
         "first): some of their rows are missing. REF says which ('Condensed answer').",
+        f"{sum(1 for a in articles if isinstance(a.get('extraction_json'), dict) and a['extraction_json'].get('salvaged') is True)} "
+        "papers had an answer cut at the model's ceiling: the complete rows written before the cut "
+        "were kept, the rest of the answer is missing. REF says which ('Answer cut, complete rows kept').",
         "NUTS columns are filled from the place name where it matches the NUTS list in use: the "
         "country always, a region only when the list knows it (load Eurostat's NUTS file for the "
         "whole of Europe). A blank means the place could not be resolved, not that it is nowhere.",

@@ -686,7 +686,15 @@ class LLMTruncated(RuntimeError):
     do `json.loads(response.choices[0].message.content)`, and a JSON document cut off at
     the ceiling raises `JSONDecodeError: Unterminated string starting at char 18273` -
     which reads exactly like a bug in the prompt or the parser, and sends whoever is
-    holding it looking for one. The API already said what happened, in `finish_reason`."""
+    holding it looking for one. The API already said what happened, in `finish_reason`.
+
+    `partial` is the text that was paid for, up to the cut (None when not known): a caller
+    that can use the complete part of a cut answer (the extraction keeps the rows written
+    before the cut) does not have to pay a second call for it."""
+
+    def __init__(self, message: str = "", partial: str | None = None):
+        super().__init__(message)
+        self.partial = partial
 
 
 def json_content(response, label: str = "") -> str:
@@ -705,7 +713,7 @@ def json_content(response, label: str = "") -> str:
             f"the answer hit its token ceiling after {len(content)} characters"
             f"{f' [{label}]' if label else ''} and is incomplete. Raise the call's "
             "max_tokens, or lower LLM_REASONING_EFFORT: reasoning tokens come out of the "
-            "same ceiling as the answer.")
+            "same ceiling as the answer.", partial=content)
     return content
 
 
