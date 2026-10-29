@@ -833,3 +833,124 @@ belongs in the startup DDL, never in a worker.
 (the panel's `done` contains each worker's own predicate, and no bare literal), that the
 panel counts as done what no pass will produce, and that dropping those three columns
 reproduces the `unknown` rows while the startup DDL brings them back.
+
+## 19. What an extraction pays: once per paper
+
+The OpenAI bill of 28 October 2026: the structured extraction made about 2.6 calls per relevant
+article over 36 hours, 3.2 over a week. One run costs about one call per article; the rest came
+from reading a paper from its abstract and again when its full text arrived, from runs reading
+stale lists (two scenarios sharing an article, a run that kept its list across a rescore), from
+the condensed retry of a cut answer, and from the SDK's own retries. The owner decided (29 October):
+no confirmation gate before an extraction, each paper read once, after its full text, a ceiling of
+10 dollars a day (section 4), and fewer calls per paper. What that means on the server:
+
+**Read once.** A paper is extracted when the outcome of its full text is definitive
+(`scenario_store.fulltext_settled_sql`): a full-text chunk is stored, or the full-text step tried
+and settled that none will come. The outcome of each attempt is on the article:
+
+| `fulltext_outcome` | meaning | settled |
+|---|---|---|
+| `stored` | a full text is stored (a download or a reviewer's upload) | yes |
+| `not_found` | no readable open-access text | yes |
+| `refused` | the text found was not the paper (`fulltext_refused_reason`, below) | yes |
+| `error` | a service or the server failed (`fulltext_errors` in a row) | after `FULLTEXT_SETTLE_ERRORS` (2) |
+| none, `fulltext_checked_at` set | an attempt from before the outcome was recorded | yes |
+| none, never tried | | no: the paper waits |
+
+Until then the paper WAITS, and the extraction panel says how many ("waiting for their full
+text"). The pipeline's full-text step runs before its extraction step; the panel's button fetches
+the waiting texts first (phase `fulltext` in `job`), then reads. A paper read once from a
+definitive outcome is NOT read again by itself when a text appears later: that automatic re-read
+was the largest second call. The panel offers it instead, with its price: `n_upgradable` papers
+read from their abstract with a full text stored since, about `upgrade_estimate_usd` (the average
+cost of a full-text-sized `extraction:chat` call metered over 30 days, $0.0057 when fewer than 50
+were). `POST /user-scenarios/{id}/extraction/run?reread_fulltext=true` reads exactly those; its
+answer gives `n_reread` and `estimate_usd`. A newer `EXTRACTION_VERSION` or a text cut under a
+smaller `EXTRACTION_MAX_CHARS` still re-reads, as before: those are deliberate operator changes.
+
+**One article, one call at a time.** Right before each paid call, one statement claims the
+article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run
+holds it, it is STILL in the scenario's relevant subset at the threshold in force, and it STILL
+needs the read; otherwise no call and no charge, counted `stale` (left the subset, or written by
+another run) or `busy` (another run holds it) in `job`. A claim older than
+`EXTRACTION_CLAIM_STALE_S` (1,800 s: twice the 600 s timeout, plus margin) is taken over. At
+startup the claims of an earlier process of this host are released (`release_claims_of_this_host`,
+in the background): this assumes ONE uvicorn worker, as production runs; with several, only the
+stale window frees them.
+
+**A subset that moves during a run.** When `corpus_moved_at` changes (a rescore crossing the
+gate, a threshold change), the run stops claiming, lets its calls in flight finish, waits until
+the subset has not moved for 20 s (at most 5 min), then reads the NEW subset in a next generation
+of the same job: `running` never drops, so the pipeline's wait and its end hooks see one run.
+Newly relevant articles are read, dropped ones are never paid for. Past 20 generations the job ends
+with `stopped = corpus_kept_moving`, the panel says so, and the rest is left to the next run.
+
+**No hidden retries.** The extraction client is built with `max_retries=0` (the openai SDK's
+default is 2: with a 600 s timeout, one metered call could hide three billed generations). A
+timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A rate-limit 429
+that is not a quota is refused before any generation: it is asked again, at most twice, after its
+`Retry-After` (at most 30 s). A quota 429 pauses the run.
+
+**A cut answer is one call.** An answer cut at the 24,000-token ceiling keeps its complete rows
+(`salvaged`, `cut_answer` on the extraction, `n_salvaged` on the panel and in the workbook's REF
+sheet). The condensed retry remains for an answer cut before its coverage, or looping (over 30% of
+its rows repeated). `EXTRACTION_CONDENSED_FIRST_CHARS` (default 0, off) asks the condensed form at
+once for a text at least that long: measured on production exports, the cut answers did not come
+from the longest texts, and the rule would save 1 to 8 calls for 122 to 887 rows lost.
+
+**One codebook block.** The system prompt carries the codebook once (`codebook.codebook_prompt`):
+the vocabulary and the asked variables were two blocks naming the same groups (about 900
+characters of the 6,067 of the one_health system prompt, on every call).
+
+**Reading calls per article after a deploy.** `job.calls` in
+`GET /user-scenarios/{id}/extraction/status` counts the answers a run paid; divided by `job.done`
+it is the calls per article (target 1.0 to 1.01). Over the whole server, hour by hour:
+
+```sql
+SELECT date_trunc('hour', ts) AS h, COUNT(*) AS calls,
+       COUNT(*) FILTER (WHERE completion_tokens >= 23500) AS at_ceiling
+FROM llm_usage WHERE purpose = 'extraction:chat' AND ts > now() - interval '2 days'
+GROUP BY 1 ORDER BY 1;
+-- beside the writes of the same hours:
+SELECT date_trunc('hour', extraction_at) AS h, COUNT(*) FROM literature_document
+WHERE extraction_at > now() - interval '2 days' GROUP BY 1 ORDER BY 1;
+```
+
+**Landing pages stored as full texts.** A downloaded text is checked before it is stored
+(`api/fulltext_check.py`): too short, the abstract alone, a landing or login page, no article
+sections in a short text, or another paper's text are refused (`fulltext_outcome = refused`, the
+reason in `fulltext_refused_reason`), and the paper is read once from its abstract. A PMC or
+Europe PMC XML copy is only refused as the abstract alone; a reviewer's upload never. The texts
+stored before this check are flagged once, by hand, after reading the dry run:
+
+```bash
+cd /opt/literev-api && set -a; . /etc/literev-api.env; set +a
+.venv/bin/python3 scripts/flag_landing_page_fulltexts.py           # dry run: counts by source and reason, samples
+.venv/bin/python3 scripts/flag_landing_page_fulltexts.py --apply   # relabels the chunks, deletes nothing
+```
+
+The admin route `POST /admin/fulltext/flag-refused?dry_run=true` (write key) does one page per
+call (`after_id`, `next_after_id`). Apply relabels the chunks `fulltext_refused` (their former type
+and the reason in `metadata_json`, the embedding cleared since the assistant's retrieval does not
+filter by type), records the outcome `refused`, and the trigger clears `has_fulltext_chunk`. To
+restore one article: `UPDATE document_chunk SET chunk_type = metadata_json->>'chunk_type_before'
+WHERE document_id = <id> AND chunk_type = 'fulltext_refused';` then Force index for its embeddings.
+
+**"We hold the full text" is a stored flag.** `literature_document.has_fulltext_chunk` is kept
+true or false by statement-level triggers on `document_chunk` (`trg_fulltext_flag_ins`, `_del`,
+`_upd`, `_trunc`) and reconciled at startup in batches of 5,000 (the full pass the first time,
+recorded as `fulltext_chunk_flag_v1` in `schema_migration`). Every predicate that asks "does this
+article have a stored full text" reads it: a per-row EXISTS on `document_chunk` killed the parallel
+plans (the PICO worker's query went from 2 s to 10 s, the library status from 1.3 s to 5.2 s).
+Check it if a count looks wrong:
+
+```sql
+SELECT COUNT(*) FILTER (WHERE d.has_fulltext_chunk) AS flagged,
+       COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id
+                                      AND c.chunk_type IN ('fulltext_section', 'full_text'))) AS held
+FROM literature_document d;
+```
+
+Not changed by this: the PICO pass keeps its own one-time full-text re-read (a separate, cheaper
+pass); calls killed by a restart are billed and never metered; the survivor of a deduplication
+may be read again when the extraction was on the other copy.

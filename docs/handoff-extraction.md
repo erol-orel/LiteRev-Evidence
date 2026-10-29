@@ -157,11 +157,18 @@ Add `?max_articles=5` for a trial. A full run costs model credits. In the browse
 badge to store the write key; without it the app is read-only, and the five write actions each show an
 explanatory line rather than a dead button.
 
-Note: the run endpoint has no `force` parameter and skips any row already at the current extraction
-version, so a re-run will not revisit extracted papers unless the version changes. `?retry_given_up=true`
-gives back their attempts to the relevant articles given up after three failures, once their cause
-is fixed. A paper whose answer overflows the 8 000-token ceiling is asked once more for a condensed
-answer (at most 50 rows) and is marked `condensed`.
+Note: a paper is read ONCE (docs/ops-runbook.md, section 19). It is extracted when the outcome of its
+full text is definitive (a text stored, or the full-text step settled that none will come); until then
+it waits, and the run started by the button first fetches the texts it waits for. A re-run skips any
+row already extracted at the current version, unless its text was cut under a smaller limit; a paper
+read from its abstract is NOT read again by itself when its full text arrives later: that re-read is
+`?reread_fulltext=true`, priced beforehand (`n_upgradable`, `upgrade_estimate_usd` in the status).
+`?retry_given_up=true` gives back their attempts to the relevant articles given up after three
+failures, once their cause is fixed. An answer cut at the 24 000-token ceiling keeps its complete rows
+(`salvaged`); only one cut before its coverage, or looping, is asked once more for a condensed answer
+(at most 50 rows, marked `condensed`). Each paid call first claims the article and checks it is still
+relevant and still needed, so two runs never pay for the same paper and a rescore during a run never
+pays for an article it dropped.
 
 ## Not done yet
 

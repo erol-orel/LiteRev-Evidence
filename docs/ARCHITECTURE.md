@@ -114,7 +114,7 @@ erDiagram
     document_chunk {
         bigint id PK
         bigint document_id FK
-        text chunk_type "title_abstract | fulltext_section"
+        text chunk_type "title_abstract | fulltext_section | fulltext_refused"
         text content
         vector embedding "1536-dim (pgvector)"
         tsvector search_vector "full-text index"
@@ -154,6 +154,26 @@ erDiagram
   pgvector column - 1536 is the dimension of OpenAI's `text-embedding-3-small`)
   and a `search_vector` (Postgres full-text index, auto-maintained by a trigger).
   This dual storage is what powers **hybrid search** (keyword + semantic).
+  **"We hold the full text"** is one question with one answer: a stored chunk of
+  type `fulltext_section` or `full_text` (`scenario_store.FULLTEXT_CHUNK_TYPES`),
+  never the `has_fulltext` flag a found link sets. The answer is stored on the
+  article (`literature_document.has_fulltext_chunk`), kept true or false by
+  statement-level triggers on `document_chunk` (insert, delete, update, truncate;
+  `schema_boot._ensure_fulltext_chunk_flag`) and reconciled in batches at startup;
+  every predicate reads it through `has_fulltext_chunk_sql` (a per-row EXISTS
+  killed the parallel plans of the worker and the panels). A downloaded text that
+  is not the paper (a landing page, a login wall, the abstract alone) is never
+  stored (`api/fulltext_check.py`); one stored before is relabelled
+  `fulltext_refused`, kept, read by nothing.
+- **Read once, one call at a time.** Each full-text attempt writes its outcome
+  (`fulltext_outcome`: stored, not_found, error, refused); the extraction reads a
+  paper once that outcome is definitive (`fulltext_settled_sql`), never from its
+  abstract and again when its text arrives. `extraction.needs_extraction_sql` is the
+  SQL twin of `_needs_extraction`: right before each paid call, one statement claims
+  the article (`extraction_claimed_at`, `extraction_claimed_by`) only if no live run
+  holds it, it is still relevant at the threshold in force and still needs the read,
+  and returns `corpus_moved_at`; a run whose subset moves reads the new one in a next
+  generation of the same job (docs/ops-runbook.md, section 19).
 - **`article_scenarios`** - the heart of the model: the **many-to-many** join that
   says "this document belongs to this scenario, with this relevance score." One
   document can be scored into many scenarios. Composite primary key
