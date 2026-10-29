@@ -31,6 +31,34 @@ export function rerankStep<S>(on: boolean, step: () => S): S[] {
   return on ? [step()] : [];
 }
 
+/** A step of the search's progress panel. */
+export type SearchStep = { label: string; done: boolean; active: boolean; hint?: string };
+
+/** The last steps of the search's progress panel: the scoring, then, while the cross-encoder
+ *  is on, the wait for the refined ranking (`finalizing`). `rank` is the server's phase as a
+ *  number: 3 while it scores, 4 once it is done.
+ *
+ *  While the refining step is shown, the scoring loses its check during that wait so that the
+ *  spinner sits on the step that runs. Off, there is no refining step to take the spinner: the
+ *  scoring keeps its check, finalizing or not, instead of falling back to a grey dot with no
+ *  spinner anywhere at the end of every search. */
+export function scoringSteps(
+  on: boolean, rank: number, finalizing: boolean,
+  labels: { scoring: string; refine: () => string },
+): SearchStep[] {
+  return [
+    { label: labels.scoring, done: rank > 3 && !(on && finalizing), active: rank === 3 },
+    ...rerankStep(on, () => ({ label: labels.refine(), done: false, active: finalizing })),
+  ];
+}
+
+/** Does the end of a search wait for the refined ranking? Only while the cross-encoder is on:
+ *  off, the server answers `skipped` at once, and the wait would cost a status request for
+ *  nothing. */
+export function waitsForRefinedRanking(on: boolean): boolean {
+  return on;
+}
+
 /** The tooltip of an article's semantic score chip on the search page. */
 export function searchScoreTooltip(on: boolean, t: (key: string) => string): string {
   return t(on ? "search.scoreTooltipRerank" : "search.scoreTooltipSemantic");

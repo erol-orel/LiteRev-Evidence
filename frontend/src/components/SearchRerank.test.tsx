@@ -4,7 +4,9 @@ import { SearchRerankChip, SearchRerankNotice, type SearchRerankState } from "./
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { fr } from "../i18n/locales/fr";
-import { crossEncoderOnIn, rerankStep, searchScoreTooltip } from "../lib/crossEncoder";
+import {
+  crossEncoderOnIn, rerankStep, scoringSteps, searchScoreTooltip, waitsForRefinedRanking,
+} from "../lib/crossEncoder";
 
 // What the search page says of the cross-encoder: the step of its progress panel, the notice
 // of a ranking still being refined, an article's rerank score and the score chip's tooltip.
@@ -61,6 +63,21 @@ describe("the search page with the cross-encoder off", () => {
     expect(searchScoreTooltip(false, tEn)).toBe(en.search.scoreTooltipSemantic);
   });
 
+  it("keeps the scoring checked at the end of a search, finalizing or not, with no step after it", () => {
+    const labels = { scoring: en.search.stepScoring, refine: () => en.search.stepRerank };
+    // The server is done (rank 4): the scoring stays checked, even while a finalize wait runs.
+    for (const finalizing of [false, true]) {
+      const steps = scoringSteps(false, 4, finalizing, labels);
+      expect(steps).toEqual([{ label: en.search.stepScoring, done: true, active: false }]);
+      expect(steps.map((s) => s.label).join(" ")).not.toMatch(RERANK);
+    }
+    // While it scores (rank 3), the spinner is on the scoring.
+    expect(scoringSteps(false, 3, false, labels))
+      .toEqual([{ label: en.search.stepScoring, done: false, active: true }]);
+    // And the end of a search does not wait for a refined ranking that will not come.
+    expect(waitsForRefinedRanking(false)).toBe(false);
+  });
+
   it("reads the switch from the payload, and only an explicit true turns it on", () => {
     expect(crossEncoderOnIn({ cross_encoder_enabled: true })).toBe(true);
     expect(crossEncoderOnIn({ cross_encoder_enabled: false })).toBe(false);
@@ -90,5 +107,20 @@ describe("the search page with the cross-encoder on", () => {
     expect(rerankStep(true, () => ({ label: tEn("search.stepRerank") })))
       .toEqual([{ label: en.search.stepRerank }]);
     expect(searchScoreTooltip(true, tEn)).toBe(en.search.scoreTooltipRerank);
+  });
+
+  it("hands the spinner from the scoring to the refining step while it waits, as before", () => {
+    const labels = { scoring: en.search.stepScoring, refine: () => en.search.stepRerank };
+    expect(scoringSteps(true, 4, true, labels)).toEqual([
+      { label: en.search.stepScoring, done: false, active: false },
+      { label: en.search.stepRerank, done: false, active: true },
+    ]);
+    expect(scoringSteps(true, 4, false, labels)).toEqual([
+      { label: en.search.stepScoring, done: true, active: false },
+      { label: en.search.stepRerank, done: false, active: false },
+    ]);
+    expect(scoringSteps(true, 3, false, labels)[0]).toEqual(
+      { label: en.search.stepScoring, done: false, active: true });
+    expect(waitsForRefinedRanking(true)).toBe(true);
   });
 });

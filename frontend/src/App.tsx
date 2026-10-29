@@ -85,7 +85,7 @@ import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
 import { QueryProposal } from "./components/QueryProposal";
 import { SourcePlanPanel } from "./components/SourcePlanPanel";
 import { SearchRerankChip, SearchRerankNotice } from "./components/SearchRerank";
-import { crossEncoderOnIn, rerankStep, searchScoreTooltip } from "./lib/crossEncoder";
+import { crossEncoderOnIn, scoringSteps, searchScoreTooltip, waitsForRefinedRanking } from "./lib/crossEncoder";
 import { unrankedWarning } from "./lib/unranked";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import {
@@ -2024,6 +2024,11 @@ export default function App() {
   // la page ne dit rien d'un rerank : ni l'étape d'affinage, ni l'avis d'un classement
   // encore affiné, ni le score de rerank d'un article, même stocké avant l'extinction.
   const crossEncoderOn = crossEncoderOnIn(searchLimits);
+  // Le même, lu à la fin d'une recherche : la fonction de recherche est une fermeture créée
+  // au clic, peut-être avant que /search/limits ait répondu ; la référence porte la valeur
+  // du dernier rendu, celle du serveur.
+  const crossEncoderOnRef = useRef(crossEncoderOn);
+  crossEncoderOnRef.current = crossEncoderOn;
   const [query, setQuery] = useState("");
   // Type de la requête principale : "auto" (détecté) par défaut, comme les sous-requêtes ;
   // cliquable pour forcer. Remplace l'ancien toggle mode (défaut "boolean") qui traitait
@@ -2677,8 +2682,11 @@ export default function App() {
       // Le rerank est attendu 80 s au plus avant l'affichage. S'il tourne encore, la liste
       // s'affiche quand même, le DIT, et le suivi continue : l'ordre affiné est proposé
       // quand il est prêt (followRerank), au lieu d'un abandon silencieux.
+      // Le cross-encoder éteint, rien à attendre : le serveur répondrait `skipped` d'emblée,
+      // et la requête de plus laissait l'étape du scoring décochée le temps de son aller-retour.
+      const refines = waitsForRefinedRanking(crossEncoderOnRef.current);
       let rerankStill = false;
-      if (reachedDone) {
+      if (reachedDone && refines) {
         setSearchFinalizing(true);
         for (let j = 0; j < 40; j++) {
           let rerank: string = 'done';
@@ -2708,7 +2716,7 @@ export default function App() {
           await renderCorpus(); // une erreur ici remonte au catch externe (message lisible)
         }
       }
-      if (crossEncoderOn && rerankStill && activeSearchRef.current === mySearch) followRerank(sid, mySearch);
+      if (refines && rerankStill && activeSearchRef.current === mySearch) followRerank(sid, mySearch);
       const corpus = { total: lastTotal };
       // Mettre à jour les listes locales (scénario désormais construit).
       // Identité d'une recherche = expression COMPLÈTE (facettes + ET/OU) + mode :
@@ -3713,9 +3721,11 @@ export default function App() {
                       ? (fetchedSoFar > 0 ? `${fetchedSoFar} ${t("search.referencesFetched")}` : liveSources[searchElapsed % liveSources.length])
                       : undefined,
                   }] : []),
-                  { label: t("search.stepScoring"), done: rank > 3 && !searchFinalizing, active: rank === 3 },
-                  // L'affinage par le cross-encoder : une étape tant qu'il est allumé, aucune sinon.
-                  ...rerankStep(crossEncoderOn, () => ({ label: t("search.stepRerank"), done: false, active: searchFinalizing })),
+                  // Le scoring, puis l'affinage par le cross-encoder : une étape tant qu'il est
+                  // allumé, aucune sinon, et le scoring garde alors sa coche (scoringSteps).
+                  ...scoringSteps(crossEncoderOn, rank, searchFinalizing, {
+                    scoring: t("search.stepScoring"), refine: () => t("search.stepRerank"),
+                  }),
                 ];
                 return (
                   <div className="rounded-3xl border border-brand-400/20 bg-white/5 p-6">
