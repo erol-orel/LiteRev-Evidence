@@ -12,9 +12,14 @@ processes are read from the in-memory registries of this process, and the waitin
 interrupted scenarios from `user_scenarios`.
 
 GET, PUT and DELETE /admin/limits read and change the allowlist of `runtime_settings`.
+
+None of these routes is in the public schema (/openapi.json, /docs): `include_in_schema=False`,
+so that a deployment without the key shows no trace of them, and a request without the key
+learns nothing of their shape (the PUT reads its body only once the key has passed).
 """
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -22,7 +27,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 
 import llm_usage as _llm_usage
@@ -148,6 +154,19 @@ def _spend() -> dict[str, Any]:
     return out
 
 
+def ceiling_refusing() -> bool:
+    """Whether the daily cost ceiling refuses calls now, whatever the brake says: today's spend
+    at or above a ceiling that is set. Not read from `llm_usage._refusal()`, which answers the
+    brake first and never reaches the ceiling while the brake is on: raising the ceiling then
+    must still be told it lifts the ceiling's refusal."""
+    try:
+        budget = float(_llm_usage.daily_cost_budget_usd())
+        return budget > 0 and float(_llm_usage.spend_today_usd()) >= budget
+    except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a figure
+        logger.debug(f"admin monitor ceiling probe: {e}")
+        return False
+
+
 def _pauses() -> dict[str, Any]:
     """The OpenAI pause in force (the application's, after a refusal), and whether a call would
     be refused right now, and by what."""
@@ -160,7 +179,7 @@ def _pauses() -> dict[str, Any]:
     return {
         "openai_pause": ({"reason": redact_keys(reason)[:300], "until": _as_iso(_openai_pause_until())}
                          if reason else None),
-        "ceiling_refusing": isinstance(refusal, _llm_usage.LLMCostCeilingReached),
+        "ceiling_refusing": ceiling_refusing(),
         "brake_on": bool(_llm_usage.openai_paused()),
         "calls_allowed": refusal is None,
         "refusal": redact_keys(refusal)[:300] if refusal else None,
@@ -195,8 +214,8 @@ def _running_processes(now: float) -> list[dict[str, Any]]:
     """Everything this process is running, read from the in-memory registries of each module.
     Imported here: they are loaded after this one in the composition order, or not at all."""
     from . import (actions, additions, clustering, enrichment, evidence, extraction, knowledge_graph,
-                   learning, living_review, model_spec, model_training, outputs, relevance, scenarios,
-                   variables)
+                   learning, living_review, model_spec, model_training, outputs, pipeline, relevance,
+                   scenarios, variables)
     from .core import _job_is_active
     items: list[dict[str, Any]] = []
 
@@ -255,6 +274,13 @@ def _running_processes(now: float) -> list[dict[str, Any]]:
     for sid, job in list(clustering._clustering_jobs.items()):
         if job.get("status") == "running":
             items.append(_item("clustering", sid, now=now))
+
+    # What a finished search runs in the background before the full pipeline: the rerank, the
+    # clustering with its paid summaries, the knowledge graph (`pipeline._post_search_background`). Its
+    # search already reads `done` and no other registry holds it.
+    for sid, job in list(pipeline._POST_SEARCH_JOBS.items()):
+        job = dict(job)
+        items.append(_item("post_search", sid, step=job.get("phase"), started=job.get("started_at"), now=now))
 
     for (kind, sid), job in list(enrichment._enrich_jobs.items()):
         if job.get("status") != "running":
@@ -348,7 +374,7 @@ def _processes() -> dict[str, Any]:
         i["scenario_name"] = names.get(i["scenario_id"]) if i["scenario_id"] else None
     items.sort(key=lambda i: (-(i["age_s"] or 0), i["kind"]))
     worker = background_worker_state()
-    for k in ("cycle_started_at", "cycle_ended_at"):
+    for k in ("cycle_started_at", "last_cycle_started_at", "last_cycle_ended_at"):
         worker[k] = _as_iso(worker.get(k))
     worker["pico_enabled"] = bool(_runtime_settings.value("PICO_AUTOEXTRACT_ENABLED"))
     try:
@@ -413,7 +439,7 @@ def monitor_payload() -> dict[str, Any]:
     return payload
 
 
-@app.get("/admin/monitor", dependencies=[Depends(require_admin_key)])
+@app.get("/admin/monitor", dependencies=[Depends(require_admin_key)], include_in_schema=False)
 def get_admin_monitor() -> dict[str, Any]:
     """The owner's live monitor: today's OpenAI spend against the ceiling, the last quarter of
     an hour and the last hour, the rate and when it reaches the ceiling, today's cost by
@@ -429,14 +455,11 @@ def _limits_context() -> dict[str, Any]:
         spent = round(float(_llm_usage.spend_today_usd()), 4)
     except Exception:                                        # noqa: BLE001
         spent = None
-    refusal = None
-    try:
-        refusal = _llm_usage._refusal()
-    except Exception:                                        # noqa: BLE001
-        pass
+    # The ceiling's refusal and the brake apart: with the brake on, raising the ceiling still
+    # lifts the ceiling's refusal, and the confirmation says that the brake holds the calls.
     return {"cost_today_usd": spent, "daily_cost_budget_usd": _llm_usage.daily_cost_budget_usd(),
             "budget_resets_at": _llm_usage.budget_resets_at().isoformat(),
-            "ceiling_refusing": isinstance(refusal, _llm_usage.LLMCostCeilingReached),
+            "ceiling_refusing": ceiling_refusing(),
             "brake_on": bool(_llm_usage.openai_paused())}
 
 
@@ -446,7 +469,7 @@ def _limits_payload() -> dict[str, Any]:
             "context": _limits_context()}
 
 
-@app.get("/admin/limits", dependencies=[Depends(require_admin_key)])
+@app.get("/admin/limits", dependencies=[Depends(require_admin_key)], include_in_schema=False)
 def get_admin_limits() -> dict[str, Any]:
     """Every limit the admin panel can change: the value in force and its source (override,
     env, default), the value it falls back to, its bounds or choices, its effect; then the last
@@ -454,39 +477,61 @@ def get_admin_limits() -> dict[str, Any]:
     return _limits_payload()
 
 
+def _relaunch_today(why: str) -> list[str]:
+    """The pipelines the ceiling stopped TODAY, relaunched now by the rule of the next day
+    (`relaunch_budget_paused_pipelines(same_day=True)`: a scenario new at the refusal, once),
+    when calls are allowed again. Never raises: the change of the limit stands."""
+    from .schema_boot import relaunch_budget_paused_pipelines
+    try:
+        return relaunch_budget_paused_pipelines(same_day=True)
+    except Exception as e:                                   # noqa: BLE001 - the change stands
+        logger.warning(f"admin: relaunch of the pipelines the ceiling stopped ({why}) failed: "
+                       f"{redact_keys(e)[:200]}")
+        return []
+
+
+def _put_the_brake_pause_on() -> None:
+    """The application's pause after a refusal by the brake: every pass stops before its next
+    call and the background worker skips its paid steps."""
+    _pause_after_llm_error(_llm_usage.LLMAdminPaused(
+        f"{_llm_usage.ADMIN_PAUSE_MARKER}; calls resume when the brake is released"))
+
+
 def _after_brake_change() -> dict[str, Any]:
-    """The brake was set or released. Set: the application's pause is put on now, so that
-    every pass stops before its next call and the background worker skips its paid steps.
-    Released: that pause is lifted at once."""
+    """The brake was set or released. Set: the application's pause is put on now. Released:
+    that pause is lifted at once, and the pipelines the ceiling stopped today are relaunched
+    when calls are allowed now. Such a pipeline with calls allowed means the ceiling was raised
+    while the brake held them (`_after_budget_change` could not relaunch it then), and the
+    panel sends one setting per request, so the release is the moment it can go on."""
     if _llm_usage.openai_paused():
-        _pause_after_llm_error(_llm_usage.LLMAdminPaused(
-            f"{_llm_usage.ADMIN_PAUSE_MARKER}; calls resume when the brake is released"))
+        _put_the_brake_pause_on()
         return {"on": True}
-    return {"on": False, "pause_lifted": lift_openai_pause(_llm_usage.is_admin_pause_reason)}
+    lifted = lift_openai_pause(_llm_usage.is_admin_pause_reason)
+    return {"on": False, "pause_lifted": lifted, "relaunched": _relaunch_today("brake released")}
 
 
 def _after_budget_change() -> dict[str, Any]:
     """The ceiling changed. Above today's spend (or 0, no ceiling): the refusal is lifted now,
     the pause it set until midnight with it, and the pipelines it stopped today are relaunched
-    by the rule of the next day (`relaunch_budget_paused_pipelines`: a scenario new at the
-    refusal, once). At or below today's spend: the next call is refused, as the ceiling does."""
-    from .schema_boot import relaunch_budget_paused_pipelines
+    by the rule of the next day (`_relaunch_today`), unless the brake still holds every call:
+    they are then relaunched when it is released (`_after_brake_change`), and its pause goes
+    back on in place of the ceiling's. At or below today's spend: the next call is refused, as
+    the ceiling does."""
     budget = _llm_usage.daily_cost_budget_usd()
     try:
         spent = float(_llm_usage.spend_today_usd(force=True))
     except Exception:                                        # noqa: BLE001
         spent = 0.0
+    figures = {"cost_today_usd": round(spent, 4), "daily_cost_budget_usd": budget}
     if budget > 0 and spent >= budget:
-        return {"calls_resume": False, "cost_today_usd": round(spent, 4), "daily_cost_budget_usd": budget}
+        return {"calls_resume": False, **figures}
     lifted = lift_openai_pause(_llm_usage.is_cost_ceiling_reason)
     _llm_usage.forget_ceiling_refusal()
-    relaunched: list[str] = []
-    try:
-        relaunched = relaunch_budget_paused_pipelines(same_day=True)
-    except Exception as e:                                   # noqa: BLE001 - the change stands
-        logger.warning(f"admin: relaunch of the pipelines the ceiling stopped failed: {redact_keys(e)[:200]}")
-    return {"calls_resume": True, "pause_lifted": lifted, "relaunched": relaunched,
-            "cost_today_usd": round(spent, 4), "daily_cost_budget_usd": budget}
+    if _llm_usage.openai_paused():
+        _put_the_brake_pause_on()
+        return {"calls_resume": False, "brake_holds": True, "pause_lifted": lifted, "relaunched": [], **figures}
+    return {"calls_resume": True, "brake_holds": False, "pause_lifted": lifted,
+            "relaunched": _relaunch_today("ceiling raised"), **figures}
 
 
 def _after(changes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -505,12 +550,7 @@ def _after(changes: list[dict[str, Any]]) -> dict[str, Any]:
     return effects
 
 
-@app.put("/admin/limits", dependencies=[Depends(require_admin_key)])
-def put_admin_limits(changes: dict[str, Any] = Body(...)) -> dict[str, Any]:
-    """Set one or more limits: {name: value}, names from the allowlist only. Each value is
-    checked strictly (type, bounds, a finite number, a boolean is not a number); one bad name or
-    value refuses the whole request (422, `detail.errors` per name) and nothing is written.
-    Applied at once, logged (one line and one row per change), and the monitor follows."""
+def _put_limits(changes: Any) -> dict[str, Any]:
     try:
         done = _runtime_settings.apply(changes)
     except _runtime_settings.SettingsRejected as e:
@@ -521,7 +561,24 @@ def put_admin_limits(changes: dict[str, Any] = Body(...)) -> dict[str, Any]:
     return {"changed": done, "effects": effects, **_limits_payload()}
 
 
-@app.delete("/admin/limits/{name}", dependencies=[Depends(require_admin_key)])
+@app.put("/admin/limits", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+async def put_admin_limits(request: Request) -> dict[str, Any]:
+    """Set one or more limits: {name: value}, names from the allowlist only. Each value is
+    checked strictly (type, bounds, a finite number, a boolean is not a number); one bad name or
+    value refuses the whole request (422, `detail.errors` per name) and nothing is written.
+    Applied at once, logged (one line and one row per change), and the monitor follows.
+
+    The body is read here, AFTER the key has passed (`require_admin_key`): a declared body is
+    parsed before the dependencies run, and a malformed one answered 422 without the key, where
+    a route that does not exist answers 404. The work runs in the thread pool, off the loop."""
+    try:
+        changes = json.loads(await request.body())
+    except (ValueError, RecursionError):                     # not JSON, not UTF-8, too deep
+        raise HTTPException(status_code=422, detail={"errors": {"*": "the body is not valid JSON"}}) from None
+    return await run_in_threadpool(_put_limits, changes)
+
+
+@app.delete("/admin/limits/{name}", dependencies=[Depends(require_admin_key)], include_in_schema=False)
 def delete_admin_limit(name: str) -> dict[str, Any]:
     """Remove the override of `name`: back to the server's value (its file, else the code
     default). 422 for a name outside the allowlist."""

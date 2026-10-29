@@ -152,6 +152,14 @@ def _auto_pipeline_after_search() -> bool:
     return bool(_rs.value("AUTO_PIPELINE_AFTER_SEARCH"))
 
 
+#: Les tâches d'arrière-plan qu'une recherche finie lance avant le pipeline complet
+#: (reclassement, clustering et ses résumés payants, knowledge graph : cf. la fin de
+#: `_run_user_scenario_populate`), par scénario : {"started_at", "phase"}. Sa recherche se
+#: lit déjà « done » et aucun autre registre ne les tient ; le moniteur d'administration les
+#: lit ici (GET /admin/monitor).
+_POST_SEARCH_JOBS: dict[str, dict] = {}
+
+
 # ── Une page qui échoue se réessaie, un nombre BORNÉ de fois ─────────────────────
 # Neuf boucles de pagination sur onze s'arrêtaient au premier délai dépassé, au premier
 # 429 ou 5xx d'une page N : la source finissait en `error` avec les pages d'avant N, et
@@ -3622,56 +3630,69 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
     Ce qui attendait dans un pipeline vivant se relève, lui, ICI, avant le cross-encoder :
     le corpus de la recherche est écrit, donc toute étape encore en attente le lira, même
     si elle démarre pendant ce cross-encoder (cf. `_maps_left_to_pipeline`)."""
-    _pending_at_corpus = _maps_pending_in_pipeline(scenario_id)
-    _ce = None
+    import time as _pclock
+    # Inscrite au registre que lit le moniteur d'administration le temps de ses étapes : la
+    # recherche se lit déjà « done », et ce qui suit paie (Cohere, puis les résumés de
+    # clusters) avant même le pipeline complet.
+    _me = {"started_at": _pclock.time(), "phase": "rerank"}
+    _POST_SEARCH_JOBS[scenario_id] = _me
     try:
-        # Après une recherche, la question n'a pas changé : seuls les articles que la
-        # recherche vient d'ajouter n'ont pas de note. Les renvoyer tous à Cohere coûtait
-        # un corpus entier d'appels payants par recherche.
-        from .relevance import (_run_cross_encoder_rerank, needs_full_score_pass,  # lazy: relevance is loaded after this module
-                                note_full_score_pass)
-        _full = needs_full_score_pass(scenario_id, query, "rerank")
-        _ce = _run_cross_encoder_rerank(scenario_id, query, only_missing=not _full)
-        if _full and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
-            note_full_score_pass(scenario_id, query, "rerank")
-        if _ce.get("scored"):
-            logger.info(f"Post-populate cross-encoder {scenario_id}: {_ce['scored']}/"
-                        f"{_ce['candidates']} notés, {_ce['batches_failed']} lots en échec"
-                        f" ({'complet' if _full else 'manques seulement'}).")
-    except Exception as _ece:
-        logger.warning(f"cross-encoder arrière-plan {scenario_id}: {_ece}")
-        _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
+        _pending_at_corpus = _maps_pending_in_pipeline(scenario_id)
+        _ce = None
+        try:
+            # Après une recherche, la question n'a pas changé : seuls les articles que la
+            # recherche vient d'ajouter n'ont pas de note. Les renvoyer tous à Cohere coûtait
+            # un corpus entier d'appels payants par recherche.
+            from .relevance import (_run_cross_encoder_rerank, needs_full_score_pass,  # lazy: relevance is loaded after this module
+                                    note_full_score_pass)
+            _full = needs_full_score_pass(scenario_id, query, "rerank")
+            _ce = _run_cross_encoder_rerank(scenario_id, query, only_missing=not _full)
+            if _full and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
+                note_full_score_pass(scenario_id, query, "rerank")
+            if _ce.get("scored"):
+                logger.info(f"Post-populate cross-encoder {scenario_id}: {_ce['scored']}/"
+                            f"{_ce['candidates']} notés, {_ce['batches_failed']} lots en échec"
+                            f" ({'complet' if _full else 'manques seulement'}).")
+        except Exception as _ece:
+            logger.warning(f"cross-encoder arrière-plan {scenario_id}: {_ece}")
+            _ce = {"stopped": f"{type(_ece).__name__}: {_ece}"}
+        finally:
+            _job = _user_scenario_populate_jobs.get(scenario_id)
+            if _job is not None:
+                # « skipped » quand rien n'a pu être écrit (éteint, sans clé) : la page de
+                # recherche lisait « done » pour un reclassement qui n'avait rien écrit
+                # (audit A3-17).
+                _job["rerank_status"] = _rerank_status_after(_ce)
+        _st = None
+        if follow_with_pipeline:
+            _me["phase"] = "auto_pipeline"
+            try:
+                from .scenarios import _launch_full_pipeline
+                _st = _launch_full_pipeline(scenario_id, lang=lang)
+                logger.info(f"Auto full-pipeline après recherche {scenario_id}: {_st}")
+            except Exception as _e3:
+                logger.warning(f"Auto full-pipeline {scenario_id}: {_e3}")
+        _left = _maps_left_to_pipeline(scenario_id, _st, _pending_at_corpus)
+        plan = post_search_plan(_left)
+        if _left:
+            logger.info(f"Post-populate {scenario_id}: {', '.join(sorted(_left))} laissé(s) au pipeline complet.")
+        if plan["clustering"]:
+            _me["phase"] = "clustering"
+            try:
+                # clustering → cache DB, résumés dans la langue de l'interface qui a lancé la
+                # recherche (sinon la première ouverture attendait le LLM)
+                _run_clustering_background(scenario_id, True, lang)
+            except Exception as _e1:
+                logger.warning(f"Précalcul clustering {scenario_id}: {_e1}")
+        if plan["knowledge_graph"]:
+            _me["phase"] = "knowledge_graph"
+            try:
+                _precompute_user_kg(scenario_id)                 # knowledge graph → cache DB
+            except Exception as _e2:
+                logger.warning(f"Précalcul KG {scenario_id}: {_e2}")
     finally:
-        _job = _user_scenario_populate_jobs.get(scenario_id)
-        if _job is not None:
-            # « skipped » quand rien n'a pu être écrit (éteint, sans clé) : la page de
-            # recherche lisait « done » pour un reclassement qui n'avait rien écrit
-            # (audit A3-17).
-            _job["rerank_status"] = _rerank_status_after(_ce)
-    _st = None
-    if follow_with_pipeline:
-        try:
-            from .scenarios import _launch_full_pipeline
-            _st = _launch_full_pipeline(scenario_id, lang=lang)
-            logger.info(f"Auto full-pipeline après recherche {scenario_id}: {_st}")
-        except Exception as _e3:
-            logger.warning(f"Auto full-pipeline {scenario_id}: {_e3}")
-    _left = _maps_left_to_pipeline(scenario_id, _st, _pending_at_corpus)
-    plan = post_search_plan(_left)
-    if _left:
-        logger.info(f"Post-populate {scenario_id}: {', '.join(sorted(_left))} laissé(s) au pipeline complet.")
-    if plan["clustering"]:
-        try:
-            # clustering → cache DB, résumés dans la langue de l'interface qui a lancé la
-            # recherche (sinon la première ouverture attendait le LLM)
-            _run_clustering_background(scenario_id, True, lang)
-        except Exception as _e1:
-            logger.warning(f"Précalcul clustering {scenario_id}: {_e1}")
-    if plan["knowledge_graph"]:
-        try:
-            _precompute_user_kg(scenario_id)                 # knowledge graph → cache DB
-        except Exception as _e2:
-            logger.warning(f"Précalcul KG {scenario_id}: {_e2}")
+        if _POST_SEARCH_JOBS.get(scenario_id) is _me:
+            _POST_SEARCH_JOBS.pop(scenario_id, None)
 
 
 def _corpus_already_built(row) -> bool:

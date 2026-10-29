@@ -8,6 +8,7 @@ import {
   TONE_TEXT,
   adminHashRequested,
   barPercent,
+  ceilingHint,
   clearAdminKey,
   createAdminPoller,
   fetchAdminLimits,
@@ -16,6 +17,7 @@ import {
   formatClock,
   formatUsd,
   hasAdminKey,
+  isRateLimited,
   limitErrors,
   putAdminLimits,
   resetAdminLimit,
@@ -95,6 +97,8 @@ export function AdminMonitor() {
   const [open, setOpen] = useState<boolean>(() => adminHashRequested() && hasAdminKey());
   const [data, setData] = useState<MonitorPayload | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
+  /** The server answers 429: too many refused keys from this address, the right one included. */
+  const [limited, setLimited] = useState(false);
   const [limits, setLimits] = useState<LimitsPayload | null>(null);
   const [limitsError, setLimitsError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -129,11 +133,16 @@ export function AdminMonitor() {
           const d = await fetchAdminMonitor();
           setData(d);
           setReadError(null);
+          setLimited(false);
           setChecking(false);
           setPrompt(false);
         } catch (e) {
-          if (failed(e)) { setChecking(false); pollerRef.current?.stop(); }
-          else setReadError(e instanceof Error ? e.message : String(e));
+          // Whatever the failure, the check is over: the prompt says why, never "Loading..."
+          // for as long as the server refuses.
+          setChecking(false);
+          if (failed(e)) pollerRef.current?.stop();
+          else if (isRateLimited(e)) { setLimited(true); setReadError(null); }
+          else { setLimited(false); setReadError(e instanceof Error ? e.message : String(e)); }
           throw e;
         }
       },
@@ -173,8 +182,11 @@ export function AdminMonitor() {
     setAdminKey(keyDraft);
     setKeyDraft("");
     setKeyState("ok");
+    setLimited(false);
+    setReadError(null);
     setChecking(true);
     setHasKey(true);
+    pollerRef.current?.poke();                       // a poller already running reads the new key now
     try {
       if (adminHashRequested()) history.replaceState(null, "", window.location.pathname + window.location.search);
     } catch { /* no history API: the hash stays */ }
@@ -189,7 +201,8 @@ export function AdminMonitor() {
     setKeyState("ok");
   };
 
-  const applyLimits = async (call: () => Promise<LimitsPayload>, name: string) => {
+  /** True when the server took the change (the row closes its confirmation), false otherwise. */
+  const applyLimits = async (call: () => Promise<LimitsPayload>, name: string): Promise<boolean> => {
     setBusyName(name);
     try {
       const r = await call();
@@ -197,11 +210,14 @@ export function AdminMonitor() {
       setFieldErrors({});
       setLimitsError(null);
       pollerRef.current?.poke();                     // the spend bar follows the new ceiling now
+      return true;
     } catch (e) {
-      if (failed(e)) return;
+      if (failed(e)) return false;
       const errs = limitErrors(e);
       if (errs) setFieldErrors(errs);
-      else setFieldErrors({ [name]: t("admin.limits.unavailable").replace("{error}", e instanceof Error ? e.message : String(e)) });
+      else setFieldErrors({ [name]: isRateLimited(e) ? A("tooManyRefused")
+        : t("admin.limits.unavailable").replace("{error}", e instanceof Error ? e.message : String(e)) });
+      return false;
     } finally {
       setBusyName(null);
     }
@@ -231,6 +247,8 @@ export function AdminMonitor() {
         {checking && <p className="text-[11px] text-white/50">{A("loading")}</p>}
         {keyState === "refused" && <p className="text-[11px] text-rose-300">{A("refused")}</p>}
         {keyState === "absent" && <p className="text-[11px] text-amber-300">{A("notConfigured")}</p>}
+        {limited && <p role="status" className="text-[11px] text-rose-300">{A("tooManyRefused")}</p>}
+        {readError && <p role="status" className="text-[11px] text-rose-300">{A("readError").replace("{error}", readError)}</p>}
         <div className="flex justify-end gap-2">
           <button type="button" onClick={() => setPrompt(false)}
             className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 hover:bg-white/10">{A("promptCancel")}</button>
@@ -286,6 +304,7 @@ export function AdminMonitor() {
   const proc = data?.processes;
   const sys = data?.system;
   const worker = proc?.worker;
+  const reachedHint = spend ? ceilingHint(spend) : null;
   const panel = open && (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setOpen(false)}>
       <aside role="dialog" aria-modal="true" aria-label={A("title")} onClick={(e) => e.stopPropagation()}
@@ -312,6 +331,7 @@ export function AdminMonitor() {
               <button type="button" onClick={() => setPrompt(true)} className="ml-auto rounded-lg border border-white/15 px-2 py-0.5 text-white/80 hover:bg-white/10">{A("reenter")}</button>
             </p>
           )}
+          {limited && <p className="text-[11px] text-rose-300">{A("tooManyRefused")}</p>}
           {readError && <p className="text-[11px] text-rose-300">{A("readError").replace("{error}", readError)}</p>}
 
           {/* The emergency brake first: visible as soon as the panel opens. */}
@@ -347,7 +367,7 @@ export function AdminMonitor() {
                   <Figure label={A("spend.rate")} value={A("spend.perHour").replace("{usd}", formatUsd(spend.hourly_rate_usd))} />
                   <Figure label={A("spend.reachedAt")}
                     value={spend.ceiling_reached_at ? formatClock(spend.ceiling_reached_at, lang) : "-"}
-                    hint={spend.ceiling_reached_at ? undefined : A("spend.notBeforeReset")} />
+                    hint={reachedHint ? A(reachedHint) : undefined} />
                   <Figure label={A("spend.resetsAt")} value={formatClock(spend.budget_resets_at, lang)} hint={spend.budget_timezone} />
                   <Figure label={A("spend.calls5")} value={String(spend.calls_last_5m)} />
                 </div>
@@ -406,9 +426,13 @@ export function AdminMonitor() {
                     <p className="font-medium text-white">{A("processes.worker")}</p>
                     <p>{A("processes.workerPhase").replace("{phase}", t(`admin.processes.phases.${worker.phase}`).startsWith("admin.") ? worker.phase : t(`admin.processes.phases.${worker.phase}`))}</p>
                     {worker.cycle_started_at && (
+                      <p className="text-white/50">{A("processes.currentCycle")
+                        .replace("{time}", formatClock(worker.cycle_started_at, lang))}</p>
+                    )}
+                    {worker.last_cycle_ended_at && (
                       <p className="text-white/50">{A("processes.lastCycle")
-                        .replace("{start}", formatClock(worker.cycle_started_at, lang))
-                        .replace("{end}", formatClock(worker.cycle_ended_at, lang))}</p>
+                        .replace("{start}", formatClock(worker.last_cycle_started_at, lang))
+                        .replace("{end}", formatClock(worker.last_cycle_ended_at, lang))}</p>
                     )}
                     {worker.last_cycle && (
                       <p className="text-white/50">{A("processes.cycleSummary")

@@ -584,9 +584,15 @@ class ProviderWatch:
 # ── configuration ────────────────────────────────────────────────────────────
 
 def configure(engine) -> None:
-    """Give the module the SQLAlchemy engine to record into. Idempotent."""
+    """Give the module the SQLAlchemy engine to record into. Idempotent.
+
+    The admin panel's overrides (runtime_settings) get the same engine: every process that
+    meters its calls (the API, embed_corpus.py, scripts/extract_pico_batch.py) then reads the
+    emergency brake and a ceiling changed from the panel, not only the server's file. The
+    layer imports nothing of the application, so this forms no cycle."""
     global _engine
     _engine = engine
+    runtime_settings.configure(engine)
 
 
 def _flag(name: str, default: str = "1") -> bool:

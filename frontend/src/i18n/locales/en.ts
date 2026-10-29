@@ -29,6 +29,7 @@ export const en: Translations = {
     ceilingReached: "Ceiling reached",
     loading: "Loading…",
     readError: "Could not read: {error}",
+    tooManyRefused: "Too many refused admin keys from this address: try again in a few minutes.",
     spend: {
       title: "OpenAI spend",
       today: "Today (Geneva day)",
@@ -40,6 +41,8 @@ export const en: Translations = {
       perHour: "{usd} / h",
       reachedAt: "Ceiling reached around",
       notBeforeReset: "not before the reset",
+      alreadyReached: "already reached",
+      nothingLastHour: "nothing spent in the last hour",
       resetsAt: "Resets at",
       calls5: "Calls, last 5 minutes",
       byPurpose: "Today's cost by purpose",
@@ -79,6 +82,7 @@ export const en: Translations = {
         abstracts: "Missing abstracts",
         living_review: "Living review",
         learning: "Learned ranking",
+        post_search: "After the search",
       },
       step: "step {step}",
       age: "for {age}",
@@ -98,6 +102,7 @@ export const en: Translations = {
         no_openai_key: "no OpenAI key",
       },
       lastCycle: "Last cycle: {start} to {end}",
+      currentCycle: "Current cycle since {time}",
       cycleSummary: "{embedded} embeddings, {pico} PICO, {abstracts} abstracts, {relaunched} relaunched",
       picoInFlight: "{n} articles held right now by a PICO pass",
       picoDisabled: "Automatic PICO switched off",
@@ -149,8 +154,10 @@ export const en: Translations = {
       budgetRefuses: "The new ceiling is below today's spend: the next call will be refused, until midnight in Geneva.",
       budgetAllows: "Calls go on; the new ceiling applies from the next call.",
       budgetNoCeiling: "No ceiling any more: no call will be refused for the spend.",
+      budgetBrakeHolds: "The emergency brake still refuses every call: the new ceiling applies once it is released, and the pipelines of new scenarios the ceiling stopped today are relaunched then.",
       confirmBrakeOn: "Pull the brake: every paid OpenAI call (chat and embeddings) is refused at once. Pipelines, extractions, passes and the background worker stop at their next call, and the assistant stops answering, until the brake is released.",
       confirmBrakeOff: "Release the brake: OpenAI calls resume at once (within the daily ceiling).",
+      confirmResetSame: "Back to the server value ({value}): nothing changes now, the panel just stops overriding it.",
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
           label: "Daily spend ceiling",

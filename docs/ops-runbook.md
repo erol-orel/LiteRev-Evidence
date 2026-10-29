@@ -520,6 +520,14 @@ emergency brake: every paid call refused until it is released), `PICO_AUTOEXTRAC
 or next-day relaunch). The article caps are deliberately not there. Raising the ceiling above
 today's spend while it refuses calls lifts the refusal at once and relaunches the pipelines it
 stopped today, by the rule of the next day (scenarios new at the refusal only).
+If the brake is on at that moment, it still holds every call: those pipelines are relaunched
+when the brake is released.
+
+The brake and a ceiling changed here reach every process that meters its OpenAI calls, not
+only the API: `llm_usage.configure(engine)` gives the overrides its engine, so the nightly
+`embed_corpus.py` and a hand-run `scripts/extract_pico_batch.py` obey them too. A database that
+cannot be read keeps the overrides last read (the file's values only in a process that never
+read them), so a timed-out read does not release the brake.
 
 **A dashboard override wins over `/etc/literev-api.env`** until it is reset in the panel
 ("back to server value"): editing the file and restarting does not change a setting that has
