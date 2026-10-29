@@ -152,6 +152,9 @@ def ensure_document_columns(cur) -> bool:
                      ("study_design", "TEXT"), ("quality_score", "FLOAT"),
                      ("epi_params_json", "JSONB"), ("epi_params_at", "TIMESTAMP"),
                      ("oa_url", "TEXT"), ("oa_url_found_at", "TIMESTAMP"),
+                     # The date of the last full-text attempt (WP-10), read by the full-text
+                     # batch's selection and by the enrichment panel's `todo`.
+                     ("fulltext_checked_at", "TIMESTAMP"),
                      ("concepts_attempts", "INTEGER DEFAULT 0"),
                      ("has_fulltext", "BOOLEAN"),
                      ("project_context", "VARCHAR(32) DEFAULT 'literev'")):

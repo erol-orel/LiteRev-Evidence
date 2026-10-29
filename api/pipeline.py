@@ -288,9 +288,13 @@ def _ft_ncbi_get(url: str, params: dict, timeout: int = 20, use_key: bool = True
         return None
 
 
-def _ft_resolve_pmcid(ext_id: str, pmid_val, doi_val: str, email: str) -> str | None:
+def _ft_resolve_pmcid(ext_id: str, pmid_val, doi_val: str, email: str,
+                      fails: list | None = None) -> str | None:
     """Le PMCID d'un document : lu dans son identifiant externe, sinon demandé à NCBI
-    (esummary par PMID, puis le convertisseur d'identifiants PMC par DOI)."""
+    (esummary par PMID, puis le convertisseur d'identifiants PMC par DOI). Un PMCID resté
+    introuvable parce que NCBI n'a pas répondu le dit dans `fails` (`_ft_failure`) : PMC
+    n'a alors pas été demandé, et l'article n'est pas « sans accès ouvert »."""
+    _unanswered: list[str] = []
     if ext_id and "PMC" in ext_id.upper():
         _m = re.search(r"(\d{5,10})", ext_id)
         if _m:
@@ -305,7 +309,9 @@ def _ft_resolve_pmcid(ext_id: str, pmid_val, doi_val: str, email: str) -> str | 
     if _cand:
         _r2 = _ft_ncbi_get(f"{_NCBI_EUTILS_FT}/esummary.fcgi",
                            {"db": "pubmed", "id": _cand, "retmode": "json"})
-        if _r2 is not None and _r2.status_code == 200:
+        if _ft_unanswered(_r2):
+            _unanswered.append(_ft_failure("ncbi_esummary", _r2))
+        elif _r2.status_code == 200:
             try:
                 _aids = _r2.json().get("result", {}).get(_cand, {}).get("articleids", [])
                 for _aid in _aids:
@@ -321,13 +327,17 @@ def _ft_resolve_pmcid(ext_id: str, pmid_val, doi_val: str, email: str) -> str | 
         _r3 = _ft_ncbi_get(_PMC_IDCONV_URL,
                            {"ids": doi_val, "format": "json", "tool": "literev", "email": email},
                            use_key=False)
-        if _r3 is not None and _r3.status_code == 200:
+        if _ft_unanswered(_r3):
+            _unanswered.append(_ft_failure("pmc_idconv", _r3))
+        elif _r3.status_code == 200:
             try:
                 _recs = _r3.json().get("records", [])
                 if _recs and _recs[0].get("pmcid"):
                     return _recs[0]["pmcid"]
             except Exception:
                 pass
+    if fails is not None:
+        fails.extend(_unanswered)
     return None
 
 
@@ -374,6 +384,32 @@ def _ft_get(url, params=None, timeout=20, headers=None):
             _time.sleep(1)
     logger.debug(f"_ft_get {url}: all retries exhausted")
     return None
+
+
+def _ft_unanswered(r) -> bool:
+    """Un appel de l'étape texte intégral resté SANS réponse : rien n'a répondu (délai,
+    connexion, trois 429 : `_ft_get` et `_ft_ncbi_get` rendent None), ou le service a dit
+    sa panne (429, 5xx). Un 404 est une réponse : le service ne connaît pas l'article. PUR."""
+    if r is None:
+        return True
+    _code = int(getattr(r, "status_code", 0) or 0)
+    return _code == 429 or _code >= 500
+
+
+def _ft_failure(service: str, r) -> str:
+    """La raison d'un appel qui n'a pas rendu le texte : `<service>:no_answer` quand rien
+    n'a répondu, `<service>:http_<code>` sinon. PUR."""
+    return f"{service}:no_answer" if r is None else f"{service}:http_{getattr(r, 'status_code', 0)}"
+
+
+#: Les raisons d'un service qui n'a pas répondu (`_ft_failure` d'un appel `_ft_unanswered`).
+_FT_UNANSWERED_RE = re.compile(r":(?:no_answer|http_(?:429|5\d\d))$")
+
+
+def fulltext_unanswered(reasons) -> list[str]:
+    """Parmi les raisons d'un échec (`_fulltext_of`), celles d'un service qui n'a pas
+    répondu : l'article n'est pas « sans accès ouvert », sa recherche est à refaire. PUR."""
+    return [str(r) for r in (reasons or []) if _FT_UNANSWERED_RE.search(str(r))]
 
 
 def _parse_pmc_xml_ft(xml_str):
@@ -694,10 +730,8 @@ def _core_fulltext(ext_id: str, doi: str) -> tuple[str | None, str | None]:
                     headers=headers, timeout=30)
     else:
         return None, "core_api:no_identifier"
-    if r is None:
-        return None, "core_api:timeout"
-    if r.status_code != 200:
-        return None, f"core_api:http_{r.status_code}"
+    if r is None or r.status_code != 200:
+        return None, _ft_failure("core_api", r)
     try:
         body = r.json()
     except ValueError:
@@ -717,7 +751,13 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
     """Le texte intégral en accès ouvert d'un article, sa provenance, et pourquoi chaque
     source a échoué : PMC (Europe PMC puis NCBI, en XML), Unpaywall, bioRxiv/medRxiv,
     Semantic Scholar, OpenAlex, puis la copie de CORE, son texte par son API ou son PDF (les
-    PDF lus par pdftotext)."""
+    PDF lus par pdftotext).
+
+    Un service qui n'a pas répondu (rien, un 429, un 5xx) est nommé par `_ft_failure`
+    (`:no_answer`, `:http_429`, `:http_5xx`, que `fulltext_unanswered` reconnaît) : sans
+    texte, l'article est alors une ERREUR à redemander, non un article sans accès ouvert.
+    Ces pannes se perdaient : une réponse 4xx ou 5xx de `requests` est fausse en booléen, et
+    l'absence de réponse n'était pas toujours dite."""
     _ext_id = row["external_id"] or ""
     _doi = _normalize_doi(row["doi"] or "") or ""
     _pmid = row["pmid"] or ""
@@ -727,36 +767,36 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
     _email = _unpaywall_email()
 
     # Source 1 : PMC (les appels NCBI par le helper throttlé, cf. _ft_ncbi_get)
-    _pmcid = _ft_resolve_pmcid(_ext_id, _pmid, _doi, _email)
+    _pmcid = _ft_resolve_pmcid(_ext_id, _pmid, _doi, _email, fails=_fail)
     if _pmcid:
         _r_pmc = _ft_get(f"{_EPMC_BASE_FT}/{_pmcid}/fullTextXML", timeout=30)
-        if _r_pmc and _r_pmc.status_code == 200 and _r_pmc.text.strip().startswith("<"):
+        if _r_pmc is not None and _r_pmc.status_code == 200 and _r_pmc.text.strip().startswith("<"):
             _fulltext = _parse_pmc_xml_ft(_r_pmc.text)
             if _fulltext and len(_fulltext) > 500:
                 _source_used = f"europepmc:{_pmcid}"
             else:
                 _fulltext = None
                 _fail.append(f"europepmc:{_pmcid}:xml_parse_empty")
-        elif _r_pmc:
-            _fail.append(f"europepmc:{_pmcid}:http_{_r_pmc.status_code}")
+        else:
+            _fail.append(_ft_failure(f"europepmc:{_pmcid}", _r_pmc))
         if not _fulltext:
             _r_ncbi = _ft_fetch_pmc_xml(_pmcid)
-            if _r_ncbi and _r_ncbi.status_code == 200 and _r_ncbi.text.strip().startswith("<"):
+            if _r_ncbi is not None and _r_ncbi.status_code == 200 and _r_ncbi.text.strip().startswith("<"):
                 _fulltext = _parse_pmc_xml_ft(_r_ncbi.text)
                 if _fulltext and len(_fulltext) > 500:
                     _source_used = f"pmc:{_pmcid}"
                 else:
                     _fulltext = None
                     _fail.append(f"pmc:{_pmcid}:xml_parse_empty")
-            elif _r_ncbi:
-                _fail.append(f"pmc:{_pmcid}:http_{_r_ncbi.status_code}")
+            else:
+                _fail.append(_ft_failure(f"pmc:{_pmcid}", _r_ncbi))
     else:
         _fail.append("pmcid:not_resolved")
 
     # Source 2 : Unpaywall
     if not _fulltext and _doi and _doi.startswith("10."):
         _r_uw = _ft_get(f"https://api.unpaywall.org/v2/{_doi}", params={"email": _email})
-        if _r_uw and _r_uw.status_code == 200:
+        if _r_uw is not None and _r_uw.status_code == 200:
             try:
                 _uw_data = _r_uw.json()
                 _best = _uw_data.get("best_oa_location") or {}
@@ -778,10 +818,8 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                     _fail.append(f"unpaywall:not_oa(is_oa={_uw_data.get('is_oa')})")
             except Exception as _uw_e:
                 _fail.append(f"unpaywall:parse_error:{_uw_e}")
-        elif _r_uw:
-            _fail.append(f"unpaywall:http_{_r_uw.status_code}")
         else:
-            _fail.append("unpaywall:timeout")
+            _fail.append(_ft_failure("unpaywall", _r_uw))
     elif not _doi:
         _fail.append("unpaywall:skipped_no_doi")
 
@@ -789,7 +827,9 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
     if not _fulltext and _doi and _doi.startswith("10.1101/"):
         for _srv in ["biorxiv", "medrxiv"]:
             _r_bx = _ft_get(f"https://api.biorxiv.org/details/{_srv}/{_doi}/na/json")
-            if _r_bx and _r_bx.status_code == 200:
+            if _ft_unanswered(_r_bx):
+                _fail.append(_ft_failure(_srv, _r_bx))
+            elif _r_bx.status_code == 200:
                 try:
                     _coll = _r_bx.json().get("collection", [])
                     if _coll:
@@ -818,7 +858,7 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
             _r_ss = _ft_get(f"https://api.semanticscholar.org/graph/v1/paper/{_ss_id}",
                             params={"fields": "openAccessPdf,abstract"},
                             headers=s2_headers_paced() or None)
-            if _r_ss and _r_ss.status_code == 200:
+            if _r_ss is not None and _r_ss.status_code == 200:
                 try:
                     _oa_pdf = _r_ss.json().get("openAccessPdf")
                     if _oa_pdf and _oa_pdf.get("url"):
@@ -832,8 +872,8 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                         _fail.append("semanticscholar:no_oa_pdf")
                 except Exception as _ss_e:
                     _fail.append(f"semanticscholar:parse_error:{_ss_e}")
-            elif _r_ss:
-                _fail.append(f"semanticscholar:http_{_r_ss.status_code}")
+            else:
+                _fail.append(_ft_failure("semanticscholar", _r_ss))
         else:
             _fail.append("semanticscholar:no_identifier")
 
@@ -842,7 +882,7 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
         _oa_work_url = (f"https://api.openalex.org/works/{_ext_id}" if _ext_id.startswith("W")
                         else f"https://api.openalex.org/works/doi:{_doi}")
         _r_oa = _ft_get(_oa_work_url, params=openalex_params({"select": "open_access"}))
-        if _r_oa and _r_oa.status_code == 200:
+        if _r_oa is not None and _r_oa.status_code == 200:
             try:
                 _oa_info = _r_oa.json().get("open_access", {})
                 _oa_url = _oa_info.get("oa_url")
@@ -857,8 +897,8 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
                     _fail.append(f"openalex:not_oa(is_oa={_oa_info.get('is_oa')})")
             except Exception as _oa_e:
                 _fail.append(f"openalex:parse_error:{_oa_e}")
-        elif _r_oa:
-            _fail.append(f"openalex:http_{_r_oa.status_code}")
+        else:
+            _fail.append(_ft_failure("openalex", _r_oa))
 
     # Source 6 : la copie que CORE a moissonnée. CORE agrège des dépôts en accès ouvert, et son
     # API rend le texte qu'il en a déjà extrait : par son identifiant pour une notice venue de
@@ -883,25 +923,29 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
 
 
 #: Un article dont le texte a été cherché n'est pas recherché de nouveau avant ce délai,
-#: succès ou non : jusqu'à sept services étaient interrogés pour lui à CHAQUE passage de
-#: l'étape ou du lot, sans marque de tentative ni borne de temps (audit A1-09). La date de
-#: la tentative est `fulltext_checked_at`, posée à chaque essai ; `rows_without_fulltext`
-#: et `download_fulltext` la lisent, et le panneau de complétude la lira (WP-13).
+#: texte trouvé ou non : jusqu'à sept services étaient interrogés pour lui à CHAQUE passage
+#: de l'étape ou du lot, sans marque de tentative ni borne de temps (audit A1-09). La date
+#: de la tentative est `fulltext_checked_at`, posée quand les services ont RÉPONDU ; une
+#: erreur (un service sans réponse, le serveur en panne) n'en pose pas, et le passage
+#: suivant redemande l'article. `fulltext_todo_sql` la lit, pour le lot et pour son « à
+#: faire », `download_fulltext` aussi, et le panneau de complétude la lira (WP-13).
 FULLTEXT_RECHECK_AFTER_S = int(os.getenv("FULLTEXT_RECHECK_AFTER_S", "0") or 0) or 7 * 24 * 3600
 #: Les raisons d'un échec qui veulent dire « aucun texte lisible en accès ouvert », par
 #: opposition à une erreur d'un service ou du serveur, qu'un prochain passage peut lever.
 FULLTEXT_NOT_FOUND_REASONS = ("not_found", "0_chunks")
+#: La raison d'un article sans texte dont un service n'a pas répondu (`fulltext_unanswered`).
+FULLTEXT_UNANSWERED = "unanswered"
 
 
 def fulltext_recently_checked_sql(doc: str = "ld") -> str:
     """Vrai pour un article dont le texte a été cherché il y a moins de
-    FULLTEXT_RECHECK_AFTER_S secondes, succès ou non."""
+    FULLTEXT_RECHECK_AFTER_S secondes, texte trouvé ou non."""
     return (f"{doc}.fulltext_checked_at IS NOT NULL AND {doc}.fulltext_checked_at > "
             f"NOW() - make_interval(secs => {int(FULLTEXT_RECHECK_AFTER_S)})")
 
 
 def _stamp_fulltext_check(doc_id) -> None:
-    """La date de cette tentative, succès ou non."""
+    """La date de cette tentative, à laquelle les services ont répondu."""
     try:
         with engine.begin() as _c:
             _c.execute(text("UPDATE literature_document SET fulltext_checked_at = NOW() WHERE id = :did"),
@@ -928,27 +972,36 @@ def _recently_checked_ids(ids) -> set[int]:
 
 def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
     """Un article : son texte téléchargé, découpé et rangé ; (succès, raison d'un échec :
-    `not_found` ou `0_chunks` quand aucun texte lisible n'est en accès ouvert, le message
-    de l'erreur sinon). La tentative est datée (`fulltext_checked_at`) dans tous les cas."""
+    `not_found` ou `0_chunks` quand aucun texte lisible n'est en accès ouvert,
+    `unanswered` quand un service n'a pas répondu, le message de l'erreur sinon).
+
+    La tentative est datée (`fulltext_checked_at`) quand les services ont répondu, texte
+    trouvé ou non. Une erreur ne l'est pas : elle était datée comme le reste, si bien qu'une
+    panne d'un après-midi rangeait les articles en vol parmi les « sans accès ouvert » et
+    les écartait une semaine, sans compter une seule erreur (audit A5-26)."""
     try:
-        try:
-            _fulltext, _source_used, _fail = _fulltext_of(row)
-            if _fulltext and _source_used:
-                _chunks_ft = _chunk_text_ft(_fulltext)
-                if _chunks_ft:
-                    _insert_fulltext_chunks_ft(row["id"], _chunks_ft, _source_used, emb_client)
-                    return True, None
+        _fulltext, _source_used, _fail = _fulltext_of(row)
+        if _fulltext and _source_used:
+            _chunks_ft = _chunk_text_ft(_fulltext)
+            if _chunks_ft:
+                _insert_fulltext_chunks_ft(row["id"], _chunks_ft, _source_used, emb_client)
+                ok, why = True, None
+            else:
                 logger.warning(f"Fulltext doc {row['id']}: text retrieved but produced 0 chunks (source={_source_used})")
-                return False, "0_chunks"
+                ok, why = False, "0_chunks"
+        else:
+            _unanswered = fulltext_unanswered(_fail)
             _get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
-            logger.info(f"Fulltext unavailable doc {row['id']} (ext_id={_get('external_id') or ''}, "
-                        f"doi={_get('doi') or ''}): {' | '.join(_fail) or 'no_sources_tried'}")
-            return False, "not_found"
-        finally:
-            _stamp_fulltext_check(row["id"])
+            logger.info(f"Fulltext {'unanswered' if _unanswered else 'unavailable'} doc {row['id']} "
+                        f"(ext_id={_get('external_id') or ''}, doi={_get('doi') or ''}): "
+                        f"{' | '.join(_fail) or 'no_sources_tried'}")
+            ok, why = False, (FULLTEXT_UNANSWERED if _unanswered else "not_found")
     except Exception as _ft_e:
         logger.warning(f"Fulltext doc {row['id']}: {_ft_e}")
         return False, str(_ft_e) or "error"
+    if ok or why in FULLTEXT_NOT_FOUND_REASONS:
+        _stamp_fulltext_check(row["id"])
+    return ok, why
 
 
 #: Un article SANS texte intégral, c'est un article sans chunk de texte intégral : la
@@ -959,13 +1012,25 @@ NO_FULLTEXT_CHUNK_SQL = ("NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.doc
                          " AND c.chunk_type IN ('fulltext_section', 'full_text'))")
 
 
+def fulltext_todo_sql(retry_recent: bool = False) -> str:
+    """Ce qu'un lot « texte intégral » PREND (sur `ld`) : un article sans chunk de texte
+    intégral, moins ceux dont le texte a été cherché il y a moins de
+    FULLTEXT_RECHECK_AFTER_S, sauf `retry_recent`. La sélection du lot, d'un scénario ou de
+    la bibliothèque, et le « à faire » du panneau lisent CE prédicat, avant toute borne : la
+    bibliothèque reprenait ses mille premiers articles sans texte et les écartait après
+    coup, à chaque clic de la semaine, et le panneau comptait à faire ce que le lot ne
+    prendrait pas (audit A5-10, A5-02)."""
+    if retry_recent:
+        return f"({NO_FULLTEXT_CHUNK_SQL})"
+    return f"({NO_FULLTEXT_CHUNK_SQL} AND NOT ({fulltext_recently_checked_sql('ld')}))"
+
+
 def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None,
                           retry_recent: bool = False) -> list[dict]:
     """Les articles d'un scénario dont aucun texte intégral n'est rangé, dans la portée
     donnée (`relevant` : le sous-ensemble pertinent, `all` : tout le scénario), moins ceux
     dont le texte a été cherché il y a moins de FULLTEXT_RECHECK_AFTER_S, sauf
-    `retry_recent`."""
-    _recent = "" if retry_recent else f" AND NOT ({fulltext_recently_checked_sql('ld')})"
+    `retry_recent` (`fulltext_todo_sql`)."""
     with engine.connect() as conn:
         return [dict(r) for r in conn.execute(text(f"""
             SELECT ld.id, ld.external_id, ld.doi, ld.pmid, ld.source, ld.url
@@ -973,7 +1038,7 @@ def rows_without_fulltext(scenario_id: str, scope: str, limit: int | None = None
             JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
             WHERE ld.project_context = 'literev'
               AND ({scenario_scope_sql(scope, doc="ld", link="asn")})
-              AND {NO_FULLTEXT_CHUNK_SQL}{_recent}
+              AND {fulltext_todo_sql(retry_recent)}
             ORDER BY ld.id
             LIMIT :lim
         """), {"sid": scenario_id, "lim": limit}).mappings().fetchall()]
@@ -986,10 +1051,10 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
     la prochaine extraction (`extraction._needs_extraction`).
 
     Rend `total` (les lignes reçues), `fetched`, `failed` (aucun texte lisible en accès
-    ouvert), `errors` (un service ou le serveur a failli : la ligne vaut d'être
-    redemandée) et `skipped_recent` (cherchés il y a moins de FULLTEXT_RECHECK_AFTER_S,
-    non redemandés sauf `retry_recent`). Le lot disait `errors: 0` quoi qu'il arrive
-    (audit A5-26)."""
+    ouvert), `errors` (un service n'a pas répondu, ou le serveur a failli : la ligne n'est
+    pas datée et le prochain passage la redemande) et `skipped_recent` (cherchés il y a
+    moins de FULLTEXT_RECHECK_AFTER_S, non redemandés sauf `retry_recent`). Le lot disait
+    `errors: 0` quoi qu'il arrive (audit A5-26)."""
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
     _empty = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "skipped_recent": 0}

@@ -912,9 +912,12 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
 
     Le travail avance par pages et S'ARRÊTE au premier 429 de l'une ou l'autre source
     (`stopped`), au lieu d'insister jusqu'au bout de la liste sur le budget OpenAlex que
-    tout le serveur partage (audit A4-37). Écrit UNIQUEMENT le résumé : rien d'autre de la
-    notice n'est touché, et un article qui en reçoit un redevient scorable : son chunk est
-    réécrit et son score remis à NULL (`_after_abstracts_filled`, audit A4-32)."""
+    tout le serveur partage (audit A4-37). Les résumés que la page a déjà trouvés sont
+    écrits AVANT l'arrêt : un 429 d'OpenAlex, ou de Crossref au milieu de la page, jetait
+    ceux que Crossref venait de rendre, et un jour de budget OpenAlex épuisé ne comblait
+    rien. Écrit UNIQUEMENT le résumé : rien d'autre de la notice n'est touché, et un article
+    qui en reçoit un redevient scorable : son chunk est réécrit et son score remis à NULL
+    (`_after_abstracts_filled`, audit A4-32)."""
     import time as _t
     rows = _articles_missing_an_abstract(scenario_id)
     if limit and limit > 0:
@@ -928,22 +931,27 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
         for _start in range(0, len(rows), ABSTRACT_FETCH_PAGE):
             page = rows[_start:_start + ABSTRACT_FETCH_PAGE]
             found: dict[int, str] = {}
-            # Crossref d'abord, une notice à la fois : pas de budget partagé de ce côté.
-            for r in page:
-                doi = (r.get("doi") or "").strip()
-                got = crossref_by_doi(doi, strict_429=True)
-                abstract = (got or {}).get("abstract") or None
-                if abstract and len(abstract) > 30:
-                    found[int(r["id"])] = abstract
-                _t.sleep(ABSTRACT_FETCH_PAUSE_S)
-            # OpenAlex ensuite, UN appel pour ce qui manque encore dans la page.
-            rest = [r for r in page if int(r["id"]) not in found]
-            if rest:
-                by_doi = _openalex_abstracts_by_dois([(r.get("doi") or "") for r in rest])
-                for r in rest:
-                    abstract = by_doi.get((r.get("doi") or "").strip().lower())
+            try:
+                # Crossref d'abord, une notice à la fois : pas de budget partagé de ce côté.
+                for r in page:
+                    doi = (r.get("doi") or "").strip()
+                    got = crossref_by_doi(doi, strict_429=True)
+                    abstract = (got or {}).get("abstract") or None
                     if abstract and len(abstract) > 30:
                         found[int(r["id"])] = abstract
+                    _t.sleep(ABSTRACT_FETCH_PAUSE_S)
+                # OpenAlex ensuite, UN appel pour ce qui manque encore dans la page.
+                rest = [r for r in page if int(r["id"]) not in found]
+                if rest:
+                    by_doi = _openalex_abstracts_by_dois([(r.get("doi") or "") for r in rest])
+                    for r in rest:
+                        abstract = by_doi.get((r.get("doi") or "").strip().lower())
+                        if abstract and len(abstract) > 30:
+                            found[int(r["id"])] = abstract
+            except SourceRateLimited as e:
+                # L'arrêt est noté, la page écrite, puis le travail s'arrête : ce que Crossref
+                # a déjà rendu n'est pas jeté avec la page.
+                stopped = str(e)
             for r in page:
                 abstract = found.get(int(r["id"]))
                 if abstract:
@@ -957,11 +965,15 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
                             filled_ids.append(int(r["id"]))
                     except Exception as e:                   # noqa: BLE001
                         logger.warning(f"abstract write {r['id']}: {e}")
-                job["done"] = job.get("done", 0) + 1
+                # Une page arrêtée ne compte comme faites que les notices qu'elle a comblées :
+                # les autres n'ont pas reçu toutes leurs réponses.
+                if abstract or not stopped:
+                    job["done"] = job.get("done", 0) + 1
                 job["filled"] = len(filled_ids)
-    except SourceRateLimited as e:
-        stopped = str(e)
-        logger.warning(f"abstracts {scenario_id}: arrêt après {job.get('done', 0)} notices, {e}")
+            if stopped:
+                logger.warning(f"abstracts {scenario_id}: arrêt après {job.get('done', 0)} notices, "
+                               f"{len(filled_ids)} résumés écrits, {stopped}")
+                break
     except Exception as e:                                   # noqa: BLE001 - jamais fatal
         stopped = f"error: {e}"
         logger.warning(f"abstracts {scenario_id}: {e}")
