@@ -99,3 +99,29 @@ def test_the_four_aliases_the_audit_named_are_paired():
                  f"{GESICA}/concept-graph", f"{GESICA}/corpus"):
         assert ("GET", path) in routes
         assert ("GET", USER + path[len(GESICA):]) in routes
+
+
+#: Parameters a twin takes and its alias drops, known before this test was written. Each
+#: is a request the alias silently answers differently (a GESICA corpus page ignores its
+#: sort and its search box). They are listed so that none is added unseen; shrink the
+#: list, never grow it.
+_KNOWN_DROPPED = {
+    ("GET", f"{GESICA}/corpus"): {"abstract_chars", "no_abstract", "q", "relevant_only", "sort"},
+    ("POST", f"{GESICA}/upload-dataset"): {"auto_train", "lang"},
+    ("GET", f"{GESICA}/pico-bulk"): {"scope"},
+    ("GET", f"{GESICA}/pico"): {"offset", "scope"},
+}
+
+
+def test_no_alias_drops_a_parameter_of_its_twin():
+    """The Recount button of the portrait sent `?refresh=true`; the GESICA alias had no
+    such parameter, FastAPI dropped it, and the alias served the cached portrait (review
+    of WP-13). A parameter the twin takes is a parameter the alias passes."""
+    drift = []
+    for method, path, route, twin_path, twin in _pairs():
+        mine = {p.name for p in route.dependant.query_params}
+        theirs = {p.name for p in twin.dependant.query_params}
+        dropped = theirs - mine - _KNOWN_DROPPED.get((method, path), set())
+        if dropped:
+            drift.append(f"{method} {path} drops {sorted(dropped)} (twin {twin_path})")
+    assert not drift, "\n".join(drift)
