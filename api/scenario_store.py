@@ -237,6 +237,31 @@ def has_fulltext_chunk_sql(doc: str = "d") -> str:
     return f"({doc}.has_fulltext_chunk IS TRUE)"
 
 
+def title_abstract_cuttable_sql(doc: str = "d") -> str:
+    """Can the chunker cut `doc` into its `title_abstract` chunk? The rule of the two
+    writers of that chunk: the ingestion (api/sources.py, at least 30 characters of
+    content) and `_backfill_title_abstract_chunks` (api/relevance.py), which reads this
+    predicate: a document of the `literev` context, not a duplicate, with at least 30
+    characters of title and abstract. A document without a chunk that fails it ('Erratum.'
+    with no abstract) stays without one for good, so the indexing card does not wait for
+    it (`chunkless_uncuttable` in scenario_counts). NULL for a document without a
+    context, which a WHERE drops like FALSE: negate it with `IS NOT TRUE`. Pure."""
+    return (f"({doc}.project_context = 'literev'"
+            f" AND {doc}.is_duplicate IS NOT TRUE"
+            f" AND length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30)")
+
+
+def held_fulltext_ids_sql() -> str:
+    """Les documents dont on DÉTIENT le texte intégral, en UN ensemble : la règle même de
+    `has_fulltext_chunk_sql`, écrite pour un `id IN (...)` dans un WHERE, que PostgreSQL
+    lit une fois (une semi-jointure, servie par `ix_doc_chunk_type`). Le prédicat corrélé
+    posé dans un `COUNT(*) FILTER` est sondé ligne à ligne : sur le million de lignes de la
+    bibliothèque, deux sondes par ligne pour le seul statut global de l'enrichissement.
+    Pur."""
+    return (f"SELECT _fth.document_id FROM document_chunk _fth"
+            f" WHERE _fth.chunk_type IN ({_fulltext_types_sql()})")
+
+
 def _fulltext_types_sql() -> str:
     return ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
 
@@ -632,6 +657,10 @@ def scenario_counts_sql() -> str:
     status = screening_status_sql("d", "ars")
     fulltext = has_fulltext_chunk_sql("d")
     chunkless = "NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id)"
+    # The chunkless documents the chunker will never cut. The cheap test on the row comes
+    # first: an aggregate's FILTER is evaluated left to right and stops at the first
+    # false, so the chunk lookup runs only for the rare document that fails the rule.
+    uncuttable = f"{title_abstract_cuttable_sql('d')} IS NOT TRUE AND {chunkless}"
     in_range = "d.year BETWEEN 1800 AND EXTRACT(YEAR FROM CURRENT_DATE)::int"
     # Les notices sans résumé forment leur propre case : ni au-dessus, ni en dessous du
     # seuil, ni « non scorées » (leur score, s'il existe, ne lit que le titre et n'ouvre
@@ -664,6 +693,7 @@ def scenario_counts_sql() -> str:
                                AND {status} IS DISTINCT FROM 'excluded')      AS pending,
             COUNT(*) FILTER (WHERE {fulltext})                                AS with_fulltext,
             COUNT(*) FILTER (WHERE {chunkless})                               AS chunkless,
+            COUNT(*) FILTER (WHERE {uncuttable})                              AS chunkless_uncuttable,
             COUNT(*) FILTER (WHERE s.screated IS NOT NULL
                                AND d.created_at >= s.screated)                AS newly_fetched,
             COUNT(*) FILTER (WHERE s.screated IS NULL
@@ -683,7 +713,7 @@ def scenario_counts_sql() -> str:
 _COUNT_KEYS = ("total", "above_threshold", "below_threshold", "unscored", "scored",
                "no_abstract", "year_unknown",
                "reranked", "relevant", "included", "excluded", "pending",
-               "with_fulltext", "chunkless", "newly_fetched", "from_local",
+               "with_fulltext", "chunkless", "chunkless_uncuttable", "newly_fetched", "from_local",
                "years_covered", "journals_count")
 
 

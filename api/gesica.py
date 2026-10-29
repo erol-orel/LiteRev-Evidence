@@ -759,6 +759,9 @@ def get_scenario_corpus(
     fulltext_only: bool = False,
     source: str | None = None,
     threshold: float | None = None,
+    # "Load more" asks every scenario's later page this way (scenarioBase): passed on,
+    # so that the alias answers it as its twin does.
+    page_only: bool = False,
 ) -> dict[str, Any]:
     """Delegue a l'implementation user-scenario unifiee (pipeline unique).
 
@@ -772,7 +775,8 @@ def get_scenario_corpus(
     from .scenarios import get_user_scenario_corpus  # lazy: scenarios is loaded after this module
     return get_user_scenario_corpus(
         scenario_id, limit=limit, offset=offset, year_from=year_from, year_to=year_to,
-        fulltext_only=fulltext_only, source=source, threshold=threshold, abstract_chars=None)
+        fulltext_only=fulltext_only, source=source, threshold=threshold, abstract_chars=None,
+        page_only=page_only)
 
 
 def _get_scenario_name(scenario_id: str) -> str:

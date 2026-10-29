@@ -42,6 +42,19 @@ describe("indexingPending", () => {
   it("does not wait for chunks the worker gave up on", () => {
     expect(indexingPending(status({ total_pending_chunks: 0, given_up_chunks: 4 }))).toBe(false);
   });
+
+  it("does not wait for a document the chunker will never cut", () => {
+    // 'Erratum.' with no abstract: under 30 characters, no chunk for good. Counted as
+    // pending, it kept the card reading the status every 15 s with no end.
+    expect(indexingPending(status({ chunkless: 1, chunkless_pending: 0, chunkless_uncuttable: 1 })))
+      .toBe(false);
+    expect(indexingPending(status({ chunkless: 3, chunkless_pending: 2, chunkless_uncuttable: 1 })))
+      .toBe(true);
+  });
+
+  it("waits for every chunkless document in an answer older than the split", () => {
+    expect(indexingPending(status({ chunkless: 1 }))).toBe(true);
+  });
 });
 
 describe("indexingCoverage", () => {
@@ -61,6 +74,21 @@ describe("indexingCoverage", () => {
     }));
     expect(c).toMatchObject({ indexedDocs: 6, pendingDocs: 3, givenUpDocs: 1, complete: false });
     expect(c.indexedDocs + c.pendingDocs + c.givenUpDocs).toBe(c.total);
+  });
+
+  it("sets apart the documents the chunker will never cut, and completes without them", () => {
+    const c = indexingCoverage(status({
+      corpus_total: 10, chunkless: 3, chunkless_pending: 1, chunkless_uncuttable: 2,
+      total_pending_chunks: 0, docs_pending: 0, given_up_docs: 1,
+    }));
+    expect(c).toMatchObject({ pendingDocs: 1, uncuttableDocs: 2, givenUpDocs: 1, indexedDocs: 6, complete: false });
+    expect(c.indexedDocs + c.pendingDocs + c.givenUpDocs + c.uncuttableDocs).toBe(c.total);
+
+    const done = indexingCoverage(status({
+      corpus_total: 10, chunkless: 2, chunkless_pending: 0, chunkless_uncuttable: 2,
+      total_pending_chunks: 0, docs_pending: 0,
+    }));
+    expect(done).toMatchObject({ pendingDocs: 0, uncuttableDocs: 2, indexedDocs: 8, complete: true });
   });
 
   it("reads a status without the given-up documents as none given up", () => {
