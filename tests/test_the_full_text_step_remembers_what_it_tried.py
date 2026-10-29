@@ -114,6 +114,14 @@ def _checked(conn) -> dict:
         return {r[0]: r[1] for r in cur.fetchall()}
 
 
+def _later(conn, secs: int) -> None:
+    """The clock moved on by `secs`: every attempt of the three papers is that much older."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = fulltext_checked_at"
+                    " - make_interval(secs => %s) WHERE id = ANY(%s) AND fulltext_checked_at IS NOT NULL",
+                    (int(secs), list(IDS)))
+
+
 # ── A1-09: every attempt is dated, and a recent one is not repeated ───────────────
 def test_a_second_download_over_the_same_failing_rows_fetches_nothing(seeded, monkeypatch):
     asked: list = []
@@ -151,14 +159,31 @@ def test_a_service_failure_is_an_error_and_a_missing_text_is_not(seeded, monkeyp
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["errors"], rep["not_available"], rep["fetched"], rep["total"]) == (1, 2, 0, 3)
     assert "1 en erreur" in rep["message"]
-    # A missing text is dated; an error is not: it was stamped like the rest, and a failure
-    # of an afternoon set the article aside for a week as "no open access".
-    assert _checked(seeded) == {9861: False, 9862: True, 9863: True}, "an error is not dated"
-    # Asked again within the delay: the error, and only the error, is asked again.
+    # Every attempt is dated, errors included: an undated error was asked again at every
+    # pass, forever (A1-09).
+    assert _checked(seeded) == {i: True for i in IDS}, "an error is an attempt too"
+    # Asked again within the delay: nothing fetched, and the report says so.
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
-    assert (rep["total"], rep["errors"], rep["not_available"], rep["skipped_recent"]) == (1, 1, 0, 0)
+    assert (rep["total"], rep["errors"], rep["skipped_recent"]) == (0, 0, 0)
     out = P.download_fulltext([{"id": i} for i in IDS])
-    assert (out["skipped_recent"], out["errors"], out["failed"]) == (2, 1, 0)
+    assert (out["skipped_recent"], out["errors"], out["failed"]) == (3, 0, 0)
+    # An error comes back after a few hours, not a week; a missing text does not (A5-26).
+    assert 3600 <= P.FULLTEXT_ERROR_RETRY_S < P.FULLTEXT_RECHECK_AFTER_S
+    _later(seeded, P.FULLTEXT_ERROR_RETRY_S - 600)
+    assert P.rows_without_fulltext(SID, "all") == []
+    _later(seeded, 1200)
+    assert [r["id"] for r in P.rows_without_fulltext(SID, "all")] == [9861]
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
+    assert (rep["total"], rep["errors"], rep["not_available"]) == (1, 1, 0)
+
+
+def test_an_error_backdate_never_goes_past_the_recheck_delay(monkeypatch):
+    monkeypatch.setattr(P, "FULLTEXT_RECHECK_AFTER_S", 7 * 24 * 3600)
+    monkeypatch.setattr(P, "FULLTEXT_ERROR_RETRY_S", 6 * 3600)
+    assert P.fulltext_error_backdate_s() == 7 * 24 * 3600 - 6 * 3600
+    # A recheck delay shorter than the error's: the error waits the recheck delay, no more.
+    monkeypatch.setattr(P, "FULLTEXT_RECHECK_AFTER_S", 3600)
+    assert P.fulltext_error_backdate_s() == 0
 
 
 class _Answer:
@@ -233,14 +258,28 @@ def test_a_service_that_does_not_answer_is_an_error_and_is_asked_again(seeded, m
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["errors"], rep["not_available"], rep["fetched"], rep["total"]) == (2, 1, 0, 3)
     assert "2 en erreur" in rep["message"]
-    assert _checked(seeded) == {9861: False, 9862: False, 9863: True}, "an error is not dated"
-    # The next pass asks the two errors again; the services answer this time.
+    assert _checked(seeded) == {i: True for i in IDS}, "an error is an attempt too"
+    # A second pass over the same failing rows, errors included, asks nothing of any service
+    # within the error's delay: a day of spent OpenAlex budget re-ran the whole cascade, its
+    # 429 waits with it, at every step and every relaunch (A1-09).
+    asked = _services(monkeypatch, _outage)
+    assert P.rows_without_fulltext(SID, "all") == []
+    rows = [{"id": i, "external_id": f"crossref:wp10-{n}", "doi": f"10.5555/wp10.{n}", "pmid": None}
+            for i, n in zip(IDS, ("one", "two", "three"))]
+    out = P.download_fulltext(rows)
+    assert (out["fetched"], out["failed"], out["errors"], out["skipped_recent"]) == (0, 0, 0, 3)
+    assert asked == []
+    # After the error's delay, the two errors come back and the missing text does not; the
+    # services answer this time.
+    _later(seeded, P.FULLTEXT_ERROR_RETRY_S + 60)
     assert [r["id"] for r in P.rows_without_fulltext(SID, "all")] == [9861, 9862]
     asked = _services(monkeypatch, lambda url: _Answer(404))
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["errors"], rep["not_available"], rep["total"]) == (0, 2, 2)
     assert any("wp10.one" in u for u in asked) and not any("wp10.three" in u for u in asked)
-    assert _checked(seeded) == {i: True for i in IDS} and P.rows_without_fulltext(SID, "all") == []
+    # Answered, they are set aside for the whole recheck delay now.
+    _later(seeded, P.FULLTEXT_ERROR_RETRY_S + 60)
+    assert P.rows_without_fulltext(SID, "all") == []
 
 
 def test_retry_recent_is_offered_on_the_endpoint_behind_the_key(monkeypatch):
@@ -488,6 +527,58 @@ def test_the_abstracts_found_before_a_429_are_written_before_the_stop(seeded, mo
     with seeded.cursor() as cur:
         cur.execute("SELECT abstract FROM literature_document WHERE id = 9861")
         assert cur.fetchone()[0] == _LONG
+
+
+def test_an_openalex_429_stops_openalex_and_crossref_fills_the_next_pages(seeded, monkeypatch):
+    """OpenAlex's 429 stopped the whole job, Crossref with it although it shares no budget:
+    the page's Crossref misses stayed at the head of the list, and each rerun of the day
+    filled fewer abstracts than the one before."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET abstract = NULL WHERE id = 9863")
+    monkeypatch.setattr(A, "ABSTRACT_FETCH_PAUSE_S", 0.0)
+    monkeypatch.setattr(A, "ABSTRACT_FETCH_PAGE", 1)
+    crossref: list = []
+
+    def _cr(doi, strict_429=False):
+        crossref.append(doi)
+        return {"abstract": _LONG} if doi.endswith(".two") else None
+    openalex: list = []
+
+    def _spent(dois):
+        openalex.append(list(dois))
+        raise A.SourceRateLimited("OpenAlex: 429")
+    monkeypatch.setattr(A, "crossref_by_doi", _cr)
+    monkeypatch.setattr(A, "_openalex_abstracts_by_dois", _spent)
+    out = A.fetch_missing_abstracts(SID)
+    # Page one: Crossref misses, OpenAlex answers 429. Page two: Crossref fills it. Page
+    # three: Crossref misses, and OpenAlex is not asked again.
+    assert (out["candidates"], out["filled"], out["stopped"]) == (3, 1, "OpenAlex: 429")
+    assert crossref == ["10.5555/wp10.one", "10.5555/wp10.two", "10.5555/wp10.three"]
+    assert openalex == [["10.5555/wp10.one"]], "OpenAlex is knocked on once, not once per page"
+    with seeded.cursor() as cur:
+        cur.execute("SELECT id, abstract FROM literature_document WHERE id = ANY(%s) ORDER BY id", (list(IDS),))
+        assert dict(cur.fetchall()) == {9861: None, 9862: _LONG, 9863: None}
+        cur.execute("SELECT similarity_score FROM article_scenarios WHERE scenario_id = %s AND document_id = 9862",
+                    (SID,))
+        assert cur.fetchone()[0] is None, "the abstract of page two reaches the score"
+    # Done counts the filled paper only: one and three did not get OpenAlex's answer.
+    job = A._abstract_jobs[SID]
+    assert (job["stopped"], job["filled"], job["done"], job["running"]) == ("OpenAlex: 429", 1, 1, False)
+    # Crossref's own 429 after OpenAlex's: both are said, and the job stops there.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET abstract = NULL WHERE id = 9862")
+    crossref.clear()
+    openalex.clear()
+
+    def _cr_spent(doi, strict_429=False):
+        crossref.append(doi)
+        if doi.endswith(".two"):
+            raise A.SourceRateLimited("Crossref: 429")
+        return None
+    monkeypatch.setattr(A, "crossref_by_doi", _cr_spent)
+    out = A.fetch_missing_abstracts(SID)
+    assert out["stopped"] == "OpenAlex: 429, Crossref: 429" and out["filled"] == 0
+    assert crossref == ["10.5555/wp10.one", "10.5555/wp10.two"] and openalex == [["10.5555/wp10.one"]]
 
 
 def test_an_inverted_index_is_read_back_in_order():

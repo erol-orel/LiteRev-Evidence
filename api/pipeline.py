@@ -925,11 +925,18 @@ def _fulltext_of(row) -> tuple[str | None, str | None, list[str]]:
 #: Un article dont le texte a été cherché n'est pas recherché de nouveau avant ce délai,
 #: texte trouvé ou non : jusqu'à sept services étaient interrogés pour lui à CHAQUE passage
 #: de l'étape ou du lot, sans marque de tentative ni borne de temps (audit A1-09). La date
-#: de la tentative est `fulltext_checked_at`, posée quand les services ont RÉPONDU ; une
-#: erreur (un service sans réponse, le serveur en panne) n'en pose pas, et le passage
-#: suivant redemande l'article. `fulltext_todo_sql` la lit, pour le lot et pour son « à
+#: de la tentative est `fulltext_checked_at`, posée à CHAQUE essai, erreurs comprises
+#: (`_stamp_fulltext_check`). `fulltext_todo_sql` la lit, pour le lot et pour son « à
 #: faire », `download_fulltext` aussi, et le panneau de complétude la lira (WP-13).
 FULLTEXT_RECHECK_AFTER_S = int(os.getenv("FULLTEXT_RECHECK_AFTER_S", "0") or 0) or 7 * 24 * 3600
+#: Une ERREUR (un service sans réponse, le serveur en panne) revient plus tôt : au bout de
+#: ce délai, non d'une semaine. Datée comme le reste, une panne d'un après-midi écartait
+#: une semaine les articles en vol (audit A5-26) ; non datée, elle était redemandée à
+#: chaque passage, pour toujours : un jour de budget OpenAlex épuisé (429 jusqu'à minuit
+#: UTC), chaque étape et chaque relance redemandaient aux six services, attentes de 429
+#: comprises, tous les articles sans texte, et une erreur déterministe ne s'arrêtait
+#: jamais. Borné par FULLTEXT_RECHECK_AFTER_S.
+FULLTEXT_ERROR_RETRY_S = int(os.getenv("FULLTEXT_ERROR_RETRY_S", "0") or 0) or 6 * 3600
 #: Les raisons d'un échec qui veulent dire « aucun texte lisible en accès ouvert », par
 #: opposition à une erreur d'un service ou du serveur, qu'un prochain passage peut lever.
 FULLTEXT_NOT_FOUND_REASONS = ("not_found", "0_chunks")
@@ -939,17 +946,32 @@ FULLTEXT_UNANSWERED = "unanswered"
 
 def fulltext_recently_checked_sql(doc: str = "ld") -> str:
     """Vrai pour un article dont le texte a été cherché il y a moins de
-    FULLTEXT_RECHECK_AFTER_S secondes, texte trouvé ou non."""
+    FULLTEXT_RECHECK_AFTER_S secondes, texte trouvé ou non (moins de
+    FULLTEXT_ERROR_RETRY_S pour une erreur, cf. `_stamp_fulltext_check`)."""
     return (f"{doc}.fulltext_checked_at IS NOT NULL AND {doc}.fulltext_checked_at > "
             f"NOW() - make_interval(secs => {int(FULLTEXT_RECHECK_AFTER_S)})")
 
 
-def _stamp_fulltext_check(doc_id) -> None:
-    """La date de cette tentative, à laquelle les services ont répondu."""
+def fulltext_error_backdate_s() -> int:
+    """De combien la date d'une erreur est reculée pour qu'elle revienne au bout de
+    FULLTEXT_ERROR_RETRY_S, et non de FULLTEXT_RECHECK_AFTER_S : leur écart, jamais
+    négatif. PUR."""
+    return max(0, int(FULLTEXT_RECHECK_AFTER_S) - int(FULLTEXT_ERROR_RETRY_S))
+
+
+def _stamp_fulltext_check(doc_id, error: bool = False) -> None:
+    """La date de cette tentative, texte trouvé ou non. Une erreur est datée aussi, mais
+    reculée de `fulltext_error_backdate_s()` : le délai de FULLTEXT_RECHECK_AFTER_S, que
+    `fulltext_recently_checked_sql` mesure depuis cette date, s'achève alors au bout de
+    FULLTEXT_ERROR_RETRY_S. Une seule colonne, un seul prédicat : le lot, son « à faire »
+    et le panneau de complétude la lisent sans savoir s'il s'agissait d'une erreur."""
+    _back = fulltext_error_backdate_s() if error else 0
     try:
         with engine.begin() as _c:
-            _c.execute(text("UPDATE literature_document SET fulltext_checked_at = NOW() WHERE id = :did"),
-                       {"did": int(doc_id)})
+            _c.execute(text("UPDATE literature_document "
+                            "SET fulltext_checked_at = NOW() - make_interval(secs => CAST(:back AS double precision))"
+                            " WHERE id = :did"),
+                       {"did": int(doc_id), "back": int(_back)})
     except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
         logger.debug(f"fulltext_checked_at doc {doc_id}: {_e}")
 
@@ -975,10 +997,11 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
     `not_found` ou `0_chunks` quand aucun texte lisible n'est en accès ouvert,
     `unanswered` quand un service n'a pas répondu, le message de l'erreur sinon).
 
-    La tentative est datée (`fulltext_checked_at`) quand les services ont répondu, texte
-    trouvé ou non. Une erreur ne l'est pas : elle était datée comme le reste, si bien qu'une
-    panne d'un après-midi rangeait les articles en vol parmi les « sans accès ouvert » et
-    les écartait une semaine, sans compter une seule erreur (audit A5-26)."""
+    Chaque tentative est datée (`fulltext_checked_at`), erreurs comprises. Une erreur est
+    comptée comme telle et revient au bout de FULLTEXT_ERROR_RETRY_S, non d'une semaine :
+    datée comme le reste, une panne d'un après-midi rangeait les articles en vol parmi les
+    « sans accès ouvert » et les écartait une semaine (audit A5-26) ; non datée, elle était
+    redemandée à chaque passage, sans borne (audit A1-09)."""
     try:
         _fulltext, _source_used, _fail = _fulltext_of(row)
         if _fulltext and _source_used:
@@ -998,9 +1021,8 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
             ok, why = False, (FULLTEXT_UNANSWERED if _unanswered else "not_found")
     except Exception as _ft_e:
         logger.warning(f"Fulltext doc {row['id']}: {_ft_e}")
-        return False, str(_ft_e) or "error"
-    if ok or why in FULLTEXT_NOT_FOUND_REASONS:
-        _stamp_fulltext_check(row["id"])
+        ok, why = False, str(_ft_e) or "error"
+    _stamp_fulltext_check(row["id"], error=not (ok or why in FULLTEXT_NOT_FOUND_REASONS))
     return ok, why
 
 
@@ -1051,10 +1073,11 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
     la prochaine extraction (`extraction._needs_extraction`).
 
     Rend `total` (les lignes reçues), `fetched`, `failed` (aucun texte lisible en accès
-    ouvert), `errors` (un service n'a pas répondu, ou le serveur a failli : la ligne n'est
-    pas datée et le prochain passage la redemande) et `skipped_recent` (cherchés il y a
-    moins de FULLTEXT_RECHECK_AFTER_S, non redemandés sauf `retry_recent`). Le lot disait
-    `errors: 0` quoi qu'il arrive (audit A5-26)."""
+    ouvert), `errors` (un service n'a pas répondu, ou le serveur a failli : la ligne est
+    redemandée au bout de FULLTEXT_ERROR_RETRY_S) et `skipped_recent` (cherchés il y a
+    moins de FULLTEXT_RECHECK_AFTER_S, ou de FULLTEXT_ERROR_RETRY_S pour une erreur, non
+    redemandés sauf `retry_recent`). Le lot disait `errors: 0` quoi qu'il arrive (audit
+    A5-26)."""
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
     _empty = {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "skipped_recent": 0}
