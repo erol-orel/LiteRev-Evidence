@@ -1072,30 +1072,28 @@ def _reusable_spec(scenario_id: str, evidence_fingerprint: str) -> tuple[dict | 
 
 
 def _confirm_spec_is_current(scenario_id: str) -> bool:
-    """Date le spec actif d'aujourd'hui sans le réécrire : son évidence n'a pas bougé.
+    """Constate, daté d'aujourd'hui, que le spec actif est toujours celui de ce corpus : son
+    évidence n'a pas bougé. Rien d'autre n'est écrit.
 
-    La même règle que le rapport (`evidence._confirm_brief_is_current`) et les actions.
-    `variables_generated_at` est la date que lit le panneau de complétude : un spec
-    réutilisé sans être daté restait « plus vieux que le corpus » après toute passe qui
-    date le corpus sans changer le sous-ensemble pertinent, et le rebuild du panneau, qui
-    retombe sur cette réutilisation, n'y changeait rien. La date d'écriture du spec reste
-    `_meta.generated_at`, jamais touchée ici.
+    La même règle que le rapport (`evidence._confirm_brief_is_current`) et les actions : un
+    spec réutilisé sans être daté restait « plus vieux que le corpus » dans le panneau de
+    complétude après toute passe qui date le corpus sans changer le sous-ensemble
+    pertinent, et le rebuild du panneau, qui retombe sur cette réutilisation, n'y changeait
+    rien. Le panneau lit donc la plus récente des deux dates (cf. `outputs.SPEC_CURRENT_AT`).
 
-    La projection SEIR se juge périmée quand elle est plus vieille que le spec : celle qui
-    était à jour de CE spec est datée avec lui, et non recalculée pour les mêmes nombres
-    (audit A6-06). Une projection déjà périmée le reste. Ne lève pas."""
+    Le constat a SA colonne, `variables_confirmed_at`. Il réécrivait `variables_generated_at`,
+    qui n'est pas qu'une date de fraîcheur : l'onglet Variables l'affiche dans « validé par
+    un relecteur humain le », et `GET /model/spec` et la comparaison des propositions la
+    servent comme date du spec. Un spec validé le 1er octobre et réutilisé le 29 se disait
+    validé le 29, et la date bougeait encore à chaque passage du pipeline (revue de WP-08).
+
+    La projection SEIR n'est pas touchée non plus : elle se juge contre la date d'écriture
+    du spec (`seir._seir_cache_read`), qui ne bouge plus, et celle qui était à jour de CE
+    spec le reste sans être recalculée (audit A6-06). Ne lève pas."""
     try:
         with engine.begin() as conn:
             conn.execute(text("""
-                UPDATE scenario_settings
-                SET variables_generated_at = NOW(),
-                    seir_projection_generated_at = CASE
-                        WHEN seir_projection_json IS NOT NULL
-                         AND seir_projection_generated_at IS NOT NULL
-                         AND (variables_generated_at IS NULL
-                              OR seir_projection_generated_at >= variables_generated_at)
-                        THEN NOW() ELSE seir_projection_generated_at END,
-                    updated_at = NOW()
+                UPDATE scenario_settings SET variables_confirmed_at = NOW(), updated_at = NOW()
                 WHERE scenario_id = :sid
             """), {"sid": scenario_id})
         return True

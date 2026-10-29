@@ -166,7 +166,9 @@ def _ensure_user_scenarios_table() -> None:
             # ici la créerait avant lui, qui la trouverait présente et ne rattraperait rien.
             # Ce que le dernier pipeline FINI, et qui a produit ses sorties, a lu (question,
             # seuil, langue, nature : `pipeline_run_sha`), écrit avec `pipeline_done_at` : un
-            # épinglage qui ne change rien n'en relance pas un identique (audit A4-22).
+            # épinglage qui ne change rien n'en relance pas un identique (audit A4-22). Il
+            # n'est pas écrit quand le sous-ensemble pertinent a bougé après que le passage a
+            # commencé à le lire (cf. pipeline._sha_of_what_was_read).
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_sha VARCHAR(40)",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
@@ -1808,7 +1810,14 @@ def _pipeline_is_current(scenario_id: str, query: str | None, lang: str | None) 
     depuis : le relancer réécrirait la même chose (audit A4-22). Faux au moindre doute : une
     base sans les colonnes, un passage jamais fini ou fini sans toutes ses sorties (son
     empreinte n'est alors pas écrite, cf. `pipeline.pipeline_produced_its_outputs`), un
-    corpus qui a bougé."""
+    corpus qui a bougé.
+
+    « Depuis » se lit à `pipeline_done_at`, la fin du dernier passage allé au bout (la même
+    colonne qui dit qu'un scénario n'est plus neuf, cf. schema_boot.new_scenario_sql) : un
+    mouvement d'après la rend périmée. Un mouvement fait par un autre PENDANT le passage,
+    après qu'il a commencé à lire le sous-ensemble pertinent, compte aussi : la fin du
+    passage n'écrit alors pas d'empreinte (pipeline._sha_of_what_was_read), et l'épinglage
+    relance."""
     try:
         from .scenario_store import corpus_moved_at, is_stale
         with engine.connect() as _c:
