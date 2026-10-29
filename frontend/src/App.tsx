@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
 import { RecommendedActions } from "./components/RecommendedActions";
 import { fetchActivity } from "./lib/api";
-import type { ActivityItem } from "./lib/api";
+import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
 import { Activity, BarChart2, BookOpen, Cloud, Download, ExternalLink, FolderOpen, MapPin, AlertTriangle, Users, Pill, Radio, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap, Lock, KeyRound, Wrench, Trash2, PlayCircle, X } from "lucide-react";
 
@@ -86,6 +86,7 @@ import { QueryProposal } from "./components/QueryProposal";
 import { SourcePlanPanel } from "./components/SourcePlanPanel";
 import { SearchRerankChip, SearchRerankNotice } from "./components/SearchRerank";
 import { crossEncoderOnIn, rerankStep, searchScoreTooltip } from "./lib/crossEncoder";
+import { unrankedWarning } from "./lib/unranked";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import {
   combinedQueryText,
@@ -2215,11 +2216,11 @@ export default function App() {
   // Sources rejouées depuis le cache de la dernière recherche identique : explique
   // pourquoi une relance prend quelques secondes au lieu de la fédération complète.
   const [searchCachedSources, setSearchCachedSources] = useState<string[] | null>(null);
-  // Corpus construit mais NON CLASSÉ (le scoring sémantique n'a produit aucun score,
-  // clé OpenAI indisponible p. ex.). Ce n'est pas un échec de la recherche : les
-  // articles sont là et s'affichent, mais leur ORDRE et le seuil de similarité ne
-  // veulent rien dire, et l'interface doit le dire au lieu de les présenter comme
-  // classés par pertinence.
+  // Corpus construit mais NON CLASSÉ (le scoring sémantique n'a produit aucun score : le
+  // plafond quotidien de dépense, une pause, une clé absente...). Ce n'est pas un échec de
+  // la recherche : les articles sont là et s'affichent, mais leur ORDRE et le seuil de
+  // similarité ne veulent rien dire, et l'interface doit le dire, avec la cause que le
+  // serveur nomme (lib/unranked.ts), au lieu de les présenter comme classés par pertinence.
   const [searchUnranked, setSearchUnranked] = useState<string | null>(null);
   const [searchFinalizing, setSearchFinalizing] = useState(false);
   const [folders, setFolders] = useState<ScenarioFolder[]>([]);
@@ -2622,10 +2623,12 @@ export default function App() {
         if (activeSearchRef.current !== mySearch) return;   // une recherche plus récente a démarré → on abandonne
         let status = 'pending';
         let phase: 'local' | 'federation' | 'scoring' | 'done' | null = null;
+        let scoring: UnrankedScoring | null = null;
         try {
           const st = await fetchUserScenarioPopulateStatus(sid);
           status = st.status;
           phase = st.phase ?? null;
+          scoring = st.scoring ?? null;
           if (st.sources) setSearchSourceProgress(st.sources);
           if (st.cached_sources?.length) setSearchCachedSources(st.cached_sources);
           readErrors = 0;
@@ -2650,7 +2653,9 @@ export default function App() {
         // Corpus construit mais non classé : on SORT de la boucle comme pour 'done'
         // et on affiche les articles, avec l'avertissement. Les jeter derrière un
         // message d'échec serait faux : ils sont en base et lisibles.
-        if (status === 'unranked') { reachedDone = true; setSearchUnranked(t("search.corpusUnranked")); break; }
+        // La cause est celle que le serveur nomme (plafond du jour, pause, clé absente, rien
+        // à noter), jamais une supposition.
+        if (status === 'unranked') { reachedDone = true; setSearchUnranked(unrankedWarning(scoring, t)); break; }
         if (status === 'error') throw new Error(t("search.corpusBuildFailed"));
         // `not_started` : le serveur ne connaît pas (ou plus) ce travail. Après un
         // redémarrage, il est relancé et repasse « en cours » ; s'il ne l'est pas en deux

@@ -105,7 +105,12 @@ In platform.openai.com:
   `PIPELINE_EXTRACTION_WAIT_S`) settles the run when it ends: stopped by the ceiling, the
   run waits for the budget by the same rule; otherwise the pipeline counts as finished
   (`pipeline_done_at`). A scoring pass refused by the ceiling stops at the first refused
-  batch, charges no attempt to any article, and re-arms after midnight.
+  batch, charges no attempt to any article, and re-arms after midnight. A search whose
+  scoring produced no score at all ends `unranked` and says why
+  (`api/relevance.empty_scoring_reason`): `cost_ceiling`, with its figures and
+  `resumes_at`; `openai_paused`, with the pause's reason; `no_openai_key`;
+  `nothing_to_embed`; or `no_scores`, with the pass's error. It used to say "OpenAI key
+  unavailable?" whatever had happened.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
   Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`,
   `daily_cost_budget_usd`, `budget_resets_at`, and `estimated_usd` per row):

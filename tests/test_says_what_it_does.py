@@ -212,13 +212,17 @@ def test_an_unranked_corpus_is_its_own_status_not_done_and_not_error():
     warning that their order is not a relevance order."""
     import inspect
 
-    from api import pipeline
+    from api import pipeline, relevance
 
     src = inspect.getsource(pipeline._run_user_scenario_populate)
     assert '"status": "done" if _auto_ok[0] else "unranked"' in src
     assert '"st": "done" if _ok else "unranked"' in src
-    # The reason travels with the status, so the interface does not have to guess it.
-    assert '"reason_code": "no_scores"' in src
+    # The reason travels with the status, so the interface does not have to guess it, and it
+    # is the cause the scoring pass knows (tests/test_an_unranked_search_says_why.py), with
+    # "no_scores" for the one no known fact names.
+    assert '"scoring": _unranked_scoring' in src
+    assert "empty_scoring_reason(_cos_rep, _scorable, lang)" in src
+    assert relevance.EMPTY_SCORING_CAUSES[-1] == "no_scores"
 
 
 def test_the_interface_shows_an_unranked_corpus_instead_of_discarding_it():
@@ -230,7 +234,8 @@ def test_the_interface_shows_an_unranked_corpus_instead_of_discarding_it():
     root = pathlib.Path(__file__).resolve().parent.parent
     app_src = (root / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
     assert "status === 'unranked'" in app_src
-    assert "setSearchUnranked(t(\"search.corpusUnranked\"))" in app_src
+    # The warning carries the cause the server names (frontend/src/lib/unranked.ts).
+    assert "setSearchUnranked(unrankedWarning(scoring, t))" in app_src
     for loc in ("en", "fr"):
         text_loc = (root / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")
         assert "corpusUnranked:" in text_loc, f"{loc} is missing the warning string"
