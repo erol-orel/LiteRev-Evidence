@@ -98,6 +98,9 @@ def test_a_sweep_sends_the_long_abstract_and_the_stripped_query(monkeypatch):
         def mappings(self):
             return self
 
+        def scalars(self):                 # the gate side of a batch (`relevant_ids_among`)
+            return _Rows([])
+
         def all(self):
             return self._rows
 

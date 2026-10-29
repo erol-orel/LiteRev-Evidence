@@ -49,7 +49,7 @@ from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
 from .pipeline import _chunk_text_ft, _insert_fulltext_chunks_ft
 from .relevance import score_new_links
-from .scenario_store import _get_user_scenario_or_404, mark_corpus_moved
+from .scenario_store import _get_user_scenario_or_404, in_gate_sql, mark_corpus_moved
 from .sources import _ingest_doc_direct
 
 #: Files in one request, and bytes per file. A review's reference export is one file of
@@ -643,7 +643,7 @@ def add_records(scenario_id: str, records: list[dict], filename: str, include: b
 def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: str,
                     include: bool, out: list) -> bool:
     """One record of `add_records`, its report appended to `out`. Returns whether its
-    inclusion moved the relevant subset."""
+    link or its inclusion moved the relevant subset (`in_gate_sql`)."""
     moved = False
     pmid, doi = rec.get("pmid"), rec.get("doi")
     ext_id = f"pmid:{pmid}" if pmid else (doi if doi else f"upload:{digest}:{i}")
@@ -661,12 +661,16 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
         return False
     included, kept_decision, fulltext_stored = False, False, False
     with engine.begin() as c:
-        linked = c.execute(text("""
-            INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
+        # A link made without a score stays outside the gate, unless the threshold is zero:
+        # the gate says whether it moved the relevant subset (`in_gate_sql`).
+        _link = c.execute(text(f"""
+            INSERT INTO article_scenarios AS ars (document_id, scenario_id, similarity_score)
             VALUES (:d, :s, NULL)
             ON CONFLICT (document_id, scenario_id) DO NOTHING
-            RETURNING document_id
-        """), {"d": doc_id, "s": scenario_id}).scalar()
+            RETURNING ars.document_id, {in_gate_sql('ars')} AS inside
+        """), {"d": doc_id, "s": scenario_id}).first()
+        linked = _link[0] if _link is not None else None
+        moved = bool(_link is not None and _link[1])
         c.execute(text("""
             INSERT INTO scenario_additions (scenario_id, document_id, filename)
             VALUES (:s, :d, :f)
@@ -680,8 +684,8 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
             if status in ("included", "excluded"):
                 kept_decision = True
             else:
-                moved = _write_ars_screening(c, scenario_id, doc_id, "included", None,
-                                             f"Added by hand from {filename[:120]}", mark_moved=False)
+                moved |= _write_ars_screening(c, scenario_id, doc_id, "included", None,
+                                              f"Added by hand from {filename[:120]}", mark_moved=False)
                 included = True
     if rec.get("fulltext"):
         try:

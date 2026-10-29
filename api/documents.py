@@ -493,6 +493,14 @@ _SYNTHESIS_TIERS = {LEVEL_HIGH: 1.00, LEVEL_MODERATE: 0.68, LEVEL_LOW: 0.62, LEV
 _RAW_DESIGN_FOR_QUALITY = ("lower(coalesce(study_design, '') || ' ' || "
                            "coalesce(metadata_json->>'study_type', ''))")
 
+#: Les mots des deux paliers de FORME qu'A5-14 a retirés (méta-analyse 1.00, revue
+#: systématique 0.92). Un devis qui les portait a pu changer de palier sans se lire comme
+#: une synthèse : « systematic literature review » valait 0.92 par le seul mot
+#: « systematic », et `classify` la range en revue narrative, sans palier (plafonnée à
+#: 0.55). Le recalcul ciblé (`designs=synthesis`) les relit donc avec les synthèses.
+_FORMER_SYNTHESIS_TIER_WORDS = ("meta-analysis", "méta-analyse", "metaanalysis",
+                                "systematic review", "revue systématique", "systematic")
+
 
 def _design_tier_score(study_design: str | None) -> float | None:
     """Score 0–1 du devis d'étude d'après la pyramide des preuves, ou None si inconnu.
@@ -966,17 +974,22 @@ def recompute_quality_scores(
     `after_id` : le curseur d'un lot à l'autre (`next_after_id` de la réponse). Sans lui,
     `only_missing=false` relisait toujours les mêmes premières lignes, et « relancez tant
     que scanned == limit » ne finissait jamais. `designs=synthesis` borne le calcul aux
-    articles dont le devis se lit comme une synthèse, les seuls dont le palier a changé
-    quand il est passé par le niveau GRADE (audit A5-14). Un lot s'écrit en UNE
-    transaction.
+    articles dont le palier a pu changer quand une synthèse est passée par le niveau
+    GRADE (audit A5-14) : ceux dont le devis se lit comme une synthèse, ET ceux qui
+    portaient un mot des deux paliers retirés (`_FORMER_SYNTHESIS_TIER_WORDS`). Les
+    seconds manquaient : une « systematic literature review » gardait son ancien score de
+    0.92, et avec lui son poids dans la mise en commun, quand le même devis arrivé après
+    le déploiement recevait le nouveau. Un lot s'écrit en UNE transaction.
     """
     if designs not in (None, "", "synthesis"):
         raise HTTPException(status_code=422, detail="designs : 'synthesis' ou rien.")
-    from .study_design import synthesis_design_sql
+    from .study_design import design_words_sql, synthesis_design_sql
     where_missing = "AND (quality_score IS NULL OR quality_score = 0)" if only_missing else ""
     where_scenario = ("AND id IN (SELECT document_id FROM article_scenarios WHERE scenario_id = :sid)"
                       if scenario_id else "")
-    where_design = (f"AND {synthesis_design_sql(_RAW_DESIGN_FOR_QUALITY)}" if designs == "synthesis" else "")
+    where_design = (f"AND ({synthesis_design_sql(_RAW_DESIGN_FOR_QUALITY)}"
+                    f" OR {design_words_sql(_RAW_DESIGN_FOR_QUALITY, _FORMER_SYNTHESIS_TIER_WORDS)})"
+                    if designs == "synthesis" else "")
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT id, year, citation_count, open_access, study_design, sample_size,

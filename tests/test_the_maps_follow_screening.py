@@ -145,6 +145,19 @@ def test_a_decision_that_moves_no_article_keeps_them(corpus):
     assert _caches(corpus) == ("fresh", "fresh", "fresh")
 
 
+def test_a_decision_is_a_move_only_when_it_crosses_the_gate(corpus):
+    """The side is the gate's, not the status's (audit A3-18): excluding a paper below the
+    threshold, or including one already above it, leaves the relevant subset as it was,
+    and dated every paid map stale all the same."""
+    c = _client()
+    assert c.post(f"/user-scenarios/{SID}/articles/4/screen?status=excluded", headers=KEY).status_code == 200
+    assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=included", headers=KEY).status_code == 200
+    assert _caches(corpus) == ("fresh", "fresh", "fresh"), "a decision that moved no article dated the maps"
+    # Excluding the paper that was IN (above the threshold, included by hand) moves it out.
+    assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=excluded", headers=KEY).status_code == 200
+    assert _caches(corpus) == ("stale", "gone", "stale")
+
+
 def test_a_double_blind_agreement_and_an_arbitration_move_them_too(corpus):
     c = _client()
     vote = lambda doc, status, code: c.post(  # noqa: E731
@@ -172,13 +185,20 @@ class _SyncThread:
         self.target(*self.args, **self.kwargs)
 
 
-def test_a_corpus_rebuild_moves_them(corpus, monkeypatch):
-    """Even when the scoring that follows changes nothing: the membership itself moved."""
+def _rebuild_dropping(corpus, monkeypatch, dropped: list[int]):
+    """A rebuild whose boolean match leaves `dropped` out of the corpus (their links are
+    deleted, as `_set_scenario_corpus` does), the scoring that follows changing nothing."""
     import threading
     monkeypatch.setattr(threading, "Thread", _SyncThread)
+
+    def _set(sid, ids):
+        with corpus.cursor() as cur:
+            cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s AND document_id = ANY(%s)",
+                        (sid, dropped))
+        return len(ids)
     patch_app(monkeypatch, "_generate_search_strategy", lambda q: {"general": "dengue"})
-    patch_app(monkeypatch, "_boolean_corpus_ids", lambda boolean, filters: [1, 2])
-    patch_app(monkeypatch, "_set_scenario_corpus", lambda sid, ids: len(ids))
+    patch_app(monkeypatch, "_boolean_corpus_ids", lambda boolean, filters: [1, 2, 3, 4])
+    patch_app(monkeypatch, "_set_scenario_corpus", _set)
     patch_app(monkeypatch, "_dedup_scenario_links", lambda sid: 0)
     patch_app(monkeypatch, "_load_prisma_identification", lambda sid: None)
     patch_app(monkeypatch, "_store_prisma_identification", lambda sid, figs: None)
@@ -186,8 +206,21 @@ def test_a_corpus_rebuild_moves_them(corpus, monkeypatch):
     patch_app(monkeypatch, "_run_cross_encoder_rerank", lambda *a, **k: {"scored": 0})
     out = main.rebuild_corpus(SID)
     assert out["status"] == "started"
-    assert _caches(corpus) == ("stale", "gone", "stale")
     assert main._RERANK_JOBS[SID]["status"] == "done"
+
+
+def test_a_corpus_rebuild_moves_them(corpus, monkeypatch):
+    """Even when the scoring that follows changes nothing: a relevant paper left the
+    corpus with its link (paper 2, above the threshold)."""
+    _rebuild_dropping(corpus, monkeypatch, [2])
+    assert _caches(corpus) == ("stale", "gone", "stale")
+
+
+def test_a_rebuild_that_moves_only_links_outside_the_gate_keeps_them(corpus, monkeypatch):
+    """Paper 4 is below the threshold: its link leaving changes no relevant article, and
+    a rebuild compared the raw link set, so it dated every paid map (audit A3-18)."""
+    _rebuild_dropping(corpus, monkeypatch, [4])
+    assert _caches(corpus) == ("fresh", "fresh", "fresh")
 
 
 def test_moving_the_threshold_also_forgets_the_clustering_held_in_memory(corpus):

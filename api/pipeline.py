@@ -26,7 +26,8 @@ from .documents import (
 from .scenario_store import (ScenarioDeleted, _get_scenario_threshold, _get_user_scenario_or_404,
                              clean_after_deleted_scenario, has_abstract_sql,
                              has_fulltext_chunk_sql, mark_corpus_moved,
-                             pipeline_enrich_scope, scenario_deleted, scenario_row_exists,
+                             pipeline_enrich_scope, relevant_subset_digest,
+                             scenario_deleted, scenario_row_exists,
                              scenario_scope_sql, scenario_threshold_info)
 from .search import (
     DOAJ_MAX_QUERY_CHARS,
@@ -1933,6 +1934,15 @@ def _run_user_scenario_populate(
                 {"sid": scenario_id}).scalars().all()]
     except Exception as _e_prev:
         logger.warning(f"Populate {scenario_id}: corpus précédent non relevé ({_e_prev})")
+    # Et le sous-ensemble PERTINENT d'avant, à son empreinte : c'est lui, et non l'ensemble
+    # brut des liens, que la recherche compare à la fin pour dater le corpus
+    # (`_date_a_moved_corpus`). Illisible, il reste None, et la recherche date.
+    _previous_relevant: tuple[int, str] | None = None
+    try:
+        with engine.connect() as _plc:
+            _previous_relevant = relevant_subset_digest(_plc, scenario_id)
+    except Exception as _e_prev:
+        logger.warning(f"Populate {scenario_id}: sous-ensemble pertinent précédent non relevé ({_e_prev})")
 
     # ── Étape 0 : Linking depuis la base locale (séquentiel, rapide) ─────────
     # Le CORPUS est défini par une correspondance LEXICALE (requête booléenne),
@@ -3607,32 +3617,6 @@ def _run_user_scenario_populate(
                     f"{'multi ' + '/'.join(_facet_ops(_sub_queries, _combinator)) if _sub_queries else 'mono'})"
                     + (f" ; fédération incomplète ({', '.join(_incomplete_sources) or 'budget'}) : "
                        f"les {len(_keep)} liens d'avant la recherche restent" if _keep is not None else ""))
-        # UNE RECHERCHE QUI CHANGE LE CORPUS LE DATE, comme les huit autres chemins qui le
-        # déplacent. Elle ne le faisait pas, et c'est le plus gros mouvement de tous :
-        # mesuré sur la revue exposition COVID, la reprise a porté le corpus de 86 716 à
-        # 112 182 liens sans que `corpus_moved_at` bouge (il portait encore la date du
-        # scoring de la veille). Un artefact reconstruit entre cette recherche et le
-        # prochain scoring se disait donc à jour en décrivant un corpus 25 000 articles
-        # plus petit : exactement ce que la datation existe pour empêcher. La comparaison
-        # porte sur l'ENSEMBLE des liens, pas sur leur nombre, parce qu'une recherche peut
-        # en échanger un contre un autre ; et un rejeu qui ne change rien ne date rien, de
-        # sorte qu'il n'efface pas les caches gratuits pour rien.
-        if _previous_links is not None:
-            try:
-                with engine.begin() as _mc:
-                    # L'appartenance TELLE QU'ELLE EST, relue après le gel : c'est
-                    # `_set_scenario_corpus` qui décide (il garde aussi les liens qu'un
-                    # relecteur a jugés), et une comparaison reconstruite ici dériverait
-                    # de ce qu'il fait. Une requête indexée sur une colonne de clé.
-                    _now_links = {int(x) for x in _mc.execute(text(
-                        "SELECT document_id FROM article_scenarios WHERE scenario_id = :sid"),
-                        {"sid": scenario_id}).scalars().all()}
-                    if _now_links != set(_previous_links):
-                        mark_corpus_moved(_mc, scenario_id)
-                        logger.info(f"Populate {scenario_id}: corpus daté comme déplacé "
-                                    f"({len(_previous_links)} → {len(_now_links)} liens)")
-            except Exception as _e_moved:                    # noqa: BLE001 - jamais bloquant
-                logger.warning(f"Populate {scenario_id}: corpus non daté ({_e_moved})")
     except Exception as _e_corpus:
         logger.warning(f"Rebuild corpus {scenario_id}: {_e_corpus}")
 
@@ -3810,6 +3794,13 @@ def _run_user_scenario_populate(
         except Exception as _e_pi:
             logger.warning(f"Populate {scenario_id}: chiffres PRISMA non stockés: {_e_pi}")
 
+        # ── Une recherche qui déplace le sous-ensemble pertinent le date ─────
+        # Après le gel ET la dédup (qui recopie un résumé sur le survivant), avant le
+        # scoring, qui date lui-même ce qu'il fait entrer (cf. `_date_a_moved_corpus`). Pas
+        # pour un scénario supprimé : la date recréerait sa ligne de réglages.
+        if not _scenario_gone():
+            _date_a_moved_corpus(scenario_id, _previous_relevant)
+
         # ── Scores sémantiques (cosinus) - SANS suppression ─────────────────
         # Soft filter : le seuil filtre l'affichage et l'aval, JAMAIS par
         # suppression. Réduire le seuil fait donc réapparaître des articles.
@@ -3979,6 +3970,10 @@ def _run_user_scenario_populate(
 
     except Exception as e:
         logger.error(f"Populate user_scenario {scenario_id} fatal: {e}", exc_info=True)
+        # Le gel a pu déplacer le sous-ensemble pertinent avant l'erreur : il est daté,
+        # sauf pour un scénario supprimé (la date recréerait sa ligne de réglages).
+        if not _scenario_gone():
+            _date_a_moved_corpus(scenario_id, _previous_relevant)
         if _pipeline_callback is None:
             _user_scenario_populate_jobs[scenario_id] = {
                 **(_user_scenario_populate_jobs.get(scenario_id) or {}),   # complétée, pas remplacée
@@ -3995,6 +3990,36 @@ def _run_user_scenario_populate(
         except Exception as _e2:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"populate_status=error {scenario_id}: {_e2}")
         return 0
+
+
+def _date_a_moved_corpus(scenario_id: str, before: tuple[int, str] | None) -> bool:
+    """UNE RECHERCHE QUI DÉPLACE LE SOUS-ENSEMBLE PERTINENT LE DATE, comme les autres
+    chemins qui le déplacent. Elle ne le faisait pas, et c'est le plus gros mouvement de
+    tous : mesuré sur la revue exposition COVID, la reprise a porté le corpus de 86 716 à
+    112 182 liens sans que `corpus_moved_at` bouge.
+
+    `before` est l'empreinte du sous-ensemble pertinent relevée avant la recherche
+    (`relevant_subset_digest`), comparée à celle d'après : le sous-ensemble tel qu'il est,
+    relu (`_set_scenario_corpus` décide, et garde les liens qu'un relecteur a jugés), et à
+    son empreinte, non à son nombre, parce qu'une recherche peut échanger un article
+    contre un autre. La comparaison portait sur l'ensemble BRUT des liens : deux cents
+    liens arrivés sans score, donc hors de la porte, rendaient « périmés » tous les
+    résultats payés, et le panneau proposait de les repayer (audit A3-18). Ceux qui
+    entrent par leur score, le passage de scoring les date. Un rejeu qui ne change rien
+    ne date rien, et n'efface pas les caches gratuits pour rien ; une empreinte d'avant
+    illisible (None) date, faute de pouvoir dire que rien n'a bougé. Jamais bloquant."""
+    try:
+        with engine.begin() as _mc:
+            now = relevant_subset_digest(_mc, scenario_id)
+            if now == before:
+                return False
+            mark_corpus_moved(_mc, scenario_id)
+        logger.info(f"Populate {scenario_id}: corpus daté comme déplacé "
+                    f"({before[0] if before else '?'} → {now[0]} articles pertinents)")
+        return True
+    except Exception as _e_moved:                            # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Populate {scenario_id}: corpus non daté ({_e_moved})")
+        return False
 
 
 def _populate_heartbeat(scenario_id: str, pipeline_callback, progress: dict | None = None) -> None:

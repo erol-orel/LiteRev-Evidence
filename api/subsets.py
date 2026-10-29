@@ -35,7 +35,9 @@ from .scenario_store import (
     mark_corpus_moved,
     _get_scenario_threshold,
     _get_user_scenario_or_404,
+    in_gate_sql,
     relevant_gate_sql,
+    relevant_ids_among,
 )
 
 # Ce préfixe est la SIGNATURE des exclusions posées ici : l'annulation ne défait que
@@ -807,7 +809,9 @@ def _reset_corpus_caches(conn, scenario_id: str) -> None:
     décrivent celui d'avant. MÊME chemin que le curseur de seuil et que les passes de
     scoring (`mark_corpus_moved`), pour qu'un résultat ajouté demain ne soit pas traité
     d'une façon ici et d'une autre là : ce qui se refait pour rien est effacé, ce qui se
-    paie est gardé et daté."""
+    paie est gardé et daté. Appelée quand un article a changé de côté de la porte
+    (`in_gate_sql`), la règle de tous les chemins : un découpage qui n'exclut que des
+    articles déjà dehors, ou une annulation qui n'en fait rentrer aucun, ne date rien."""
     mark_corpus_moved(conn, scenario_id)
 
 
@@ -914,6 +918,7 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any],
         # NULL, si bien qu'un article rescapé à la main puis exclu par un découpage
         # revenait « en attente, sans motif » : sous le seuil et sans inclusion, il
         # quittait le corpus pertinent, et le travail du relecteur avec lui.
+        _was = relevant_ids_among(conn, scenario_id, ids)
         n = conn.execute(text("""
             UPDATE article_scenarios
             SET prior_screening_status = COALESCE(prior_screening_status, screening_status),
@@ -923,7 +928,8 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any],
                 screened_at = NOW()
             WHERE scenario_id = :sid AND document_id = ANY(:ids)
         """), {"sid": scenario_id, "ids": ids, "reason": reason}).rowcount or 0
-        _reset_corpus_caches(conn, scenario_id)
+        if _was != relevant_ids_among(conn, scenario_id, ids):
+            _reset_corpus_caches(conn, scenario_id)
     logger.info(f"subset apply {scenario_id}: {n} articles excluded ({reason}); "
                 f"{plan['kept_manual']} inclusion(s) manuelle(s) laissée(s) en place")
     return {**_public(plan), "applied": int(n), "status": "applied", "reason": reason,
@@ -965,8 +971,9 @@ def undo_scenario_subset(scenario_id: str, reason: str | None = None,
         # inclusion manuelle recouverte par une restriction de portée revient
         # inclusion, avec son motif. À défaut d'état conservé (découpage appliqué par
         # une version antérieure), on retombe sur 'pending', l'ancien comportement.
-        n = conn.execute(text(f"""
-            UPDATE article_scenarios
+        # Un article exclu est hors de la porte : il n'a changé de côté que s'il y rentre.
+        back = conn.execute(text(f"""
+            UPDATE article_scenarios ars
             SET screening_status = COALESCE(prior_screening_status, 'pending'),
                 screening_reason = prior_screening_reason,
                 prior_screening_status = NULL,
@@ -974,8 +981,11 @@ def undo_scenario_subset(scenario_id: str, reason: str | None = None,
                 screened_at = NOW()
             WHERE scenario_id = :sid AND screening_status = 'excluded'
               AND screening_reason LIKE :pfx{extra}
-        """), params).rowcount or 0
-        _reset_corpus_caches(conn, scenario_id)
+            RETURNING {in_gate_sql('ars')} AS inside
+        """), params).fetchall()
+        n = len(back)
+        if any(r[0] for r in back):
+            _reset_corpus_caches(conn, scenario_id)
     logger.info(f"subset undo {scenario_id}: {n} articles restored")
     return {"scenario_id": scenario_id, "restored": int(n),
             "status": "restored" if n else "noop"}

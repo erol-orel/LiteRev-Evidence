@@ -672,33 +672,36 @@ def _link_documents(scenario_id: str, doc_ids) -> int:
     """Lie des documents au scénario : LA même insertion que la recherche et le populate
     (score NULL, renseigné au prochain scoring ; ON CONFLICT DO NOTHING). Renvoie le nombre
     de liens CRÉÉS. `assigned_at` prend sa valeur par défaut, now() : la date à laquelle
-    l'article est entré dans le corpus du scénario, celle que lisent les alertes."""
+    l'article est entré dans le corpus du scénario, celle que lisent les alertes.
+
+    Le corpus n'est daté (`mark_corpus_moved`, dans la même transaction) que si un lien
+    créé est DANS le sous-ensemble pertinent : sans score, il reste hors de la porte, sauf
+    sous un seuil nul (`in_gate_sql`). Fait ICI, là où les liens se créent, pour qu'une
+    veille lancée par cron le fasse aussi. Chaque cycle qui ramenait un article datait le
+    corpus, et le panneau disait « périmés » les résultats payés sans qu'un seul article
+    pertinent ait bougé (audit A3-18) ; le scoring qui suit date ce qu'il fait entrer."""
     ids = sorted({int(d) for d in doc_ids if d is not None})
     if not ids:
         return 0
+    from api.scenario_store import in_gate_sql, mark_corpus_moved
     core, _ = _api()
     with core.engine.begin() as c:
-        res = c.execute(text("""
-            INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
+        created = c.execute(text(f"""
+            INSERT INTO article_scenarios AS ars (document_id, scenario_id, similarity_score)
             SELECT unnest(CAST(:ids AS bigint[])), :sid, NULL
             ON CONFLICT (document_id, scenario_id) DO NOTHING
-        """), {"ids": ids, "sid": scenario_id})
-    return int(res.rowcount or 0)
+            RETURNING {in_gate_sql('ars')} AS inside
+        """), {"ids": ids, "sid": scenario_id}).fetchall()
+        if any(r[0] for r in created):
+            mark_corpus_moved(c, scenario_id)
+    return len(created)
 
 
 def _corpus_changed(scenario_id: str) -> None:
     """Le corpus du scénario a gagné des liens : la copie de son compte d'articles est à
-    refaire, et ses vues dérivées décrivent le corpus d'avant. Fait ICI, là où les liens
-    se créent, pour qu'une veille lancée par cron le fasse aussi : seul le déclencheur de
-    l'API le faisait, d'après le rapport. `mark_corpus_moved` décide quoi effacer et quoi
-    dater, une fois pour les six chemins."""
-    from api.scenario_store import mark_corpus_moved
+    refaire. Ses vues dérivées, elles, ne sont datées que si le sous-ensemble pertinent a
+    bougé, ce que `_link_documents` établit là où les liens se créent."""
     core, _ = _api()
-    try:
-        with core.engine.begin() as c:
-            mark_corpus_moved(c, scenario_id)
-    except Exception as e:
-        logger.warning(f"[{scenario_id}] invalidation des vues dérivées : {e}")
     try:
         with core.engine.begin() as c:
             c.execute(text("""
