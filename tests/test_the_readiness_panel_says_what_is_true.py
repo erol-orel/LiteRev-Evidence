@@ -65,8 +65,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def test_the_text_held_is_one_predicate():
     sql = main.has_fulltext_chunk_sql("d")
-    assert "_ftc.document_id = d.id" in sql and "'fulltext_section'" in sql and "'full_text'" in sql
-    assert "has_fulltext" not in sql, "the flag says a link exists, not that a text is held"
+    # A stored column the database keeps right (Cost PR C, B): true while a chunk of
+    # FULLTEXT_CHUNK_TYPES is stored, read here, never the link flag `has_fulltext`.
+    assert "d.has_fulltext_chunk" in sql and "document_chunk" not in sql
+    assert not re.search(r"\bhas_fulltext\b", sql), "the flag says a link exists, not that a text is held"
+    assert main.FULLTEXT_CHUNK_TYPES == ("fulltext_section", "full_text")
     for mod in ("digest", "outputs", "enrichment", "evidence", "extraction", "pipeline"):
         src = open(os.path.join(ROOT, "api", f"{mod}.py"), encoding="utf-8").read()
         assert "has_fulltext_chunk_sql(" in src, mod
@@ -697,7 +700,8 @@ def test_the_targeted_recompute_reaches_a_design_that_left_the_old_tier(designs,
 
 def test_the_library_status_counts_the_text_held_with_one_semi_join(designs, db_conn):
     """Two correlated probes of `document_chunk` per row of a million-row library, on every
-    opening of the Corpus panel: the count is one semi-join now, and says the same. The
+    opening of the Corpus panel: the count reads the stored flag now (Cost PR C), and says
+    the same. The
     `todo` is what the library's batch takes (WP-10's review, `fulltext_todo_sql`): an
     article whose text was looked for this week is left out, so `todo` is not the total
     minus the text held; it is counted in the WHERE, as an anti-join, not per row."""

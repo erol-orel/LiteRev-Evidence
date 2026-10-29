@@ -529,6 +529,9 @@ export interface EmbedPendingResult {
   embedded: number;
   remaining: number | null;
   cooldown?: boolean;
+  // Quelle pause : un quota, une clé refusée, un modèle d'embedding refusé (404)...
+  reason?: string;
+  // La cause d'un arrêt en cours de route (rien n'est compté aux chunks).
   error?: string;
 }
 export async function embedPending(limit = 200): Promise<EmbedPendingResult> {

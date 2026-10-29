@@ -168,6 +168,12 @@ def ensure_document_columns(cur) -> bool:
                      ("prior_screening_status", "VARCHAR(20)"),
                      ("prior_screening_reason", "TEXT")):
         cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
+    # "We hold the full text" is a stored column the database keeps right through triggers on
+    # `document_chunk` (`has_fulltext_chunk`): a table created here, or by an earlier test,
+    # gets them now, and the reconcile marks what a fixture stored before they existed.
+    ensure_flag = getattr(main, "_ensure_fulltext_chunk_flag", None)
+    if ensure_flag:
+        ensure_flag(full=True)
     return created_chunk_table
 
 

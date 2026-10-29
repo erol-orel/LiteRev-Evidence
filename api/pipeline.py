@@ -1068,9 +1068,10 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
 
 
 #: Un article SANS texte intégral, c'est un article sans chunk de texte intégral : la
-#: même question que l'extraction se pose (`has_fulltext_chunk`). Le drapeau `has_fulltext`
-#: ne la tranche pas : un lien trouvé l'a longtemps posé sans qu'aucun texte soit rangé, et
-#: un article ainsi marqué n'était plus jamais téléchargé.
+#: même question que l'extraction se pose (`has_fulltext_chunk`, la colonne que la base
+#: tient juste par ses triggers sur `document_chunk`). Le drapeau `has_fulltext` ne la
+#: tranche pas : un lien trouvé l'a longtemps posé sans qu'aucun texte soit rangé, et un
+#: article ainsi marqué n'était plus jamais téléchargé.
 NO_FULLTEXT_CHUNK_SQL = f"NOT {has_fulltext_chunk_sql('ld')}"
 
 

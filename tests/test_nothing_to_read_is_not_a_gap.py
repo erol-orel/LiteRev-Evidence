@@ -64,7 +64,8 @@ def test_the_rule_is_written_once_per_pass():
     pico, extra, conc = (pico_extractable_sql("d"), extraction_possible_sql("d"),
                          concepts_annotatable_sql("d"))
     assert f"> {PICO_MIN_ABSTRACT_CHARS}" in pico and f"< {PICO_MAX_ATTEMPTS}" in pico
-    assert "extraction_attempts" in extra and "document_chunk" in extra
+    # A stored full-text chunk, read on the flag the database keeps (Cost PR C).
+    assert "extraction_attempts" in extra and "d.has_fulltext_chunk" in extra
     assert (f"> {CONCEPTS_MIN_ABSTRACT_CHARS}" in conc
             and f"< {CONCEPTS_MAX_ATTEMPTS}" in conc)
     # Et le panneau les lit, plutôt que d'en garder une copie.

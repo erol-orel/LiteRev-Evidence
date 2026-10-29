@@ -545,7 +545,9 @@ def background_pico_sql() -> str:
 
     Les articles pris sont ceux de LA règle (`enrichment.pico_todo_sql`), celle du lot, de
     l'étape du pipeline et du panneau : sans PICO, d'un PICO faible, ou d'un PICO lu dans le
-    résumé alors que le texte intégral est disponible depuis. Le worker en avait une autre,
+    résumé alors qu'un texte intégral est rangé depuis (ses morceaux, lus sur la colonne
+    `has_fulltext_chunk`, pas le drapeau `has_fulltext`, qu'un lien suffisait à poser). Le
+    worker en avait une autre,
     et le panneau annonçait un « à faire » qui n'était pas ce qu'il prenait (audit A1-08).
     Les articles jamais traités passent en premier. Pur : aucune connexion."""
     from .scenario_store import scenario_scope_sql   # lazy: une seule définition de la porte
@@ -1566,8 +1568,9 @@ def _ensure_bibliographic_columns():
         #   abstract_backfill_attempted : ne pas redemander sans fin à Europe PMC le résumé
         #     d'une notice qui n'en a pas, sinon le même lot bloque la file ;
         #   pico_fulltext_attempted : ne ré-extraire le PICO « texte intégral » qu'une fois,
-        #     sinon un article marqué has_fulltext sans morceau de texte exploitable
-        #     repasse à chaque cycle de 30 s ;
+        #     sinon un article dont les morceaux de texte intégral n'ont pas d'extrait
+        #     exploitable repasse à chaque cycle de 30 s. Posé quand des morceaux ont été
+        #     lus, jamais sur le seul drapeau has_fulltext (enrichment.pico_one) ;
         #   pico_attempts : borner les échecs DÉTERMINISTES (sortie LLM malformée, à
         #     température 0), qui sans cela étaient repayés à chaque cycle.
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS abstract_backfill_attempted BOOLEAN DEFAULT FALSE",
@@ -1593,6 +1596,212 @@ try:
     _ensure_bibliographic_columns()
 except Exception as _e:
     logger.warning(f"_ensure_bibliographic_columns: {_e}")
+
+
+# ── « On détient le texte intégral » : une colonne que la base tient juste ────
+# La question « cet article a-t-il un morceau de texte intégral rangé ? » se posait par un
+# EXISTS corrélé sur `document_chunk`, dans le worker du PICO, l'extraction, les panneaux et
+# les compteurs. Sondé ligne à ligne, il empêchait PostgreSQL de paralléliser ces requêtes :
+# la requête du worker passait de 2 à 10 s, le statut global de 1,3 à 5,2 s. La réponse est
+# donc rangée sur l'article (`has_fulltext_chunk`), et tenue VRAIE ou FAUSSE par trois
+# triggers d'INSTRUCTION sur `document_chunk` (insertion, suppression, mise à jour), avec
+# leurs tables de transition, plus un quatrième pour un TRUNCATE.
+#
+# PostgreSQL refuse une table de transition sur un trigger à liste de colonnes (UPDATE OF
+# chunk_type, document_id) et sur un trigger à plusieurs événements : d'où un trigger par
+# événement, et celui de la mise à jour, sans liste de colonnes, sort aussitôt quand ni le
+# type ni le document d'aucun morceau n'a changé (une mise à jour d'embedding : +0,024 ms).
+#
+# Concurrence : la recompte verrouille d'abord les articles, dans l'ordre des id, puis compte
+# dans une NOUVELLE instruction (un nouvel instantané en READ COMMITTED, la fonction étant
+# VOLATILE) ; l'insertion verrouille aussi. Une insertion et une suppression concurrentes sur
+# le même article ne peuvent donc pas laisser un FAUX derrière un morceau validé.
+FULLTEXT_FLAG_MIGRATION = "fulltext_chunk_flag_v1"
+FULLTEXT_FLAG_BATCH = 5000
+FULLTEXT_FLAG_TRIGGERS = ("trg_fulltext_flag_ins", "trg_fulltext_flag_del",
+                          "trg_fulltext_flag_upd", "trg_fulltext_flag_trunc")
+
+
+def _fulltext_flag_ddl() -> list[str]:
+    """Les instructions, idempotentes, de la colonne, des fonctions et des triggers. Pur."""
+    from .scenario_store import FULLTEXT_CHUNK_TYPES
+    types = ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
+    held = (f"EXISTS (SELECT 1 FROM document_chunk _c WHERE _c.document_id = d.id"
+            f" AND _c.chunk_type IN ({types}))")
+    changed = ("(o.chunk_type IS DISTINCT FROM n.chunk_type OR o.document_id IS DISTINCT FROM n.document_id)"
+               f" AND (o.chunk_type IN ({types}) OR n.chunk_type IN ({types}))")
+
+    def trigger(name: str, event: str, ref: str, fn: str) -> str:
+        return f"""
+        DO $$
+        BEGIN
+            IF to_regclass('document_chunk') IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM pg_trigger t
+                               WHERE t.tgname = '{name}' AND t.tgrelid = to_regclass('document_chunk')) THEN
+                CREATE TRIGGER {name} AFTER {event} ON document_chunk
+                    {ref} FOR EACH STATEMENT EXECUTE PROCEDURE {fn}();
+            END IF;
+        END
+        $$
+        """
+    return [
+        # Un défaut constant : un changement du seul catalogue (PostgreSQL 11 et suivants).
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS has_fulltext_chunk BOOLEAN NOT NULL DEFAULT FALSE",
+        f"""
+        CREATE OR REPLACE FUNCTION literev_fulltext_flag_refresh(p_ids BIGINT[]) RETURNS VOID
+        LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+            IF p_ids IS NULL OR cardinality(p_ids) = 0 THEN
+                RETURN;
+            END IF;
+            -- D'abord les verrous, dans l'ordre des id ; puis le compte, dans une nouvelle
+            -- instruction, qui voit les morceaux validés par qui tenait le verrou.
+            PERFORM 1 FROM literature_document WHERE id = ANY(p_ids) ORDER BY id FOR NO KEY UPDATE;
+            UPDATE literature_document d SET has_fulltext_chunk = NOT d.has_fulltext_chunk
+             WHERE d.id = ANY(p_ids) AND d.has_fulltext_chunk IS DISTINCT FROM {held};
+        END
+        $$
+        """,
+        f"""
+        CREATE OR REPLACE FUNCTION literev_fulltext_flag_ins() RETURNS TRIGGER
+        LANGUAGE plpgsql AS $$
+        DECLARE
+            v_ids BIGINT[];
+        BEGIN
+            SELECT array_agg(DISTINCT document_id ORDER BY document_id) INTO v_ids
+              FROM new_rows WHERE chunk_type IN ({types});
+            IF v_ids IS NULL THEN
+                RETURN NULL;                           -- des résumés : rien à tenir
+            END IF;
+            -- Une insertion ne peut qu'allumer le drapeau ; elle verrouille quand même, pour
+            -- qu'une recompte concurrente l'attende et voie ce morceau.
+            PERFORM 1 FROM literature_document WHERE id = ANY(v_ids) ORDER BY id FOR NO KEY UPDATE;
+            UPDATE literature_document SET has_fulltext_chunk = TRUE
+             WHERE id = ANY(v_ids) AND NOT has_fulltext_chunk;
+            RETURN NULL;
+        END
+        $$
+        """,
+        f"""
+        CREATE OR REPLACE FUNCTION literev_fulltext_flag_del() RETURNS TRIGGER
+        LANGUAGE plpgsql AS $$
+        DECLARE
+            v_ids BIGINT[];
+        BEGIN
+            SELECT array_agg(DISTINCT document_id ORDER BY document_id) INTO v_ids
+              FROM old_rows WHERE chunk_type IN ({types});
+            IF v_ids IS NOT NULL THEN
+                PERFORM literev_fulltext_flag_refresh(v_ids);
+            END IF;
+            RETURN NULL;
+        END
+        $$
+        """,
+        f"""
+        CREATE OR REPLACE FUNCTION literev_fulltext_flag_upd() RETURNS TRIGGER
+        LANGUAGE plpgsql AS $$
+        DECLARE
+            v_ids BIGINT[];
+        BEGIN
+            SELECT array_agg(DISTINCT x ORDER BY x) INTO v_ids FROM (
+                SELECT o.document_id AS x FROM old_rows o JOIN new_rows n ON n.id = o.id WHERE {changed}
+                UNION
+                SELECT n.document_id FROM old_rows o JOIN new_rows n ON n.id = o.id WHERE {changed}
+            ) s;
+            IF v_ids IS NOT NULL THEN
+                PERFORM literev_fulltext_flag_refresh(v_ids);
+            END IF;
+            RETURN NULL;
+        END
+        $$
+        """,
+        """
+        CREATE OR REPLACE FUNCTION literev_fulltext_flag_trunc() RETURNS TRIGGER
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            UPDATE literature_document SET has_fulltext_chunk = FALSE WHERE has_fulltext_chunk;
+            RETURN NULL;
+        END
+        $$
+        """,
+        trigger("trg_fulltext_flag_ins", "INSERT", "REFERENCING NEW TABLE AS new_rows", "literev_fulltext_flag_ins"),
+        trigger("trg_fulltext_flag_del", "DELETE", "REFERENCING OLD TABLE AS old_rows", "literev_fulltext_flag_del"),
+        trigger("trg_fulltext_flag_upd", "UPDATE", "REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows",
+                "literev_fulltext_flag_upd"),
+        trigger("trg_fulltext_flag_trunc", "TRUNCATE", "", "literev_fulltext_flag_trunc"),
+    ]
+
+
+def reconcile_fulltext_chunk_flag(full: bool = True, batch: int = FULLTEXT_FLAG_BATCH) -> dict[str, int]:
+    """Met le drapeau d'accord avec les morceaux rangés, APRÈS que les triggers existent :
+    VRAI pour chaque article qui détient un morceau de texte intégral, par lots de `batch`
+    articles chacun dans sa transaction, puis (`full`) FAUX pour chaque article marqué qui
+    n'en détient plus. Idempotent : le premier démarrage fait le travail, les suivants ne
+    changent aucune ligne ; il répare aussi une dérive (un morceau écrit sans trigger).
+
+    Le passage FAUX parcourt la table des articles : il est fait au premier démarrage (la
+    migration `fulltext_chunk_flag_v1` n'est pas inscrite) et par les tests, non à chaque
+    démarrage, où les triggers tiennent la colonne depuis le premier. Rend
+    {"set_true", "set_false", "documents"}."""
+    from .scenario_store import FULLTEXT_CHUNK_TYPES
+    types = ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
+    out = {"set_true": 0, "set_false": 0, "documents": 0}
+    with engine.connect() as c:
+        if not c.execute(text("SELECT to_regclass('document_chunk') IS NOT NULL"
+                              " AND to_regclass('literature_document') IS NOT NULL")).scalar():
+            return out
+        ids = [int(r[0]) for r in c.execute(text(
+            f"SELECT DISTINCT document_id FROM document_chunk WHERE chunk_type IN ({types})"))]
+    out["documents"] = len(ids)
+    held = (f"EXISTS (SELECT 1 FROM document_chunk _c WHERE _c.document_id = d.id"
+            f" AND _c.chunk_type IN ({types}))")
+    for i in range(0, len(ids), max(1, int(batch))):
+        with engine.begin() as c:
+            out["set_true"] += int(c.execute(text(
+                "UPDATE literature_document d SET has_fulltext_chunk = TRUE"
+                f" WHERE d.id = ANY(CAST(:ids AS bigint[])) AND NOT d.has_fulltext_chunk AND {held}"),
+                {"ids": ids[i:i + batch]}).rowcount or 0)
+    if full:
+        with engine.begin() as c:
+            out["set_false"] = int(c.execute(text(
+                f"UPDATE literature_document d SET has_fulltext_chunk = FALSE"
+                f" WHERE d.has_fulltext_chunk AND NOT {held}")).rowcount or 0)
+    return out
+
+
+def _ensure_fulltext_chunk_flag(full: bool | None = None) -> dict[str, int] | None:
+    """La colonne `has_fulltext_chunk`, ses fonctions et ses triggers, puis la mise d'accord
+    (`reconcile_fulltext_chunk_flag`). Idempotent. `full` : None, le passage FAUX seulement
+    tant que la migration n'est pas inscrite ; True (les tests), toujours.
+
+    Les triggers ne naissent que si `document_chunk` existe (une base neuve de la CI ne l'a
+    pas encore) : rien n'est alors inscrit comme échec dans `schema.ok`, bloquant au
+    déploiement. Jamais bloquant ; rend le compte de la mise d'accord, ou None."""
+    _exec_ddl_isolated(_fulltext_flag_ddl(), "_ensure_fulltext_chunk_flag")
+    try:
+        with engine.connect() as c:
+            ready = c.execute(text("SELECT to_regclass('document_chunk') IS NOT NULL")).scalar()
+        if not ready:
+            return None
+        if full is None:
+            _ensure_migration_ledger()
+            with engine.connect() as c:
+                full = not c.execute(text("SELECT 1 FROM schema_migration WHERE name = :n"),
+                                     {"n": FULLTEXT_FLAG_MIGRATION}).first()
+        done = reconcile_fulltext_chunk_flag(full=bool(full))
+        if full:
+            with engine.begin() as c:
+                c.execute(text(SCHEMA_MIGRATION_DDL))
+                c.execute(text("INSERT INTO schema_migration (name, detail) VALUES (:n, :d)"
+                               " ON CONFLICT (name) DO NOTHING"),
+                          {"n": FULLTEXT_FLAG_MIGRATION, "d": str(done)[:500]})
+        if done["set_true"] or done["set_false"]:
+            logger.info(f"has_fulltext_chunk : {done['set_true']} articles marqués, "
+                        f"{done['set_false']} démarqués, sur {done['documents']} qui détiennent un texte.")
+        return done
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"_ensure_fulltext_chunk_flag : mise d'accord impossible ({e})")
+        return None
 
 
 def _ensure_scoring_tables():
@@ -1626,3 +1835,13 @@ try:
     run_once(ARS_SCREENING_MIGRATION, _backfill_ars_screening_from_document)
 except Exception as _e:
     logger.warning(f"_backfill_ars_screening_from_document: {_e}")
+
+
+# Le drapeau du texte intégral détenu, ses triggers, puis sa mise d'accord par lots : après
+# le registre des migrations, où son premier passage complet est inscrit
+# (`fulltext_chunk_flag_v1`), et avant que l'application serve, pour que les prédicats qui
+# le lisent (le worker, l'extraction, les panneaux) ne lisent jamais une colonne vide.
+try:
+    _ensure_fulltext_chunk_flag()
+except Exception as _e:
+    logger.warning(f"_ensure_fulltext_chunk_flag: {_e}")
