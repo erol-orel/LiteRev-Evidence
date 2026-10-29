@@ -3868,8 +3868,10 @@ def _run_user_scenario_populate(
         # OpenAI, l'utilisateur voyait « la construction du corpus a échoué » alors
         # que ses articles étaient en base. 'done' mentait dans l'autre sens.
         _scoring_state = "ok"
-        # Le nombre d'articles qui ont un résumé à noter : None tant qu'il n'est pas compté,
-        # et la raison d'un corpus non classé ne dit pas « rien à noter » sur un compte raté.
+        # Le nombre d'articles qui ont un résumé, les seuls qu'un score fait entrer dans le
+        # sous-ensemble pertinent (le passage note aussi un titre seul) : None tant qu'il
+        # n'est pas compté, et la raison d'un corpus non classé ne dit pas « aucun résumé »
+        # sur un compte raté, ni sur un passage qui a cassé (son erreur, dans `_cos_rep`).
         _scorable = None
         try:
             with engine.begin() as conn:

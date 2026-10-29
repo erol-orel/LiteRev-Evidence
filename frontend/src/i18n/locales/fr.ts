@@ -571,7 +571,7 @@ export const fr = {
     corpusBuildFailed: "La construction du corpus a échoué.",
     corpusUnranked: "Corpus construit, mais non classé : le scoring sémantique n'a produit aucun score, car {cause}. Les articles ci-dessous sont bien ceux que votre requête sélectionne, mais dans aucun ordre de pertinence, et le seuil de similarité ne s'applique pas.",
     unrankedCause: {
-      nothingToEmbed: "aucun article de ce corpus n'a de résumé à comparer à la question : chacun se juge sur son titre",
+      nothingToEmbed: "aucun article de ce corpus n'a de résumé, et seul un article qui en a un entre dans le sous-ensemble pertinent par son score de similarité : chacun se juge sur son titre",
       noOpenaiKey: "aucune clé OpenAI n'est configurée sur le serveur (OPENAI_API_KEY) : relancez la recherche une fois qu'un administrateur l'a posée",
       costCeiling: "le budget OpenAI du jour est épuisé ({spent} $ sur {budget} $ aujourd'hui) et le plafond de dépense a refusé les embeddings ; les appels reprennent à minuit, heure de Genève : relancez alors la recherche",
       costCeilingNoFigures: "le budget OpenAI du jour est épuisé et le plafond de dépense a refusé les embeddings ; les appels reprennent à minuit, heure de Genève : relancez alors la recherche",

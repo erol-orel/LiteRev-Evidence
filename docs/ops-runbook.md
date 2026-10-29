@@ -126,8 +126,10 @@ In platform.openai.com:
   scoring produced no score at all ends `unranked` and says why
   (`api/relevance.empty_scoring_reason`): `brake`, the emergency brake, until it is released;
   `openai_paused`, with the pause's kind (`pause_kind`: `quota`, `disabled`, `refused`,
-  `other`) and its raw reason; `no_openai_key`; `nothing_to_embed`; or `no_scores`, with the
-  pass's error. Never the daily ceiling, which does not count the embeddings. It used to say
+  `other`) and its raw reason; `no_openai_key`; `nothing_to_embed` (no article has an
+  abstract, never said of a pass that failed); or `no_scores`, with the pass's error, or the
+  last error of its batches (`last_error`: a timeout or a 5xx sets no pause, and is still
+  named). Never the daily ceiling, which does not count the embeddings. It used to say
   "OpenAI key unavailable?" whatever had happened. The search page says each kind of pause in
   its own language and keeps the raw English reason only as a technical detail, where it
   alone says which key, model or pause.

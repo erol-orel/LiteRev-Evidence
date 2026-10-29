@@ -573,6 +573,13 @@ def _embedding_pause_left_s() -> int:
     return max(0, int(until - _t.time()) + 1)
 
 
+def _pass_error_text(exc: BaseException) -> str:
+    """Une erreur rencontrée par un passage de scoring, telle que son compte rendu la garde
+    (`last_error`) : son type et son texte, sans clé (une erreur de fournisseur peut citer
+    une URL, donc une clé), et bornée."""
+    return redact_keys(f"{type(exc).__name__}: {exc}")[:300]
+
+
 def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | None = None,
                                 missing_only: bool = False,
                                 progress: Callable[[dict], None] | None = None) -> int:
@@ -619,8 +626,12 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     dater), `cleared`, `fallback_failed` (articles des lots en
     échec), `partial` et `partial_reason` (`cooldown`, `failures`, `fast_path` ou
     `query_embedding`),
-    `retry_after_s`, `unscored` (articles qui attendent un score pour entrer) et
-    `retryable` (ceux qu'un nouveau passage peut scorer)."""
+    `retry_after_s`, `unscored` (articles qui attendent un score pour entrer),
+    `retryable` (ceux qu'un nouveau passage peut scorer), `error` (ce qui a arrêté le
+    passage d'emblée : le plongement de la question) et `last_error` (la dernière erreur
+    d'un chemin ou d'un lot, que le passage a journalisée et contournée : un lot sauté sur
+    un délai dépassé ne posait aucune pause et n'était écrit nulle part, si bien qu'un
+    passage qui finissait sans aucun score se disait arrêté par une panne inconnue)."""
     rep = report if report is not None else {}
     rep.update({"fast": 0, "fallback": 0, "newly_scored": 0, "changed": 0,
                 "crossed_threshold": 0, "crossed_gate": 0, "reordered": 0, "cleared": 0,
@@ -628,7 +639,8 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                 "fallback_batches_failed": 0, "fallback_batches": 0, "embedded_back": 0,
                 "query_vector_reused": False,
                 "partial": False, "partial_reason": None,
-                "retry_after_s": None, "unscored": None, "retryable": None, "error": None})
+                "retry_after_s": None, "unscored": None, "retryable": None, "error": None,
+                "last_error": None})
 
     def _tick() -> None:
         if progress is None:
@@ -732,6 +744,7 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         # partiel au lieu de rendre 0 pour tout le corpus.
         logger.warning(f"Rerank {scenario_id}: cosinus pgvector en échec ({_e}), repli seul.")
         rep["partial"], rep["partial_reason"] = True, "fast_path"
+        rep["last_error"] = _pass_error_text(_e)
     _tick()
 
     # 2) Un ancien score qu'aucune règle actuelle ne peut plus produire : ni chunk
@@ -815,6 +828,7 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         except Exception as _e:
             logger.warning(f"Rerank fallback {scenario_id}: lecture du lot en échec ({_e}).")
             rep["partial"], rep["partial_reason"] = True, "failures"
+            rep["last_error"] = _pass_error_text(_e)
             break
         if not batch:
             break
@@ -888,6 +902,11 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             # leur chance. Il arrêtait tout le repli, si bien qu'une erreur passagère
             # laissait le reste du corpus sans score, à 0 pour la porte.
             logger.warning(f"Rerank fallback {scenario_id} (lot après l'id {after}): {_e}")
+            # Gardée au compte rendu, et non plus au seul journal : un délai dépassé ou une
+            # panne du fournisseur (5xx, 429 de débit) ne pose aucune pause, et le passage
+            # qui finissait sans aucun score se disait arrêté par une panne inconnue alors
+            # qu'il tenait l'erreur (cf. empty_scoring_reason).
+            rep["last_error"] = _pass_error_text(_e)
             rep["fallback_failed"] += len(batch)
             rep["fallback_batches_failed"] += 1
             rep["fallback_batches"] += 1
@@ -1010,40 +1029,51 @@ def _usd(amount: float, lang: str | None) -> str:
 def empty_scoring_reason(report: dict | None, scorable: int | None,
                          lang: str | None = None) -> dict[str, Any]:
     """Pourquoi un passage de scoring sémantique n'a produit aucun score, dit à partir de ce
-    qu'il sait : son compte rendu (`report`, cf. `_run_semantic_rerank_inline`), le nombre
-    d'articles qui ont un résumé à comparer à la question (`scorable`, None s'il n'a pas pu
-    être compté), la clé, et la pause des appels d'embedding en vigueur.
+    qu'il sait : son compte rendu (`report`, cf. `_run_semantic_rerank_inline` ; `error`,
+    ce qui l'a arrêté ou ce que le pipeline a attrapé, sinon `last_error`, la dernière
+    erreur d'un de ses lots), le nombre d'articles qui ont un résumé, les seuls qu'un score
+    fait entrer dans le sous-ensemble pertinent (`scorable`, None s'il n'a pas pu être
+    compté), la clé, et la pause des appels d'embedding en vigueur.
 
     La raison disait « clé OpenAI indisponible ? » quoi qu'il fût arrivé. Le 28 octobre
     2026, c'était le plafond quotidien de dépense (#419) qui refusait les embeddings : la
     page envoyait vérifier une clé qui fonctionnait, et ne disait pas qu'il suffisait
     d'attendre minuit à Genève.
 
-    Dans l'ordre : rien à comparer (aucun résumé), aucune clé configurée, le plafond
-    quotidien (avec sa remise à zéro, `resumes_at`, et ses chiffres), une autre pause en
-    vigueur (avec son genre, `pause_kind`, que l'interface dit dans sa langue, et sa raison
-    brute, `detail`), et sinon `no_scores`, avec l'erreur du passage quand il en a une. Les
-    montants s'écrivent dans la langue de la phrase (« 10,02 $ » en français). Ce qu'un
-    fournisseur a répondu passe par `redact_keys` : il peut citer une URL, donc une clé.
+    Dans l'ordre : aucun résumé, quand le passage n'a rencontré aucune erreur, aucune clé
+    configurée, le plafond quotidien (avec sa remise à zéro, `resumes_at`, et ses
+    chiffres), une autre pause en vigueur (avec son genre, `pause_kind`, que l'interface dit
+    dans sa langue, et sa raison brute, `detail`), et sinon `no_scores`, avec l'erreur du
+    passage quand il en a une. Les montants s'écrivent dans la langue de la phrase
+    (« 10,02 $ » en français). Ce qu'un fournisseur a répondu passe par `redact_keys` : il
+    peut citer une URL, donc une clé.
+
+    « Aucun résumé » ne se dit jamais d'un passage qui a échoué : le pipeline ne déclare pas
+    non classé un corpus sans résumé (`_scorable == 0` y vaut `done`), si bien qu'il ne
+    demandait cette raison que lorsque le passage avait cassé, et elle cachait alors
+    l'erreur (un délai de la base) derrière des résumés manquants. Elle ne dit pas non plus
+    que le scoring n'avait rien à noter : il note aussi un titre seul, assez long
+    (`_scorable_text_sql`) ; c'est le sous-ensemble pertinent qui demande un résumé.
 
     Rend {"ok": False, "reason_code", "reason", ...} : `reason` en clair dans la langue
     demandée (le journal, l'API), `reason_code` pour l'interface, qui le traduit."""
     import llm_usage as _lu
 
     rep = report or {}
-    error = redact_keys(str(rep.get("error") or ""))[:300]
+    error = redact_keys(str(rep.get("error") or rep.get("last_error") or ""))[:300]
     pause = _openai_pause_reason("embedding")
     pause_text = redact_keys(pause)[:300] if pause else ""
     out: dict[str, Any] = {"ok": False}
 
-    if scorable is not None and int(scorable) <= 0:
+    if not error and scorable is not None and int(scorable) <= 0:
         out["reason_code"] = "nothing_to_embed"
         out["reason"] = _msg(
             lang,
-            "Aucun article de ce corpus n'a de résumé à comparer à la question : le scoring "
-            "sémantique n'avait rien à noter. Chaque article se juge sur son titre.",
-            "No article of this corpus has an abstract to compare with the question: the "
-            "semantic scoring had nothing to score. Each article is screened on its title.")
+            "Aucun article de ce corpus n'a de résumé, et seul un article qui en a un entre "
+            "dans le sous-ensemble pertinent par son score de similarité : chacun se juge "
+            "sur son titre.",
+            "No article of this corpus has an abstract, and only an article with one enters "
+            "the relevant subset on its similarity score: each one is screened on its title.")
         return out
     if not (os.getenv("OPENAI_API_KEY") or "").strip():
         out["reason_code"] = "no_openai_key"

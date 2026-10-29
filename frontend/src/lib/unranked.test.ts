@@ -61,9 +61,16 @@ describe("the cause of an unranked corpus", () => {
     expect(unrankedCause(scoring({ reason_code: "openai_paused", pause_kind: "refused" }), tEn, "en")).toBe(C.noScores);
   });
 
-  it("names a missing key and a corpus with nothing to score", () => {
+  it("names a missing key and a corpus without an abstract", () => {
     expect(unrankedCause(scoring({ reason_code: "no_openai_key" }), tEn, "en")).toBe(C.noOpenaiKey);
     expect(unrankedCause(scoring({ reason_code: "nothing_to_embed" }), tEn, "en")).toBe(C.nothingToEmbed);
+    expect(unrankedCause(scoring({ reason_code: "nothing_to_embed" }), tFr, "fr")).toBe(CF.nothingToEmbed);
+    // The scoring compares a title alone too: it is the relevant subset that needs an
+    // abstract, not the scoring, and the sentence no longer says there was nothing to score.
+    for (const s of [C.nothingToEmbed, CF.nothingToEmbed]) {
+      expect(s).toMatch(/relevant subset|sous-ensemble pertinent/);
+      expect(s).not.toMatch(/compare with the question|comparer à la question|nothing to score|rien à noter/);
+    }
   });
 
   it("says the error when there is one, admits an unknown cause, and never guesses", () => {

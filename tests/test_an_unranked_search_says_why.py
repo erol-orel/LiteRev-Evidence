@@ -7,17 +7,18 @@ and the page sent people to check a key instead of saying that calls resume at m
 Geneva.
 
 `api.relevance.empty_scoring_reason` names the cause from the pass's report, the number of
-articles that have an abstract to score, the key, and the pause in force on the embedding
-calls, in this order:
+articles that have an abstract (the only ones a score lets into the relevant subset), the
+key, and the pause in force on the embedding calls, in this order:
 
-    nothing_to_embed   no article has an abstract to compare with the question
+    nothing_to_embed   no article has an abstract, and the pass met no error
     no_openai_key      OPENAI_API_KEY is not set
     cost_ceiling       the daily ceiling refused the calls: its figures, and `resumes_at`,
                        the next midnight in Geneva
     openai_paused      another pause, with its kind (`pause_kind`: the quota breaker, the
                        master switch, the daily token budget, a refused key or model, or
                        `other`) and its raw reason (`core._openai_pause_reason`)
-    no_scores          no known fact names it: the pass's error when it has one
+    no_scores          no known fact names it: the pass's error when it has one, or the last
+                       error of its batches (`last_error`), which a timeout leaves with no pause
 
 There is no admin brake on this base: the ceiling and the pauses are the refusals there are.
 The interface translates each code and each kind of pause (frontend/src/lib/unranked.ts): the
@@ -52,13 +53,40 @@ def no_pause(monkeypatch):
     core._OPENAI_QUOTA_COOLDOWN_UNTIL[0], core._OPENAI_COOLDOWN_REASON[0] = saved
 
 
-def test_a_corpus_without_an_abstract_had_nothing_to_score(no_pause, monkeypatch):
+def test_a_corpus_without_an_abstract_is_said_so(no_pause, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "")          # first: no key cannot be the cause then
     out = R.empty_scoring_reason({}, 0, "en")
     assert out["ok"] is False and out["reason_code"] == "nothing_to_embed"
-    assert "abstract" in out["reason"]
+    assert "abstract" in out["reason"] and "relevant subset" in out["reason"]
+    # The pass scores a title alone too (`_scorable_text_sql`): it is the relevant subset that
+    # needs an abstract, and the sentence no longer says there was nothing to score.
+    for lang in ("en", "fr"):
+        said = R.empty_scoring_reason({}, 0, lang)["reason"]
+        assert not any(p in said for p in ("nothing to score", "rien à noter",
+                                           "compare with the question", "comparer à la question"))
     # An uncounted corpus is not an empty one.
     assert R.empty_scoring_reason({}, None, "en")["reason_code"] == "no_openai_key"
+
+
+def test_a_pass_that_broke_is_never_blamed_on_missing_abstracts(no_pause):
+    """The pipeline ends a corpus with no abstract `done` unless the pass raised
+    (`_ok = not _scoring_failed and (_n_scored > 0 or _scorable == 0)`): it asked for a reason
+    with `scorable == 0` only when the pass had broken, and the reason blamed the abstracts
+    and dropped the error. A title-only corpus whose chunk backfill hit a database timeout
+    read "no article has an abstract", when the search would have ended `done` without it."""
+    timeout = "OperationalError: canceling statement due to statement timeout"
+    out = R.empty_scoring_reason({"error": timeout}, 0, "en")
+    assert out["reason_code"] == "no_scores" and out["detail"] == timeout
+    assert timeout in out["reason"] and "abstract" not in out["reason"]
+    # Nor when a batch of the pass failed: there was something to embed then.
+    batch = R.empty_scoring_reason({"last_error": "APITimeoutError: Request timed out."}, 0, "fr")
+    assert batch["reason_code"] == "no_scores" and batch["detail"] == "APITimeoutError: Request timed out."
+    # A pass that met no error on a corpus with no abstract: that is the cause.
+    assert R.empty_scoring_reason({"error": None, "last_error": None}, 0)["reason_code"] == "nothing_to_embed"
+    # The pipeline keeps what broke the pass in the report it hands over.
+    src = inspect.getsource(P._run_user_scenario_populate)
+    assert src.index('_cos_rep["error"] = f"{type(_e_rr).__name__}: {_e_rr}"') \
+        < src.index("empty_scoring_reason(_cos_rep, _scorable, lang)")
 
 
 def test_no_key_says_no_key(no_pause, monkeypatch):
@@ -190,6 +218,27 @@ def test_without_a_known_cause_it_says_no_score_and_the_error_never_a_guess(no_p
     assert bare["reason_code"] == "no_scores" and bare["detail"] is None
     for o in (out, bare, R.empty_scoring_reason({}, 9, "fr")):
         assert "?" not in o["reason"], "a reason states a cause, it does not guess one"
+
+
+def test_the_last_error_of_a_batch_is_the_detail_when_the_pass_had_none(no_pause):
+    """A timeout, a connection error, a 5xx or a rate limit on a fallback batch sets no pause
+    (core._pause_after_llm_error leaves them to the ProviderWatch) and was only logged: after
+    three such batches the pass stopped with no error and no pause, and the page said "a
+    failure the server could not identify" while the log held the APITimeoutError."""
+    rep = {"error": None, "last_error": "APITimeoutError: Request timed out.",
+           "partial": True, "partial_reason": "failures"}
+    out = R.empty_scoring_reason(rep, 9, "en")
+    assert out["reason_code"] == "no_scores" and out["detail"] == "APITimeoutError: Request timed out."
+    assert "APITimeoutError" in out["reason"]
+    # What stopped the pass outright comes first.
+    both = R.empty_scoring_reason({"error": "OpenAIError: boom", "last_error": "APITimeoutError: x"}, 9)
+    assert both["detail"] == "OpenAIError: boom"
+    # A batch refused by the ceiling, once its pause is over, is still read as the ceiling.
+    ceiling = R.empty_scoring_reason({"last_error": f"LLMCostCeilingReached: {CEILING}"}, 9, "en")
+    assert ceiling["reason_code"] == "cost_ceiling" and ceiling["spent"] == 10.02
+    # And a key in a batch's error is never repeated.
+    leaked = R.empty_scoring_reason({"last_error": f"AuthenticationError: bad key {KEY}"}, 9)
+    assert KEY not in leaked["detail"] and KEY not in leaked["reason"]
 
 
 def test_a_key_in_a_provider_error_is_never_repeated(no_pause):
