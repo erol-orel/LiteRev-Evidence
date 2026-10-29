@@ -33,7 +33,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 #: Tout ce qui tourne en production : le paquet, son point d'entrée, et les deux modules
 #: racine qu'il importe.
-FILES = sorted(ROOT.glob("api/*.py")) + [ROOT / "main.py", ROOT / "llm_usage.py", ROOT / "env_files.py"]
+FILES = sorted(ROOT.glob("api/*.py")) + [ROOT / "main.py", ROOT / "llm_usage.py", ROOT / "env_files.py",
+                                          ROOT / "runtime_settings.py"]
 
 UNDEFINED = (pyflakes_messages.UndefinedName, pyflakes_messages.UndefinedLocal,
              pyflakes_messages.UndefinedExport)

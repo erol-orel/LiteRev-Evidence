@@ -37,6 +37,11 @@ average, that a day of OpenAI calls must never cost more than ten dollars:
                                value that cannot be read means the default, never no
                                ceiling. Calls resume by themselves at the next midnight.
 
+And a fifth, off by default: OPENAI_PAUSED, the emergency brake of the admin panel, which
+refuses every call while it is on (`LLMAdminPaused`). The brake, the cost ceiling and the
+reasoning effort can be changed from the admin panel at run time (runtime_settings, PUT
+/admin/limits): an override there wins over the environment until it is reset.
+
 A refusal raises `LLMCallBlocked` (`LLMCostCeilingReached` for the ceiling, which says
 when calls resume). Call sites already wrap their LLM calls in
 `try/except Exception`, so a blocked call degrades to "this feature is unavailable"
@@ -61,6 +66,11 @@ import re
 import threading
 import time
 from datetime import date, datetime, time as dtime, timedelta, timezone
+
+# The admin panel's overrides (PUT /admin/limits): the daily cost ceiling, the emergency brake
+# and the reasoning effort are read through it. A top-level module that imports nothing of the
+# application at module level, so this import cannot form a cycle.
+import runtime_settings
 
 logger = logging.getLogger("llm-usage")
 
@@ -181,7 +191,17 @@ def reasoning_effort() -> str:
 
     Raise it (LLM_REASONING_EFFORT=low|medium|high|xhigh|max) for prose, knowing that it
     strips the temperature from every call and needs larger ceilings. The value `default`
-    sends nothing at all and accepts the API's own choice."""
+    sends nothing at all and accepts the API's own choice.
+
+    The admin panel can override it (runtime_settings, PUT /admin/limits): read at every
+    call, so a change applies to the next one."""
+    chosen = runtime_settings.value("LLM_REASONING_EFFORT")
+    return "" if chosen == "default" else chosen
+
+
+def _env_reasoning_effort() -> str:
+    """LLM_REASONING_EFFORT as the server's environment sets it ("" for `default`): the value
+    `reasoning_effort` falls back to when the admin panel sets none."""
     raw = (os.getenv("LLM_REASONING_EFFORT") or "none").strip().lower()
     if raw in _REASONING_EFFORTS:
         return raw
@@ -359,6 +379,33 @@ class LLMCostCeilingReached(LLMCallBlocked):
         self.resumes_at = resumes_at
         self.spent = spent
         self.ceiling = ceiling
+
+
+#: The words every refusal by the admin panel's emergency brake (OPENAI_PAUSED) starts with.
+#: The interface recognises it by them (frontend/src/lib/llmPause.ts).
+ADMIN_PAUSE_MARKER = "OpenAI calls paused from the admin panel"
+
+
+class LLMAdminPaused(LLMCallBlocked):
+    """Refused by the emergency brake of the admin panel (OPENAI_PAUSED). An `LLMCallBlocked`,
+    so every pass stops on it the way it stops on any refusal (WP-07). `resumes_at` is a day
+    away: the application's pause after it lasts until the next midnight at most, and the
+    panel lifts it at once when the brake is released."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.resumes_at = time.time() + 24 * 3600
+
+
+def is_admin_pause_reason(reason: object) -> bool:
+    """True for the brake's refusal, or a reason that reports it (a paused job, the pause of the
+    application after it)."""
+    return isinstance(reason, LLMAdminPaused) or (isinstance(reason, str) and ADMIN_PAUSE_MARKER in reason)
+
+
+def openai_paused() -> bool:
+    """The emergency brake of the admin panel: OPENAI_PAUSED, off by default, read at every call."""
+    return bool(runtime_settings.value("OPENAI_PAUSED"))
 
 
 class LLMTruncated(RuntimeError):
@@ -589,6 +636,15 @@ def _warn_once(key: str, message: str) -> None:
 
 def daily_cost_budget_usd() -> float:
     """Dollars allowed per budget day: 10 by default, 0 for no ceiling.
+
+    The admin panel's override first (runtime_settings, PUT /admin/limits, 0 to 500 dollars),
+    read at every call: a ceiling raised there lets the next call through, one lowered below
+    today's spend refuses it. Without one, the server's environment (`_env_daily_cost_budget_usd`)."""
+    return float(runtime_settings.value("LLM_DAILY_COST_BUDGET_USD"))
+
+
+def _env_daily_cost_budget_usd() -> float:
+    """LLM_DAILY_COST_BUDGET_USD as the server's environment sets it.
 
     A value that cannot be read (a typo, a negative or infinite number) means the DEFAULT,
     never no ceiling: the token budget reads a typo as "no budget", which is the right
@@ -829,6 +885,15 @@ def spend_today_usd(force: bool = False) -> float:
         return float(usd + _cost_cache["unrecorded"])
 
 
+def forget_ceiling_refusal() -> None:
+    """The ceiling was raised from the admin panel above today's spend: the refusal noted today
+    is forgotten (a new one, after a later lowering, is logged again), and the spend is read
+    from the table at the next check."""
+    with _cost_lock:
+        _ceiling_refusals["day"] = None
+        _cost_cache["checked_at"] = 0.0
+
+
 def _note_ceiling_refusal(refusal: "LLMCostCeilingReached") -> None:
     """Say once a day in the log that the ceiling refuses calls, with its figures."""
     day = budget_day().isoformat()
@@ -1012,6 +1077,9 @@ def _refusal(purpose: str = "") -> LLMCallBlocked | None:
     if not openai_enabled():
         return LLMCallBlocked(
             f"OpenAI calls are disabled (OPENAI_ENABLED=0){f' [{purpose}]' if purpose else ''}")
+    if openai_paused():
+        return LLMAdminPaused(f"{ADMIN_PAUSE_MARKER}{f' [{purpose}]' if purpose else ''}; "
+                              "calls resume when the brake is released")
     budget = daily_token_budget()
     if budget:
         spent = spend_today()

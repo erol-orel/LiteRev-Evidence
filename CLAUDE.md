@@ -75,5 +75,10 @@ and the interface says how many articles they draw.
   `redact_keys` (`api/core.py`) before it is logged or stored. Without the key, OpenAlex
   draws on a small daily budget shared by the server's IP address and answers 429
   "Insufficient budget" once it is spent, until midnight UTC.
+- `ADMIN_API_KEY` (the owner's live monitor and limits, opened in the app with `#admin`) is
+  a secret of the GitHub environment "production", written by the deploy job the same way;
+  unset or shorter than 32 characters, `/admin/monitor` and `/admin/limits` answer 404. A limit changed
+  in its panel (`runtime_settings.py`) wins over `/etc/literev-api.env` until it is reset
+  there, and `scripts/env_audit.py --live` does not see it.
 - Never print, commit or paste a key: check presence, never values. More in
   `docs/ops-runbook.md`, "Keys".

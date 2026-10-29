@@ -1,0 +1,240 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ADMIN_KEY_STORAGE,
+  ADMIN_POLL_CLOSED_MS,
+  ADMIN_POLL_OPEN_MS,
+  AdminKeyRefused,
+  AdminNotConfigured,
+  TONE_BAR,
+  adminHashRequested,
+  barPercent,
+  clearAdminKey,
+  confirmationText,
+  createAdminPoller,
+  fetchAdminMonitor,
+  formatAge,
+  formatUsd,
+  getAdminKey,
+  parseSettingInput,
+  putAdminLimits,
+  setAdminKey,
+  shareTone,
+  sourceBadgeKey,
+  spendLabel,
+  type LimitSetting,
+} from "./adminMonitor";
+import { getApiKey, setApiKey } from "./api";
+import { en } from "../i18n/locales/en";
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  clearAdminKey();
+});
+
+/** The English translator of the locale file, for the pure functions. */
+function t(path: string): string {
+  const v = path.split(".").reduce<unknown>((o, k) => (o && typeof o === "object" ? (o as Record<string, unknown>)[k] : undefined), en);
+  return typeof v === "string" ? v : path;
+}
+
+describe("the admin key", () => {
+  it("lives in its own localStorage entry, apart from the write key", () => {
+    setApiKey("write-key-value");
+    setAdminKey("  admin-key-value  ");
+    expect(localStorage.getItem(ADMIN_KEY_STORAGE)).toBe("admin-key-value");
+    expect(getAdminKey()).toBe("admin-key-value");
+    expect(getApiKey()).toBe("write-key-value");
+    clearAdminKey();
+    expect(getAdminKey()).toBe("");
+    expect(getApiKey()).toBe("write-key-value");               // forgetting one keeps the other
+  });
+
+  it("is asked for only when the page is opened with #admin", () => {
+    expect(adminHashRequested("#admin")).toBe(true);
+    expect(adminHashRequested("#ADMIN")).toBe(true);
+    expect(adminHashRequested("")).toBe(false);
+    expect(adminHashRequested("#administration-of-something")).toBe(false);
+    expect(adminHashRequested("#search")).toBe(false);
+  });
+
+  it("is sent as X-Admin-Key, and 401 and 404 are told apart", async () => {
+    setAdminKey("k".repeat(64));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 401, json: async () => ({ detail: "Invalid admin key" }) })
+      .mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({ detail: "Not Found" }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ settings: [] }) });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(fetchAdminMonitor()).rejects.toBeInstanceOf(AdminKeyRefused);
+    await expect(fetchAdminMonitor()).rejects.toBeInstanceOf(AdminNotConfigured);
+    await putAdminLimits({ LLM_DAILY_COST_BUDGET_USD: 12.5 });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/admin/monitor");
+    expect((init as RequestInit).headers).toEqual({ "X-Admin-Key": "k".repeat(64) });
+    const [putUrl, putInit] = fetchMock.mock.calls[2];
+    expect(putUrl).toBe("/api/admin/limits");
+    expect((putInit as RequestInit).method).toBe("PUT");
+    expect(JSON.parse(String((putInit as RequestInit).body))).toEqual({ LLM_DAILY_COST_BUDGET_USD: 12.5 });
+    expect(((putInit as RequestInit).headers as Record<string, string>)["X-API-Key"]).toBeUndefined();
+  });
+});
+
+describe("formatting", () => {
+  it("writes dollars to the cent, and the spend against the ceiling", () => {
+    expect(formatUsd(4.2)).toBe("$4.20");
+    expect(formatUsd(0)).toBe("$0.00");
+    expect(formatUsd(0.004)).toBe("<$0.01");
+    expect(formatUsd(null)).toBe("-");
+    expect(spendLabel(4.2, 10)).toBe("$4.20 / $10.00");
+    expect(spendLabel(4.2, 0)).toBe("$4.20");                    // no ceiling
+  });
+
+  it("writes an age in seconds, minutes, hours and days", () => {
+    expect(formatAge(45)).toBe("45 s");
+    expect(formatAge(12 * 60 + 5)).toBe("12 min");
+    expect(formatAge(3 * 3600 + 5 * 60)).toBe("3 h 05");
+    expect(formatAge(2 * 86400 + 4 * 3600, "en")).toBe("2 d 4 h");
+    expect(formatAge(2 * 86400 + 4 * 3600, "fr")).toBe("2 j 4 h");
+    expect(formatAge(null)).toBe("-");
+  });
+
+  it("colours the share calm, then warning, then danger, with theme hues only", () => {
+    expect(shareTone(null)).toBe("none");
+    expect(shareTone(0)).toBe("calm");
+    expect(shareTone(0.59)).toBe("calm");
+    expect(shareTone(0.6)).toBe("warning");
+    expect(shareTone(0.84)).toBe("warning");
+    expect(shareTone(0.85)).toBe("danger");
+    expect(shareTone(1.3)).toBe("danger");
+    expect(TONE_BAR.calm).toBe("bg-emerald-400");
+    expect(TONE_BAR.warning).toBe("bg-amber-400");
+    expect(TONE_BAR.danger).toBe("bg-rose-500");
+    for (const cls of Object.values(TONE_BAR)) expect(cls).not.toMatch(/#[0-9a-f]{3,8}/i);
+    expect(barPercent(0.42)).toBe(42);
+    expect(barPercent(1.7)).toBe(100);
+    expect(barPercent(null)).toBe(0);
+  });
+
+  it("reads a typed number as the server will take it", () => {
+    const usd = { kind: "usd" as const, min: 0, max: 500 };
+    expect(parseSettingInput(usd, "12,345")).toBe(12.35);
+    expect(parseSettingInput(usd, "501")).toBeNull();
+    expect(parseSettingInput(usd, "abc")).toBeNull();
+    const int = { kind: "int" as const, min: 1, max: 16 };
+    expect(parseSettingInput(int, "4")).toBe(4);
+    expect(parseSettingInput(int, "4.5")).toBeNull();
+    expect(parseSettingInput(int, "0")).toBeNull();
+  });
+});
+
+describe("polling", () => {
+  function fakeDoc() {
+    const listeners = new Set<() => void>();
+    const doc = {
+      hidden: false,
+      addEventListener: (_: string, f: () => void) => listeners.add(f),
+      removeEventListener: (_: string, f: () => void) => listeners.delete(f),
+      fire() { listeners.forEach((f) => f()); },
+    };
+    return doc;
+  }
+
+  it("reads every 5 s while open, every 30 s while collapsed", async () => {
+    vi.useFakeTimers();
+    let open = false;
+    const read = vi.fn().mockResolvedValue(undefined);
+    const doc = fakeDoc();
+    const poller = createAdminPoller({ read, isOpen: () => open, doc: doc as unknown as Document });
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledTimes(1);                        // at once
+    await vi.advanceTimersByTimeAsync(ADMIN_POLL_OPEN_MS);
+    expect(read).toHaveBeenCalledTimes(1);                        // collapsed: not after 5 s
+    await vi.advanceTimersByTimeAsync(ADMIN_POLL_CLOSED_MS - ADMIN_POLL_OPEN_MS);
+    expect(read).toHaveBeenCalledTimes(2);                        // but after 30 s
+    open = true;
+    poller.poke();                                                // the panel opens: now, then every 5 s
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(ADMIN_POLL_OPEN_MS);
+    expect(read).toHaveBeenCalledTimes(4);
+    poller.stop();
+  });
+
+  it("does not read at all while the browser tab is hidden, and reads at once when it shows again", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn().mockResolvedValue(undefined);
+    const doc = fakeDoc();
+    const poller = createAdminPoller({ read, isOpen: () => true, doc: doc as unknown as Document });
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledTimes(1);
+    doc.hidden = true;
+    doc.fire();
+    await vi.advanceTimersByTimeAsync(10 * ADMIN_POLL_CLOSED_MS);
+    expect(read).toHaveBeenCalledTimes(1);                        // nothing while hidden
+    doc.hidden = false;
+    doc.fire();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledTimes(2);                        // at once on return
+    await vi.advanceTimersByTimeAsync(ADMIN_POLL_OPEN_MS);
+    expect(read).toHaveBeenCalledTimes(3);
+    poller.stop();
+    await vi.advanceTimersByTimeAsync(10 * ADMIN_POLL_CLOSED_MS);
+    expect(read).toHaveBeenCalledTimes(3);                        // stopped is stopped
+  });
+
+  it("keeps its pace after a failed read", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn().mockRejectedValue(new Error("down"));
+    const poller = createAdminPoller({ read, isOpen: () => true, doc: fakeDoc() as unknown as Document });
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(ADMIN_POLL_OPEN_MS);
+    expect(read).toHaveBeenCalledTimes(2);
+    poller.stop();
+  });
+});
+
+describe("the confirmation of a change", () => {
+  const budget: LimitSetting = {
+    name: "LLM_DAILY_COST_BUDGET_USD", kind: "usd", value: 10, source: "env", updated_at: null,
+    fallback: { value: 10, source: "env" }, default: 10, min: 0, max: 500, choices: [], unit: "USD",
+    applies: "immediate", effect: "",
+  };
+  const ctx = { cost_today_usd: 10.02, daily_cost_budget_usd: 10, budget_resets_at: "", ceiling_refusing: true, brake_on: false };
+
+  it("says today's spend, the old and new ceiling, and whether calls resume now", () => {
+    const up = confirmationText(budget, 15, ctx, t);
+    expect(up).toContain("$10.02");
+    expect(up).toContain("$10.00");
+    expect(up).toContain("$15.00");
+    expect(up).toContain(en.admin.limits.budgetResumes);
+    expect(confirmationText(budget, 8, ctx, t)).toContain(en.admin.limits.budgetRefuses);
+    expect(confirmationText(budget, 0, ctx, t)).toContain(en.admin.limits.budgetNoCeiling);
+    expect(confirmationText(budget, 15, { ...ctx, cost_today_usd: 2, ceiling_refusing: false }, t))
+      .toContain(en.admin.limits.budgetAllows);
+  });
+
+  it("says what the brake stops, and that releasing it lets calls through", () => {
+    const brake: LimitSetting = { ...budget, name: "OPENAI_PAUSED", kind: "bool", value: false, unit: "",
+                                  fallback: { value: false, source: "default" }, min: null, max: null };
+    expect(confirmationText(brake, true, ctx, t)).toBe(en.admin.limits.confirmBrakeOn);
+    expect(confirmationText({ ...brake, value: true }, false, ctx, t)).toBe(en.admin.limits.confirmBrakeOff);
+  });
+
+  it("names the setting, the old and new values and when it applies, for the others", () => {
+    const workers: LimitSetting = { ...budget, name: "EXTRACTION_WORKERS", kind: "int", value: 4, unit: "workers",
+                                    min: 1, max: 16, applies: "next_run" };
+    const text = confirmationText(workers, 8, ctx, t);
+    expect(text).toContain(en.admin.limits.settings.EXTRACTION_WORKERS.label);
+    expect(text).toContain("4 → 8");
+    expect(text).toContain(en.admin.limits.applies.next_run);
+  });
+
+  it("names each source of a value", () => {
+    expect(t(sourceBadgeKey("override"))).toBe("set here");
+    expect(t(sourceBadgeKey("env"))).toBe("server file");
+    expect(t(sourceBadgeKey("default"))).toBe("default");
+  });
+});

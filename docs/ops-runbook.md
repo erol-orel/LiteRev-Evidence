@@ -116,6 +116,9 @@ In platform.openai.com:
   ```
 - Belt-and-suspenders already in code: set `PICO_AUTOEXTRACT_ENABLED=0` in
   `/etc/literev-api.env` (+ restart) to hard-stop the background PICO worker instantly.
+- Faster, from the app: the owner's admin monitor (section 10a) shows the spend live and has
+  an emergency brake (`OPENAI_PAUSED`) that refuses every paid OpenAI call at once, and lets
+  the ceiling and a few other limits be changed without a restart.
 - The background PICO worker only summarizes articles relevant to a scenario (above its
   threshold, or included by hand), not every article a search returned. Until someone
   chooses a scenario's threshold, the starting 0.45 applies: choose it early on a large
@@ -470,11 +473,58 @@ a secret it can read as `***`, and an empty one as blank.
 
 Every line the API logs, and every traceback, passes `redact_keys` before it is written
 (`install_log_redaction` in `api/core.py`, on every handler, uvicorn's included): the
-values of the four source keys, of the write key and of the OpenAI and Cohere keys, any
-`api_key=` URL parameter and any `api-key` JSON field come out as `<redacted>`. The live
+values of the four source keys, of the write key, of the admin key and of the OpenAI and
+Cohere keys, any `api_key=` URL parameter, any `api-key` JSON field and any `X-API-Key` or
+`X-Admin-Key` header come out as `<redacted>`. The live
 panel and the PRISMA card store a source's failure reason after the same redaction, cut to
 200 characters AFTER it, and `GET /sources/health` reports a provider's HTTP status, never
 its body (NCBI repeats the key in the body of a 429).
+
+### 10a. The admin key and the live monitor
+
+`ADMIN_API_KEY` opens the owner's live monitor: today's OpenAI spend against the ceiling, the
+last quarter of an hour and hour, the rate and when it would reach the ceiling, the cost by
+purpose, the OpenAI pause in force, every process running in the API (pipelines, searches,
+extractions, passes, the background worker), the pipelines waiting for the budget and the
+scenarios a restart interrupted, and the process memory. It is a different key from
+`WRITE_API_KEY`, which does not open it (and it must not equal it). Without it, or shorter
+than 32 characters, `/admin/monitor` and `/admin/limits` answer 404 and the API logs one
+startup line saying why, never the value. Ten refused keys from one address in ten minutes,
+and that address gets 429 for the rest of the window.
+
+1. Generate a key on your own machine (never on a shared screen):
+   `python3 -c "import secrets; print(secrets.token_hex(32))"`
+2. Add it as the secret `ADMIN_API_KEY` of the GitHub environment **production** (Settings >
+   Environments > production > Environment secrets). A secret, not a variable: a variable is
+   readable in clear.
+3. Deploy (any merge to `main`): the step "Install the API keys kept in this environment"
+   writes it into `/etc/literev-api.env` like the source keys, and its log says
+   `ADMIN_API_KEY: read from ADMIN_API_KEY`, or that none of its names is set, never a value.
+4. Open the app with `#admin` at the end of its address (`https://.../#admin`) and paste the
+   key in the prompt. It stays in that browser only (`localStorage`, its own entry, apart from
+   the write key); "Forget the admin key" in the panel removes it. Without a stored key
+   nothing of the monitor renders, for anyone.
+
+A small rectangle then sits in the bottom-right corner (today's spend against the ceiling and
+the processes running); a click opens the panel. It polls every 5 seconds while open, every 30
+seconds while closed, and not at all while the tab is hidden.
+
+**Limits.** The panel's third section changes, at run time, a fixed list of settings and
+nothing else: `LLM_DAILY_COST_BUDGET_USD` (0 to 500 dollars, immediate), `OPENAI_PAUSED` (the
+emergency brake: every paid call refused until it is released), `PICO_AUTOEXTRACT_ENABLED`
+(next worker cycle), `AUTO_PIPELINE_AFTER_SEARCH` (next search), `EXTRACTION_WORKERS` (1 to
+16, next extraction run), `EXTRACTION_MAX_CHARS` (4,000 to 1,000,000, next call),
+`LLM_REASONING_EFFORT` (next call) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
+or next-day relaunch). The article caps are deliberately not there. Raising the ceiling above
+today's spend while it refuses calls lifts the refusal at once and relaunches the pipelines it
+stopped today, by the rule of the next day (scenarios new at the refusal only).
+
+**A dashboard override wins over `/etc/literev-api.env`** until it is reset in the panel
+("back to server value"): editing the file and restarting does not change a setting that has
+an override. The overrides live in the database (`runtime_setting`, every change logged in
+`runtime_setting_change` with its old and new value, never a key or an address), so
+`scripts/env_audit.py --live`, which reads files and the process environment, does not see
+them: read them in the panel, or `GET /admin/limits` (`source`: override, env or default).
 
 ## 11. The official NUTS list (regions of the whole of Europe)
 

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets as _secrets
+import threading
 import time
 import time as _time_mod
 from collections import defaultdict
@@ -38,23 +39,33 @@ logger = logging.getLogger("literev-api")
 URL_KEY_SETTINGS = ("OPENALEX_API_KEY", "NCBI_API_KEY", "SEMANTIC_SCHOLAR_API_KEY", "CORE_API_KEY")
 #: Les autres secrets du processus : jamais dans une URL, mais une ligne de journal qui en
 #: porterait un par accident sort caviardée elle aussi.
-_OTHER_KEY_SETTINGS = ("WRITE_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY")
+_OTHER_KEY_SETTINGS = ("WRITE_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY", "ADMIN_API_KEY")
 _URL_KEY_PARAM_RE = re.compile(r"(?i)\b(api[_-]?key=)[^&\s'\"<>]+")
 #: Le champ `api-key` (ou `api_key`, `apiKey`) d'un corps JSON : NCBI répond à un dépassement
 #: de quota par `{"error": "API rate limit exceeded", "api-key": "<valeur>", ...}`.
 _KEY_FIELD_RE = re.compile(r"(?i)(\"api[_-]?key\"\s*:\s*\")[^\"]*(\")")
+#: The key headers themselves, however a line prints them: `X-Admin-Key: v`, `x-api-key=v`,
+#: `"x-admin-key": "v"`, `(b'x-admin-key', b'v')`. A refused key is not the configured one,
+#: so its value is unknown to the process and only its name can catch it: a typo of the real
+#: key is still most of the real key.
+_KEY_HEADER_RE = re.compile(
+    r"(?i)((?:\bx[-_])?(?:admin|api)[-_]?key['\"]?\s*(?:[:=]|,)\s*(?:b?['\"])?)([^\s&'\"<>,;)}\]]+)")
 
 
 def redact_keys(text: object) -> str:
     """`text` sans aucune valeur de clé : le paramètre `api_key` d'une URL, le champ
-    `api-key` d'un corps JSON, et la valeur de chaque réglage de URL_KEY_SETTINGS et
-    _OTHER_KEY_SETTINGS où qu'elle apparaisse, brute ou encodée pour une URL. À appliquer
+    `api-key` d'un corps JSON, les en-têtes X-API-Key et X-Admin-Key sous toutes leurs
+    formes, et la valeur de chaque réglage de URL_KEY_SETTINGS et _OTHER_KEY_SETTINGS (la
+    clé admin comprise) où qu'elle apparaisse, brute ou encodée pour une URL. À appliquer
     AVANT de tronquer : une clé coupée en deux ne se reconnaît plus."""
     from urllib.parse import quote, quote_plus
     out = _URL_KEY_PARAM_RE.sub(r"\1<redacted>", "" if text is None else str(text))
     out = _KEY_FIELD_RE.sub(r"\1<redacted>\2", out)
-    for name in URL_KEY_SETTINGS + _OTHER_KEY_SETTINGS:
-        value = (os.getenv(name) or "").strip()
+    out = _KEY_HEADER_RE.sub(r"\1<redacted>", out)
+    values = [(name, (os.getenv(name) or "").strip()) for name in URL_KEY_SETTINGS + _OTHER_KEY_SETTINGS]
+    # The admin key as this process holds it, should the environment no longer carry it.
+    values.append(("ADMIN_API_KEY", (globals().get("ADMIN_API_KEY") or "").strip()))
+    for name, value in values:
         if len(value) >= 8:
             for form in {value, quote(value, safe=""), quote_plus(value)}:
                 out = out.replace(form, f"<{name}>")
@@ -144,6 +155,14 @@ RELIEFWEB_APPNAME = os.getenv("RELIEFWEB_APPNAME") or ""
 WRITE_API_KEY = os.getenv("WRITE_API_KEY")
 if not WRITE_API_KEY:
     raise RuntimeError("La variable d'environnement WRITE_API_KEY est requise et n'est pas configurée.")
+
+# The owner's key to the admin monitor (GET /admin/monitor, /admin/limits), asked for on 29
+# October 2026: a live view of the OpenAI spend and of the processes running, and the limits
+# that can be changed from it. Distinct from the write key, which does NOT open it. Optional:
+# unset, shorter than ADMIN_KEY_MIN_CHARS or equal to the write key, the admin routes answer
+# 404, as if they did not exist on this deployment. Never logged: `redact_keys` masks it.
+ADMIN_API_KEY = (os.getenv("ADMIN_API_KEY") or "").strip()
+ADMIN_KEY_MIN_CHARS = 32
 
 # Configurer le pool DB de manière optimale pour éviter la saturation (M-3)
 engine = create_engine(
@@ -486,6 +505,98 @@ def key_is_valid(x_api_key: str | None) -> bool:
     return _secrets.compare_digest(x_api_key.encode("utf-8"), WRITE_API_KEY.encode("utf-8"))
 
 
+# ─── The admin key ───────────────────────────────────────────────────────────────────
+def admin_key_state() -> str:
+    """Whether the admin routes exist on this deployment: `configured`, or why not (`unset`,
+    `too_short`, `same_as_write_key`). Never the value."""
+    key = ADMIN_API_KEY or ""
+    if not key:
+        return "unset"
+    if len(key) < ADMIN_KEY_MIN_CHARS:
+        return "too_short"
+    if WRITE_API_KEY and _secrets.compare_digest(key.encode("utf-8"), WRITE_API_KEY.encode("utf-8")):
+        return "same_as_write_key"
+    return "configured"
+
+
+def warn_admin_key_state() -> str:
+    """One startup line when the admin routes are off, saying why, never the value."""
+    state = admin_key_state()
+    why = {"unset": "ADMIN_API_KEY is not set",
+           "too_short": f"ADMIN_API_KEY is shorter than {ADMIN_KEY_MIN_CHARS} characters",
+           "same_as_write_key": "ADMIN_API_KEY is the write key, which must not open the admin routes"}
+    if state in why:
+        logger.warning(f"{why[state]}: the admin monitor (/admin/*) answers 404 on this deployment. "
+                       "Generate one with: python3 -c \"import secrets; print(secrets.token_hex(32))\"")
+    return state
+
+
+warn_admin_key_state()
+
+
+def admin_key_is_valid(x_admin_key: str | None) -> bool:
+    """True when the header carries the admin key, compared in bytes (like `key_is_valid`)."""
+    if admin_key_state() != "configured" or not isinstance(x_admin_key, str) or not x_admin_key:
+        return False
+    return _secrets.compare_digest(x_admin_key.encode("utf-8"), ADMIN_API_KEY.encode("utf-8"))
+
+
+class _FailedAttempts:
+    """Refused admin keys per client address, in memory: past `limit` in `window_s` seconds,
+    every attempt from that address is refused (429) until the window has passed, the right key
+    included, so that the status itself cannot be used to tell a right guess."""
+
+    def __init__(self, limit: int, window_s: float):
+        self.limit, self.window_s = limit, window_s
+        self._seen: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, ip: str, now: float) -> list[float]:
+        kept = [t for t in self._seen.get(ip, []) if now - t < self.window_s]
+        if kept:
+            self._seen[ip] = kept
+        else:
+            self._seen.pop(ip, None)
+        return kept
+
+    def blocked(self, ip: str) -> bool:
+        with self._lock:
+            return len(self._recent(ip, time.time())) >= self.limit
+
+    def record(self, ip: str) -> None:
+        with self._lock:
+            now = time.time()
+            if len(self._seen) > 10_000:                    # bounded, whatever the addresses
+                for other in list(self._seen):
+                    self._recent(other, now)
+            self._seen.setdefault(ip, []).append(now)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._seen.clear()
+
+
+ADMIN_FAILURE_LIMIT = 10
+ADMIN_FAILURE_WINDOW_S = 600
+admin_failures = _FailedAttempts(ADMIN_FAILURE_LIMIT, ADMIN_FAILURE_WINDOW_S)
+
+
+def require_admin_key(request: Request, x_admin_key: str | None = Header(default=None)) -> None:
+    """The admin routes' gate. 404 when the deployment has no admin key (the feature does not
+    exist there); 429 for an address past ADMIN_FAILURE_LIMIT refused keys in
+    ADMIN_FAILURE_WINDOW_S seconds; 401 for a missing or wrong key, the write key included."""
+    if admin_key_state() != "configured":
+        raise HTTPException(status_code=404, detail="Not Found")
+    ip = client_ip(request)
+    if admin_failures.blocked(ip):
+        raise HTTPException(status_code=429, detail="Too many refused admin keys; try again later.",
+                            headers={"Retry-After": str(ADMIN_FAILURE_WINDOW_S)})
+    if not admin_key_is_valid(x_admin_key):
+        admin_failures.record(ip)
+        logger.warning("admin: a request with a missing or wrong admin key was refused")
+        raise HTTPException(status_code=401, detail="Invalid admin key")
+
+
 # Seuil minimal de similarité (cosinus) pour qu'un chunk soit jugé pertinent par
 # le RAG question→passage. Volontairement bas : text-embedding-3-small produit des
 # similarités Q→passage modestes, donc un seuil élevé écarterait de bons
@@ -575,6 +686,25 @@ def _openai_pause_reason() -> str | None:
         return None
     until, why = _OPENAI_COOLDOWN_REASON[0]
     return why if (why and until == _OPENAI_QUOTA_COOLDOWN_UNTIL[0]) else "the quota circuit breaker is open"
+
+
+def _openai_pause_until() -> float | None:
+    """The epoch second the pause in force ends, or None when there is none."""
+    return _OPENAI_QUOTA_COOLDOWN_UNTIL[0] if _openai_in_cooldown() else None
+
+
+def lift_openai_pause(matches) -> bool:
+    """End the pause in force at once when its reason satisfies `matches` (a predicate on the
+    reason text); True when one was lifted. For the admin panel: a ceiling raised above today's
+    spend lifts the pause its refusal set (until midnight otherwise), and a brake released lifts
+    its own. Any other pause (a quota, a refused key) is left to run its course."""
+    reason = _openai_pause_reason()
+    if reason is None or not matches(reason):
+        return False
+    _OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+    _OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+    logger.warning(f"OpenAI : pause levée depuis le panneau d'administration ({reason[:160]}).")
+    return True
 
 
 def _pause_after_llm_error(exc: BaseException) -> None:

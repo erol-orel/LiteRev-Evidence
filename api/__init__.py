@@ -61,4 +61,6 @@ MODULES = (
     # Il ne lit que core, digest et scenario_store, mais il DÉCRIT tous les autres : en
     # dernier, pour que la liste puisse nommer n'importe quelle étape du pipeline.
     "outputs",
+    # Le moniteur d'administration : il lit les registres de tâches de tous les autres.
+    "admin",
 )
