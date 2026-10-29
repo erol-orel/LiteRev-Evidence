@@ -608,7 +608,9 @@ def scenario_row(preset):
     # `_ensure_user_scenarios_table` does not: a file that ran before this one
     # (tests/test_lexical_search.py) rebuilds article_scenarios without it.
     with main.engine.begin() as c:
-        c.execute(text("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_status VARCHAR(20)"))
+        # TEXT, its type in schema.sql and the migrations: a VARCHAR left here made every later
+        # `SET screening_status = :status ... CAST(:status AS text)` ambiguous.
+        c.execute(text("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_status TEXT"))
 
     def _clean():
         with main.engine.begin() as c:
