@@ -28,11 +28,20 @@ _ACTIONS_MAX_ATTEMPTS = int(os.getenv("ACTIONS_MAX_ATTEMPTS", "3") or 3)
 ACTIONS_CONTEXT_VERSION = "actions-v1-digest-and-twenty"
 
 
-def _actions_fingerprint(doc_ids: list, threshold: float | None, lang: str | None) -> str:
-    """L'empreinte de ce que les actions lisent : les articles du contexte, le seuil, la
-    langue. Inchangée, le modèle réécrirait la même chose : les actions en cache sont
-    servies sans appel (audit A1-06). Pure."""
-    return _evidence_fingerprint(doc_ids, threshold, lang, ACTIONS_CONTEXT_VERSION)[:16]
+def _actions_fingerprint(doc_ids: list, threshold: float | None, lang: str | None,
+                         pico_ids: list | None = None) -> str:
+    """L'empreinte de ce que les actions lisent : TOUS les articles pertinents (le digest
+    du prompt les agrège tous), ceux d'entre eux qui portent un PICO (les lignes
+    reproduites et les résultats du digest en viennent), le seuil, la langue. Inchangée,
+    le modèle réécrirait la même chose : les actions en cache sont servies sans appel
+    (audit A1-06), et datées de ce constat. Pure.
+
+    Elle ne couvrait que les articles AVEC PICO : un article pertinent sans PICO (inclus à
+    la main, ou arrivé pendant que son PICO était encore en file) changeait le digest sans
+    changer l'empreinte, et des actions qui ne l'avaient jamais lu se disaient à jour
+    (revue de WP-08)."""
+    _ids = [str(i) for i in doc_ids] + [f"pico:{i}" for i in (pico_ids or [])]
+    return _evidence_fingerprint(_ids, threshold, lang, ACTIONS_CONTEXT_VERSION)[:16]
 
 
 def _actions_fingerprints(stored) -> dict[str, str]:
@@ -92,24 +101,27 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
     recommandées » des cartes GESICA. Cache dans scenario_settings.
 
     Les actions en cache sont rendues SANS appel quand l'empreinte de leur contexte
-    (articles, seuil, langue) n'a pas changé (audit A1-06), et DATÉES de ce constat
-    (`_confirm_actions_are_current`) ; `force` régénère quand même.
+    (articles pertinents, ceux qui portent un PICO, seuil, langue) n'a pas changé (audit
+    A1-06), et DATÉES de ce constat (`_confirm_actions_are_current`) ; `force` régénère
+    quand même.
     """
     import json as _json
     from llm_usage import MeteredOpenAI as _OAI
 
-    # Articles AVEC PICO d'abord (contexte pour 20 d'entre eux), sinon tous les
-    # pertinents ; seuls les 20 premiers portent leur résumé/PICO.
-    pico_articles = _get_above_threshold_articles(scenario_id, full_rows=20, require_pico=True)
-    base = pico_articles or _get_above_threshold_articles(scenario_id, full_rows=20)
-    if not base:
+    # L'empreinte D'ABORD, sur les lignes légères de TOUS les articles pertinents (ids et
+    # `has_pico`), comme le brief et les variables : le digest les agrège tous, et une
+    # empreinte prise sur les seuls articles avec PICO laissait passer ceux qui n'en ont pas.
+    _thr = _get_scenario_threshold(scenario_id)
+    relevant = _get_above_threshold_articles(scenario_id, _thr, full_rows=0)
+    if not relevant:
         logger.warning(f"Génération actions {scenario_id}: aucun article pertinent ; "
                        f"rien à générer (ce n'est pas un échec du modèle).")
         return []
 
     _lang_norm = _norm_lang(lang) or "fr"
-    _fp = _actions_fingerprint([a.get("id") for a in base if a.get("id") is not None],
-                               _get_scenario_threshold(scenario_id), _lang_norm)
+    _fp = _actions_fingerprint([a["id"] for a in relevant if a.get("id") is not None], _thr, _lang_norm,
+                               pico_ids=[a["id"] for a in relevant
+                                         if a.get("has_pico") and a.get("id") is not None])
     if not force:
         with engine.connect() as conn:
             _prev = conn.execute(text(
@@ -122,6 +134,11 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
                         f"servies depuis le cache sans appel.")
             _confirm_actions_are_current(scenario_id)
             return _cached[_lang_norm]
+
+    # Articles AVEC PICO d'abord (contexte pour 20 d'entre eux), sinon tous les
+    # pertinents ; seuls les 20 premiers portent leur résumé/PICO.
+    pico_articles = _get_above_threshold_articles(scenario_id, _thr, full_rows=20, require_pico=True)
+    base = pico_articles or _get_above_threshold_articles(scenario_id, _thr, full_rows=20)
 
     scenario_name = _get_scenario_name(scenario_id)
     # Une ligne par article, entière. Le contexte était un JSON coupé à 6 000 caractères :
@@ -137,7 +154,7 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
     _digest = corpus_digest(scenario_id)
     _digest_block = digest_to_prompt(_digest)
     _coverage = digest_coverage_note(_digest, len(ctx))
-    _n_total = _digest.get("n_articles") or len(base)
+    _n_total = _digest.get("n_articles") or len(relevant)
 
     system = ("Tu es un expert en aide à la décision en santé et en santé publique. "
               "À partir d'une revue de littérature, tu proposes des ACTIONS opérationnelles "

@@ -3568,20 +3568,41 @@ def post_search_plan(left_to_pipeline=frozenset()) -> dict[str, bool]:
             "knowledge_graph": "knowledge_graph" not in left_to_pipeline}
 
 
-def _maps_left_to_pipeline(scenario_id: str, launch_status: str | None) -> frozenset:
-    """Les cartes qu'un pipeline calculera APRÈS cette recherche, sur le corpus qu'elle
-    vient d'écrire : toutes quand la recherche vient d'en lancer un (`started`) ; sinon
-    celles dont l'étape attend encore dans un pipeline VIVANT, celui qui héberge la
-    recherche ou celui qui tournait déjà. Un pipeline déjà au-delà de son clustering, un
-    lancement qui a levé ou qui n'a rien lancé n'en calculeront aucune : la recherche les
-    calcule alors elle-même."""
-    if launch_status == "started":
-        return frozenset(POST_SEARCH_MAPS)
+def _maps_pending_in_pipeline(scenario_id: str) -> frozenset:
+    """Les cartes dont l'étape attend encore dans un pipeline VIVANT du scénario."""
     job = _user_scenario_pipeline_jobs.get(scenario_id)
     if not _pipeline_job_active(job):
         return frozenset()
     steps = job.get("steps") or {}
     return frozenset(k for k in POST_SEARCH_MAPS if (steps.get(k) or {}).get("status") == "pending")
+
+
+def _maps_left_to_pipeline(scenario_id: str, launch_status: str | None,
+                           pending_at_corpus=frozenset()) -> frozenset:
+    """Les cartes qu'un pipeline calcule APRÈS l'écriture du corpus de cette recherche :
+    toutes quand la recherche vient d'en lancer un (`started`) ; sinon celles dont l'étape
+    attend encore dans un pipeline VIVANT, celui qui héberge la recherche ou celui qui
+    tournait déjà ; et celles dont l'étape attendait quand le corpus a été écrit
+    (`pending_at_corpus`, relevé au début de `_post_search_background`) et qu'un pipeline a
+    atteintes depuis : elles ont lu ce corpus.
+
+    Ce dernier cas manquait. La décision se lisait APRÈS le cross-encoder de la recherche ;
+    le pipeline hôte, dont le texte intégral, le PICO et les métadonnées sont sautés tant
+    que le seuil n'est pas choisi, pouvait finir son propre cross-encoder le premier et
+    entrer dans son clustering : la recherche le lisait « en cours », non « en attente »,
+    et refaisait le clustering, ses résumés payants et le graphe à côté de lui (revue de
+    WP-08, audit A1-05). Une carte dont l'étape attendait et attend toujours dans un
+    pipeline mort n'a rien lu : la recherche la calcule. Un pipeline déjà au-delà de son
+    clustering, un lancement qui a levé ou qui n'a rien lancé n'en calculeront aucune : la
+    recherche les calcule alors elle-même."""
+    if launch_status == "started":
+        return frozenset(POST_SEARCH_MAPS)
+    left = set(_maps_pending_in_pipeline(scenario_id))
+    job = _user_scenario_pipeline_jobs.get(scenario_id) or {}
+    steps = job.get("steps") or {}
+    left |= {k for k in pending_at_corpus
+             if (steps.get(k) or {}).get("status") not in (None, "pending")}
+    return frozenset(left)
 
 
 def _post_search_background(scenario_id: str, query: str, lang: str | None,
@@ -3593,7 +3614,12 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
     Le lancement d'abord, la décision ensuite. Prise avant de savoir si le pipeline
     partait, elle laissait les cartes à un pipeline qui ne partait pas : une recherche
     lancée pendant un pipeline déjà au-delà de son clustering recevait `already_running`,
-    et les thèmes restaient ceux du corpus précédent (revue de WP-08)."""
+    et les thèmes restaient ceux du corpus précédent (revue de WP-08).
+
+    Ce qui attendait dans un pipeline vivant se relève, lui, ICI, avant le cross-encoder :
+    le corpus de la recherche est écrit, donc toute étape encore en attente le lira, même
+    si elle démarre pendant ce cross-encoder (cf. `_maps_left_to_pipeline`)."""
+    _pending_at_corpus = _maps_pending_in_pipeline(scenario_id)
     _ce = None
     try:
         # Après une recherche, la question n'a pas changé : seuls les articles que la
@@ -3627,7 +3653,7 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
             logger.info(f"Auto full-pipeline après recherche {scenario_id}: {_st}")
         except Exception as _e3:
             logger.warning(f"Auto full-pipeline {scenario_id}: {_e3}")
-    _left = _maps_left_to_pipeline(scenario_id, _st)
+    _left = _maps_left_to_pipeline(scenario_id, _st, _pending_at_corpus)
     plan = post_search_plan(_left)
     if _left:
         logger.info(f"Post-populate {scenario_id}: {', '.join(sorted(_left))} laissé(s) au pipeline complet.")
@@ -3726,6 +3752,17 @@ def _pipeline_read_mark(scenario_id: str):
             return _c.execute(text("SELECT NOW()")).scalar()
     except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"Pipeline {scenario_id}: heure de lecture du corpus non prise: {_e}")
+        return None
+
+
+def _pipeline_run_sha_or_none(scenario_id: str, query: str | None, lang: str | None) -> str | None:
+    """`scenarios.pipeline_run_sha`, ou None quand elle ne se calcule pas. Jamais bloquant :
+    sans empreinte, l'épinglage relance, ce qui est le sens sûr."""
+    try:
+        from .scenarios import pipeline_run_sha              # lazy: scenarios is loaded after this module
+        return pipeline_run_sha(scenario_id, query, lang)
+    except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: empreinte du passage non calculée: {_e}")
         return None
 
 
@@ -4078,6 +4115,16 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 update_step("embed", "skipped", reason="Clé OpenAI non configurée")
         except Exception as _emb_ex:
             update_step("embed", "error", error=str(_emb_ex))
+
+        # L'empreinte de ce que le passage va lire (question, seuil, langue, nature), prise
+        # AVANT les scores et après la recherche hébergée, qui pose la question d'un
+        # scénario neuf (`ensure_scoring_question`). La fin du passage la reprend et
+        # n'écrit la sienne que si les deux concordent : prise à la fin seulement, elle
+        # enregistrait comme lue une question enregistrée pendant le passage, après ses
+        # scores, ou une nature changée après l'étape des variables, et l'épinglage
+        # répondait « à jour » sur des scores et un spec qui ne les avaient jamais vues
+        # (revue de WP-08). None si elle ne se calcule pas : pas d'empreinte, dans le doute.
+        _sha_at_start = _pipeline_run_sha_or_none(scenario_id, query, lang)
 
         # ── Étape 4 : Score SÉMANTIQUE via pgvector (cosinus sur embeddings stockés) ───
         # Ce qui est écrit ici est `similarity_score`, et rien d'autre. Le cross-encoder
@@ -4611,8 +4658,15 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                             f"l'épinglage relancera.")
             elif pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),
                                                _enrich_waits, _chosen_now is not False):
-                from .scenarios import pipeline_run_sha
-                _done_sha = pipeline_run_sha(scenario_id, query, lang)
+                # L'empreinte de la fin doit être celle du début (`_sha_at_start`) : une
+                # question, un seuil ou une nature changés pendant le passage ne sont pas ce
+                # qu'il a lu, et ni la question ni la nature ne relancent rien d'elles-mêmes.
+                _done_sha = _pipeline_run_sha_or_none(scenario_id, query, lang)
+                if _done_sha != _sha_at_start:
+                    logger.info(f"Pipeline {scenario_id}: question, seuil ou nature changés pendant "
+                                f"le passage (ou empreinte illisible) : pas d'empreinte, "
+                                f"l'épinglage relancera.")
+                    _done_sha = None
             else:
                 logger.info(f"Pipeline {scenario_id}: passage fini sans toutes ses sorties (étape en "
                             f"erreur, ou seuil choisi pendant l'attente) : pas d'empreinte, "

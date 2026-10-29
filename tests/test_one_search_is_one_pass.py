@@ -444,6 +444,78 @@ def test_the_search_computes_the_maps_a_pipeline_will_not(monkeypatch):
         P._user_scenario_populate_jobs.pop(sid, None)
 
 
+def test_a_map_the_host_reaches_during_the_search_cross_encoder_stays_with_the_host(monkeypatch):
+    """The plan read the live pipeline's steps AFTER the search's cross-encoder. The host,
+    whose full text, PICO and metadata are skipped while the threshold is unchosen, could
+    finish its own cross-encoder first and enter its clustering: the search read it
+    "running", not "pending", and paid the clustering, its summaries and the graph a
+    second time beside it (review of WP-08, A1-05). What was pending when the search had
+    written its corpus is noted before the cross-encoder; a step reached since read that
+    corpus and stays with the pipeline."""
+    sid = "usr-wp08-plan-race"
+    counts = {"clustering": 0, "kg": 0}
+    during_ce = {"do": None}
+
+    def _ce(s, q, only_missing=False, progress=None):
+        if during_ce["do"]:
+            during_ce["do"]()
+        return {"scored": 0, "candidates": 0, "batches_failed": 0}
+    monkeypatch.setattr(R, "_run_cross_encoder_rerank", _ce)
+    monkeypatch.setattr(R, "needs_full_score_pass", lambda s, q, kind: False)
+    monkeypatch.setattr(P, "_run_clustering_background",
+                        lambda s, force, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda s: counts.__setitem__("kg", counts["kg"] + 1))
+    monkeypatch.setattr(S, "_launch_full_pipeline", lambda s, lang=None, **k: "already_running")
+
+    def _host(**steps):
+        P._user_scenario_pipeline_jobs[sid] = {
+            "overall_status": "running", "started_at": time.time(), "heartbeat": time.time(),
+            "steps": {k: {"status": v} for k, v in steps.items()}}
+
+    def _host_moves(**steps):
+        def _go():
+            job = P._user_scenario_pipeline_jobs[sid]
+            for k, v in steps.items():
+                job["steps"][k] = {"status": v}
+            job["heartbeat"] = time.time()
+        return _go
+    try:
+        # The host enters its clustering, then finishes it and starts the graph, while the
+        # search's cross-encoder runs: both maps stay with the host.
+        _host(cross_encoder="running", clustering="pending", knowledge_graph="pending")
+        during_ce["do"] = _host_moves(cross_encoder="done", clustering="running")
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        assert counts == {"clustering": 0, "kg": 0}, "the search computed a map beside the host"
+        _host(cross_encoder="running", clustering="pending", knowledge_graph="pending")
+        during_ce["do"] = _host_moves(cross_encoder="done", clustering="done", knowledge_graph="running")
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        assert counts == {"clustering": 0, "kg": 0}
+
+        # The host dies before reaching them: nothing read the corpus, the search computes both.
+        _host(cross_encoder="running", clustering="pending", knowledge_graph="pending")
+
+        def _dies():
+            P._user_scenario_pipeline_jobs[sid]["overall_status"] = "error"
+        during_ce["do"] = _dies
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        assert counts == {"clustering": 1, "kg": 1}
+
+        # No pipeline when the corpus was written, one started by a pin during the
+        # cross-encoder: its maps are still to come, they stay with it.
+        P._user_scenario_pipeline_jobs.pop(sid, None)
+        during_ce["do"] = lambda: _host(ingest="running", clustering="pending", knowledge_graph="pending")
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        assert counts == {"clustering": 1, "kg": 1}
+        # The clustering already done when the corpus was written read the previous one.
+        _host(clustering="done", knowledge_graph="pending")
+        during_ce["do"] = _host_moves(knowledge_graph="running")
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        assert counts == {"clustering": 2, "kg": 1}
+    finally:
+        P._user_scenario_pipeline_jobs.pop(sid, None)
+        P._user_scenario_populate_jobs.pop(sid, None)
+
+
 # ── A1-06: the generators and the annotation wait for the threshold like the PICO ──
 def test_the_generators_and_the_annotation_wait_for_the_threshold():
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
@@ -566,6 +638,50 @@ def test_actions_served_from_cache_are_dated_and_the_rebuild_clears_their_stalen
     _rebuild_steps(SID, "en")["actions"]()
     assert len(calls) == 1, "an unchanged context was sent to the model again"
     assert client.get(f"/scenarios/{SID}/recommended-actions?lang=en").json()["stale"] is False
+    assert _output_states()["actions"] == "ready"
+
+
+def test_a_relevant_paper_without_a_pico_is_part_of_the_actions_context(seeded, monkeypatch):
+    """The actions' fingerprint covered only the relevant papers WITH a PICO, while their
+    prompt is written over the digest of every relevant paper. A paper without a PICO
+    entering the relevant subset (included by hand, linked while its PICO was still
+    queued) left it unchanged, and since a hit dates the actions, the card and the panel
+    called current actions that had never read it (review of WP-08). The fingerprint now
+    covers every relevant paper, and which of them carry a PICO."""
+    import api.digest as DG
+    from api.outputs import _rebuild_steps
+    from api.scenario_store import mark_corpus_moved
+    pico = json.dumps({"O": "RSV detection", "key_finding": "RSV is found in sewage."})
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET similarity_score = CASE WHEN document_id = 9903"
+                    " THEN 0.1 ELSE 0.9 END WHERE scenario_id = %s", (SID,))
+        cur.execute("UPDATE literature_document SET pico_json = %s WHERE id IN (9901, 9902)", (pico,))
+    calls: list = []
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        lambda *a, **k: _ChatClient({"recommended_actions": ["Test wastewater weekly",
+                                                                             "Report RSV peaks"]}, calls))
+    monkeypatch.setattr(DG, "corpus_digest", lambda sid, thr=None: {"n_articles": 3})
+    monkeypatch.setattr(DG, "digest_to_prompt", lambda d: "")
+    monkeypatch.setattr(DG, "digest_coverage_note", lambda d, n: "")
+    A._generate_recommended_actions(SID, lang="en")
+    assert len(calls) == 1
+
+    # A paper without a PICO enters the relevant subset, the corpus moves, the panel rebuilds.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET similarity_score = 0.9 WHERE scenario_id = %s"
+                    " AND document_id = 9903", (SID,))
+    with main.engine.begin() as c:
+        mark_corpus_moved(c, SID)
+    _rebuild_steps(SID, "en")["actions"]()
+    assert len(calls) == 2, "actions that never read the new paper were dated as current"
+    # Its PICO arrives, the subset unchanged: the reproduced lines and the digest change too.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET pico_json = %s WHERE id = 9903", (pico,))
+    A._generate_recommended_actions(SID, lang="en")
+    assert len(calls) == 3
+    # Nothing moves: the cache answers.
+    A._generate_recommended_actions(SID, lang="en")
+    assert len(calls) == 3
     assert _output_states()["actions"] == "ready"
 
 
@@ -977,6 +1093,73 @@ def test_a_pass_is_dated_from_what_it_read_not_from_when_it_ended(seeded, monkey
         assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "started"
         _wait_for(launched, 1)
         assert len(launched) == 1
+    finally:
+        S._user_scenario_pipeline_jobs.pop(SID, None)
+        S._user_scenario_populate_jobs.pop(SID, None)
+
+
+def test_a_question_or_a_kind_changed_during_the_run_is_not_recorded_as_read(seeded, monkeypatch):
+    """The run's sha was computed at its END, with the question and the kind as they were
+    then. Neither launches anything when it changes: a question saved after the scores, or
+    a review turned into a model after the variables step, was recorded as read, and the
+    pin answered `up_to_date` on scores that answer the old question and on a run that
+    never generated the variables (review of WP-08). The sha is taken before the scores
+    and again at the end, and written only when both agree."""
+    with seeded.cursor() as cur:
+        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question TEXT")
+        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question_by VARCHAR(16)")
+    _choose_threshold(seeded)
+    change = {"during_evidence": None, "during_actions": None}
+
+    def _during_evidence():
+        if change["during_evidence"]:
+            change["during_evidence"]()
+    run = _light_pipeline(monkeypatch, during_evidence=_during_evidence)
+
+    def _actions(sid, lang=None, **k):
+        if change["during_actions"]:
+            change["during_actions"]()
+        return ["Test weekly"]
+    monkeypatch.setattr(A, "_generate_recommended_actions", _actions)
+    patch_app(monkeypatch, "_run_user_scenario_full_pipeline", lambda *a, **k: None)
+
+    def _sha_written() -> bool:
+        with seeded.cursor() as cur:
+            cur.execute("SELECT pipeline_done_sha IS NOT NULL FROM user_scenarios WHERE id = %s", (SID,))
+            return cur.fetchone()[0]
+    S._user_scenario_pipeline_jobs.pop(SID, None)
+    try:
+        # Nothing changes during the run: its sha is written, and the pin skips it.
+        run(SID, QUERY, {}, lang="fr")
+        assert _sha_written() and S._pipeline_is_current(SID, QUERY, "fr") is True
+
+        # A reviewer saves a new question after the scores: not what the run read.
+        change["during_evidence"] = lambda: R.store_scoring_question(
+            SID, "Does wastewater surveillance detect RSV?", by="reviewer")
+        run(SID, QUERY, {}, lang="fr")
+        assert not _sha_written(), "a question saved during the run was recorded as read"
+        assert S._pipeline_is_current(SID, QUERY, "fr") is False
+        assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "started"
+        S._user_scenario_pipeline_jobs.pop(SID, None)
+
+        # The next run reads that question from its start: current again.
+        change["during_evidence"] = None
+        run(SID, QUERY, {}, lang="fr")
+        assert _sha_written() and S._pipeline_is_current(SID, QUERY, "fr") is True
+
+        # A review turned into a model after the variables step skipped them.
+        with seeded.cursor() as cur:
+            cur.execute("UPDATE user_scenarios SET kind = 'review' WHERE id = %s", (SID,))
+
+        def _to_model():
+            with seeded.cursor() as cur:
+                cur.execute("UPDATE user_scenarios SET kind = 'model' WHERE id = %s", (SID,))
+        change["during_actions"] = _to_model
+        run(SID, QUERY, {}, lang="fr")
+        job = P._user_scenario_pipeline_jobs[SID]
+        assert job["steps"]["variables"]["status"] == "skipped"
+        assert not _sha_written(), "a kind changed during the run was recorded as read"
+        assert S._pipeline_is_current(SID, QUERY, "fr") is False
     finally:
         S._user_scenario_pipeline_jobs.pop(SID, None)
         S._user_scenario_populate_jobs.pop(SID, None)
