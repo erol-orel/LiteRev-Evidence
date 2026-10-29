@@ -377,7 +377,7 @@ for the scripts, tools and tests.
 
 | Module | What it holds |
 |---|---|
-| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, rate limiting and CORS middleware, `require_api_key`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active` |
+| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), `require_api_key`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active` |
 | `documents` | `DocumentIn`/`ChunkIn`, resilient embeddings, `sanitize_db_text`, quality score, document detail and evidence summary, quality recompute |
 | `scenario_store` | `_get_user_scenario_or_404`, `_get_scenario_threshold` (the lookups every domain needs) |
 | `schema_boot` | the `_ensure_*` DDL helpers and `startup_event` |
