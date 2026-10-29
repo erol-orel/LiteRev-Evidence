@@ -117,7 +117,7 @@ def seeded(db_conn):
             "doi text, has_fulltext boolean, pico_json jsonb, pico_attempts int DEFAULT 0,"
             "pico_fulltext_attempted boolean DEFAULT false,"
             "metadata_json jsonb, metadata_attempts int DEFAULT 0, journal text,"
-            "created_at timestamptz DEFAULT now(),"
+            "fulltext_checked_at timestamp, created_at timestamptz DEFAULT now(),"
             "project_context text DEFAULT 'literev')")
         cur.execute(
             "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
@@ -225,6 +225,18 @@ def test_full_text_counts_every_article_without_a_text(seeded):
     Semantic Scholar by PMID. Article 6 has no DOI and is a candidate all the same."""
     s = main.get_enrichment_status(scenario_id=SID, scope="relevant")
     assert s["fulltext"]["todo"] == 3      # 1, 2 and 6: none holds a full-text chunk
+
+
+def test_full_text_todo_leaves_out_what_the_batch_leaves_out(seeded, db_conn):
+    """The batch does not ask again for a text looked for this week: the panel does not
+    count it either, or it announces work the button will not do."""
+    from api import pipeline as P
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = now() WHERE id = 1")
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = now() - make_interval(secs => %s)"
+                    " WHERE id = 2", (P.FULLTEXT_RECHECK_AFTER_S + 3600,))
+    s = main.get_enrichment_status(scenario_id=SID, scope="relevant")
+    assert s["fulltext"]["todo"] == 2 and s["fulltext"]["count"] == 0      # 2 and 6
 
 
 def test_the_scope_follows_the_scenario_threshold(seeded, db_conn):

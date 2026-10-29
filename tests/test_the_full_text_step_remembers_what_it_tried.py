@@ -60,7 +60,10 @@ def seeded(db_conn, monkeypatch):
         created = ensure_document_columns(cur)
         for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("doi", "TEXT"), ("external_id", "TEXT"),
                          ("is_duplicate", "BOOLEAN DEFAULT FALSE"), ("fulltext_checked_at", "TIMESTAMP"),
-                         ("has_fulltext", "BOOLEAN DEFAULT FALSE"), ("open_access", "BOOLEAN")):
+                         ("has_fulltext", "BOOLEAN DEFAULT FALSE"), ("open_access", "BOOLEAN"),
+                         # What the enrichment panel's counts read beside the full text.
+                         ("pico_attempts", "INTEGER DEFAULT 0"), ("pico_fulltext_attempted", "BOOLEAN DEFAULT FALSE"),
+                         ("metadata_attempts", "INTEGER DEFAULT 0")):
             cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
         cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
@@ -148,12 +151,156 @@ def test_a_service_failure_is_an_error_and_a_missing_text_is_not(seeded, monkeyp
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["errors"], rep["not_available"], rep["fetched"], rep["total"]) == (1, 2, 0, 3)
     assert "1 en erreur" in rep["message"]
-    assert _checked(seeded) == {i: True for i in IDS}, "an error is an attempt too"
-    # Asked again within the delay: nothing fetched, and the report says so.
+    # A missing text is dated; an error is not: it was stamped like the rest, and a failure
+    # of an afternoon set the article aside for a week as "no open access".
+    assert _checked(seeded) == {9861: False, 9862: True, 9863: True}, "an error is not dated"
+    # Asked again within the delay: the error, and only the error, is asked again.
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
-    assert (rep["total"], rep["errors"], rep["skipped_recent"]) == (0, 0, 0)
+    assert (rep["total"], rep["errors"], rep["not_available"], rep["skipped_recent"]) == (1, 1, 0, 0)
     out = P.download_fulltext([{"id": i} for i in IDS])
-    assert (out["skipped_recent"], out["errors"], out["failed"]) == (3, 0, 0)
+    assert (out["skipped_recent"], out["errors"], out["failed"]) == (2, 1, 0)
+
+
+class _Answer:
+    """A service's answer. Like `requests.Response`, it reads false from 400 up."""
+
+    def __init__(self, status, body=None):
+        self.status_code, self._body, self.text = status, body or {}, ""
+
+    def json(self):
+        return self._body
+
+    def __bool__(self):
+        return self.status_code < 400
+
+
+def _services(monkeypatch, answer) -> list:
+    """Every service of the full-text step stubbed: `answer(url)` is its response, None when
+    nothing answered (a timeout, a reset, three 429s). Returns the URLs asked."""
+    asked: list = []
+
+    def _get(url, params=None, timeout=20, headers=None):
+        asked.append(str(url))
+        return answer(str(url))
+
+    def _ncbi(url, params, timeout=20, use_key=True):
+        asked.append(str(url))
+        return answer(str(url))
+    monkeypatch.setattr(P, "_ft_get", _get)
+    monkeypatch.setattr(P, "_ft_ncbi_get", _ncbi)
+    monkeypatch.setattr(P, "s2_headers_paced", lambda: {})
+    monkeypatch.delenv("CORE_API_KEY", raising=False)
+    return asked
+
+
+def test_a_missing_answer_is_told_from_a_missing_text():
+    assert P._ft_unanswered(None) and P._ft_unanswered(_Answer(429)) and P._ft_unanswered(_Answer(503))
+    assert not P._ft_unanswered(_Answer(404)) and not P._ft_unanswered(_Answer(200))
+    assert P._ft_failure("unpaywall", None) == "unpaywall:no_answer"
+    assert P._ft_failure("openalex", _Answer(502)) == "openalex:http_502"
+    reasons = ["pmcid:not_resolved", "unpaywall:http_404", "semanticscholar:http_429",
+               "openalex:not_oa(is_oa=False)", "core_api:no_answer", "europepmc:PMC1:http_500",
+               "core_api:no_text", "unpaywall:pdf_empty"]
+    assert P.fulltext_unanswered(reasons) == ["semanticscholar:http_429", "core_api:no_answer",
+                                              "europepmc:PMC1:http_500"]
+    assert P.fulltext_unanswered(["unpaywall:http_404", "openalex:http_404"]) == []
+
+
+def test_a_failed_answer_is_named_even_when_it_reads_false(monkeypatch):
+    """A 503 from Europe PMC reads false, as `requests` makes it: `elif _r_pmc:` skipped it,
+    and a service down left no trace in the reasons."""
+    _services(monkeypatch, lambda url: (_Answer(503) if "europepmc" in url
+                                        else None if "efetch" in url else _Answer(404)))
+    text_, source, fails = P._fulltext_of({"id": 1, "external_id": "PMC1234567", "doi": None, "pmid": None})
+    assert text_ is None and source is None
+    assert P.fulltext_unanswered(fails) == ["europepmc:PMC1234567:http_503", "pmc:PMC1234567:no_answer"]
+    # NCBI silent while the PMCID is looked up: PMC was never asked, and that is said too.
+    _services(monkeypatch, lambda url: None if "idconv" in url else _Answer(404))
+    _t, _s, fails = P._fulltext_of({"id": 2, "external_id": "x:1", "doi": "10.1/x", "pmid": None})
+    assert "pmc_idconv:no_answer" in fails and "pmcid:not_resolved" in fails
+
+
+def test_a_service_that_does_not_answer_is_an_error_and_is_asked_again(seeded, monkeypatch):
+    """The real cascade, its transport stubbed: Unpaywall resets the connection for paper one,
+    Semantic Scholar answers 503 for paper two, every other answer is "unknown paper"."""
+    def _outage(url):
+        if "unpaywall" in url and "wp10.one" in url:
+            return None
+        if "semanticscholar" in url and "wp10.two" in url:
+            return _Answer(503)
+        return _Answer(404)
+    _services(monkeypatch, _outage)
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
+    assert (rep["errors"], rep["not_available"], rep["fetched"], rep["total"]) == (2, 1, 0, 3)
+    assert "2 en erreur" in rep["message"]
+    assert _checked(seeded) == {9861: False, 9862: False, 9863: True}, "an error is not dated"
+    # The next pass asks the two errors again; the services answer this time.
+    assert [r["id"] for r in P.rows_without_fulltext(SID, "all")] == [9861, 9862]
+    asked = _services(monkeypatch, lambda url: _Answer(404))
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
+    assert (rep["errors"], rep["not_available"], rep["total"]) == (0, 2, 2)
+    assert any("wp10.one" in u for u in asked) and not any("wp10.three" in u for u in asked)
+    assert _checked(seeded) == {i: True for i in IDS} and P.rows_without_fulltext(SID, "all") == []
+
+
+def test_retry_recent_is_offered_on_the_endpoint_behind_the_key(monkeypatch):
+    from fastapi.testclient import TestClient
+    from conftest import patch_app
+    seen: list = []
+
+    def _batch(scenario_id=None, limit=None, scope=None, progress=None, **kw):
+        seen.append(kw)
+        return {"fetched": 0, "not_available": 0, "errors": 0, "message": "0"}
+    patch_app(monkeypatch, "fetch_fulltext_batch", _batch)
+    client, hdr = TestClient(main.app), {"X-API-Key": "test-write-key"}
+    asked = {"scenario_id": SID, "wait": "true", "retry_recent": "true"}
+    assert client.post("/fulltext/fetch", params=asked, headers=hdr).status_code == 200
+    assert client.post("/fulltext/fetch", params={"scenario_id": SID, "wait": "true"}, headers=hdr).status_code == 200
+    assert seen == [{"retry_recent": True}, {}]
+    assert client.post("/fulltext/fetch", params=asked).status_code in (401, 403) and len(seen) == 2
+
+
+# ── A5-10: the batch skips a recent attempt before its limit, and the panel counts that ─
+def test_the_library_batch_leaves_out_recent_attempts_before_its_limit(seeded, monkeypatch):
+    """The library-wide batch took its first thousand articles without a text, then set the
+    recent attempts aside one by one: every click of the week took the same rows."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = NOW() WHERE id IN (9861, 9862)")
+    taken: list = []
+
+    def _download(rows, progress=None, retry_recent=False):
+        taken.append([r["id"] for r in rows])
+        return {"total": len(rows), "fetched": 0, "failed": len(rows), "errors": 0, "skipped_recent": 0}
+    monkeypatch.setattr(P, "download_fulltext", _download)
+    main.fetch_fulltext_batch(scenario_id=None, limit=None)
+    every = taken[-1]
+    assert 9863 in every and 9861 not in every and 9862 not in every
+    # A limit that reaches paper three: the window goes past the papers tried this week.
+    k = every.index(9863) + 1
+    assert main.fetch_fulltext_batch(scenario_id=None, limit=k)["total"] == k and taken[-1] == every[:k]
+    # The library's panel counts what its batch takes; asked to insist, the batch takes them.
+    assert main.get_enrichment_status()["fulltext"]["todo"] == len(every)
+    main.fetch_fulltext_batch(scenario_id=None, limit=None, retry_recent=True)
+    assert {9861, 9862, 9863} <= set(taken[-1])
+
+
+def test_the_panel_counts_to_do_what_the_batch_takes(seeded, monkeypatch):
+    """`todo` is what a batch would take: it counted every article without a text, and the
+    panel announced eight hundred to do to a button that took none."""
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = NOW() WHERE id = 9861")
+        cur.execute("UPDATE literature_document SET fulltext_checked_at = NOW() - make_interval(secs => %s)"
+                    " WHERE id = 9862", (P.FULLTEXT_RECHECK_AFTER_S + 3600,))
+    status = main.get_enrichment_status(scenario_id=SID, scope="all")
+    taken = [r["id"] for r in P.rows_without_fulltext(SID, "all")]
+    assert taken == [9862, 9863] and status["fulltext"]["todo"] == len(taken)
+    assert P.fulltext_todo_sql() in main._scope_counts_sql()
+    monkeypatch.setattr(P, "_fulltext_of", lambda row: (None, None, ["unpaywall:http_404"]))
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
+    assert (rep["total"], rep["not_available"]) == (2, 2)
+    assert main.get_enrichment_status(scenario_id=SID, scope="all")["fulltext"]["todo"] == 0
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None, retry_recent=True)
+    assert (rep["total"], rep["skipped_recent"]) == (3, 0)
 
 
 # ── A1-15: one transaction per batch of vectors ───────────────────────────────────
@@ -302,6 +449,45 @@ def test_the_abstract_fetch_pages_its_work_and_stops_at_the_first_429(seeded, mo
     monkeypatch.setattr(A, "crossref_by_doi", _cr)
     out = A.fetch_missing_abstracts(SID)
     assert out["stopped"] == "Crossref: 429" and pages == []
+
+
+def test_the_abstracts_found_before_a_429_are_written_before_the_stop(seeded, monkeypatch):
+    """A 429 threw the page away: the abstracts Crossref had just given were never written,
+    and a day of spent OpenAlex budget filled nothing, rerun after rerun."""
+    monkeypatch.setattr(A, "ABSTRACT_FETCH_PAUSE_S", 0.0)
+    # Crossref knows paper one; OpenAlex, asked for paper two, has spent its budget.
+    monkeypatch.setattr(A, "crossref_by_doi",
+                        lambda doi, strict_429=False: {"abstract": _LONG} if doi.endswith(".one") else None)
+
+    def _spent(dois):
+        raise A.SourceRateLimited("OpenAlex: 429")
+    monkeypatch.setattr(A, "_openalex_abstracts_by_dois", _spent)
+    out = A.fetch_missing_abstracts(SID)
+    assert (out["candidates"], out["filled"], out["stopped"]) == (2, 1, "OpenAlex: 429")
+    with seeded.cursor() as cur:
+        cur.execute("SELECT abstract FROM literature_document WHERE id = 9861")
+        assert cur.fetchone()[0] == _LONG
+        cur.execute("SELECT similarity_score FROM article_scenarios WHERE scenario_id = %s AND document_id = 9861",
+                    (SID,))
+        assert cur.fetchone()[0] is None, "the abstract written before the stop reaches the score"
+    job = A._abstract_jobs[SID]
+    assert (job["stopped"], job["filled"], job["done"], job["running"]) == ("OpenAlex: 429", 1, 1, False)
+    # Crossref's own 429 in the middle of a page: what it gave before is kept, OpenAlex is not asked.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET abstract = NULL WHERE id = 9861")
+    openalex: list = []
+    monkeypatch.setattr(A, "_openalex_abstracts_by_dois", lambda dois: openalex.append(dois) or {})
+
+    def _cr(doi, strict_429=False):
+        if doi.endswith(".two"):
+            raise A.SourceRateLimited("Crossref: 429")
+        return {"abstract": _LONG}
+    monkeypatch.setattr(A, "crossref_by_doi", _cr)
+    out = A.fetch_missing_abstracts(SID)
+    assert (out["filled"], out["stopped"]) == (1, "Crossref: 429") and openalex == []
+    with seeded.cursor() as cur:
+        cur.execute("SELECT abstract FROM literature_document WHERE id = 9861")
+        assert cur.fetchone()[0] == _LONG
 
 
 def test_an_inverted_index_is_read_back_in_order():
