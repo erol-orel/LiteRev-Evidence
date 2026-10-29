@@ -55,6 +55,7 @@ export const fr = {
       sourceOverride: "plafond réglé ici",
       unavailable: "La dépense récente ne peut pas être lue en ce moment ({error}) : les chiffres ci-dessous sont inconnus, pas nuls.",
       byPurposeUnavailable: "Indisponible tant que la dépense ne peut pas être lue.",
+      byProvider: "OpenAI {openai} · Claude {anthropic}",
     },
     pauses: {
       title: "Pauses",
@@ -183,10 +184,31 @@ export const fr = {
         hours: "heures",
       },
       confirmResetSame: "Retour à la valeur du serveur ({value}) : rien ne change maintenant, le panneau cesse seulement de la remplacer.",
+      confirmProvider: "Dès le prochain appel, les appels par article, de rédaction et de l'assistant sont servis par {provider}. Les embeddings restent chez OpenAI, et le plafond quotidien et le frein comptent et retiennent les appels des deux.",
+      choices: {
+        LLM_PROVIDER: {
+          openai: "OpenAI",
+          anthropic: "Claude (Anthropic)",
+        },
+      },
+      provider: {
+        title: "Modèle de chaque rôle",
+        role: "Rôle",
+        openai: "OpenAI",
+        anthropic: "Claude",
+        inUse: "en service",
+        embeddingsStay: "reste chez OpenAI",
+        noKey: "ANTHROPIC_API_KEY n'est pas définie sur le serveur : Claude ne peut pas être choisi.",
+        noSdk: "Le paquet anthropic n'est pas installé sur le serveur : Claude ne peut pas être choisi.",
+      },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
           label: "Plafond quotidien de dépense",
           effect: "Chaque appel OpenAI est refusé dès que la dépense du jour (à Genève) l'atteint ; 0 = aucun plafond.",
+        },
+        LLM_PROVIDER: {
+          label: "Fournisseur des appels de chat",
+          effect: "Qui sert les appels par article, de rédaction et de l'assistant ; les embeddings restent chez OpenAI.",
         },
         OPENAI_PAUSED: {
           label: "Frein d'urgence",

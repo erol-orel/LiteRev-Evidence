@@ -475,8 +475,8 @@ def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
     assert purposes[0] == "pico:chat", "dearest first"
     assert "old:chat" not in purposes, "yesterday is not today"
     row = next(r for r in body["by_purpose"] if r["purpose"] == "brief:chat")
-    assert row == {"purpose": "brief:chat", "model": "gpt-5.6-luna", "calls": 1, "estimated_usd": pytest.approx(0.20),
-                   "last_call": row["last_call"]}
+    assert row == {"purpose": "brief:chat", "model": "gpt-5.6-luna", "provider": "openai", "calls": 1,
+                   "estimated_usd": pytest.approx(0.20), "last_call": row["last_call"]}
     assert row["last_call"]
 
 

@@ -1,0 +1,134 @@
+import type { ReactNode } from "react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LimitsSection, SettingRow } from "./AdminLimits";
+import { AdminMonitor } from "./AdminMonitor";
+import { LanguageProvider } from "../i18n/LanguageProvider";
+import { en } from "../i18n/locales/en";
+import { fr } from "../i18n/locales/fr";
+import { choiceLabel, clearAdminKey, providerCost, setAdminKey, type LimitSetting, type LimitsContext,
+  type LimitsPayload } from "../lib/adminMonitor";
+
+const L = en.admin.limits;
+
+const PROVIDER: LimitSetting = {
+  name: "LLM_PROVIDER", kind: "choice", value: "openai", source: "default", updated_at: null,
+  fallback: { value: "openai", source: "default" }, default: "openai", min: null, max: null,
+  choices: ["openai", "anthropic"], unit: "", applies: "next_call", effect: "",
+};
+
+const MODELS = {
+  bulk: { openai: "gpt-5.6-luna", anthropic: "claude-haiku-5-5" },
+  write: { openai: "gpt-5.6-luna", anthropic: "claude-opus-5-5" },
+  chat: { openai: "gpt-5.6-luna", anthropic: "claude-sonnet-5-5" },
+  embedding: { openai: "text-embedding-3-small", anthropic: null },
+};
+
+function ctx(over: Partial<NonNullable<LimitsContext["provider"]>> = {}): LimitsContext {
+  return {
+    cost_today_usd: 1, daily_cost_budget_usd: 10, budget_resets_at: "", ceiling_refusing: false, brake_on: false,
+    provider: { current: "openai", anthropic_key: true, anthropic_sdk: true, models: MODELS, ...over },
+  };
+}
+
+function withLang(node: ReactNode) {
+  localStorage.setItem("literev-lang", "en");
+  return render(<LanguageProvider>{node}</LanguageProvider>);
+}
+
+afterEach(() => {
+  clearAdminKey();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  window.location.hash = "";
+});
+
+describe("the provider of the chat calls", () => {
+  it("shows each role's model under each provider, and that embeddings stay on OpenAI", () => {
+    const context = ctx({ current: "anthropic" });
+    const data: LimitsPayload = { settings: [{ ...PROVIDER, value: "anthropic" }], changes: [], context };
+    withLang(<LimitsSection data={data} context={context} busyName={null} errors={{}} generalError={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    const table = screen.getByTestId("provider-models");
+    expect(table).toHaveTextContent(L.provider.title);
+    const write = within(screen.getByTestId("provider-role-write"));
+    expect(write.getByText("claude-opus-5-5")).toHaveClass("font-medium");       // in use
+    expect(write.getByText("gpt-5.6-luna")).not.toHaveClass("font-medium");
+    const embedding = within(screen.getByTestId("provider-role-embedding"));
+    expect(embedding.getByText("text-embedding-3-small")).toHaveClass("font-medium");
+    expect(embedding.getByText(L.provider.embeddingsStay)).toBeInTheDocument();
+    expect(table).toHaveTextContent(`${L.provider.anthropic} · ${L.provider.inUse}`);
+    // No warning when the server can switch.
+    expect(screen.queryByText(L.provider.noKey)).toBeNull();
+  });
+
+  it("names the choices in the interface's words and says what a switch does before it is sent", async () => {
+    const onSave = vi.fn();
+    withLang(<SettingRow setting={PROVIDER} context={ctx()} busy={false} error={null} onSave={onSave} onReset={vi.fn()} />);
+    const select = screen.getByLabelText(L.settings.LLM_PROVIDER.label);
+    expect(within(select).getByRole("option", { name: L.choices.LLM_PROVIDER.anthropic })).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: "anthropic" } });
+    fireEvent.click(screen.getByRole("button", { name: L.save }));
+    expect(screen.getByTestId("limit-confirmation"))
+      .toHaveTextContent(L.confirmProvider.replace("{provider}", L.choices.LLM_PROVIDER.anthropic));
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: L.confirm }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith("LLM_PROVIDER", "anthropic"));
+  });
+
+  it("shows the server's refusal in place, and says why Claude cannot be chosen", () => {
+    const context = ctx({ anthropic_key: false });
+    const data: LimitsPayload = { settings: [PROVIDER], changes: [], context };
+    withLang(<LimitsSection data={data} context={context} busyName={null}
+      errors={{ LLM_PROVIDER: "ANTHROPIC_API_KEY is not set on the server" }} generalError={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    const row = screen.getByTestId("setting-LLM_PROVIDER");
+    expect(within(row).getByText("ANTHROPIC_API_KEY is not set on the server")).toBeInTheDocument();
+    expect(screen.getByText(L.provider.noKey)).toBeInTheDocument();
+  });
+
+  it("says the missing package when the key is there", () => {
+    const context = ctx({ anthropic_sdk: false });
+    withLang(<LimitsSection data={{ settings: [PROVIDER], changes: [], context }} context={context} busyName={null}
+      errors={{}} generalError={null} onSave={vi.fn()} onReset={vi.fn()} />);
+    expect(screen.getByText(L.provider.noSdk)).toBeInTheDocument();
+    expect(screen.queryByText(L.provider.noKey)).toBeNull();
+  });
+
+  it("labels a choice the locales do not name by its value, in both languages", () => {
+    const t = (k: string) => k;                                    // a translator that knows nothing
+    expect(choiceLabel("LLM_REASONING_EFFORT", "high", t)).toBe("high");
+    expect(fr.admin.limits.choices.LLM_PROVIDER.anthropic).toBe(en.admin.limits.choices.LLM_PROVIDER.anthropic);
+    expect(fr.admin.spend.byProvider.includes("{openai}") && fr.admin.spend.byProvider.includes("{anthropic}")).toBe(true);
+  });
+});
+
+describe("the monitor's spend per provider", () => {
+  it("sums nothing it was not given", () => {
+    expect(providerCost({ by_provider: [{ provider: "anthropic", cost_today_usd: 0.3, calls: 2 }] }, "openai")).toBe(0);
+    expect(providerCost({}, "anthropic")).toBe(0);
+  });
+
+  it("shows today's spend of each provider under the one ceiling", async () => {
+    setAdminKey("a".repeat(64));
+    const payload = {
+      generated_at: "2026-10-29T10:00:00+00:00",
+      spend: { cost_today_usd: 1.5, daily_cost_budget_usd: 10, budget_source: "env", share_used: 0.15,
+               budget_resets_at: "2026-10-29T23:00:00+00:00", budget_timezone: "Europe/Zurich",
+               cost_last_15m_usd: 0.1, cost_last_hour_usd: 0.4, hourly_rate_usd: 0.4, ceiling_reached_at: null,
+               calls_last_5m: 3, by_purpose: [], provider: "anthropic",
+               by_provider: [{ provider: "openai", cost_today_usd: 1.2, calls: 40 },
+                             { provider: "anthropic", cost_today_usd: 0.3, calls: 5 }] },
+      pauses: { openai_pause: null, ceiling_refusing: false, brake_on: false, calls_allowed: true, refusal: null },
+      processes: { count: 0, items: [], worker: null, budget_waiting: [], interrupted: [] },
+      system: {},
+    };
+    window.location.hash = "#admin";
+    vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve(url.endsWith("/admin/monitor")
+      ? { ok: true, status: 200, json: async () => payload }
+      : { ok: false, status: 503, json: async () => ({ detail: "later" }) })));
+    withLang(<AdminMonitor />);
+    expect(await screen.findByTestId("spend-by-provider"))
+      .toHaveTextContent(en.admin.spend.byProvider.replace("{openai}", "$1.20").replace("{anthropic}", "$0.30"));
+  });
+});

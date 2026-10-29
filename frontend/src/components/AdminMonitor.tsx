@@ -20,6 +20,7 @@ import {
   hasAdminKey,
   isRateLimited,
   limitErrors,
+  providerCost,
   putAdminLimits,
   resetAdminLimit,
   ripeLookupUrl,
@@ -413,6 +414,14 @@ export function AdminMonitor() {
                   <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-white/10">
                     <div className={`h-full rounded-full ${TONE_BAR[tone]}`} style={{ width: `${barPercent(spend.share_used)}%` }} />
                   </div>
+                  {/* One ceiling counts both providers: today's share of each. */}
+                  {spend.by_provider && spend.by_provider.length > 0 && (
+                    <p data-testid="spend-by-provider" className="mt-1 text-[10px] tabular-nums text-white/55">
+                      {A("spend.byProvider")
+                        .replace("{openai}", unknown(formatUsd(providerCost(spend, "openai"))))
+                        .replace("{anthropic}", unknown(formatUsd(providerCost(spend, "anthropic"))))}
+                    </p>
+                  )}
                 </div>
                 {spendFailed && (
                   <p role="status" data-testid="spend-unavailable" className="text-[11px] text-rose-300">

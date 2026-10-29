@@ -57,6 +57,7 @@ export const en: Translations = {
       sourceOverride: "ceiling set here",
       unavailable: "The recent spend cannot be read right now ({error}): the figures below are unknown, not zero.",
       byPurposeUnavailable: "Unavailable while the spend cannot be read.",
+      byProvider: "OpenAI {openai} · Claude {anthropic}",
     },
     pauses: {
       title: "Pauses",
@@ -185,10 +186,31 @@ export const en: Translations = {
         hours: "hours",
       },
       confirmResetSame: "Back to the server value ({value}): nothing changes now, the panel just stops overriding it.",
+      confirmProvider: "From the next call, the per-article, writing and assistant calls are answered by {provider}. Embeddings stay on OpenAI, and the daily ceiling and the brake count and hold the calls of both.",
+      choices: {
+        LLM_PROVIDER: {
+          openai: "OpenAI",
+          anthropic: "Claude (Anthropic)",
+        },
+      },
+      provider: {
+        title: "Model of each role",
+        role: "Role",
+        openai: "OpenAI",
+        anthropic: "Claude",
+        inUse: "in use",
+        embeddingsStay: "stays on OpenAI",
+        noKey: "ANTHROPIC_API_KEY is not set on the server: Claude cannot be chosen.",
+        noSdk: "The anthropic package is not installed on the server: Claude cannot be chosen.",
+      },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
           label: "Daily spend ceiling",
           effect: "Every OpenAI call is refused once the day's spend (in Geneva) reaches it; 0 = no ceiling.",
+        },
+        LLM_PROVIDER: {
+          label: "Provider of the chat calls",
+          effect: "Who answers the per-article, writing and assistant calls; embeddings stay on OpenAI.",
         },
         OPENAI_PAUSED: {
           label: "Emergency brake",

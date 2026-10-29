@@ -116,7 +116,26 @@ export interface MonitorSpend {
   ceiling_reached_at: string | null;
   calls_last_5m: number;
   by_purpose: PurposeRow[];
+  /** The provider answering the chat roles now: "openai" or "anthropic". */
+  provider?: string;
+  /** Today's cost per provider, under the one ceiling that counts both. */
+  by_provider?: Array<{ provider: string; cost_today_usd: number; calls: number }>;
   error?: string;
+}
+
+/** The models of one role under each provider; the embedding role has no Claude model. */
+export interface RoleModels {
+  openai: string;
+  anthropic: string | null;
+}
+
+/** What the provider row of the limits shows: the provider in force, whether the server can
+ *  switch to Claude (its key by presence only, its SDK), and each role's models. */
+export interface ProviderContext {
+  current: string;
+  anthropic_key: boolean;
+  anthropic_sdk: boolean;
+  models: Record<string, RoleModels>;
 }
 
 export interface MonitorPauses {
@@ -227,6 +246,8 @@ export interface LimitsContext {
    *  when the server could not count them. Raising EXTRACTION_MAX_CHARS above a limit makes
    *  those papers due again, and paid for, at the next extraction run of their scenario. */
   extraction_cut?: Array<{ max_chars: number; papers: number }> | null;
+  /** The provider of the chat roles and each role's models (absent on an older server). */
+  provider?: ProviderContext;
 }
 
 export interface LimitsPayload {
@@ -252,6 +273,11 @@ export function limitErrors(err: unknown): Record<string, string> | null {
 }
 
 // ─── Formatting ──────────────────────────────────────────────────────────────
+
+/** Today's cost of one provider's calls, 0 when the server listed none for it. */
+export function providerCost(spend: Pick<MonitorSpend, "by_provider">, provider: string): number {
+  return spend.by_provider?.find((p) => p.provider === provider)?.cost_today_usd ?? 0;
+}
 
 /** Dollars, two decimals; a small non-zero amount says it is below a cent. */
 export function formatUsd(v: number | null | undefined): string {
@@ -476,6 +502,14 @@ export function createAdminPoller(o: {
 
 export type Translate = (key: string) => string;
 
+/** A choice as the panel names it (`admin.limits.choices.NAME.VALUE`), the raw value when the
+ *  locales name none. */
+export function choiceLabel(name: string, value: SettingValue, t: Translate): string {
+  const key = `admin.limits.choices.${name}.${String(value)}`;
+  const said = t(key);
+  return said === key || said.startsWith("admin.") ? String(value) : said;
+}
+
 /** What saving `next` for `s` will do, in one or two sentences: for the ceiling, today's spend,
  *  the old and new ceiling and whether calls resume now; for the brake, what stops (or that
  *  calls resume); otherwise the old and new values and when the change applies. */
@@ -493,6 +527,10 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
       ? t("admin.limits.confirmBrakeOffRelaunchUnknown")
       : n > 0 ? t("admin.limits.confirmBrakeOffRelaunch").replace("{n}", String(n)) : "";
     return relaunch ? `${t("admin.limits.confirmBrakeOff")} ${relaunch}` : t("admin.limits.confirmBrakeOff");
+  }
+  if (s.name === "LLM_PROVIDER") {
+    // Who answers the chat roles from the next call; the ceiling and the brake hold both.
+    return t("admin.limits.confirmProvider").replace("{provider}", choiceLabel(s.name, next, t));
   }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next
