@@ -16,10 +16,12 @@ from sqlalchemy import text
 
 from .core import (
     _OPENAI_QUOTA_COOLDOWN_UNTIL,
+    _OPENAI_ROLE_PAUSE,
     _env_int,
     _is_openai_quota_error,
     _job_is_active,
     _openai_in_cooldown,
+    _openai_pause_reason,
     _pause_after_llm_error,
     _trip_openai_cooldown,
     app,
@@ -545,6 +547,15 @@ def _retryable_unscored(scenario_id: str) -> int:
         """), {"sid": scenario_id}).scalar() or 0)
 
 
+def _embedding_pause_left_s() -> int:
+    """Les secondes qui restent à la pause que lisent les appels d'embedding : la pause
+    commune (quota, clé, plafond quotidien) ou celle du seul rôle « embedding » (un modèle
+    refusé, cf. core._pause_after_llm_error), la plus longue des deux."""
+    import time as _t
+    until = max(_OPENAI_QUOTA_COOLDOWN_UNTIL[0], _OPENAI_ROLE_PAUSE.get("embedding", (0.0, None))[0])
+    return max(0, int(until - _t.time()) + 1)
+
+
 def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | None = None,
                                 missing_only: bool = False,
                                 progress: Callable[[dict], None] | None = None) -> int:
@@ -625,10 +636,12 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         # avant la fin de la pause qu'un refus pose (jusqu'à minuit à Genève pour le
         # plafond quotidien de dépense : il réessayait plus tôt, refusé à chaque fois).
         rep["partial"], rep["partial_reason"] = True, "query_embedding"
-        _pause_after_llm_error(_e)
-        if _openai_in_cooldown():
-            import time as _t
-            rep["retry_after_s"] = max(0, int(_OPENAI_QUOTA_COOLDOWN_UNTIL[0] - _t.time()) + 1)
+        # Le rôle du modèle appelé : un modèle d'embedding refusé (403, 404) ne met en pause
+        # que l'embedding, et non le PICO, la métadonnée ni l'extraction (cf.
+        # core._pause_after_llm_error) ; le plafond, le quota et la clé, tout le processus.
+        _pause_after_llm_error(_e, role="embedding")
+        if _openai_pause_reason("embedding") is not None:
+            rep["retry_after_s"] = _embedding_pause_left_s()
         _close_scoring_report(scenario_id, rep)
         return 0
 
@@ -750,13 +763,13 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             break
         if _as_vector is None:
             _as_vector = _chunk_embedding_is_vector()
-        if _openai_in_cooldown():
-            # La pause OpenAI (quota) : le passage s'arrête PARTIEL, dit combien restent
-            # sans score, et le scoring automatique est réarmé pour la fin de la pause.
-            # Il sautait le repli sans un mot, et ces articles restaient à 0 pour la porte.
-            import time as _t
+        if _openai_pause_reason("embedding") is not None:
+            # La pause OpenAI (quota, plafond, ou modèle d'embedding refusé) : le passage
+            # s'arrête PARTIEL, dit combien restent sans score, et le scoring automatique est
+            # réarmé pour la fin de la pause. Il sautait le repli sans un mot, et ces
+            # articles restaient à 0 pour la porte.
             rep["partial"], rep["partial_reason"] = True, "cooldown"
-            rep["retry_after_s"] = max(0, int(_OPENAI_QUOTA_COOLDOWN_UNTIL[0] - _t.time()) + 1)
+            rep["retry_after_s"] = _embedding_pause_left_s()
             break
         after = int(batch[-1]["id"])
         try:
@@ -820,11 +833,10 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                 # automatique sans score. La pause posée ici (jusqu'à minuit pour le
                 # plafond) arrête le passage au premier refus, PARTIEL, et le scoring
                 # automatique est réarmé pour la fin de la pause.
-                _pause_after_llm_error(_e)
-                if _openai_in_cooldown():
-                    import time as _t
+                _pause_after_llm_error(_e, role="embedding")
+                if _openai_pause_reason("embedding") is not None:
                     rep["partial"], rep["partial_reason"] = True, "cooldown"
-                    rep["retry_after_s"] = max(0, int(_OPENAI_QUOTA_COOLDOWN_UNTIL[0] - _t.time()) + 1)
+                    rep["retry_after_s"] = _embedding_pause_left_s()
                     break
             else:
                 # Un seul article au texte impossible faisait échouer son lot entier, donc

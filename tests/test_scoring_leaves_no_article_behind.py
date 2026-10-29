@@ -258,6 +258,30 @@ def test_a_refusal_by_the_daily_ceiling_charges_no_article_and_ends_the_pass(cor
     assert rep["unscored"] == 30 and rep["retryable"] == 30
 
 
+def test_a_refused_embedding_model_pauses_the_scoring_and_not_the_chat_passes(corpus, monkeypatch):
+    """A 403 or a 404 often concerns one model only (a mistyped EMBEDDING_MODEL): the scoring
+    pass, an embedding writer, pauses the embedding role and stops there, partial, charging
+    nobody; the chat passes (PICO, metadata, extraction), whose model answers, go on."""
+    make, scheduled = corpus
+    conn = make(40)
+    calls: list = []
+
+    class _ModelNotFound(Exception):
+        status_code = 404
+    import llm_usage
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        _fake_openai(calls, always_fail=True, error=_ModelNotFound("model not found")))
+    monkeypatch.setattr(R, "_FALLBACK_BATCH", 10)
+    rep: dict = {}
+    R._run_semantic_rerank_inline(SID, "avian influenza", report=rep)
+    assert len(calls) == 1, "the next batches were asked while the embedding model was refused"
+    assert rep["partial"] is True and rep["partial_reason"] == "cooldown"
+    assert rep["retry_after_s"] >= 1
+    assert "configuration" in (main.core._openai_pause_reason("embedding") or "")
+    assert main.core._openai_pause_reason("bulk") is None, "a refused embedding model paused the chat passes"
+    assert _charged(conn) == {}
+
+
 def test_a_refused_query_embedding_waits_for_midnight_too(corpus, monkeypatch):
     """Refused at the query, the pass scored nothing and said so; it was re-armed after its
     usual interval, refused again each time, and stopped re-arming before midnight."""
