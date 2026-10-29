@@ -17,7 +17,9 @@ from api import pipeline as P  # noqa: E402
 
 def test_an_article_without_a_text_is_one_without_a_full_text_chunk():
     src = inspect.getsource(P.rows_without_fulltext)
-    assert "NO_FULLTEXT_CHUNK_SQL" in src and "has_fulltext" not in src
+    # The batch's predicate (`fulltext_todo_sql`), which the panel's `todo` reads too.
+    assert "fulltext_todo_sql(" in src and "has_fulltext" not in src
+    assert "NO_FULLTEXT_CHUNK_SQL" in inspect.getsource(P.fulltext_todo_sql)
     assert "document_chunk" in P.NO_FULLTEXT_CHUNK_SQL and "fulltext_section" in P.NO_FULLTEXT_CHUNK_SQL
     assert "scenario_scope_sql(scope" in src
 
