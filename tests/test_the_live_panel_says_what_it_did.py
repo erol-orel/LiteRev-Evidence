@@ -484,6 +484,22 @@ def test_a_record_added_from_the_panel_outlives_the_next_search(scenario, monkey
     assert S._kept_link_counts(scenario, [])["added"] >= 1
 
 
+def test_the_prisma_line_of_added_records_names_both_ways_to_add_one():
+    """A record added from the panel is counted on the PRISMA card's "added by hand" line
+    (`kept_added_links`). The line named an uploaded file only: forty Crossref hits added
+    with the button, and never a file, read "added by hand (uploaded file)", a provenance
+    they never had."""
+    names = {"en": ("uploaded file", "live search panel"),
+             "fr": ("fichier déposé", "panneau de recherche en direct")}
+    for loc, (upload, panel) in names.items():
+        text_ = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")
+        line = text_.split("keptAddedLinks:")[1].split("\n")[0]
+        assert upload in line and panel in line, f"{loc}: {line}"
+    # The same predicate counts both, so one line for both is the truth.
+    assert "scenario_additions" in inspect.getsource(SRC.ingest_live_records)
+    assert "kept_added_links=_kept.get(\"added\", 0)" in inspect.getsource(P)
+
+
 def test_a_preprint_added_from_the_panel_is_stored_as_the_search_stores_it(scenario, monkeypatch, db_conn):
     """The preprint facet is "Preprints" in the panel and `preprint` in the library: stored
     as `preprints` with the type `article`, a Qeios preprint read as a published paper to
