@@ -79,6 +79,7 @@ déploiement donne la ligne d'erreur de `nginx -t`. nginx n'est jamais redémarr
 | `/etc/nginx/conf.d/literev-uploads.conf` | `client_max_body_size 32m;` (au-dessus de la limite de l'API, pour que ce soit elle qui réponde) |
 | `/etc/nginx/conf.d/literev-headers.conf` | niveau http : `server_tokens off;`, `gzip_vary on;`, `gzip_proxied any;`, `gzip_comp_level 5;`, `gzip_min_length 1024;`, `gzip_types` du JavaScript, du CSS, du JSON et du SVG ; une `map` par en-tête ; l'inclusion de l'extrait ci-dessous |
 | `/etc/nginx/snippets/literev-headers.conf` | les cinq `add_header ... always;` : `Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy: frame-ancestors 'self'` |
+| le fichier du site (`/etc/nginx/sites-enabled/`) | une ligne `include /etc/nginx/snippets/literev-headers.conf;` dans chaque bloc qui pose ses propres `add_header`, et rien d'autre (ci-dessous) |
 
 - Une directive que `nginx.conf` (ou un autre fichier de `conf.d`) pose déjà n'est pas
   réécrite : posée deux fois au même niveau, `nginx -t` refuserait le fichier entier. Le
@@ -90,10 +91,28 @@ déploiement donne la ligne d'erreur de `nginx -t`. nginx n'est jamais redémarr
   script. L'inventaire des scripts en ligne, pour le jour où la politique en couvrira :
   un seul, celui qui pose le thème avant le premier rendu (`frontend/index.html`).
 
-**À faire une fois à la main** : dans le fichier du site (`/etc/nginx/sites-enabled/`),
-ajouter `include /etc/nginx/snippets/literev-headers.conf;` dans chaque bloc `location` qui
-pose ses propres `add_header`, puis `nginx -t && systemctl reload nginx`. Tant que ce
-n'est pas fait, le journal du déploiement le rappelle par une ligne `NOTE`.
+### Les blocs du site qui posent leurs propres `add_header`
+
+Ces blocs n'héritent pas des en-têtes du niveau http : avec le seul extrait de `conf.d`,
+`/` et le bundle partaient sans eux, et seul `/api` les avait, de l'API elle-même. Le
+déploiement (étape 7, b) inclut donc l'extrait dans le fichier du site, sans personne sur
+le serveur :
+
+- `scripts/nginx_site_headers.py` lit chaque fichier de `/etc/nginx/sites-enabled/` comme
+  nginx le lit (chaînes entre guillemets, commentaires, `${var}`) et ajoute
+  `include /etc/nginx/snippets/literev-headers.conf;` avant le premier `add_header` de chaque
+  bloc `server`, `location` ou `if` qui en pose un (directement ou par un fichier qu'il
+  inclut) et n'inclut pas encore l'extrait. Il n'écrit rien lui-même.
+- Le fichier modifié suit le même chemin que les extraits : copie de sauvegarde hors de
+  `sites-enabled` (nginx y lirait tout fichier), écriture à travers le lien vers
+  `sites-available`, `nginx -t`, puis `reload` ; sur un refus, le fichier d'avant est remis
+  octet pour octet et nginx n'est pas rechargé.
+- Un bloc sans `add_header` propre n'est jamais touché : il hérite déjà du niveau http.
+  Un bloc qui envoie lui-même l'un des cinq en-têtes ne l'est pas non plus (l'en-tête
+  partirait deux fois) : le journal le nomme dans une ligne `NOTE`, à régler à la main.
+- Quand chaque bloc a l'extrait, l'étape le dit (`déjà en place`) et ne recharge rien.
+  Tant qu'un bloc l'attend (refus de `nginx -t`, bloc en conflit, fichier illisible), le
+  journal de chaque déploiement le nomme, fichier et ligne.
 
 ### Le proxy que l'API croit
 
@@ -144,8 +163,10 @@ besoin, ils relaient `/api` eux-mêmes.
 curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' https://literev-scenario.com/api/user-scenarios | grep -i '^content-encoding'
 JS=$(curl -s https://literev-scenario.com/ | grep -o 'assets/index-[^"]*\.js' | head -1)
 curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' "https://literev-scenario.com/$JS" | grep -i '^content-encoding'
-# En-têtes et version de nginx
+# En-têtes et version de nginx, sur la page et sur le bundle (deux blocs location distincts :
+# chacun doit avoir les cinq, une fois chacun)
 curl -sI https://literev-scenario.com/ | grep -i '^server\|^strict-transport\|^x-content-type\|^x-frame\|^referrer-policy\|^content-security'
+curl -sI "https://literev-scenario.com/$JS" | grep -i '^strict-transport\|^x-content-type\|^x-frame\|^referrer-policy\|^content-security'
 ```
 
 ## Stack

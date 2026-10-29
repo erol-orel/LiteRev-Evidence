@@ -107,9 +107,10 @@ echo "  OK - $(grep -o '<title>.*</title>' $NGINX_ROOT/index.html)"
 echo "  Rollback dispo : $PREVIOUS"
 
 # ── 7. nginx : taille des envois, compression, en-têtes ───────
-# Étape NON BLOQUANTE, sûre à chaque déploiement : un extrait n'est écrit que s'il a
-# changé, `nginx -t` le valide AVANT tout rechargement, et sur un refus l'extrait
-# précédent est remis en place (un extrait qui n'existait pas est retiré) sans recharger.
+# Étape NON BLOQUANTE, sûre à chaque déploiement : un fichier (un extrait, ou le fichier du
+# site en b) n'est écrit que s'il a changé, `nginx -t` le valide AVANT tout rechargement,
+# et sur un refus le fichier précédent est remis en place (un extrait qui n'existait pas
+# est retiré) sans recharger.
 # nginx n'est jamais redémarré : un `reload` garde les anciens processus tant que la
 # nouvelle configuration n'est pas chargée. Le détail : docs/INFRASTRUCTURE.md.
 echo "[7/8] nginx : taille des envois, compression, en-têtes..."
@@ -194,12 +195,13 @@ nginx_http_line() {
 # vide quand l'API l'a déjà posé, et un add_header vide n'est pas envoyé, d'où un seul
 # exemplaire de chaque en-tête sur les réponses de /api.
 # Un bloc location qui pose ses propres add_header n'hérite d'AUCUN add_header du niveau
-# http (règle de nginx) : y inclure l'extrait à la main, une fois (docs/INFRASTRUCTURE.md).
+# http (règle de nginx) : c'est le cas de `/`, de `/assets/` et des images. L'étape b)
+# inclut l'extrait dans ces blocs.
 NGINX_HEADERS_SNIPPET="/etc/nginx/snippets/literev-headers.conf"
 NGINX_HTTP_CONF="/etc/nginx/conf.d/literev-headers.conf"
 NGINX_HEADERS=$(cat <<'NGINX'
 # Écrit par deploy.sh à chaque déploiement : une modification faite ici est remplacée.
-# À inclure dans chaque bloc location qui pose ses propres add_header (docs/INFRASTRUCTURE.md).
+# Inclus par deploy.sh dans chaque bloc du site qui pose ses propres add_header (docs/INFRASTRUCTURE.md).
 add_header Strict-Transport-Security $literev_hsts always;
 add_header X-Content-Type-Options $literev_nosniff always;
 add_header X-Frame-Options $literev_frame_options always;
@@ -227,13 +229,61 @@ NGINX
 )
 install_nginx_files "compression et en-têtes" \
   "$NGINX_HEADERS_SNIPPET" "$NGINX_HEADERS" "$NGINX_HTTP_CONF" "$NGINX_HTTP" || true
-# Lecture seule : dit si un bloc qui pose ses propres add_header attend encore l'extrait.
-if grep -qs "add_header" /etc/nginx/sites-enabled/* && ! grep -qs "literev-headers.conf" /etc/nginx/sites-enabled/*; then
-  echo "  NOTE : les blocs location du site qui posent leurs propres add_header n'ont pas encore"
-  echo "  les en-têtes : y inclure $NGINX_HEADERS_SNIPPET (docs/INFRASTRUCTURE.md)."
+
+# b) L'extrait dans les blocs du site qui posent leurs propres add_header (revue de WP-15 :
+# sans lui, `/` et le bundle partaient sans les en-têtes). scripts/nginx_site_headers.py
+# lit chaque fichier de sites-enabled comme nginx le lit et ajoute
+# `include .../literev-headers.conf;` avant le premier add_header de chaque bloc server,
+# location ou if qui en pose un et ne l'inclut pas encore ; il n'écrit rien lui-même. Les
+# fichiers passent par install_nginx_files : copie de sauvegarde hors de sites-enabled,
+# nginx -t avant le reload, fichier d'avant remis sans recharger sur un refus. Un bloc
+# sans add_header propre n'est jamais touché (il hérite déjà du niveau http), un bloc qui
+# envoie lui-même l'un des cinq en-têtes non plus (il partirait deux fois) : la NOTE le
+# nomme. Rien à ajouter : rien d'écrit, rien de rechargé.
+NGINX_SITE_TOOL="$REPO_DIR/scripts/nginx_site_headers.py"
+nginx_site_files=()
+for f in /etc/nginx/sites-enabled/*; do
+  if [ -f "$f" ]; then nginx_site_files+=("$f"); fi
+done
+# Une ligne par bloc qui attend encore l'extrait ; rien quand tous l'ont.
+nginx_site_pending() {
+  "$VENV_PY" -I "$NGINX_SITE_TOOL" missing --conf-dir /etc/nginx \
+    --snippet "$NGINX_HEADERS_SNIPPET" "${nginx_site_files[@]}" \
+    || echo "(liste impossible : $NGINX_SITE_TOOL en échec)"
+}
+if [ ${#nginx_site_files[@]} -eq 0 ]; then
+  echo "  NOTE : aucun fichier dans /etc/nginx/sites-enabled : en-têtes des blocs du site non vérifiés."
+elif [ ! -f "$NGINX_HEADERS_SNIPPET" ] || [ ! -f "$NGINX_HTTP_CONF" ]; then
+  echo "  AVERTISSEMENT : $NGINX_HEADERS_SNIPPET absent : les blocs du site qui posent leurs"
+  echo "  propres add_header restent sans les en-têtes."
+else
+  nginx_pending=$(nginx_site_pending)
+  if [ -z "$nginx_pending" ]; then
+    echo "  OK - en-têtes dans les blocs du site : déjà en place"
+  else
+    while IFS= read -r line; do echo "    bloc sans les en-têtes : $line"; done <<< "$nginx_pending"
+    nginx_site_args=()
+    for f in "${nginx_site_files[@]}"; do
+      if nginx_edited=$("$VENV_PY" -I "$NGINX_SITE_TOOL" add --conf-dir /etc/nginx \
+          --snippet "$NGINX_HEADERS_SNIPPET" "$f"); then
+        nginx_site_args+=("$f" "$nginx_edited")
+      else
+        echo "  AVERTISSEMENT : $f illisible, laissé tel quel."
+      fi
+    done
+    if [ ${#nginx_site_args[@]} -gt 0 ]; then
+      install_nginx_files "en-têtes dans les blocs du site" "${nginx_site_args[@]}" || true
+    fi
+    nginx_pending=$(nginx_site_pending)
+    if [ -n "$nginx_pending" ]; then
+      echo "  NOTE : ces blocs du site posent leurs propres add_header et n'ont toujours pas les"
+      echo "  en-têtes (docs/INFRASTRUCTURE.md, « nginx, le proxy de l'API et les en-têtes ») :"
+      while IFS= read -r line; do echo "    $line"; done <<< "$nginx_pending"
+    fi
+  fi
 fi
 
-# b) La taille d'un envoi. Sans directive, nginx refuse tout corps de requête au-delà d'1 Mo
+# c) La taille d'un envoi. Sans directive, nginx refuse tout corps de requête au-delà d'1 Mo
 # (sa valeur par défaut) : un 413 renvoyé par le proxy, que l'API ne voit jamais et dont
 # elle ne peut donc rien dire. L'export de criblage d'une équipe (1 524 notices, 4,2 Mo) et
 # un PDF ordinaire étaient refusés avant d'arriver. C'est l'application qui doit poser la

@@ -13,24 +13,35 @@ What this file pins:
   smaller answer, or a client without gzip, alone; an event stream leaves event by event,
   whatever the Starlette version on the server (only 0.46 and later leave it alone by
   themselves, and the stand-in below behaves like the older ones);
-- every answer carries the four headers once, a 404, a 401, a 429 of the limiter and a
-  refused preflight included;
+- every answer carries the four headers once, a 404, a 401, a 429 of the limiter, a
+  refused preflight and the 500 of an unhandled exception included (Starlette's
+  ServerErrorMiddleware sits outside every user middleware: its own 500 had none);
 - a preflight from the removed origins is refused, the site's own is allowed, and the local
   origins need the development flag;
 - deploy.sh's nginx step: the same four headers as the API, written so the API's own copy is
   never doubled, the JavaScript, CSS, JSON and SVG types compressed, the version hidden, and
   the step run for real with a stand-in nginx: validated before any reload, the previous
-  file put back on a refusal, nothing reloaded when nothing changed.
+  file put back on a refusal, nothing reloaded when nothing changed;
+- the snippet put by the deploy itself in every block of the site that sets its own
+  add_header (`/`, `/assets/`, the images): such a block inherits none from the http level,
+  so the pages and the bundle left without the headers until someone edited the site by
+  hand (WP-15 review). scripts/nginx_site_headers.py reads the file as nginx does, and the
+  edit goes through the same validate-or-restore path as the snippets;
+- the home page's tree logo, drawn at 80 CSS pixels, is no longer a 192 KB 1600 px JPEG:
+  38% of what the home page transferred (WP-15 review, the 400 KB walk).
 """
 from __future__ import annotations
 
 import asyncio
 import gzip
+from contextlib import contextmanager
 import inspect
 import os
 import re
 import shutil
+import struct
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -48,6 +59,7 @@ from api import core  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy.sh"
+SITE_TOOL = ROOT / "scripts" / "nginx_site_headers.py"
 #: A route of the real API that reads no database and answers about 4 KB of JSON.
 BIG_ROUTE = "/study-design-vocabulary"
 
@@ -224,6 +236,75 @@ def test_every_answer_carries_the_four_headers_once():
                                               "Access-Control-Request-Method": "GET"})
     assert preflight.status_code == 400
     _assert_four_headers_once(preflight)
+    with _a_route_that_raises() as path:
+        crashed = TestClient(main.app, raise_server_exceptions=False).get(path)
+    assert crashed.status_code == 500
+    assert crashed.text == "Internal Server Error"
+    _assert_four_headers_once(crashed)
+
+
+@contextmanager
+def _a_route_that_raises():
+    """A route of the real app, with its whole middleware stack, that raises: removed after."""
+    path = "/__wp15-a-route-that-raises"
+
+    def boom():
+        raise RuntimeError("an unhandled error")
+
+    main.app.add_api_route(path, boom, methods=["GET"])
+    added = main.app.router.routes[-1]
+    try:
+        yield path
+    finally:
+        main.app.router.routes.remove(added)
+
+
+def test_the_500_still_reaches_the_server_s_log():
+    """The headers layer sends the 500 and raises again: ServerErrorMiddleware passes the
+    exception on to the server, which logs it (TestClient raises it by default)."""
+    with _a_route_that_raises() as path:
+        with pytest.raises(RuntimeError, match="an unhandled error"):
+            TestClient(main.app).get(path)
+
+
+def test_a_500_of_the_limiter_itself_carries_them_too(monkeypatch):
+    def broken(ip):
+        raise RuntimeError("the limiter broke")
+
+    monkeypatch.setattr(core.general_limiter, "is_allowed", broken)
+    r = TestClient(main.app, raise_server_exceptions=False).get(BIG_ROUTE)
+    assert r.status_code == 500
+    _assert_four_headers_once(r)
+
+
+def test_a_stream_that_breaks_after_its_start_is_not_answered_twice():
+    """The headers left with the first message: a failure in the middle of the body is the
+    server's to log, and no second `http.response.start` is sent."""
+    a = FastAPI()
+
+    @a.get("/breaks")
+    def breaks():
+        def chunks():
+            yield "first line\n"
+            raise RuntimeError("broke in the middle")
+        return StreamingResponse(chunks(), media_type="text/plain")
+
+    messages: list[dict] = []
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+             "scheme": "http", "path": "/breaks", "raw_path": b"/breaks", "query_string": b"",
+             "root_path": "", "headers": [], "server": ("test", 80), "client": ("test", 1)}
+    with pytest.raises(Exception):
+        asyncio.run(core.SecurityHeadersMiddleware(a)(scope, receive, send))
+    starts = [m for m in messages if m["type"] == "http.response.start"]
+    assert len(starts) == 1 and starts[0]["status"] == 200
+    assert (b"x-content-type-options", b"nosniff") in [tuple(h) for h in starts[0]["headers"]]
 
 
 def test_a_429_of_the_limiter_carries_them_too(monkeypatch):
@@ -359,6 +440,12 @@ if [ "$1" = "-t" ] && [ -n "${NGINX_STUB_FAIL:-}" ]; then
   echo "nginx: [emerg] stand-in refusal in $ETC/conf.d/literev-headers.conf:1" >&2
   exit 1
 fi
+# Refuses a site that includes the snippet: the site edit alone is refused.
+if [ "$1" = "-t" ] && [ -n "${NGINX_STUB_FAIL_SITE:-}" ] \\
+    && grep -qs literev-headers.conf "$ETC"/sites-enabled/*; then
+  echo "nginx: [emerg] stand-in refusal in $ETC/sites-enabled/literev:1" >&2
+  exit 1
+fi
 exit 0
 """
 _SYSTEMCTL_STUB = """#!/bin/bash
@@ -375,6 +462,7 @@ def nginx_step(tmp_path):
     (etc / "conf.d").mkdir(parents=True)
     (etc / "snippets").mkdir()
     (etc / "sites-enabled").mkdir()
+    (etc / "sites-available").mkdir()
     (etc / "nginx.conf").write_text("http {\n\tgzip on;\n\t# gzip_vary on;\n"
                                     "\tinclude conf.d/*.conf;\n}\n", encoding="utf-8")
     bindir = tmp_path / "bin"
@@ -383,15 +471,19 @@ def nginx_step(tmp_path):
         (bindir / name).write_text(body, encoding="utf-8")
         (bindir / name).chmod(0o755)
     script = tmp_path / "step7.sh"
-    script.write_text("set -euo pipefail\n" + _step7().replace("/etc/nginx", str(etc)), encoding="utf-8")
+    # REPO_DIR and VENV_PY come from the top of deploy.sh: the step runs the site tool.
+    script.write_text(f"set -euo pipefail\nREPO_DIR={ROOT}\nVENV_PY={sys.executable}\n"
+                      + _step7().replace("/etc/nginx", str(etc)), encoding="utf-8")
     calls = tmp_path / "calls.log"
 
-    def run(fail: bool = False) -> tuple[subprocess.CompletedProcess, list[str]]:
+    def run(fail: bool = False, fail_site: bool = False) -> tuple[subprocess.CompletedProcess, list[str]]:
         calls.write_text("", encoding="utf-8")
         env = {"PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}", "CALLS": str(calls),
                "ETC": str(etc), "HOME": str(tmp_path)}
         if fail:
             env["NGINX_STUB_FAIL"] = "1"
+        if fail_site:
+            env["NGINX_STUB_FAIL_SITE"] = "1"
         done = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=60)
         return done, calls.read_text(encoding="utf-8").splitlines()
 
@@ -461,15 +553,292 @@ def test_a_refused_first_install_leaves_no_file(nginx_step):
     assert "systemctl reload nginx" not in calls
 
 
-def test_a_location_with_its_own_add_header_is_pointed_out(nginx_step):
-    """nginx gives the http-level add_header only to a block that sets none of its own: the
-    site's `/` and `/assets/` blocks do (Cache-Control), and need the snippet by hand."""
+#: The production site's shape (docs/INFRASTRUCTURE.md): `/`, `/assets/` and the images set
+#: their own Cache-Control, /api/ is proxied without one, and certbot's port-80 block.
+_SITE = """server {
+    server_name literev-scenario.com;
+    root /var/www/literev-frontend;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8000/;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+
+    location ~* \\.(png|jpg|svg)$ {
+        add_header Cache-Control "public"; # images
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+        add_header Cache-Control "no-cache, no-store, must-revalidate";
+        add_header Pragma "no-cache";
+        add_header Expires 0;
+    }
+
+    listen 443 ssl; # managed by Certbot
+}
+server {
+    if ($host = literev-scenario.com) {
+        return 301 https://$host$request_uri;
+    } # managed by Certbot
+    listen 80;
+    return 404; # managed by Certbot
+}
+"""
+
+
+def _install_site(etc: Path, text: str = _SITE) -> Path:
+    """The site file in sites-available, linked from sites-enabled, as Ubuntu lays it out."""
+    target = etc / "sites-available" / "literev"
+    target.write_text(text, encoding="utf-8")
+    (etc / "sites-enabled" / "literev").symlink_to("../sites-available/literev")
+    return target
+
+
+def _blocks_with_snippet(text: str, snippet: Path) -> list[str]:
+    """The header of each block whose next line, or first directive, includes the snippet."""
+    found = []
+    for m in re.finditer(r"^ *((?:location|server)[^{\n]*)\{\n((?:(?! *(?:location|server)\b).*\n)*?) *\}",
+                         text, flags=re.M):
+        if f"include {snippet};" in m.group(2):
+            found.append(m.group(1).strip())
+    return found
+
+
+def test_the_site_s_own_add_header_blocks_get_the_snippet(nginx_step):
+    """WP-15 review: on production, `/` and the bundle left without the four headers, because
+    their location blocks set Cache-Control and so inherit no add_header from http level.
+    The deploy now includes the snippet in each of them, and in nothing else."""
     run, files, etc = nginx_step
-    site = etc / "sites-enabled" / "literev"
-    site.write_text('server { location / { add_header Cache-Control "no-cache"; } }\n', encoding="utf-8")
-    done, _ = run()
-    assert "NOTE" in done.stdout and str(files["snippet"]) in done.stdout
-    site.write_text('server { location / { add_header Cache-Control "no-cache";\n'
-                    f'  include {files["snippet"]}; }} }}\n', encoding="utf-8")
-    done, _ = run()
+    site = _install_site(etc)
+    done, calls = run()
+    assert done.returncode == 0, done.stderr
+    text = site.read_text(encoding="utf-8")
+    snippet = files["snippet"]
+    assert _blocks_with_snippet(text, snippet) == [
+        "location /assets/", "location ~* \\.(png|jpg|svg)$", "location /"], text
+    assert text.count(f"include {snippet};") == 3, "not in /api/, not in the port-80 block"
+    # Before the block's first add_header, at its indentation; nothing else moved.
+    assert f"        include {snippet};\n        add_header Cache-Control \"no-cache" in text
+    assert text.replace(f"        include {snippet};\n", "") == _SITE
+    assert (etc / "sites-enabled" / "literev").is_symlink(), "written through the link"
+    assert "bloc sans les en-têtes" in done.stdout and "location /assets/" in done.stdout
+    assert "OK - en-têtes dans les blocs du site" in done.stdout
     assert "NOTE" not in done.stdout
+    # Validated before every reload, nginx never restarted.
+    assert calls.count("systemctl reload nginx") == 3, calls
+    for i, call in enumerate(calls):
+        if call == "systemctl reload nginx":
+            assert calls[i - 1] == "nginx -t", calls
+    assert "restart" not in " ".join(calls)
+
+
+def test_the_site_edit_is_made_once(nginx_step):
+    run, files, etc = nginx_step
+    site = _install_site(etc)
+    run()
+    after_first = site.read_text(encoding="utf-8")
+    done, calls = run()
+    assert done.returncode == 0, done.stderr
+    assert calls == [], calls
+    assert done.stdout.count("déjà en place") == 3, done.stdout
+    assert "bloc sans les en-têtes" not in done.stdout
+    assert site.read_text(encoding="utf-8") == after_first
+
+
+def test_a_half_done_site_gets_the_missing_block_only(nginx_step):
+    """The reviewer's case: the snippet included by hand in `/` but not in `/assets/`. The old
+    check fell silent as soon as one block had it; each block is now counted."""
+    run, files, etc = nginx_step
+    snippet = files["snippet"]
+    half = _SITE.replace('        try_files $uri $uri/ /index.html;\n',
+                         f'        try_files $uri $uri/ /index.html;\n        include {snippet};\n')
+    site = _install_site(etc, half)
+    done, _ = run()
+    assert done.returncode == 0, done.stderr
+    pending = [line for line in done.stdout.splitlines() if "bloc sans les en-têtes" in line]
+    assert len(pending) == 2 and not any(line.endswith(" location /") for line in pending), pending
+    text = site.read_text(encoding="utf-8")
+    assert text.count(f"include {snippet};") == 3
+    assert _blocks_with_snippet(text, snippet) == [
+        "location /assets/", "location ~* \\.(png|jpg|svg)$", "location /"]
+
+
+def test_a_refused_site_edit_is_put_back_and_named(nginx_step):
+    run, files, etc = nginx_step
+    site = _install_site(etc)
+    done, calls = run(fail_site=True)
+    assert done.returncode == 0, "the step never fails the deploy"
+    assert site.read_text(encoding="utf-8") == _SITE, "the site file is put back byte for byte"
+    assert (etc / "sites-enabled" / "literev").is_symlink()
+    assert "en-têtes dans les blocs du site non écrit, ou refusé par nginx -t" in done.stdout
+    assert "[emerg] stand-in refusal" in done.stdout
+    # The snippets were validated and loaded; the site edit was not, and nothing reloaded it.
+    assert calls.count("systemctl reload nginx") == 2, calls
+    note = done.stdout[done.stdout.index("NOTE"):]
+    for block in ("location /assets/", "location ~* \\.(png|jpg|svg)$", "location /"):
+        assert block in note, (block, note)
+
+
+def test_a_block_that_sends_one_of_the_headers_itself_is_left_alone(nginx_step):
+    """The snippet would send that header twice: the block is named, for a person to settle."""
+    run, files, etc = nginx_step
+    own = _SITE.replace('add_header Cache-Control "public"; # images',
+                        'add_header Cache-Control "public"; # images\n'
+                        '        add_header X-Frame-Options DENY;')
+    site = _install_site(etc, own)
+    done, _ = run()
+    text = site.read_text(encoding="utf-8")
+    assert _blocks_with_snippet(text, files["snippet"]) == ["location /assets/", "location /"]
+    note = done.stdout[done.stdout.index("NOTE"):]
+    assert "location ~* \\.(png|jpg|svg)$ : envoie déjà x-frame-options lui-même" in note, note
+
+
+def test_without_the_snippet_the_site_is_not_touched(nginx_step):
+    """A refused first install leaves no snippet: an include of it would break nginx -t."""
+    run, files, etc = nginx_step
+    site = _install_site(etc)
+    done, calls = run(fail=True)
+    assert done.returncode == 0
+    assert site.read_text(encoding="utf-8") == _SITE
+    assert "absent : les blocs du site" in done.stdout
+    assert "systemctl reload nginx" not in calls
+
+
+# ── scripts/nginx_site_headers.py ────────────────────────────────────────────────────
+
+def _tool():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("nginx_site_headers", SITE_TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture()
+def site_tool(tmp_path):
+    """The tool, a snippet like deploy.sh's, and an `add` that runs it as deploy.sh does."""
+    conf = tmp_path / "nginx"
+    (conf / "snippets").mkdir(parents=True)
+    snippet = conf / "snippets" / "literev-headers.conf"
+    snippet.write_text("".join(f"add_header {name} $v always;\n" for name, _ in core.SECURITY_HEADERS)
+                       + "add_header Content-Security-Policy $csp always;\n", encoding="utf-8")
+    mod = _tool()
+    site = mod.Site(str(snippet), str(conf))
+    return mod, site, conf, snippet
+
+
+def test_the_tool_reads_the_file_as_nginx_does(site_tool):
+    """Braces and semicolons inside quotes, `${var}` and comments are not structure."""
+    mod, site, _, snippet = site_tool
+    text = ("server {\n"
+            "    # a comment with { braces } and ; semicolons\n"
+            "    location = /x { add_header X-Note \"a;b{c}\"; return 200 '}'; }\n"
+            "    location /y {\n"
+            "        set $v \"${host}x\";\n"
+            "        set $w ${host}y;\n"
+            "        add_header Cache-Control no-cache;\n"
+            "    }\n"
+            "    location /z { return 204; }\n"
+            "}\n")
+    out = mod.add_snippet(text, site)
+    assert out == text.replace("{ add_header X-Note", f"{{ include {snippet}; add_header X-Note").replace(
+        "        add_header Cache-Control", f"        include {snippet};\n        add_header Cache-Control")
+    assert mod.add_snippet(out, site) == out, "a second pass adds nothing"
+    assert mod.blocks_without_snippet(out, site) == []
+
+
+def test_the_tool_keeps_crlf_and_follows_server_nested_and_included_blocks(site_tool):
+    mod, site, conf, snippet = site_tool
+    (conf / "snippets" / "cache.conf").write_text('add_header Cache-Control "public";\n', encoding="utf-8")
+    text = ("server {\r\n"
+            "    add_header X-Served-By literev;\r\n"
+            "    location /a {\r\n"
+            "        include snippets/cache.conf;\r\n"
+            "        location /a/b { add_header Pragma no-cache; }\r\n"
+            "        location /a/c { return 204; }\r\n"
+            "        if ($arg_x) { add_header X-Arg yes; }\r\n"
+            "    }\r\n"
+            "}\r\n")
+    labels = [b.label for b in mod.blocks_without_snippet(text, site)]
+    assert labels == ["server", "location /a", "location /a/b", "if ($arg_x)"], labels
+    out = mod.add_snippet(text, site)
+    assert f"    include {snippet};\r\n    add_header X-Served-By" in out
+    assert f"        include {snippet};\r\n        include snippets/cache.conf;" in out
+    assert "location /a/c { return 204; }" in out
+    assert "\n" not in out.replace("\r\n", ""), "every line still ends with CRLF"
+    assert mod.blocks_without_snippet(out, site) == []
+
+
+def test_a_relative_or_globbed_include_of_the_snippet_counts(site_tool):
+    mod, site, _, _ = site_tool
+    for arg in ("snippets/literev-headers.conf", "snippets/*.conf"):
+        text = f"server {{ location / {{ include {arg}; add_header Pragma no-cache; }} }}\n"
+        assert mod.blocks_without_snippet(text, site) == [], arg
+
+
+def test_an_unreadable_file_is_left_alone(site_tool, tmp_path):
+    _, _, conf, snippet = site_tool
+    broken = tmp_path / "broken"
+    broken.write_text('server { location / { add_header Pragma "no-cache; }\n', encoding="utf-8")
+    base = [sys.executable, "-I", str(SITE_TOOL)]
+    opts = ["--conf-dir", str(conf), "--snippet", str(snippet)]
+    added = subprocess.run(base + ["add"] + opts + [str(broken)], capture_output=True, timeout=60)
+    assert added.returncode == 1 and added.stdout == b"", added
+    missing = subprocess.run(base + ["missing"] + opts + [str(broken)], capture_output=True, timeout=60)
+    assert missing.returncode == 0
+    assert "illisible" in missing.stdout.decode("utf-8")
+    for unbalanced in ("server { location / { }\n", "server { } }\n", "add_header X y\n"):
+        broken.write_text(unbalanced, encoding="utf-8")
+        added = subprocess.run(base + ["add"] + opts + [str(broken)], capture_output=True, timeout=60)
+        assert added.returncode == 1 and added.stdout == b"", unbalanced
+
+
+def test_the_tool_uses_the_standard_library_only():
+    """It runs on the server before the API's dependencies matter, possibly on the system
+    Python: nothing outside the standard library."""
+    imported = set(re.findall(r"^(?:from|import) (\w+)", SITE_TOOL.read_text(encoding="utf-8"), flags=re.M))
+    assert imported <= {"__future__", "argparse", "fnmatch", "glob", "os", "sys", "typing"}, imported
+
+
+# ── the home page's weight ───────────────────────────────────────────────────────────
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    """Width and height from a JPEG's frame header, without an imaging library."""
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker == 0xFF:
+            i += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        (length,) = struct.unpack(">H", data[i + 2:i + 4])
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            height, width = struct.unpack(">HH", data[i + 5:i + 9])
+            return width, height
+        i += 2 + length
+    raise AssertionError("no frame header")
+
+
+def test_the_home_page_logo_is_drawn_at_its_size():
+    """The tree logo is shown at 80 CSS pixels (h-20 w-20 in App.tsx). It was a 1600 px
+    JPEG of 192 KB, 38% of the home page's transfer once the bundle was compressed, and
+    the 400 KB walk could not be met with it. 240 px covers a screen of density 3."""
+    logo = ROOT / "frontend" / "public" / "logo.jpg"
+    data = logo.read_bytes()
+    assert len(data) <= 32 * 1024, len(data)
+    width, height = _jpeg_size(data)
+    assert width == height and 160 <= width <= 320, (width, height)
+    app = (ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+    assert re.search(r'src="/logo\.jpg"[^>]*\bh-20 w-20\b', app), "the logo's drawn size changed"
