@@ -193,8 +193,8 @@ with main.engine.begin() as c:
     out["_score_pass_columns"] = sorted(r[0] for r in c.execute(text(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_schema='public' AND table_name='scenario_score_pass'")))
-    out["_migrations"] = sorted(r[0] for r in c.execute(text(
-        "SELECT name FROM schema_migration")))
+    out["_migrations"] = {r[0]: r[1] for r in c.execute(text(
+        "SELECT name, detail FROM schema_migration"))}
 print("RESULT " + json.dumps(out))
 """
     env = {**os.environ,
@@ -230,8 +230,12 @@ print("RESULT " + json.dumps(out))
     # them, so a missing one would fail the whole list.
     lacking = REQUIRED_SCENARIO_COLUMNS - set(got.pop("_scenario_columns"))
     assert not lacking, f"a fresh database is missing scenario columns: {sorted(lacking)}"
-    lacking = REQUIRED_MIGRATIONS - set(got.pop("_migrations"))
+    migrations = got.pop("_migrations")
+    lacking = REQUIRED_MIGRATIONS - set(migrations)
     assert not lacking, f"a first boot did not record these one-shot migrations: {sorted(lacking)}"
+    # A database born without links RUNS the copy (it finds nothing): only a database that
+    # already had links when the ledger was born records it without running it.
+    assert migrations["ars_screening_from_document"] == "0", migrations
     # A scoring pass keeps the question's vector in the score-pass table, from the startup DDL.
     score_pass_columns = set(got.pop("_score_pass_columns"))
     lacking = REQUIRED_SCORE_PASS_COLUMNS - score_pass_columns

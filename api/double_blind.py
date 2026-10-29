@@ -59,13 +59,25 @@ def _ensure_reviewer_registry() -> None:
         """))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_scenario_reviewer_index "
                           "ON scenario_reviewer (scenario_id, reviewer_index)"))
-        # Les articles jugés comme ÉCHANTILLON D'AUDIT (sous le seuil), notés au premier
-        # vote. C'est ce qui permet au kappa de séparer les deux populations même après
+        # Les articles servis comme ÉCHANTILLON D'AUDIT (sous le seuil), notés quand la
+        # file les sert. C'est ce qui permet au kappa de séparer les populations même après
         # coup : un article de l'échantillon que les deux relecteurs incluent passe dans
         # le sous-ensemble pertinent, et ne doit pas pour autant changer de strate. Une
         # table à part, comme le registre : rien à ajouter à `article_scenarios`.
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS double_blind_audit (
+                scenario_id  TEXT      NOT NULL,
+                document_id  BIGINT    NOT NULL,
+                recorded_at  TIMESTAMP NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (scenario_id, document_id)
+            )
+        """))
+        # Les SUGGESTIONS du modèle (sous le seuil, choisies par `learned_score`), notées
+        # elles aussi quand la file les sert : leur kappa est une strate à part. Sans
+        # elles, leurs votes tombaient dans le sous-ensemble pertinent, dont le libellé dit
+        # « au-dessus du seuil, ou inclus à la main » (audit A3-24, suite).
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS double_blind_suggested (
                 scenario_id  TEXT      NOT NULL,
                 document_id  BIGINT    NOT NULL,
                 recorded_at  TIMESTAMP NOT NULL DEFAULT NOW(),
@@ -270,9 +282,13 @@ def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: st
 # relecteurs : l'ordre est un hachage de (scénario, article), stable d'un appel à l'autre.
 #
 # Le tirage ne bouge pas sous les votes. Un article de l'échantillon reste dans le vivier
-# une fois jugé (`double_blind_audit`, noté au premier vote), même quand l'accord des deux
-# relecteurs l'a inclus ou exclu : sans cela, chaque article tranché sortait du vivier et
-# le hachage en faisait entrer un autre, et l'échantillon ne finissait jamais.
+# une fois servi (`double_blind_audit`, noté quand la file le sert), même quand l'accord
+# des deux relecteurs l'a inclus ou exclu : sans cela, chaque article tranché sortait du
+# vivier et le hachage en faisait entrer un autre, et l'échantillon ne finissait jamais.
+#
+# Trois strates de kappa, une par façon dont l'article a été présenté : l'échantillon
+# d'audit, les suggestions du modèle (`double_blind_suggested`), et le reste, ce que la
+# porte de pertinence a retenu. L'échantillon d'audit l'emporte sur la suggestion.
 
 #: La taille proposée quand on allume l'option, et le plafond accepté.
 AUDIT_SAMPLE_DEFAULT = 100
@@ -284,6 +300,9 @@ _STRATUM_COVERS = {
     "relevant": ("Articles retenus par la revue (au-dessus du seuil, ou inclus à la main), "
                  "tels que présentés aux relecteurs : ce kappa mesure l'accord sur la "
                  "sélection de la machine, pas sur ce qu'elle a écarté."),
+    "suggested": ("Articles SOUS le seuil que le modèle appris des décisions a suggérés, "
+                  "présentés aux relecteurs comme tels : ce kappa mesure l'accord sur les "
+                  "choix du modèle, ni sur la sélection au seuil ni sur un tirage au hasard."),
     "audit_sample": ("Échantillon aléatoire d'articles SOUS le seuil (au plus {n}), "
                      "présentés aux relecteurs pour contrôler l'exclusion automatique."),
 }
@@ -307,6 +326,12 @@ def _audit_recorded_sql(link: str = "ars") -> str:
     comme tel (ou, avant cette règle, il a été jugé comme tel)."""
     return (f"EXISTS (SELECT 1 FROM double_blind_audit dba"
             f" WHERE dba.scenario_id = {link}.scenario_id AND dba.document_id = {link}.document_id)")
+
+
+def _suggested_recorded_sql(link: str = "ars") -> str:
+    """L'article a été servi par la file comme suggestion du modèle, sous le seuil."""
+    return (f"EXISTS (SELECT 1 FROM double_blind_suggested dbs"
+            f" WHERE dbs.scenario_id = {link}.scenario_id AND dbs.document_id = {link}.document_id)")
 
 
 def _audit_pool_sql() -> str:
@@ -484,16 +509,19 @@ def resolve_conflict(
 def get_user_scenario_kappa(scenario_id: str) -> dict[str, Any]:
     """Kappa de Cohen pour un scénario utilisateur, PAR STRATE.
 
-    Deux populations que les relecteurs jugent pour deux raisons différentes, et qu'un
-    seul kappa mélangeait : le sous-ensemble pertinent (la sélection de la machine, plus
-    les inclusions à la main) et l'échantillon d'audit pris sous le seuil. Les champs de
-    tête restent ceux du sous-ensemble pertinent, la seule strate qui existait ; `strata`
-    porte les deux, chacune avec ce qu'elle couvre (`covers`)."""
+    Des populations que les relecteurs jugent pour des raisons différentes, et qu'un seul
+    kappa mélangeait : le sous-ensemble pertinent (la sélection de la machine, plus les
+    inclusions à la main), les suggestions du modèle prises sous le seuil, et l'échantillon
+    d'audit tiré au hasard sous le seuil. Chaque paire va à la strate sous laquelle la file
+    l'a servie (`double_blind_audit`, puis `double_blind_suggested`, sinon pertinent). Les
+    champs de tête restent ceux du sous-ensemble pertinent, la seule strate qui existait ;
+    `strata` les porte toutes, chacune avec ce qu'elle couvre (`covers`)."""
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT ars.reviewer_1_status, ars.reviewer_2_status,
-                   {_audit_recorded_sql('ars')} AS audit
+                   {_audit_recorded_sql('ars')} AS audit,
+                   {_suggested_recorded_sql('ars')} AS suggested
             FROM article_scenarios ars
             WHERE ars.scenario_id = :sid
               AND ars.reviewer_1_status IS NOT NULL
@@ -501,8 +529,10 @@ def get_user_scenario_kappa(scenario_id: str) -> dict[str, Any]:
         """), {"sid": scenario_id}).mappings().all()
     size = _audit_sample_size(scenario_id)
     strata = {
-        "relevant": {**_kappa_stats([r for r in rows if not r["audit"]]),
+        "relevant": {**_kappa_stats([r for r in rows if not r["audit"] and not r["suggested"]]),
                      "covers": _STRATUM_COVERS["relevant"]},
+        "suggested": {**_kappa_stats([r for r in rows if r["suggested"] and not r["audit"]]),
+                      "covers": _STRATUM_COVERS["suggested"]},
         "audit_sample": {**_kappa_stats([r for r in rows if r["audit"]]),
                          "covers": _STRATUM_COVERS["audit_sample"].format(
                              n=size or AUDIT_SAMPLE_DEFAULT)},
@@ -667,18 +697,22 @@ def get_user_scenario_double_blind_queue(
             LIMIT :lim
         """), {**params, "lim": max(1, min(int(limit), 200))}).mappings().all()
         # L'échantillon d'audit est ce que la file SERT comme tel : les articles d'audit de
-        # cette page y sont notés, une fois (idempotent). C'est la seule écriture de cette
-        # lecture, et elle ne fait que figer un tirage déjà déterminé ; elle ne vaut que
-        # pour un code enregistré (un code inconnu a reçu 404 plus haut). Le vote, lui,
-        # n'inscrit plus personne : il y faisait entrer les suggestions du modèle (audit
-        # A3-24).
-        _served_audit = [int(r["id"]) for r in rows if r["audit_sample"]]
-        if _served_audit:
-            conn.execute(text("""
-                INSERT INTO double_blind_audit (scenario_id, document_id)
-                SELECT :sid, unnest(CAST(:ids AS bigint[]))
-                ON CONFLICT DO NOTHING
-            """), {"sid": scenario_id, "ids": _served_audit})
+        # cette page y sont notés, une fois (idempotent), et les suggestions du modèle de
+        # cette page dans leur propre table, pour que le kappa range chaque paire sous la
+        # strate où les relecteurs l'ont vue. Ce sont les seules écritures de cette
+        # lecture, et elles ne font que figer ce qui a été servi ; elles ne valent que pour
+        # un code enregistré (un code inconnu a reçu 404 plus haut). Le vote, lui,
+        # n'inscrit plus personne : il faisait entrer les suggestions du modèle dans
+        # l'échantillon d'audit (audit A3-24).
+        for _table, _flag in (("double_blind_audit", "audit_sample"),
+                              ("double_blind_suggested", "below_threshold")):
+            _served = [int(r["id"]) for r in rows if r[_flag]]
+            if _served:
+                conn.execute(text(f"""
+                    INSERT INTO {_table} (scenario_id, document_id)
+                    SELECT :sid, unnest(CAST(:ids AS bigint[]))
+                    ON CONFLICT DO NOTHING
+                """), {"sid": scenario_id, "ids": _served})
         counts = conn.execute(text(f"""
             {pending}
             SELECT COUNT(*) FILTER (WHERE NOT audit_sample AND NOT below_threshold) AS relevant,
