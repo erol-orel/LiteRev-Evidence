@@ -295,6 +295,67 @@ install_nginx_files "taille d'un envoi ($NGINX_BODY_LIMIT)" "$NGINX_SNIPPET" "$N
 
 # ── 8. Redémarrage API + health check bloquant ────────────────
 echo "[8/8] Redémarrage API..."
+
+# >>> api_unit_forwarded : la confiance d'uvicorn dans X-Forwarded-*, posée avant le redémarrage
+# Le plan de WP-15 demande `--forwarded-allow-ips 127.0.0.1` dans l'unité. uvicorn (comme
+# gunicorn) lit la même valeur dans la variable FORWARDED_ALLOW_IPS quand l'option manque :
+# un extrait de l'unité la pose, sans lire ni réécrire sa ligne ExecStart, ni rien afficher
+# de l'unité ou de son environnement (son override.conf porte des secrets). L'extrait n'est
+# écrit que s'il diffère, suivi d'un `systemctl daemon-reload`, qui ne redémarre rien : le
+# redémarrage juste en dessous l'applique. Sur un échec (écriture ou daemon-reload),
+# l'extrait d'avant est remis, ou retiré s'il n'existait pas. Étape non bloquante, sans
+# effet sur un serveur sain : 127.0.0.1 est déjà la valeur par défaut, l'extrait la fige
+# contre un Environment= d'un autre extrait (« zz- » : lu le dernier, il l'emporte). Une
+# ligne FORWARDED_ALLOW_IPS du fichier d'environnement de l'unité (/etc/literev-api.env)
+# l'emporterait encore : proxy_report, plus bas, le dit sans en afficher la valeur.
+API_UNIT_DROPIN="/etc/systemd/system/literev-api.service.d/zz-literev-forwarded.conf"
+API_UNIT_DROPIN_TEXT=$(cat <<'UNIT'
+# Écrit par deploy.sh à chaque déploiement : une modification faite ici est remplacée.
+# uvicorn ne croit X-Forwarded-* que de nginx (docs/INFRASTRUCTURE.md, « Le proxy que l'API croit »).
+[Service]
+Environment=FORWARDED_ALLOW_IPS=127.0.0.1
+UNIT
+)
+# install_api_unit_dropin CHEMIN CONTENU : 0 quand l'extrait est en place, 1 sinon ; à
+# appeler avec `|| true`.
+install_api_unit_dropin() {
+  local path="$1" content="$2" backup="" had=0
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "  AVERTISSEMENT : unité : systemctl introuvable, FORWARDED_ALLOW_IPS non posé."
+    return 1
+  fi
+  if [ "$(cat "$path" 2>/dev/null || true)" = "$content" ]; then
+    echo "  OK - unité : FORWARDED_ALLOW_IPS=127.0.0.1 déjà en place ($path)"
+    return 0
+  fi
+  if [ -e "$path" ]; then
+    had=1
+    if ! { backup=$(mktemp) && cp -p "$path" "$backup"; }; then
+      [ -n "$backup" ] && rm -f "$backup"
+      echo "  AVERTISSEMENT : unité : copie de sauvegarde de $path impossible, rien d'écrit."
+      return 1
+    fi
+  fi
+  # Écrit à côté puis renommé : systemd ne lit que les fichiers en .conf d'un dossier .d,
+  # et ne voit donc jamais un extrait à moitié écrit.
+  if { mkdir -p "$(dirname "$path")" && printf '%s\n' "$content" > "$path.new" \
+         && mv -f "$path.new" "$path"; } 2>/dev/null \
+     && systemctl daemon-reload >/dev/null 2>&1; then
+    [ -n "$backup" ] && rm -f "$backup"
+    echo "  OK - unité : FORWARDED_ALLOW_IPS=127.0.0.1 posé ($path), daemon-reload fait"
+    return 0
+  fi
+  rm -f "$path.new"
+  if [ "$had" = 1 ]; then cp -p "$backup" "$path"; rm -f "$backup"; else rm -f "$path"; fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  echo "  AVERTISSEMENT : unité : FORWARDED_ALLOW_IPS non posé (écriture ou daemon-reload en"
+  echo "  échec) : extrait d'avant remis ; uvicorn garde la confiance d'avant (127.0.0.1 sans"
+  echo "  autre réglage)."
+  return 1
+}
+install_api_unit_dropin "$API_UNIT_DROPIN" "$API_UNIT_DROPIN_TEXT" || true
+# <<< api_unit_forwarded
+
 systemctl restart literev-api
 # L'API met de dix à soixante secondes à répondre après un redémarrage (imports, DDL de
 # démarrage, contrôle du schéma). Six essais de deux secondes l'ont déclarée morte à 12 s
@@ -336,9 +397,11 @@ echo "  Health  : $HEALTH"
 # journal, sans rien changer. Ce journal est public : il ne reçoit que les lignes proxy_pass
 # et X-Forwarded-* de nginx, l'adresse d'écoute, les options --host et
 # --forwarded-allow-ips de l'unité, et la PRÉSENCE de FORWARDED_ALLOW_IPS dans
-# l'environnement du service, jamais une valeur de cet environnement.
+# l'environnement du service, avec un oui ou un non à « vaut-il 127.0.0.1, la valeur que
+# l'extrait de l'unité pose (api_unit_forwarded, plus haut) ? », jamais une valeur de cet
+# environnement.
 proxy_report() {
-  local nginx_proxy="" listen="" addr bad="" flags="" pid="" fwd="?" line
+  local nginx_proxy="" listen="" addr bad="" flags="" pid="" fwd="?" fwd_local=0 line
   local -a addrs=()
   echo "  Proxy (lecture seule ; docs/INFRASTRUCTURE.md, « Le proxy que l'API croit ») :"
   # a) nginx : ce qu'il envoie à l'API, depuis nginx.conf, inclusions (proxy_params) et
@@ -373,23 +436,34 @@ proxy_report() {
     echo "    uvicorn : NOTE - rien en écoute sur le port 8000 d'après ss : adresse d'écoute non lue"
   fi
   # c) Les options de l'unité (deux seulement, par grep -o : le reste de la ligne n'est pas
-  # affiché) et la présence de FORWARDED_ALLOW_IPS dans l'environnement du processus.
+  # affiché) et FORWARDED_ALLOW_IPS dans l'environnement du processus : présent ou non, et
+  # s'il vaut exactement 127.0.0.1 (grep -c : un compte, jamais la ligne).
   flags=$(systemctl show literev-api -p ExecStart --value 2>/dev/null \
     | grep -o -- '--host[= ][^ ;]*\|--forwarded-allow-ips[= ][^ ;]*' | tr '\n' ' ' || true)
   flags=${flags% }
   pid=$(systemctl show literev-api -p MainPID --value 2>/dev/null || true)
   if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ]; then
     fwd=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -c '^FORWARDED_ALLOW_IPS=' || true)
+    fwd_local=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null \
+      | grep -cx 'FORWARDED_ALLOW_IPS=127\.0\.0\.1' || true)
   fi
   echo "    uvicorn : options de l'unité : ${flags:-ni --host ni --forwarded-allow-ips}"
   case "$flags" in
     *--forwarded-allow-ips*) ;;
     *)
       case "$fwd" in
-        0) echo "    uvicorn : OK - FORWARDED_ALLOW_IPS absent : il ne croit X-Forwarded-* que de la boucle locale" ;;
+        0) echo "    uvicorn : OK - FORWARDED_ALLOW_IPS absent : il ne croit X-Forwarded-* que de la boucle locale (sa valeur par défaut)" ;;
         "?"|"") echo "    uvicorn : NOTE - environnement du service non lu : FORWARDED_ALLOW_IPS non vérifié" ;;
-        *) echo "    uvicorn : NOTE - FORWARDED_ALLOW_IPS posé dans l'environnement du service (valeur non"
-           echo "    affichée) : --forwarded-allow-ips 127.0.0.1 dans l'unité ramènerait sa confiance à nginx" ;;
+        *)
+          if [ "${fwd_local:-0}" -gt 0 ] 2>/dev/null; then
+            echo "    uvicorn : OK - FORWARDED_ALLOW_IPS=127.0.0.1 : il ne croit X-Forwarded-* que de nginx"
+          else
+            echo "    uvicorn : NOTE - FORWARDED_ALLOW_IPS de l'environnement du service ne vaut pas 127.0.0.1"
+            echo "    (valeur non affichée) : un réglage de l'unité l'emporte sur l'extrait de deploy.sh, le"
+            echo "    plus souvent une ligne du fichier d'environnement (/etc/literev-api.env) : la retirer"
+            echo "    ramène sa confiance à nginx"
+          fi
+          ;;
       esac
       ;;
   esac
