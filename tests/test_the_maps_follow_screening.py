@@ -210,19 +210,14 @@ class _SyncThread:
 
 
 def _rebuild_dropping(corpus, monkeypatch, dropped: list[int]):
-    """A rebuild whose boolean match leaves `dropped` out of the corpus (their links are
-    deleted, as `_set_scenario_corpus` does), the scoring that follows changing nothing."""
+    """A rebuild whose boolean match leaves `dropped` out of the corpus: the real freeze
+    (`_set_scenario_corpus`) deletes their links and dates what that does to the relevant
+    subset, the scoring that follows changing nothing."""
     import threading
     monkeypatch.setattr(threading, "Thread", _SyncThread)
-
-    def _set(sid, ids, **kw):
-        with corpus.cursor() as cur:
-            cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s AND document_id = ANY(%s)",
-                        (sid, dropped))
-        return len(ids)
     patch_app(monkeypatch, "_generate_search_strategy", lambda q: {"general": "dengue"})
-    patch_app(monkeypatch, "_boolean_corpus_ids", lambda boolean, filters: [1, 2, 3, 4])
-    patch_app(monkeypatch, "_set_scenario_corpus", _set)
+    patch_app(monkeypatch, "_boolean_corpus_ids",
+              lambda boolean, filters: [i for i in (1, 2, 3, 4) if i not in dropped])
     patch_app(monkeypatch, "_dedup_scenario_links", lambda sid, **kw: 0)
     patch_app(monkeypatch, "_load_prisma_identification", lambda sid: None)
     patch_app(monkeypatch, "_store_prisma_identification", lambda sid, figs: None)

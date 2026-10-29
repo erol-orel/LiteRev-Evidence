@@ -37,13 +37,12 @@ from .scenario_store import (
     _get_scenario_threshold,
     _get_user_scenario_or_404,
     corpus_change,
-    date_if_moved,
+    date_left_undated,
     has_abstract_sql,
     in_gate_sql,
     relevance_order_sql,
     relevant_gate_sql,
     relevant_ids_among,
-    relevant_subset_digest,
     mark_corpus_change,
     mark_corpus_moved,
     scenario_rerank_threshold_sql,
@@ -2026,20 +2025,14 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
     def _run():
         try:
             ids = _boolean_corpus_ids(boolean, filters)        # base LOCALE uniquement
-            # Le sous-ensemble pertinent d'avant, à son empreinte. Illisible, il reste None
-            # et la reconstruction date le corpus, faute de pouvoir dire que rien n'a bougé.
-            _relevant_before: tuple[int, str] | None = None
-            try:
-                with engine.connect() as _c:
-                    _relevant_before = relevant_subset_digest(_c, scenario_id)
-            except Exception as _e_dg:                     # noqa: BLE001 - jamais bloquant
-                logger.warning(f"Rebuild corpus {scenario_id}: sous-ensemble pertinent non relevé ({_e_dg})")
-            # Le gel et la dédup datent chacun le mouvement DANS leur transaction
-            # (`date_if_moved`) : une reconstruction coupée entre l'écriture et la date
-            # gardait l'une sans l'autre. `_dated` porte la dernière empreinte datée.
-            _dated = [_relevant_before]
-            n_corpus = _set_scenario_corpus(scenario_id, ids, dated=_dated)  # fixe l'appartenance
-            _n_dup_rows = _dedup_scenario_links(scenario_id, dated=_dated)   # un seul lien / article distinct
+            # Le gel et la dédup datent chacun LEUR mouvement DANS leur transaction
+            # (`date_own_move`), lu sur leurs propres lignes : une reconstruction coupée
+            # entre l'écriture et la date gardait l'une sans l'autre, et une empreinte du
+            # sous-ensemble relevée avant elle datait aussi ce qu'un autre avait déplacé
+            # entre-temps. `_undated` passe à [True] quand une date n'a pas pu s'écrire.
+            _undated = [False]
+            n_corpus = _set_scenario_corpus(scenario_id, ids, undated=_undated)  # fixe l'appartenance
+            _n_dup_rows = _dedup_scenario_links(scenario_id, undated=_undated)   # un seul lien / article distinct
             # Les liens qu'un relecteur a jugés, ou ajoutés à la main, restent, même hors
             # de la correspondance locale (_set_scenario_corpus) : ils sont au corpus, et
             # la carte les compte sur leur ligne. La reconstruction les supprimait avec
@@ -2048,12 +2041,11 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             n_corpus = n_corpus - _n_dup_rows + _kept["reviewed"] + _kept.get("added", 0)
             # L'appartenance a pu changer : un article pertinent RETIRÉ (que le scoring qui
             # suit ne voit pas) laisse les cartes décrire l'ancien corpus, et elles
-            # restaient servies jusqu'à 30 jours. Le sous-ensemble pertinent est comparé,
-            # et non l'ensemble brut des liens : un lien posé ou retiré hors de la porte ne
-            # date rien (audit A3-18). Le scoring périme de nouveau ce qu'il fait entrer.
-            # Ici le filet : ce que le gel ou la dédup n'a pas pu dater dans sa transaction.
-            with engine.begin() as _c:
-                date_if_moved(_c, scenario_id, _dated)
+            # restaient servies jusqu'à 30 jours. C'est la porte qui le dit, et non
+            # l'ensemble brut des liens : un lien posé ou retiré hors de la porte ne date
+            # rien (audit A3-18). Le scoring périme de nouveau ce qu'il fait entrer.
+            # Ici le filet : la date que le gel ou la dédup n'a pas pu écrire.
+            date_left_undated(scenario_id, _undated)
             # PRISMA : une reconstruction n'interroge AUCUNE source. Elle rejoue la
             # requête booléenne sur la bibliothèque locale, et ses doublons sont les
             # lignes fusionnées par la dédup.
