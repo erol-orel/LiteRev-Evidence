@@ -282,6 +282,67 @@ def test_a_service_that_does_not_answer_is_an_error_and_is_asked_again(seeded, m
     assert P.rows_without_fulltext(SID, "all") == []
 
 
+class _Host:
+    """The host of an open-access copy, as `_extract_pdf_text_ft` streams it."""
+
+    def __init__(self, status, body=b""):
+        self.status_code, self.headers, self.encoding, self._body = status, {"content-type": "application/pdf"}, None, body
+
+    def iter_content(self, chunk_size=1):
+        yield self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_a_known_copy_whose_host_does_not_answer_is_an_error_and_comes_back(seeded, monkeypatch):
+    """Unpaywall knows an open-access PDF for each paper. Its host times out for paper one,
+    answers 503 for paper two and 403 for paper three. Every failure of the download was
+    `pdf_empty`: the copy, known and open, was counted "without open access" and set aside
+    for a week, although its host answered an hour later."""
+    import requests
+    import subprocess
+
+    def _unpaywall(url):
+        for n in ("one", "two", "three"):
+            if "unpaywall" in url and url.endswith(f"wp10.{n}"):
+                return _Answer(200, {"best_oa_location": {"url_for_pdf": f"https://oa.example.org/{n}.pdf"}})
+        return _Answer(404)
+    _services(monkeypatch, _unpaywall)
+    pdfs: list = []
+
+    def _host_down(url, **kw):
+        pdfs.append(url)
+        if url.endswith("/one.pdf"):
+            raise requests.ReadTimeout("read timed out")
+        return _Host(503 if url.endswith("/two.pdf") else 403)
+    monkeypatch.setattr(requests, "get", _host_down)
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
+    assert (rep["errors"], rep["not_available"], rep["fetched"], rep["total"]) == (2, 1, 0, 3)
+    assert sorted(pdfs) == [f"https://oa.example.org/{n}.pdf" for n in ("one", "three", "two")]
+    # Within the error's delay nothing comes back; after it, the two copies whose host was
+    # silent do, and the copy refused with a 403 does not.
+    _later(seeded, P.FULLTEXT_ERROR_RETRY_S - 600)
+    assert P.rows_without_fulltext(SID, "all") == []
+    _later(seeded, 1200)
+    assert [r["id"] for r in P.rows_without_fulltext(SID, "all")] == [9861, 9862]
+    # The host answers this time: both copies are read.
+    pdfs.clear()
+    monkeypatch.setattr(requests, "get", lambda url, **kw: pdfs.append(url) or _Host(200, b"%PDF-1.7\n" + b"x" * 2000))
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(
+        returncode=0, stdout="Avian influenza persists in the environment of poultry farms. " * 40))
+    rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
+    assert (rep["fetched"], rep["errors"], rep["not_available"], rep["total"]) == (2, 0, 0, 2)
+    assert sorted(pdfs) == ["https://oa.example.org/one.pdf", "https://oa.example.org/two.pdf"]
+    with seeded.cursor() as cur:
+        cur.execute("SELECT DISTINCT document_id FROM document_chunk WHERE chunk_type = 'fulltext_section'"
+                    " AND document_id = ANY(%s) ORDER BY document_id", (list(IDS),))
+        assert [r[0] for r in cur.fetchall()] == [9861, 9862]
+
+
 def test_retry_recent_is_offered_on_the_endpoint_behind_the_key(monkeypatch):
     from fastapi.testclient import TestClient
     from conftest import patch_app
