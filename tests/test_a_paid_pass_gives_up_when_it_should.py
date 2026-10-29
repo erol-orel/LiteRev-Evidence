@@ -623,6 +623,8 @@ def test_the_admin_route_charges_no_chunk_for_a_refused_key(seeded, monkeypatch)
     from api import documents as D
     _cooldown_off(monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    # No client is built for real: the CI installs no OpenAI SDK.
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", lambda *a, **k: object())
     with seeded.cursor() as cur:
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) VALUES "
                     "(9801, 0, %s, 'title_abstract')", (ABSTRACT,))
