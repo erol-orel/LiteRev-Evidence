@@ -259,3 +259,84 @@ def test_the_boot_copies_the_global_decisions_through_the_ledger():
     assert "\n    _backfill_ars_screening_from_document()\n" not in src, (
         "the copy is called bare at boot again: it would run at every start")
     assert main.ARS_SCREENING_MIGRATION == "ars_screening_from_document"
+
+
+# The copy ran at every boot of every database that has links, production included. The
+# first boot of the ledger must not run it once more: it would copy the frozen global
+# decisions onto the links created since the previous boot, which never saw them.
+
+LEDGER_SID, LEDGER_DOC = "usr-wp11-ledger-birth", 9989
+
+
+@pytest.fixture()
+def no_ledger(db_conn):
+    """The database as production is before the ledger: links, and no `schema_migration`.
+    The ledger's rows are put back afterwards."""
+    try:
+        with main.engine.connect():
+            pass
+    except Exception:                                        # noqa: BLE001
+        pytest.skip("main.engine cannot reach the database")
+    from conftest import ensure_document_columns
+    saved: list = []
+    with db_conn.cursor() as cur:
+        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
+        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
+                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
+        created = ensure_document_columns(cur)
+        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS title TEXT")
+        for col in ("screening_status", "screening_reason"):
+            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} TEXT")
+        cur.execute("SELECT to_regclass('schema_migration') IS NOT NULL")
+        if cur.fetchone()[0]:
+            cur.execute("SELECT name, applied_at, detail FROM schema_migration")
+            saved = cur.fetchall()
+        cur.execute("DROP TABLE IF EXISTS schema_migration")
+    yield db_conn
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (LEDGER_SID,))
+        cur.execute("DELETE FROM literature_document WHERE id = %s", (LEDGER_DOC,))
+        cur.execute("DROP TABLE IF EXISTS schema_migration")
+        cur.execute(main.SCHEMA_MIGRATION_DDL)
+        for row in saved:
+            cur.execute("INSERT INTO schema_migration (name, applied_at, detail) VALUES (%s, %s, %s)", row)
+        if created:
+            cur.execute("DROP TABLE document_chunk")
+
+
+def _ledger(conn) -> dict:
+    with conn.cursor() as cur:
+        cur.execute("SELECT name, detail FROM schema_migration")
+        return dict(cur.fetchall())
+
+
+def test_a_ledger_born_where_links_exist_records_the_copy_without_running_it(no_ledger):
+    with no_ledger.cursor() as cur:
+        cur.execute("DELETE FROM literature_document WHERE id = %s", (LEDGER_DOC,))
+        cur.execute("INSERT INTO literature_document (id, title, source, project_context, screening_status)"
+                    " VALUES (%s, 'Excluded in an older review', 'pubmed', 'literev', 'excluded')",
+                    (LEDGER_DOC,))
+        # A link created since the last boot: it never received the copy.
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id) VALUES (%s, %s)",
+                    (LEDGER_SID, LEDGER_DOC))
+    assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is False
+    with no_ledger.cursor() as cur:
+        cur.execute("SELECT screening_status FROM article_scenarios WHERE scenario_id = %s", (LEDGER_SID,))
+        assert cur.fetchone() == (None,), (
+            "the first boot of the ledger copied another review's exclusion onto a new link")
+    assert _ledger(no_ledger) == {main.ARS_SCREENING_MIGRATION: main.LEDGER_SEEDED_DETAIL}
+    assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is False
+
+
+def test_a_ledger_born_on_a_database_without_links_runs_the_copy(no_ledger):
+    with no_ledger.cursor() as cur:
+        cur.execute("ALTER TABLE article_scenarios RENAME TO article_scenarios_wp11_aside")
+        cur.execute("CREATE TABLE article_scenarios (scenario_id TEXT, document_id BIGINT,"
+                    " screening_status TEXT, screening_reason TEXT, PRIMARY KEY (scenario_id, document_id))")
+    try:
+        assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is True
+        assert _ledger(no_ledger) == {main.ARS_SCREENING_MIGRATION: "0"}, "the copy did not run"
+    finally:
+        with no_ledger.cursor() as cur:
+            cur.execute("DROP TABLE article_scenarios")
+            cur.execute("ALTER TABLE article_scenarios_wp11_aside RENAME TO article_scenarios")

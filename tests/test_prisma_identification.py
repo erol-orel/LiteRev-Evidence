@@ -286,3 +286,21 @@ def test_without_figures_the_endpoint_falls_back_and_says_so(seeded):
     assert ident["duplicates_removed"] == 1                  # only the is_duplicate flag, as before
     assert ident["unique_records"] == 2
     assert ident["by_source"]["pubmed"] == 2 and ident["by_source"]["openalex"] == 1
+
+
+def test_the_endpoint_says_what_the_sum_of_the_searches_left_out(seeded):
+    """A relaunch within the cache window replays a source: the sum of the searches counts
+    it once, and the card shows each search whole. Without the replayed part served, the
+    searches (150 and 152) added up to 302 next to a sum of 202, and nothing said why."""
+    for openalex, pubmed, outcome in ((100, 50, "ok"), (100, 52, "cached")):
+        main._store_prisma_identification(SID_RUN, main._prisma_identification_figures(
+            {"openalex": openalex, "pubmed": pubmed}, openalex + pubmed, 0, openalex + pubmed,
+            source_outcomes={"_fetch_openalex": outcome, "_fetch_pubmed": "ok"}, source_query_hash="q-1"))
+    ident = _prisma(SID_RUN)
+    assert ident["rounds_count"] == 2
+    assert ident["records_identified_databases_all"] == 202
+    assert ident["records_replayed_not_counted"] == 100
+    assert [r["replayed_sources"] for r in ident["rounds"]] == [[], ["openalex"]]
+    assert [r["replayed_not_counted"] for r in ident["rounds"]] == [{}, {"openalex": 100}]
+    whole = sum(r["records_identified_databases"] for r in ident["rounds"])
+    assert whole - ident["records_replayed_not_counted"] == ident["records_identified_databases_all"]

@@ -58,7 +58,8 @@ def seeded(db_conn):
         if cur.fetchone()[0]:
             main._ensure_scenario_settings_table()
         for t, col in (("user_scenarios", "id"), ("scenario_settings", "scenario_id"),
-                       ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id")):
+                       ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id"),
+                       ("double_blind_suggested", "scenario_id")):
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Audit', 'avian influenza', 'boolean', '{}')", (SID,))
@@ -81,7 +82,8 @@ def seeded(db_conn):
     yield db_conn
     with db_conn.cursor() as cur:
         for t, col in (("user_scenarios", "id"), ("scenario_settings", "scenario_id"),
-                       ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id")):
+                       ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id"),
+                       ("double_blind_suggested", "scenario_id")):
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (SID,))
 
 
@@ -216,6 +218,38 @@ def test_a_vote_on_a_suggested_article_leaves_the_audit_table_unchanged(seeded, 
     assert _audit_rows(seeded) == [], "a model suggestion joined the audit sample"
     k = c.get(f"/user-scenarios/{SID}/double-blind/kappa").json()
     assert k["strata"]["audit_sample"]["n_evaluated"] == 0
+
+
+def _suggested_rows(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT document_id FROM double_blind_suggested WHERE scenario_id = %s"
+                    " ORDER BY document_id", (SID,))
+        return [r[0] for r in cur.fetchall()]
+
+
+def test_a_suggestion_judged_by_both_reviewers_has_its_own_stratum(seeded, monkeypatch):
+    """Out of the audit table, a suggestion's pair used to land in the relevant set, whose
+    label says "above the threshold or included by hand". The queue records what it
+    served as a suggestion, and the kappa gives those pairs a stratum of their own."""
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _suggest(seeded, [816])
+    assert [a["id"] for a in _queue(c, R1)["articles"] if a["below_threshold"]] == [816]
+    assert _suggested_rows(seeded) == [816], "the queue records the suggestion it served"
+    for doc, status in ((816, "excluded"), (800, "included")):
+        _vote(c, doc, status, R1)
+        _vote(c, doc, status, R2)
+    k = c.get(f"/user-scenarios/{SID}/double-blind/kappa").json()
+    sug, rel = k["strata"]["suggested"], k["strata"]["relevant"]
+    assert rel["n_evaluated"] == 1, "a suggestion's pair was counted with the relevant set"
+    assert sug["n_evaluated"] == 1 and sug["kappa"] == 1.0
+    assert k["strata"]["audit_sample"]["n_evaluated"] == 0 and k["n_evaluated"] == 1
+    assert "sous le seuil" in sug["covers"].lower() and "suggér" in sug["covers"]
+    # The stratum is how the queue served the pair, not the article's later score.
+    _suggest(seeded, [816], score=0.0)
+    k = c.get(f"/user-scenarios/{SID}/double-blind/kappa").json()
+    assert k["strata"]["suggested"]["n_evaluated"] == 1 and k["strata"]["relevant"]["n_evaluated"] == 1
 
 
 def test_with_the_sample_on_a_suggestion_still_stays_out_of_it(seeded, monkeypatch):

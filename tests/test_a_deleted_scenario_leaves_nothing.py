@@ -347,6 +347,31 @@ def test_the_delete_route_marks_the_running_jobs_cancelled(scenario):
     assert SS.scenario_deleted(SID)
 
 
+def test_a_delete_that_fails_leaves_the_scenario_alive_and_runnable(scenario, monkeypatch):
+    """The flag went up before the transaction and stayed up when it failed (a deadlock, a
+    dropped connection): the scenario was still there, and every pipeline and search run
+    for it stopped at once, until the API restarted. The jobs were marked cancelled too,
+    so a second search could start beside the one still running."""
+    from fastapi.testclient import TestClient
+
+    from conftest import patch_app
+    now = time.time()
+    SC._user_scenario_pipeline_jobs[SID] = {"overall_status": "running", "heartbeat": now, "started_at": now}
+    SC._user_scenario_populate_jobs[SID] = {"status": "running", "heartbeat": now, "started_at": now}
+
+    def _deadlock(conn, ids):
+        raise RuntimeError("deadlock detected")
+
+    patch_app(monkeypatch, "delete_scenario_children", _deadlock)
+    r = TestClient(main.app, raise_server_exceptions=False).delete(f"/user-scenarios/{SID}", headers=KEY)
+    assert r.status_code == 500
+    assert "user_scenarios" in _leftovers(scenario, SID)
+    assert SS.scenario_deleted(SID) is False, "the flag of a deletion that did not happen stayed up"
+    assert SC._user_scenario_pipeline_jobs[SID]["overall_status"] == "running"
+    assert SC._user_scenario_populate_jobs[SID]["status"] == "running"
+    assert SC._scenario_job_active(SID) is True
+
+
 def test_update_step_stops_on_the_flag_before_writing_anything(scenario, monkeypatch):
     """The step ticks read the flag first: nothing more is written for the scenario."""
     SS.mark_scenario_deleted(SID)
