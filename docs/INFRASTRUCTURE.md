@@ -104,7 +104,8 @@ limite de débit et la provenance d'un scénario en dépendent. Ce que le code s
 - nginx, dans le bloc `location /api/` : `proxy_pass http://127.0.0.1:8000/;`,
   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` (nginx ajoute l'adresse
   qu'il voit, la seule que le client ne peut pas écrire), `proxy_set_header Host $host;`,
-  `proxy_set_header X-Forwarded-Proto $scheme;` ;
+  `proxy_set_header X-Forwarded-Proto $scheme;`. Sans `X-Forwarded-For`, toute requête
+  arrive de 127.0.0.1 : une seule adresse pour toute la limite de débit ;
 - uvicorn n'écoute que sur `127.0.0.1:8000` : personne ne l'atteint sans passer par nginx,
   donc personne n'écrit seul le dernier rang de `X-Forwarded-For` ;
 - uvicorn lancé avec `--forwarded-allow-ips 127.0.0.1` : il ne croit les en-têtes
@@ -119,6 +120,13 @@ grep -rn "X-Forwarded-For\|X-Forwarded-Proto\|proxy_pass" /etc/nginx/sites-enabl
 ss -ltnp 'sport = :8000'                     # attendu : 127.0.0.1:8000, pas 0.0.0.0
 systemctl show literev-api -p ExecStart --value | grep -o -- '--host[= ][^ ;]*\|--forwarded-allow-ips[= ][^ ;]*'
 ```
+
+Pour ajouter `--forwarded-allow-ips 127.0.0.1` : trouver le fichier qui porte la ligne
+`ExecStart` en vigueur (`grep -l '^ExecStart' /etc/systemd/system/literev-api.service
+/etc/systemd/system/literev-api.service.d/*.conf`, qui n'affiche que des noms de
+fichiers ; le dernier l'emporte), l'ouvrir dans un éditeur, ajouter l'option au bout de la
+ligne, puis `systemctl daemon-reload`. Le redémarrage du déploiement suivant l'applique
+(un `systemctl restart literev-api` à la main coupe les recherches et pipelines en cours).
 
 ### CORS
 
