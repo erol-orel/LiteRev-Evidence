@@ -110,6 +110,11 @@ def corpus(db_conn, monkeypatch):
                 main._ensure_scenario_settings_table()
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
+            # The question's vector is kept between passes (WP-08, `scenario_score_pass`): one
+            # left by the previous test would spare the query embedding a test refuses.
+            cur.execute("SELECT to_regclass('scenario_score_pass') IS NOT NULL")
+            if cur.fetchone()[0]:
+                cur.execute("DELETE FROM scenario_score_pass WHERE scenario_id = %s", (SID,))
             cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters) "
                         "VALUES (%s, 'No holes', 'avian influenza', 'boolean', '{}')", (SID,))
             cur.executemany("INSERT INTO literature_document (id, title, abstract) VALUES (%s, %s, %s)",
