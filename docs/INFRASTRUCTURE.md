@@ -134,12 +134,34 @@ limite de débit et la provenance d'un scénario en dépendent.
   coûteuses) ;
 - uvicorn n'écoute que sur la boucle locale (`127.0.0.1:8000`) : personne ne l'atteint sans
   passer par nginx, donc personne n'écrit seul le dernier rang de `X-Forwarded-For` ;
-- `--forwarded-allow-ips 127.0.0.1` dans l'unité : uvicorn ne croit les en-têtes
-  `X-Forwarded-*` que de nginx. C'est déjà sa valeur par défaut, qu'une variable
-  `FORWARDED_ALLOW_IPS` élargirait ; l'option la fige. Elle ne protège pas la limite de
-  débit : `client_ip` lit l'en-tête lui-même, et la confiance d'uvicorn ne change que
+- la confiance d'uvicorn limitée à nginx : il ne croit les en-têtes `X-Forwarded-*` que de
+  127.0.0.1. C'est déjà sa valeur par défaut, qu'une variable `FORWARDED_ALLOW_IPS`
+  élargirait ; `deploy.sh` la fige (plus bas). Elle ne protège pas la limite de débit :
+  `client_ip` lit l'en-tête lui-même, et la confiance d'uvicorn ne change que
   `request.client` et le schéma (`X-Forwarded-Proto`). Ce qui la protège, ce sont les deux
   points du dessus.
+
+**Ce que chaque déploiement pose.** Le plan demandait `--forwarded-allow-ips 127.0.0.1` dans
+l'unité. uvicorn (comme gunicorn) lit la même valeur dans la variable `FORWARDED_ALLOW_IPS`
+quand l'option manque : `deploy.sh`, à l'étape 8 juste avant le redémarrage, écrit l'extrait
+`/etc/systemd/system/literev-api.service.d/zz-literev-forwarded.conf` :
+
+```ini
+[Service]
+Environment=FORWARDED_ALLOW_IPS=127.0.0.1
+```
+
+Il ne l'écrit que s'il diffère, puis lance `systemctl daemon-reload` (qui ne redémarre rien) ;
+le redémarrage de l'étape l'applique. Sur un échec, l'extrait d'avant est remis, ou retiré
+s'il n'existait pas, et le déploiement continue : uvicorn garde la confiance d'avant
+(127.0.0.1 sans autre réglage). Cette écriture ne lit ni n'affiche rien de l'unité : ni sa
+ligne `ExecStart`, ni son `override.conf`, qui porte des secrets. Préfixé `zz-`, l'extrait
+est lu après les autres et l'emporte sur un `Environment=` de l'un d'eux. Deux réglages
+l'emporteraient encore : une option `--forwarded-allow-ips` dans `ExecStart` (le journal
+l'affiche, valeur comprise), et une ligne `FORWARDED_ALLOW_IPS` du fichier d'environnement
+`/etc/literev-api.env` (pour systemd, un `EnvironmentFile=` l'emporte sur un
+`Environment=`) : le journal le dit par une `NOTE`, sans en afficher la valeur, et c'est
+cette ligne qu'il faut alors retirer.
 
 **Ce que chaque déploiement lit.** `deploy.sh`, à l'étape 8 une fois `/health` revenu, lit
 ces trois points sans rien changer et les écrit dans son journal, sous la ligne
@@ -151,7 +173,8 @@ ces trois points sans rien changer et les écrit dans son journal, sous la ligne
   ceux de `X-Forwarded-For` et `X-Forwarded-Proto` ;
 - `uvicorn :` l'adresse d'écoute du port 8000 (`ss`), les seules options `--host` et
   `--forwarded-allow-ips` de l'unité (`grep -o` sur son `ExecStart`), et la présence, pas la
-  valeur, de `FORWARDED_ALLOW_IPS` dans l'environnement du processus.
+  valeur, de `FORWARDED_ALLOW_IPS` dans l'environnement du processus, avec un `OK` s'il vaut
+  exactement 127.0.0.1 (un compte de `grep -cx`, jamais la ligne).
 
 Le journal de `deploy.yml` est public : rien d'autre n'y part, ni l'unité, ni son
 environnement, ni une autre directive de nginx. Pour lire les mêmes points hors d'un
@@ -162,19 +185,21 @@ porte des secrets) :
 /opt/literev-api/.venv/bin/python3 -I /opt/literev-api/scripts/nginx_site_headers.py proxy /etc/nginx/nginx.conf
 ss -ltn 'sport = :8000'                      # attendu : 127.0.0.1:8000, pas 0.0.0.0
 systemctl show literev-api -p ExecStart --value | grep -o -- '--host[= ][^ ;]*\|--forwarded-allow-ips[= ][^ ;]*'
+tr '\0' '\n' < /proc/$(systemctl show literev-api -p MainPID --value)/environ | grep -cx 'FORWARDED_ALLOW_IPS=127\.0\.0\.1'   # attendu : 1
 ```
 
-**Relevé.** À recopier ici depuis le journal du premier déploiement qui porte cette
-lecture : ses lignes `nginx :` et `uvicorn :`, avec la date et le commit. Une ligne
-`ATTENTION` se règle avant tout le reste (le site pour `X-Forwarded-For`, l'unité pour
-l'adresse d'écoute), hors présentation.
+Rien n'est plus à poser à la main dans l'unité : l'extrait de l'étape 8 tient lieu de
+`--forwarded-allow-ips 127.0.0.1`.
 
-Pour ajouter `--forwarded-allow-ips 127.0.0.1` : trouver le fichier qui porte la ligne
-`ExecStart` en vigueur (`grep -l '^ExecStart' /etc/systemd/system/literev-api.service
-/etc/systemd/system/literev-api.service.d/*.conf`, qui n'affiche que des noms de
-fichiers ; le dernier l'emporte), l'ouvrir dans un éditeur, ajouter l'option au bout de la
-ligne, puis `systemctl daemon-reload`. Le redémarrage du déploiement suivant l'applique
-(un `systemctl restart literev-api` à la main coupe les recherches et pipelines en cours).
+**Relevé : le seul point de WP-15 qui reste à faire sur le serveur.** Les directives ne se
+lisent que là, et ce document ne peut donc les porter qu'après le premier déploiement qui
+fait cette lecture. Une fois WP-15 fusionné, recopier ici, depuis le journal de ce
+déploiement (étape « Deploy via SSH » de `deploy.yml`), la ligne `unité :` de l'étape 8 et
+les lignes `nginx :` et `uvicorn :` qui suivent `Proxy (lecture seule ...)`, avec la date et
+le commit. Une ligne `ATTENTION` se règle avant tout le reste (le site pour
+`X-Forwarded-For`, l'unité pour l'adresse d'écoute), hors présentation.
+
+_Pas encore relevé._
 
 ### CORS
 
