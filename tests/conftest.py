@@ -78,6 +78,47 @@ def _no_openai_pause_carried_over():
     _clear()
 
 
+#: The daemon threads the app's startup (`api/schema_boot.startup_event`) starts that write
+#: DDL. `ensure-perf-indexes` builds indexes (several CONCURRENTLY, which wait for every
+#: older transaction) and returns nothing; the others write no DDL: `document-search` and
+#: `bg-enrichment` loop for the life of the process on DML (the latter does nothing without
+#: an OpenAI key), `seed-demo` inserts rows once, and `warm-umap` is off (WARM_ON_STARTUP=0).
+_STARTUP_DDL_THREADS = ("ensure-perf-indexes",)
+#: Seconds to wait for them, all together, before warning and moving on. Generous: the test
+#: database's tables are small, and the threads end in a second or two.
+_STARTUP_DDL_JOIN_SECONDS = 120.0
+
+
+def _join_startup_ddl_threads() -> None:
+    import threading
+    import time
+    import warnings
+
+    deadline = time.monotonic() + _STARTUP_DDL_JOIN_SECONDS
+    for t in threading.enumerate():
+        if t.name in _STARTUP_DDL_THREADS and t is not threading.current_thread():
+            t.join(max(0.0, deadline - time.monotonic()))
+            if t.is_alive():
+                warnings.warn(f"startup thread {t.name!r} still running after "
+                              f"{_STARTUP_DDL_JOIN_SECONDS:.0f} s; the next test may race it",
+                              RuntimeWarning, stacklevel=2)
+
+
+@pytest.fixture(autouse=True)
+def _startup_ddl_ends_with_its_test():
+    """No test starts while a startup's DDL thread is still running.
+
+    `with TestClient(main.app)` runs the startup event, which starts `ensure-perf-indexes`
+    and returns: the thread kept building indexes after the test, and the next test's
+    fixture that drops and recreates the tables met it, by a deadlock or "tuple concurrently
+    updated" on its DROP TABLE, about one run in three. Joined before the test (an app
+    started by a wider-scoped fixture) and after it (by the test itself), with a bounded
+    wait and a warning, never a hang."""
+    _join_startup_ddl_threads()
+    yield
+    _join_startup_ddl_threads()
+
+
 def ensure_document_columns(cur) -> bool:
     """Give a suite-bootstrapped database the document/link columns production has.
 
