@@ -147,15 +147,39 @@ def test_a_decision_that_moves_no_article_keeps_them(corpus):
 
 def test_a_decision_is_a_move_only_when_it_crosses_the_gate(corpus):
     """The side is the gate's, not the status's (audit A3-18): excluding a paper below the
-    threshold, or including one already above it, leaves the relevant subset as it was,
-    and dated every paid map stale all the same."""
+    threshold leaves the relevant subset, and its order, as they were, and dated every
+    paid map stale all the same."""
     c = _client()
     assert c.post(f"/user-scenarios/{SID}/articles/4/screen?status=excluded", headers=KEY).status_code == 200
-    assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=included", headers=KEY).status_code == 200
     assert _caches(corpus) == ("fresh", "fresh", "fresh"), "a decision that moved no article dated the maps"
-    # Excluding the paper that was IN (above the threshold, included by hand) moves it out.
+    # Excluding a paper that was IN (above the threshold) moves it out.
     assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=excluded", headers=KEY).status_code == 200
     assert _caches(corpus) == ("stale", "gone", "stale")
+
+
+def _moved_at(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT corpus_moved_at FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
+def test_an_inclusion_inside_the_gate_reorders_and_the_graph_follows(corpus):
+    """Paper 1 is above the threshold: including it moves no article in or out, so nothing
+    paid is dated (A3-18). But it now leads the relevance order (`relevance_order_sql`),
+    and the similarity graph draws its 400 nodes in that order: its cache, free and 30 days
+    long, was served without the inclusion and read current (review of WP-13). It goes;
+    the paid maps, and the clustering held in memory, stay. Back to pending, it reorders
+    again."""
+    c = _client()
+    assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=included", headers=KEY).status_code == 200
+    assert _caches(corpus) == ("fresh", "gone", "fresh"), "the graph kept the order of before"
+    assert _moved_at(corpus) is None, "a reorder dated the paid maps"
+    assert SID in main._clustering_jobs, "a paid clustering was dropped for a reorder"
+    _fill_caches()
+    assert c.post(f"/user-scenarios/{SID}/articles/1/screen?status=pending", headers=KEY).status_code == 200
+    assert _caches(corpus) == ("fresh", "gone", "fresh")
+    assert _moved_at(corpus) is None
 
 
 def test_a_double_blind_agreement_and_an_arbitration_move_them_too(corpus):
@@ -191,7 +215,7 @@ def _rebuild_dropping(corpus, monkeypatch, dropped: list[int]):
     import threading
     monkeypatch.setattr(threading, "Thread", _SyncThread)
 
-    def _set(sid, ids):
+    def _set(sid, ids, **kw):
         with corpus.cursor() as cur:
             cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s AND document_id = ANY(%s)",
                         (sid, dropped))
@@ -199,7 +223,7 @@ def _rebuild_dropping(corpus, monkeypatch, dropped: list[int]):
     patch_app(monkeypatch, "_generate_search_strategy", lambda q: {"general": "dengue"})
     patch_app(monkeypatch, "_boolean_corpus_ids", lambda boolean, filters: [1, 2, 3, 4])
     patch_app(monkeypatch, "_set_scenario_corpus", _set)
-    patch_app(monkeypatch, "_dedup_scenario_links", lambda sid: 0)
+    patch_app(monkeypatch, "_dedup_scenario_links", lambda sid, **kw: 0)
     patch_app(monkeypatch, "_load_prisma_identification", lambda sid: None)
     patch_app(monkeypatch, "_store_prisma_identification", lambda sid, figs: None)
     patch_app(monkeypatch, "_run_semantic_rerank_inline", lambda sid, q, report=None, **k: 0)

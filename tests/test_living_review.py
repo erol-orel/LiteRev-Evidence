@@ -644,7 +644,7 @@ def test_the_links_are_written_with_their_date_and_only_once(monkeypatch, scenar
     # subset, so nothing computed on that subset is any older for it. The clustering is
     # not destroyed (its summaries cost a model call each) and the corpus is not dated:
     # every cycle that brought a paper read every paid view "stale" (audit A3-18). The
-    # scoring that follows dates the corpus if the paper enters (`_close_scoring_report`).
+    # scoring that follows dates the corpus if the paper enters (`_mark_scored`).
     assert cache is not None, "a paid view was destroyed by a watch run"
     assert moved is None, "an arrival outside the gate dated the views computed on the subset"
 

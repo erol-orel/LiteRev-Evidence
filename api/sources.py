@@ -1131,16 +1131,17 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
     (un résultat Crossref par mots-clés, une notice sans résumé) quittait le corpus à la
     première relance, en silence, et la carte PRISMA ne la comptait nulle part."""
     from .double_blind import _write_ars_screening          # lazy: double_blind is loaded after this module
-    from .scenario_store import in_gate_sql, mark_corpus_moved
+    from .scenario_store import CORPUS_KEPT, corpus_change, in_gate_sql, mark_corpus_change
     out: list[dict] = []
     added = already = failed = 0
     # Le mouvement du sous-ensemble pertinent, marqué UNE fois après la boucle quand une
     # notice l'a changé (audit A4-34), et non une écriture de réglages par notice. Un lien
     # posé sans score reste hors de la porte, sauf sous un seuil nul : c'est elle qui le
-    # dit (`in_gate_sql`), et une notice arrivée dehors ne date rien (audit A3-18).
+    # dit (`in_gate_sql`), et une notice arrivée dehors ne date rien (audit A3-18). Le plus
+    # fort de ce que chaque notice a fait (`corpus_change`) est marqué.
     # Dans un `finally` : une notice qui lève après que d'autres ont validé leur
     # inclusion (chacune dans sa transaction) ne doit pas leur faire perdre la marque.
-    moved = False
+    change = CORPUS_KEPT
     try:
         for i, rec in enumerate(records or []):
             if not isinstance(rec, dict):
@@ -1178,7 +1179,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                 failed += 1
                 out.append({"title": title, "status": "failed", "error": "not ingested"})
                 continue
-            moved_here = False
+            change_here = CORPUS_KEPT
             with engine.begin() as c:
                 _link = c.execute(text(f"""
                     INSERT INTO article_scenarios AS ars (document_id, scenario_id, similarity_score)
@@ -1187,7 +1188,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                     RETURNING ars.document_id, {in_gate_sql('ars')} AS inside
                 """), {"d": doc_id, "s": scenario_id}).first()
                 linked = _link[0] if _link is not None else None
-                moved_here = bool(_link is not None and _link[1])
+                change_here = corpus_change(_link is not None and _link[1])
                 # L'ajout à la main, mémorisé avec le lien. Un ajout déjà mémorisé (un fichier
                 # téléversé) garde sa provenance.
                 c.execute(text("""
@@ -1196,10 +1197,11 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                     ON CONFLICT (scenario_id, document_id) DO NOTHING
                 """), {"s": scenario_id, "d": doc_id, "f": LIVE_PANEL_ADDITION})
                 if include and linked is not None:
-                    moved_here |= _write_ars_screening(c, scenario_id, doc_id, "included", None,
-                                                       "Added by hand from the live search panel", mark_moved=False)
+                    change_here = max(change_here, _write_ars_screening(
+                        c, scenario_id, doc_id, "included", None,
+                        "Added by hand from the live search panel", mark_moved=False))
             # Compté une fois la transaction de la notice validée, pas avant.
-            moved |= moved_here
+            change = max(change, change_here)
             if linked is not None:
                 added += 1
             else:
@@ -1207,9 +1209,9 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
             out.append({"id": int(doc_id), "title": title, "doi": doi, "status": "added" if linked is not None
                         else "already_in_corpus", "new_document": bool(is_new)})
     finally:
-        if moved:
+        if change:
             with engine.begin() as c:
-                mark_corpus_moved(c, scenario_id)
+                mark_corpus_change(c, scenario_id, change)
     # Les liens nouveaux attendent un score : le scoring automatique les note sans délai.
     scored = False
     if added:

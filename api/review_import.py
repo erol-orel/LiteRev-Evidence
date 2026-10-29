@@ -43,7 +43,7 @@ from .core import app, engine, logger, require_api_key
 from .documents import _normalize_doi, _normalize_title
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
-from .scenario_store import _get_user_scenario_or_404, mark_corpus_moved
+from .scenario_store import CORPUS_KEPT, _get_user_scenario_or_404, mark_corpus_change
 
 #: Column names that carry the decision and its reason, folded (lower case, no punctuation).
 DECISION_COLUMNS = ("decision", "decisions", "included", "include", "inclusion", "screening",
@@ -440,25 +440,24 @@ def _counts(plan: list[dict]) -> dict[str, int]:
 def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str) -> dict[str, Any]:
     """Write the decisions the plan calls for, remembering what each row said before.
 
-    One `mark_corpus_moved` for the whole import, after the loop, when anything changed
-    side: it was one upsert of the settings row per decision, in the same transaction
-    (audit A4-34)."""
+    One mark for the whole import, after the loop, the strongest of what its decisions did
+    to the relevant subset (`mark_corpus_change`: moved it, or only reordered it): it was
+    one upsert of the settings row per decision, in the same transaction (audit A4-34)."""
     undo: list[list] = []
     applied = 0
     to_apply = [r for r in plan if r["action"] in ("apply", "overwrite_conflict")]
     if to_apply:
         before = _current_decisions(scenario_id, [r["id"] for r in to_apply])
         with engine.begin() as conn:
-            moved = False
+            change = CORPUS_KEPT
             for row in to_apply:
                 was = before.get(row["id"]) or (None, None, None, None)
                 undo.append([row["id"], was[0], was[1], was[2],
                              was[3].isoformat() if hasattr(was[3], "isoformat") else None])
-                moved |= _write_ars_screening(conn, scenario_id, row["id"], row["decision"],
-                                              row.get("reason"), note, mark_moved=False)
+                change = max(change, _write_ars_screening(conn, scenario_id, row["id"], row["decision"],
+                                                          row.get("reason"), note, mark_moved=False))
                 applied += 1
-            if moved:
-                mark_corpus_moved(conn, scenario_id)
+            mark_corpus_change(conn, scenario_id, change)
     # An inclusion their file holds and this corpus does not: added by hand, included.
     added = []
     to_add = [r for r in plan if r["action"] == "add_and_include"]
@@ -633,17 +632,16 @@ def undo_decision_import(scenario_id: str, import_id: int | None = None,
         raise HTTPException(status_code=409, detail="That import has already been undone.")
     entries = row["undo"] if isinstance(row["undo"], list) else json.loads(row["undo"] or "[]")
     with engine.begin() as conn:
-        moved = False
+        change = CORPUS_KEPT
         for entry in entries:
             doc_id, status, reason, notes = entry[:4]
             # The date the article was screened before the import comes back with its
             # status. An entry written before the date was kept has four fields: a status
             # put back to "never screened" then gets no date, instead of today's (A4-34).
             when = {"screened_at": _parse_when(entry[4])} if len(entry) > 4 else {}
-            moved |= _write_ars_screening(conn, scenario_id, int(doc_id), status, reason, notes,
-                                          mark_moved=False, **when)
-        if moved:
-            mark_corpus_moved(conn, scenario_id)
+            change = max(change, _write_ars_screening(conn, scenario_id, int(doc_id), status, reason,
+                                                      notes, mark_moved=False, **when))
+        mark_corpus_change(conn, scenario_id, change)
         conn.execute(text("UPDATE scenario_decision_import SET undone_at = NOW() WHERE id = :i"),
                      {"i": int(row["id"])})
     if entries:

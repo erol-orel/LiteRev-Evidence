@@ -840,6 +840,26 @@ FREE_CACHE_RESET = """
 # comptait chaque premier score, si bien que deux cents liens arrivés sous le seuil
 # rendaient « périmés » le clustering, la carte des concepts, les actions, le rapport et
 # les variables, et le panneau proposait de les repayer (audit A3-18, revue de WP-13).
+#
+# Entre les deux, l'ORDRE : un article qui reste dans la porte mais y change de place (une
+# inclusion à la main le met en tête, un score bouge sans franchir le seuil) ne date rien,
+# mais efface les caches gratuits que l'ordre décide (`mark_corpus_reordered`). Et la date
+# s'écrit DANS la transaction de l'écriture qui a fait bouger la porte, jamais après elle :
+# un redémarrage entre les deux gardait le mouvement et perdait la date.
+#
+# Ce qu'une écriture a fait, du plus faible au plus fort : rien, l'ordre, le contenu.
+# Rangés, pour qu'une boucle de décisions garde le plus fort (`max`) et le marque UNE fois
+# après elle (`mark_corpus_change`).
+CORPUS_KEPT, CORPUS_REORDERED, CORPUS_MOVED = 0, 1, 2
+
+
+def corpus_change(crossed, reordered=0) -> int:
+    """Ce que disent les deux comptes d'une écriture : des articles qui ont franchi la
+    porte (`crossed`), ou des articles restés dedans dont la place dans l'ordre de
+    pertinence a changé (`reordered`). Pur."""
+    if crossed:
+        return CORPUS_MOVED
+    return CORPUS_REORDERED if reordered else CORPUS_KEPT
 
 
 def in_gate_sql(link: str = "ars", thr: str | None = None) -> str:
@@ -917,6 +937,81 @@ def mark_corpus_moved(conn, scenario_id: str) -> None:
         _forget_clustering_result(scenario_id)
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"mark_corpus_moved {scenario_id}: {e}")
+
+
+def mark_corpus_reordered(conn, scenario_id: str) -> None:
+    """L'ORDRE DU SOUS-ENSEMBLE PERTINENT A CHANGÉ, PAS SON CONTENU. Dans la transaction de
+    l'appelant : les caches gratuits sont effacés (FREE_CACHE_RESET), rien n'est daté.
+
+    Une inclusion à la main met l'article en tête de l'ordre de pertinence
+    (`relevance_order_sql`), un retour à « en attente » l'en retire, un score qui bouge sans
+    franchir le seuil le déplace dans la file : aucun article n'entre ni ne sort, mais les
+    projections plafonnées tirent leurs articles dans cet ordre, le graphe de similarité
+    ses 400 premiers, le portrait ses quinze. Dater ces mouvements rendait « périmés » les
+    résultats payés (audit A3-18) ; les ignorer laissait le graphe en cache, qui vit 30
+    jours, servi comme à jour sans l'article que le relecteur venait d'inclure (revue de
+    WP-13). Ce qui se refait pour rien est donc effacé. Ce qui se paie (le clustering et sa
+    copie en mémoire, la carte des concepts, les actions) n'est ni effacé ni daté : le
+    sous-ensemble qu'il décrit n'a pas bougé, et le clustering dit combien d'articles son
+    plafond laisse hors de la carte."""
+    conn.execute(text(f"UPDATE scenario_settings SET {FREE_CACHE_RESET} WHERE scenario_id = :sid"),
+                 {"sid": scenario_id})
+
+
+def mark_corpus_change(conn, scenario_id: str, change: int, *, quiet: bool = False) -> None:
+    """Marque, dans la transaction de l'appelant, ce qu'une écriture a fait au sous-ensemble
+    pertinent (`corpus_change`) : son contenu (`mark_corpus_moved`), son seul ordre
+    (`mark_corpus_reordered`), ou rien.
+
+    `quiet` : sous un point de sauvegarde, pour les écritures dont la marque ne doit jamais
+    défaire le travail (un lot de scores) : une erreur est journalisée, et l'écriture
+    qu'elle accompagne est validée quand même."""
+    if change not in (CORPUS_MOVED, CORPUS_REORDERED):
+        return
+    mark = mark_corpus_moved if change == CORPUS_MOVED else mark_corpus_reordered
+    if not quiet:
+        mark(conn, scenario_id)
+        return
+    try:
+        with conn.begin_nested():
+            mark(conn, scenario_id)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"mark_corpus_change {scenario_id}: corpus non marqué ({e})")
+
+
+def date_if_moved(conn, scenario_id: str, dated: list) -> bool:
+    """Date le corpus, DANS la transaction `conn` d'une écriture en bloc de l'appartenance
+    (le gel d'une recherche, sa dédup, une reconstruction), si le sous-ensemble pertinent
+    n'a plus l'empreinte `dated[0]` : celle de la dernière fois qu'il a été daté ou trouvé
+    inchangé (None : inconnue, et l'on date). `dated` reçoit la nouvelle empreinte, pour
+    que l'écriture suivante ne date pas une seconde fois le même mouvement.
+
+    Dans la transaction, et non après elle : une recherche datait le corpus au bout de son
+    assemblage, après la dédup et les chiffres PRISMA, des dizaines de secondes après le
+    gel sur un gros scénario. Un déploiement qui redémarrait l'API entre les deux gardait
+    le gel sans la date, et la recherche relancée, qui relève le sous-ensemble d'avant à
+    son départ, le relevait sur le corpus déjà gelé : elle ne voyait rien bouger, et les
+    articles pertinents retirés restaient décrits par des résultats lus « à jour » (revue
+    de WP-13). Le gel et sa date sont maintenant validés ensemble, ou pas du tout.
+
+    Sous un point de sauvegarde : une erreur ici est journalisée, ne défait pas l'écriture
+    qu'elle accompagne (jamais bloquant) et laisse `dated` tel quel, si bien que la
+    comparaison suivante rattrape le mouvement. Renvoie si le corpus a été daté."""
+    try:
+        with conn.begin_nested():
+            now = relevant_subset_digest(conn, scenario_id)
+            moved = now != dated[0]
+            if moved:
+                mark_corpus_moved(conn, scenario_id)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"date_if_moved {scenario_id}: corpus non daté ({e})")
+        return False
+    if moved:
+        before = dated[0]
+        logger.info(f"Corpus {scenario_id} daté comme déplacé "
+                    f"({before[0] if before else '?'} → {now[0]} articles pertinents)")
+    dated[0] = now
+    return moved
 
 
 def corpus_moved_at(conn, scenario_id: str):
