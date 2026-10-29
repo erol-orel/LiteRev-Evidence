@@ -75,6 +75,40 @@ def test_the_provider_decides_the_model_of_each_chat_role_and_never_the_embeddin
     assert llm_usage.request_policy()["provider"] == "openai"
 
 
+def test_health_says_the_effort_each_claude_role_thinks_at_not_the_panels(claude, monkeypatch):
+    """The panel's reasoning effort is OpenAI's setting: under Claude, /health said "high" and
+    "sampling sent" while each role thought at its own effort and no temperature was sent."""
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "high")
+    policy = llm_usage.request_policy()
+    assert policy["provider"] == "anthropic"
+    assert policy["reasoning_effort"] == {"bulk": "medium", "write": "medium", "chat": "low"}
+    assert policy["sampling_params"] == {"bulk": "dropped", "write": "dropped", "chat": "dropped"}
+    assert policy["claude_thinking"] == {"bulk": "off", "write": "adaptive", "chat": "adaptive"}
+    assert policy["openai_reasoning_effort"] == "high"
+    # A role sent back to OpenAI by its override (the escape hatch) reads the panel's setting.
+    monkeypatch.setenv("LLM_CLAUDE_MODEL_BULK", "gpt-5.6-luna")
+    policy = llm_usage.request_policy()
+    assert policy["reasoning_effort"]["bulk"] == "high" and policy["sampling_params"]["bulk"] == "stripped"
+    assert "bulk" not in policy["claude_thinking"]
+    # Under OpenAI, the policy reads as it always did.
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "openai")
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "none")
+    policy = llm_usage.request_policy()
+    assert (policy["reasoning_effort"], policy["sampling_params"]) == ("none", "sent")
+    assert "claude_thinking" not in policy and "openai_reasoning_effort" not in policy
+
+
+def test_only_a_reproducible_answer_may_be_remembered_as_unusable(monkeypatch):
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "none")
+    assert llm_usage.answers_reproducible("gpt-5.6-luna") is True
+    assert llm_usage.answers_reproducible("gpt-4.1-mini") is True
+    for claude_model in (HAIKU, OPUS, SONNET):
+        assert llm_usage.answers_reproducible(claude_model) is False, "no temperature, no seed sent"
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "medium")
+    assert llm_usage.answers_reproducible("gpt-5.6-luna") is False, "a reasoning model loses its temperature"
+    assert llm_usage.answers_reproducible("gpt-4.1-mini") is True
+
+
 def test_a_claude_model_goes_to_claude_and_an_openai_model_to_openai(claude):
     openai = llm_usage.instrument(FakeOpenAI(timeout=90.0), "pico")
     resp = _ask(openai)
@@ -181,7 +215,12 @@ def test_each_roles_price_under_each_provider_is_the_ceilings(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     prices = llm_usage.prices_by_provider()
     assert prices["write"]["anthropic"] == {"input": 4.0, "output": 20.0}
-    assert prices["bulk"]["anthropic"] == {"input": 0.10, "output": 0.50}
+    # Haiku's long-prompt card too: what the confirmation of a switch quotes is what the meter
+    # charges a long extraction prompt.
+    assert prices["bulk"]["anthropic"] == {"input": 0.10, "output": 0.50, "long_input": 0.50,
+                                           "long_output": 2.50, "long_above_tokens": 100_000}
+    assert llm_usage.cost_usd(HAIKU, 120_000, 1_000) == pytest.approx(
+        (120_000 * prices["bulk"]["anthropic"]["long_input"] + 1_000 * prices["bulk"]["anthropic"]["long_output"]) / 1e6)
     assert prices["embedding"]["anthropic"] is None
     assert prices["write"]["openai"] == {"input": llm_usage.price_of("gpt-5.6-luna")[0],
                                          "output": llm_usage.price_of("gpt-5.6-luna")[1]}

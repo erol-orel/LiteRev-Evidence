@@ -1,17 +1,30 @@
 import { useI18n } from "../i18n/LanguageProvider";
-import { priceCardLabel, type PriceCard, type ProviderContext } from "../lib/adminMonitor";
+import { claudeSettingsLabel, priceCardLabel, type ClaudeSettings, type PriceCard,
+  type ProviderContext } from "../lib/adminMonitor";
 
 const ROLES = ["bulk", "write", "chat", "embedding"] as const;
 
-/** A model's price under its name, per million tokens, input / output. */
+/** A model's price under its name, per million tokens, input / output, and its long-prompt
+ *  price where it has one. */
 function Price({ card }: { card: PriceCard | null | undefined }) {
+  const { t } = useI18n();
   if (!card) return null;
-  return <span data-testid="provider-price" className="block font-sans text-[10px] text-white/45">{priceCardLabel(card)}</span>;
+  return <span data-testid="provider-price" className="block font-sans text-[10px] text-white/45">{priceCardLabel(card, t)}</span>;
+}
+
+/** Under a Claude model: the effort and the thinking it is sent, which the panel's reasoning
+ *  effort (OpenAI's setting) does not change. */
+function Settings({ settings }: { settings: ClaudeSettings | null | undefined }) {
+  const { t } = useI18n();
+  if (!settings) return null;
+  return <span data-testid="provider-claude-settings" className="block font-sans text-[10px] text-white/45">{claudeSettingsLabel(settings, t)}</span>;
 }
 
 /** Under the provider switch of the limits: the model each role uses under each provider and
  *  its price per million tokens, the provider in force emphasised, and that embeddings stay on
- *  OpenAI whatever it is. Says so when the server cannot switch to Claude (no key, or no SDK). */
+ *  OpenAI whatever it is; under each Claude model, the effort and thinking it is sent, and that
+ *  the panel's reasoning effort reaches OpenAI's models only. Says so when the server cannot
+ *  switch to Claude (no key, or no SDK). */
 export function ProviderModels({ provider }: { provider: ProviderContext | null | undefined }) {
   const { t } = useI18n();
   if (!provider) return null;
@@ -49,7 +62,8 @@ export function ProviderModels({ provider }: { provider: ProviderContext | null 
                   <td className={cell(!onClaude)}><span>{m.openai}</span><Price card={price?.openai} /></td>
                   <td className={cell(onClaude)}>
                     {m.anthropic != null
-                      ? <><span>{m.anthropic}</span><Price card={price?.anthropic} /></>
+                      ? <><span>{m.anthropic}</span><Price card={price?.anthropic} />
+                          <Settings settings={provider.claude_settings?.[role]} /></>
                       : <span className="font-sans italic text-white/45">{P("embeddingsStay")}</span>}
                   </td>
                 </tr>
@@ -59,6 +73,7 @@ export function ProviderModels({ provider }: { provider: ProviderContext | null 
         </table>
       </div>
       {provider.prices && <p className="mt-1 text-[10px] text-white/45">{P("pricesNote")}</p>}
+      {provider.claude_settings && <p data-testid="provider-effort-note" className="mt-1 text-[10px] text-white/45">{P("effortNote")}</p>}
       {!provider.anthropic_key
         ? <p role="status" className="mt-1 text-[11px] text-amber-300">{P("noKey")}</p>
         : !provider.anthropic_sdk && <p role="status" className="mt-1 text-[11px] text-amber-300">{P("noSdk")}</p>}

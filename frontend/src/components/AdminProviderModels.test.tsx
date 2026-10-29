@@ -25,7 +25,8 @@ const MODELS = {
 };
 
 const PRICES = {
-  bulk: { openai: { input: 0.2, output: 1.2 }, anthropic: { input: 0.1, output: 0.5 } },
+  bulk: { openai: { input: 0.2, output: 1.2 },
+          anthropic: { input: 0.1, output: 0.5, long_input: 0.5, long_output: 2.5, long_above_tokens: 100000 } },
   write: { openai: { input: 0.2, output: 1.2 }, anthropic: { input: 4, output: 20 } },
   chat: { openai: { input: 0.2, output: 1.2 }, anthropic: { input: 2, output: 10 } },
   embedding: { openai: { input: 0.02, output: 0 }, anthropic: null },
@@ -99,13 +100,56 @@ describe("the provider of the chat calls", () => {
     const role = (r: string, old: string, next: string) => L.confirmProviderPrice
       .replace("{role}", en.admin.pauses.roles[r as keyof typeof en.admin.pauses.roles])
       .replace("{old}", old).replace("{new}", next);
+    // Haiku's long-prompt card is said too: a long extraction prompt is billed five times more.
+    const haiku = `$0.10 / $0.50, ${L.provider.longPrompt.replace("{price}", "$0.50 / $2.50").replace("{n}", "100")}`;
+    expect(within(screen.getByTestId("provider-role-bulk")).getByText(haiku)).toBeInTheDocument();
     const expected = `${L.confirmProvider.replace("{provider}", L.choices.LLM_PROVIDER.anthropic)} `
       + L.confirmProviderPrices.replace("{changes}", [
-        role("bulk", "$0.20 / $1.20", "$0.10 / $0.50"),
+        role("bulk", "$0.20 / $1.20", haiku),
         role("write", "$0.20 / $1.20", "$4.00 / $20.00"),
         role("chat", "$0.20 / $1.20", "$2.00 / $10.00"),
       ].join("; "));
     expect(screen.getByTestId("limit-confirmation")).toHaveTextContent(expected);
+  });
+
+  it("shows the effort and thinking of each Claude model, and that the reasoning effort is OpenAI's", () => {
+    const claude_settings = {
+      bulk: { effort: "medium", thinking: "off", fallback: false },
+      write: { effort: "medium", thinking: "adaptive", fallback: true },
+      chat: { effort: "low", thinking: "adaptive", fallback: true },
+    };
+    const context = ctx({ current: "anthropic", claude_settings });
+    const data: LimitsPayload = { settings: [{ ...PROVIDER, value: "anthropic" }], changes: [], context };
+    withLang(<LimitsSection data={data} context={context} busyName={null} errors={{}} generalError={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    const said = (role: string) => within(screen.getByTestId(`provider-role-${role}`)).getByTestId("provider-claude-settings");
+    expect(said("bulk")).toHaveTextContent(`${L.provider.claudeEffort.replace("{effort}", "medium")}, ${L.provider.thinkingOff}`);
+    expect(said("write")).toHaveTextContent(`${L.provider.claudeEffort.replace("{effort}", "medium")}, ${L.provider.thinkingAdaptive}`);
+    expect(said("chat")).toHaveTextContent(`${L.provider.claudeEffort.replace("{effort}", "low")}, ${L.provider.thinkingAdaptive}`);
+    expect(within(screen.getByTestId("provider-role-embedding")).queryByTestId("provider-claude-settings")).toBeNull();
+    expect(screen.getByTestId("provider-effort-note")).toHaveTextContent(L.provider.effortNote);
+    // The row of the reasoning effort says, in both languages, that it reaches OpenAI's models only.
+    expect(L.settings.LLM_REASONING_EFFORT.effect).toMatch(/OpenAI's models/);
+    expect(L.settings.LLM_REASONING_EFFORT.effect).toMatch(/Claude's models ignore it/);
+    expect(fr.admin.limits.settings.LLM_REASONING_EFFORT.effect).toMatch(/modèles d'OpenAI/);
+    expect(fr.admin.limits.settings.LLM_REASONING_EFFORT.effect).toMatch(/Les modèles Claude l'ignorent/);
+  });
+
+  it("says a change of the reasoning effort reaches nothing while Claude answers", () => {
+    const effort: LimitSetting = { ...PROVIDER, name: "LLM_REASONING_EFFORT", value: "none",
+      fallback: { value: "none", source: "default" }, default: "none",
+      choices: ["none", "low", "medium", "high", "xhigh", "max", "default"] };
+    const save = (context: LimitsContext) => {
+      const view = withLang(<SettingRow setting={effort} context={context} busy={false} error={null}
+        onSave={vi.fn()} onReset={vi.fn()} />);
+      fireEvent.change(screen.getByLabelText(L.settings.LLM_REASONING_EFFORT.label), { target: { value: "high" } });
+      fireEvent.click(screen.getByRole("button", { name: L.save }));
+      const text = screen.getByTestId("limit-confirmation").textContent ?? "";
+      view.unmount();
+      return text;
+    };
+    expect(save(ctx({ current: "anthropic" }))).toContain(L.confirmEffortOpenAiOnly);
+    expect(save(ctx({ current: "openai" }))).not.toContain(L.confirmEffortOpenAiOnly);
   });
 
   it("names the provider in the interface's words in the history, the reset button and its confirmation", () => {

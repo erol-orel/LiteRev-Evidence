@@ -133,6 +133,12 @@ def test_the_panel_shows_each_roles_model_under_each_provider(admin, monkeypatch
     assert provider["prices"]["write"]["anthropic"] == {"input": 4.0, "output": 20.0}
     assert provider["prices"]["chat"]["anthropic"] == {"input": 2.0, "output": 10.0}
     assert provider["prices"]["embedding"]["anthropic"] is None
+    assert provider["prices"]["bulk"]["anthropic"]["long_above_tokens"] == 100_000, "Haiku's long-prompt card"
+    # Each Claude model's effort and thinking: the panel's reasoning effort is OpenAI's setting.
+    assert provider["claude_settings"] == {
+        "bulk": {"effort": "medium", "thinking": "off", "fallback": False},
+        "write": {"effort": "medium", "thinking": "adaptive", "fallback": True},
+        "chat": {"effort": "low", "thinking": "adaptive", "fallback": True}}
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_KEY)
     again = _client().get("/admin/limits", headers={"X-Admin-Key": KEY})
     assert again.json()["context"]["provider"]["anthropic_key"] is True, "by presence"

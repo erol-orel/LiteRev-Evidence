@@ -602,7 +602,12 @@ safety classifiers can decline dual-use virology. A declined answer raises a nam
 attempt, a job shows that reason, and the assistant says the question was declined instead of
 keeping the partial answer. `LLM_CLAUDE_MODEL_BULK` set to an OpenAI model keeps bulk
 on OpenAI while write and chat use Claude. Claude takes no temperature and no seed (API
-version 2026-10-21 refuses them), so a repeated call is probable rather than identical.
+version 2026-10-21 refuses them), so a repeated call is probable rather than identical: an
+unusable scoring question from Claude is asked again at the next populate instead of being
+remembered, and an untranslatable variables spec is remembered only after two unusable answers
+in a row. The panel's `LLM_REASONING_EFFORT` is OpenAI's setting: each Claude role thinks at
+its own effort (bulk medium with thinking off, write medium, chat low), which the panel shows
+under each Claude model and `/health` reports role by role (`llm_requests`).
 
 One meter, one ceiling, one brake. Every Claude call is recorded in `llm_usage` (its model,
 purpose and tokens, with the cache reads and writes in `cache_read_tokens` and
@@ -611,11 +616,15 @@ purpose and tokens, with the cache reads and writes in `cache_read_tokens` and
 brake and by `OPENAI_ENABLED=0`, before any request. A call that fails after Claude began to
 answer (an overload inside a stream, a dropped connection, a refusal) is recorded too, at what
 it had been billed. The monitor shows today's spend per provider under the spend bar, and the
-switch's confirmation says what each role costs under each provider. An exhausted Anthropic
-credit (402 `billing_error`) takes the long pause with the reason "Claude credit exhausted"
-on the roles Claude answers (bulk, write, chat), never on the embeddings, which stay on
-OpenAI: top up the credit, or switch back to OpenAI, which lifts that pause at once. Nothing
-ever moves to the other provider by itself.
+switch's confirmation says what each role costs under each provider, Haiku 5.5's long-prompt
+price included ($0.50 / $2.50 above 100K prompt tokens). An exhausted Anthropic credit (402
+`billing_error`, or the 400 "credit balance is too low") takes the long pause with the reason
+"Claude credit exhausted" on the roles Claude answers (bulk, write, chat), never on the
+embeddings, which stay on OpenAI: top up the credit, or switch back to OpenAI, which lifts that
+pause at once. A spend limit reached (the 400 "You have reached your specified API usage
+limits", the Console's limit or the usage tier's) takes the same pause with the reason "Claude
+spend limit reached" and the date access returns: raise the limit in the Console, or switch
+back. Neither is charged to the articles. Nothing ever moves to the other provider by itself.
 
 ## 11. The official NUTS list (regions of the whole of Europe)
 

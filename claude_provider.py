@@ -34,8 +34,9 @@ module translates the one into a Claude request and the other back:
     malformed request), and a stream that declined raises it after its usage chunk, so the
     assistant says "declined" instead of archiving the partial as a finished answer;
   - the SDK's exceptions become `llm_usage.LLMProviderError` in the categories the
-    application's pause and the batch jobs' watches already read (a credit exhausted, a key,
-    the configuration, a rate limit, a timeout, a connection, a server error, a bad request),
+    application's pause and the batch jobs' watches already read (a credit exhausted or a spend
+    limit reached, a key, the configuration, a rate limit, a timeout, a connection, a server
+    error, a bad request),
     by the API's error type first (an error event inside a stream carries HTTP 200), and a
     call that fails after the API began to answer carries what it was billed so far (`usage`,
     `streamed_chars`), which llm_usage records and counts before re-raising.
@@ -43,7 +44,9 @@ module translates the one into a Claude request and the other back:
 Per role (`llm_usage.claude_role_of`): bulk on Claude Haiku 5.5 with thinking off (its answer is
 the only output billed) at effort medium; write on Claude Opus 5.5 (thinking cannot be turned
 off) at effort medium; chat on Claude Sonnet 5.5 at effort low. Opus 5.5 and Sonnet 5.5 are
-sent with the server-side refusal fallback (`fallbacks: "default"`); Haiku 5.5 has none.
+sent with the server-side refusal fallback (`fallbacks: "default"`); Haiku 5.5 has none. The
+effort is the role's, never the admin panel's reasoning effort (LLM_REASONING_EFFORT), which is
+OpenAI's setting: the panel and /health say so (`request_settings`).
 """
 from __future__ import annotations
 
@@ -83,19 +86,28 @@ DEFAULT_MAX_TOKENS = 4096
 #: Sonnet 5.5 only (Haiku 5.5 has none, and a `fallbacks` list is a 400 there).
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
-#: What each model of the chat roles is sent besides the request itself. Opus 5.5 refuses
-#: `{"type": "disabled"}` at every effort and Sonnet 5.5 refuses it too: both think adaptively.
-#: Haiku 5.5 takes it at effort high or below. Any other Claude model is sent none of these
-#: fields: an older one may refuse an effort.
+#: What each model a role can be set to (the defaults, and the previous Opus and Sonnet the
+#: price table carries, which LLM_CLAUDE_MODEL_* may name) is sent besides the request itself.
+#: Opus 5.5 refuses `{"type": "disabled"}` at every effort and Sonnet 5.5 refuses it too: both
+#: think adaptively. Haiku 5.5 takes it at effort high or below. Opus 5 and Sonnet 5 think
+#: adaptively when `thinking` is omitted, at effort high by default: sent adaptive and the
+#: role's effort, as the defaults are. The server-side fallback where the skill documents its
+#: "default" form for the model: Opus 5.5, Opus 5 and Sonnet 5.5, not Sonnet 5 nor Haiku 5.5.
+#: Any other Claude model is sent none of these fields (an older one may refuse an effort or
+#: a fallback) and is given the thinking room all the same (`_thinks`).
 _PROFILES: dict[str, dict[str, Any]] = {
     "claude-haiku-5-5": {"thinking": {"type": "disabled"}, "fallback": False},
     "claude-opus-5-5": {"thinking": {"type": "adaptive"}, "fallback": True},
     "claude-sonnet-5-5": {"thinking": {"type": "adaptive"}, "fallback": True},
+    "claude-opus-5": {"thinking": {"type": "adaptive"}, "fallback": True},
+    "claude-sonnet-5": {"thinking": {"type": "adaptive"}, "fallback": False},
 }
 
-#: Room added to the call site's ceiling when the model thinks: thinking counts toward
+#: Room added to the call site's ceiling when the model may think: thinking counts toward
 #: `max_tokens`, and the call sites sized theirs for a model that did not reason (the
-#: recommended actions ask for 700 tokens, the self-test for 16).
+#: recommended actions ask for 700 tokens, the self-test for 16). Given to every model not
+#: known to have its thinking off, an unprofiled one included: several think by default, and
+#: a ceiling is not billed.
 THINKING_HEADROOM = {"write": 16_000, "chat": 4_000, "bulk": 4_000}
 
 #: The roles whose system prompt is marked for the prompt cache: the same prompt repeated over
@@ -125,10 +137,17 @@ _FINISH = {"end_turn": "stop", "stop_sequence": "stop", "pause_turn": "stop", "c
            "tool_use": "tool_calls", "max_tokens": "length", "model_context_window_exceeded": "length",
            "refusal": "content_filter"}
 
-#: The one message match: a 400 the API has been known to send for a credit balance too low,
-#: where the documented answer is a 402 billing_error. A 400 is charged to every article it
-#: meets, so without it the last dollars would cost each article of a queue its attempts.
-_CREDIT_BALANCE_TEXT = "credit balance"
+#: The only message matches, for two refusals of the account the API has been known to send
+#: as a 400 invalid_request_error, which shared/error-codes.md does not document (its answer
+#: for a billing problem is a 402 billing_error): a credit balance too low ("Your credit balance
+#: is too low..."), and a spend limit reached, the owner's own in the Console or the usage
+#: tier's ("You have reached your specified API usage limits. You will regain access on <date>
+#: at 00:00 UTC."). A 400 is charged to every article it meets: without these, the last dollars
+#: of a prepaid credit, or a monthly limit, would cost each article of a queue its attempts in
+#: seconds, three runs would give every relevant paper up for good, and the monitor would show
+#: no pause and no reason.
+_CREDIT_BALANCE_TEXTS = ("credit balance",)
+_SPEND_LIMIT_TEXTS = ("usage limits", "regain access")
 
 #: The API's error type (`APIStatusError.type`, shared/error-codes.md "Error .type Field") ->
 #: category, read before the class and the status. An `error` event inside a stream reaches the
@@ -234,6 +253,38 @@ def _effort(kwargs: dict, role: str) -> str:
     return asked if asked in _EFFORTS else llm_usage.CLAUDE_ROLE_EFFORT.get(role, "medium")
 
 
+def _thinking_of(profile: dict[str, Any], effort: str) -> dict[str, str] | None:
+    """The `thinking` sent: the profile's, except a disabled one at an effort above high (a
+    400 there), which is left to the model's default; None sends nothing."""
+    thinking = profile.get("thinking")
+    if thinking and thinking["type"] == "disabled" and effort in ("xhigh", "max"):
+        return None
+    return thinking
+
+
+def _thinks(thinking: dict[str, str] | None) -> bool:
+    """Whether the model may think, so its ceiling needs the room: anything but a thinking
+    sent disabled. Nothing sent means the model's default, which is to think on Opus 5, Sonnet
+    5 and every 5.5 model."""
+    return thinking is None or thinking["type"] != "disabled"
+
+
+def request_settings(model: str) -> dict[str, Any]:
+    """What a request of the call sites (none sends an effort) to this Claude model is sent
+    besides its own text, as `build_request` decides it: `effort` (None: none sent, the
+    model's default), `thinking` ("off", "adaptive", or "default" when none is sent) and
+    `fallback` (the server-side refusal fallback). For the admin panel and /health, which say
+    that the panel's reasoning effort, OpenAI's setting, does not reach Claude."""
+    role = llm_usage.claude_role_of(model) or "bulk"
+    profile = _profile(model)
+    effort = _effort({}, role)
+    thinking = _thinking_of(profile, effort)
+    return {"effort": effort if profile else None,
+            "thinking": "default" if thinking is None else ("off" if thinking["type"] == "disabled"
+                                                            else thinking["type"]),
+            "fallback": bool(profile.get("fallback"))}
+
+
 def build_request(kwargs: dict) -> tuple[dict, bool, bool]:
     """(the Claude request, whether to stream it, whether a JSON object was asked for) for an
     OpenAI chat request. Pure: no SDK call, no key read (the SDK is imported only for a
@@ -263,12 +314,9 @@ def build_request(kwargs: dict) -> tuple[dict, bool, bool]:
     except (TypeError, ValueError):
         ceiling = DEFAULT_MAX_TOKENS
     ceiling = math.ceil(ceiling * TOKENIZER_MARGIN)
-    thinking = profile.get("thinking")
     effort = _effort(kwargs, role)
-    if thinking and thinking["type"] == "disabled" and effort in ("xhigh", "max"):
-        thinking = None                          # refused above high: the model's default instead
-    thinks = bool(profile) and (thinking is None or thinking["type"] != "disabled")
-    if thinks:
+    thinking = _thinking_of(profile, effort)
+    if _thinks(thinking):
         ceiling += THINKING_HEADROOM.get(role, 0)
 
     request: dict[str, Any] = {"model": model, "max_tokens": min(ceiling, MAX_OUTPUT_TOKENS),
@@ -432,6 +480,14 @@ def _error_type(exc: BaseException) -> str | None:
     return None
 
 
+def _api_message(exc: BaseException, fallback: str) -> str:
+    """The API's own sentence (`error.message` of the documented body), else `fallback`."""
+    body = getattr(exc, "body", None)
+    inner = body.get("error") if isinstance(body, dict) else None
+    said = inner.get("message") if isinstance(inner, dict) else None
+    return said.strip() if isinstance(said, str) and said.strip() else fallback
+
+
 def _transport_category(exc: BaseException) -> str | None:
     """A transport failure the SDK lets through unwrapped while a stream is read (its retries
     wrap only the opening of the request): a read timeout, a connection dropped mid-answer.
@@ -479,13 +535,22 @@ def _translate(exc: BaseException, model: str) -> llm_usage.LLMProviderError | N
         category = "server"
     elif isinstance(exc, anthropic.APIStatusError):
         kind = _error_type(exc)
+        said = " ".join(str(x) for x in (status if status != 200 else None, kind) if x)
+        code = status if isinstance(status, int) and status >= 400 else None
+        lowered = detail.lower()
+        refused_400 = isinstance(exc, anthropic.BadRequestError) or kind == "invalid_request_error"
+        if refused_400 and any(t in lowered for t in _SPEND_LIMIT_TEXTS):
+            # The API's own sentence says when access returns: kept, it carries no key.
+            return llm_usage.LLMProviderQuotaExhausted(
+                f"{llm_usage.SPEND_LIMIT_MARKER} (Anthropic {said}: {_api_message(exc, detail)[:200]}): "
+                f"raise the spend limit in the Anthropic Console, or switch the provider back to "
+                f"OpenAI from the admin panel{where}", status_code=code)
         if status == 402 or kind == "billing_error" or (
-                isinstance(exc, anthropic.BadRequestError) and _CREDIT_BALANCE_TEXT in detail.lower()):
-            said = " ".join(str(x) for x in (status if status != 200 else None, kind) if x)
+                refused_400 and any(t in lowered for t in _CREDIT_BALANCE_TEXTS)):
             return llm_usage.LLMProviderQuotaExhausted(
                 f"{llm_usage.CREDIT_EXHAUSTED_MARKER} (Anthropic {said}): top up the Anthropic "
                 f"credit, or switch the provider back to OpenAI from the admin panel{where}",
-                status_code=status if isinstance(status, int) and status >= 400 else None)
+                status_code=code)
         if kind in _ERROR_TYPES:
             category = _ERROR_TYPES[kind]
         elif isinstance(exc, anthropic.AuthenticationError):

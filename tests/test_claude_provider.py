@@ -140,9 +140,52 @@ def test_each_role_gets_its_thinking_its_effort_and_its_fallback():
     assert sonnet["betas"] == ["server-side-fallback-2026-07-01"] and sonnet["fallbacks"] == "default"
     assert sonnet["max_tokens"] == _ceil(1000) + cp.THINKING_HEADROOM["chat"]
 
-    other, _, _ = _req("claude-opus-5")
+    # A model no profile names (Opus 4.8, a fallback target the price table carries) is sent
+    # none of these fields, and is given the thinking room all the same: a ceiling is not billed.
+    other, _, _ = _req("claude-opus-4-8")
     for field in ("thinking", "output_config", "betas", "fallbacks"):
         assert field not in other, f"an unprofiled model is sent no {field}"
+    assert other["max_tokens"] == _ceil(1000) + cp.THINKING_HEADROOM["bulk"]
+
+
+def test_a_role_overridden_to_the_previous_opus_or_sonnet_keeps_its_thinking_room_and_its_effort(monkeypatch):
+    """LLM_CLAUDE_MODEL_WRITE=claude-opus-5 and LLM_CLAUDE_MODEL_CHAT=claude-sonnet-5, both
+    priced: each thinks adaptively when `thinking` is omitted, at effort high by default, and
+    thinking counts toward max_tokens. The recommended actions (700 tokens) went out as 1050,
+    room a thinking at effort high could fill: stop_reason max_tokens, then "length", then an
+    empty list of actions."""
+    monkeypatch.setenv("LLM_CLAUDE_MODEL_WRITE", "claude-opus-5")
+    monkeypatch.setenv("LLM_CLAUDE_MODEL_CHAT", "claude-sonnet-5")
+    actions, stream, _ = cp.build_request({"model": "claude-opus-5", "max_tokens": 700,
+                                           "messages": [{"role": "user", "content": "Actions"}]})
+    assert actions["max_tokens"] == _ceil(700) + cp.THINKING_HEADROOM["write"]
+    assert actions["thinking"] == {"type": "adaptive"} and actions["output_config"]["effort"] == "medium"
+    assert actions["betas"] == ["server-side-fallback-2026-07-01"] and actions["fallbacks"] == "default", \
+        "the skill's fallback opt-in on claude-opus-5"
+    assert stream is True, "above the unstreamed limit: streamed and read whole"
+    chat, _, _ = cp.build_request({"model": "claude-sonnet-5", "max_tokens": 1000,
+                                   "messages": [{"role": "user", "content": "Q"}]})
+    assert chat["max_tokens"] == _ceil(1000) + cp.THINKING_HEADROOM["chat"]
+    assert chat["thinking"] == {"type": "adaptive"} and chat["output_config"]["effort"] == "low"
+    assert "fallbacks" not in chat and "betas" not in chat, \
+        "the skill documents the default fallback for Sonnet on claude-sonnet-5-5 only"
+
+
+def test_what_each_role_is_sent_is_said_as_the_request_is_built(monkeypatch):
+    assert cp.request_settings(HAIKU) == {"effort": "medium", "thinking": "off", "fallback": False}
+    assert cp.request_settings(OPUS) == {"effort": "medium", "thinking": "adaptive", "fallback": True}
+    assert cp.request_settings(SONNET) == {"effort": "low", "thinking": "adaptive", "fallback": True}
+    assert cp.request_settings("claude-opus-4-8") == {"effort": None, "thinking": "default", "fallback": False}
+    # The same decisions as the request: the panel cannot say one thing and the call send another.
+    for model in (HAIKU, OPUS, SONNET):
+        req, _, _ = _req(model)
+        said = cp.request_settings(model)
+        assert req["output_config"]["effort"] == said["effort"]
+        assert {"disabled": "off"}.get(req["thinking"]["type"], req["thinking"]["type"]) == said["thinking"]
+        assert ("fallbacks" in req) is said["fallback"]
+    # The panel's reasoning effort, OpenAI's setting, never reaches a Claude request.
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "high")
+    assert _req(SONNET)[0]["output_config"]["effort"] == "low"
 
 
 def test_a_call_sites_own_effort_wins_and_never_pairs_disabled_thinking_with_xhigh():
@@ -403,9 +446,51 @@ def test_a_spent_credit_is_a_quota_refusal_by_status_and_by_type_never_charged()
     assert isinstance(err, llm_usage.LLMProviderQuotaExhausted)
     assert str(err).startswith(llm_usage.CREDIT_EXHAUSTED_MARKER) and "402 billing_error" in str(err)
     assert llm_usage.is_transient_llm_error(err) and not llm_usage.is_configuration_llm_error(err)
-    # The one documented exception to "no message matching": a 400 that says the credit is low.
+    # The documented exceptions to "no message matching": a 400 that says the credit is low.
     low = _sdk_error("BadRequestError", 400, message_text="Your credit balance is too low to access the API")
     assert isinstance(cp._translate(low, HAIKU), llm_usage.LLMProviderQuotaExhausted)
+
+
+SPEND_LIMIT = ("You have reached your specified API usage limits. "
+               "You will regain access on 2026-11-01 at 00:00 UTC.")
+
+
+def test_a_spend_limit_reached_is_a_quota_refusal_with_its_own_reason_never_charged():
+    """The 400 the API sends once the account's monthly spend limit (the owner's, or the usage
+    tier's) is reached. Read as a bad request, it charged every article of an extraction queue
+    an attempt in seconds, with no pause and no reason in the monitor."""
+    body = {"type": "error", "error": {"type": "invalid_request_error", "message": SPEND_LIMIT}}
+    err = cp._translate(_sdk_error("BadRequestError", 400, body=body,
+                                   message_text=f"Error code: 400 - {body}"), HAIKU)
+    assert isinstance(err, llm_usage.LLMProviderQuotaExhausted) and err.category == "quota"
+    assert str(err).startswith(llm_usage.SPEND_LIMIT_MARKER)
+    assert "regain access on 2026-11-01" in str(err) and "Console" in str(err)
+    assert err.status_code == 400 and "req_test" in str(err)
+    assert llm_usage.is_transient_llm_error(err) and not llm_usage.is_configuration_llm_error(err)
+    # The same refusal as an error event inside a stream (HTTP 200, a plain APIStatusError).
+    event = cp._translate(_stream_error("invalid_request_error", {
+        "type": "error", "error": {"type": "invalid_request_error", "message": SPEND_LIMIT}}), OPUS)
+    assert isinstance(event, llm_usage.LLMProviderQuotaExhausted) and event.status_code is None
+    # Any other malformed request is still the article's.
+    other = cp._translate(_sdk_error("BadRequestError", 400, message_text="messages: roles must alternate"), HAIKU)
+    assert other.category == "bad_request" and not isinstance(other, llm_usage.LLMProviderQuotaExhausted)
+
+
+def test_a_spend_limit_takes_the_long_pause_on_the_claude_roles_and_a_switch_lifts_it():
+    pytest.importorskip("fastapi")
+    from api import core
+    body = {"type": "error", "error": {"type": "invalid_request_error", "message": SPEND_LIMIT}}
+    err = cp._translate(_sdk_error("BadRequestError", 400, body=body, message_text=SPEND_LIMIT), HAIKU)
+    try:
+        core._pause_after_llm_error(err, role="bulk")
+        pauses = core._openai_role_pauses()
+        assert sorted(pauses) == ["bulk", "chat", "write"]
+        assert all(why.startswith(llm_usage.SPEND_LIMIT_MARKER) for _, why in pauses.values())
+        assert core._openai_pause_reason("embedding") is None, "the OpenAI embeddings go on"
+        assert core._is_provider_refusal_reason(next(iter(pauses.values()))[1])
+        assert core.lift_provider_pauses() is True, "a switch of provider lifts it"
+    finally:
+        core._OPENAI_ROLE_PAUSE.clear()
 
 
 def test_the_real_client_is_built_with_the_key_and_two_retries(monkeypatch):

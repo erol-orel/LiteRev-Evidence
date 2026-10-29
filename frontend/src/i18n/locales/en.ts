@@ -189,6 +189,7 @@ export const en: Translations = {
       confirmProvider: "From the next call, the per-article, writing and assistant calls are answered by {provider}. Embeddings stay on OpenAI, and the daily ceiling and the brake count and hold the calls of both.",
       confirmProviderPrices: "Price per million tokens, input / output: {changes}. Each provider bills its calls to its own account (Claude's to the Anthropic credit), and the thinking of Claude's writing and assistant models is billed as output.",
       confirmProviderPrice: "{role} from {old} to {new}",
+      confirmEffortOpenAiOnly: "Claude answers the chat calls now: this setting reaches only OpenAI's models, so it changes nothing until the provider is switched back.",
       choices: {
         LLM_PROVIDER: {
           openai: "OpenAI",
@@ -205,6 +206,13 @@ export const en: Translations = {
         noKey: "ANTHROPIC_API_KEY is not set on the server: Claude cannot be chosen.",
         noSdk: "The anthropic package is not installed on the server: Claude cannot be chosen.",
         pricesNote: "Prices in dollars per million tokens, input / output, as the daily ceiling counts them.",
+        longPrompt: "{price} above {n}K prompt tokens",
+        claudeEffort: "effort {effort}",
+        effortDefault: "the model's default effort",
+        thinkingOff: "thinking off",
+        thinkingAdaptive: "adaptive thinking",
+        thinkingDefault: "the model's default thinking",
+        effortNote: "Claude's models think at their role's fixed effort, shown under each: the panel's reasoning effort reaches OpenAI's models only, and no temperature reaches Claude.",
       },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
@@ -237,7 +245,7 @@ export const en: Translations = {
         },
         LLM_REASONING_EFFORT: {
           label: "Reasoning effort",
-          effect: "How hard every chat call asks the model to think; above none, temperatures are dropped and reasoning tokens are billed.",
+          effect: "How hard OpenAI's models are asked to think at every chat call; above none, temperatures are dropped and reasoning tokens are billed. Claude's models ignore it: each thinks at its role's fixed effort.",
         },
         RELAUNCH_NEW_SCENARIO_HOURS: {
           label: "Age of a new scenario",

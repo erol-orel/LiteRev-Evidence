@@ -626,11 +626,25 @@ def _provider_context() -> dict[str, Any]:
     except Exception as e:                                   # noqa: BLE001 - a panel never fails on a figure
         logger.debug(f"admin provider prices: {e}")
         prices = None
+    models = _llm_usage.models_by_provider()
     return {"current": _provider_in_force(),
             "anthropic_key": bool((os.getenv("ANTHROPIC_API_KEY") or "").strip()),
             "anthropic_sdk": sdk,
-            "models": _llm_usage.models_by_provider(),
-            "prices": prices}
+            "models": models,
+            "prices": prices,
+            "claude_settings": _claude_settings(models)}
+
+
+def _claude_settings(models: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Each Claude model's effort and thinking, role by role (`claude_provider.request_settings`):
+    the panel's reasoning effort is OpenAI's setting, and a Claude role thinks at its own."""
+    try:
+        import claude_provider                               # never imports the SDK
+        return {role: claude_provider.request_settings(m["anthropic"])
+                for role, m in models.items() if _llm_usage.is_claude_model(m.get("anthropic"))}
+    except Exception as e:                                   # noqa: BLE001 - a panel never fails on a figure
+        logger.debug(f"admin claude settings: {e}")
+        return None
 
 
 def _limits_payload() -> dict[str, Any]:

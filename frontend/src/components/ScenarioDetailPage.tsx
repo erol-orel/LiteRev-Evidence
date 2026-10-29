@@ -4665,7 +4665,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
   );
 }
 
-function RagSection({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
+export function RagSection({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
   const { t, lang } = useI18n();
   const [question, setQuestion] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -4765,7 +4765,17 @@ function RagSection({ scenarioId, detail }: { scenarioId: string; detail: Scenar
           .then(() => setHistoryKey(k => k + 1))
           .catch(() => { /* l'archive est un plus, pas une condition */ });
       },
-      onError: (e) => { setError(e); setStreaming(false); },
+      onError: (e) => {
+        // Une réponse qui finit sur une erreur n'est pas une réponse : le texte reçu jusque-là
+        // (un refus du modèle en cours de flux, une coupure) n'est ni archivé ni laissé à
+        // l'écran, où il pourrait être copié ou cité. Seule l'erreur reste.
+        answerSoFar.current = "";
+        cutSoFar.current = false;
+        setStreamedText("");
+        setCut(false);
+        setError(e);
+        setStreaming(false);
+      },
     });
     cancelRef.current = cancel;
   };

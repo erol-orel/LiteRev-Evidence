@@ -129,10 +129,22 @@ export interface RoleModels {
   anthropic: string | null;
 }
 
-/** A model's price in dollars per million tokens, from the server's price table. */
+/** A model's price in dollars per million tokens, from the server's price table, with its
+ *  long-prompt card where it has one (Claude Haiku 5.5: five times the price above 100K tokens). */
 export interface PriceCard {
   input: number;
   output: number;
+  long_input?: number;
+  long_output?: number;
+  long_above_tokens?: number;
+}
+
+/** What a request to a role's Claude model is sent besides its text: its effort (null: the
+ *  model's default) and its thinking ("off", "adaptive", "default"). */
+export interface ClaudeSettings {
+  effort: string | null;
+  thinking: string;
+  fallback: boolean;
 }
 
 /** What the provider row of the limits shows: the provider in force, whether the server can
@@ -144,11 +156,32 @@ export interface ProviderContext {
   anthropic_sdk: boolean;
   models: Record<string, RoleModels>;
   prices?: Record<string, { openai: PriceCard | null; anthropic: PriceCard | null }> | null;
+  /** Each Claude model's effort and thinking, by role (absent on an older server). */
+  claude_settings?: Record<string, ClaudeSettings> | null;
 }
 
-/** "$0.20 / $1.20": a price card, input then output, per million tokens. */
-export function priceCardLabel(card: PriceCard | null | undefined): string {
-  return card ? `${formatUsd(card.input)} / ${formatUsd(card.output)}` : "-";
+/** "$0.20 / $1.20": a price card, input then output, per million tokens; with its long-prompt
+ *  card where it has one, "$0.10 / $0.50, $0.50 / $2.50 above 100K prompt tokens". */
+export function priceCardLabel(card: PriceCard | null | undefined, t: Translate): string {
+  if (!card) return "-";
+  const short = `${formatUsd(card.input)} / ${formatUsd(card.output)}`;
+  if (card.long_input == null || card.long_output == null || !card.long_above_tokens) return short;
+  const long = t("admin.limits.provider.longPrompt")
+    .replace("{price}", `${formatUsd(card.long_input)} / ${formatUsd(card.long_output)}`)
+    .replace("{n}", String(Math.round(card.long_above_tokens / 1000)));
+  return `${short}, ${long}`;
+}
+
+/** "effort medium, thinking off": what a Claude model is sent, in the interface's words. */
+export function claudeSettingsLabel(s: ClaudeSettings | null | undefined, t: Translate): string {
+  if (!s) return "";
+  const effort = s.effort
+    ? t("admin.limits.provider.claudeEffort").replace("{effort}", s.effort)
+    : t("admin.limits.provider.effortDefault");
+  const thinking = s.thinking === "off" ? t("admin.limits.provider.thinkingOff")
+    : s.thinking === "adaptive" ? t("admin.limits.provider.thinkingAdaptive")
+      : t("admin.limits.provider.thinkingDefault");
+  return `${effort}, ${thinking}`;
 }
 
 export interface MonitorPauses {
@@ -553,6 +586,13 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     const prices = providerPriceChanges(ctx?.provider, String(s.value), String(next), t);
     return prices ? `${said} ${prices}` : said;
   }
+  if (s.name === "LLM_REASONING_EFFORT" && ctx?.provider?.current === "anthropic") {
+    // Claude answers the chat roles at each role's own effort: the change waits for OpenAI.
+    const generic = t("admin.limits.confirmGeneric")
+      .replace("{name}", label).replace("{old}", oldText).replace("{new}", newText)
+      .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
+    return `${generic} ${t("admin.limits.confirmEffortOpenAiOnly")}`;
+  }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next
     // extraction run of its scenario (extraction._cut_under_smaller_limit).
@@ -611,8 +651,8 @@ export function providerPriceChanges(provider: ProviderContext | null | undefine
     const roleSaid = t(roleKey);
     return [t("admin.limits.confirmProviderPrice")
       .replace("{role}", roleSaid === roleKey || roleSaid.startsWith("admin.") ? role : roleSaid)
-      .replace("{old}", priceCardLabel(before))
-      .replace("{new}", priceCardLabel(after))];
+      .replace("{old}", priceCardLabel(before, t))
+      .replace("{new}", priceCardLabel(after, t))];
   });
   return changes.length ? t("admin.limits.confirmProviderPrices").replace("{changes}", changes.join("; ")) : "";
 }

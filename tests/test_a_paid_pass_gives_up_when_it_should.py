@@ -909,6 +909,93 @@ def test_a_final_translation_failure_writes_the_marker(seeded, monkeypatch):
     assert i18n[V._translation_marker_key("en")]["v"] == V._TRANSLATE_PROMPT_VERSION
 
 
+# ── A Claude answer is not reproducible: one unusable answer is not remembered ─
+
+@pytest.fixture()
+def claude_answers(monkeypatch):
+    """The chat roles on Claude, through the real metered client and adapter, a fake Claude
+    client answering what each test sets: no network call, no key."""
+    import claude_provider as cp
+    from claude_fakes import FakeClient, FakeOpenAI
+    for var in ("LLM_CLAUDE_MODEL_BULK", "LLM_CLAUDE_MODEL_WRITE", "LLM_CLAUDE_MODEL_CHAT", "LLM_PRICES_JSON"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-0000000000")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_ENABLED", "1")
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "anthropic")
+    monkeypatch.setattr(llm_usage, "openai_paused", lambda: False)
+    monkeypatch.setattr(llm_usage, "daily_cost_budget_usd", lambda: 0.0)
+    monkeypatch.setattr(llm_usage, "daily_token_budget", lambda: 0)
+    monkeypatch.setattr(llm_usage, "_engine", None)
+    fake = FakeClient()
+    monkeypatch.setattr(cp, "_make_client", fake.factory)
+    openai = FakeOpenAI()
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        lambda *a, **k: llm_usage.instrument(openai, k.get("purpose", "test")))
+    _cooldown_off(monkeypatch)
+    yield fake
+    assert openai.chat_calls == [], "every chat call went to Claude"
+
+
+def test_an_unusable_scoring_question_from_claude_is_asked_again_not_remembered(claude_answers, monkeypatch):
+    """Claude is sent no temperature and no seed: one unusable answer (the strategy copied back)
+    left the scenario ranked on its raw boolean string for good, though a second call would very
+    likely have answered. Nothing is remembered, in memory or in the table; a good answer is."""
+    from claude_fakes import message
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    strategy = f'("avian influenza"[tiab] OR H5N1[tiab]) AND claude-{int(time.time())}[tiab]'
+    key = S._scoring_question_cache_key(strategy)
+    monkeypatch.setattr(S, "_SCORING_QUESTION_CACHE", {})
+    try:
+        claude_answers.reply = message(json.dumps({"question": strategy}))
+        assert S._generate_scoring_question(strategy) == ""
+        assert claude_answers.requests[-1]["model"] == "claude-haiku-5-5"
+        assert key not in S._SCORING_QUESTION_CACHE
+        with main.engine.connect() as c:
+            from sqlalchemy import text
+            assert c.execute(text("SELECT 1 FROM search_strategy_cache WHERE query_key = :k"),
+                             {"k": key}).first() is None, "no marker row for an answer Claude may not repeat"
+        good = "Which exposures to avian influenza A(H5N1) lead to human infection in poultry workers?"
+        claude_answers.reply = message(json.dumps({"question": good}))
+        assert S._generate_scoring_question(strategy) == good, "asked again, and answered"
+        assert len(claude_answers.requests) == 2
+    finally:
+        with main.engine.begin() as c:
+            from sqlalchemy import text
+            c.execute(text("DELETE FROM search_strategy_cache WHERE query_key = :k"), {"k": key})
+
+
+def test_a_translation_claude_could_not_give_is_asked_again_once_then_remembered(seeded, claude_answers):
+    """The variables' translation goes to the write model (Opus 5.5 under Claude). One answer of
+    the wrong shape is a draw, not a property of the spec: the next display asks again. A second
+    in a row is remembered, so a spec the model cannot translate is not paid for at every
+    display."""
+    from claude_fakes import message
+    base = {"primary_outcome": {"name": "Incidence de la dengue", "definition": "Cas confirmés"}}
+    claude_answers.reply = message(json.dumps({"items": ["only one"]}), model="claude-opus-5-5")
+
+    def show():
+        with seeded.cursor() as cur:
+            cur.execute("SELECT variables_i18n FROM scenario_settings WHERE scenario_id = %s", (SID,))
+            i18n = cur.fetchone()[0]
+        return V._get_localized_variables(SID, "en", base_variables=base, variables_lang="fr",
+                                          variables_i18n=i18n), i18n
+    out, _ = show()
+    assert out == base and claude_answers.requests[-1]["model"] == "claude-opus-5-5"
+    _, i18n = show()
+    marker = i18n[V._translation_marker_key("en")]
+    assert (marker["reproducible"], marker["strikes"]) == (False, 1)
+    assert len(claude_answers.requests) == 2, "the second display asked again"
+    _, i18n = show()
+    assert i18n[V._translation_marker_key("en")]["strikes"] == 2
+    show()
+    assert len(claude_answers.requests) == 2, "two unusable answers in a row: the original is served without a call"
+    # A marker OpenAI wrote at temperature 0 (no `reproducible` field) holds at once, as before.
+    assert V._translation_marker_holds({"v": V._TRANSLATE_PROMPT_VERSION})
+    assert not V._translation_marker_holds({"v": V._TRANSLATE_PROMPT_VERSION, "reproducible": False, "strikes": 1})
+
+
 # ── A7-15: the cluster summaries stop being retried after three passes ───────
 
 def _clusters(*summaries):

@@ -209,15 +209,25 @@ def models_by_provider() -> dict[str, dict[str, str | None]]:
 def prices_by_provider() -> dict[str, dict[str, dict[str, float] | None]]:
     """What each role's model costs under each provider, in dollars per million tokens, input and
     output, from the price table the ceiling uses (`price_detail_of`, LLM_PRICES_JSON included):
-    {role: {"openai": {"input", "output"}, "anthropic": {...} or None}}. For the admin panel's
-    switch, whose confirmation says what a change of provider costs before it is made."""
+    {role: {"openai": {"input", "output"}, "anthropic": {...} or None}}, with the long-prompt
+    card where the model has one (`long_input`, `long_output`, and `long_above_tokens`, the
+    prompt size above which it applies: Haiku 5.5 bills a prompt over 100K tokens five times
+    its short price, and a long extraction prompt can pass it on Claude's tokenizer). For the
+    admin panel's switch, whose confirmation says what a change of provider costs before it is
+    made."""
     out: dict[str, dict[str, dict[str, float] | None]] = {}
     for role, models in models_by_provider().items():
         out[role] = {}
         for provider, model in models.items():
             card = price_detail_of(model) if model else None
-            out[role][provider] = ({"input": float(card["input"]), "output": float(card["output"])}
-                                   if card else None)
+            if not card:
+                out[role][provider] = None
+                continue
+            shown: dict[str, float] = {"input": float(card["input"]), "output": float(card["output"])}
+            if card.get("long_input") is not None and card.get("long_output") is not None:
+                shown.update(long_input=float(card["long_input"]), long_output=float(card["long_output"]),
+                             long_above_tokens=LONG_PROMPT_TOKENS)
+            out[role][provider] = shown
     return out
 
 
@@ -249,6 +259,19 @@ def reasoning_effort_for(model: str | None) -> str:
     if is_claude_model(model):
         return CLAUDE_ROLE_EFFORT.get(claude_role_of(model) or "bulk", "medium")
     return reasoning_effort()
+
+
+def answers_reproducible(model: str | None) -> bool:
+    """Whether a call to this model that asks for temperature 0 and a seed is sent them, so that
+    the same request gives the same answer again (as far as OpenAI's seed promises): an OpenAI
+    model of the old request shape, or of the new one at reasoning effort "none". Only then may
+    a caller remember an unusable answer for good, as the scoring question and the variables'
+    translation do. False for a Claude model (`claude_provider` drops the temperature and the
+    seed, which the API version the SDK sends refuses), and for an OpenAI model that reasons
+    (`shape_chat_kwargs` strips them): a second call may well answer."""
+    if is_claude_model(model):
+        return False
+    return legacy_request_shape(model or "") or reasoning_effort() == "none"
 
 
 # ── The request shape each generation of model accepts ───────────────────────
@@ -444,12 +467,16 @@ def request_policy() -> dict:
     process about the models it is pointed at.
 
     Reported by /health: a deployment repairing every call is a deployment whose model
-    configuration is wrong, and that is otherwise visible only in the logs."""
+    configuration is wrong, and that is otherwise visible only in the logs. When Claude answers
+    a chat role, `reasoning_effort` and `sampling_params` are given per role (a Claude role's
+    effort is its own, its temperature dropped), `claude_thinking` says whether each Claude
+    role thinks, and `openai_reasoning_effort` is the panel's setting, which only OpenAI reads."""
     effort = reasoning_effort()
     with _REPAIRS_LOCK:
         learned = {model: {p: (r or "dropped") for p, r in params.items()}
                    for model, params in _REPAIRS.items()}
-    return {
+    chat_models = {role: model for role, model in models_in_use().items() if role != "embedding"}
+    policy: dict[str, Any] = {
         "provider": llm_provider(),
         "reasoning_effort": effort or "api-default",
         "sampling_params": "sent" if effort == "none" else "stripped",
@@ -457,9 +484,29 @@ def request_policy() -> dict:
         "token_ceiling_param": {
             role: ("max_tokens" if (is_claude_model(model) or legacy_request_shape(model))
                    else "max_completion_tokens")
-            for role, model in models_in_use().items() if role != "embedding"},
+            for role, model in chat_models.items()},
         "learned_repairs": learned,
     }
+    if any(is_claude_model(model) for model in chat_models.values()):
+        # A role Claude answers never reads the panel's effort (OpenAI's setting): it thinks at
+        # its role's effort (`claude_provider.request_settings`), and no temperature reaches it.
+        # So the effort and the sampling are said role by role, and the OpenAI setting apart.
+        import claude_provider
+        efforts: dict[str, str] = {}
+        sampling: dict[str, str] = {}
+        thinking: dict[str, str] = {}
+        for role, model in chat_models.items():
+            if is_claude_model(model):
+                said = claude_provider.request_settings(model)
+                efforts[role] = said["effort"] or "model-default"
+                sampling[role] = "dropped"
+                thinking[role] = said["thinking"]
+            else:
+                efforts[role] = policy["reasoning_effort"]
+                sampling[role] = policy["sampling_params"]
+        policy.update(reasoning_effort=efforts, sampling_params=sampling, claude_thinking=thinking,
+                      openai_reasoning_effort=effort or "api-default")
+    return policy
 
 
 #: Set by `configure()` from main.py. Without it, recording is skipped (never fatal).
@@ -597,6 +644,9 @@ _TRANSIENT_CATEGORIES = frozenset({"quota", "key", "configuration", "rate_limit"
 #: The words a refusal for an exhausted Claude credit starts with: the reason of the pause it
 #: sets, as the monitor shows it.
 CREDIT_EXHAUSTED_MARKER = "Claude credit exhausted"
+#: Its sibling for a spend limit reached (the owner's own in the Anthropic Console, or the usage
+#: tier's): the same long pause, the same lifting by a switch of provider, another remedy.
+SPEND_LIMIT_MARKER = "Claude spend limit reached"
 
 
 class LLMProviderError(RuntimeError):

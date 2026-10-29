@@ -939,12 +939,12 @@ def _is_provider_refusal_reason(reason: str) -> bool:
     """A pause set by a provider's refusal: a quota or a credit spent, a key or a configuration
     refused. Never the daily ceiling's nor the brake's (`llm_usage.is_hold_reason`), which a
     switch of provider does not lift: they count and refuse the calls of both."""
-    from llm_usage import CREDIT_EXHAUSTED_MARKER, is_hold_reason
+    from llm_usage import CREDIT_EXHAUSTED_MARKER, SPEND_LIMIT_MARKER, is_hold_reason
     if is_hold_reason(reason):
         return False
     return (reason == "the quota circuit breaker is open"
             or reason.startswith("calls refused by the provider")
-            or reason.startswith(CREDIT_EXHAUSTED_MARKER))
+            or reason.startswith((CREDIT_EXHAUSTED_MARKER, SPEND_LIMIT_MARKER)))
 
 
 def lift_provider_pauses() -> bool:
@@ -1013,10 +1013,10 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
     from llm_usage import (LLMCallBlocked, LLMProviderError, LLMProviderQuotaExhausted,
                            is_configuration_llm_error, is_key_llm_error)
     if isinstance(exc, LLMProviderQuotaExhausted):
-        # Claude's credit spent: the same long pause as OpenAI's quota, with its own reason (the
-        # monitor shows it), and never a silent switch of the calls to the other provider. On
-        # the roles Claude answers only: the common pause also held the OpenAI embeddings, and
-        # the "Force index" button then blamed OpenAI's quota.
+        # Claude's credit spent, or its spend limit reached: the same long pause as OpenAI's
+        # quota, with its own reason (the monitor shows it), and never a silent switch of the
+        # calls to the other provider. On the roles Claude answers only: the common pause also
+        # held the OpenAI embeddings, and the "Force index" button then blamed OpenAI's quota.
         _pause_claude_roles(_CREDIT_PAUSE_S, str(exc)[:300])
     elif isinstance(exc, LLMProviderError) and exc.provider == "anthropic" and is_key_llm_error(exc):
         # The Anthropic key refused: every Claude call is refused the same way, no OpenAI call is.
