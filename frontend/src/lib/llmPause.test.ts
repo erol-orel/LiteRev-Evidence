@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ceilingSentence, costCeilingOf, pauseReasonText } from "./llmPause";
+import { ceilingSentence, costCeilingOf, isAdminPause, pauseReasonText } from "./llmPause";
 import { en } from "../i18n/locales/en";
 import { fr } from "../i18n/locales/fr";
 
@@ -66,5 +66,14 @@ describe("the daily cost ceiling's reason", () => {
       expect(ceilingSentence("calls refused by the provider (configuration): 401", translator(en), key)).toBeNull();
       expect(ceilingSentence(null, translator(en), key)).toBeNull();
     }
+  });
+
+  it("says the admin panel's emergency brake in the interface's language", () => {
+    // llm_usage.ADMIN_PAUSE_MARKER, as a paused job reports it.
+    const braked = "calls refused: OpenAI calls paused from the admin panel [extraction]; calls resume when the brake is released";
+    expect(isAdminPause(braked)).toBe(true);
+    expect(isAdminPause(REFUSED)).toBe(false);
+    expect(pauseReasonText(braked, translator(en))).toBe(en.common.adminPaused);
+    expect(pauseReasonText(braked, translator(fr))).toBe(fr.common.adminPaused);
   });
 });

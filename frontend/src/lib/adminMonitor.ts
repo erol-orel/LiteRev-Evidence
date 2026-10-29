@@ -1,0 +1,430 @@
+// The owner's admin monitor: the OpenAI spend live, the processes running in the API, and the
+// limits that can be changed from it (GET /admin/monitor, GET/PUT/DELETE /admin/limits).
+//
+// The ADMIN key is not the write key. It lives only in the owner's browser, in its own
+// localStorage entry (the write key's is "api_key", see lib/api.ts), set through a prompt that
+// appears only when the app is opened with #admin. Without a stored admin key nothing of this
+// feature renders, for anyone. The server answers 404 where it has no admin key (the feature
+// does not exist there) and 401 for a key it refuses.
+
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
+
+export const ADMIN_KEY_STORAGE = "literev_admin_key";
+
+export function getAdminKey(): string {
+  try {
+    return localStorage.getItem(ADMIN_KEY_STORAGE) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function hasAdminKey(): boolean {
+  return getAdminKey().length > 0;
+}
+
+export function clearAdminKey(): void {
+  try {
+    localStorage.removeItem(ADMIN_KEY_STORAGE);
+  } catch {
+    /* storage unavailable: nothing to forget */
+  }
+}
+
+export function setAdminKey(key: string): void {
+  const trimmed = (key ?? "").trim();
+  if (!trimmed) {
+    clearAdminKey();
+    return;
+  }
+  try {
+    localStorage.setItem(ADMIN_KEY_STORAGE, trimmed);
+  } catch {
+    /* storage unavailable (private browsing): the key is not kept */
+  }
+}
+
+/** True when the page was opened with #admin, the only way to reach the key prompt. */
+export function adminHashRequested(hash: string = typeof window !== "undefined" ? window.location.hash : ""): boolean {
+  return /^#admin\b/i.test(hash || "");
+}
+
+// ─── Requests ────────────────────────────────────────────────────────────────
+
+/** 401: the server refused the stored admin key. */
+export class AdminKeyRefused extends Error {
+  constructor() { super("admin key refused"); this.name = "AdminKeyRefused"; }
+}
+
+/** 404: this server has no admin key; the feature does not exist there. */
+export class AdminNotConfigured extends Error {
+  constructor() { super("admin monitor not configured"); this.name = "AdminNotConfigured"; }
+}
+
+/** Any other failure, with the server's `detail` when it sent one. */
+export class AdminRequestError extends Error {
+  status: number;
+  detail: unknown;
+  constructor(status: number, detail: unknown, message: string) {
+    super(message);
+    this.name = "AdminRequestError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = { "X-Admin-Key": getAdminKey() };
+  if (init.body) headers["Content-Type"] = "application/json";
+  const resp = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
+  if (resp.status === 401) throw new AdminKeyRefused();
+  if (resp.status === 404) throw new AdminNotConfigured();
+  if (!resp.ok) {
+    let detail: unknown = null;
+    try { detail = (await resp.json()).detail ?? null; } catch { /* not JSON */ }
+    const text = typeof detail === "string" ? detail : `HTTP ${resp.status}`;
+    throw new AdminRequestError(resp.status, detail, text);
+  }
+  return (await resp.json()) as T;
+}
+
+export interface PurposeRow {
+  purpose: string;
+  model: string;
+  calls: number;
+  estimated_usd: number;
+  last_call: string | null;
+}
+
+export interface MonitorSpend {
+  cost_today_usd: number;
+  daily_cost_budget_usd: number;
+  budget_source: "override" | "env" | "default";
+  share_used: number | null;
+  budget_resets_at: string;
+  budget_timezone: string;
+  cost_last_15m_usd: number;
+  cost_last_hour_usd: number;
+  hourly_rate_usd: number;
+  ceiling_reached_at: string | null;
+  calls_last_5m: number;
+  by_purpose: PurposeRow[];
+  error?: string;
+}
+
+export interface MonitorPauses {
+  openai_pause: { reason: string; until: string | null } | null;
+  ceiling_refusing: boolean;
+  brake_on: boolean;
+  calls_allowed: boolean;
+  refusal: string | null;
+}
+
+export interface MonitorProcess {
+  kind: string;
+  scenario_id: string | null;
+  scenario_name: string | null;
+  step: string | null;
+  progress: { done: number; total: number } | null;
+  started_at: string | null;
+  age_s: number | null;
+  heartbeat: string | null;
+  paused: string | null;
+  detail: Record<string, unknown> | null;
+}
+
+export interface WorkerState {
+  running: boolean;
+  phase: string;
+  cycle_started_at: string | null;
+  cycle_ended_at: string | null;
+  cycles: number;
+  last_cycle: {
+    relaunched: number; abstracts_filled: number; embedded: number; embed_failed: number;
+    pico_done: number; pico: string | null; error: string | null;
+  } | null;
+  pause: string | null;
+  pico_enabled: boolean;
+  pico_in_flight?: number | null;
+}
+
+export interface MonitorPayload {
+  generated_at: string;
+  spend: MonitorSpend;
+  pauses: MonitorPauses;
+  processes: {
+    count: number;
+    items: MonitorProcess[];
+    worker: WorkerState;
+    budget_waiting: Array<{ scenario_id: string; scenario_name: string | null; paused_at: string | null; resumes_alone: boolean }>;
+    interrupted: Array<{ scenario_id: string; scenario_name: string | null; what: "pipeline" | "search"; at: string | null }>;
+  };
+  system: {
+    rss_mb?: number; rss_peak_mb?: number; uptime_s?: number; threads?: number;
+    db_pool?: string; commit?: string | null; pid?: number;
+  };
+}
+
+export type SettingValue = number | boolean | string;
+
+export interface LimitSetting {
+  name: string;
+  kind: "usd" | "int" | "bool" | "choice";
+  value: SettingValue;
+  source: "override" | "env" | "default";
+  updated_at: string | null;
+  fallback: { value: SettingValue; source: "env" | "default" };
+  default: SettingValue;
+  min: number | null;
+  max: number | null;
+  choices: string[];
+  unit: string;
+  applies: string;
+  effect: string;
+}
+
+export interface LimitChange {
+  name: string;
+  action: "set" | "reset";
+  old: SettingValue | null;
+  new: SettingValue | null;
+  changed_at: string | null;
+}
+
+export interface LimitsContext {
+  cost_today_usd: number | null;
+  daily_cost_budget_usd: number;
+  budget_resets_at: string;
+  ceiling_refusing: boolean;
+  brake_on: boolean;
+}
+
+export interface LimitsPayload {
+  settings: LimitSetting[];
+  changes: LimitChange[];
+  context: LimitsContext;
+  changed?: Array<{ name: string; action: string; old: SettingValue; new: SettingValue }>;
+  effects?: Record<string, unknown>;
+}
+
+export const fetchAdminMonitor = () => adminFetch<MonitorPayload>("/admin/monitor");
+export const fetchAdminLimits = () => adminFetch<LimitsPayload>("/admin/limits");
+export const putAdminLimits = (changes: Record<string, SettingValue>) =>
+  adminFetch<LimitsPayload>("/admin/limits", { method: "PUT", body: JSON.stringify(changes) });
+export const resetAdminLimit = (name: string) =>
+  adminFetch<LimitsPayload>(`/admin/limits/${encodeURIComponent(name)}`, { method: "DELETE" });
+
+/** The per-setting errors of a refused change (422 `detail.errors`), or null. */
+export function limitErrors(err: unknown): Record<string, string> | null {
+  if (!(err instanceof AdminRequestError)) return null;
+  const d = err.detail as { errors?: Record<string, string> } | null;
+  return d && typeof d === "object" && d.errors && typeof d.errors === "object" ? d.errors : null;
+}
+
+// ─── Formatting ──────────────────────────────────────────────────────────────
+
+/** Dollars, two decimals; a small non-zero amount says it is below a cent. */
+export function formatUsd(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return "-";
+  if (v > 0 && v < 0.01) return "<$0.01";
+  return `$${v.toFixed(2)}`;
+}
+
+/** "$4.20 / $10.00", or the spend alone when there is no ceiling (budget 0). */
+export function spendLabel(spent: number | null | undefined, budget: number | null | undefined): string {
+  if (!budget || budget <= 0) return formatUsd(spent);
+  return `${formatUsd(spent)} / ${formatUsd(budget)}`;
+}
+
+export type ShareTone = "none" | "calm" | "warning" | "danger";
+
+/** Where the day's spend stands against the ceiling: calm below 60 %, warning below 85 %,
+ *  danger from there (and past it); none without a ceiling. */
+export function shareTone(share: number | null | undefined): ShareTone {
+  if (share == null || !Number.isFinite(share)) return "none";
+  if (share < 0.6) return "calm";
+  if (share < 0.85) return "warning";
+  return "danger";
+}
+
+/** The bar's hue for each tone: theme hues only, so both themes follow. */
+export const TONE_BAR: Record<ShareTone, string> = {
+  none: "bg-white/25",
+  calm: "bg-emerald-400",
+  warning: "bg-amber-400",
+  danger: "bg-rose-500",
+};
+
+export const TONE_TEXT: Record<ShareTone, string> = {
+  none: "text-white/70",
+  calm: "text-emerald-300",
+  warning: "text-amber-300",
+  danger: "text-rose-300",
+};
+
+/** The width of the bar, in percent of its track, 0 to 100. */
+export function barPercent(share: number | null | undefined): number {
+  if (share == null || !Number.isFinite(share)) return 0;
+  return Math.max(0, Math.min(100, Math.round(share * 100)));
+}
+
+/** An age in seconds as "45 s", "12 min", "3 h 05", "2 d 4 h" ("j" in French). */
+export function formatAge(seconds: number | null | undefined, lang: "fr" | "en" = "en"): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "-";
+  const s = Math.floor(seconds);
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} h ${String(m % 60).padStart(2, "0")}`;
+  const d = Math.floor(h / 24);
+  return `${d} ${lang === "fr" ? "j" : "d"} ${h % 24} h`;
+}
+
+/** A time of day in the interface's language, or "-". */
+export function formatClock(iso: string | null | undefined, lang: "fr" | "en" = "en"): string {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "-";
+  return d.toLocaleTimeString(lang === "fr" ? "fr-CH" : "en-GB", { hour: "2-digit", minute: "2-digit" });
+}
+
+/** A setting's value as the panel shows it. */
+export function formatSettingValue(s: Pick<LimitSetting, "kind" | "unit">, v: SettingValue | null | undefined,
+                                   onOff: { on: string; off: string } = { on: "on", off: "off" }): string {
+  if (v == null) return "-";
+  if (s.kind === "bool") return v ? onOff.on : onOff.off;
+  if (s.kind === "usd") return formatUsd(Number(v));
+  if (s.kind === "int") return Number(v).toLocaleString("en-US").replace(/,/g, " ");
+  return String(v);
+}
+
+// ─── Polling ─────────────────────────────────────────────────────────────────
+
+/** Every 5 s while the panel is open, every 30 s while collapsed. */
+export const ADMIN_POLL_OPEN_MS = 5_000;
+export const ADMIN_POLL_CLOSED_MS = 30_000;
+
+export function adminPollDelay(open: boolean): number {
+  return open ? ADMIN_POLL_OPEN_MS : ADMIN_POLL_CLOSED_MS;
+}
+
+export interface AdminPoller {
+  start(): void;
+  stop(): void;
+  /** Read now, then go on at the current pace (the panel was just opened). */
+  poke(): void;
+}
+
+/** A poller that reads at `adminPollDelay(isOpen())`, and not at all while the browser tab is
+ *  hidden: a hidden tab stops the timer, a visible one reads at once and resumes. `read` may
+ *  reject; the next read still comes. `stop` ends everything. */
+export function createAdminPoller(o: {
+  read: () => Promise<unknown>;
+  isOpen: () => boolean;
+  doc?: Document;
+}): AdminPoller {
+  const doc = o.doc ?? document;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let running = false;
+  let inFlight = false;
+
+  const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  const schedule = () => {
+    clear();
+    if (!running || doc.hidden) return;
+    timer = setTimeout(tick, adminPollDelay(o.isOpen()));
+  };
+  async function tick() {
+    timer = null;
+    if (!running || doc.hidden || inFlight) return;
+    inFlight = true;
+    try {
+      await o.read();
+    } catch {
+      /* the caller shows its own error; the pace does not change */
+    } finally {
+      inFlight = false;
+    }
+    schedule();
+  }
+  const onVisibility = () => {
+    if (!running) return;
+    if (doc.hidden) clear();
+    else void tick();
+  };
+  return {
+    start() {
+      if (running) return;
+      running = true;
+      doc.addEventListener("visibilitychange", onVisibility);
+      void tick();
+    },
+    stop() {
+      running = false;
+      clear();
+      doc.removeEventListener("visibilitychange", onVisibility);
+    },
+    poke() {
+      if (!running) return;
+      clear();
+      void tick();
+    },
+  };
+}
+
+// ─── The confirmation of a change ────────────────────────────────────────────
+
+export type Translate = (key: string) => string;
+
+/** What saving `next` for `s` will do, in one or two sentences: for the ceiling, today's spend,
+ *  the old and new ceiling and whether calls resume now; for the brake, what stops (or that
+ *  calls resume); otherwise the old and new values and when the change applies. */
+export function confirmationText(s: LimitSetting, next: SettingValue, ctx: LimitsContext | null, t: Translate): string {
+  const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
+  const label = t(`admin.limits.settings.${s.name}.label`);
+  const oldText = formatSettingValue(s, s.value, onOff);
+  const newText = formatSettingValue(s, next, onOff);
+  if (s.name === "OPENAI_PAUSED") {
+    return next ? t("admin.limits.confirmBrakeOn") : t("admin.limits.confirmBrakeOff");
+  }
+  if (s.name === "LLM_DAILY_COST_BUDGET_USD") {
+    const spent = ctx?.cost_today_usd ?? null;
+    const n = Number(next);
+    const outcome = n <= 0
+      ? t("admin.limits.budgetNoCeiling")
+      : spent != null && spent >= n
+        ? t("admin.limits.budgetRefuses")
+        : ctx?.ceiling_refusing
+          ? t("admin.limits.budgetResumes")
+          : t("admin.limits.budgetAllows");
+    return t("admin.limits.confirmBudget")
+      .replace("{spent}", formatUsd(spent))
+      .replace("{old}", Number(s.value) > 0 ? formatUsd(Number(s.value)) : t("admin.noCeiling"))
+      .replace("{new}", n > 0 ? formatUsd(n) : t("admin.noCeiling"))
+      .replace("{outcome}", outcome);
+  }
+  return t("admin.limits.confirmGeneric")
+    .replace("{name}", label)
+    .replace("{old}", oldText)
+    .replace("{new}", newText)
+    .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
+}
+
+/** The words of a setting's source badge. */
+export function sourceBadgeKey(source: LimitSetting["source"]): string {
+  return source === "override" ? "admin.limits.sourceOverride"
+    : source === "env" ? "admin.limits.sourceEnv" : "admin.limits.sourceDefault";
+}
+
+/** A number typed in a field, as the server will take it, or null when it is not one. */
+export function parseSettingInput(s: Pick<LimitSetting, "kind" | "min" | "max">, raw: string): number | null {
+  const text = raw.trim().replace(",", ".");
+  if (!text) return null;
+  const n = Number(text);
+  if (!Number.isFinite(n)) return null;
+  if (s.kind === "int" && !Number.isInteger(n)) return null;
+  if (s.min != null && n < s.min) return null;
+  if (s.max != null && n > s.max) return null;
+  return s.kind === "usd" ? Math.round(n * 100) / 100 : n;
+}

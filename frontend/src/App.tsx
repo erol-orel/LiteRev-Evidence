@@ -85,6 +85,7 @@ import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
 import { QueryProposal } from "./components/QueryProposal";
 import { SourcePlanPanel } from "./components/SourcePlanPanel";
 import { ThemeSwitch } from "./components/ThemeSwitch";
+import { AdminMonitor } from "./components/AdminMonitor";
 import {
   combinedQueryText,
   effectiveKind,
@@ -3066,6 +3067,10 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* The owner's admin monitor: renders nothing without an admin key stored in this
+          browser (set by opening the app with #admin). Fixed in the bottom-right corner. */}
+      <AdminMonitor />
 
       {showDemo && (
         <div

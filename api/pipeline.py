@@ -145,8 +145,11 @@ def _enrich_gate() -> str:
 def _auto_pipeline_after_search() -> bool:
     """Le pipeline complet d'enrichissement enchaîne-t-il automatiquement après une
     recherche (corpus construit ET scoré) ? Oui par défaut ; AUTO_PIPELINE_AFTER_SEARCH=0
-    pour s'en tenir à la recherche (les onglets calculent alors à l'ouverture)."""
-    return os.getenv("AUTO_PIPELINE_AFTER_SEARCH", "1").strip().lower() not in ("0", "false", "no", "off")
+    pour s'en tenir à la recherche (les onglets calculent alors à l'ouverture). Le panneau
+    d'administration peut le changer à chaud (runtime_settings) : lu à la fin de chaque
+    recherche."""
+    import runtime_settings as _rs
+    return bool(_rs.value("AUTO_PIPELINE_AFTER_SEARCH"))
 
 
 # ── Une page qui échoue se réessaie, un nombre BORNÉ de fois ─────────────────────
@@ -4210,11 +4213,19 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _thr_at_start = scenario_threshold_info(scenario_id)["threshold"]
     except Exception:                                        # noqa: BLE001
         _thr_at_start = None
+    # L'heure de départ du lanceur est gardée (comme pour la recherche) : le moniteur
+    # d'administration dit depuis quand ce passage tourne, et le garde « already_running »
+    # lit le signe de vie.
+    import time as _start_clock
+    _launcher = _user_scenario_pipeline_jobs.get(scenario_id) or {}
+    _started = (_launcher.get("started_at") if _launcher.get("overall_status") in ("starting", "running")
+                else None) or _start_clock.time()
     _user_scenario_pipeline_jobs[scenario_id] = {
         "overall_status": "running",
         "current_step": "ingest",
         "lang": lang or "fr",
         "threshold_at_start": _thr_at_start,
+        "started_at": _started, "heartbeat": _start_clock.time(),
         "steps": {k: {"status": "pending"} for k in STEP_ORDER},
     }
 

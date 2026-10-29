@@ -1,0 +1,535 @@
+"""The owner's admin monitor: the OpenAI spend live, the processes running, and the limits.
+
+Asked for on 29 October 2026: "a live monitor of how much is spent on OpenAI, live, only for
+me", with "the different processes running live in the backend", then "change some limits
+(daily limit, etc.) directly in the dashboard". Every route here takes the ADMIN key
+(`require_admin_key`, header X-Admin-Key), never the write key, and answers 404 on a
+deployment that has none.
+
+GET /admin/monitor is polled every 5 seconds while the panel is open, so it is assembled at
+most once every `MONITOR_CACHE_S` seconds: the spend is three indexed reads of `llm_usage`, the
+processes are read from the in-memory registries of this process, and the waiting and
+interrupted scenarios from `user_scenarios`.
+
+GET, PUT and DELETE /admin/limits read and change the allowlist of `runtime_settings`.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, Depends, HTTPException
+from sqlalchemy import text
+
+import llm_usage as _llm_usage
+import runtime_settings as _runtime_settings
+
+from .core import (
+    _openai_pause_reason,
+    _openai_pause_until,
+    _pause_after_llm_error,
+    _process_stats,
+    app,
+    engine,
+    lift_openai_pause,
+    logger,
+    redact_keys,
+    require_admin_key,
+)
+
+#: Seconds the assembled monitor payload is served again before it is rebuilt.
+MONITOR_CACHE_S = 3.0
+#: Rows of today's cost by purpose the monitor lists, dearest first.
+BY_PURPOSE_TOP = 12
+#: Changes of the limits listed under them.
+CHANGES_SHOWN = 20
+
+_monitor_lock = threading.Lock()
+_monitor_cache: dict[str, Any] = {"at": 0.0, "payload": None}
+
+
+def bust_monitor_cache() -> None:
+    """The next GET /admin/monitor is rebuilt: after every change of a limit, so the spend bar
+    follows a new ceiling at once."""
+    with _monitor_lock:
+        _monitor_cache.update(at=0.0, payload=None)
+
+
+def _as_iso(value: Any) -> str | None:
+    """An epoch second or a datetime as ISO 8601 (UTC for an epoch), None for nothing."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            return None
+        return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat()
+    if isinstance(value, datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+    return str(value)
+
+
+# ── Spend ────────────────────────────────────────────────────────────────────
+def project_ceiling(spent: float, budget: float, rate_per_hour: float, now: datetime,
+                    resets_at: datetime) -> datetime | None:
+    """When the ceiling is reached if spending goes on at `rate_per_hour` dollars an hour, or
+    None: no ceiling, nothing being spent, the ceiling already reached, or not before the reset
+    (calls resume at the reset whatever the rate). Pure."""
+    if budget <= 0 or rate_per_hour <= 0 or spent >= budget:
+        return None
+    at = now + timedelta(hours=(budget - spent) / rate_per_hour)
+    return at if at < resets_at else None
+
+
+def _spend() -> dict[str, Any]:
+    """Today's spend against the ceiling, the last 15 minutes and the last hour, the rate, the
+    projection, the calls of the last 5 minutes and today's cost by purpose. Every figure is
+    priced by llm_usage's price table (`cost_usd`), like the ceiling itself."""
+    now = datetime.now(timezone.utc)
+    budget = _llm_usage.daily_cost_budget_usd()
+    resets = _llm_usage.budget_resets_at(now)
+    day_start = _llm_usage.budget_day_start(now)
+    out: dict[str, Any] = {
+        "cost_today_usd": 0.0, "daily_cost_budget_usd": budget,
+        "budget_source": _runtime_settings.source("LLM_DAILY_COST_BUDGET_USD"),
+        "share_used": None, "budget_resets_at": resets.isoformat(),
+        "budget_timezone": _llm_usage.budget_timezone_name(),
+        "cost_last_15m_usd": 0.0, "cost_last_hour_usd": 0.0, "hourly_rate_usd": 0.0,
+        "ceiling_reached_at": None, "calls_last_5m": 0, "by_purpose": [],
+    }
+    try:
+        spent = float(_llm_usage.spend_today_usd(force=True))
+    except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a figure
+        logger.debug(f"admin monitor spend: {e}")
+        spent = 0.0
+    out["cost_today_usd"] = round(spent, 4)
+    out["share_used"] = round(spent / budget, 4) if budget > 0 else None
+    try:
+        with engine.connect() as c:
+            recent = c.execute(text("""
+                SELECT model,
+                       COALESCE(SUM(prompt_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
+                       COALESCE(SUM(completion_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
+                       COALESCE(SUM(total_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
+                       COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
+                       COALESCE(SUM(total_tokens), 0),
+                       COUNT(*) FILTER (WHERE ts >= now() - make_interval(mins => 5))
+                FROM llm_usage
+                WHERE ts >= now() - make_interval(mins => 60)
+                GROUP BY model
+            """)).all()
+            today = c.execute(text("""
+                SELECT purpose, model, COUNT(*), COALESCE(SUM(prompt_tokens), 0),
+                       COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), MAX(ts)
+                FROM llm_usage WHERE ts >= :since
+                GROUP BY purpose, model
+            """), {"since": day_start.astimezone(timezone.utc)}).all()
+    except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a figure
+        out["error"] = redact_keys(f"{type(e).__name__}: {e}")[:200]
+        return out
+    cost_15 = sum(_llm_usage.cost_usd(r[0], int(r[1]), int(r[2]), int(r[3])) for r in recent)
+    cost_60 = sum(_llm_usage.cost_usd(r[0], int(r[4]), int(r[5]), int(r[6])) for r in recent)
+    out["cost_last_15m_usd"] = round(cost_15, 4)
+    out["cost_last_hour_usd"] = round(cost_60, 4)
+    # The rate is the last hour's spend, per hour: a quarter of an hour alone swings with
+    # every burst of the assistant.
+    out["hourly_rate_usd"] = round(cost_60, 4)
+    out["calls_last_5m"] = int(sum(int(r[7]) for r in recent))
+    reached = project_ceiling(spent, budget, cost_60, now, resets)
+    out["ceiling_reached_at"] = reached.isoformat() if reached else None
+    rows = [{"purpose": r[0], "model": r[1], "calls": int(r[2]),
+             "estimated_usd": round(_llm_usage.cost_usd(r[1], int(r[3]), int(r[4]), int(r[5])), 4),
+             "last_call": _as_iso(r[6])} for r in today]
+    rows.sort(key=lambda x: (-x["estimated_usd"], -x["calls"], x["purpose"]))
+    out["by_purpose"] = rows[:BY_PURPOSE_TOP]
+    return out
+
+
+def _pauses() -> dict[str, Any]:
+    """The OpenAI pause in force (the application's, after a refusal), and whether a call would
+    be refused right now, and by what."""
+    reason = _openai_pause_reason()
+    refusal = None
+    try:
+        refusal = _llm_usage._refusal()
+    except Exception as e:                                   # noqa: BLE001
+        logger.debug(f"admin monitor refusal probe: {e}")
+    return {
+        "openai_pause": ({"reason": redact_keys(reason)[:300], "until": _as_iso(_openai_pause_until())}
+                         if reason else None),
+        "ceiling_refusing": isinstance(refusal, _llm_usage.LLMCostCeilingReached),
+        "brake_on": bool(_llm_usage.openai_paused()),
+        "calls_allowed": refusal is None,
+        "refusal": redact_keys(refusal)[:300] if refusal else None,
+    }
+
+
+# ── Processes ────────────────────────────────────────────────────────────────
+def _age_s(started: Any, now: float) -> int | None:
+    if isinstance(started, (int, float)) and started > 0:
+        return max(0, int(now - started))
+    if isinstance(started, str):
+        try:
+            return max(0, int(now - datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()))
+        except ValueError:
+            return None
+    return None
+
+
+def _item(kind: str, scenario_id: str | None, *, step: Any = None, done: Any = None, total: Any = None,
+          started: Any = None, heartbeat: Any = None, paused: Any = None, detail: Any = None,
+          now: float) -> dict[str, Any]:
+    return {
+        "kind": kind, "scenario_id": scenario_id, "scenario_name": None,
+        "step": step, "progress": ({"done": int(done or 0), "total": int(total)}
+                                   if isinstance(total, (int, float)) and total else None),
+        "started_at": _as_iso(started), "age_s": _age_s(started, now), "heartbeat": _as_iso(heartbeat),
+        "paused": redact_keys(paused)[:300] if paused else None, "detail": detail,
+    }
+
+
+def _running_processes(now: float) -> list[dict[str, Any]]:
+    """Everything this process is running, read from the in-memory registries of each module.
+    Imported here: they are loaded after this one in the composition order, or not at all."""
+    from . import (actions, additions, clustering, enrichment, evidence, extraction, knowledge_graph,
+                   learning, living_review, model_spec, model_training, outputs, relevance, scenarios,
+                   variables)
+    from .core import _job_is_active
+    items: list[dict[str, Any]] = []
+
+    for sid, job in list(scenarios._user_scenario_pipeline_jobs.items()):
+        if not scenarios._pipeline_job_active(job):
+            continue
+        job = dict(job)
+        steps = job.get("steps") if isinstance(job.get("steps"), dict) else {}
+        finished = sum(1 for st in steps.values()
+                       if isinstance(st, dict) and st.get("status") not in (None, "pending", "running"))
+        items.append(_item("pipeline", sid, step=job.get("current_step"), done=finished, total=len(steps),
+                           started=job.get("started_at"), heartbeat=job.get("heartbeat"), now=now))
+
+    for sid, job in list(scenarios._user_scenario_populate_jobs.items()):
+        if not _job_is_active(job, stale_after=scenarios.POPULATE_STALE_S):
+            continue
+        job = dict(job)
+        items.append(_item("search", sid, step=job.get("phase"), started=job.get("started_at"),
+                           heartbeat=job.get("heartbeat"),
+                           detail={"ingested": job.get("ingested"), "found": job.get("total_found")},
+                           now=now))
+
+    for sid, job in list(extraction._jobs.items()):
+        if not job.get("running"):
+            continue
+        job = dict(job)
+        items.append(_item("extraction", sid, done=job.get("done"), total=job.get("total"),
+                           started=job.get("started_at"), paused=job.get("paused"),
+                           detail={"failed": job.get("failed", 0), "transient": job.get("transient", 0),
+                                   "skipped": job.get("skipped", 0)}, now=now))
+
+    for sid in list(knowledge_graph._concept_jobs_running):
+        items.append(_item("concepts", sid, now=now))
+
+    for sid in list(learning._running):
+        items.append(_item("learning", sid, now=now))
+
+    for sid, job in list(enrichment._findings_jobs.items()):
+        if not job.get("running"):
+            continue
+        job = dict(job)
+        items.append(_item("findings", sid, done=job.get("done"), total=job.get("total"),
+                           started=job.get("started_at"), paused=job.get("paused"),
+                           detail={"failed": job.get("failed", 0)}, now=now))
+
+    for sid, job in list(relevance._RERANK_JOBS.items()):
+        if not _job_is_active(job, stale_after=relevance._RERANK_STALE_S):
+            continue
+        job = dict(job)
+        items.append(_item("scoring", sid, step=job.get("phase"), done=job.get("reranked"),
+                           total=job.get("rerank_candidates"), started=job.get("started_at"),
+                           heartbeat=job.get("heartbeat"),
+                           paused=job.get("rerank_last_error"), detail={"scored": job.get("updated")},
+                           now=now))
+
+    for sid, job in list(clustering._clustering_jobs.items()):
+        if job.get("status") == "running":
+            items.append(_item("clustering", sid, now=now))
+
+    for (kind, sid), job in list(enrichment._enrich_jobs.items()):
+        if job.get("status") != "running":
+            continue
+        job = dict(job)
+        items.append(_item("enrichment", None if sid == "*" else sid, step=kind, done=job.get("processed"),
+                           total=job.get("total"), started=job.get("started_ts"), now=now))
+
+    for sid, job in list(outputs._REBUILD_JOBS.items()):
+        if job.get("status") != "running":
+            continue
+        job = dict(job)
+        steps = job.get("steps") if isinstance(job.get("steps"), dict) else {}
+        # `started_at` is a monotonic reading there: brought back to the wall clock.
+        mono = job.get("started_at")
+        started = (time.time() - (time.monotonic() - float(mono))) if isinstance(mono, (int, float)) else None
+        items.append(_item("outputs", sid, step=job.get("current"),
+                           done=sum(1 for st in steps.values() if isinstance(st, dict)
+                                    and st.get("status") in ("done", "error")),
+                           total=len(steps), started=started, now=now))
+
+    for kind, registry in (("brief", evidence._BRIEF_GENERATION_JOBS),
+                           ("variables", variables._VARIABLES_GENERATION_JOBS),
+                           ("model_spec", model_spec._SPEC_PROPOSAL_JOBS),
+                           ("model_training", model_training._MODEL_TRAIN_JOBS)):
+        for sid, job in list(registry.items()):
+            if job.get("status") == "running":
+                items.append(_item(kind, sid, started=job.get("started_at"), now=now))
+
+    for key, job in list(actions._ACTIONS_JOBS.items()):
+        if job.get("status") == "running":
+            sid, _, lang = str(key).partition(":")
+            items.append(_item("actions", sid, step=lang or None, now=now))
+
+    for sid, job in list(additions._abstract_jobs.items()):
+        if job.get("running"):
+            items.append(_item("abstracts", sid, done=job.get("done"), total=job.get("candidates"),
+                               started=job.get("started_at"), now=now))
+
+    proc = living_review._LAUNCHED.get("proc")
+    try:
+        alive = proc is not None and proc.poll() is None
+    except Exception:                                        # noqa: BLE001
+        alive = False
+    if alive:
+        items.append(_item("living_review", None, started=living_review._LAUNCHED.get("started_at"), now=now))
+    return items
+
+
+def _scenario_lists(ids: set[str]) -> tuple[dict[str, str], list[dict], list[dict]]:
+    """The names of the scenarios in `ids`, the pipelines waiting for the budget and the
+    scenarios a restart interrupted, from user_scenarios (three reads of a small table)."""
+    from .schema_boot import INTERRUPTED_STEP, budget_resume_sql, relaunch_new_scenario_hours
+    names: dict[str, str] = {}
+    waiting: list[dict] = []
+    interrupted: list[dict] = []
+    try:
+        with engine.connect() as c:
+            if ids:
+                names = {str(r[0]): r[1] for r in c.execute(text(
+                    "SELECT id, name FROM user_scenarios WHERE id = ANY(:ids)"), {"ids": sorted(ids)}).all()}
+            waiting = [{"scenario_id": r[0], "scenario_name": r[1], "paused_at": _as_iso(r[2]),
+                        "resumes_alone": bool(r[3])} for r in c.execute(text(f"""
+                SELECT id, name, pipeline_budget_paused_at, {budget_resume_sql()}
+                FROM user_scenarios
+                WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
+                ORDER BY pipeline_budget_paused_at DESC LIMIT 30
+            """), {"new_hours": relaunch_new_scenario_hours()}).all()]
+            interrupted = [{"scenario_id": r[0], "scenario_name": r[1],
+                            "what": "pipeline" if r[2] == INTERRUPTED_STEP else "search",
+                            "at": _as_iso(r[3] or r[4])} for r in c.execute(text("""
+                SELECT id, name, pipeline_step, populate_interrupted_at, updated_at
+                FROM user_scenarios
+                WHERE (pipeline_step = :step OR populate_interrupted_at IS NOT NULL)
+                  AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
+                  AND COALESCE(populate_status, '') <> 'running'
+                  AND COALESCE(is_system, FALSE) = FALSE
+                ORDER BY COALESCE(populate_interrupted_at, updated_at) DESC NULLS LAST LIMIT 30
+            """), {"step": INTERRUPTED_STEP}).all()]
+    except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a list
+        logger.debug(f"admin monitor scenarios: {e}")
+    return names, waiting, interrupted
+
+
+def _processes() -> dict[str, Any]:
+    from .schema_boot import background_worker_state
+    now = time.time()
+    items = _running_processes(now)
+    names, waiting, interrupted = _scenario_lists({i["scenario_id"] for i in items if i["scenario_id"]})
+    for i in items:
+        i["scenario_name"] = names.get(i["scenario_id"]) if i["scenario_id"] else None
+    items.sort(key=lambda i: (-(i["age_s"] or 0), i["kind"]))
+    worker = background_worker_state()
+    for k in ("cycle_started_at", "cycle_ended_at"):
+        worker[k] = _as_iso(worker.get(k))
+    worker["pico_enabled"] = bool(_runtime_settings.value("PICO_AUTOEXTRACT_ENABLED"))
+    try:
+        from .enrichment import _pico_in_flight
+        worker["pico_in_flight"] = len(_pico_in_flight)        # articles claimed by a PICO writer now
+    except Exception:                                        # noqa: BLE001
+        worker["pico_in_flight"] = None
+    if worker.get("pause"):
+        worker["pause"] = redact_keys(worker["pause"])[:300]
+    return {"count": len(items), "items": items, "worker": worker,
+            "budget_waiting": waiting, "interrupted": interrupted}
+
+
+# ── System ───────────────────────────────────────────────────────────────────
+_COMMIT: dict[str, Any] = {"read": False, "value": None}
+
+
+def deployed_commit() -> str | None:
+    """The commit this checkout is at, read once from .git (the deploy resets the server's
+    checkout, then restarts this process), or None where there is no checkout."""
+    if _COMMIT["read"]:
+        return _COMMIT["value"]
+    value = None
+    try:
+        git = Path(__file__).resolve().parent.parent / ".git"
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            ref = head[5:].strip()
+            loose = git / ref
+            if loose.exists():
+                value = loose.read_text(encoding="utf-8").strip()
+            elif (git / "packed-refs").exists():
+                for line in (git / "packed-refs").read_text(encoding="utf-8").splitlines():
+                    if line.endswith(" " + ref):
+                        value = line.split(" ", 1)[0]
+                        break
+        else:
+            value = head
+    except Exception:                                        # noqa: BLE001 - a worktree, no checkout
+        value = None
+    _COMMIT.update(read=True, value=(value[:12] if value else None))
+    return _COMMIT["value"]
+
+
+def _system() -> dict[str, Any]:
+    stats = _process_stats()
+    return {"rss_mb": stats.get("rss_mb"), "rss_peak_mb": stats.get("rss_peak_mb"),
+            "uptime_s": stats.get("uptime_s"), "threads": stats.get("threads"),
+            "db_pool": stats.get("db_pool"), "commit": deployed_commit(), "pid": os.getpid()}
+
+
+def monitor_payload() -> dict[str, Any]:
+    """The whole monitor, served from the cache for `MONITOR_CACHE_S` seconds."""
+    with _monitor_lock:
+        cached = _monitor_cache["payload"]
+        if cached is not None and time.monotonic() - _monitor_cache["at"] < MONITOR_CACHE_S:
+            return cached
+    payload = {"generated_at": datetime.now(timezone.utc).isoformat(),
+               "spend": _spend(), "pauses": _pauses(), "processes": _processes(), "system": _system()}
+    with _monitor_lock:
+        _monitor_cache.update(at=time.monotonic(), payload=payload)
+    return payload
+
+
+@app.get("/admin/monitor", dependencies=[Depends(require_admin_key)])
+def get_admin_monitor() -> dict[str, Any]:
+    """The owner's live monitor: today's OpenAI spend against the ceiling, the last quarter of
+    an hour and the last hour, the rate and when it reaches the ceiling, today's cost by
+    purpose; the OpenAI pause in force; everything running in this process; the process
+    itself. Admin key only (X-Admin-Key); 404 where the deployment has none."""
+    return monitor_payload()
+
+
+# ── Limits ───────────────────────────────────────────────────────────────────
+def _limits_context() -> dict[str, Any]:
+    """What the confirmation of a change needs to say what it will do."""
+    try:
+        spent = round(float(_llm_usage.spend_today_usd()), 4)
+    except Exception:                                        # noqa: BLE001
+        spent = None
+    refusal = None
+    try:
+        refusal = _llm_usage._refusal()
+    except Exception:                                        # noqa: BLE001
+        pass
+    return {"cost_today_usd": spent, "daily_cost_budget_usd": _llm_usage.daily_cost_budget_usd(),
+            "budget_resets_at": _llm_usage.budget_resets_at().isoformat(),
+            "ceiling_refusing": isinstance(refusal, _llm_usage.LLMCostCeilingReached),
+            "brake_on": bool(_llm_usage.openai_paused())}
+
+
+def _limits_payload() -> dict[str, Any]:
+    return {"settings": _runtime_settings.describe(),
+            "changes": _runtime_settings.recent_changes(CHANGES_SHOWN),
+            "context": _limits_context()}
+
+
+@app.get("/admin/limits", dependencies=[Depends(require_admin_key)])
+def get_admin_limits() -> dict[str, Any]:
+    """Every limit the admin panel can change: the value in force and its source (override,
+    env, default), the value it falls back to, its bounds or choices, its effect; then the last
+    changes, and what a change of the ceiling or the brake would do now."""
+    return _limits_payload()
+
+
+def _after_brake_change() -> dict[str, Any]:
+    """The brake was set or released. Set: the application's pause is put on now, so that
+    every pass stops before its next call and the background worker skips its paid steps.
+    Released: that pause is lifted at once."""
+    if _llm_usage.openai_paused():
+        _pause_after_llm_error(_llm_usage.LLMAdminPaused(
+            f"{_llm_usage.ADMIN_PAUSE_MARKER}; calls resume when the brake is released"))
+        return {"on": True}
+    return {"on": False, "pause_lifted": lift_openai_pause(_llm_usage.is_admin_pause_reason)}
+
+
+def _after_budget_change() -> dict[str, Any]:
+    """The ceiling changed. Above today's spend (or 0, no ceiling): the refusal is lifted now,
+    the pause it set until midnight with it, and the pipelines it stopped today are relaunched
+    by the rule of the next day (`relaunch_budget_paused_pipelines`: a scenario new at the
+    refusal, once). At or below today's spend: the next call is refused, as the ceiling does."""
+    from .schema_boot import relaunch_budget_paused_pipelines
+    budget = _llm_usage.daily_cost_budget_usd()
+    try:
+        spent = float(_llm_usage.spend_today_usd(force=True))
+    except Exception:                                        # noqa: BLE001
+        spent = 0.0
+    if budget > 0 and spent >= budget:
+        return {"calls_resume": False, "cost_today_usd": round(spent, 4), "daily_cost_budget_usd": budget}
+    lifted = lift_openai_pause(_llm_usage.is_cost_ceiling_reason)
+    _llm_usage.forget_ceiling_refusal()
+    relaunched: list[str] = []
+    try:
+        relaunched = relaunch_budget_paused_pipelines(same_day=True)
+    except Exception as e:                                   # noqa: BLE001 - the change stands
+        logger.warning(f"admin: relaunch of the pipelines the ceiling stopped failed: {redact_keys(e)[:200]}")
+    return {"calls_resume": True, "pause_lifted": lifted, "relaunched": relaunched,
+            "cost_today_usd": round(spent, 4), "daily_cost_budget_usd": budget}
+
+
+def _after(changes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Log each change, then do what it implies now. The brake before the ceiling: a release
+    of both lifts the brake's pause, then the relaunch sees calls allowed."""
+    for ch in changes:
+        logger.warning(f"admin: {ch['name']} {'reset to the server value' if ch['action'] == 'reset' else 'set'}"
+                       f" from the admin panel: {ch['old']!r} -> {ch['new']!r}")
+    names = {ch["name"] for ch in changes}
+    effects: dict[str, Any] = {}
+    if "OPENAI_PAUSED" in names:
+        effects["brake"] = _after_brake_change()
+    if "LLM_DAILY_COST_BUDGET_USD" in names:
+        effects["budget"] = _after_budget_change()
+    bust_monitor_cache()
+    return effects
+
+
+@app.put("/admin/limits", dependencies=[Depends(require_admin_key)])
+def put_admin_limits(changes: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Set one or more limits: {name: value}, names from the allowlist only. Each value is
+    checked strictly (type, bounds, a finite number, a boolean is not a number); one bad name or
+    value refuses the whole request (422, `detail.errors` per name) and nothing is written.
+    Applied at once, logged (one line and one row per change), and the monitor follows."""
+    try:
+        done = _runtime_settings.apply(changes)
+    except _runtime_settings.SettingsRejected as e:
+        raise HTTPException(status_code=422, detail={"errors": e.errors}) from None
+    except _runtime_settings.SettingsUnavailable as e:
+        raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
+    effects = _after(done)
+    return {"changed": done, "effects": effects, **_limits_payload()}
+
+
+@app.delete("/admin/limits/{name}", dependencies=[Depends(require_admin_key)])
+def delete_admin_limit(name: str) -> dict[str, Any]:
+    """Remove the override of `name`: back to the server's value (its file, else the code
+    default). 422 for a name outside the allowlist."""
+    try:
+        done = _runtime_settings.reset(name)
+    except _runtime_settings.SettingsRejected as e:
+        raise HTTPException(status_code=422, detail={"errors": e.errors}) from None
+    except _runtime_settings.SettingsUnavailable as e:
+        raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
+    effects = _after([done]) if done else {}
+    return {"changed": [done] if done else [], "effects": effects, **_limits_payload()}

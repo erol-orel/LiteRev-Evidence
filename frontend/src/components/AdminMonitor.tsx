@@ -1,0 +1,478 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Gauge, KeyRound, PauseCircle, X } from "lucide-react";
+import { useI18n } from "../i18n/LanguageProvider";
+import {
+  AdminKeyRefused,
+  AdminNotConfigured,
+  TONE_BAR,
+  TONE_TEXT,
+  adminHashRequested,
+  barPercent,
+  clearAdminKey,
+  createAdminPoller,
+  fetchAdminLimits,
+  fetchAdminMonitor,
+  formatAge,
+  formatClock,
+  formatUsd,
+  hasAdminKey,
+  limitErrors,
+  putAdminLimits,
+  resetAdminLimit,
+  setAdminKey,
+  shareTone,
+  spendLabel,
+  type AdminPoller,
+  type LimitsContext,
+  type LimitsPayload,
+  type MonitorPayload,
+  type MonitorProcess,
+  type SettingValue,
+} from "../lib/adminMonitor";
+import { pauseReasonText } from "../lib/llmPause";
+import { LimitsSection, SettingRow } from "./AdminLimits";
+
+/** What the server said of the stored key: fine, refused (401), or no admin key there (404). */
+type KeyState = "ok" | "refused" | "absent";
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="space-y-2">
+      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-white/60">{title}</h3>
+      {children}
+    </section>
+  );
+}
+
+function Figure({ label, value, hint }: { label: string; value: string; hint?: string }) {
+  return (
+    <div className="rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5">
+      <p className="text-[10px] text-white/50">{label}</p>
+      <p className="text-sm font-semibold tabular-nums text-white">{value}</p>
+      {hint && <p className="text-[10px] text-white/40">{hint}</p>}
+    </div>
+  );
+}
+
+function ProcessLine({ p }: { p: MonitorProcess }) {
+  const { t, lang } = useI18n();
+  const P = (k: string) => t(`admin.processes.${k}`);
+  const kind = t(`admin.processes.kinds.${p.kind}`);
+  const pct = p.progress && p.progress.total > 0 ? Math.round((100 * p.progress.done) / p.progress.total) : null;
+  return (
+    <li className="rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11px]">
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <span className="font-medium text-white">{kind.startsWith("admin.") ? p.kind : kind}</span>
+        <span className="min-w-0 truncate text-white/70" title={p.scenario_id ?? ""}>
+          {p.scenario_name ?? p.scenario_id ?? P("corpus")}
+        </span>
+        <span className="ml-auto text-white/45">{P("age").replace("{age}", formatAge(p.age_s, lang))}</span>
+      </div>
+      <div className="mt-0.5 flex flex-wrap gap-x-2 text-white/50">
+        {p.step && <span>{P("step").replace("{step}", p.step)}</span>}
+        {p.progress && <span className="tabular-nums">{p.progress.done.toLocaleString()} / {p.progress.total.toLocaleString()}{pct != null ? ` (${pct} %)` : ""}</span>}
+        {p.paused && <span className="text-amber-300">{P("pausedBy").replace("{reason}", pauseReasonText(p.paused, t))}</span>}
+      </div>
+      {p.progress && (
+        <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/10">
+          <div className="h-full rounded-full bg-brand-400" style={{ width: `${pct ?? 0}%` }} />
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** The owner's admin monitor. Nothing renders without a stored admin key; the key prompt
+ *  appears only when the app is opened with #admin. */
+export function AdminMonitor() {
+  const { t, lang } = useI18n();
+  const A = (k: string) => t(`admin.${k}`);
+  const [hasKey, setHasKey] = useState<boolean>(() => hasAdminKey());
+  const [prompt, setPrompt] = useState<boolean>(() => adminHashRequested() && !hasAdminKey());
+  const [checking, setChecking] = useState(false);
+  const [keyDraft, setKeyDraft] = useState("");
+  const [keyState, setKeyState] = useState<KeyState>("ok");
+  const [open, setOpen] = useState<boolean>(() => adminHashRequested() && hasAdminKey());
+  const [data, setData] = useState<MonitorPayload | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [limits, setLimits] = useState<LimitsPayload | null>(null);
+  const [limitsError, setLimitsError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [busyName, setBusyName] = useState<string | null>(null);
+  const openRef = useRef(open);
+  const pollerRef = useRef<AdminPoller | null>(null);
+
+  // #admin: the prompt when no key is stored, the panel when one is.
+  useEffect(() => {
+    const onHash = () => {
+      if (!adminHashRequested()) return;
+      if (hasAdminKey()) setOpen(true);
+      else setPrompt(true);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  const failed = useCallback((e: unknown): boolean => {
+    if (e instanceof AdminKeyRefused) { setKeyState("refused"); return true; }
+    if (e instanceof AdminNotConfigured) { setKeyState("absent"); return true; }
+    return false;
+  }, []);
+
+  // The poller: every 5 s open, every 30 s collapsed, never while the tab is hidden.
+  const blocked = keyState !== "ok";
+  useEffect(() => {
+    if (!hasKey || blocked) return;
+    const poller = createAdminPoller({
+      read: async () => {
+        try {
+          const d = await fetchAdminMonitor();
+          setData(d);
+          setReadError(null);
+          setChecking(false);
+          setPrompt(false);
+        } catch (e) {
+          if (failed(e)) { setChecking(false); pollerRef.current?.stop(); }
+          else setReadError(e instanceof Error ? e.message : String(e));
+          throw e;
+        }
+      },
+      isOpen: () => openRef.current,
+    });
+    pollerRef.current = poller;
+    poller.start();
+    return () => { poller.stop(); pollerRef.current = null; };
+  }, [hasKey, blocked, failed]);
+
+  const loadLimits = useCallback(async () => {
+    try {
+      setLimits(await fetchAdminLimits());
+      setLimitsError(null);
+    } catch (e) {
+      if (!failed(e)) setLimitsError(e instanceof Error ? e.message : String(e));
+    }
+  }, [failed]);
+
+  useEffect(() => {
+    openRef.current = open;
+    if (open) {
+      pollerRef.current?.poke();
+      void loadLimits();
+    }
+  }, [open, loadLimits]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
+
+  const saveKey = () => {
+    if (!keyDraft.trim()) return;
+    setAdminKey(keyDraft);
+    setKeyDraft("");
+    setKeyState("ok");
+    setChecking(true);
+    setHasKey(true);
+    try {
+      if (adminHashRequested()) history.replaceState(null, "", window.location.pathname + window.location.search);
+    } catch { /* no history API: the hash stays */ }
+  };
+
+  const forget = () => {
+    clearAdminKey();
+    setHasKey(false);
+    setOpen(false);
+    setData(null);
+    setLimits(null);
+    setKeyState("ok");
+  };
+
+  const applyLimits = async (call: () => Promise<LimitsPayload>, name: string) => {
+    setBusyName(name);
+    try {
+      const r = await call();
+      setLimits(r);
+      setFieldErrors({});
+      setLimitsError(null);
+      pollerRef.current?.poke();                     // the spend bar follows the new ceiling now
+    } catch (e) {
+      if (failed(e)) return;
+      const errs = limitErrors(e);
+      if (errs) setFieldErrors(errs);
+      else setFieldErrors({ [name]: t("admin.limits.unavailable").replace("{error}", e instanceof Error ? e.message : String(e)) });
+    } finally {
+      setBusyName(null);
+    }
+  };
+  const onSave = (name: string, value: SettingValue) => applyLimits(() => putAdminLimits({ [name]: value }), name);
+  const onReset = (name: string) => applyLimits(() => resetAdminLimit(name), name);
+
+  // The confirmation reads the live figures when the monitor has them.
+  const context: LimitsContext | null = useMemo(() => {
+    if (!limits) return null;
+    if (!data) return limits.context;
+    return { ...limits.context, cost_today_usd: data.spend.cost_today_usd,
+             ceiling_refusing: data.pauses.ceiling_refusing, brake_on: data.pauses.brake_on };
+  }, [limits, data]);
+
+  // ── Key prompt ────────────────────────────────────────────────────────────
+  const promptView = prompt && (
+    <div role="dialog" aria-modal="true" aria-label={A("promptTitle")}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setPrompt(false)}>
+      <form onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); saveKey(); }}
+        className="w-full max-w-sm space-y-3 rounded-2xl border border-white/10 bg-[rgb(var(--surface))] p-4 shadow-2xl">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-white"><KeyRound size={14} />{A("promptTitle")}</h2>
+        <p className="text-[11px] leading-4 text-white/60">{A("promptBody")}</p>
+        <input type="password" autoComplete="off" value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)}
+          placeholder={A("promptPlaceholder")} aria-label={A("promptPlaceholder")}
+          className="w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs text-white" />
+        {checking && <p className="text-[11px] text-white/50">{A("loading")}</p>}
+        {keyState === "refused" && <p className="text-[11px] text-rose-300">{A("refused")}</p>}
+        {keyState === "absent" && <p className="text-[11px] text-amber-300">{A("notConfigured")}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={() => setPrompt(false)}
+            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 hover:bg-white/10">{A("promptCancel")}</button>
+          <button type="submit" disabled={!keyDraft.trim()}
+            className="rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-onsolid hover:bg-brand-500 disabled:opacity-40">{A("promptSave")}</button>
+        </div>
+      </form>
+    </div>
+  );
+
+  if (!hasKey || keyState === "absent") return promptView || null;
+
+  // ── Corner rectangle ──────────────────────────────────────────────────────
+  const spend = data?.spend;
+  const pauses = data?.pauses;
+  const tone = shareTone(spend?.share_used);
+  const brake = Boolean(pauses?.brake_on);
+  const corner = (
+    <div className="fixed bottom-4 right-4 z-40 max-w-[calc(100vw-2rem)]" data-testid="admin-corner">
+      {keyState === "refused" ? (
+        <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-[rgb(var(--surface))] px-3 py-2 text-xs shadow-xl">
+          <KeyRound size={13} className="text-rose-300" />
+          <span className="text-rose-300">{A("refused")}</span>
+          <button type="button" onClick={() => setPrompt(true)}
+            className="rounded-lg border border-white/15 px-2 py-0.5 text-[11px] text-white/80 hover:bg-white/10">{A("reenter")}</button>
+        </div>
+      ) : (
+        <button type="button" onClick={() => setOpen(true)} aria-label={A("open")} title={A("open")}
+          className={`block w-56 max-w-full rounded-xl border px-3 py-2 text-left shadow-xl transition hover:brightness-110 ${
+            brake ? "border-rose-500/60 bg-[rgb(var(--surface))] ring-1 ring-rose-500/40" : "border-white/15 bg-[rgb(var(--surface))]"}`}>
+          <div className="flex items-center gap-2 text-xs">
+            {brake ? <PauseCircle size={13} className="shrink-0 text-rose-300" /> : <Gauge size={13} className={`shrink-0 ${TONE_TEXT[tone]}`} />}
+            <span className="font-semibold tabular-nums text-white">
+              {spend ? spendLabel(spend.cost_today_usd, spend.daily_cost_budget_usd) : "…"}
+            </span>
+            {spend && spend.daily_cost_budget_usd <= 0 && <span className="text-[10px] text-white/45">{A("noCeiling")}</span>}
+          </div>
+          <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/10">
+            <div className={`h-full rounded-full ${brake ? "bg-rose-500" : TONE_BAR[tone]}`} style={{ width: `${barPercent(spend?.share_used)}%` }} />
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-white/55">
+            <span>{A("running").replace("{n}", String(data?.processes.count ?? 0))}</span>
+            {brake ? <span className="font-semibold text-rose-300">{A("paused")}</span>
+              : pauses?.ceiling_refusing ? <span className="font-semibold text-rose-300">{A("ceilingReached")}</span> : null}
+          </div>
+        </button>
+      )}
+    </div>
+  );
+
+  // ── Panel ─────────────────────────────────────────────────────────────────
+  const brakeSetting = limits?.settings.find((s) => s.name === "OPENAI_PAUSED") ?? null;
+  const proc = data?.processes;
+  const sys = data?.system;
+  const worker = proc?.worker;
+  const panel = open && (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setOpen(false)}>
+      <aside role="dialog" aria-modal="true" aria-label={A("title")} onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full max-w-xl flex-col border-l border-white/10 bg-[rgb(var(--surface))] shadow-2xl">
+        <header className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-3">
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-white">{A("title")}</h2>
+            <p className="text-[10px] text-white/45">
+              {data ? A("updatedAt").replace("{time}", formatClock(data.generated_at, lang)) : A("loading")}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={forget}
+              className="rounded-lg border border-white/10 px-2 py-1 text-[11px] text-white/60 hover:bg-white/10 hover:text-white">{A("forget")}</button>
+            <button type="button" onClick={() => setOpen(false)} aria-label={A("close")}
+              className="rounded-lg border border-white/10 p-1.5 text-white/60 hover:bg-white/10 hover:text-white"><X size={14} /></button>
+          </div>
+        </header>
+
+        <div className="flex-1 space-y-5 overflow-y-auto px-4 py-4">
+          {keyState === "refused" && (
+            <p className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">
+              {A("refused")}
+              <button type="button" onClick={() => setPrompt(true)} className="ml-auto rounded-lg border border-white/15 px-2 py-0.5 text-white/80 hover:bg-white/10">{A("reenter")}</button>
+            </p>
+          )}
+          {readError && <p className="text-[11px] text-rose-300">{A("readError").replace("{error}", readError)}</p>}
+
+          {/* The emergency brake first: visible as soon as the panel opens. */}
+          <Section title={t("admin.limits.brakeTitle")}>
+            {brakeSetting
+              ? <SettingRow setting={brakeSetting} context={context} busy={busyName === "OPENAI_PAUSED"}
+                  error={fieldErrors.OPENAI_PAUSED ?? null} onSave={onSave} onReset={onReset} emphasis />
+              : <p className="text-[11px] text-white/40">{limitsError ?? A("loading")}</p>}
+          </Section>
+
+          <Section title={A("spend.title")}>
+            {!spend ? <p className="text-[11px] text-white/40">{A("loading")}</p> : (
+              <>
+                <div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className={`text-lg font-semibold tabular-nums ${TONE_TEXT[tone]}`}>
+                      {spendLabel(spend.cost_today_usd, spend.daily_cost_budget_usd)}
+                    </span>
+                    <span className="text-[10px] text-white/50">
+                      {spend.daily_cost_budget_usd > 0 && spend.share_used != null
+                        ? A("spend.share").replace("{pct}", String(Math.round(spend.share_used * 100)))
+                        : A("noCeiling")}
+                      {spend.budget_source === "override" && ` · ${A("spend.sourceOverride")}`}
+                    </span>
+                  </div>
+                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-white/10">
+                    <div className={`h-full rounded-full ${TONE_BAR[tone]}`} style={{ width: `${barPercent(spend.share_used)}%` }} />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  <Figure label={A("spend.last15")} value={formatUsd(spend.cost_last_15m_usd)} />
+                  <Figure label={A("spend.lastHour")} value={formatUsd(spend.cost_last_hour_usd)} />
+                  <Figure label={A("spend.rate")} value={A("spend.perHour").replace("{usd}", formatUsd(spend.hourly_rate_usd))} />
+                  <Figure label={A("spend.reachedAt")}
+                    value={spend.ceiling_reached_at ? formatClock(spend.ceiling_reached_at, lang) : "-"}
+                    hint={spend.ceiling_reached_at ? undefined : A("spend.notBeforeReset")} />
+                  <Figure label={A("spend.resetsAt")} value={formatClock(spend.budget_resets_at, lang)} hint={spend.budget_timezone} />
+                  <Figure label={A("spend.calls5")} value={String(spend.calls_last_5m)} />
+                </div>
+                <div className="space-y-1 rounded-lg border border-white/10 px-2.5 py-2 text-[11px]">
+                  {!pauses?.openai_pause && !pauses?.refusal && <p className="text-white/50">{A("pauses.none")}</p>}
+                  {pauses?.brake_on && <p className="font-medium text-rose-300">{A("pauses.brakeOn")}</p>}
+                  {pauses?.openai_pause && (
+                    <p className="text-amber-300">
+                      {A("pauses.pause").replace("{reason}", pauseReasonText(pauses.openai_pause.reason, t))}
+                      {pauses.openai_pause.until && ` (${A("pauses.until").replace("{time}", formatClock(pauses.openai_pause.until, lang))})`}
+                    </p>
+                  )}
+                  {pauses?.refusal && !pauses.brake_on && (
+                    <p className="text-rose-300">{A("pauses.refusing").replace("{reason}", pauseReasonText(pauses.refusal, t))}</p>
+                  )}
+                </div>
+                <div>
+                  <h4 className="mb-1 text-[11px] font-medium text-white/70">{A("spend.byPurpose")}</h4>
+                  {spend.by_purpose.length === 0 ? <p className="text-[11px] text-white/40">{A("spend.none")}</p> : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-[11px]">
+                        <thead>
+                          <tr className="text-left text-white/45">
+                            <th className="py-0.5 pr-2 font-normal">{A("spend.purpose")}</th>
+                            <th className="py-0.5 pr-2 text-right font-normal">{A("spend.calls")}</th>
+                            <th className="py-0.5 pr-2 text-right font-normal">{A("spend.cost")}</th>
+                            <th className="py-0.5 text-right font-normal">{A("spend.lastCall")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {spend.by_purpose.map((r) => (
+                            <tr key={`${r.purpose}|${r.model}`} className="border-t border-white/5 text-white/75">
+                              <td className="max-w-[14rem] truncate py-0.5 pr-2" title={`${r.purpose} (${r.model})`}>{r.purpose}<span className="text-white/35"> · {r.model}</span></td>
+                              <td className="py-0.5 pr-2 text-right tabular-nums">{r.calls.toLocaleString()}</td>
+                              <td className="py-0.5 pr-2 text-right tabular-nums">{formatUsd(r.estimated_usd)}</td>
+                              <td className="py-0.5 text-right tabular-nums text-white/50">{formatClock(r.last_call, lang)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </Section>
+
+          <Section title={A("processes.title")}>
+            {!proc ? <p className="text-[11px] text-white/40">{A("loading")}</p> : (
+              <>
+                {proc.items.length === 0
+                  ? <p className="text-[11px] text-white/50">{A("processes.none")}</p>
+                  : <ul className="space-y-1.5">{proc.items.map((p, i) => <ProcessLine key={`${p.kind}-${p.scenario_id}-${i}`} p={p} />)}</ul>}
+                {worker && (
+                  <div className="rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] text-white/65">
+                    <p className="font-medium text-white">{A("processes.worker")}</p>
+                    <p>{A("processes.workerPhase").replace("{phase}", t(`admin.processes.phases.${worker.phase}`).startsWith("admin.") ? worker.phase : t(`admin.processes.phases.${worker.phase}`))}</p>
+                    {worker.cycle_started_at && (
+                      <p className="text-white/50">{A("processes.lastCycle")
+                        .replace("{start}", formatClock(worker.cycle_started_at, lang))
+                        .replace("{end}", formatClock(worker.cycle_ended_at, lang))}</p>
+                    )}
+                    {worker.last_cycle && (
+                      <p className="text-white/50">{A("processes.cycleSummary")
+                        .replace("{embedded}", String(worker.last_cycle.embedded))
+                        .replace("{pico}", String(worker.last_cycle.pico_done))
+                        .replace("{abstracts}", String(worker.last_cycle.abstracts_filled))
+                        .replace("{relaunched}", String(worker.last_cycle.relaunched))}</p>
+                    )}
+                    {!!worker.pico_in_flight && <p className="text-white/50">{A("processes.picoInFlight").replace("{n}", String(worker.pico_in_flight))}</p>}
+                    {!worker.pico_enabled && <p className="text-amber-300">{A("processes.picoDisabled")}</p>}
+                    {worker.pause && <p className="text-amber-300">{pauseReasonText(worker.pause, t)}</p>}
+                    {worker.last_cycle?.error && <p className="text-rose-300">{A("processes.workerError").replace("{error}", worker.last_cycle.error)}</p>}
+                  </div>
+                )}
+                {proc.budget_waiting.length > 0 && (
+                  <div className="text-[11px]">
+                    <p className="font-medium text-white/80">{A("processes.waiting")}</p>
+                    <ul className="mt-0.5 space-y-0.5 text-white/65">
+                      {proc.budget_waiting.map((w) => (
+                        <li key={w.scenario_id}>{w.scenario_name ?? w.scenario_id}
+                          <span className="text-white/45"> · {w.resumes_alone ? A("processes.waitingAuto") : A("processes.waitingManual")}</span></li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {proc.interrupted.length > 0 && (
+                  <div className="text-[11px]">
+                    <p className="font-medium text-white/80">{A("processes.interrupted")}</p>
+                    <ul className="mt-0.5 space-y-0.5 text-white/65">
+                      {proc.interrupted.map((w) => (
+                        <li key={`${w.scenario_id}-${w.what}`}>{w.scenario_name ?? w.scenario_id}
+                          <span className="text-white/45"> · {w.what === "pipeline" ? A("processes.interruptedPipeline") : A("processes.interruptedSearch")}</span></li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {sys && (
+                  <div className="rounded-lg border border-white/10 px-2.5 py-1.5 text-[11px] text-white/60">
+                    <p className="font-medium text-white">{A("processes.system")}</p>
+                    <p>{A("processes.memory").replace("{rss}", String(sys.rss_mb ?? "-")).replace("{peak}", String(sys.rss_peak_mb ?? "-"))}</p>
+                    <p>{A("processes.uptime").replace("{age}", formatAge(sys.uptime_s, lang))}
+                      {sys.threads != null && ` · ${A("processes.threads").replace("{n}", String(sys.threads))}`}
+                      {sys.commit && ` · ${A("processes.commit").replace("{commit}", sys.commit)}`}</p>
+                    {sys.db_pool && <p className="break-words text-white/40">{sys.db_pool}</p>}
+                  </div>
+                )}
+              </>
+            )}
+          </Section>
+
+          <Section title={t("admin.limits.title")}>
+            <LimitsSection data={limits} context={context} busyName={busyName} errors={fieldErrors}
+              generalError={limitsError} onSave={onSave} onReset={onReset} />
+          </Section>
+        </div>
+      </aside>
+    </div>
+  );
+
+  return (
+    <>
+      {corner}
+      {panel}
+      {promptView}
+    </>
+  );
+}

@@ -1,0 +1,383 @@
+"""The owner sees the OpenAI spend and the backend processes live, behind a key of her own.
+
+Asked for on 29 October 2026: "a live monitor of how much is spent on OpenAI, live, only for
+me: a more superior admin key with which I see it directly in the app". What these tests pin:
+the admin routes exist only where a long enough ADMIN_API_KEY is set (404 otherwise), refuse a
+wrong key and the write key (401), limit refused keys per address (429), and never let the key
+reach a log line; the monitor's shape and its arithmetic on known `llm_usage` rows; the running
+pipelines, searches and extractions it lists; the background worker's state record; and the
+deploy job writing the key like the other keys of the environment.
+"""
+from __future__ import annotations
+
+import inspect
+import logging
+import re
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("fastapi")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import llm_usage  # noqa: E402
+import main  # noqa: E402
+from api import admin as AD  # noqa: E402
+from api import core as C  # noqa: E402
+from api import extraction as EX  # noqa: E402
+from api import scenarios as SC  # noqa: E402
+from api import schema_boot as SB  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+KEY = secrets.token_hex(32)
+SID = "usr-admin-monitor"
+
+
+@pytest.fixture()
+def admin_key(monkeypatch):
+    """A 64-character admin key on this process, the refused-attempt counter empty."""
+    monkeypatch.setattr(C, "ADMIN_API_KEY", KEY)
+    monkeypatch.setenv("ADMIN_API_KEY", KEY)
+    C.admin_failures.clear()
+    AD.bust_monitor_cache()
+    yield KEY
+    C.admin_failures.clear()
+    AD.bust_monitor_cache()
+
+
+def _client() -> TestClient:
+    return TestClient(main.app)
+
+
+# ── The key ──────────────────────────────────────────────────────────────────
+
+def test_the_admin_routes_do_not_exist_without_a_long_enough_key(monkeypatch):
+    client = _client()
+    C.admin_failures.clear()
+    for key, state in (("", "unset"), ("x" * 31, "too_short")):
+        monkeypatch.setattr(C, "ADMIN_API_KEY", key)
+        assert C.admin_key_state() == state
+        for method, path in (("get", "/admin/monitor"), ("get", "/admin/limits"),
+                             ("put", "/admin/limits"), ("delete", "/admin/limits/OPENAI_PAUSED")):
+            kwargs = {"json": {"OPENAI_PAUSED": True}} if method == "put" else {}
+            r = getattr(client, method)(path, headers={"X-Admin-Key": key or "anything"}, **kwargs)
+            assert r.status_code == 404, (key, path, r.status_code)
+    # A key equal to the write key would let the write key in: the feature is off instead.
+    long_write = "w" * 40
+    monkeypatch.setattr(C, "WRITE_API_KEY", long_write)
+    monkeypatch.setattr(C, "ADMIN_API_KEY", long_write)
+    assert C.admin_key_state() == "same_as_write_key"
+    assert client.get("/admin/monitor", headers={"X-Admin-Key": long_write}).status_code == 404
+
+
+def test_the_startup_warning_says_why_without_the_value(monkeypatch, caplog):
+    short = "s3cr3t-but-too-short-0123456789"
+    monkeypatch.setattr(C, "ADMIN_API_KEY", short)
+    monkeypatch.setenv("ADMIN_API_KEY", short)
+    with caplog.at_level(logging.WARNING, logger="literev-api"):
+        assert C.warn_admin_key_state() == "too_short"
+    assert "shorter than 32 characters" in caplog.text and "404" in caplog.text
+    assert short not in caplog.text
+    caplog.clear()
+    monkeypatch.setattr(C, "ADMIN_API_KEY", KEY)
+    with caplog.at_level(logging.WARNING, logger="literev-api"):
+        assert C.warn_admin_key_state() == "configured"
+    assert caplog.text == ""
+
+
+def test_a_wrong_key_and_the_write_key_are_refused_and_the_admin_key_opens(admin_key):
+    client = _client()
+    assert client.get("/admin/monitor").status_code == 401
+    assert client.get("/admin/monitor", headers={"X-Admin-Key": "nope"}).status_code == 401
+    assert client.get("/admin/monitor", headers={"X-Admin-Key": KEY[:-1] + ("0" if KEY[-1] != "0" else "1")}).status_code == 401
+    # The write key opens nothing here, in either header.
+    assert client.get("/admin/monitor", headers={"X-Admin-Key": C.WRITE_API_KEY}).status_code == 401
+    assert client.get("/admin/monitor", headers={"X-API-Key": C.WRITE_API_KEY}).status_code == 401
+    assert client.get("/admin/limits", headers={"X-API-Key": C.WRITE_API_KEY}).status_code == 401
+    # A non-ASCII header is a 401, not a 500 (compared in bytes).
+    assert client.get("/admin/monitor", headers={"X-Admin-Key": "clé-étrange".encode("utf-8")}).status_code == 401
+    C.admin_failures.clear()
+    r = client.get("/admin/monitor", headers={"X-Admin-Key": KEY})
+    assert r.status_code == 200, r.text
+    # And the admin key does not open the write routes.
+    assert C.key_is_valid(KEY) is False
+
+
+def test_refused_keys_are_limited_per_address_then_429_even_for_the_right_key(admin_key):
+    client = _client()
+    attacker = {"X-Forwarded-For": "203.0.113.7"}
+    for i in range(C.ADMIN_FAILURE_LIMIT):
+        r = client.get("/admin/monitor", headers={**attacker, "X-Admin-Key": f"guess-{i}"})
+        assert r.status_code == 401, i
+    r = client.get("/admin/monitor", headers={**attacker, "X-Admin-Key": "guess-again"})
+    assert r.status_code == 429 and r.headers.get("Retry-After") == str(C.ADMIN_FAILURE_WINDOW_S)
+    # Blocked whatever it sends: the status must not tell a right guess.
+    assert client.get("/admin/monitor", headers={**attacker, "X-Admin-Key": KEY}).status_code == 429
+    # Another address is not held by it.
+    assert client.get("/admin/monitor", headers={"X-Forwarded-For": "198.51.100.9", "X-Admin-Key": KEY}).status_code == 200
+    # The window passes: the address is free again.
+    with C.admin_failures._lock:
+        C.admin_failures._seen["203.0.113.7"] = [t - C.ADMIN_FAILURE_WINDOW_S - 1
+                                                   for t in C.admin_failures._seen["203.0.113.7"]]
+    assert client.get("/admin/monitor", headers={**attacker, "X-Admin-Key": KEY}).status_code == 200
+
+
+def test_the_admin_key_never_reaches_a_log_line(admin_key, caplog):
+    wrong = "0123456789abcdef0123456789abcdef-almost"
+    with caplog.at_level(logging.INFO):
+        C.logger.warning(f"request headers {{'x-admin-key': '{KEY}', 'host': 'x'}}")
+        C.logger.warning(f"X-Admin-Key: {wrong}")
+        C.logger.warning(f"[(b'x-admin-key', b'{wrong}'), (b'accept', b'*/*')]")
+        C.logger.warning(f"url ?x-admin-key={wrong}&y=1 and the bare value {KEY}")
+        _client().get("/admin/monitor", headers={"X-Admin-Key": wrong})
+    assert KEY not in caplog.text and wrong not in caplog.text
+    assert "x-admin-key': '<redacted>'" in caplog.text or "<ADMIN_API_KEY>" in caplog.text
+    assert "X-Admin-Key: <redacted>" in caplog.text
+    # The key is masked wherever a text carries it, raw or URL-encoded.
+    for text in (KEY, f"key={KEY}", f'{{"x-admin-key": "{KEY}"}}'):
+        assert KEY not in C.redact_keys(text)
+    assert "ADMIN_API_KEY" in C._OTHER_KEY_SETTINGS
+    # The write key's header, too.
+    assert "test-value-of-a-key" not in C.redact_keys("X-API-Key: test-value-of-a-key")
+
+
+# ── The monitor ──────────────────────────────────────────────────────────────
+
+def test_the_monitor_payload_has_its_four_parts(admin_key):
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()
+    assert set(body) >= {"generated_at", "spend", "pauses", "processes", "system"}
+    assert set(body["spend"]) >= {
+        "cost_today_usd", "daily_cost_budget_usd", "share_used", "budget_resets_at", "budget_timezone",
+        "cost_last_15m_usd", "cost_last_hour_usd", "hourly_rate_usd", "ceiling_reached_at",
+        "calls_last_5m", "by_purpose", "budget_source"}
+    assert set(body["pauses"]) >= {"openai_pause", "ceiling_refusing", "brake_on", "calls_allowed", "refusal"}
+    assert set(body["processes"]) >= {"count", "items", "worker", "budget_waiting", "interrupted"}
+    assert set(body["system"]) >= {"rss_mb", "uptime_s", "threads", "db_pool", "commit"}
+    assert body["spend"]["budget_timezone"] == llm_usage.budget_timezone_name()
+    assert set(body["processes"]["worker"]) >= {"phase", "cycle_started_at", "cycle_ended_at", "last_cycle",
+                                                 "pause", "pico_enabled"}
+
+
+def test_the_ceiling_projection_is_null_unless_reached_before_the_reset():
+    now = datetime(2026, 10, 29, 10, 0, tzinfo=timezone.utc)
+    reset = datetime(2026, 10, 29, 23, 0, tzinfo=timezone.utc)
+    assert AD.project_ceiling(4.0, 10.0, 2.0, now, reset) == now + timedelta(hours=3)
+    assert AD.project_ceiling(4.0, 10.0, 0.1, now, reset) is None, "60 hours away: after the reset"
+    assert AD.project_ceiling(4.0, 0.0, 2.0, now, reset) is None, "no ceiling"
+    assert AD.project_ceiling(4.0, 10.0, 0.0, now, reset) is None, "nothing spent this hour"
+    assert AD.project_ceiling(12.0, 10.0, 2.0, now, reset) is None, "already reached"
+
+
+@pytest.fixture()
+def usage_rows(db_conn, monkeypatch):
+    """`llm_usage` emptied, the cost caches forgotten, a ceiling of five dollars."""
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "5")
+    monkeypatch.delenv("OPENAI_PAUSED", raising=False)
+    llm_usage.configure(main.engine)
+    with db_conn.cursor() as cur:
+        for sql in llm_usage.DDL:
+            cur.execute(sql)
+        cur.execute("DELETE FROM llm_usage")
+
+    def _reset():
+        with llm_usage._cost_lock:
+            llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
+    _reset()
+    yield db_conn
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM llm_usage")
+    _reset()
+
+
+def _insert(conn, purpose, model, prompt, completion, ts_sql, *params):
+    with conn.cursor() as cur:
+        cur.execute(f"INSERT INTO llm_usage (ts, purpose, model, prompt_tokens, completion_tokens, total_tokens) "
+                    f"VALUES ({ts_sql}, %s, %s, %s, %s, %s)", (*params, purpose, model, prompt, completion,
+                                                               prompt + completion))
+
+
+def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
+    conn = usage_rows
+    day_start = llm_usage.budget_day_start()
+    # A: three minutes ago, a million input tokens of gpt-5.6-luna: $0.20 (last 5, 15, 60 min).
+    _insert(conn, "brief:chat", "gpt-5.6-luna", 1_000_000, 0, "now() - interval '3 minutes'")
+    # B: half an hour ago, a million output tokens: $1.20 (last hour, not the last 15 minutes).
+    _insert(conn, "pico:chat", "gpt-5.6-luna", 0, 1_000_000, "now() - interval '30 minutes'")
+    # D: before today's Geneva midnight: neither today nor the last hour.
+    _insert(conn, "old:chat", "gpt-4.1", 1_000_000, 1_000_000, "%s", day_start - timedelta(hours=1))
+    # C: earlier today, more than an hour ago, when the day is old enough to have one.
+    older_today = (datetime.now(timezone.utc) - day_start.astimezone(timezone.utc)) > timedelta(minutes=70)
+    if older_today:
+        _insert(conn, "embed:embeddings", "text-embedding-3-small", 10_000_000, 0, "%s",
+                day_start + timedelta(minutes=1))                    # $0.20
+    today = 0.20 + 1.20 + (0.20 if older_today else 0.0)
+
+    before = time.time()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
+    assert body["cost_last_15m_usd"] == pytest.approx(0.20)
+    assert body["cost_last_hour_usd"] == pytest.approx(1.40)
+    assert body["hourly_rate_usd"] == pytest.approx(1.40)
+    assert body["calls_last_5m"] == 1
+    assert body["cost_today_usd"] == pytest.approx(today)
+    assert body["daily_cost_budget_usd"] == 5.0
+    assert body["share_used"] == pytest.approx(today / 5.0, abs=1e-3)
+    # At $1.40 an hour, the ceiling of $5 is reached (5 - today) / 1.40 hours from now, if that
+    # comes before the reset.
+    expected = datetime.fromtimestamp(before, tz=timezone.utc) + timedelta(hours=(5.0 - today) / 1.40)
+    if expected < llm_usage.budget_resets_at():
+        got = datetime.fromisoformat(body["ceiling_reached_at"])
+        assert abs((got - expected).total_seconds()) < 30
+    else:
+        assert body["ceiling_reached_at"] is None
+    purposes = [r["purpose"] for r in body["by_purpose"]]
+    assert purposes[0] == "pico:chat", "dearest first"
+    assert "old:chat" not in purposes, "yesterday is not today"
+    row = next(r for r in body["by_purpose"] if r["purpose"] == "brief:chat")
+    assert row == {"purpose": "brief:chat", "model": "gpt-5.6-luna", "calls": 1, "estimated_usd": pytest.approx(0.20),
+                   "last_call": row["last_call"]}
+    assert row["last_call"]
+
+
+def test_the_by_purpose_list_keeps_the_dozen_dearest(admin_key, usage_rows):
+    for i in range(15):
+        _insert(usage_rows, f"p{i:02d}:chat", "gpt-5.6-luna", 0, (i + 1) * 10_000, "now() - interval '1 minute'")
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
+    assert len(body["by_purpose"]) == AD.BY_PURPOSE_TOP == 12
+    assert body["by_purpose"][0]["purpose"] == "p14:chat"
+    assert body["calls_last_5m"] == 15
+
+
+def test_the_payload_is_cached_a_few_seconds(admin_key, monkeypatch):
+    built = []
+    monkeypatch.setattr(AD, "_spend", lambda: built.append(1) or {"cost_today_usd": 0})
+    AD.bust_monitor_cache()
+    client = _client()
+    for _ in range(3):
+        assert client.get("/admin/monitor", headers={"X-Admin-Key": KEY}).status_code == 200
+    assert len(built) == 1, "polled every 5 s by the panel: one build per few seconds"
+    AD.bust_monitor_cache()
+    client.get("/admin/monitor", headers={"X-Admin-Key": KEY})
+    assert len(built) == 2
+
+
+# ── The processes ────────────────────────────────────────────────────────────
+
+@pytest.fixture()
+def a_scenario(db_conn):
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
+        if cur.fetchone()[0]:
+            main._ensure_user_scenarios_table()
+        SC._ensure_pipeline_done_at()
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_lang) "
+                    "VALUES (%s, 'Avian flu, monitored', 'avian influenza', 'boolean', '{}', 'en')", (SID,))
+    yield SID
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+
+
+def test_a_running_pipeline_search_and_extraction_appear_in_processes(admin_key, a_scenario, monkeypatch):
+    now = time.time()
+    monkeypatch.setitem(SC._user_scenario_pipeline_jobs, SID, {
+        "overall_status": "running", "current_step": "pico", "started_at": now - 600, "heartbeat": now - 5,
+        "steps": {"ingest": {"status": "done"}, "embed": {"status": "done"}, "pico": {"status": "running"},
+                  "metadata": {"status": "pending"}}})
+    monkeypatch.setitem(SC._user_scenario_populate_jobs, SID, {
+        "status": "running", "phase": "federation", "started_at": now - 120, "heartbeat": now - 2,
+        "ingested": 42, "total_found": 300})
+    with EX._jobs_lock:
+        EX._jobs[SID] = {"running": True, "started_at": now - 60, "total": 10, "done": 3, "failed": 1,
+                         "paused": None}
+    # A dead entry (no sign of life for hours) is not a running process.
+    monkeypatch.setitem(SC._user_scenario_pipeline_jobs, "usr-admin-dead", {
+        "overall_status": "running", "current_step": "pico", "started_at": now - 86400, "heartbeat": now - 86400})
+    try:
+        AD.bust_monitor_cache()
+        body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]
+    finally:
+        with EX._jobs_lock:
+            EX._jobs.pop(SID, None)
+    mine = {p["kind"]: p for p in body["items"] if p["scenario_id"] == SID}
+    assert set(mine) >= {"pipeline", "search", "extraction"}
+    assert not any(p["scenario_id"] == "usr-admin-dead" for p in body["items"])
+    pipe = mine["pipeline"]
+    assert pipe["scenario_name"] == "Avian flu, monitored"
+    assert pipe["step"] == "pico" and pipe["progress"] == {"done": 2, "total": 4}
+    assert 590 <= pipe["age_s"] <= 700 and pipe["started_at"] and pipe["heartbeat"]
+    assert mine["search"]["step"] == "federation" and mine["search"]["detail"]["ingested"] == 42
+    ext = mine["extraction"]
+    assert ext["progress"] == {"done": 3, "total": 10} and ext["detail"]["failed"] == 1
+    assert body["count"] >= 3
+
+
+def test_the_waiting_and_interrupted_scenarios_are_listed(admin_key, a_scenario, db_conn):
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', pipeline_budget_paused_at = NOW() "
+                    "WHERE id = %s", (SID,))
+    AD.bust_monitor_cache()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]
+    waiting = [w for w in body["budget_waiting"] if w["scenario_id"] == SID]
+    assert waiting and waiting[0]["resumes_alone"] is True, "a new scenario at the refusal resumes alone"
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_budget_paused_at = NULL, pipeline_status = 'failed', "
+                    "pipeline_step = %s WHERE id = %s", (SB.INTERRUPTED_STEP, SID))
+    AD.bust_monitor_cache()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]
+    assert [w["what"] for w in body["interrupted"] if w["scenario_id"] == SID] == ["pipeline"]
+    assert not any(w["scenario_id"] == SID for w in body["budget_waiting"])
+
+
+# ── The background worker's state record ─────────────────────────────────────
+
+def test_the_background_worker_keeps_a_state_record_the_monitor_reads(admin_key, monkeypatch):
+    saved = SB.background_worker_state()
+    try:
+        SB._worker_note(running=True, phase="embedding", cycle_started_at=time.time() - 3)
+        SB._worker_note(phase="sleeping", cycle_ended_at=time.time(), pause=None,
+                        last_cycle={"relaunched": 0, "abstracts_filled": 2, "embedded": 100, "embed_failed": 0,
+                                    "pico_done": 7, "pico": "ran", "error": None})
+        state = SB.background_worker_state()
+        assert state["phase"] == "sleeping" and state["last_cycle"]["pico_done"] == 7
+        assert state["cycles"] == int(saved.get("cycles") or 0) + 1, "an ended cycle counts one"
+        AD.bust_monitor_cache()
+        worker = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]["worker"]
+        assert worker["phase"] == "sleeping" and worker["last_cycle"]["embedded"] == 100
+        assert worker["cycle_started_at"] and worker["cycle_ended_at"]
+        assert worker["pico_enabled"] is True
+    finally:
+        with SB._WORKER_STATE_LOCK:
+            SB._WORKER_STATE.clear()
+            SB._WORKER_STATE.update(saved)
+    # The worker itself writes it: each phase, then the cycle's summary and its pause.
+    src = inspect.getsource(SB.startup_event)
+    for phase in ("relaunch", "abstract_backfill", "embedding", "pico", "sleeping", "no_openai_key"):
+        assert f'phase="{phase}"' in src, phase
+    assert "last_cycle=_did" in src and "pause=_openai_pause_reason()" in src
+    assert '_runtime_settings.value("PICO_AUTOEXTRACT_ENABLED")' in src, "the switch is read at each cycle"
+    assert 'os.getenv("PICO_AUTOEXTRACT_ENABLED"' not in src
+
+
+# ── The deploy ───────────────────────────────────────────────────────────────
+
+def test_the_deploy_writes_the_admin_key_like_the_other_keys_of_the_environment():
+    text = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+    step = text[text.index("- name: Install the API keys kept in this environment"):
+                text.index("- name: Deploy via SSH")]
+    # Read from the environment's secrets, never from a variable (readable in clear).
+    assert re.search(r"A1_ADMIN_API_KEY: \$\{\{ secrets\.ADMIN_API_KEY \}\}", step)
+    assert "vars.ADMIN_API_KEY" not in step and "vars.ADMIN_KEY" not in step
+    # The same `pick`, which prints the NAME that held it, never a value.
+    assert re.search(r"^\s*pick ADMIN_API_KEY A1_ADMIN_API_KEY A2_ADMIN_KEY\s*$", step, re.M)
+    pick = step[step.index("pick() {"):step.index("pick SEMANTIC_SCHOLAR_API_KEY")]
+    assert 'echo "$target: read from ${n#*_}"' in pick
+    # Sent and written by the same two loops as the source keys.
+    loops = re.findall(r"for name in ([A-Z_ ]+); do", step)
+    assert loops[:2] == ["SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY"] * 2, loops
+    # What the step echoes names keys, never their values.
+    for said in re.findall(r'echo "([^"]*)"', step):
+        assert "${!" not in said and "$ADMIN_API_KEY" not in said and "A1_ADMIN" not in said, said

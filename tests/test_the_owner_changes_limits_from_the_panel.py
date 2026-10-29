@@ -1,0 +1,486 @@
+"""The owner changes a fixed list of limits from the admin panel, at run time.
+
+Asked for on 29 October 2026: "it would be good if I could even change some limits (daily
+limit, etc.) directly in the dashboard". What these tests pin: the allowlist and nothing else
+(an unknown name, an article cap, answers 422); every setting read through the one layer, an
+override beating the server's environment beating the code default, a reset going back to the
+environment; strict validation, all or none; the admin key only (the write key is refused);
+a ceiling raised above today's spend lifting its refusal at once and relaunching only the new
+scenarios' pipelines it stopped; the emergency brake refusing chat and embeddings until it is
+released; a database failure falling back to the environment without raising; the change log;
+and the monitor following a new ceiling at once.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import secrets
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("fastapi")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import llm_usage  # noqa: E402
+import main  # noqa: E402
+import runtime_settings as RS  # noqa: E402
+from api import admin as AD  # noqa: E402
+from api import core as C  # noqa: E402
+from api import extraction as EX  # noqa: E402
+from api import pipeline as P  # noqa: E402
+from api import scenarios as SC  # noqa: E402
+from api import schema_boot as SB  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+KEY = secrets.token_hex(32)
+NEW, OLD = "usr-limits-new", "usr-limits-old"
+ENV_NAMES = tuple(RS.SETTINGS)
+
+
+@pytest.fixture()
+def admin(monkeypatch, db_conn):
+    """The admin key set, no override and no change logged, no environment value for any of the
+    eight settings, no OpenAI pause, nothing spent in process."""
+    monkeypatch.setattr(C, "ADMIN_API_KEY", KEY)
+    monkeypatch.setenv("ADMIN_API_KEY", KEY)
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "0")         # the suite's default: no ceiling
+    # A ceiling raised relaunches the pipelines it stopped: never a real pipeline thread here.
+    monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: "started")
+    RS.configure(main.engine)
+    llm_usage.configure(main.engine)
+    with db_conn.cursor() as cur:
+        for sql in RS.DDL + llm_usage.DDL:
+            cur.execute(sql)
+        cur.execute("DELETE FROM runtime_setting")
+        cur.execute("DELETE FROM runtime_setting_change")
+
+    def _reset():
+        C.admin_failures.clear()
+        RS.reset_cache()
+        AD.bust_monitor_cache()
+        with llm_usage._cost_lock:
+            llm_usage._cost_cache.update(day=None, usd=0.0, checked_at=0.0, unrecorded=0.0)
+            llm_usage._ceiling_refusals.update(day=None)
+    _reset()
+    yield db_conn
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM runtime_setting")
+        cur.execute("DELETE FROM runtime_setting_change")
+    _reset()
+
+
+def _client() -> TestClient:
+    return TestClient(main.app)
+
+
+def _put(changes, key=KEY, header="X-Admin-Key"):
+    return _client().put("/admin/limits", json=changes, headers={header: key})
+
+
+def _delete(name, key=KEY, header="X-Admin-Key"):
+    return _client().delete(f"/admin/limits/{name}", headers={header: key})
+
+
+def _rows(conn, sql, *args):
+    with conn.cursor() as cur:
+        cur.execute(sql, args)
+        return cur.fetchall()
+
+
+# ── The allowlist ────────────────────────────────────────────────────────────
+
+def test_the_allowlist_is_fixed_and_holds_no_article_cap():
+    assert set(RS.SETTINGS) == {
+        "LLM_DAILY_COST_BUDGET_USD", "OPENAI_PAUSED", "PICO_AUTOEXTRACT_ENABLED", "AUTO_PIPELINE_AFTER_SEARCH",
+        "EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS", "LLM_REASONING_EFFORT", "RELAUNCH_NEW_SCENARIO_HOURS"}
+    for cap in ("EPI_PARAM_MAX_ARTICLES", "CONCEPT_MAX_ARTICLES", "CONCEPT_GRAPH_MAX_ARTICLES",
+                "EXTRACTION_MAX_ARTICLES", "FINDINGS_MAX_ARTICLES"):
+        assert cap not in RS.SETTINGS, cap
+    # The efforts are llm_usage's, plus `default` (send none).
+    assert RS.REASONING_CHOICES == llm_usage._REASONING_EFFORTS + ("default",)
+    bounds = {n: (s.minimum, s.maximum) for n, s in RS.SETTINGS.items() if s.kind in ("usd", "int")}
+    assert bounds == {"LLM_DAILY_COST_BUDGET_USD": (0, 500), "EXTRACTION_WORKERS": (1, 16),
+                      "EXTRACTION_MAX_CHARS": (4000, 1000000), "RELAUNCH_NEW_SCENARIO_HOURS": (0, 720)}
+
+
+def test_the_layer_imports_nothing_of_the_application():
+    """llm_usage is a top-level module that imports the layer: the layer must not import back."""
+    src = (ROOT / "runtime_settings.py").read_text(encoding="utf-8")
+    top = [line for line in src.splitlines() if line.startswith(("import ", "from "))]
+    assert not [line for line in top if "api" in line or "main" in line or "llm_usage" in line], top
+    out = subprocess.run([sys.executable, "-c", "import runtime_settings, llm_usage; "
+                          "print(llm_usage.reasoning_effort(), llm_usage.daily_cost_budget_usd())"],
+                         cwd=ROOT, capture_output=True, text=True, timeout=60,
+                         env={"PATH": "/usr/bin:/bin", "LLM_DAILY_COST_BUDGET_USD": "7"})
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ["none", "7.0"]
+
+
+# ── Override, then environment, then default ─────────────────────────────────
+
+READERS = {
+    "LLM_DAILY_COST_BUDGET_USD": lambda: llm_usage.daily_cost_budget_usd(),
+    "OPENAI_PAUSED": lambda: llm_usage.openai_paused(),
+    "PICO_AUTOEXTRACT_ENABLED": lambda: RS.value("PICO_AUTOEXTRACT_ENABLED"),
+    "AUTO_PIPELINE_AFTER_SEARCH": lambda: P._auto_pipeline_after_search(),
+    "EXTRACTION_WORKERS": lambda: EX.extraction_workers(),
+    "EXTRACTION_MAX_CHARS": lambda: EX.extraction_max_chars(),
+    "LLM_REASONING_EFFORT": lambda: RS.value("LLM_REASONING_EFFORT"),
+    "RELAUNCH_NEW_SCENARIO_HOURS": lambda: SB.relaunch_new_scenario_hours(),
+}
+#: (code default, environment value as written in the file, its reading, the override)
+CASES = {
+    "LLM_DAILY_COST_BUDGET_USD": (10.0, "3.5", 3.5, 42.25),
+    "OPENAI_PAUSED": (False, "1", True, False),
+    "PICO_AUTOEXTRACT_ENABLED": (True, "0", False, True),
+    "AUTO_PIPELINE_AFTER_SEARCH": (True, "off", False, True),
+    "EXTRACTION_WORKERS": (4, "6", 6, 12),
+    "EXTRACTION_MAX_CHARS": (300000, "150000", 150000, 500000),
+    "LLM_REASONING_EFFORT": ("none", "low", "low", "high"),
+    "RELAUNCH_NEW_SCENARIO_HOURS": (48, "100", 100, 12),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_each_setting_reads_override_then_env_then_default(admin, monkeypatch, name):
+    default, raw_env, env_value, override = CASES[name]
+    read = READERS[name]
+    monkeypatch.delenv(name, raising=False)
+    # The extraction's two limits are module constants read from the environment at start.
+    constant = {"EXTRACTION_WORKERS": "_EXTRACTION_WORKERS", "EXTRACTION_MAX_CHARS": "EXTRACTION_MAX_CHARS"}.get(name)
+    if constant:
+        monkeypatch.setattr(EX, constant, default)
+    assert read() == default
+    assert RS.source(name) == "default"
+    monkeypatch.setenv(name, raw_env)
+    if constant:
+        monkeypatch.setattr(EX, constant, env_value)
+    assert read() == env_value
+    assert RS.source(name) == "env"
+    r = _put({name: override})
+    assert r.status_code == 200, r.text
+    assert read() == override, "the override wins over the server's file"
+    row = next(s for s in r.json()["settings"] if s["name"] == name)
+    assert (row["value"], row["source"]) == (override, "override")
+    assert row["fallback"] == {"value": env_value, "source": "env"}
+    r = _delete(name)
+    assert r.status_code == 200 and r.json()["changed"][0]["action"] == "reset"
+    assert read() == env_value, "a reset goes back to the server's value"
+    assert RS.source(name) == "env"
+    assert _delete(name).json()["changed"] == [], "nothing left to reset"
+
+
+def test_the_reasoning_effort_override_reaches_the_request(admin):
+    assert llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna", "temperature": 0})["reasoning_effort"] == "none"
+    _put({"LLM_REASONING_EFFORT": "medium"})
+    shaped = llm_usage.shape_chat_kwargs({"model": "gpt-5.6-luna", "temperature": 0})
+    assert shaped["reasoning_effort"] == "medium" and "temperature" not in shaped
+    _put({"LLM_REASONING_EFFORT": "default"})
+    assert llm_usage.reasoning_effort() == "", "default sends none"
+
+
+def test_the_extraction_text_limit_applies_to_the_next_article_read(admin, monkeypatch):
+    class _Conn:
+        def execute(self, *a, **k):
+            return types.SimpleNamespace(all=lambda: [("x" * 9000,)])
+    monkeypatch.setattr(EX, "EXTRACTION_MAX_CHARS", 300000)
+    assert EX._article_text_info(_Conn(), {"id": 1, "title": "T"})["truncated"] is False
+    _put({"EXTRACTION_MAX_CHARS": 5000})
+    info = EX._article_text_info(_Conn(), {"id": 1, "title": "T"})
+    assert info["max_chars"] == 5000 and info["truncated"] is True and info["chars_read"] == 5000
+
+
+# ── Strict validation, all or none ───────────────────────────────────────────
+
+@pytest.mark.parametrize("changes", [
+    {"LLM_DAILY_COST_BUDGET_USD": 501},
+    {"LLM_DAILY_COST_BUDGET_USD": -1},
+    {"LLM_DAILY_COST_BUDGET_USD": True},                 # a boolean posing as a number
+    {"LLM_DAILY_COST_BUDGET_USD": "12"},                 # a string is not a number
+    {"LLM_DAILY_COST_BUDGET_USD": None},
+    {"EXTRACTION_WORKERS": 4.5},
+    {"EXTRACTION_WORKERS": 0},
+    {"EXTRACTION_WORKERS": 17},
+    {"EXTRACTION_MAX_CHARS": 3999},
+    {"RELAUNCH_NEW_SCENARIO_HOURS": 721},
+    {"OPENAI_PAUSED": 1},                                # a number is not a switch
+    {"PICO_AUTOEXTRACT_ENABLED": "on"},
+    {"LLM_REASONING_EFFORT": "turbo"},
+    {"EPI_PARAM_MAX_ARTICLES": 20},                      # an article cap is not a setting here
+    {"OPENAI_API_KEY": "sk-x"},
+    {"LLM_DAILY_COST_BUDGET_USD": 20, "EXTRACTION_WORKERS": 99},   # one bad value: none written
+    {"LLM_DAILY_COST_BUDGET_USD": 20, "NOT_A_SETTING": 1},
+    {},
+])
+def test_a_bad_change_is_refused_and_nothing_is_written(admin, changes):
+    r = _put(changes)
+    assert r.status_code == 422, (changes, r.status_code, r.text)
+    assert _rows(admin, "SELECT name FROM runtime_setting") == []
+    assert _rows(admin, "SELECT name FROM runtime_setting_change") == []
+    errors = r.json()["detail"]["errors"]
+    assert errors, r.json()
+    # The offending name is named; a valid one beside it is not blamed.
+    bad = [n for n in changes if n not in RS.SETTINGS or n == "EXTRACTION_WORKERS" or len(changes) == 1]
+    assert set(bad) <= set(errors) or errors.keys() == {"*"}, errors
+
+
+@pytest.mark.parametrize("body", ['{"LLM_DAILY_COST_BUDGET_USD": NaN}', '{"LLM_DAILY_COST_BUDGET_USD": Infinity}',
+                                  '[["LLM_DAILY_COST_BUDGET_USD", 12]]', '"12"'])
+def test_a_value_that_is_not_a_finite_number_or_not_an_object_is_refused(admin, body):
+    r = _client().put("/admin/limits", content=body,
+                      headers={"X-Admin-Key": KEY, "Content-Type": "application/json"})
+    assert r.status_code == 422, (body, r.status_code, r.text)
+    assert _rows(admin, "SELECT name FROM runtime_setting") == []
+
+
+def test_a_dollar_amount_is_kept_to_the_cent(admin):
+    assert _put({"LLM_DAILY_COST_BUDGET_USD": 12.3456}).status_code == 200
+    assert llm_usage.daily_cost_budget_usd() == 12.35
+    assert _put({"EXTRACTION_WORKERS": 8.0}).status_code == 200, "a whole number written as 8.0"
+    assert EX.extraction_workers() == 8
+
+
+def test_the_write_key_cannot_change_a_limit(admin):
+    for header, key in (("X-API-Key", C.WRITE_API_KEY), ("X-Admin-Key", C.WRITE_API_KEY), ("X-Admin-Key", "nope")):
+        assert _put({"LLM_DAILY_COST_BUDGET_USD": 50}, key=key, header=header).status_code == 401
+        assert _delete("LLM_DAILY_COST_BUDGET_USD", key=key, header=header).status_code == 401
+        C.admin_failures.clear()
+    assert _client().put("/admin/limits", json={"OPENAI_PAUSED": True}).status_code == 401
+    assert _rows(admin, "SELECT name FROM runtime_setting") == []
+    assert llm_usage.openai_paused() is False
+
+
+def test_an_unknown_name_answers_422_on_delete_too(admin):
+    r = _delete("EPI_PARAM_MAX_ARTICLES")
+    assert r.status_code == 422 and "EPI_PARAM_MAX_ARTICLES" in r.json()["detail"]["errors"]
+
+
+# ── The log ──────────────────────────────────────────────────────────────────
+
+def test_each_change_is_logged_in_its_table_and_in_one_line_never_with_the_key(admin, caplog):
+    with caplog.at_level(logging.WARNING, logger="literev-api"):
+        r = _put({"LLM_DAILY_COST_BUDGET_USD": 12.5, "EXTRACTION_WORKERS": 6})
+        assert r.status_code == 200, r.text
+        assert _delete("EXTRACTION_WORKERS").status_code == 200
+    rows = _rows(admin, "SELECT name, action, old_value_json, new_value_json FROM runtime_setting_change ORDER BY id")
+    assert rows == [("LLM_DAILY_COST_BUDGET_USD", "set", 0.0, 12.5), ("EXTRACTION_WORKERS", "set", 4, 6),
+                    ("EXTRACTION_WORKERS", "reset", 6, 4)]
+    cols = {r[0] for r in _rows(admin, "SELECT column_name FROM information_schema.columns "
+                                       "WHERE table_name = 'runtime_setting_change'")}
+    assert cols == {"id", "name", "action", "old_value_json", "new_value_json", "changed_at"}, "no key, no address"
+    lines = [rec.getMessage() for rec in caplog.records if rec.getMessage().startswith("admin: ")]
+    assert "admin: LLM_DAILY_COST_BUDGET_USD set from the admin panel: 0.0 -> 12.5" in lines
+    assert "admin: EXTRACTION_WORKERS set from the admin panel: 4 -> 6" in lines
+    assert "admin: EXTRACTION_WORKERS reset to the server value from the admin panel: 6 -> 4" in lines
+    assert KEY not in caplog.text
+    changes = _client().get("/admin/limits", headers={"X-Admin-Key": KEY}).json()["changes"]
+    assert [(c["name"], c["action"]) for c in changes][:3] == [
+        ("EXTRACTION_WORKERS", "reset"), ("EXTRACTION_WORKERS", "set"), ("LLM_DAILY_COST_BUDGET_USD", "set")]
+
+
+def test_the_limits_list_says_value_source_fallback_bounds_and_effect(admin):
+    body = _client().get("/admin/limits", headers={"X-Admin-Key": KEY}).json()
+    assert [s["name"] for s in body["settings"]] == list(RS.SETTINGS)
+    budget = body["settings"][0]
+    assert budget["kind"] == "usd" and (budget["min"], budget["max"]) == (0, 500)
+    assert budget["source"] == "env" and budget["applies"] == "immediate" and budget["effect"]
+    effort = next(s for s in body["settings"] if s["name"] == "LLM_REASONING_EFFORT")
+    assert effort["choices"] == list(RS.REASONING_CHOICES)
+    assert set(body["context"]) >= {"cost_today_usd", "daily_cost_budget_usd", "ceiling_refusing", "brake_on"}
+
+
+# ── The ceiling raised, the brake pulled ─────────────────────────────────────
+
+@pytest.fixture()
+def paused_scenarios(admin):
+    """NEW (created now) and OLD (ten days old), both stopped by the ceiling a minute ago."""
+    conn = admin
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
+        if cur.fetchone()[0]:
+            main._ensure_user_scenarios_table()
+        SC._ensure_pipeline_done_at()
+        for sid in (NEW, OLD):
+            cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_lang, pipeline_status, "
+                    "pipeline_budget_paused_at) VALUES (%s, 'new', 'flu', 'boolean', '{}', 'en', 'done', "
+                    "NOW() - interval '1 minute')", (NEW,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_lang, pipeline_status, "
+                    "created_at, pipeline_budget_paused_at) VALUES (%s, 'old', 'flu', 'boolean', '{}', 'en', 'done', "
+                    "NOW() - interval '10 days', NOW() - interval '1 minute')", (OLD,))
+        cur.execute("DELETE FROM llm_usage")
+    yield conn
+    with conn.cursor() as cur:
+        for sid in (NEW, OLD):
+            cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
+        cur.execute("DELETE FROM llm_usage")
+
+
+def _spend_today(conn, usd_of_output: float):
+    """Rows of gpt-5.6-luna output costing `usd_of_output` dollars, a minute ago."""
+    tokens = int(round(usd_of_output / 1.20 * 1_000_000))
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO llm_usage (ts, purpose, model, prompt_tokens, completion_tokens, total_tokens) "
+                    "VALUES (now() - interval '1 minute', 'test:chat', 'gpt-5.6-luna', 0, %s, %s)", (tokens, tokens))
+
+
+def test_raising_the_ceiling_above_the_spend_lifts_the_refusal_and_relaunches_only_new_scenarios(
+        paused_scenarios, monkeypatch):
+    conn = paused_scenarios
+    started: list = []
+    monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
+    _spend_today(conn, 1.20)
+    llm_usage.forget_ceiling_refusal()
+    # The ceiling refuses, and the application pauses its calls until midnight.
+    with pytest.raises(llm_usage.LLMCostCeilingReached) as refused:
+        llm_usage.check_allowed("test")
+    C._pause_after_llm_error(refused.value)
+    assert llm_usage.is_cost_ceiling_reason(C._openai_pause_reason())
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == [], "today's pause waits for midnight"
+
+    r = _put({"LLM_DAILY_COST_BUDGET_USD": 20})
+    assert r.status_code == 200, r.text
+    effects = r.json()["effects"]["budget"]
+    assert effects["calls_resume"] is True and effects["pause_lifted"] is True
+    assert C._openai_pause_reason() is None, "the pause the refusal set is lifted at once"
+    assert llm_usage.calls_allowed() is True
+    llm_usage.check_allowed("test")                              # the next call goes through
+    assert NEW in effects["relaunched"] and OLD not in effects["relaunched"]
+    assert NEW in started and OLD not in started, "only a scenario new at the refusal"
+    paused = dict(_rows(conn, "SELECT id, pipeline_budget_paused_at IS NOT NULL FROM user_scenarios "
+                              "WHERE id = ANY(%s)", [NEW, OLD]))
+    assert paused == {NEW: False, OLD: True}, "the old one still waits, for its card's button"
+
+    # Lowered below today's spend: the next call is refused, as the ceiling does.
+    r = _put({"LLM_DAILY_COST_BUDGET_USD": 1})
+    assert r.json()["effects"]["budget"]["calls_resume"] is False
+    with pytest.raises(llm_usage.LLMCostCeilingReached):
+        llm_usage.check_allowed("test")
+
+
+def test_a_ceiling_raised_but_still_under_the_spend_lifts_nothing(paused_scenarios, monkeypatch):
+    started: list = []
+    monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
+    _spend_today(paused_scenarios, 3.0)
+    with pytest.raises(llm_usage.LLMCostCeilingReached) as refused:
+        llm_usage.check_allowed("test")
+    C._pause_after_llm_error(refused.value)
+    r = _put({"LLM_DAILY_COST_BUDGET_USD": 2})
+    assert r.json()["effects"]["budget"]["calls_resume"] is False
+    assert llm_usage.is_cost_ceiling_reason(C._openai_pause_reason()), "still refused: the pause stays"
+    assert started == []
+
+
+def _fake_client(calls: list):
+    def create(*a, **k):
+        calls.append(k.get("model"))
+        return types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(finish_reason="stop")])
+    return llm_usage.instrument(types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
+        embeddings=types.SimpleNamespace(create=create)), "brake_test")
+
+
+def test_the_brake_refuses_chat_and_embeddings_and_releasing_it_lets_the_next_through(admin):
+    calls: list = []
+    client = _fake_client(calls)
+    client.chat.completions.create(model="gpt-5.6-luna", messages=[])
+    assert calls == ["gpt-5.6-luna"]
+
+    r = _put({"OPENAI_PAUSED": True})
+    assert r.status_code == 200 and r.json()["effects"]["brake"] == {"on": True}
+    with pytest.raises(llm_usage.LLMCallBlocked) as chat:
+        client.chat.completions.create(model="gpt-5.6-luna", messages=[])
+    with pytest.raises(llm_usage.LLMCallBlocked) as emb:
+        client.embeddings.create(model="text-embedding-3-small", input="x")
+    assert calls == ["gpt-5.6-luna"], "nothing was sent"
+    for exc in (chat.value, emb.value):
+        assert isinstance(exc, llm_usage.LLMAdminPaused) and llm_usage.ADMIN_PAUSE_MARKER in str(exc)
+        assert llm_usage.is_transient_llm_error(exc), "never charged to an article"
+        assert not llm_usage.is_cost_ceiling_reason(exc)
+    # Every pass stops the way it stops on any refusal (WP-07): its watch says why.
+    watch = llm_usage.ProviderWatch(cooldown=C._openai_pause_reason)
+    assert watch.stopped() and llm_usage.ADMIN_PAUSE_MARKER in watch.reason
+    watch2 = llm_usage.ProviderWatch()
+    assert watch2.preflight("extraction") and llm_usage.ADMIN_PAUSE_MARKER in watch2.reason
+    # The application's pause is on now, and the monitor says so.
+    assert llm_usage.is_admin_pause_reason(C._openai_pause_reason())
+    pauses = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["pauses"]
+    assert pauses["brake_on"] is True and pauses["calls_allowed"] is False
+
+    r = _put({"OPENAI_PAUSED": False})
+    assert r.json()["effects"]["brake"] == {"on": False, "pause_lifted": True}
+    assert C._openai_pause_reason() is None
+    client.chat.completions.create(model="gpt-5.6-luna", messages=[])
+    client.embeddings.create(model="text-embedding-3-small", input="x")
+    assert calls == ["gpt-5.6-luna", "gpt-5.6-luna", "text-embedding-3-small"]
+
+
+def test_a_reset_of_the_brake_releases_it_too(admin):
+    _put({"OPENAI_PAUSED": True})
+    assert llm_usage.openai_paused() is True
+    r = _delete("OPENAI_PAUSED")
+    assert r.json()["effects"]["brake"]["pause_lifted"] is True
+    assert llm_usage.openai_paused() is False and C._openai_pause_reason() is None
+
+
+# ── The reader never raises ──────────────────────────────────────────────────
+
+class _BrokenEngine:
+    def connect(self):
+        raise RuntimeError("connection refused")
+
+    def begin(self):
+        raise RuntimeError("connection refused")
+
+
+def test_a_database_failure_in_the_reader_falls_back_to_env_without_raising(admin, monkeypatch, caplog):
+    assert _put({"LLM_DAILY_COST_BUDGET_USD": 99, "OPENAI_PAUSED": True}).status_code == 200
+    _put({"OPENAI_PAUSED": False})
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "7")
+    monkeypatch.setattr(RS, "_engine", _BrokenEngine())
+    monkeypatch.setattr(RS, "CACHE_TTL_S", 0.0)
+    monkeypatch.setattr(RS, "_failing", [False])
+    RS.reset_cache()
+    with caplog.at_level(logging.WARNING, logger="runtime-settings"):
+        for _ in range(3):
+            assert llm_usage.daily_cost_budget_usd() == 7.0, "the override is unreadable: the file applies"
+            assert RS.source("LLM_DAILY_COST_BUDGET_USD") == "env"
+            assert EX.extraction_workers() == EX._EXTRACTION_WORKERS
+    warnings = [r for r in caplog.records if r.name == "runtime-settings"]
+    assert len(warnings) == 1 and "unreadable" in warnings[0].getMessage(), "logged once per outage"
+    assert RS.recent_changes() == []
+    with pytest.raises(RS.SettingsUnavailable):
+        RS.apply({"EXTRACTION_WORKERS": 5})
+    r = _put({"EXTRACTION_WORKERS": 5})
+    assert r.status_code == 503
+
+
+# ── The monitor follows ──────────────────────────────────────────────────────
+
+def test_the_monitor_budget_follows_a_write_at_once(admin):
+    client = _client()
+    first = client.get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
+    assert first["daily_cost_budget_usd"] == 0.0 and first["budget_source"] == "env"
+    _put({"LLM_DAILY_COST_BUDGET_USD": 15})
+    # Within the monitor's cache of a few seconds: the write busted it.
+    second = client.get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
+    assert second["daily_cost_budget_usd"] == 15.0 and second["budget_source"] == "override"
+    _delete("LLM_DAILY_COST_BUDGET_USD")
+    third = client.get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["spend"]
+    assert third["daily_cost_budget_usd"] == 0.0
+
+
+def test_the_stored_value_is_json_of_its_type(admin):
+    _put({"LLM_DAILY_COST_BUDGET_USD": 7.5, "OPENAI_PAUSED": False, "LLM_REASONING_EFFORT": "low"})
+    stored = dict(_rows(admin, "SELECT name, value_json FROM runtime_setting"))
+    assert stored == {"LLM_DAILY_COST_BUDGET_USD": 7.5, "OPENAI_PAUSED": False, "LLM_REASONING_EFFORT": "low"}
+    assert json.dumps(stored)                                    # plain JSON values, nothing else
