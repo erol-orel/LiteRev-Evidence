@@ -1643,7 +1643,8 @@ def _run_user_scenario_populate(
             logger.warning(f"Populate {scenario_id} question de scoring: {_qe}")
         # Facettes UNIES (OU) d'une recherche multi-facettes : fédérées AUSSI, en
         # élargissant les requêtes live (« principal OR facette »). Les facettes ET
-        # restent re-matchées localement (sous-ensemble du principal).
+        # restent re-matchées localement (sous-ensemble du principal). Le plan et le
+        # panneau en direct élargissent de même, sans le modèle (`_federated_queries`).
         if _sub_queries:
             try:
                 _boolean, _pubmed_q, _n_or = _widen_boolean_for_or_facets(_boolean, _pubmed_q, _sub_queries, _combinator,
