@@ -124,7 +124,8 @@ def seeded(db_conn, monkeypatch):
         for col, typ in (("created_at", "TIMESTAMP DEFAULT now()"), ("chunk_index", "INTEGER DEFAULT 0"),
                          ("content", "TEXT"), ("chunk_type", "TEXT")):
             cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("pipeline_done_at", "TIMESTAMP"), ("pipeline_done_sha", "VARCHAR(40)")):
+        for col, typ in (("pipeline_done_at", "TIMESTAMP"), ("pipeline_done_sha", "VARCHAR(40)"),
+                         ("pipeline_done_read_at", "TIMESTAMP")):
             cur.execute(f"ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
@@ -911,7 +912,7 @@ def test_the_pin_does_not_relaunch_a_finished_pipeline_that_read_the_same_questi
     sha = S.pipeline_run_sha(SID, QUERY, "fr")
     with seeded.cursor() as cur:
         cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', pipeline_done_at = NOW(),"
-                    " pipeline_done_sha = %s WHERE id = %s", (sha, SID))
+                    " pipeline_done_read_at = NOW(), pipeline_done_sha = %s WHERE id = %s", (sha, SID))
     S._user_scenario_pipeline_jobs.pop(SID, None)
 
     assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "up_to_date"
@@ -921,7 +922,8 @@ def test_the_pin_does_not_relaunch_a_finished_pipeline_that_read_the_same_questi
     assert S._launch_full_pipeline(SID, lang="en", only_if_changed=True) == "started"
     S._user_scenario_pipeline_jobs.pop(SID, None)
     with seeded.cursor() as cur:
-        cur.execute("UPDATE user_scenarios SET pipeline_done_at = NOW() - interval '1 hour' WHERE id = %s", (SID,))
+        cur.execute("UPDATE user_scenarios SET pipeline_done_read_at = NOW() - interval '1 hour' WHERE id = %s",
+                    (SID,))
         cur.execute("INSERT INTO scenario_settings (scenario_id, corpus_moved_at, updated_at) VALUES (%s, NOW(), NOW())"
                     " ON CONFLICT (scenario_id) DO UPDATE SET corpus_moved_at = NOW()", (SID,))
     assert S._pipeline_is_current(SID, QUERY, "fr") is False
@@ -929,9 +931,16 @@ def test_the_pin_does_not_relaunch_a_finished_pipeline_that_read_the_same_questi
     S._user_scenario_pipeline_jobs.pop(SID, None)
     with seeded.cursor() as cur:
         cur.execute("UPDATE scenario_settings SET corpus_moved_at = NULL WHERE scenario_id = %s", (SID,))
-        cur.execute("UPDATE user_scenarios SET pipeline_done_at = NOW() WHERE id = %s", (SID,))
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', pipeline_done_read_at = NOW()"
+                    " WHERE id = %s", (SID,))
+    assert S._pipeline_is_current(SID, QUERY, "fr") is True
     assert S._launch_full_pipeline(SID, lang="fr") == "started"          # the explicit POST always runs
     S._user_scenario_pipeline_jobs.pop(SID, None)
+    # A sha with no read mark does not say since when the run read: it is not current.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', pipeline_done_read_at = NULL WHERE id = %s",
+                    (SID,))
+    assert S._pipeline_is_current(SID, QUERY, "fr") is False
 
 
 def test_the_pin_routes_ask_for_a_launch_only_if_something_changed(seeded, monkeypatch):
@@ -961,24 +970,27 @@ def test_one_column_dates_the_last_run_that_completed_and_the_sha_goes_with_it(s
     def _state():
         with seeded.cursor() as cur:
             cur.execute("SELECT pipeline_done_at > NOW() - interval '1 hour', pipeline_done_sha,"
-                        " pipeline_budget_paused_at IS NOT NULL FROM user_scenarios WHERE id = %s", (SID,))
+                        " pipeline_budget_paused_at IS NOT NULL, pipeline_done_read_at > NOW() - interval '1 hour'"
+                        " FROM user_scenarios WHERE id = %s", (SID,))
             return cur.fetchone()
 
     def _a_previous_run():
         with seeded.cursor() as cur:
             cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', pipeline_budget_paused_at = NULL,"
-                        " pipeline_done_at = NOW() - interval '1 day', pipeline_done_sha = %s WHERE id = %s",
-                        (sha, SID))
+                        " pipeline_done_at = NOW() - interval '1 day', pipeline_done_sha = %s,"
+                        " pipeline_done_read_at = NOW() - interval '1 day' WHERE id = %s", (sha, SID))
 
     _a_previous_run()
-    P._persist_pipeline_end(SID, "done", step="done", progress=100, budget_paused_at=time.time(), done_sha=sha)
-    assert _state() == (False, None, True), "a run stopped by the ceiling is not a completed run"
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, budget_paused_at=time.time(), done_sha=sha,
+                            read_from=P._pipeline_read_mark(SID))
+    assert _state() == (False, None, True, None), "a run stopped by the ceiling is not a completed run"
 
     _a_previous_run()
-    P._persist_pipeline_end(SID, "done", step="done", progress=100, extraction_left_running=True, done_sha=sha)
-    assert _state() == (False, None, False), "the end of the extraction says whether the run completed"
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, extraction_left_running=True, done_sha=sha,
+                            read_from=P._pipeline_read_mark(SID))
+    assert _state() == (False, None, False, None), "the end of the extraction says whether the run completed"
     P._close_pipeline_after_extraction(SID, None, done_sha=sha, read_from=P._pipeline_read_mark(SID))
-    assert _state() == (True, sha, False)
+    assert _state() == (True, sha, False, True), "the sha goes with the moment the run began reading"
     assert S._pipeline_is_current(SID, QUERY, "fr") is True
 
     _a_previous_run()
@@ -986,13 +998,128 @@ def test_one_column_dates_the_last_run_that_completed_and_the_sha_goes_with_it(s
     with main.engine.begin() as c:
         mark_corpus_moved(c, SID)
     P._persist_pipeline_end(SID, "done", step="done", progress=100, done_sha=sha, read_from=read_from)
-    assert _state() == (True, None, False), "a move the run never read was recorded as read"
+    assert _state() == (True, None, False, None), "a move the run never read was recorded as read"
     assert S._pipeline_is_current(SID, QUERY, "fr") is False
+
+    # A run whose read mark could not be taken writes no sha: it cannot say since when it read.
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, done_sha=sha, read_from=None)
+    assert _state() == (True, None, False, None)
+
+
+def test_the_pin_compares_the_corpus_with_the_read_mark_not_the_end_of_the_run(seeded, monkeypatch):
+    """`corpus_moved_at` is NOW() of the mover's transaction: a search relaunched while the
+    run wrote its generators starts its link transaction after the run's read mark R, before
+    the end-of-run transaction T0, and commits after T0 has read `corpus_moved_at`. The sha is
+    written, and the move is dated Tm with R < Tm < T0. Compared with `pipeline_done_at` (T0),
+    the move read as older than the run and the pin answered `up_to_date` on a brief that never
+    read it; compared with the read mark kept beside the sha, the pin relaunches (review of the
+    WP-08 integration)."""
+    sha = S.pipeline_run_sha(SID, QUERY, "fr")
+    read_from = P._pipeline_read_mark(SID)
+    time.sleep(0.02)
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, done_sha=sha, read_from=read_from)
+    assert S._pipeline_is_current(SID, QUERY, "fr") is True
+    # The mover commits now, dated between the read mark and the end of the run.
+    with seeded.cursor() as cur:
+        cur.execute("SELECT pipeline_done_read_at < pipeline_done_at FROM user_scenarios WHERE id = %s", (SID,))
+        assert cur.fetchone()[0], "the end of the run comes after its read mark"
+        cur.execute("INSERT INTO scenario_settings (scenario_id, corpus_moved_at, updated_at)"
+                    " SELECT id, pipeline_done_read_at + (pipeline_done_at - pipeline_done_read_at) / 2, NOW()"
+                    " FROM user_scenarios WHERE id = %s ON CONFLICT (scenario_id)"
+                    " DO UPDATE SET corpus_moved_at = EXCLUDED.corpus_moved_at", (SID,))
+        cur.execute("SELECT us.pipeline_done_sha IS NOT NULL, ss.corpus_moved_at < us.pipeline_done_at"
+                    " FROM user_scenarios us JOIN scenario_settings ss ON ss.scenario_id = us.id WHERE us.id = %s",
+                    (SID,))
+        assert cur.fetchone() == (True, True), "the late move is dated before the end of the run"
+    assert S._pipeline_is_current(SID, QUERY, "fr") is False, "a move the run never read was taken as read"
+    launched: list = []
+    patch_app(monkeypatch, "_run_user_scenario_full_pipeline", lambda *a, **k: launched.append(a))
+    S._user_scenario_pipeline_jobs.pop(SID, None)
+    try:
+        assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "started"
+    finally:
+        S._user_scenario_pipeline_jobs.pop(SID, None)
+
+
+def test_a_pin_while_the_runs_extraction_still_runs_does_not_relaunch_it(seeded, monkeypatch):
+    """A run that waited EXTRACTION_WAIT_S and ended with its extraction still running writes no
+    date and no sha until the extraction ends (#419), which can take hours on a large corpus.
+    A pin that changed nothing then found no sha and relaunched a full pipeline next to the
+    running extraction: the search again, the PICO and metadata of new links, the clustering and
+    the generators, to meet the same partial extraction (A4-22). The pin now reads what the run
+    read while the extraction runs; a changed language, a corpus moved since the run began
+    reading, or an extraction stopped by the ceiling still relaunch."""
+    import api.extraction as EX
+    from api.scenario_store import mark_corpus_moved
+    with seeded.cursor() as cur:
+        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ")
+    _choose_threshold(seeded)
+
+    def _the_extraction_is_still_running():
+        # What the extraction step leaves when its wait is over and the job runs on.
+        P._user_scenario_pipeline_jobs[SID]["steps"]["extraction"] = {"status": "running", "still_running": True}
+    run = _light_pipeline(monkeypatch, during_evidence=_the_extraction_is_still_running)
+    hooks: list = []
+    monkeypatch.setattr(EX, "when_extraction_ends", lambda sid, cb: hooks.append(cb) or True)
+    launched: list = []
+    patch_app(monkeypatch, "_run_user_scenario_full_pipeline", lambda *a, **k: launched.append(a))
+    from fastapi.testclient import TestClient
+    client = TestClient(main.app)
+    sha = S.pipeline_run_sha(SID, QUERY, "fr")
+
+    def _db():
+        with seeded.cursor() as cur:
+            cur.execute("SELECT pipeline_status, pipeline_done_at IS NOT NULL, pipeline_done_sha"
+                        " FROM user_scenarios WHERE id = %s", (SID,))
+            return cur.fetchone()
+    S._user_scenario_pipeline_jobs.pop(SID, None)
+    try:
+        run(SID, QUERY, {}, lang="fr")
+        assert P._user_scenario_pipeline_jobs[SID]["overall_status"] == "done" and len(hooks) == 1
+        assert _db() == ("done", False, None), "no date and no sha before the extraction ends (#419)"
+        assert S._pipeline_is_current(SID, QUERY, "fr") is False
+
+        # Pinned while the extraction runs, with nothing changed: no launch, by either route.
+        assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "up_to_date"
+        r = client.patch(f"/user-scenarios/{SID}?lang=fr", json={"pinned": True}, headers=HDR)
+        assert r.status_code == 200, r.text
+        time.sleep(0.05)
+        assert launched == [], "a pin relaunched a full pipeline next to the running extraction"
+        # Another language, or a move of the corpus since the run began reading: it would run.
+        assert S._pipeline_awaits_its_extraction(SID, QUERY, "en") is False
+        with main.engine.begin() as c:
+            mark_corpus_moved(c, SID)
+        assert S._pipeline_awaits_its_extraction(SID, QUERY, "fr") is False
+        with seeded.cursor() as cur:
+            cur.execute("UPDATE scenario_settings SET corpus_moved_at = NULL WHERE scenario_id = %s", (SID,))
+        assert S._pipeline_awaits_its_extraction(SID, QUERY, "fr") is True
+
+        # The extraction goes to the end: the date and the sha are in the database, the entry goes.
+        hooks.pop()(None)
+        assert _db() == ("done", True, sha)
+        assert SID not in S._pipelines_awaiting_extraction
+        assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "up_to_date"
+
+        # Another run whose extraction the ceiling stops: nothing written, the pin relaunches.
+        S._user_scenario_pipeline_jobs.pop(SID, None)
+        run(SID, QUERY, {}, lang="fr")
+        assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "up_to_date"
+        monkeypatch.setattr(SB, "budget_pause_resumes_alone", lambda sid: False)
+        hooks.pop()(f"calls refused: {llm_usage.COST_CEILING_MARKER} ($10.04 of $10.00 today)")
+        assert SID not in S._pipelines_awaiting_extraction
+        assert _db()[2] is None
+        assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "started"
+        _wait_for(launched, 1)
+        assert len(launched) == 1
+    finally:
+        S._user_scenario_pipeline_jobs.pop(SID, None)
+        S._user_scenario_populate_jobs.pop(SID, None)
+        S._pipelines_awaiting_extraction.pop(SID, None)
 
 
 def test_a_finished_pipeline_writes_what_it_read(seeded, monkeypatch):
     P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3,
-                            done_sha=S.pipeline_run_sha(SID, QUERY, "fr"))
+                            done_sha=S.pipeline_run_sha(SID, QUERY, "fr"), read_from=P._pipeline_read_mark(SID))
     with seeded.cursor() as cur:
         cur.execute("SELECT pipeline_status, pipeline_done_sha, pipeline_done_at IS NOT NULL FROM user_scenarios WHERE id = %s",
                     (SID,))
@@ -1022,16 +1149,19 @@ def test_only_a_run_that_produced_its_outputs_tells_the_pin_it_is_current(seeded
     patch_app(monkeypatch, "_run_user_scenario_full_pipeline", lambda *a, **k: launched.append(a))
     S._user_scenario_pipeline_jobs.pop(SID, None)
     sha = S.pipeline_run_sha(SID, QUERY, "fr")
-    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=sha)
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=sha,
+                            read_from=P._pipeline_read_mark(SID))
     assert S._pipeline_is_current(SID, QUERY, "fr") is True
     # A run that ends without its outputs clears the sha of the run before it: the pin relaunches.
-    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=None)
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=None,
+                            read_from=P._pipeline_read_mark(SID))
     assert S._pipeline_is_current(SID, QUERY, "fr") is False
     assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "started"
     S._user_scenario_pipeline_jobs.pop(SID, None)
 
     # The kind decides the steps (a review skips the variables): it is in the sha.
-    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=sha)
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=sha,
+                            read_from=P._pipeline_read_mark(SID))
     with seeded.cursor() as cur:
         cur.execute("UPDATE user_scenarios SET kind = 'review' WHERE id = %s", (SID,))
     assert S.pipeline_run_sha(SID, QUERY, "fr") != sha

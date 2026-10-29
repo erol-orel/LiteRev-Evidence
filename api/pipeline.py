@@ -1435,8 +1435,8 @@ def _save_source_cache(fetcher: str, query_hash: str, query: str, links: list,
                    "t": json.dumps(dict(totals or {})), "m": json.dumps(dict(meta or {}))})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"_save_source_cache {fetcher}: {_e}")
-from .scenarios import (_pipeline_job_active, _pipeline_jobs_lock, _scenario_counts,
-                        _user_scenario_pipeline_jobs, _user_scenario_populate_jobs)
+from .scenarios import (_pipeline_job_active, _pipeline_jobs_lock, _pipelines_awaiting_extraction,
+                        _scenario_counts, _user_scenario_pipeline_jobs, _user_scenario_populate_jobs)
 
 def _run_user_scenario_populate(
     scenario_id: str,
@@ -4217,8 +4217,10 @@ def _pipeline_read_mark(scenario_id: str):
     pertinent, ou None si elle ne se lit pas. Un mouvement du corpus postérieur
     (`corpus_moved_at`, écrite elle aussi par la base : une horloge de la base contre une
     autre, jamais celle du serveur d'API) est un mouvement que le passage n'a pas lu : sa fin
-    n'écrit alors pas d'empreinte (`_sha_of_what_was_read`). `pipeline_done_at`, elle, reste
-    la fin du passage, la date qui dit aussi qu'un scénario n'est plus neuf."""
+    n'écrit alors pas d'empreinte (`_sha_of_what_was_read`), et l'heure est gardée avec
+    l'empreinte (`pipeline_done_read_at`) pour que l'épinglage compare à elle un mouvement
+    validé après la fin. `pipeline_done_at`, elle, reste la fin du passage, la date qui dit
+    aussi qu'un scénario n'est plus neuf."""
     try:
         with engine.connect() as _c:
             return _c.execute(text("SELECT NOW()")).scalar()
@@ -4267,8 +4269,12 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
     (`_pipeline_read_mark`). Un passage dont le sous-ensemble a bougé depuis, par un autre
     acteur pendant qu'il tournait, après que ses générateurs l'avaient lu, n'écrit pas
     d'empreinte : daté de sa fin, il cachait ce mouvement à l'épinglage (revue de WP-08).
-    `pipeline_done_at` reste la fin du passage : une colonne, un sens, que lisent aussi la
-    nouveauté d'un scénario (schema_boot.new_scenario_sql) et la reprise après le plafond."""
+    Elle est écrite avec l'empreinte (`pipeline_done_read_at`), et c'est à elle que
+    l'épinglage compare le corpus : un mouvement daté pendant le passage mais validé après
+    sa fin, que cette lecture ne voit pas encore, la suit tout de même. Sans elle, pas
+    d'empreinte. `pipeline_done_at` reste la fin du passage : une colonne, un sens, que
+    lisent aussi la nouveauté d'un scénario (schema_boot.new_scenario_sql) et la reprise
+    après le plafond."""
     sets = ["pipeline_status = :status", "updated_at = NOW()"]
     params: dict[str, Any] = {"status": status, "sid": scenario_id}
     if step is not None:
@@ -4308,7 +4314,7 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
                     _conn.execute(text("UPDATE user_scenarios SET pipeline_done_at = NOW(), "
                                        "pipeline_budget_paused_at = NULL WHERE id = :sid"), {"sid": scenario_id})
                     _write_run_sha(_conn, scenario_id,
-                                   _sha_of_what_was_read(_conn, scenario_id, done_sha, read_from))
+                                   _sha_of_what_was_read(_conn, scenario_id, done_sha, read_from), read_from)
         except Exception as _e:                               # noqa: BLE001 - jamais bloquant
             logger.warning(f"Pipeline {scenario_id}: fin du pipeline (fini / en attente du budget) "
                            f"non écrite: {_e}")
@@ -4317,10 +4323,15 @@ def _persist_pipeline_end(scenario_id: str, status: str, *, step: str | None = N
 def _sha_of_what_was_read(conn, scenario_id: str, sha: str | None, read_from) -> str | None:
     """`sha`, ou None quand le sous-ensemble pertinent a bougé (`corpus_moved_at`) après
     `read_from`, l'heure à laquelle le passage a commencé à le lire : ses générateurs ne
-    l'ont pas lu, et un épinglage doit relancer. Sans `read_from`, `sha` tel quel. Lu dans la
-    transaction de la fin du passage, sous un point de sauvegarde ; dans le doute, None."""
-    if not sha or read_from is None:
-        return sha
+    l'ont pas lu, et un épinglage doit relancer. Sans `read_from`, None : on ne peut pas dire
+    depuis quand le passage a lu, et l'épinglage compare le corpus à cette heure-là (cf.
+    scenarios._pipeline_is_current). Lu dans la transaction de la fin du passage, sous un
+    point de sauvegarde ; dans le doute, None."""
+    if not sha:
+        return None
+    if read_from is None:
+        logger.info(f"Pipeline {scenario_id}: heure de lecture inconnue : pas d'empreinte, l'épinglage relancera.")
+        return None
     from .scenario_store import corpus_moved_at, is_stale
     try:
         with conn.begin_nested():
@@ -4335,14 +4346,18 @@ def _sha_of_what_was_read(conn, scenario_id: str, sha: str | None, read_from) ->
     return sha
 
 
-def _write_run_sha(conn, scenario_id: str, sha: str | None) -> None:
-    """L'empreinte de ce que le dernier passage complet a lu (`pipeline_done_sha`), ou son
-    effacement (None), dans la transaction qui écrit la fin du passage, sous un point de
-    sauvegarde : une base sans la colonne garde au moins la fin du passage. Jamais bloquant."""
+def _write_run_sha(conn, scenario_id: str, sha: str | None, read_from=None) -> None:
+    """L'empreinte de ce que le dernier passage complet a lu (`pipeline_done_sha`) et l'heure
+    à laquelle il a commencé à le lire (`pipeline_done_read_at`, `read_from`), ou leur
+    effacement (None), ensemble, dans la transaction qui écrit la fin du passage, sous un
+    point de sauvegarde : une base sans les colonnes garde au moins la fin du passage, et
+    une empreinte n'est jamais écrite sans son heure (`_sha_of_what_was_read` n'en rend pas
+    sans elle). Jamais bloquant."""
     try:
         with conn.begin_nested():
-            conn.execute(text("UPDATE user_scenarios SET pipeline_done_sha = :sha WHERE id = :sid"),
-                         {"sid": scenario_id, "sha": sha})
+            conn.execute(text("UPDATE user_scenarios SET pipeline_done_sha = :sha, "
+                              "pipeline_done_read_at = CAST(:at AS TIMESTAMP) WHERE id = :sid"),
+                         {"sid": scenario_id, "sha": sha, "at": read_from if sha else None})
     except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"Pipeline {scenario_id}: empreinte du passage non écrite: {_e}")
 
@@ -4382,7 +4397,7 @@ def _close_pipeline_after_extraction(scenario_id: str, paused: str | None,
                     "WHERE id = :sid AND pipeline_status = 'done' RETURNING id"), {"sid": scenario_id}).first()
                 if hit:
                     _write_run_sha(_conn, scenario_id,
-                                   _sha_of_what_was_read(_conn, scenario_id, done_sha, read_from))
+                                   _sha_of_what_was_read(_conn, scenario_id, done_sha, read_from), read_from)
     except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"Pipeline {scenario_id}: fin après l'extraction non écrite: {_e}")
         return
@@ -4902,12 +4917,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # ICI le passage commence à LIRE le sous-ensemble pertinent, et ses propres
         # mouvements du corpus sont derrière lui : la recherche hébergée, le scoring et le
         # cross-encoder, les seules étapes qui écrivent ce qui décide de la pertinence, sont
-        # faits ; aucune étape qui suit n'en écrit. Ce qui le date pour l'épinglage
-        # (`pipeline_done_at`) est donc cette heure-ci, et non celle de sa fin : un
-        # mouvement fait par un autre pendant qu'il tournait (une recherche relancée, une
-        # décision de relecture), après que les générateurs avaient lu le sous-ensemble,
-        # se datait AVANT la fin et l'épinglage répondait « à jour » sur un brief écrit
-        # avant lui, sans le texte intégral ni le PICO des nouveaux articles (revue de WP-08).
+        # faits ; aucune étape qui suit n'en écrit. Cette heure-ci (la marque de lecture) est
+        # ce que l'épinglage compare au corpus : un mouvement fait par un autre après elle
+        # (une recherche relancée, une décision de relecture), que les générateurs n'ont pas
+        # lu, retient l'empreinte du passage (`_sha_of_what_was_read`), et la marque est
+        # gardée avec l'empreinte (`pipeline_done_read_at`) pour qu'un mouvement validé après
+        # la fin la suive aussi. Sans cela, l'épinglage répondait « à jour » sur un brief écrit
+        # avant ce mouvement, sans le texte intégral ni le PICO des nouveaux articles (revue
+        # de WP-08). `pipeline_done_at`, elle, reste la fin du passage.
         _read_from = _pipeline_read_mark(scenario_id)
         _enrich_scope = pipeline_enrich_scope()
         _enrich_waits = _enrich_scope == "relevant" and not scenario_threshold_info(scenario_id)["chosen"]
@@ -5389,6 +5406,18 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                         "relancez-le après minuit, heure de Genève."))
             logger.warning(f"Pipeline {scenario_id}: étapes payantes refusées par le plafond quotidien "
                            f"de dépense, en attente du budget ({_resume}).")
+        # Ce que ce passage a lu, tant que son extraction tourne : la base n'en porte rien
+        # avant la fin de l'extraction (#419), et un épinglage sans changement relançait un
+        # pipeline complet à côté d'elle (cf. scenarios._pipeline_awaits_its_extraction).
+        # Posé avant l'état « done » en mémoire, qu'il accompagne ; celui d'un passage
+        # précédent s'efface, ce passage-ci étant le dernier.
+        _awaiting = ({"job": _user_scenario_pipeline_jobs[scenario_id], "sha": _done_sha,
+                      "read_from": _read_from} if _extraction_left_running and _done_sha else None)
+        with _pipeline_jobs_lock:
+            if _awaiting is not None:
+                _pipelines_awaiting_extraction[scenario_id] = _awaiting
+            else:
+                _pipelines_awaiting_extraction.pop(scenario_id, None)
         _end_pipeline_job(_user_scenario_pipeline_jobs[scenario_id], "done", message=_message,
                           **_budget_fields, **({"counts": _cc} if _cc is not None else {}))
         logger.info(f"Pipeline complet {scenario_id}: terminé.")
@@ -5396,8 +5425,19 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             # Après l'état « done », en base et en mémoire : une extraction déjà finie entre-temps
             # appelle tout de suite, et sa fin doit trouver ce passage fini pour l'écrire.
             from .extraction import when_extraction_ends  # lazy: extraction is loaded after this module
-            if when_extraction_ends(scenario_id, lambda _paused: _close_pipeline_after_extraction(
-                    scenario_id, _paused, done_sha=_done_sha, read_from=_read_from)):
+
+            def _at_the_extraction_end(_paused, _entry=_awaiting):
+                try:
+                    _close_pipeline_after_extraction(scenario_id, _paused, done_sha=_done_sha,
+                                                     read_from=_read_from)
+                finally:
+                    # Écrite ou non, la fin est maintenant dans la base, que l'épinglage lit :
+                    # l'entrée de CE passage s'efface, jamais celle d'un passage plus récent.
+                    if _entry is not None:
+                        with _pipeline_jobs_lock:
+                            if _pipelines_awaiting_extraction.get(scenario_id) is _entry:
+                                _pipelines_awaiting_extraction.pop(scenario_id, None)
+            if when_extraction_ends(scenario_id, _at_the_extraction_end):
                 logger.info(f"Pipeline complet {scenario_id}: l'extraction continue en arrière-plan ; sa fin "
                             f"dira si le pipeline est allé au bout ou attend le budget du lendemain.")
 
