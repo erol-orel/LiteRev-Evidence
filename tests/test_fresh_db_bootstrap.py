@@ -71,7 +71,7 @@ EXPECTED_TABLES = {"llm_usage", "document_search"}
 RUNTIME_SETTING_TABLES = {"runtime_setting", "runtime_setting_change"}
 
 # The per-article attempt counters of the paid passes, all created by the startup DDL
-# (api/schema_boot.py and api/extraction.py), never by a worker thread.
+# (api/schema_boot.py), never by a worker thread.
 REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_attempts",
                             "concepts_attempts"}
 
@@ -108,6 +108,44 @@ REQUIRED_CHUNK_TRIGGERS = {"trg_fulltext_flag_ins", "trg_fulltext_flag_del", "tr
 # What the extraction reads of a scenario's settings before each paid call: the dated move of
 # its relevant subset and the mark of a scoring question its scores do not answer yet.
 REQUIRED_SETTINGS_COLUMNS = {"corpus_moved_at", "scores_question_sha", "scores_stale_since"}
+
+# The tables and columns WP-17 moved into the startup DDL of api/schema_boot.py. They were
+# created by their own modules: at import, each in its own try (the source cache and the
+# resume cursor of api/pipeline.py, the predictive tables, the ReliefWeb tables, the NUTS
+# regions), at the first subscription only (alert_subscriptions: until then the list of
+# subscriptions and the digests failed), or on EVERY request (scenario_question, a CREATE
+# TABLE and a CREATE INDEX per read). Audit A7-47, A7-31, A7-32, A1-25, A6-29, A5-32.
+MOVED_TABLES = {
+    "source_query_cache", "source_fetch_cursor", "alert_subscriptions", "scenario_question",
+    "geo_nuts", "situation_report", "situation_report_scenarios", "reliefweb_quota",
+    "scenario_model_dataset", "scenario_model_run", "scenario_score_pass",
+}
+MOVED_DOC_COLUMNS = {"extraction_json", "epi_params_json", "oa_url", "concepts_attempts"}
+MOVED_SETTINGS_COLUMNS = {"codebook_json", "evidence_brief_llm_json", "clustering_json",
+                          "recommended_actions_json", "extraction_started_at", "corpus_moved_at"}
+# The score attempts of a link (audit A3-08: relevance added them after a catalogue query on
+# every call) and the double-blind decision stamps (double_blind did the same per vote).
+MOVED_LINK_COLUMNS = {"score_attempts", "score_failed_reason", "reviewer_1_decided_at",
+                      "reviewer_2_changes", "prior_screening_status"}
+
+# Reads of one scenario that touch the moved tables and columns. On a fresh database each
+# answers 200 and, like every GET below, writes no DDL: `log_statement = ddl` on production
+# shows nothing on a GET (WP-17, the Done-when).
+SCENARIO = "usr-freshboot-0001"
+SCENARIO_OK = [
+    f"/user-scenarios/{SCENARIO}/questions",
+    f"/scenarios/{SCENARIO}/rerank/status",
+    "/alerts/subscriptions?email=reader@example.org",
+    f"/user-scenarios/{SCENARIO}/codebook",
+    f"/user-scenarios/{SCENARIO}/extraction/status",
+    f"/user-scenarios/{SCENARIO}/extraction/coverage",
+    f"/scenarios/{SCENARIO}/model/spec",
+    f"/scenarios/{SCENARIO}/model/spec/proposal",
+    f"/scenarios/{SCENARIO}/model/train/status",
+    f"/user-scenarios/{SCENARIO}/double-blind/kappa",
+    "/reliefweb/status",
+    "/geo/nuts/status",
+]
 
 
 def _admin_url():
@@ -203,14 +241,26 @@ from fastapi.testclient import TestClient
 # this test is to report WHICH endpoints a fresh database cannot serve, not to die on the
 # first one and hide the rest behind a traceback.
 cl = TestClient(main.app, raise_server_exceptions=False)
+from sqlalchemy import event, text
+with main.engine.begin() as c:
+    c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters) "
+                   "VALUES (:s, 'Fresh', 'avian influenza', 'boolean', '{}')"), {"s": os.environ["SCENARIO"]})
+# Every statement the GETs below execute: none may be DDL, nor a catalogue probe.
+seen = []
+@event.listens_for(main.engine, "before_cursor_execute")
+def _record(conn, cursor, statement, parameters, context, executemany):
+    seen.append(statement)
 out = {}
 for p in json.loads(os.environ["PATHS"]):
     try:
         out[p] = cl.get(p).status_code
     except Exception as e:
         out[p] = f"raised {type(e).__name__}"
+event.remove(main.engine, "before_cursor_execute", _record)
+import re
+out["_ddl_on_get"] = [s.strip()[:120] for s in seen
+                      if re.match(r"\s*(CREATE|ALTER|DROP)\b", s, re.I) or "information_schema" in s]
 with main.engine.begin() as c:
-    from sqlalchemy import text
     out["_tables"] = sorted(r[0] for r in c.execute(text(
         "SELECT tablename FROM pg_tables WHERE schemaname='public'")))
     out["_doc_columns"] = sorted(r[0] for r in c.execute(text(
@@ -228,13 +278,17 @@ with main.engine.begin() as c:
     out["_chunk_triggers"] = sorted(r[0] for r in c.execute(text(
         "SELECT tgname FROM pg_trigger WHERE tgrelid = to_regclass('document_chunk') "
         "AND NOT tgisinternal")))
+    out["_link_columns"] = sorted(r[0] for r in c.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema='public' AND table_name='article_scenarios'")))
     out["_migrations"] = {r[0]: r[1] for r in c.execute(text(
         "SELECT name, detail FROM schema_migration"))}
 print("RESULT " + json.dumps(out))
 """
     env = {**os.environ,
            "REPO_ROOT": root,
-           "PATHS": __import__("json").dumps(REQUIRED_OK),
+           "PATHS": __import__("json").dumps(REQUIRED_OK + SCENARIO_OK),
+           "SCENARIO": SCENARIO,
            # render_as_string(hide_password=False): str(URL) masks the password as
            # "***", so the subprocess would authenticate with a literal "***". Invisible
            # on a trust-auth local cluster, fatal on CI's password-authenticated one.
@@ -265,7 +319,8 @@ print("RESULT " + json.dumps(out))
     assert not lacking, f"a fresh database is missing full-text or claim columns: {sorted(lacking)}"
     lacking = REQUIRED_CHUNK_TRIGGERS - set(got.pop("_chunk_triggers"))
     assert not lacking, f"a fresh database does not keep has_fulltext_chunk, triggers missing: {sorted(lacking)}"
-    lacking = REQUIRED_SETTINGS_COLUMNS - set(got.pop("_settings_columns"))
+    settings_columns = set(got.pop("_settings_columns"))
+    lacking = REQUIRED_SETTINGS_COLUMNS - settings_columns
     assert not lacking, f"a fresh database is missing scenario settings columns: {sorted(lacking)}"
 
     # What a restart, the daily cost ceiling and the pin read: the list of scenarios selects
@@ -282,6 +337,18 @@ print("RESULT " + json.dumps(out))
     score_pass_columns = set(got.pop("_score_pass_columns"))
     lacking = REQUIRED_SCORE_PASS_COLUMNS - score_pass_columns
     assert not lacking, f"a fresh database is missing the score-pass table or its vector column: {sorted(lacking)}"
+
+    # WP-17: what the requests read is created at startup, before the first request.
+    missing = MOVED_TABLES - tables
+    assert not missing, f"a fresh database is missing tables the startup DDL creates: {sorted(missing)}"
+    lacking = MOVED_DOC_COLUMNS - columns
+    assert not lacking, f"a fresh database is missing extraction columns: {sorted(lacking)}"
+    lacking = MOVED_SETTINGS_COLUMNS - settings_columns
+    assert not lacking, f"a fresh database is missing scenario_settings columns: {sorted(lacking)}"
+    lacking = MOVED_LINK_COLUMNS - set(got.pop("_link_columns"))
+    assert not lacking, f"a fresh database is missing article_scenarios columns: {sorted(lacking)}"
+    ddl = got.pop("_ddl_on_get")
+    assert not ddl, f"a GET wrote DDL or probed the catalogue: {ddl}"
 
     unrecorded = EXPECTED_TABLES - tables
     assert not unrecorded, (

@@ -745,6 +745,18 @@ def _live_dedup_key(result: dict) -> str | None:
 LIVE_FEDERATION_CUTOFF_S = 30.0
 
 
+def library_check_sql() -> str:
+    """« Ces résultats du panneau en direct sont-ils déjà en bibliothèque ? » : par
+    l'identifiant externe et par le DOI, tous deux repliés en minuscules (paramètres `:eids`
+    et `:dois`, déjà repliés). Chaque moitié lit son index d'expression,
+    `ix_litdoc_external_id_lower` et `ix_litdoc_doi_lower` (schema_boot) : les expressions
+    sont celles des index, à l'identique. Pur."""
+    return ("SELECT external_id, LOWER(doi) FROM literature_document "
+            "WHERE project_context = 'literev' AND ("
+            "  LOWER(external_id) = ANY(CAST(:eids AS text[]))"
+            "  OR LOWER(doi) = ANY(CAST(:dois AS text[])))")
+
+
 def _federated_live_search(
     query: str,
     max_per_source: int = 50,
@@ -868,26 +880,25 @@ def _federated_live_search(
     # Marquage in_local_db. external_id est hétérogène selon la source (DOI brut pour
     # Crossref/EuropePMC, "pmid:<id>" pour PubMed, URL pour OpenAlex) : on compare donc
     # l'external_id stocké aux external_id des résultats, ET le DOI stocké aux DOI des
-    # résultats. Deux recherches INDEXÉES (audit A2-06) : `external_id` tel quel (son index
-    # partiel), `LOWER(doi)` (l'index d'expression `ix_litdoc_doi_lower`). Comparer
-    # l'identifiant externe replié en minuscules balayait la table entière à chaque aperçu.
+    # résultats, tous deux repliés en minuscules, comme les compare la boucle plus bas (un
+    # DOI tenu pour identifiant externe s'écrit en majuscules chez une source, en
+    # minuscules chez une autre). Deux recherches INDEXÉES (audit A2-06) : `LOWER(external_id)`
+    # (l'index d'expression `ix_litdoc_external_id_lower`, WP-17) et `LOWER(doi)` (l'index
+    # d'expression `ix_litdoc_doi_lower`). Sans le premier, le repli en minuscules balayait
+    # la table entière à chaque aperçu, et la comparaison était faite telle quelle.
     dois: set[str] = set()
     ext_ids: set[str] = set()
     for r in all_results:
         if r.get("doi"):
             dois.add(str(r["doi"]).strip().lower())
         if r.get("external_id"):
-            ext_ids.add(str(r["external_id"]).strip())
+            ext_ids.add(str(r["external_id"]).strip().lower())
     in_db_keys: set[str] = set()
     if dois or ext_ids:
         try:
             with engine.connect() as conn:
-                rows_db = conn.execute(text(
-                    "SELECT external_id, LOWER(doi) FROM literature_document "
-                    "WHERE project_context = 'literev' AND ("
-                    "  external_id = ANY(CAST(:eids AS text[]))"
-                    "  OR LOWER(doi) = ANY(CAST(:dois AS text[])))"
-                ), {"eids": sorted(ext_ids), "dois": sorted(dois)}).fetchall()
+                rows_db = conn.execute(text(library_check_sql()),
+                                       {"eids": sorted(ext_ids), "dois": sorted(dois)}).fetchall()
                 for _r in rows_db:
                     if _r[0]:
                         in_db_keys.add(str(_r[0]).strip().lower())

@@ -32,19 +32,10 @@ def _clean_email(v) -> str | None:
 
 
 def _ensure_alert_subscription(conn, email: str, scenario_id: str, frequency: str = "weekly") -> None:
-    """Crée la table si besoin puis (ré)active l'abonnement email↔scénario (idempotent)."""
-    conn.execute(text("""
-        CREATE TABLE IF NOT EXISTS alert_subscriptions (
-            id SERIAL PRIMARY KEY,
-            email VARCHAR(255) NOT NULL,
-            scenario_id VARCHAR(100) NOT NULL,
-            frequency VARCHAR(20) DEFAULT 'weekly',
-            created_at TIMESTAMP DEFAULT NOW(),
-            last_notified_at TIMESTAMP DEFAULT NULL,
-            is_active BOOLEAN DEFAULT TRUE,
-            UNIQUE(email, scenario_id)
-        )
-    """))
+    """(Ré)active l'abonnement email↔scénario (idempotent). La table naît au démarrage
+    (schema_boot._ensure_alert_subscriptions_table) : elle n'était créée qu'ici, au premier
+    abonnement, et la liste des abonnements comme l'envoi des digests échouaient jusque-là
+    (audit A7-31)."""
     # `last_notified_at = NOW()` DÈS l'abonnement : le premier digest porte alors sur ce
     # qui est arrivé APRÈS l'inscription, ce que l'abonné attend. Laissé à NULL, « depuis
     # la dernière notification » n'avait pas de borne basse et le premier envoi comptait

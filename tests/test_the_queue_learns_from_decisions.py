@@ -129,6 +129,10 @@ def seeded(db_conn, monkeypatch):
             "screened_at timestamp, reviewer_1_status varchar(20), reviewer_1_reason text,"
             "reviewer_2_status varchar(20), reviewer_2_reason text,"
             "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
+            # When each reviewer voted and how often they changed it: created at startup
+            # (schema_boot._ensure_double_blind_columns), no longer added by the vote (WP-17).
+            "reviewer_1_decided_at timestamp, reviewer_2_decided_at timestamp,"
+            "reviewer_1_changes integer DEFAULT 0, reviewer_2_changes integer DEFAULT 0,"
             "cluster_id integer, cluster_label text,"
             "PRIMARY KEY (scenario_id, document_id))")
         # The embedding column is text here: CI's Postgres has no pgvector, and the

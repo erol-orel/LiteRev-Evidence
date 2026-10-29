@@ -184,7 +184,7 @@ def test_an_embedding_model_refused_does_not_stop_the_chat_passes(monkeypatch):
     C._pause_after_llm_error(_Http(404), role="embedding")
     assert C._openai_pause_reason("embedding") == "a longer pause"
     # Each embedding writer pauses the embedding role, and the worker reads each role's pause.
-    worker = inspect.getsource(SB.startup_event)
+    worker = inspect.getsource(SB._enrichment_cycle)
     assert 'if _chunks and _openai_pause_reason("embedding") is None:' in worker
     assert '_openai_pause_reason("bulk") is None' in worker and "_openai_in_cooldown()" not in worker
     from api import corpus as CO
@@ -500,7 +500,7 @@ def test_the_pico_rule_is_written_once_and_the_panel_counts_what_the_batch_takes
     assert "pico_todo_sql('ld')" in pipeline and "run_pico_rows(" in pipeline
     assert "pico_attempts, 0) < 3" not in pipeline, "the pipeline carries no PICO literal of its own"
     assert "pico_json IS NULL OR (ld.pico_json->>'pico_confidence')" not in pipeline
-    worker = inspect.getsource(SB.startup_event)
+    worker = inspect.getsource(SB._enrichment_cycle) + inspect.getsource(SB._extract_pico_one)
     assert "pico_one(" in worker and "claim_pico_rows(" in worker and "release_pico_rows(" in worker
     assert '_openai_pause_reason("bulk")' in inspect.getsource(E.pico_one), "the pause is read before every call"
     assert "run_pico_rows(" in batch and "ProviderWatch(" in batch
@@ -802,7 +802,7 @@ def test_the_admin_route_charges_no_chunk_for_a_refused_key(seeded, monkeypatch)
     assert _col(seeded, "document_chunk", "embedding_attempts", chunk) == 0
     assert "configuration" in C._openai_pause_reason(), "the refused key pauses the other passes shortly"
     assert C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] <= time.time() + C.OPENAI_SHORT_COOLDOWN_S + 5
-    worker = inspect.getsource(SB.startup_event)
+    worker = inspect.getsource(SB._enrichment_cycle)
     assert "except EmbeddingStopped as _stop:" in worker
     assert '_pause_after_llm_error(_stop.cause, role="embedding")' in worker
 

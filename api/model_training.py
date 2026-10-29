@@ -44,38 +44,7 @@ def _claim_model_train(scenario_id: str) -> bool:
         return True
 
 
-def _ensure_model_run_table():
-    with engine.begin() as conn:
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS scenario_model_run (
-                id               BIGSERIAL PRIMARY KEY,
-                scenario_id      VARCHAR(80) NOT NULL,
-                dataset_id       BIGINT,
-                status           VARCHAR(20) DEFAULT 'running',
-                family           TEXT,
-                task_type        TEXT,
-                metric           TEXT,
-                metrics_json     JSONB,
-                best_params_json JSONB,
-                feature_importance_json JSONB,
-                summary_json     JSONB,
-                artifact_path    TEXT,
-                error            TEXT,
-                is_active        BOOLEAN DEFAULT FALSE,
-                created_at       TIMESTAMP DEFAULT NOW()
-            )
-        """))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_model_run_scenario_active "
-            "ON scenario_model_run (scenario_id, is_active)"
-        ))
-    logger.info("Table scenario_model_run vérifiée/créée.")
-
-
-try:
-    _ensure_model_run_table()
-except Exception as _e:
-    logger.warning(f"_ensure_model_run_table: {_e}")
+# `scenario_model_run` naît au démarrage : schema_boot._ensure_model_run_table.
 
 
 def _seed_demo_scenarios() -> None:

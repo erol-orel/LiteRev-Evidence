@@ -29,45 +29,9 @@ from .core import app, engine, logger, require_api_key
 from .scenario_store import _get_scenario_threshold, _get_user_scenario_or_404
 
 # ── Table ────────────────────────────────────────────────────────────────────
-
-_DDL = """
-CREATE TABLE IF NOT EXISTS scenario_question (
-    id            BIGSERIAL PRIMARY KEY,
-    scenario_id   VARCHAR(100) NOT NULL,
-    question      TEXT NOT NULL,
-    answer        TEXT NOT NULL DEFAULT '',
-    lang          VARCHAR(8),
-    -- La PORTÉE : de quoi la réponse parle. Sans elle, deux réponses au même
-    -- libellé ne sont pas comparables, parce qu'elles peuvent porter sur deux
-    -- sous-ensembles différents du même scénario.
-    threshold     DOUBLE PRECISION,
-    scope_json    JSONB,
-    -- Les SOURCES réellement citées, et les compteurs affichés sous la réponse.
-    sources_json  JSONB,
-    papers_used   INTEGER,
-    papers_quoted INTEGER,
-    digest_complete BOOLEAN DEFAULT FALSE,
-    -- Les propositions tirées de la réponse, et leur sort.
-    proposals_json JSONB,
-    owner_email   VARCHAR(255),
-    created_at    TIMESTAMP DEFAULT NOW()
-)
-"""
-_DDL_INDEX = ("CREATE INDEX IF NOT EXISTS scenario_question_scenario_idx "
-              "ON scenario_question (scenario_id, created_at DESC)")
-
-
-def _ensure_question_table(conn) -> None:
-    conn.execute(text(_DDL))
-    conn.execute(text(_DDL_INDEX))
-
-
-try:
-    with engine.begin() as _c:
-        _ensure_question_table(_c)
-    logger.info("Table scenario_question vérifiée/créée.")
-except Exception as _e:                                           # noqa: BLE001
-    logger.warning(f"scenario_question DDL: {_e}")
+# `scenario_question` naît au démarrage (schema_boot.QUESTION_DDL). Ses quatre routes
+# rejouaient son CREATE TABLE et son CREATE INDEX à CHAQUE requête, lecture comprise
+# (audit A7-32) : aucune n'écrit plus de DDL.
 
 
 # ── La portée d'une question, en une phrase ──────────────────────────────────
@@ -299,7 +263,6 @@ def save_scenario_question(scenario_id: str, payload: QuestionIn,
     proposals = diff_against_current(
         extract_parameter_claims(payload.answer), _current_parameters(scenario_id))
     with engine.begin() as conn:
-        _ensure_question_table(conn)
         row = conn.execute(text("""
             INSERT INTO scenario_question
                 (scenario_id, question, answer, lang, threshold, scope_json,
@@ -331,7 +294,6 @@ def list_scenario_questions(scenario_id: str, limit: int = 50,
     limit = max(1, min(int(limit), 500))
     offset = max(0, int(offset))
     with engine.connect() as conn:
-        _ensure_question_table(conn)
         total = conn.execute(text(
             "SELECT COUNT(*) FROM scenario_question WHERE scenario_id = :sid"),
             {"sid": scenario_id}).scalar() or 0
@@ -357,7 +319,6 @@ def list_scenario_questions(scenario_id: str, limit: int = 50,
 @app.get("/user-scenarios/{scenario_id}/questions/{question_id}")
 def get_scenario_question(scenario_id: str, question_id: int) -> dict[str, Any]:
     with engine.connect() as conn:
-        _ensure_question_table(conn)
         row = conn.execute(text(
             "SELECT * FROM scenario_question WHERE id = :qid AND scenario_id = :sid"),
             {"qid": question_id, "sid": scenario_id}).mappings().first()
@@ -370,7 +331,6 @@ def get_scenario_question(scenario_id: str, question_id: int) -> dict[str, Any]:
 def delete_scenario_question(scenario_id: str, question_id: int,
                              _: None = Depends(require_api_key)) -> dict[str, Any]:
     with engine.begin() as conn:
-        _ensure_question_table(conn)
         n = conn.execute(text(
             "DELETE FROM scenario_question WHERE id = :qid AND scenario_id = :sid"),
             {"qid": question_id, "sid": scenario_id}).rowcount

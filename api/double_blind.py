@@ -11,7 +11,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import app, engine, require_api_key
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
                              corpus_change, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
@@ -103,30 +103,9 @@ def _normalise_reviewer_code(code: str | None) -> str:
     return c[:32]
 
 
-def _ensure_decision_columns() -> None:
-    """Les colonnes d'horodatage et de compte de changements existent-elles ?
-
-    Elles sont posées au démarrage (api/schema_boot.py), mais pas sur une base montée
-    après coup ni sur une table que des tests reconstruisent. Le catalogue est interrogé
-    à chaque fois plutôt que mémorisé : une réponse gardée en mémoire survivait à la
-    reconstruction de la table, et la requête suivante tombait sur une colonne absente.
-    Jamais bloquant : sans elles, le vote s'écrit quand même."""
-    try:
-        with engine.begin() as _c:
-            have = {r[0] for r in _c.execute(text(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_name = 'article_scenarios' "
-                "AND column_name IN ('reviewer_1_decided_at', 'reviewer_2_decided_at',"
-                " 'reviewer_1_changes', 'reviewer_2_changes')"))}
-            for n in (1, 2):
-                if f"reviewer_{n}_decided_at" not in have:
-                    _c.execute(text(f"ALTER TABLE article_scenarios "
-                                    f"ADD COLUMN IF NOT EXISTS reviewer_{n}_decided_at TIMESTAMP"))
-                if f"reviewer_{n}_changes" not in have:
-                    _c.execute(text(f"ALTER TABLE article_scenarios "
-                                    f"ADD COLUMN IF NOT EXISTS reviewer_{n}_changes INTEGER DEFAULT 0"))
-    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
-        logger.warning(f"_ensure_decision_columns: {_e}")
+# Les colonnes d'horodatage et de compte de changements des votes (reviewer_N_decided_at,
+# reviewer_N_changes) naissent au démarrage (schema_boot._ensure_double_blind_columns) :
+# le vote, la correction et l'historique les cherchaient au catalogue à chaque appel.
 
 
 def _reviewer_index_for_code(conn, scenario_id: str, code: str) -> int:
@@ -391,7 +370,6 @@ def submit_double_blind_decision(
     """
     if payload.status not in ("included", "excluded", "pending"):
         raise HTTPException(status_code=422, detail="status invalide")
-    _ensure_decision_columns()
     code = _normalise_reviewer_code(payload.reviewer_code)
 
     with engine.begin() as conn:
@@ -802,7 +780,6 @@ def change_user_scenario_double_blind_decision(
     changements reste sur la ligne : un historique de screening doit dire qu'une décision a
     bougé."""
     _get_user_scenario_or_404(scenario_id)
-    _ensure_decision_columns()
     if payload.status not in ("included", "excluded", "pending", "undecided"):
         raise HTTPException(status_code=422,
                             detail="status must be included, excluded, pending or undecided")
@@ -875,7 +852,6 @@ def get_user_scenario_my_decisions(
     pas un confort. Le changement passe par l'endpoint de décision habituel, qui réécrit
     la colonne de ce relecteur."""
     _get_user_scenario_or_404(scenario_id)
-    _ensure_decision_columns()
     code = _normalise_reviewer_code(reviewer_code)
     thr = _get_scenario_threshold(scenario_id)
     gate = relevant_gate_sql("d", "ars", ":thr")

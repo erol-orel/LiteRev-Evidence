@@ -21,6 +21,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
 from api import pipeline as P  # noqa: E402
+from api import schema_boot as SB  # noqa: E402
 
 SID = "usr-test-resume-0001"
 OTHER = "usr-test-resume-0002"
@@ -69,7 +70,7 @@ def clean_cursors():
     if not _DB:
         pytest.skip("pas de base")
     try:
-        P._ensure_source_fetch_cursor()
+        SB._ensure_source_fetch_cursor()      # created at startup (WP-17)
     except Exception as e:                                   # noqa: BLE001
         pytest.skip(f"base injoignable : {e}")
     for sid in (SID, OTHER):

@@ -27,36 +27,7 @@ from .variables import _norm_col
 MODEL_DATA_DIR = Path(_os_mod.environ.get("MODEL_DATA_DIR", "/var/lib/literev/model_data"))
 
 
-def _ensure_model_dataset_table():
-    """Suivi des datasets uploadés par scénario pour l'entraînement du modèle."""
-    with engine.begin() as conn:
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS scenario_model_dataset (
-                id              BIGSERIAL PRIMARY KEY,
-                scenario_id     VARCHAR(80) NOT NULL,
-                filename        TEXT,
-                stored_path     TEXT,
-                n_rows          INTEGER,
-                n_cols          INTEGER,
-                columns_json    JSONB,
-                validation_json JSONB,
-                is_active       BOOLEAN DEFAULT TRUE,
-                created_at      TIMESTAMP DEFAULT NOW()
-            )
-        """))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_model_dataset_scenario_active "
-            "ON scenario_model_dataset (scenario_id, is_active)"
-        ))
-        # Données SYNTHÉTIQUES de démo (badge « non réel » dans l'UI) vs données réelles.
-        conn.execute(text("ALTER TABLE scenario_model_dataset ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN DEFAULT FALSE"))
-    logger.info("Table scenario_model_dataset vérifiée/créée.")
-
-
-try:
-    _ensure_model_dataset_table()
-except Exception as _e:
-    logger.warning(f"_ensure_model_dataset_table: {_e}")
+# `scenario_model_dataset` naît au démarrage : schema_boot._ensure_model_dataset_table.
 
 
 def _get_model_spec(scenario_id: str) -> dict | None:
