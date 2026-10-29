@@ -20,7 +20,7 @@ from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sa
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_abstract_sql, relevant_gate_tail_sql)
 from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, RANKED_PASS_MAX,
-                     _federated_boolean, _plain_keywords, _strip_field_tags)
+                     _federated_queries, _plain_keywords, _strip_field_tags)
 from llm_usage import model_for as _model
 
 
@@ -1034,13 +1034,21 @@ def search_live(
     query = row["query"]
     # Le booléen que la recherche fédère (sa stratégie, sinon la requête quand elle est
     # absente ou dégradée) et la variante PubMed, choisis par la même règle que le plan :
-    # une variante PubMed vide faisait interroger PubMed sur la question tapée.
-    general_query, pubmed_query, _from = _federated_boolean(row)
+    # une variante PubMed vide faisait interroger PubMed sur la question tapée. Élargis aux
+    # facettes OU du scénario comme le populate les élargit (`_federated_queries`, sans
+    # appel au modèle) : l'aperçu interrogeait la seule requête principale, plus étroite
+    # que la recherche qu'il montre.
+    fed = _federated_queries(row)
 
     all_results, sources_queried, raw_counts, source_status = _federated_live_search(
-        query, max_per_source, pubmed_query=pubmed_query, general_query=general_query,
+        query, max_per_source, pubmed_query=fed["pubmed"], general_query=fed["general"],
         filters=row.get("filters") or {},
     )
+    # Une facette OU que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.
+    if fed["note"]:
+        for _st in source_status.values():
+            if _st.get("status") != "skipped":
+                _st["query_note"] = "; ".join(n for n in (_st.get("query_note"), fed["note"]) if n)
     new_count = sum(1 for r in all_results if not r["in_local_db"])
 
     # Compteur RÉEL du corpus du scénario (identique à l'onglet Corpus) pour que
@@ -1074,6 +1082,10 @@ def search_live(
         "sources_queried": sources_queried,
         "source_raw_counts": raw_counts,
         "source_status": source_status,
+        # Les facettes OU : combien élargissent la requête, et celles qui n'y sont pas.
+        "facets_federated": fed["or_facets"],
+        "facets_not_shown": fed["untranslated"],
+        "facets_skipped": fed["skipped"],
         # Plus jamais vrai : l'aperçu ne lance rien. Gardé pour les clients qui le lisent.
         "ingesting_background": False,
         # Ce que l'action d'ingestion prendrait : les notices que la bibliothèque n'a pas.

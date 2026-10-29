@@ -1147,7 +1147,8 @@ FACET_WIDEN_MAX_CHARS = 4000
 def _widen_boolean_for_or_facets(boolean: str, pubmed_q: str, sub_queries: Any, combinator: str | None,
                                  translate=None, max_len: int = FACET_WIDEN_MAX_CHARS,
                                  max_pubmed_len: int | None = None,
-                                 skipped: list | None = None) -> tuple[str, str, int]:
+                                 skipped: list | None = None,
+                                 untranslated: list | None = None) -> tuple[str, str, int]:
     """Élargit les requêtes envoyées aux sources LIVE aux facettes UNIES (OU) d'une
     recherche multi-facettes : « (booléen principal) OR (booléen de la facette) ».
 
@@ -1163,7 +1164,11 @@ def _widen_boolean_for_or_facets(boolean: str, pubmed_q: str, sub_queries: Any, 
     d'URL, cf. sources._ncbi_get), sauf `max_pubmed_len` explicite. Une facette qui ne
     tient pas reste hors de la fédération : son texte est ajouté à `skipped`, que la
     recherche enregistre et que la carte PRISMA nomme (un avertissement dans le journal
-    ne le disait à personne). Renvoie (booléen, requête PubMed, nb de facettes ajoutées)."""
+    ne le disait à personne). Quand `untranslated` est donnée, une facette naturelle que
+    `translate` rend None (seul le modèle la traduirait : le plan et le panneau en direct
+    ne lisent que le cache, cf. `_federated_queries`) reste hors de l'élargissement et son
+    texte y est ajouté, au lieu d'être envoyée brute sous une forme que la recherche
+    n'enverra pas. Renvoie (booléen, requête PubMed, nb de facettes ajoutées)."""
     clean = _normalize_sub_queries(sub_queries)
     if len(clean) < 2:
         return boolean, pubmed_q, 0
@@ -1176,6 +1181,9 @@ def _widen_boolean_for_or_facets(boolean: str, pubmed_q: str, sub_queries: Any, 
         if facet["kind"] != "boolean":
             try:
                 gen = translate(facet["text"])
+                if gen is None and untranslated is not None:
+                    untranslated.append(facet["text"])
+                    continue
                 if isinstance(gen, dict) and gen.get("general") and not _strategy_is_degraded(gen, facet["text"]):
                     fb, fp = gen["general"], gen.get("pubmed")
             except Exception as _e:                      # noqa: BLE001 - repli texte brut
@@ -2290,6 +2298,50 @@ def _federated_boolean(row: dict) -> tuple[str, str, str]:
     return query, query, "query"
 
 
+def _facet_label(text_: str, limit: int = 80) -> str:
+    """A facet named in a note: its text, cut at `limit` characters."""
+    t = " ".join((text_ or "").split())
+    return t if len(t) <= limit else t[:limit - 3].rstrip() + "..."
+
+
+def _federated_queries(row: dict, general: str | None = None, pubmed: str | None = None) -> dict[str, Any]:
+    """What the populate federates for a scenario row, with no model call: the boolean and
+    the PubMed variant of `_federated_boolean` (or the `general` and `pubmed` given, a
+    strategy just saved), widened with the scenario's OR facets as the populate widens them
+    (`_widen_boolean_for_or_facets`, same facets, same order, same length bound). The plan
+    and the live panel read it, so neither describes a narrower search than the one that
+    runs. They used to read `search_strategy` alone, so a scenario with an OR facet was
+    planned and previewed on its main boolean only.
+
+    A natural-language facet is translated from the strategy cache only
+    (`_strategy_without_model`), the translation the search will send, since it reads the
+    same cache first: a plan and a preview cost nothing. A facet only the model could
+    translate is left out and named in `untranslated`; a facet the search leaves out too
+    (too long) is named in `skipped`. `note` says both in one line, for each source's note,
+    and is empty when every OR facet is in the query. `source` is where the main boolean
+    came from (`strategy` or `query`)."""
+    source = "strategy"
+    if general is None:
+        general, pubmed, source = _federated_boolean(row)
+    pubmed = pubmed or general
+    combinator = row.get("combinator") if row.get("combinator") in ("union", "intersection") else "union"
+    skipped: list[str] = []
+    untranslated: list[str] = []
+    n_or = 0
+    try:
+        general, pubmed, n_or = _widen_boolean_for_or_facets(
+            general, pubmed, row.get("sub_queries"), combinator,
+            translate=_strategy_without_model, skipped=skipped, untranslated=untranslated)
+    except Exception as _e:                                  # noqa: BLE001 - as the populate
+        logger.warning(f"_federated_queries {row.get('id')}: OR facets: {_e}")
+    notes = ([f'OR facet not shown: "{_facet_label(t)}" has no boolean translation yet; the '
+              f'search writes one with the model and adds it to this query' for t in untranslated]
+             + [f'OR facet sent to no database, too long for the query: "{_facet_label(t)}" '
+                f'(matched in the library only)' for t in skipped])
+    return {"general": general, "pubmed": pubmed, "source": source, "or_facets": n_or,
+            "skipped": skipped, "untranslated": untranslated, "note": "; ".join(notes)}
+
+
 def scenario_source_hash(scenario_id: str, row: dict | None = None) -> str:
     """The key the last search wrote this scenario's source cache under.
 
@@ -2323,15 +2375,33 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
     appeared as failed. The plan is computed with the same renderers and the same limits
     the search uses, so it costs a few milliseconds and no network, and every row now
     carries `sent`: the exact string that database receives, to paste into its own site and
-    check the count LiteRev reports against the count the database reports."""
+    check the count LiteRev reports against the count the database reports.
+
+    The OR facets of a multi-facet scenario widen the planned query as they widen the
+    search's (`_federated_queries`): `query` is the whole boolean federated, and a facet
+    that could not be planned is named in each row's `note`."""
     row = _get_user_scenario_or_404(scenario_id)
     general, pubmed, source = _federated_boolean(row)
-    out = _source_plan_payload(general, pubmed=pubmed)
+    fed = _federated_queries(row, general, pubmed)
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
+    _note_or_facets(out, fed)
     out["scenario_id"] = scenario_id
     # Which text was planned, so a screen never implies the typed question was federated.
     out["planned_from"] = source
+    # The strategy's own PubMed variant, as stored (the screen edits it).
     out["pubmed_query"] = pubmed
     return out
+
+
+def _note_or_facets(payload: dict[str, Any], fed: dict[str, Any]) -> None:
+    """The OR facets of `_federated_queries` on a plan payload: how many widen the query,
+    which ones are not in it, and why, in every row's `note`."""
+    payload["facets_federated"] = fed["or_facets"]
+    payload["facets_not_shown"] = list(fed["untranslated"])
+    payload["facets_skipped"] = list(fed["skipped"])
+    if fed["note"]:
+        for r in payload.get("plan") or []:
+            r["note"] = "; ".join(n for n in (r.get("note"), fed["note"]) if n)
 
 
 # ── Une stratégie collée : gardée telle quelle, vérifiée, une correction PROPOSÉE ──────
@@ -2700,15 +2770,14 @@ def _like_escape(needle: str) -> str:
     return (needle or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _generate_search_strategy(query: str) -> dict:
-    """La stratégie booléenne d'une requête, par le modèle `bulk`. Une phrase est traduite
-    (`general` : booléen ; `pubmed` : MeSH et tags de champ ; `explanation`, `synonyms`).
-    Une stratégie booléenne saisie est gardée TELLE QUELLE, quelle que soit sa longueur, et
-    vérifiée : une erreur réelle donne une correction PROPOSÉE (`proposed_query`,
-    `proposal_reasons`), jamais appliquée (cf. `_finish_strategy`). `entered_query` porte la
-    requête saisie, `input_kind` ce qu'elle était.
+def _strategy_without_model(query: str) -> dict | None:
+    """La stratégie que `_generate_search_strategy` rendrait pour `query`, sans JAMAIS
+    appeler le modèle : celle de son cache (mémoire, puis base), ou, sans clé OpenAI, la
+    requête telle quelle en mode dégradé, comme lui. None quand seul le modèle la donnerait.
 
-    Résultats déterministes mis en cache (mémoire puis base) ; renvoie une COPIE."""
+    La première moitié de `_generate_search_strategy`, qui la lit d'abord : le plan et le
+    panneau en direct, qui ne coûtent rien, traduisent une facette OU par cette fonction
+    (`_federated_queries`) et lisent donc la traduction que la recherche enverra."""
     _strict = _is_boolean_strategy(query)
     _cache_key = _strategy_cache_key(query, _strict)
     _cached = _STRATEGY_CACHE.get(_cache_key)
@@ -2727,10 +2796,27 @@ def _generate_search_strategy(query: str) -> dict:
             return _finish_strategy(query, _srow["strategy"], _strict)
     except Exception as _ce:
         logger.warning(f"_generate_search_strategy DB cache read: {_ce}")
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if not openai_key:
+    if not os.getenv("OPENAI_API_KEY"):
         return _finish_strategy(query, {"general": query, "pubmed": query, "explanation": "",
                                         "synonyms": [], "degraded": True}, _strict)
+    return None
+
+
+def _generate_search_strategy(query: str) -> dict:
+    """La stratégie booléenne d'une requête, par le modèle `bulk`. Une phrase est traduite
+    (`general` : booléen ; `pubmed` : MeSH et tags de champ ; `explanation`, `synonyms`).
+    Une stratégie booléenne saisie est gardée TELLE QUELLE, quelle que soit sa longueur, et
+    vérifiée : une erreur réelle donne une correction PROPOSÉE (`proposed_query`,
+    `proposal_reasons`), jamais appliquée (cf. `_finish_strategy`). `entered_query` porte la
+    requête saisie, `input_kind` ce qu'elle était.
+
+    Résultats déterministes mis en cache (mémoire puis base) ; renvoie une COPIE."""
+    _known = _strategy_without_model(query)
+    if _known is not None:
+        return _known
+    _strict = _is_boolean_strategy(query)
+    _cache_key = _strategy_cache_key(query, _strict)
+    openai_key = os.getenv("OPENAI_API_KEY")
     try:
         from llm_usage import LLMTruncated as _LLMTruncated, MeteredOpenAI as _OAI_ss, json_content as _json_content
         _client = _OAI_ss(api_key=openai_key)
@@ -3106,7 +3192,11 @@ def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
     except Exception as _e:                                  # noqa: BLE001 - the save stands
         logger.warning(f"put_search_strategy cache {scenario_id}: {_e}")
     check = _boolean_syntax_check(general)
-    out = _source_plan_payload(general, pubmed=pubmed)
+    # The plan the next search will follow, OR facets included: the one the strategy tab
+    # reads afterwards (`get_source_query_plan`).
+    fed = _federated_queries(row, general, pubmed)
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
+    _note_or_facets(out, fed)
     # A question written from the PREVIOUS strategy still answers that one. The screen says
     # so and offers to write another: regenerating here would overwrite a sentence the
     # reviewer may have written themselves, and would re-score the corpus on a text nobody
@@ -3389,8 +3479,10 @@ def _url_source_fits_whole(name: str, rendered: str) -> bool:
 #: the same function (audit A2-04, A2-13). Each used to derive its own copy, and the
 #: copies drifted: the panel gave PubMed the raw boolean where the search gives it the
 #: portable one, and the plan showed OpenAlex an operator-capped reduction that the search
-#: never sends. `tests/test_the_live_panel_says_what_it_did.py` runs the populate and pins
-#: what it sends against the plan and the panel.
+#: never sends. The boolean they are handed is one too: `_federated_queries`, the strategy
+#: widened with the scenario's OR facets as the populate widens it (the plan and the panel
+#: used to read the main boolean alone). `tests/test_the_live_panel_says_what_it_did.py`
+#: runs the populate and pins what it sends against the plan's route and the panel's route.
 def pubmed_source_query(boolean: str, pubmed: str | None = None) -> str:
     """The query PubMed receives, before its year bounds and its preprint exclusion
     (`pubmed_source_term`): the strategy's PubMed variant (else the boolean), OR the
