@@ -204,20 +204,15 @@ def has_fulltext_chunk_sql(doc: str = "d") -> str:
     lien, sans un mot de texte derrière. La question s'écrivait de trois façons (le
     drapeau, un seul type de morceau, les deux types), dans le digest, le panneau de
     complétude, l'enrichissement, les compteurs, le portrait et l'extraction, et leurs
-    chiffres ne s'accordaient pas (audit A5-11). VRAI ou FAUX, jamais NULL. Pur."""
-    return (f"EXISTS (SELECT 1 FROM document_chunk _ftc WHERE _ftc.document_id = {doc}.id"
-            f" AND _ftc.chunk_type IN ({_fulltext_types_sql()}))")
+    chiffres ne s'accordaient pas (audit A5-11). VRAI ou FAUX, jamais NULL. Pur.
 
-
-def held_fulltext_ids_sql() -> str:
-    """Les documents dont on DÉTIENT le texte intégral, en UN ensemble : la règle même de
-    `has_fulltext_chunk_sql`, écrite pour un `id IN (...)` dans un WHERE, que PostgreSQL
-    lit une fois (une semi-jointure, servie par `ix_doc_chunk_type`). Le prédicat corrélé
-    posé dans un `COUNT(*) FILTER` est sondé ligne à ligne : sur le million de lignes de la
-    bibliothèque, deux sondes par ligne pour le seul statut global de l'enrichissement.
-    Pur."""
-    return (f"SELECT _fth.document_id FROM document_chunk _fth"
-            f" WHERE _fth.chunk_type IN ({_fulltext_types_sql()})")
+    Elle se lit sur la COLONNE `literature_document.has_fulltext_chunk`, que la base tient
+    juste par ses triggers sur `document_chunk` (`schema_boot._ensure_fulltext_chunk_flag`),
+    et non plus par un EXISTS corrélé sur les morceaux : sondé ligne à ligne dans les
+    prédicats du worker et des panneaux, il empêchait les plans parallèles (la requête du
+    worker passait de 2 à 10 s, le statut global de 1,3 à 5,2 s). La règle ne change pas :
+    un morceau de type `FULLTEXT_CHUNK_TYPES` rangé, et rien d'autre."""
+    return f"({doc}.has_fulltext_chunk IS TRUE)"
 
 
 def _fulltext_types_sql() -> str:

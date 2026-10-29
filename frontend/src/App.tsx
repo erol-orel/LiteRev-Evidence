@@ -784,19 +784,25 @@ function ForceIndexButton({ onDone }: { onDone?: () => void }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [warn, setWarn] = useState(false);
   if (!hasApiKey()) return null;
   const run = async () => {
     setBusy(true);
     setMsg(null);
+    setWarn(false);
     try {
       const r = await embedPending();
+      // Une pause dit laquelle (quota, clé, modèle refusé) : « quota OpenAI » pour toutes
+      // faisait attendre un quota qui n'était pas en cause. Un arrêt en cours dit sa cause.
+      setWarn(Boolean(r.cooldown || r.error));
       setMsg(
         r.cooldown
-          ? t("stats.forceIndexCooldown")
-          : `${t("stats.forceIndexDone")}: ${r.embedded}${typeof r.remaining === "number" ? ` · ${r.remaining.toLocaleString()} ${t("stats.forceIndexRemaining")}` : ""}`
+          ? t("stats.forceIndexCooldown").replace("{reason}", r.reason || "OpenAI")
+          : `${t("stats.forceIndexDone")}: ${r.embedded}${typeof r.remaining === "number" ? ` · ${r.remaining.toLocaleString()} ${t("stats.forceIndexRemaining")}` : ""}${r.error ? ` · ${t("stats.forceIndexStopped").replace("{error}", r.error)}` : ""}`
       );
       onDone?.();
     } catch (e) {
+      setWarn(true);
       setMsg(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -812,7 +818,7 @@ function ForceIndexButton({ onDone }: { onDone?: () => void }) {
         <RefreshCw size={11} className={busy ? "animate-spin" : ""} />
         {busy ? t("stats.forceIndexing") : t("stats.forceIndex")}
       </button>
-      {msg && <span className="text-[11px] text-forest-400">{msg}</span>}
+      {msg && <span className={`text-[11px] ${warn ? "text-gold-300" : "text-forest-400"}`}>{msg}</span>}
     </div>
   );
 }

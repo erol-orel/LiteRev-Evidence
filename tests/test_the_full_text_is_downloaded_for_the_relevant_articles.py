@@ -20,7 +20,10 @@ def test_an_article_without_a_text_is_one_without_a_full_text_chunk():
     # The batch's predicate (`fulltext_todo_sql`), which the panel's `todo` reads too.
     assert "fulltext_todo_sql(" in src and "has_fulltext" not in src
     assert "NO_FULLTEXT_CHUNK_SQL" in inspect.getsource(P.fulltext_todo_sql)
-    assert "document_chunk" in P.NO_FULLTEXT_CHUNK_SQL and "fulltext_section" in P.NO_FULLTEXT_CHUNK_SQL
+    # A stored full-text chunk, read on the column the database keeps right through its
+    # triggers on `document_chunk`, never the link flag `has_fulltext` (Cost PR C, B).
+    assert P.NO_FULLTEXT_CHUNK_SQL == "NOT (ld.has_fulltext_chunk IS TRUE)"
+    assert "document_chunk" not in P.NO_FULLTEXT_CHUNK_SQL
     assert "scenario_scope_sql(scope" in src
 
 

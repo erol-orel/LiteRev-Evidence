@@ -104,6 +104,8 @@ def corpus(db_conn):
             "document_id bigint NOT NULL REFERENCES literature_document(id) ON DELETE CASCADE,"
             "chunk_index int DEFAULT 0, content text, chunk_type text, embedding text,"
             "created_at timestamp DEFAULT now())")
+        # The stored flag `has_fulltext_chunk` and its triggers, on this new table (Cost PR C).
+        main._ensure_fulltext_chunk_flag(full=True)
         cur.execute(
             "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
             "similarity_score double precision, rerank_score double precision,"
