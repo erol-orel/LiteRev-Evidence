@@ -228,6 +228,27 @@ def test_the_embedding_status_counts_what_the_worker_will_do(chunks):
     assert st["given_up_docs"] == 1
     assert st["status"] == "partial"
 
+    # A full-text document whose sections were ALL refused three times, its summary
+    # embedded: nothing of its full text is pending, and none of it is searchable. It is
+    # not complete in full text (it was, by "nothing pending" alone), and it stays
+    # indexed by its summary.
+    with chunks.cursor() as cur:
+        cur.execute("INSERT INTO literature_document (id, title, source, abstract) "
+                    "VALUES (9704, 'Doc 9704', 'pubmed', 'A summary long enough for the worker.')")
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) "
+                    "VALUES (%s, 9704, 0.9)", (SID,))
+        for i, (kind, emb, attempts) in enumerate((("title_abstract", "[1]", 0),
+                                                   ("fulltext_section", None, 3),
+                                                   ("fulltext_section", None, 3))):
+            cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, "
+                        "embedding, embedding_attempts) VALUES (9704, %s, %s, %s, %s, %s)",
+                        (20 + i, "A section long enough for the worker to embed it.", kind, emb, attempts))
+    st = main.get_user_scenario_embedding_status(SID)
+    ft = st["fulltext"]
+    assert (ft["total_docs"], ft["docs_fully_embedded"], ft["docs_pending"]) == (2, 0, 1)
+    assert (ft["embedded_chunks"], ft["pending_chunks"]) == (1, 1)
+    assert st["given_up_chunks"] == 4 and st["given_up_docs"] == 1
+
 
 def test_a_corpus_whose_only_leftovers_were_given_up_is_complete(chunks):
     with chunks.cursor() as cur:
@@ -240,6 +261,58 @@ def test_a_corpus_whose_only_leftovers_were_given_up_is_complete(chunks):
     assert st["docs_pending"] == 0 and st["given_up_docs"] == 1
     ao = st["abstract_only"]
     assert (ao["total_docs"], ao["pending_docs"], ao["embedded_docs"]) == (3, 0, 2)
+    # 9702: two sections embedded and one given up. Complete in full text: the refused
+    # section will never carry a vector, and the full text is searchable through the others.
+    assert st["fulltext"]["docs_fully_embedded"] == 1
+
+
+def test_a_document_the_chunker_cannot_cut_is_not_pending(chunks):
+    """A document without a chunk waits only if the chunker can still cut it. 'Erratum.'
+    with no abstract (under 30 characters) and a record outside the literev context never
+    get a chunk (`_backfill_title_abstract_chunks`): counted as pending, they held the
+    indexing card in progress, read every 15 s, for good."""
+    with chunks.cursor() as cur:
+        # The chunker writes created_at, which a table built by an older test may lack.
+        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT now()")
+        cur.execute("UPDATE document_chunk SET embedding = '[1]' WHERE document_id BETWEEN 9700 AND 9703 "
+                    "AND COALESCE(embedding_attempts, 0) < 3")
+        for doc, title, abstract, ctx in (
+                (9705, "Erratum.", None, "literev"),
+                (9706, "A record long enough to be cut", "An abstract of its own.", "literev"),
+                (9707, "A record kept in another context of the library", "Its abstract.", "gesica")):
+            cur.execute("INSERT INTO literature_document (id, title, source, abstract, project_context) "
+                        "VALUES (%s, %s, 'pubmed', %s, %s)", (doc, title, abstract, ctx))
+            cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) "
+                        "VALUES (%s, %s, 0.9)", (SID, doc))
+    st = main.get_user_scenario_embedding_status(SID)
+    assert (st["chunkless"], st["chunkless_pending"], st["chunkless_uncuttable"]) == (3, 1, 2)
+    assert st["status"] == "partial"                           # 9706 is still to cut
+    assert st["counts"]["chunkless_uncuttable"] == 2
+
+    # The chunker's own rule agrees: it cuts 9706 and leaves the two others.
+    assert R._backfill_title_abstract_chunks(SID) == 1
+    st = main.get_user_scenario_embedding_status(SID)
+    assert (st["chunkless"], st["chunkless_pending"], st["chunkless_uncuttable"]) == (2, 0, 2)
+    assert st["total_pending_chunks"] == 1                      # 9706's new summary
+
+    with chunks.cursor() as cur:
+        cur.execute("UPDATE document_chunk SET embedding = '[1]' WHERE document_id = 9706")
+    st = main.get_user_scenario_embedding_status(SID)
+    # Nothing left for the worker nor the chunker: complete, the two uncut documents
+    # neither indexed nor in progress (the card shows them apart).
+    assert st["status"] == "complete", st["status_label"]
+    assert (st["chunkless_pending"], st["chunkless_uncuttable"], st["total_pending_chunks"]) == (0, 2, 0)
+
+
+def test_the_chunker_rule_is_written_once():
+    from api.scenario_store import scenario_counts_sql, title_abstract_cuttable_sql
+    rule = title_abstract_cuttable_sql("ld")
+    backfill = inspect.getsource(R._backfill_title_abstract_chunks)
+    assert "WHERE {title_abstract_cuttable_sql('ld')}" in backfill and ">= 30" not in backfill
+    assert "project_context = 'literev'" in rule and ">= 30" in rule and "is_duplicate IS NOT TRUE" in rule
+    # The cheap test on the row first, so the chunk lookup runs for the rare failure only.
+    sql = scenario_counts_sql()
+    assert f"{title_abstract_cuttable_sql('d')} IS NOT TRUE AND NOT EXISTS" in sql
 
 
 def _plan_nodes(node):
@@ -277,22 +350,45 @@ def test_the_embedding_status_runs_without_jit(chunks):
 
 # ── the corpus route: a later page reads its articles only ───────────────────
 
+_FIRST_PAGE_KEYS = ("total", "counts", "filtered_total", "year_distribution", "source_distribution",
+                    "source_breakdown", "above_threshold", "relevant")
+
+
 def test_a_later_page_of_the_corpus_skips_the_counters_and_the_distributions(chunks, monkeypatch):
     calls: list[str] = []
     real = SC.scenario_counts
     monkeypatch.setattr(SC, "scenario_counts", lambda *a, **k: calls.append("counts") or real(*a, **k))
-    first = main.get_user_scenario_corpus(SID, limit=2, offset=0, abstract_chars=None)
+    # The flag is ignored on the first page, which always carries everything.
+    first = main.get_user_scenario_corpus(SID, limit=2, offset=0, abstract_chars=None, page_only=True)
     assert calls == ["counts"] and first["page_only"] is False
     assert first["total"] == 4 and first["year_distribution"] is not None and "counts" in first
     with _statements() as seen:
-        later = main.get_user_scenario_corpus(SID, limit=2, offset=2, abstract_chars=None)
+        later = main.get_user_scenario_corpus(SID, limit=2, offset=2, abstract_chars=None, page_only=True)
     assert calls == ["counts"], "a later page does not recount the scenario"
     assert later["page_only"] is True and len(later["articles"]) == 2
-    for key in ("total", "counts", "filtered_total", "year_distribution", "source_distribution",
-                "source_breakdown", "above_threshold", "relevant"):
+    for key in _FIRST_PAGE_KEYS:
         assert key not in later, key
     assert not any("GROUP BY d.year" in s or "GROUP BY d.source" in s for s in seen)
     assert {a["id"] for a in first["articles"]} | {a["id"] for a in later["articles"]} == {9700, 9701, 9702, 9703}
+
+
+def test_a_later_page_without_the_flag_is_answered_whole(chunks):
+    """The slim later page is asked for, never assumed. A screen loaded before it replaced
+    its data with the page it received ({...next, articles: [...]}): without `total` and
+    the distributions, its corpus tab threw on the next render, for every tab left open
+    across the deploy. Without the flag, a later page is answered as before."""
+    later = main.get_user_scenario_corpus(SID, limit=2, offset=2, abstract_chars=None)
+    assert later["page_only"] is False and len(later["articles"]) == 2
+    for key in _FIRST_PAGE_KEYS:
+        assert key in later, key
+    assert later["total"] == 4 and later["counts"]["total"] == 4
+    assert sum(r["count"] for r in later["source_distribution"]) == 4
+    # Through HTTP: the query parameter, read by FastAPI.
+    c = _client()
+    slim = c.get(f"/user-scenarios/{SID}/corpus", params={"limit": 2, "offset": 2, "page_only": "true"}).json()
+    whole = c.get(f"/user-scenarios/{SID}/corpus", params={"limit": 2, "offset": 2}).json()
+    assert slim["page_only"] is True and "total" not in slim
+    assert whole["page_only"] is False and whole["total"] == 4
 
 
 # ── GET /settings ────────────────────────────────────────────────────────────

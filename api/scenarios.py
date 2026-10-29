@@ -1316,6 +1316,7 @@ def get_user_scenario_corpus(
     abstract_chars: int | None = Query(None, ge=0, le=20000),
     sort: str = "relevance",
     no_abstract: bool = False,
+    page_only: bool = False,
 ) -> dict[str, Any]:
     """
     Retourne le corpus d'articles pour un scénario utilisateur.
@@ -1346,12 +1347,16 @@ def get_user_scenario_corpus(
     Ces deux paramètres filtrent la VUE : `total` reste la taille du corpus et
     `filtered_total` dit combien d'articles la vue retient.
 
-    A LATER PAGE (`offset > 0`, "load more") carries its articles and nothing it shares
-    with the first one: the counters (`scenario_counts`), the filtered total and the two
-    distributions are those of the first page, which the screen keeps, and they were
-    recomputed over the whole scenario for every page (audit A4-20). Such an answer says
-    so (`page_only: true`) and omits those keys, so that merging it over the first page
-    keeps them.
+    A LATER PAGE asked with `page_only=true` (`offset > 0`, "load more") carries its
+    articles and nothing it shares with the first one: the counters (`scenario_counts`),
+    the filtered total and the two distributions are those of the first page, which the
+    screen keeps, and they were recomputed over the whole scenario for every page (audit
+    A4-20). Such an answer says so (`page_only: true`) and omits those keys, so that
+    merging it over the first page keeps them. The slim answer is asked for, never
+    assumed: a later page without the flag is answered whole, as before, because a
+    screen loaded before this change replaces its data with the page it receives, and
+    without `total` or the distributions its corpus tab threw on the next render. The
+    flag is ignored on the first page, which always carries everything.
     """
     from .relevance import _maybe_autorerank, _rerank_job_active  # lazy: relevance is loaded after this module
     if sort not in ("relevance", "year_desc", "year_asc"):
@@ -1430,7 +1435,9 @@ def get_user_scenario_corpus(
     _screated = row.get("created_at")
     _filtered = bool(year_from or year_to or source or fulltext_only or _terms or relevant_only
                      or no_abstract)
-    first_page = offset == 0
+    # The whole answer, unless a later page asks for its articles only (`page_only`). A
+    # direct caller gets the plain default, False.
+    whole = not (offset > 0 and page_only is True)
     counts: dict[str, Any] = {}
     filtered_total = None
     unscored = 0
@@ -1451,10 +1458,10 @@ def get_user_scenario_corpus(
         # Les filtres de la vue (année, source, texte intégral) ne changent PAS la
         # taille du corpus ; quand il y en a, on compte à part la vue filtrée et on
         # renvoie les deux - `total` reste le corpus, `filtered_total` la vue.
-        if first_page:
+        if whole:
             counts = scenario_counts(scenario_id, threshold=eff_threshold, conn=conn)
             unscored = counts["unscored"]
-        if first_page and _filtered:
+        if whole and _filtered:
             filtered_total = int(conn.execute(text(f"""
                 SELECT COUNT(*)
                 FROM literature_document d
@@ -1497,13 +1504,13 @@ def get_user_scenario_corpus(
             LIMIT :limit OFFSET :offset
         """), {**params, 'threshold': eff_threshold, 'screated': _screated,
                **({'abstract_chars': int(abstract_chars)} if abstract_chars is not None else {})}).mappings().all()
-        if first_page:
+        if whole:
             year_dist, source_dist, source_breakdown = _corpus_distributions(
                 conn, where, {k: v for k, v in params.items() if k not in ('limit', 'offset')}, _screated)
 
     # Auto-score : si des articles ne sont pas encore scorés, on lance le rerank
     # en arrière-plan (une fois). Le seuil devient alors exploitable. La première page
-    # l'a déjà demandé : une page suivante ne relit pas les compteurs pour le savoir.
+    # l'a déjà demandé : une page suivante (`page_only`) ne relit pas les compteurs pour le savoir.
     rerank_running = _maybe_autorerank(scenario_id) if unscored > 0 else False
 
     out: dict[str, Any] = {
@@ -1519,10 +1526,10 @@ def get_user_scenario_corpus(
         "limit": limit,
         "abstract_truncated": abstract_chars is not None,
         "articles": [dict(a) for a in articles],
-        "page_only": not first_page,
+        "page_only": not whole,
         "is_user_scenario": True,
     }
-    if not first_page:
+    if not whole:
         return out
     total = counts["total"]
     with_fulltext = counts["with_fulltext"]
@@ -1556,7 +1563,8 @@ def _corpus_distributions(conn, where: str, params: dict[str, Any],
                           screated: Any) -> tuple[list, list, dict[str, int]]:
     """The two distributions of the corpus view (by year, by source) and the source badges
     of the search page, over the view's WHERE (`params` binds it, without the page's
-    `limit` and `offset`). Read for the first page only (cf. get_user_scenario_corpus)."""
+    `limit` and `offset`). Not read for a later page asked with `page_only` (cf.
+    get_user_scenario_corpus)."""
     year_dist = conn.execute(text(f"""
         SELECT d.year, COUNT(*) AS cnt
         FROM literature_document d
@@ -2464,6 +2472,13 @@ def embedding_status_sql() -> str:
       the counter disagreed with the worker both ways. What the worker gives up on is
       counted apart: `given_up_chunks`, and `given_up_docs`, the documents left with no
       vector at all and nothing pending, which are neither indexed nor in progress.
+    - A document is complete in full text (`ft_docs_complete`, served as
+      `docs_fully_embedded`) when nothing of its full text is pending AND at least one of
+      its sections carries a vector. "Nothing pending" alone counted a document whose
+      sections were all given up, none searchable, as complete in full text. A section
+      given up beside embedded ones does not hold the document back: too short to carry
+      a vector (20 characters or fewer), it never will, and the full text is searchable
+      through the others.
       Pure."""
     from .pipeline import _EMB_TODO_SQL     # lazy: pipeline is loaded after this module
     return f"""
@@ -2504,7 +2519,8 @@ def embedding_status_sql() -> str:
             COUNT(*) FILTER (WHERE has_ta AND NOT has_ft AND ta_pending) AS abstract_only_pending,
             COUNT(*) FILTER (WHERE has_ta AND NOT has_ft AND ta_embedded) AS abstract_only_embedded,
             COUNT(*) FILTER (WHERE has_ft) AS ft_total_docs,
-            COUNT(*) FILTER (WHERE has_ft AND ft_pending_chunks = 0) AS ft_docs_complete,
+            COUNT(*) FILTER (WHERE has_ft AND ft_pending_chunks = 0
+                               AND ft_embedded_chunks > 0) AS ft_docs_complete,
             COUNT(*) FILTER (WHERE ft_pending_chunks > 0) AS ft_docs_pending,
             COALESCE(SUM(ft_chunks), 0) AS ft_total_chunks,
             COALESCE(SUM(ft_pending_chunks), 0) AS ft_pending_chunks,
@@ -2569,6 +2585,11 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
 
     corpus_total = counts["total"]
     chunkless = counts["chunkless"]
+    # A document without a chunk waits only if the chunker can still cut it
+    # (`title_abstract_cuttable_sql`): 'Erratum.' with no abstract never gets a chunk, and
+    # counted as pending it kept the indexing card in progress, read every 15 s, for good.
+    chunkless_uncuttable = min(chunkless, counts.get("chunkless_uncuttable", 0))
+    chunkless_pending = chunkless - chunkless_uncuttable
     ft_total = int(ch["ft_total_docs"] or 0)
     ft_pending_docs = int(ch["ft_docs_pending"] or 0)
     ft_total_chunks = int(ch["ft_total_chunks"] or 0)
@@ -2618,9 +2639,9 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     # Ce qui change, c'est qu'aucun bouton ne suit : `cohere_disabled` dit pourquoi.
     cohere_partial = cohere_configured and rank_reranked > 0 and not cohere_ready
 
-    if chunkless > 0:
+    if chunkless_pending > 0:
         status = "partial"
-        status_label = f"{chunkless} document(s) pas encore découpé(s) (sans chunk) - invisibles à la recherche"
+        status_label = f"{chunkless_pending} document(s) pas encore découpé(s) (sans chunk) - invisibles à la recherche"
     elif total_pending_chunks == 0 and ta_total > 0:
         status = "complete"
         status_label = "All embeddings complete"
@@ -2636,7 +2657,12 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
         "status": status,
         "status_label": status_label,
         "corpus_total": corpus_total,
+        # Every document without a chunk, then split: those the chunker will still cut
+        # (pending, the card waits for them) and those it never will (too little text,
+        # or outside the literev context), counted apart like `given_up_docs`.
         "chunkless": chunkless,
+        "chunkless_pending": chunkless_pending,
+        "chunkless_uncuttable": chunkless_uncuttable,
         "counts": counts,
         "abstract_only": {
             "total_docs": abstract_only_total,
@@ -2666,7 +2692,7 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
         # The documents those leave with no vector at all and nothing pending: the
         # Assistant's search cannot reach them, so the indexing card counts them apart,
         # neither indexed nor in progress (corpus_total = indexed + docs_pending +
-        # chunkless + given_up_docs).
+        # chunkless_pending + given_up_docs + chunkless_uncuttable).
         "given_up_docs": int(ch["given_up_docs"] or 0),
         # ── Pertinence (ranking) : compteurs réels du classement affiché ─────────
         # Découplé de l'indexation RAG : `scored`/`reranked` portent sur les scores

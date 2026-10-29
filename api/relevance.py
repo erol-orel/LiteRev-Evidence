@@ -50,6 +50,7 @@ from .scenario_store import (
     scenario_threshold_sql,
     scenario_unscored_count,
     screening_status_sql,
+    title_abstract_cuttable_sql,
     unscored_sql,
 )
 from .search import (
@@ -2123,9 +2124,9 @@ def _backfill_title_abstract_chunks(scenario_id: str | None = None) -> int:
                        'title_abstract', now()
                 FROM literature_document ld
                 {scope}
-                WHERE ld.project_context = 'literev'
-                  AND ld.is_duplicate IS NOT TRUE
-                  AND length(btrim(coalesce(ld.title, '') || ' ' || coalesce(ld.abstract, ''))) >= 30
+                -- The chunker's rule, written once (scenario_store): the indexing card
+                -- reads it too, to tell a document still to cut from one never cut.
+                WHERE {title_abstract_cuttable_sql('ld')}
                   AND NOT EXISTS (
                       SELECT 1 FROM document_chunk c
                       WHERE c.document_id = ld.id AND c.chunk_type = 'title_abstract'

@@ -94,6 +94,21 @@ describe("useEmbeddingStatus", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);                    // done: no more reads
   });
 
+  it("stops reading when only documents the chunker will never cut are left", async () => {
+    // A scenario holding 'Erratum.' with no abstract: no chunk, ever. The card read the
+    // status every 15 s for as long as it stayed on screen.
+    vi.useFakeTimers();
+    vi.stubGlobal("IntersectionObserver", undefined);             // taken to be on screen
+    const fetchMock = vi.fn().mockResolvedValue(answer({
+      total_pending_chunks: 0, chunkless: 1, chunkless_pending: 0, chunkless_uncuttable: 1 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Panel />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5 * EMBEDDING_STATUS_POLL_MS); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("reads nothing while the tab is in the background, and keeps the pace when it comes back", async () => {
     // An IntersectionObserver sends nothing when the tab is hidden: the panel stayed "in
     // view" and a tab left open on a corpus being indexed read the status for nobody.

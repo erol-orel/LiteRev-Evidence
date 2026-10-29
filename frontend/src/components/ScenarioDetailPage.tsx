@@ -3262,10 +3262,11 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
     setLoadingMore(true);
     fetchScenarioCorpus(scenarioId, {
       limit: CORPUS_PAGE_SIZE, offset: data.articles.length, abstractChars: ABSTRACT_EXCERPT_CHARS,
+      pageOnly: true,
       ...(threshold != null ? { threshold } : {}), ...search,
     })
-      // Une page suivante ne porte que ses articles (`page_only`) : les compteurs et les
-      // répartitions de la première restent.
+      // Une page suivante demandée avec `pageOnly` ne porte que ses articles : les
+      // compteurs et les répartitions de la première restent.
       .then((next) => setData((prev) => (prev ? appendCorpusPage(prev, next) : next)))
       .catch((e) => setError(e.message))
       .finally(() => setLoadingMore(false));
@@ -4822,8 +4823,9 @@ function RagSection({ scenarioId, detail }: { scenarioId: string; detail: Scenar
         // Progrès réconcilié AU NIVEAU DOCUMENT (indexés + en cours + abandonnés ==
         // total) : un document dont le résumé et les sections attendent tous deux compte
         // une fois (`docs_pending`), et un document sans vecteur que le worker ne
-        // reprendra plus n'est ni indexé ni en cours (`given_up_docs`).
-        const { total, chunkless, pendingChunks, pendingDocs, givenUpDocs, indexedDocs, complete } =
+        // reprendra plus n'est ni indexé ni en cours (`given_up_docs`), pas plus qu'un
+        // document que le découpage ne prendra jamais (`chunkless_uncuttable`).
+        const { total, uncuttableDocs, pendingChunks, pendingDocs, givenUpDocs, indexedDocs, complete } =
           indexingCoverage(embeddingStatus);
         return (
           <div className={`rounded-2xl border px-4 py-3 flex items-start gap-3 ${complete ? 'border-forest-500/20 bg-forest-500/5' : 'border-gold-500/20 bg-gold-500/5'}`}>
@@ -4847,9 +4849,10 @@ function RagSection({ scenarioId, detail }: { scenarioId: string; detail: Scenar
                   {t("scenarioDetail.rag.givenUpDocs").replace("{n}", givenUpDocs.toLocaleString())}
                 </p>
               )}
-              {chunkless > 0 ? (
-                <p className="text-[10px] text-gold-300">{t("scenarioDetail.rag.chunklessWarningPrefix")}{chunkless}{t("scenarioDetail.rag.chunklessWarningSuffix")}</p>
-              ) : complete ? (
+              {uncuttableDocs > 0 && (
+                <p className="text-[10px] text-gold-300" data-testid="indexing-uncuttable">{t("scenarioDetail.rag.chunklessWarningPrefix")}{uncuttableDocs}{t("scenarioDetail.rag.chunklessWarningSuffix")}</p>
+              )}
+              {complete ? (
                 <p className="text-[10px] text-forest-400">{t("scenarioDetail.rag.coverageComplete")}</p>
               ) : (
                 <p className="text-[10px] text-white/40">
