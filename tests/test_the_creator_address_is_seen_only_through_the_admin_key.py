@@ -36,6 +36,23 @@ ADDRESS = "198.51.100.77"
 OWNER = "creator-address@example.org"
 
 
+def _ensure_tables(cur) -> bool:
+    """The tables and columns the scenario routes read, whatever an earlier test left: a test
+    that drops `literature_document`, `article_scenarios` and `document_chunk` and recreates
+    the first two with a few columns left the list and the detail answering 500 in the full
+    suite. Returns True when `document_chunk` had to be created (dropped at teardown)."""
+    from conftest import ensure_document_columns
+    cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
+    cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
+                "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
+    created_chunk_table = ensure_document_columns(cur)
+    for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
+        cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
+    cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
+    main._ensure_learning_tables()
+    return created_chunk_table
+
+
 @pytest.fixture()
 def scenario(db_conn, monkeypatch):
     """A scenario created from ADDRESS (owned, so by-owner lists it), one with no address, the
@@ -46,6 +63,7 @@ def scenario(db_conn, monkeypatch):
     main._ensure_user_scenarios_table()
     SC._ensure_pipeline_done_at()
     with db_conn.cursor() as cur:
+        created_chunk_table = _ensure_tables(cur)
         cur.execute("DELETE FROM user_scenarios WHERE id = ANY(%s)", ([SID, BARE],))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_lang, pinned, "
                     "owner_email, created_ip) VALUES (%s, 'Creator address', 'measles outbreak', 'boolean', "
@@ -55,6 +73,8 @@ def scenario(db_conn, monkeypatch):
     yield SID
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM user_scenarios WHERE id = ANY(%s)", ([SID, BARE],))
+        if created_chunk_table:
+            cur.execute("DROP TABLE IF EXISTS document_chunk")
     C.admin_failures.clear()
     AD.bust_monitor_cache()
 
