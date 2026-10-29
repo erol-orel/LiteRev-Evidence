@@ -208,7 +208,8 @@ erDiagram
   cost `LLM_DAILY_COST_BUDGET_USD` (10) at the prices of `llm_usage.prices()`, every
   call is refused until the next midnight there. The background worker pauses until
   then and resumes by itself; a pipeline whose own paid steps were refused (its
-  `llm_usage.CeilingScope`, or a step that reports the ceiling) is marked
+  `llm_usage.CeilingScope`, or a step that reports the ceiling, or the extraction it
+  left running, when it ends: `extraction.when_extraction_ends`) is marked
   `pipeline_budget_paused_at`, and relaunched once the next day if the scenario was new
   at that refusal (`schema_boot.budget_resume_sql`).
 - **Every extraction reads all the relevant articles.** Above the threshold or included

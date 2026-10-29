@@ -101,7 +101,11 @@ In platform.openai.com:
   caller's call while it ran does not count) ends with `pipeline_budget_paused_at`: if the
   scenario was new at that refusal, it is relaunched once the next day by the background
   worker; otherwise its card says it waits for the budget and "Rebuild everything" resumes
-  it.
+  it. An extraction the pipeline left running in the background (past
+  `PIPELINE_EXTRACTION_WAIT_S`) settles the run when it ends: stopped by the ceiling, the
+  run waits for the budget by the same rule; otherwise the pipeline counts as finished
+  (`pipeline_done_at`). A scoring pass refused by the ceiling stops at the first refused
+  batch, charges no attempt to any article, and re-arms after midnight.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
   Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`,
   `daily_cost_budget_usd`, `budget_resets_at`, and `estimated_usd` per row):
@@ -382,9 +386,14 @@ Then:
   never through a full pipeline (`pipeline_done_at` empty) and created less than
   `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago, within `PIPELINE_RESTART_BUDGET` (3)
   relaunches. An existing scenario's interrupted pipeline or search is not relaunched:
-  it is marked interrupted (`pipeline_status` failed, `populate_status` error,
-  `pipeline_step` interrupted), leaves `/activity`, its card says so, and "Rebuild
-  everything" on the card runs it again. The log has one `Startup:` line per decision
+  it is marked interrupted (a pipeline: `pipeline_status` failed and `pipeline_step`
+  interrupted; a search: `populate_status` error and `populate_interrupted_at`, cleared by
+  the next search or pipeline), leaves `/activity`, its card says so, and "Rebuild
+  everything" on the card runs it again. On the deploy that adds `pipeline_done_at`, a
+  one-time backfill dates it for every scenario whose pipeline status is done or that holds
+  an LLM brief, recommended actions or variables, and, for one older than 48 hours, a
+  clustering or an evidence portrait (the search and the Evidence tab write those before
+  any pipeline). The log has one `Startup:` line per decision
   ("scénario neuf ... relancé" or "scénario existant ... non relancé"). A scenario
   presented after a deploy that was mid-pipeline must be relaunched by hand; the
   preflight still warns when the API restarted recently. Every search runs the full pipeline once its

@@ -535,11 +535,13 @@ def _count_restart(scenario_id: str) -> int:
 # créé il y a moins de RELAUNCH_NEW_SCENARIO_HOURS heures (48 par défaut) : la borne d'âge
 # empêche un scénario resté bloqué depuis septembre de passer pour neuf à jamais. Le reste
 # est EXISTANT : son pipeline ou sa recherche interrompus ne sont pas relancés, ils sont
-# marqués interrompus (`pipeline_step` = INTERRUPTED_STEP), sortent de GET /activity, et la
-# carte du scénario dit qu'on peut les relancer d'ici (« Tout recalculer »).
+# marqués interrompus (le pipeline par `pipeline_step` = INTERRUPTED_STEP, la recherche par
+# `populate_interrupted_at`), sortent de GET /activity, et la carte du scénario dit qu'on
+# peut les relancer d'ici (« Tout recalculer »).
 
-#: La valeur de `pipeline_step` d'un pipeline ou d'une recherche interrompus par un
-#: redémarrage et non relancés : la carte du scénario la lit pour le dire.
+#: La valeur de `pipeline_step` d'un pipeline interrompu par un redémarrage et non relancé :
+#: la carte du scénario la lit pour le dire. (Une recherche interrompue a sa propre marque,
+#: `populate_interrupted_at` : elle laisse l'étape du pipeline telle qu'elle était.)
 INTERRUPTED_STEP = "interrupted"
 
 
@@ -603,9 +605,17 @@ def budget_pause_resumes_alone(scenario_id: str) -> bool:
 
 def _mark_orphan_stopped(scenario_id: str, lang: str | None = None) -> None:
     """Un pipeline ou une recherche que le redémarrage a tués et qu'on ne relance pas : en
-    base, failed (la recherche error), `pipeline_step` à INTERRUPTED_STEP, donc hors de
-    GET /activity ; en mémoire, un job en erreur qui le dit, pour /pipeline/status et
-    /populate/status. Mêmes valeurs de statut qu'avant : l'interface les connaît."""
+    base, failed (la recherche error), donc hors de GET /activity ; en mémoire, un job en
+    erreur qui le dit, pour /pipeline/status et /populate/status. Mêmes valeurs de statut
+    qu'avant : l'interface les connaît.
+
+    Chacun garde sa marque. Le pipeline interrompu : `pipeline_step` à INTERRUPTED_STEP. La
+    recherche interrompue : `populate_interrupted_at`, effacée par la recherche ou le
+    pipeline suivants (`_launch_populate_job`, `_launch_full_pipeline`). La recherche
+    écrivait aussi `pipeline_step` : l'étape « done » d'un pipeline fini était perdue, et
+    une fois la recherche relancée et finie sans pipeline derrière (AUTO_PIPELINE_AFTER_SEARCH=0,
+    ou un corpus qui ne le déclenche pas), rien ne réécrivait l'étape et la carte disait
+    encore « interrompu »."""
     from .scenarios import (_pipeline_jobs_lock, _populate_jobs_lock,  # lazy: scenarios is loaded after this module
                             _user_scenario_pipeline_jobs, _user_scenario_populate_jobs)
     with engine.begin() as _c:
@@ -617,11 +627,21 @@ def _mark_orphan_stopped(scenario_id: str, lang: str | None = None) -> None:
                                        ELSE pipeline_status END,
                 populate_status = CASE WHEN populate_status = 'running' THEN 'error'
                                        ELSE populate_status END,
-                pipeline_step = :step, updated_at = NOW()
+                pipeline_step = CASE WHEN pipeline_status IN ('running', 'starting') THEN :step
+                                     ELSE pipeline_step END,
+                updated_at = NOW()
             WHERE id = :sid
         """), {"sid": scenario_id, "step": INTERRUPTED_STEP})
     if not _before:
         return
+    if _before["populate_status"] == "running":
+        # À part : une base sans la colonne garde au moins les statuts ci-dessus.
+        try:
+            with engine.begin() as _c:
+                _c.execute(text("UPDATE user_scenarios SET populate_interrupted_at = NOW() WHERE id = :sid"),
+                           {"sid": scenario_id})
+        except Exception as _e:                              # noqa: BLE001 - jamais bloquant
+            logger.warning(f"populate_interrupted_at {scenario_id}: {_e}")
     _why = _msg(lang, "Interrompu par un redémarrage du serveur : relancez-le depuis le scénario.",
                 "Interrupted by a restart of the server: relaunch it from the scenario.")
     if _before["pipeline_status"] in ("running", "starting"):

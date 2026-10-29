@@ -157,6 +157,10 @@ def _ensure_user_scenarios_table() -> None:
             # (schema_boot.relaunch_budget_paused_pipelines), celui d'un scénario existant
             # attend qu'on le relance. Effacée au lancement suivant et par un pipeline qui finit.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ",
+            # Une recherche qu'un redémarrage a coupée et n'a pas relancée (scénario existant,
+            # schema_boot._mark_orphan_stopped) : la carte le dit. Effacée par la recherche ou
+            # le pipeline suivants. Le pipeline interrompu, lui, a `pipeline_step`.
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS populate_interrupted_at TIMESTAMPTZ",
             # `pipeline_done_at` (le dernier pipeline complet fini) est créée À PART, avec son
             # rattrapage : cf. _ensure_pipeline_done_at, juste après.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
@@ -272,8 +276,15 @@ def _ensure_user_scenarios_table() -> None:
 
 #: Les artefacts que dépose un pipeline fini, lus par le rattrapage de `pipeline_done_at`
 #: quand ils existent (une base neuve n'a pas encore `scenario_settings` à cet instant).
-_PIPELINE_ARTEFACT_COLUMNS = ("evidence_brief_llm_json", "evidence_brief_json", "clustering_json",
-                              "recommended_actions_json", "variables_json")
+#: Ceux qu'écrit seulement un passage payant (le pipeline, ou la même génération demandée
+#: depuis son onglet) : le rapport narratif, les actions recommandées, les variables.
+#: Preuve d'un pipeline allé au bout, quel que soit l'âge du scénario.
+_PIPELINE_RUN_ARTEFACT_COLUMNS = ("evidence_brief_llm_json", "recommended_actions_json", "variables_json")
+#: Ceux qu'écrivent la recherche (le clustering) et l'ouverture de l'onglet Preuves (le
+#: portrait, sans appel payant), AVANT tout pipeline : preuve seulement pour un scénario
+#: créé il y a plus de RELAUNCH_NEW_SCENARIO_HOURS heures.
+_SEARCH_ARTEFACT_COLUMNS = ("clustering_json", "evidence_brief_json")
+_PIPELINE_ARTEFACT_COLUMNS = _PIPELINE_RUN_ARTEFACT_COLUMNS + _SEARCH_ARTEFACT_COLUMNS
 
 
 def _ensure_pipeline_done_at() -> str:
@@ -287,13 +298,18 @@ def _ensure_pipeline_done_at() -> str:
     Les scénarios d'avant la colonne n'ont pas d'horodatage : ceux dont `pipeline_status`
     est « done », ou qui portent un artefact de pipeline (un brief, un clustering, des
     actions recommandées, des variables), reçoivent leur `updated_at` (à défaut, maintenant).
-    L'artefact ne vaut preuve que pour un scénario créé il y a plus de
-    RELAUNCH_NEW_SCENARIO_HOURS heures : la recherche écrit le clustering (et l'onglet
-    Preuves le portrait) AVANT tout pipeline, si bien qu'un scénario créé une heure avant le
-    déploiement, sa recherche finie et son pipeline en cours, passait pour existant et
-    n'était pas relancé, à ce déploiement-là précisément. Pour un scénario plus jeune, seul
-    le statut « done » le dit ; pour un plus vieux, la borne d'âge le rend existant de toute
-    façon, et l'artefact ne fait que dater la colonne.
+    Un artefact qu'écrit seulement un passage payant (`_PIPELINE_RUN_ARTEFACT_COLUMNS` : le
+    rapport narratif, les actions, les variables) le prouve quel que soit l'âge du
+    scénario : un scénario de 20 heures dont le premier pipeline a fini, et dont on relance
+    « Tout recalculer » une heure avant le déploiement (statut « running »), a fini un
+    pipeline complet ; lu comme neuf, il était relancé, pipeline payant complet, à ce
+    déploiement et à chaque redémarrage suivant jusqu'à ses 48 heures. Ceux qu'écrivent la
+    recherche et l'onglet Preuves AVANT tout pipeline (`_SEARCH_ARTEFACT_COLUMNS` : le
+    clustering, le portrait) ne valent preuve que pour un scénario créé il y a plus de
+    RELAUNCH_NEW_SCENARIO_HOURS heures : sans cette borne, un scénario créé une heure avant
+    le déploiement, sa recherche finie et son premier pipeline en cours, passait pour
+    existant et n'était pas relancé, à ce déploiement-là précisément. Pour un plus vieux, la
+    borne d'âge le rend existant de toute façon, et l'artefact ne fait que dater la colonne.
     Le rattrapage tourne dans la MÊME transaction que l'ajout de la colonne, et seulement
     quand elle manque : il ne passe qu'une fois. Repassé plus tard, il ferait d'un scénario
     neuf arrêté par le plafond (statut « done », un clustering déjà écrit) un scénario
@@ -314,11 +330,17 @@ def _ensure_pipeline_done_at() -> str:
                 "t": "scenario_settings", "cols": list(_PIPELINE_ARTEFACT_COLUMNS)})]
             conn.execute(text("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_at TIMESTAMP"))
             evidence = ["us.pipeline_status = 'done'"]
-            if artefacts:
+            _run_cols = sorted(c for c in artefacts if c in _PIPELINE_RUN_ARTEFACT_COLUMNS)
+            _search_cols = sorted(c for c in artefacts if c in _SEARCH_ARTEFACT_COLUMNS)
+            if _run_cols:
+                evidence.append(
+                    "EXISTS (SELECT 1 FROM scenario_settings ss WHERE ss.scenario_id = us.id AND ("
+                    + " OR ".join(f"ss.{c} IS NOT NULL" for c in _run_cols) + "))")
+            if _search_cols:
                 evidence.append(
                     "((us.created_at IS NULL OR us.created_at < LOCALTIMESTAMP - make_interval(hours => :new_hours))"
                     " AND EXISTS (SELECT 1 FROM scenario_settings ss WHERE ss.scenario_id = us.id AND ("
-                    + " OR ".join(f"ss.{c} IS NOT NULL" for c in sorted(artefacts)) + ")))")
+                    + " OR ".join(f"ss.{c} IS NOT NULL" for c in _search_cols) + ")))")
             n = conn.execute(text(f"""
                 UPDATE user_scenarios us
                 SET pipeline_done_at = COALESCE(us.updated_at, LOCALTIMESTAMP)
@@ -524,9 +546,12 @@ def _user_scenario_to_gesica_format(
         "pipeline_progress": row.get("pipeline_progress", 0),
         # Le dernier pipeline complet fini ; vide pour un scénario qui n'en a jamais fini.
         "pipeline_done_at": _iso_or_none(row.get("pipeline_done_at")),
-        # Interrompu par un redémarrage et non relancé (scénario existant) : la carte le dit,
-        # et son bouton « Tout recalculer » le relance.
-        "pipeline_interrupted": (row.get("pipeline_step") == INTERRUPTED_STEP
+        # Le pipeline ou la recherche, interrompus par un redémarrage et non relancés
+        # (scénario existant) : la carte le dit, et son bouton « Tout recalculer » les
+        # relance. Chacun par sa marque : `pipeline_step` pour le pipeline,
+        # `populate_interrupted_at` pour la recherche, qu'une recherche relancée efface.
+        "pipeline_interrupted": ((row.get("pipeline_step") == INTERRUPTED_STEP
+                                  or row.get("populate_interrupted_at") is not None)
                                  and row.get("pipeline_status") not in ("running", "starting")
                                  and row.get("populate_status") != "running"),
         # Étapes payantes refusées par le plafond quotidien de dépense : « auto », le
@@ -606,7 +631,7 @@ def list_user_scenarios() -> list[dict[str, Any]]:
                 us.id, us.name, us.query, us.mode, us.kind, us.filters,
                 us.pinned, us.folder_id, us.created_at, us.created_ip, us.updated_at,
                 us.populate_status, us.pipeline_status, us.pipeline_step, us.pipeline_progress,
-                us.pipeline_done_at, us.pipeline_budget_paused_at,
+                us.pipeline_done_at, us.pipeline_budget_paused_at, us.populate_interrupted_at,
                 {budget_resume_sql('us')} AS budget_resumes_alone,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
@@ -1418,6 +1443,18 @@ def _pipeline_job_active(job: dict | None) -> bool:
     return (_t.time() - float(last)) < PIPELINE_STALE_S
 
 
+def _clear_populate_interrupted(scenario_id: str) -> None:
+    """Une recherche (ou un pipeline, qui la refait) démarre : la marque d'une recherche
+    qu'un redémarrage avait coupée s'efface (cf. schema_boot._mark_orphan_stopped). À part,
+    pour qu'une base sans la colonne garde au moins l'état du lancement. Jamais bloquant."""
+    try:
+        with engine.begin() as _c:
+            _c.execute(text("UPDATE user_scenarios SET populate_interrupted_at = NULL "
+                            "WHERE id = :sid AND populate_interrupted_at IS NOT NULL"), {"sid": scenario_id})
+    except Exception as _e:                              # noqa: BLE001 - jamais bloquant
+        logger.warning(f"populate_interrupted_at {scenario_id}: {_e}")
+
+
 def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_results: int,
                          include_live: bool = True, lang: str | None = None,
                          force_live: bool = False, auto_pipeline: bool = True) -> str:
@@ -1457,6 +1494,7 @@ def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_result
                        {"sid": scenario_id, "lang": _norm_lang(lang) or "fr"})
     except Exception as _e:                              # noqa: BLE001 - jamais bloquant
         logger.warning(f"populate_status=running {scenario_id}: {_e}")
+    _clear_populate_interrupted(scenario_id)
     def _guarded() -> None:
         # The job's own error handling starts inside the function; anything raised
         # before it (a missing dependency at its imports, say) killed the thread and
@@ -1791,6 +1829,9 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
                             "WHERE id = :sid AND pipeline_budget_paused_at IS NOT NULL"), {"sid": scenario_id})
     except Exception as _e:                              # noqa: BLE001 - jamais bloquant
         logger.warning(f"pipeline_budget_paused_at {scenario_id}: {_e}")
+    # Le pipeline refait la recherche (son étape 1) : une recherche interrompue par un
+    # redémarrage l'est par lui.
+    _clear_populate_interrupted(scenario_id)
     threading.Thread(
         target=_run_user_scenario_full_pipeline,
         args=(scenario_id, query, row.get("filters") or {}, max_results, _norm_lang(lang) or "fr"),
