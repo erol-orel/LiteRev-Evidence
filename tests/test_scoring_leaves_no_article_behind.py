@@ -97,10 +97,13 @@ def corpus(db_conn, monkeypatch):
                 "document_id bigint NOT NULL REFERENCES literature_document(id) ON DELETE CASCADE,"
                 "chunk_index int DEFAULT 0, content text, chunk_type text, embedding text,"
                 "created_at timestamp DEFAULT now())")
+            # The score attempt columns, which the startup DDL creates
+            # (schema_boot._ensure_scoring_tables): the scorer no longer adds them itself.
             cur.execute(
                 "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
                 "similarity_score double precision, rerank_score double precision,"
                 "screening_status text, reviewer_1_status text, reviewer_2_status text,"
+                "score_attempts int DEFAULT 0, score_failed_reason text,"
                 "PRIMARY KEY (scenario_id, document_id))")
             cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
             if cur.fetchone()[0]:
@@ -425,3 +428,44 @@ def test_the_unscored_count_is_the_articles_waiting_to_enter(corpus):
     # Article 4 only: the record without text waits for a reviewer, not for a score.
     assert scenario_unscored_count(SID) == 1
     assert main.threshold_provenance(SID) == {"threshold_chosen": False, "unscored": 1}
+
+
+# ── WP-17 (audit A3-08): a fallback batch runs its own statements, and no DDL ──
+def _statements_of_a_pass(make, monkeypatch, n: int) -> list[str]:
+    """Every statement `main.engine` sends during one pass over `n` articles, five per batch."""
+    from sqlalchemy import event
+    import llm_usage
+    make(n)
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _fake_openai([]))
+    monkeypatch.setattr(R, "_FALLBACK_BATCH", 5)
+    seen: list[str] = []
+
+    def _on(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+    event.listen(main.engine, "before_cursor_execute", _on)
+    try:
+        R._run_semantic_rerank_inline(SID, "avian influenza", report={})
+    finally:
+        event.remove(main.engine, "before_cursor_execute", _on)
+    return seen
+
+
+#: The statements of ONE fallback batch: the batch's read, the gate read before and after
+#: the scores (`relevant_ids_among`), the scores (one executemany), the corpus mark
+#: (`_mark_scored`: a savepoint, its upsert, its release) and the attempts cleared. Ten
+#: before WP-17: `_ensure_score_columns` asked the catalogue for the attempt columns twice
+#: per batch, once for the attempts noted and once for the attempts cleared (and ran an
+#: ALTER on a table rebuilt without them). The columns are created at startup.
+FALLBACK_BATCH_STATEMENTS = 8
+
+
+def test_a_fallback_batch_runs_a_fixed_number_of_statements_and_no_ddl(corpus, monkeypatch):
+    make, _ = corpus
+    one, two, three = (_statements_of_a_pass(make, monkeypatch, n) for n in (5, 10, 15))
+    for seen in (one, two, three):
+        probes = [s[:80] for s in seen if "information_schema" in s
+                  or s.lstrip().upper().startswith(("CREATE", "ALTER", "DROP"))]
+        assert not probes, f"the scoring pass probed the catalogue or wrote DDL: {probes}"
+    per_batch = len(two) - len(one)
+    assert len(three) - len(two) == per_batch, "a batch costs the same statements as the one before"
+    assert per_batch == FALLBACK_BATCH_STATEMENTS, [" ".join(s.split())[:90] for s in two]

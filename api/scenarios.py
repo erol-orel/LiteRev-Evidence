@@ -63,51 +63,15 @@ from .alerts import _clean_email, _ensure_alert_subscription
 #   - un ID de la forme "usr-<uuid4_court>"
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Schéma de `article_scenarios` - le lien N-N document ↔ scénario.
-#
-# Cette table est interrogée PARTOUT dans main.py (≈100 références) mais AUCUN fichier du
-# dépôt ne la créait : ni schema.sql, ni les migrations Alembic (qui se contentent de lui
-# AJOUTER des colonnes et se sautent elles-mêmes si la table est absente), ni le DDL de
-# démarrage (qui l'ALTER directement). Elle n'existait qu'en production, posée
-# historiquement par un script ad hoc. Conséquence : sur une base neuve, l'ALTER échouait
-# et faisait annuler la création de `user_scenarios` (cf. _exec_ddl_isolated).
-#
-# Les colonnes sont reconstruites à partir de l'usage RÉEL :
-#   • scenario_id / document_id / similarity_score : clé et score de rattachement
-#     (confirmés par les deux fixtures de tests d'intégration, qui déclarent explicitement
-#     refléter la production, et par les INSERT/UPDATE de main.py) ;
-#   • cluster_id / cluster_label / rerank_score : ajoutées par le DDL de démarrage ;
-#   • screening_* : migration c8d4e2f1a9b3 ; reviewer_*/kappa_* : migration e2f6a8b3c5d7.
-# Les types reprennent ceux de ces migrations, à l'identique.
-_ARTICLE_SCENARIOS_DDL = """
-    CREATE TABLE IF NOT EXISTS article_scenarios (
-        scenario_id        TEXT   NOT NULL,
-        document_id        BIGINT NOT NULL,
-        similarity_score   DOUBLE PRECISION,
-        rerank_score       FLOAT,
-        cluster_id         INTEGER,
-        cluster_label      TEXT,
-        screening_status   TEXT,
-        screening_reason   TEXT,
-        screening_notes    TEXT,
-        screened_at        TIMESTAMP,
-        reviewer_1_status  VARCHAR(20),
-        reviewer_1_reason  TEXT,
-        reviewer_2_status  VARCHAR(20),
-        reviewer_2_reason  TEXT,
-        kappa_resolved     BOOLEAN DEFAULT FALSE,
-        kappa_final_status VARCHAR(20),
-        assigned_at        TIMESTAMP,
-        PRIMARY KEY (scenario_id, document_id)
-    )
-"""
+# `article_scenarios`, le lien N-N document ↔ scénario, naît au démarrage, en tête du DDL
+# de api/schema_boot.py (ARTICLE_SCENARIOS_DDL), avant les colonnes que ses blocs lui
+# ajoutent : sur une base neuve, ces blocs la trouvaient absente et se sautaient.
 
 
 def _ensure_user_scenarios_table() -> None:
-    """Crée la table user_scenarios et user_scenario_folders si elles n'existent pas."""
-    # `article_scenarios` d'ABORD, et hors du bloc transactionnel ci-dessous : les ALTER
-    # plus bas la visent, et sur une base neuve son absence annulait tout le reste.
-    _exec_ddl_isolated([_ARTICLE_SCENARIOS_DDL], "_ensure_user_scenarios_table")
+    """Crée la table user_scenarios et user_scenario_folders si elles n'existent pas.
+    `article_scenarios`, que les ALTER plus bas visent aussi, existe déjà : elle naît en tête
+    du DDL de api/schema_boot.py, qui précède ce module."""
     with engine.begin() as conn:
         # Table des dossiers
         conn.execute(text("""
@@ -218,14 +182,8 @@ def _ensure_user_scenarios_table() -> None:
             # documenté dans `_process_alert_digests`).
             "ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMP",
             "ALTER TABLE article_scenarios ALTER COLUMN assigned_at SET DEFAULT now()",
-            # Même borne que `embedding_attempts` plus bas, mais pour le score sémantique
-            # d'un article DANS UN SCÉNARIO : un article que l'API d'embedding refuse ou
-            # omet n'était compté nulle part, donc il était re-sélectionné à chaque
-            # passage, et la carte des scores affichait « 5 en cours… » indéfiniment.
-            # Au-delà de SCORE_MAX_ATTEMPTS essais il sort de la sélection automatique,
-            # et l'écran dit qu'il n'a PAS pu être scoré, avec la raison.
-            "ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS score_attempts INTEGER DEFAULT 0",
-            "ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS score_failed_reason TEXT",
+            # Les essais du score sémantique (`score_attempts`, `score_failed_reason`)
+            # naissent avec la table des balayages de score : schema_boot._ensure_scoring_tables.
             # Borne anti « lot empoisonné » : nb d'échecs d'embedding pour un chunk.
             # Au-delà de 3, il est exclu du worker / du compteur « en attente » / de
             # /admin/embed-pending - sinon un chunk que l'API refuse (contenu invalide)
@@ -293,7 +251,8 @@ def _ensure_user_scenarios_table() -> None:
 
 
 #: Les artefacts que dépose un pipeline fini, lus par le rattrapage de `pipeline_done_at`
-#: quand ils existent (une base neuve n'a pas encore `scenario_settings` à cet instant).
+#: quand ils existent (`scenario_settings` et ses colonnes naissent avant, dans
+#: api/schema_boot.py ; une base plus ancienne peut ne pas les avoir toutes).
 #: Ceux qu'écrit seulement un passage payant (le pipeline, ou la même génération demandée
 #: depuis son onglet) : le rapport narratif, les actions recommandées, les variables.
 #: Preuve d'un pipeline allé au bout, quel que soit l'âge du scénario.

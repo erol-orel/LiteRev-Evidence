@@ -111,11 +111,13 @@ def test_every_rebuild_route_exists():
 def test_every_stored_json_column_is_classified():
     """THE enforcement. A new JSON column on scenario_settings is either an output someone
     can see the absence of, or explicitly not one, with a reason. Nothing in between: the
-    whole bug class begins with a thing that is stored and never asked about."""
-    import api.model_spec as model_spec
+    whole bug class begins with a thing that is stored and never asked about. The columns
+    of scenario_settings are created at startup by api/schema_boot.py, every one of them
+    (WP-17: api/model_spec.py and api/codebook.py created theirs at import)."""
+    import api.schema_boot as schema_boot
     import inspect
 
-    ddl = inspect.getsource(model_spec)
+    ddl = inspect.getsource(schema_boot)
     columns = set()
     for line in ddl.splitlines():
         if "scenario_settings ADD COLUMN IF NOT EXISTS" in line and "JSONB" in line:

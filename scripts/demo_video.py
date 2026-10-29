@@ -138,6 +138,7 @@ def running_api(db_url: str, port: int, api_key: str, work: str):
     env = {**os.environ, "DB_URL": db_url, "WRITE_API_KEY": api_key, "ADMIN_API_KEY": api_key,
            "OPENAI_API_KEY": "", "COHERE_API_KEY": "", "SEMANTIC_SCHOLAR_API_KEY": "",
            "OPENALEX_API_KEY": "", "WARM_ON_STARTUP": "0", "AUTO_PIPELINE_AFTER_SEARCH": "0",
+           "ENRICHMENT_WORKER_ON_STARTUP": "0",
            # The demo scenario's dataset and model are written here, not in /var/lib.
            "MODEL_DATA_DIR": os.path.join(work, "model_data"), "PYTHONUNBUFFERED": "1"}
     log = open(log_path, "w", encoding="utf-8")

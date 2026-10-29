@@ -1163,37 +1163,10 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
 SOURCE_CACHE_TTL_S = int(os.getenv("SOURCE_CACHE_TTL_S", str(12 * 3600)) or 0)
 
 
-def _ensure_source_query_cache() -> None:
-    try:
-        with engine.begin() as _c:
-            _c.execute(text("""
-                CREATE TABLE IF NOT EXISTS source_query_cache (
-                    fetcher     VARCHAR(40) NOT NULL,
-                    query_hash  VARCHAR(40) NOT NULL,
-                    query       TEXT,
-                    links       JSONB NOT NULL,
-                    n_records   INTEGER NOT NULL DEFAULT 0,
-                    fetched_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (fetcher, query_hash)
-                )
-            """))
-            # Le total que la source avait annoncé, rejoué avec ses liens : sans lui, une
-            # recherche servie depuis le cache ne savait plus qu'une source avait été
-            # plafonnée, et la carte PRISMA de HPAI_last n'en nommait aucune alors que
-            # quatre l'étaient (Europe PMC 1 996 sur 13 810).
-            _c.execute(text("ALTER TABLE source_query_cache ADD COLUMN IF NOT EXISTS totals JSONB"))
-            # Ce que la carte doit encore dire d'une réponse rejouée : les tranches d'années
-            # de PubMed au-delà de 10 000 notices. Sans elles, la même recherche relancée
-            # depuis le cache affichait plus de 10 000 notices PubMed sans dire comment.
-            _c.execute(text("ALTER TABLE source_query_cache ADD COLUMN IF NOT EXISTS meta JSONB"))
-    except Exception as _e:                                  # noqa: BLE001 - never blocks boot
-        logger.warning(f"_ensure_source_query_cache: {_e}")
-
-
-try:
-    _ensure_source_query_cache()
-except Exception as _e:                                      # noqa: BLE001
-    logger.warning(f"_ensure_source_query_cache: {_e}")
+# Les deux tables de ce cache et de la reprise (`source_query_cache`,
+# `source_fetch_cursor`) naissent au démarrage, dans api/schema_boot.py
+# (`_ensure_source_query_cache`, `_ensure_source_fetch_cursor`), comme toute table
+# qu'une requête lit (WP-17, audit A1-25).
 
 
 # ── Où une source COUPÉE par le budget s'était arrêtée de lire ───────────────────────
@@ -1206,31 +1179,6 @@ except Exception as _e:                                      # noqa: BLE001
 # convergeait pas, et « exhaustif » ne pouvait pas se terminer au-delà d'une certaine
 # taille. La position de lecture est donc gardée, par scénario, par source et par requête,
 # et la reprise continue là où la précédente s'est arrêtée.
-def _ensure_source_fetch_cursor() -> None:
-    try:
-        with engine.begin() as _c:
-            _c.execute(text("""
-                CREATE TABLE IF NOT EXISTS source_fetch_cursor (
-                    scenario_id VARCHAR(64) NOT NULL,
-                    fetcher     VARCHAR(40) NOT NULL,
-                    query_hash  VARCHAR(40) NOT NULL,
-                    position    TEXT,
-                    fetched     BIGINT NOT NULL DEFAULT 0,
-                    rounds      INTEGER NOT NULL DEFAULT 0,
-                    updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (scenario_id, fetcher, query_hash)
-                )
-            """))
-    except Exception as _e:                                  # noqa: BLE001 - never blocks boot
-        logger.warning(f"_ensure_source_fetch_cursor: {_e}")
-
-
-try:
-    _ensure_source_fetch_cursor()
-except Exception as _e:                                      # noqa: BLE001
-    logger.warning(f"_ensure_source_fetch_cursor: {_e}")
-
-
 def cursor_action(outcome: str, has_position: bool, resumed: bool) -> str | None:
     """Que faire de la position de lecture d'une source, selon son issue.
 

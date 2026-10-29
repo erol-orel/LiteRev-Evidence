@@ -111,7 +111,7 @@ def seeded(db_conn, monkeypatch):
         cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
                     "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
         created = ensure_document_columns(cur)
-        main._ensure_score_pass_table()
+        main._ensure_scoring_tables()
         for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
             cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
         for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("score_attempts", "INTEGER DEFAULT 0"),
@@ -274,13 +274,20 @@ def test_the_question_vector_is_kept_under_the_sha_of_what_was_embedded(seeded, 
     assert [c[0] for c in calls].count("query") == 1
 
 
-def test_the_score_pass_table_is_created_at_startup_with_the_same_ddl():
-    """The startup list (api/schema_boot.py) creates the table; relevance keeps the same
-    statements as a net for an older database. Both texts stay identical."""
+def test_the_score_pass_table_is_created_at_startup_and_only_there():
+    """The startup list (api/schema_boot.py) creates the table, its vector column and the
+    score attempt columns of the link. Relevance re-ran the table's DDL on every read or
+    write of a pass, and a catalogue query twice per fallback batch for the columns (audit
+    A3-08, WP-17): it carries no DDL any more."""
     src = inspect.getsource(SB._ensure_scoring_tables)
-    for stmt in R.SCORE_PASS_DDL:
-        assert " ".join(stmt.split()) in " ".join(src.split()), stmt[:60]
-    assert "query_vector" in src and "_ensure_scoring_tables()" in inspect.getsource(SB)
+    for needle in ("CREATE TABLE IF NOT EXISTS scenario_score_pass", "query_vector TEXT",
+                   "score_attempts INTEGER DEFAULT 0", "score_failed_reason TEXT"):
+        assert needle in src, needle
+    assert SB._ensure_scoring_tables in SB.STARTUP_SCHEMA
+    rel = inspect.getsource(R)
+    for gone in ("SCORE_PASS_DDL", "_ensure_score_pass_table", "_ensure_score_columns",
+                 "CREATE TABLE", "ADD COLUMN", "information_schema"):
+        assert gone not in rel, gone
 
 
 def test_the_populate_records_its_full_pass():

@@ -148,61 +148,9 @@ def get_scenario_model_spec(scenario_id: str, lang: str | None = Query(None)) ->
 _SPEC_PROPOSAL_JOBS: dict[str, dict] = {}
 
 
-def _ensure_spec_proposal_columns():
-    with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_proposal_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS proposal_generated_at TIMESTAMP"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS recommended_actions_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS actions_generated_at TIMESTAMP"))
-        # Langue des actions en cache : on régénère quand l'UI change de langue.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS recommended_actions_lang VARCHAR(8)"))
-        # Localisation NON destructive des Variables/Modèle : langue de génération +
-        # cache des traductions d'affichage par langue (le spec fonctionnel est intact).
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_lang VARCHAR(8)"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_i18n JSONB"))
-        # Caches de visualisation persistés en DB (durables, contrairement à /tmp).
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS clustering_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS clustering_generated_at TIMESTAMP"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS knowledge_graph_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS kg_generated_at TIMESTAMP"))
-        # Carte des concepts (knowledge_graph.py) et projection SEIR par défaut (seir.py) :
-        # calculées par le pipeline, servies telles quelles à l'ouverture de l'onglet.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_graph_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_graph_generated_at TIMESTAMP"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_projection_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_projection_generated_at TIMESTAMP"))
-        # Série OBSERVÉE (réelle) attachée au modèle SEIR pour superposition + calibration.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_observed_json JSONB"))
-        # Le portrait du corpus de l'onglet Preuves : six agrégats sur tout le corpus, dix
-        # secondes sur 52 765 articles et quatorze sur 86 716. Il ne change qu'avec le
-        # corpus, donc il se calcule une fois (le pipeline le fait) et se sert tel quel.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_json JSONB"))
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_at TIMESTAMP"))
-        # Le brief NARRATIF (écrit par un modèle) a sa propre colonne, parce qu'il n'est
-        # pas le portrait ci-dessus. Les deux partageaient `evidence_brief_json`, chacun
-        # avec son propre cachet de fraîcheur (`_stamp` pour le portrait,
-        # `_corpus_fingerprint` pour le récit), et chaque lecteur jugeait la charge de
-        # l'autre invalide : ouvrir l'onglet Preuves recalculait le portrait et ÉCRASAIT
-        # le rapport narratif, dont la lecture refuse ensuite de dépenser. Le rapport
-        # disparaissait donc à l'ouverture de l'onglet qui devait le montrer.
-        conn.execute(text("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_llm_json JSONB"))
-        # Les rapports déjà écrits sont déménagés une fois, AVANT que le premier portrait
-        # ne vienne écraser l'ancienne colonne. On les reconnaît à leur cachet
-        # (`_corpus_fingerprint`) : un portrait n'en a pas et ne bouge donc pas.
-        conn.execute(text("""
-            UPDATE scenario_settings
-            SET evidence_brief_llm_json = evidence_brief_json
-            WHERE evidence_brief_llm_json IS NULL
-              AND jsonb_typeof(evidence_brief_json) = 'object'
-              AND evidence_brief_json ? '_corpus_fingerprint'
-        """))
-    logger.info("Colonnes de proposition de spec vérifiées/créées.")
-
-
-try:
-    _ensure_spec_proposal_columns()
-except Exception as _e:
-    logger.warning(f"_ensure_spec_proposal_columns: {_e}")
+# Les colonnes du spec en attente de validation, des actions, des caches de visualisation,
+# du portrait et du rapport narratif naissent au démarrage :
+# schema_boot._ensure_spec_proposal_columns (audit A6-29).
 
 
 

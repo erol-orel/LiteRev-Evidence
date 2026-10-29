@@ -302,7 +302,7 @@ def arrivals(db_conn, monkeypatch):
         cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
                     "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
         created = ensure_document_columns(cur)
-        main._ensure_score_pass_table()
+        main._ensure_scoring_tables()
         for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("country", "TEXT"),
                          ("has_fulltext", "BOOLEAN"), ("pico_json", "JSONB"),
                          ("extraction_json", "JSONB"), ("concepts_json", "JSONB"),

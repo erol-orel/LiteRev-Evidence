@@ -34,7 +34,6 @@ from sqlalchemy import text
 from .core import app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
-from .schema_boot import _exec_ddl_isolated
 
 CODEBOOK_SHEETS = ("human_susc", "human_exp", "env", "animal", "vector")
 #: The template's own sheet names, accepted in an imported file, and the spellings a model
@@ -56,16 +55,7 @@ _MAX_NODES = 5000
 _MAX_SYNONYMS = 200
 
 
-def _ensure_codebook_column() -> None:
-    _exec_ddl_isolated(
-        ["ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS codebook_json JSONB"],
-        "_ensure_codebook_column")
-
-
-try:
-    _ensure_codebook_column()
-except Exception as _e:                                       # noqa: BLE001 - never blocks startup
-    logger.warning(f"_ensure_codebook_column: {_e}")
+# `scenario_settings.codebook_json` is created at startup (schema_boot._ensure_codebook_column).
 
 
 # ─────────────────────────────────────────────────────────────────────────────

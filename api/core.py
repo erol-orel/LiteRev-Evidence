@@ -12,6 +12,7 @@ import secrets as _secrets
 import time
 import time as _time_mod
 from collections import defaultdict
+from contextlib import asynccontextmanager as _asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException
@@ -173,7 +174,21 @@ if _SENTRY_DSN:
     except Exception as _se:
         logger.warning(f"Sentry non initialisé ({_se}) ; erreurs via journalctl uniquement.")
 
-app = FastAPI(title="LiteRev API", version="0.4.0")
+@_asynccontextmanager
+async def lifespan(_app):
+    """What the API does once it starts, before it serves its first request: the startup of
+    `schema_boot` (the redaction of keys in every log handler, the database check, the
+    background workers, the relaunch of what a restart cut). It ran from
+    `@app.on_event("startup")`, the hook FastAPI deprecates in favour of this one (audit
+    A4-08). The tables, columns and indexes a request reads are not created here but when
+    `main` imports the `api` modules, before the server even binds, so a request never
+    creates one (WP-17). Read lazily: `schema_boot` is loaded after this module."""
+    from .schema_boot import startup_event  # lazy: schema_boot is loaded after this module
+    startup_event()
+    yield
+
+
+app = FastAPI(title="LiteRev API", version="0.4.0", lifespan=lifespan)
 
 # Limiteur de débit in-memory robuste par IP (H-2)
 class InMemoryRateLimiter:
