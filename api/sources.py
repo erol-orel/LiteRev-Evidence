@@ -18,7 +18,7 @@ from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, REL
                    engine, logger, redact_keys, require_api_key)
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             has_abstract_sql, relevant_gate_tail_sql)
+                             cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
 from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, RANKED_PASS_MAX,
                      _federated_queries, _plain_keywords, _strip_field_tags)
 from llm_usage import model_for as _model
@@ -1253,9 +1253,14 @@ def search_limits() -> dict[str, Any]:
     pour une recherche lancée de l'écran (sans `max_results`, donc LIVE_MAX_PER_SOURCE) :
     ce que la carte PRISMA dira après la recherche. Il n'y a plus qu'une recherche, la
     recherche exhaustive. Lecture seule, aucune clé requise.
+
+    Et l'interrupteur du cross-encoder, que l'écran de recherche lit ici, au chargement :
+    éteint, il ne montre ni l'étape « affinage du classement », ni l'avis d'un rerank en
+    cours, ni le score de rerank d'un article.
     """
     live = int(LIVE_MAX_PER_SOURCE)
     return {
+        "cross_encoder_enabled": cross_encoder_enabled(),
         # Toutes les notices que chaque base apparie, jusqu'à ce garde-fou.
         "per_source": max(live, int(EXHAUSTIVE_MAX_PER_SOURCE)),
         # Crossref et le passage en texte intégral d'OpenAlex, classés par pertinence.

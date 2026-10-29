@@ -691,6 +691,16 @@ caller can spend whatever it does; the scan stops before even reading the corpus
 `skipped_disabled`; the completeness panel stops asking for a pass that will not come; and
 the button that launched a catch-up scan is gone from the threshold bar.
 
+The interface says nothing of it while it is off (owner's request, 29 October 2026). The
+pages read the switch from the payloads they already load, `cross_encoder_enabled` in a
+scenario's detail and in `/search/limits` (`frontend/src/lib/crossEncoder.ts`), and then
+show no rerank line, no "Cohere (rerank)" light, no rerank slider, coverage line or footer,
+no rerank score on an article, no rerank curve, no "refining the ranking" step or notice on
+the search page, and no "off" badge either. The texts that spoke of two scores (the scoring
+question's hint, the rescore button's tooltip, the scoring progress and end messages) have
+a variant that speaks of the semantic score alone. Switched back on, the interface is as it
+was.
+
 The 960,321 scores already stored stay, and nothing recomputes them. But nothing of them
 DECIDES any more either, which was the first attempt's mistake: leaving the gate and the
 order in place kept nothing, it only froze two decisions onto a signal that will never be
@@ -706,8 +716,8 @@ computed again.
   subset of 100. Those subsets widen back on deploy, which only ADDS articles, and the
   background enrichment worker then extracts the PICO of the newcomers, 50 per 30-second
   cycle. The stored value is kept and still served as `rerank_threshold_stored`, with
-  `rerank_threshold_dormant` saying it sleeps; the threshold bar names it instead of
-  showing a slider that cuts nothing, and a save no longer overwrites it.
+  `rerank_threshold_dormant` saying it sleeps; the threshold bar shows neither a slider
+  that cuts nothing nor the sleeping value, and a save no longer overwrites it.
   To restore one deliberately: `PATCH /scenarios/{id}/settings` with `rerank_threshold`,
   which takes effect only if the cross-encoder is switched on again.
 - **The order.** `relevance_order_sql` drops the rerank clauses while it is off. This is
