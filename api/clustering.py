@@ -584,7 +584,7 @@ def _served_from_memory(job: dict | None) -> dict | None:
 
 def _relocalize_clustering_background(scenario_id: str, payload: dict, lang: str) -> None:
     """Thread : résumés des clusters dans la langue demandée (structure conservée),
-    puis mise en cache - la page interroge /clustering/status jusqu'à « done »."""
+    puis mise en cache - la page interroge /clustering?poll=true jusqu'à « done »."""
     try:
         result = _summarize_clusters_in_lang(scenario_id, payload, lang)
         _persisted = _persist_clustering_result(scenario_id, result)
@@ -765,6 +765,7 @@ _clustering_start_lock = threading.Lock()
 @app.get("/user-scenarios/{scenario_id}/clustering")
 def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
                                  lang: str | None = Query(None),
+                                 poll: bool = False,
                                  # Un rafraîchissement FORCÉ recalcule et paie les
                                  # résumés : il demande la clé, comme toute écriture.
                                  # Le GET simple reste une lecture de cache.
@@ -774,8 +775,17 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
     Le cache (DB, puis job en mémoire) n'est servi tel quel que s'il porte les résumés
     dans CETTE langue. Sinon la structure (embeddings/UMAP/HDBSCAN) est conservée et
     seuls les résumés sont régénérés en arrière-plan → réponse « running », la page
-    interroge /clustering/status. Auparavant le cache était renvoyé quelle que soit la
-    langue : résumés en français sous le toggle anglais."""
+    interroge alors `?poll=true`. Auparavant le cache était renvoyé quelle que soit la
+    langue : résumés en français sous le toggle anglais.
+
+    `poll=true` est le sondage de la page pendant un calcul : il LIT seulement, ne lance
+    ni ne relance rien (un calcul en erreur le reste jusqu'à la prochaine ouverture), et
+    dit lequel des quatre états il décrit (`get_user_scenario_clustering_status`). C'était
+    une seconde route, `/clustering/status`, qui servait à l'octet près le même résultat
+    une fois le calcul fini (audit A0-13) : elle répond 307 vers celle-ci le temps d'une
+    version, puis disparaît."""
+    if poll:
+        return get_user_scenario_clustering_status(scenario_id, lang)
     import threading
     _get_user_scenario_or_404(scenario_id)
     want = _norm_lang(lang) or "fr"
@@ -817,9 +827,9 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
     return _clustering_running_payload(scenario_id, want)
 
 
-@app.get("/user-scenarios/{scenario_id}/clustering/status")
-def get_user_scenario_clustering_status(scenario_id: str, lang: str | None = Query(None)) -> dict:
-    """Statut du clustering pour un scénario utilisateur (résultat dans la langue demandée)."""
+def get_user_scenario_clustering_status(scenario_id: str, lang: str | None = None) -> dict:
+    """Statut du clustering pour un scénario utilisateur (résultat dans la langue demandée) :
+    la réponse de `GET /clustering?poll=true`. Une lecture, jamais un lancement."""
     _get_user_scenario_or_404(scenario_id)
     want = _norm_lang(lang) or "fr"
     # Le statut DIT toujours lequel des quatre états il décrit. Un résultat terminé ne

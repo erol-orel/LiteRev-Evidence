@@ -7,21 +7,22 @@ evaluated: FastAPI resolves them for the route it serves itself, nobody resolves
 a direct call. That is how a forced clustering recompute lost its key check and how the
 knowledge graph lost its cache and its bounds behind the alias (audit, A7-08, A7-09,
 A11-03, A11-09). This test walks the route table so the next alias cannot drift.
+
+A route that answers 307 delegates nothing: the client sends its whole request to the route
+that remains, which evaluates its own guards and bounds (`REDIRECTED_ALIASES`, WP-16).
 """
 import pytest
 
 pytest.importorskip("fastapi")
 
 import main  # noqa: E402
+from fastapi.responses import RedirectResponse  # noqa: E402
 from fastapi.routing import APIRoute  # noqa: E402
 
 GESICA = "/gesica/scenarios/{scenario_id}"
 USER = "/user-scenarios/{scenario_id}"
 # Aliases whose twin has another name.
 TWIN_NAME = {
-    f"{GESICA}/pico": f"{USER}/pico-bulk",
-    f"{GESICA}/screening": f"{USER}/screening-progress",
-    f"{GESICA}": f"{GESICA}/detail",
     f"{GESICA}/upload-dataset": "/scenarios/{scenario_id}/model/data",
 }
 
@@ -64,7 +65,7 @@ def _pairs():
     routes = _routes()
     pairs = []
     for (method, path), route in routes.items():
-        if not path.startswith(GESICA):
+        if not path.startswith(GESICA) or route.response_class is RedirectResponse:
             continue
         twin_path = TWIN_NAME.get(path, USER + path[len(GESICA):])
         twin = routes.get((method, twin_path))
@@ -109,7 +110,6 @@ _KNOWN_DROPPED = {
     ("GET", f"{GESICA}/corpus"): {"abstract_chars", "no_abstract", "q", "relevant_only", "sort"},
     ("POST", f"{GESICA}/upload-dataset"): {"auto_train", "lang"},
     ("GET", f"{GESICA}/pico-bulk"): {"scope"},
-    ("GET", f"{GESICA}/pico"): {"offset", "scope"},
 }
 
 
