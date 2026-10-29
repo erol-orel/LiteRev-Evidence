@@ -26,6 +26,16 @@ And the review of WP-13 (28 October):
 - The targeted quality recompute missed the designs that changed tier without reading
   as a synthesis ("systematic literature review").
 - The library-wide enrichment status probed `document_chunk` twice per row.
+
+And its second review:
+
+- A move inside the gate (an inclusion of a paper already above the threshold, a score
+  that moves without crossing it) dated nothing, but cleared nothing either: the
+  similarity graph, a free cache of 30 days drawn in relevance order, was served without
+  it. It is a REORDER now: the free caches go, nothing is dated.
+- A date written after its move is a date a restart can lose: the search dated its move
+  tens of seconds after the freeze, the scoring pass after its last batch. Each bulk
+  write now dates its own move in its own transaction.
 """
 from __future__ import annotations
 
@@ -381,16 +391,18 @@ def test_the_search_dates_the_corpus_only_when_its_relevant_subset_moved(arrival
     with main.engine.connect() as c:
         before = main.relevant_subset_digest(c, ARR_SID)
     assert before[0] == 2
+    dated = [before]
     with arrivals.cursor() as cur:                     # a link that arrives unscored
         cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
                     " VALUES (%s, %s, NULL)", (ARR_SID, NEW_ID))
-    assert P._date_a_moved_corpus(ARR_SID, before) is False
+    assert P._date_a_moved_corpus(ARR_SID, dated) is False
     assert _moved_at(arrivals) is None, "a link outside the gate dated the corpus"
     with arrivals.cursor() as cur:                     # a relevant link the search dropped
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s AND document_id = 99712",
                     (ARR_SID,))
-    assert P._date_a_moved_corpus(ARR_SID, before) is True
+    assert P._date_a_moved_corpus(ARR_SID, dated) is True
     assert _moved_at(arrivals) is not None
+    assert P._date_a_moved_corpus(ARR_SID, dated) is False, "the same move is dated once"
     # Swapping one relevant article for another keeps the count: the digest still moves.
     with main.engine.connect() as c:
         swapped = main.relevant_subset_digest(c, ARR_SID)
@@ -404,24 +416,136 @@ def test_the_search_dates_the_corpus_only_when_its_relevant_subset_moved(arrival
     assert after[0] == swapped[0] == 1 and after != swapped
 
 
+def test_the_freeze_dates_its_own_move_so_a_restart_cannot_lose_it(arrivals):
+    """The search dated its move at the end of its assembly, after the dedup and the PRISMA
+    figures, tens of seconds after the freeze on a large scenario. A deploy restarting the
+    API in between kept the freeze and lost the date: the relaunched search reads its
+    "before" on the corpus the first run froze, rebuilds the same one, and sees nothing
+    move. The freeze now dates in its own transaction, so the two commit together."""
+    with main.engine.connect() as c:
+        before = main.relevant_subset_digest(c, ARR_SID)
+    dated = [before]
+    # The search no longer matches 99712, a relevant paper: the freeze drops its link.
+    main._set_scenario_corpus(ARR_SID, [99711], dated=dated)
+    # The process dies here: no dedup, no PRISMA figures, no net, no scoring.
+    assert _moved_at(arrivals) is not None, "the freeze committed without its date"
+    with main.engine.connect() as c:
+        frozen = main.relevant_subset_digest(c, ARR_SID)
+    assert frozen[0] == 1 and dated == [frozen]
+    # The relaunch reads its "before" on the frozen corpus and freezes the same one:
+    # nothing more to date.
+    with arrivals.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET corpus_moved_at = NULL WHERE scenario_id = %s",
+                    (ARR_SID,))
+    main._set_scenario_corpus(ARR_SID, [99711], dated=[frozen])
+    assert _moved_at(arrivals) is None
+
+
+def test_the_dedup_dates_the_relevant_link_it_merges_away(arrivals):
+    """Two copies of one work, both relevant: the dedup keeps the smaller id and deletes
+    the other link, so a relevant article left the subset. Dated in the dedup's own
+    transaction, like the freeze."""
+    with arrivals.cursor() as cur:
+        for col in ("doi", "title_norm", "external_id"):     # what the dedup reads
+            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} TEXT")
+        cur.execute("UPDATE literature_document SET doi = '10.5555/wp13.same.work'"
+                    " WHERE id IN (99711, 99712)")
+    with main.engine.connect() as c:
+        before = main.relevant_subset_digest(c, ARR_SID)
+    dated = [before]
+    assert main._dedup_scenario_links(ARR_SID, dated=dated) == 1
+    assert _moved_at(arrivals) is not None
+    assert dated[0][0] == 1
+
+
+def test_a_scoring_pass_cut_short_has_already_dated_what_crossed(arrivals, monkeypatch):
+    """The pass dated the corpus once, at its end: a restart during the fallback batches
+    (minutes of embedding calls after a search) kept the scores that had crossed the gate
+    and lost the date, and the relaunched pass, finding the same scores, saw nothing
+    cross. Each write of scores now marks its own move, in its transaction."""
+    import llm_usage
+
+    from api import relevance as R
+
+    class _Restart(BaseException):
+        """The process going away: no `except Exception` stops it."""
+
+    def _restart(*a, **k):
+        raise _Restart()
+
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        lambda *a, **k: _Embeddings(_vec(1.0), _vec(0.9, (1.0 - 0.81) ** 0.5)))
+    monkeypatch.setattr(R, "_close_scoring_report", _restart)
+    with arrivals.cursor() as cur:
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
+                    " VALUES (%s, %s, NULL)", (ARR_SID, NEW_ID))
+    with pytest.raises(_Restart):
+        R._run_semantic_rerank_inline(ARR_SID, "avian influenza", missing_only=True)
+    with arrivals.cursor() as cur:
+        cur.execute("SELECT similarity_score FROM article_scenarios WHERE scenario_id = %s"
+                    " AND document_id = %s", (ARR_SID, NEW_ID))
+        assert cur.fetchone()[0] == pytest.approx(0.9, abs=1e-6)
+    assert _moved_at(arrivals) is not None, "the paper entered the gate and the date was lost"
+
+
+def test_a_rescore_inside_the_gate_refreshes_the_graph_and_dates_nothing(arrivals, monkeypatch):
+    """Both relevant papers are re-scored to 0.85: they stay in, so nothing paid is dated
+    (A3-18), but their place in the relevance order moved, and the similarity graph draws
+    its nodes in that order. Its cache, free and 30 days long, is dropped."""
+    import llm_usage
+
+    from api import relevance as R
+    from api.outputs import READY, scenario_outputs
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        lambda *a, **k: _Embeddings(_vec(1.0), _vec(0.85, (1.0 - 0.85 ** 2) ** 0.5)))
+    with arrivals.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET knowledge_graph_json = '{\"nodes\": []}'::jsonb,"
+                    " kg_generated_at = NOW() WHERE scenario_id = %s", (ARR_SID,))
+    rep: dict = {}
+    R._run_semantic_rerank_inline(ARR_SID, "avian influenza", report=rep)
+    assert rep["crossed_gate"] == 0 and rep["reordered"] == 2, rep
+    assert _moved_at(arrivals) is None, "a reorder dated the paid artefacts"
+    with arrivals.cursor() as cur:
+        cur.execute("SELECT knowledge_graph_json FROM scenario_settings WHERE scenario_id = %s",
+                    (ARR_SID,))
+        assert cur.fetchone()[0] is None, "the graph kept the order of before"
+    assert _by_key(scenario_outputs(ARR_SID, lang="en"))["clustering"]["state"] == READY
+    # The same scores again move nothing, and clear nothing.
+    with arrivals.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET knowledge_graph_json = '{\"nodes\": []}'::jsonb,"
+                    " kg_generated_at = NOW() WHERE scenario_id = %s", (ARR_SID,))
+    R._run_semantic_rerank_inline(ARR_SID, "avian influenza", report=rep)
+    assert rep["reordered"] == 0, rep
+    with arrivals.cursor() as cur:
+        cur.execute("SELECT knowledge_graph_json FROM scenario_settings WHERE scenario_id = %s",
+                    (ARR_SID,))
+        assert cur.fetchone()[0] is not None
+
+
 def test_every_writer_of_the_move_date_applies_the_one_rule():
     """No path dates the corpus on its own idea of "something changed": each one asks the
     gate (`in_gate_sql`, `relevant_ids_among`, `relevant_subset_digest`), the threshold
     setting aside, which dates itself."""
     import living_review_scheduler as L
 
-    from api import additions, double_blind, pipeline as P, relevance as R, sources, subsets
+    from api import additions, double_blind, pipeline as P, relevance as R, search, sources, subsets
     close = inspect.getsource(R._close_scoring_report)
-    assert 'if rep.get("crossed_gate"):' in close
+    assert "mark_corpus" not in close and "_mark_scored(" not in close, (
+        "the pass is marked by each of its writes, in their transaction, not at its end")
     assert "newly_scored\") or" not in close, "a first score below the threshold dates nothing"
     assert '.get("crossed_gate")' in inspect.getsource(R._maps_follow_rerank)
     assert "relevant_ids_among" in inspect.getsource(R._run_cross_encoder_rerank)
     scoring = inspect.getsource(R._run_semantic_rerank_inline)
     assert scoring.count('rep["crossed_gate"] +=') == 3      # fast path, cleared, fallback
+    assert scoring.count("_mark_scored(_c, scenario_id,") == 3, "each write marks in its transaction"
     assert "relevant_subset_digest" in inspect.getsource(R.rebuild_corpus)
-    assert "relevant_subset_digest" in inspect.getsource(P._date_a_moved_corpus)
+    assert inspect.getsource(R.rebuild_corpus).count("dated=_dated") == 2
+    assert "date_if_moved" in inspect.getsource(P._date_a_moved_corpus)
+    assert "date_if_moved(_c, scenario_id, dated)" in inspect.getsource(search._set_scenario_corpus)
+    assert "date_if_moved(_c, scenario_id, dated)" in inspect.getsource(search._dedup_scenario_links)
     populate = inspect.getsource(P._run_user_scenario_populate)
-    assert "_date_a_moved_corpus(scenario_id, _previous_relevant)" in populate
+    assert "_date_a_moved_corpus(scenario_id, _relevant_dated)" in populate
+    assert populate.count("dated=_relevant_dated") == 2
     assert "!= set(_previous_links)" not in populate, "the raw link set is not the relevant subset"
     assert "in_gate_sql" in inspect.getsource(double_blind._write_ars_screening)
     assert "in_gate_sql" in inspect.getsource(sources.ingest_live_records)
