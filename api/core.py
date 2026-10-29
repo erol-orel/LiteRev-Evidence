@@ -18,6 +18,7 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from sqlalchemy import create_engine
 
 
@@ -461,6 +462,87 @@ def _route_path(request: Request) -> str:
     return path
 
 
+# ─── Compressed answers (audit A0-07) ────────────────────────────────────────────────
+#: An answer of at least this many bytes leaves gzip-compressed when the client accepts it.
+#: Nothing was: 311 KB of JSON for the scenario list on every page.
+GZIP_MINIMUM_SIZE = 1024
+#: Content types never compressed: an event stream must leave event by event (the
+#: assistant's answer, token by token), and an already compressed format (an xlsx is a
+#: zip) would only cost CPU. A trailing slash or dot names a family.
+NEVER_COMPRESSED = ("text/event-stream", "application/zip", "application/gzip",
+                    "application/x-gzip", "application/vnd.openxmlformats-officedocument.",
+                    "image/png", "image/jpeg", "image/gif", "image/webp", "font/woff", "font/woff2",
+                    "audio/", "video/")
+#: The mark an answer carries between the two layers of CompressionMiddleware.
+_LEAVE_ALONE = (b"content-encoding", b"identity")
+
+
+def _raw_headers(message: dict) -> list:
+    """The header list of an `http.response.start` message, as a list of byte pairs."""
+    return [(bytes(k), bytes(v)) for k, v in (message.get("headers") or [])]
+
+
+def is_never_compressed(content_type: str) -> bool:
+    media = (content_type or "").partition(";")[0].strip().lower()
+    return any(media.startswith(t) if t.endswith(("/", ".")) else media == t
+               for t in NEVER_COMPRESSED)
+
+
+class _MarkUncompressed:
+    """Inner layer: marks an answer of a NEVER_COMPRESSED type `Content-Encoding: identity`."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        async def mark(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = _raw_headers(message)
+                names = {k.lower() for k, _ in headers}
+                ctype = next((v.decode("latin-1") for k, v in headers if k.lower() == b"content-type"), "")
+                if b"content-encoding" not in names and is_never_compressed(ctype):
+                    message["headers"] = headers + [_LEAVE_ALONE]
+            await send(message)
+
+        await self.app(scope, receive, mark)
+
+
+class CompressionMiddleware:
+    """Starlette's GZipMiddleware, minus the answers that must not be compressed.
+
+    The GZipMiddleware of the Starlette versions this API can run on (fastapi>=0.100, so
+    starlette 0.27 and later; the server keeps whatever pip installed first) holds a
+    stream's chunks in its compressor until the stream ends: only 0.46 and later leave
+    `text/event-stream` alone, so the assistant's answer would arrive in one block at the
+    end. Every one of them passes untouched an answer that already declares a
+    Content-Encoding. So the inner layer marks the answers to leave alone with
+    `Content-Encoding: identity`, and this outer layer takes the mark off before the answer
+    leaves: nothing of it reaches the client."""
+
+    def __init__(self, app, minimum_size: int = GZIP_MINIMUM_SIZE) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(_MarkUncompressed(app), minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def unmark(message) -> None:
+            if message["type"] == "http.response.start":
+                message["headers"] = [(k, v) for k, v in _raw_headers(message)
+                                      if (k.lower(), v.strip().lower()) != _LEAVE_ALONE]
+            await send(message)
+
+        await self.gzip(scope, receive, unmark)
+
+
+# Added FIRST, so innermost: it sees the router's answer whole. Outside the limiter below,
+# a `BaseHTTPMiddleware` that relays every answer as a stream, GZipMiddleware compressed
+# even a 22-byte answer and dropped every Content-Length.
+app.add_middleware(CompressionMiddleware, minimum_size=GZIP_MINIMUM_SIZE)
+
+
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     client_ip_value = client_ip(request)
@@ -534,37 +616,99 @@ async def rate_limit_middleware(request: Request, call_next):
         raise
     _ms = (_time_mod.perf_counter() - _t0) * 1000.0
     if _ms >= _SLOW_REQUEST_MS:
+        # The compression sits inside this middleware: `bytes` is the size on the wire, and
+        # says so when it is compressed.
+        _gz = " gzip" if response.headers.get("content-encoding") == "gzip" else ""
         logger.warning(
             f"slow request: {request.method} {path} {int(_ms)} ms status={response.status_code} "
-            f"bytes={response.headers.get('content-length', '?')} ip={client_ip_value}"
+            f"bytes={response.headers.get('content-length', '?')}{_gz} ip={client_ip_value}"
         )
     return response
 
-# Restreindre les origines CORS à localhost et aux domaines de production
-ALLOWED_ORIGINS = [
-    "http://localhost",
-    "http://localhost:3000",
-    "http://localhost:80",
-    "http://localhost:8333",
-    "http://127.0.0.1",
-    "http://127.0.0.1:3000",
-    "http://127.0.0.1:80",
-    "http://127.0.0.1:8333",
-    "https://literev.im",  # Exemple de domaine de production
-    "http://literev.im",
-]
-# On peut aussi ajouter les variables d'environnement de domaine si elles existent
-FRONTEND_URL = os.getenv("FRONTEND_URL")
-if FRONTEND_URL:
-    ALLOWED_ORIGINS.append(FRONTEND_URL)
+# ─── CORS ────────────────────────────────────────────────────────────────────────────
+# The browser calls the API on the site's own origin: nginx serves `/api` beside the pages,
+# and the Vite dev server and `vite preview` relay `/api` the same way
+# (frontend/vite.config.ts). A same-origin request needs no CORS, so this list only
+# concerns a page served from ANOTHER origin. It named `literev.im`, a domain that is not
+# production, opened eight local origins in production, and left the real site out (audit
+# A4-10). It is now FRONTEND_URL alone (the production site when unset; several origins
+# separated by commas), and the local origins, on any port, only behind the development
+# flag CORS_DEV_ORIGINS=1.
+PRODUCTION_ORIGIN = "https://literev-scenario.com"
+#: http://localhost and http://127.0.0.1 on any port: the development servers.
+DEV_ORIGIN_REGEX = r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"
+
+
+def cors_origins(frontend_url: str | None, dev: bool) -> tuple[list[str], str | None]:
+    """The origins CORS allows, and the pattern of the local ones (None outside development).
+
+    An `Origin` header never ends with a slash, so a FRONTEND_URL written with one would
+    match nothing: the slash is dropped. Nothing usable listed means the production site."""
+    listed = [o.strip().rstrip("/") for o in (frontend_url or "").split(",")]
+    origins = list(dict.fromkeys(o for o in listed if o)) or [PRODUCTION_ORIGIN]
+    return origins, (DEV_ORIGIN_REGEX if dev else None)
+
+
+FRONTEND_URL = os.getenv("FRONTEND_URL") or PRODUCTION_ORIGIN
+CORS_DEV_ORIGINS = (os.getenv("CORS_DEV_ORIGINS") or "").strip().lower() in ("1", "true", "yes", "on")
+ALLOWED_ORIGINS, ALLOWED_ORIGIN_REGEX = cors_origins(FRONTEND_URL, CORS_DEV_ORIGINS)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ─── Four headers on every answer (audit A0-08) ──────────────────────────────────────
+#: Sent by the API itself, so they hold without nginx too (a call on localhost:8000, a
+#: development server): HTTPS only for a year (a browser ignores the header over plain
+#: HTTP), no MIME sniffing, no framing by another site, and only the origin sent along to
+#: another site. nginx adds the same four to the pages and assets it serves, and none of
+#: them to an answer of the API that already carries it (deploy.sh, step 7): one copy of
+#: each on the wire. tests/test_compressed_answers_and_safe_headers.py keeps the two lists
+#: equal.
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Strict-Transport-Security", "max-age=31536000"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "SAMEORIGIN"),
+    ("Referrer-Policy", "strict-origin-when-cross-origin"),
+)
+_SECURITY_HEADERS_RAW = tuple((name.lower().encode("latin-1"), value.encode("latin-1"))
+                              for name, value in SECURITY_HEADERS)
+
+
+class SecurityHeadersMiddleware:
+    """SECURITY_HEADERS on every HTTP answer that does not set them itself.
+
+    Plain ASGI rather than `BaseHTTPMiddleware`: it only touches the first message of the
+    answer, so a stream (the assistant's events, an export) leaves as it is produced."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = _raw_headers(message)
+                present = {k.lower() for k, _ in headers}
+                headers += [(k, v) for k, v in _SECURITY_HEADERS_RAW if k not in present]
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+# Added last, so outermost: the answers the middlewares added before it produce themselves
+# (a 429 of the limiter, a refused CORS preflight) carry the headers too.
+app.add_middleware(SecurityHeadersMiddleware)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Auth

@@ -106,30 +106,142 @@ mv "$STAGING" "$NGINX_ROOT"
 echo "  OK - $(grep -o '<title>.*</title>' $NGINX_ROOT/index.html)"
 echo "  Rollback dispo : $PREVIOUS"
 
-# ── 7. Taille maximale d'un envoi (nginx) ─────────────────────
-# Sans directive, nginx refuse tout corps de requête au-delà d'1 Mo (sa valeur par
-# défaut) : un 413 renvoyé par le proxy, que l'API ne voit jamais et dont elle ne peut
-# donc rien dire. L'export de criblage d'une équipe (1 524 notices, 4,2 Mo) et un PDF
-# ordinaire étaient refusés avant d'arriver. C'est l'application qui doit poser la
+# ── 7. nginx : taille des envois, compression, en-têtes ───────
+# Étape NON BLOQUANTE, sûre à chaque déploiement : un extrait n'est écrit que s'il a
+# changé, `nginx -t` le valide AVANT tout rechargement, et sur un refus l'extrait
+# précédent est remis en place (un extrait qui n'existait pas est retiré) sans recharger.
+# nginx n'est jamais redémarré : un `reload` garde les anciens processus tant que la
+# nouvelle configuration n'est pas chargée. Le détail : docs/INFRASTRUCTURE.md.
+echo "[7/8] nginx : taille des envois, compression, en-têtes..."
+
+# install_nginx_files LIBELLÉ CHEMIN CONTENU [CHEMIN CONTENU ...]
+# Les fichiers d'un même appel sont posés ensemble et validés par un seul `nginx -t` :
+# l'un peut nommer une variable que l'autre définit. Sur un refus, tous reprennent leur
+# état d'avant. Renvoie 0 quand tout est en place, 1 sinon ; à appeler avec `|| true`.
+install_nginx_files() {
+  local label="$1"; shift
+  local -a paths=() contents=() touched=()
+  local i changed=0 ok=1 workdir why
+  while [ $# -ge 2 ]; do paths+=("$1"); contents+=("$2"); shift 2; done
+  if ! command -v nginx >/dev/null 2>&1; then
+    echo "  AVERTISSEMENT : $label : nginx introuvable, rien d'écrit."
+    return 1
+  fi
+  for i in "${!paths[@]}"; do
+    [ "$(cat "${paths[$i]}" 2>/dev/null || true)" = "${contents[$i]}" ] || changed=1
+  done
+  if [ "$changed" = 0 ]; then
+    echo "  OK - $label : déjà en place"
+    return 0
+  fi
+  workdir=$(mktemp -d) || { echo "  AVERTISSEMENT : $label : mktemp en échec, rien d'écrit."; return 1; }
+  for i in "${!paths[@]}"; do
+    if [ -e "${paths[$i]}" ]; then cp -p "${paths[$i]}" "$workdir/$i" || ok=0; fi
+  done
+  # Une copie de sauvegarde manquée : on n'écrit rien (et on ne remet donc rien en état).
+  if [ "$ok" = 1 ]; then
+    for i in "${!paths[@]}"; do
+      touched+=("$i")
+      { mkdir -p "$(dirname "${paths[$i]}")" && printf '%s\n' "${contents[$i]}" > "${paths[$i]}"; } 2>/dev/null || { ok=0; break; }
+    done
+  fi
+  if [ "$ok" = 1 ] && nginx -t >/dev/null 2>&1; then
+    rm -rf "$workdir"
+    if systemctl reload nginx; then
+      echo "  OK - $label"
+    else
+      echo "  AVERTISSEMENT : $label écrit et validé, reload nginx en échec : pas encore actif."
+    fi
+    return 0
+  fi
+  # La raison du refus (une ligne de nginx -t : un nom de directive et un chemin, aucun
+  # secret), lue AVANT la remise en état.
+  why=$(nginx -t 2>&1 | grep -m1 -E '\[(emerg|alert|crit)\]' || true)
+  # Seuls les fichiers que cet appel a touchés reprennent leur état d'avant.
+  for i in ${touched[@]+"${touched[@]}"}; do
+    if [ -e "$workdir/$i" ]; then cp -p "$workdir/$i" "${paths[$i]}"; else rm -f "${paths[$i]}"; fi
+  done
+  rm -rf "$workdir"
+  echo "  AVERTISSEMENT : $label non écrit, ou refusé par nginx -t : version précédente remise, nginx non rechargé."
+  if [ -n "$why" ]; then echo "    $why"; fi
+  return 1
+}
+
+# nginx_http_line NOM VALEUR... : la directive de niveau http, sauf si nginx.conf ou un
+# autre fichier de conf.d la pose déjà (Ubuntu y écrit `gzip on;`) : posée deux fois au
+# même niveau, nginx -t refuserait l'extrait entier. Elle est alors laissée telle quelle.
+NGINX_HTTP_LEVEL_FILES="${NGINX_HTTP_LEVEL_FILES:-/etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf}"
+nginx_http_line() {
+  local name="$1" f
+  for f in $NGINX_HTTP_LEVEL_FILES; do
+    [ -f "$f" ] || continue
+    case "$f" in */literev-headers.conf) continue ;; esac
+    if grep -Eq "^[[:space:]]*${name}[[:space:]]" "$f"; then
+      echo "# $name : déjà posé par $f, laissé tel quel"
+      return 0
+    fi
+  done
+  echo "$*;"
+}
+
+# a) La compression et les en-têtes (audit A0-07, A0-08). En premier : si le site inclut
+# l'extrait des en-têtes et qu'il a disparu, nginx -t refuse tout, et c'est cette écriture
+# qui le remet. nginx compressait le seul HTML (gzip_types par défaut) : le bundle de
+# 862 ko partait tel quel. Les en-têtes sont ceux que l'API pose elle-même (api/core.py,
+# SECURITY_HEADERS), plus `frame-ancestors 'self'` : une politique réduite à cette
+# directive ne touche à aucun script (l'unique script en ligne de la page est celui du
+# thème, frontend/index.html). Chaque valeur passe par une `map` sur l'en-tête de l'API :
+# vide quand l'API l'a déjà posé, et un add_header vide n'est pas envoyé, d'où un seul
+# exemplaire de chaque en-tête sur les réponses de /api.
+# Un bloc location qui pose ses propres add_header n'hérite d'AUCUN add_header du niveau
+# http (règle de nginx) : y inclure l'extrait à la main, une fois (docs/INFRASTRUCTURE.md).
+NGINX_HEADERS_SNIPPET="/etc/nginx/snippets/literev-headers.conf"
+NGINX_HTTP_CONF="/etc/nginx/conf.d/literev-headers.conf"
+NGINX_HEADERS=$(cat <<'NGINX'
+# Écrit par deploy.sh à chaque déploiement : une modification faite ici est remplacée.
+# À inclure dans chaque bloc location qui pose ses propres add_header (docs/INFRASTRUCTURE.md).
+add_header Strict-Transport-Security $literev_hsts always;
+add_header X-Content-Type-Options $literev_nosniff always;
+add_header X-Frame-Options $literev_frame_options always;
+add_header Referrer-Policy $literev_referrer_policy always;
+add_header Content-Security-Policy $literev_csp always;
+NGINX
+)
+NGINX_HTTP=$(
+  echo "# Écrit par deploy.sh à chaque déploiement : une modification faite ici est remplacée."
+  nginx_http_line server_tokens off
+  nginx_http_line gzip on
+  nginx_http_line gzip_vary on
+  nginx_http_line gzip_proxied any
+  nginx_http_line gzip_comp_level 5
+  nginx_http_line gzip_min_length 1024
+  nginx_http_line gzip_types text/css text/javascript application/javascript application/json image/svg+xml
+  cat <<'NGINX'
+map $upstream_http_strict_transport_security $literev_hsts { "" "max-age=31536000"; default ""; }
+map $upstream_http_x_content_type_options $literev_nosniff { "" "nosniff"; default ""; }
+map $upstream_http_x_frame_options $literev_frame_options { "" "SAMEORIGIN"; default ""; }
+map $upstream_http_referrer_policy $literev_referrer_policy { "" "strict-origin-when-cross-origin"; default ""; }
+map $upstream_http_content_security_policy $literev_csp { "" "frame-ancestors 'self'"; default ""; }
+include /etc/nginx/snippets/literev-headers.conf;
+NGINX
+)
+install_nginx_files "compression et en-têtes" \
+  "$NGINX_HEADERS_SNIPPET" "$NGINX_HEADERS" "$NGINX_HTTP_CONF" "$NGINX_HTTP" || true
+# Lecture seule : dit si un bloc qui pose ses propres add_header attend encore l'extrait.
+if grep -qs "add_header" /etc/nginx/sites-enabled/* && ! grep -qs "literev-headers.conf" /etc/nginx/sites-enabled/*; then
+  echo "  NOTE : les blocs location du site qui posent leurs propres add_header n'ont pas encore"
+  echo "  les en-têtes : y inclure $NGINX_HEADERS_SNIPPET (docs/INFRASTRUCTURE.md)."
+fi
+
+# b) La taille d'un envoi. Sans directive, nginx refuse tout corps de requête au-delà d'1 Mo
+# (sa valeur par défaut) : un 413 renvoyé par le proxy, que l'API ne voit jamais et dont
+# elle ne peut donc rien dire. L'export de criblage d'une équipe (1 524 notices, 4,2 Mo) et
+# un PDF ordinaire étaient refusés avant d'arriver. C'est l'application qui doit poser la
 # limite, avec son message : on laisse donc passer un peu plus que son propre plafond
 # (api/additions.py, MAX_FILE_BYTES), pinné par tests/test_the_upload_limit_is_the_app_s.py.
-# Étape NON BLOQUANTE : un nginx qui refuse de recharger ne doit pas empêcher le
-# déploiement du code, et la configuration précédente reste alors en place.
-echo "[7/8] Taille maximale d'un envoi (nginx)..."
 NGINX_SNIPPET="/etc/nginx/conf.d/literev-uploads.conf"
 NGINX_BODY_LIMIT="client_max_body_size 32m;"
-if [ "$(cat "$NGINX_SNIPPET" 2>/dev/null || true)" = "$NGINX_BODY_LIMIT" ]; then
-  echo "  OK - déjà en place ($NGINX_BODY_LIMIT)"
-elif printf '%s\n' "$NGINX_BODY_LIMIT" > "$NGINX_SNIPPET" 2>/dev/null && nginx -t >/dev/null 2>&1; then
-  if systemctl reload nginx; then
-    echo "  OK - $NGINX_BODY_LIMIT"
-  else
-    echo "  AVERTISSEMENT : reload nginx en échec - limite écrite, pas encore active."
-  fi
-else
-  echo "  AVERTISSEMENT : $NGINX_SNIPPET non écrit, ou nginx -t en échec : limite inchangée."
-  rm -f "$NGINX_SNIPPET" 2>/dev/null || true
-fi
+install_nginx_files "taille d'un envoi ($NGINX_BODY_LIMIT)" "$NGINX_SNIPPET" "$NGINX_BODY_LIMIT" || true
 
 # ── 8. Redémarrage API + health check bloquant ────────────────
 echo "[8/8] Redémarrage API..."
