@@ -130,9 +130,13 @@ def test_a_csv_in_the_reviewers_shape_is_read():
 
 
 def test_the_extraction_prompt_carries_the_vocabulary():
-    block = codebook.vocabulary_prompt(codebook.DEFAULT_NODES)
-    assert "PREFERRED GROUP NAMES" in block and "sex_gender (male, female" in block
-    assert "human_exp:" in block and "occupation" in block and chr(0x2014) not in block
+    # One block now (Cost PR C, G): the vocabulary and the asked variables were two blocks
+    # that named the same groups twice.
+    block = codebook.codebook_prompt(codebook.DEFAULT_NODES)
+    assert codebook.CODEBOOK_PROMPT_HEADER in block and "PREFERRED GROUP NAMES" not in block
+    assert "(sheet human_susc, group sex_gender): Male, Female" in block
+    assert "(sheet human_exp, group occupation)" in block and chr(0x2014) not in block
+    assert "use a listed group name when one fits" in block
 
 
 # ── Endpoints and the effect on stored extractions ──────────────────────────
@@ -224,7 +228,8 @@ def test_a_scenario_run_sends_the_codebook_vocabulary_and_records_its_own_prompt
     patch_app(monkeypatch, "_llm_client", lambda: base)
     extraction._jobs[SID] = {"running": True, "total": 0, "done": 0, "failed": 0}
     extraction._extract_scenario(SID, "Avian influenza")
-    assert systems and all("PREFERRED GROUP NAMES" in s_ for s_ in systems)
+    assert systems and all(s_.count(codebook.CODEBOOK_PROMPT_HEADER) == 1 for s_ in systems)
+    assert not any("PREFERRED GROUP NAMES" in s_ for s_ in systems), "the codebook is sent once"
     with seeded.cursor() as cur:
         cur.execute("SELECT extraction_json->>'prompt_sha' FROM literature_document WHERE id = 9701")
         sha = cur.fetchone()[0]
