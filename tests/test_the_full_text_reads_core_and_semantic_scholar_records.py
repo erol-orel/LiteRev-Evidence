@@ -30,7 +30,7 @@ def calls(monkeypatch):
         seen["get"].append((str(url), dict(params or {}), dict(headers or {})))
         return None
 
-    def fake_pdf(url):
+    def fake_pdf(url, fails=None, service="pdf"):
         seen["pdf"].append(str(url))
         return TEXT if url == CORE_PDF else None
 
