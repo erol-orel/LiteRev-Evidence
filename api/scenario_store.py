@@ -251,6 +251,28 @@ def fulltext_settled_sql(doc: str = "d") -> str:
             f" OR ({doc}.fulltext_outcome IS NULL AND {doc}.fulltext_checked_at IS NOT NULL), FALSE)")
 
 
+def scores_stale_sql(sid: str = ":sid", rerank: bool = False) -> str:
+    """« Les scores de ce scénario répondent à une AUTRE question que la sienne » : la
+    question de scoring a été changée sur un corpus déjà scoré (`scores_question_sha`,
+    posée par `relevance.mark_scoring_question`), et aucun balayage complet n'a encore été
+    enregistré pour elle (`scenario_score_pass`, le score sémantique, et le cross-encoder
+    quand `rerank`, c'est-à-dire quand il est allumé).
+
+    Enregistrer la question ne rescore rien : jusqu'au prochain balayage complet, le
+    sous-ensemble pertinent est celui de l'ANCIENNE question, et `corpus_moved_at` ne bouge
+    pas. L'extraction le lit avant chaque appel payant (dans l'instruction qui prend
+    l'article) et ne paie rien tant que c'est vrai : 55 à 65 % des appels des 36 heures de la
+    facture du 28 octobre sont allés à des articles qu'aucun scénario ne comptait plus,
+    la question ayant été régénérée deux heures avant chaque rafale. FAUX sans ligne de
+    réglages ou sans marque. VRAI ou FAUX, jamais NULL. Pur."""
+    kinds = ("semantic", "rerank") if rerank else ("semantic",)
+    missing = " OR ".join(
+        f"NOT EXISTS (SELECT 1 FROM scenario_score_pass _sp WHERE _sp.scenario_id = _ssq.scenario_id"
+        f" AND _sp.kind = '{k}' AND _sp.query_sha = _ssq.scores_question_sha)" for k in kinds)
+    return (f"COALESCE((SELECT _ssq.scores_question_sha IS NOT NULL AND ({missing})"
+            f" FROM scenario_settings _ssq WHERE _ssq.scenario_id = {sid}), FALSE)")
+
+
 def screening_status_sql(doc: str = "d", link: str = "ars") -> str:
     """Le statut de screening d'un article DANS CETTE REVUE.
 

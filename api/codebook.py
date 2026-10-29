@@ -628,8 +628,11 @@ def asked_variable_keys(nodes: list[dict[str, Any]]) -> list[str]:
 #: borné, et il DIT qu'il est borné plutôt que de laisser croire que la liste est entière.
 _ASK_MAX_VALUES = 10
 _ASK_MAX_CHARS = 3500
-#: Les groupes qui ne tiennent plus en entier sont encore NOMMÉS, en bref, dans cette borne.
-_ASK_TAIL_MAX_CHARS = 2000
+#: Les groupes qui ne tiennent plus en entier dans cette borne sont TOUS nommés après elle,
+#: sans borne, chacun avec ses clés de valeurs (au plus ce nombre), comme le vocabulaire
+#: qu'il remplace les nommait : borner aussi cette queue (« and N more ») perdait, sur un
+#: codebook de 150 groupes, 10 groupes entiers et les valeurs de 130 autres.
+_TAIL_MAX_VALUE_KEYS = 8
 #: L'en-tête du bloc, présent UNE fois dans le prompt système de l'extraction.
 CODEBOOK_PROMPT_HEADER = "VARIABLES THIS REVIEW ASKS FOR"
 
@@ -645,15 +648,18 @@ def codebook_prompt(nodes: list[dict[str, Any]], lang: str = "en") -> str:
     of the 6,067 of the system prompt, sent with every call, and an abstract call is half
     system prompt. One line per group now carries both: its label, its sheet, its key (the
     name the model must write in 'group') and its values; one instruction carries both
-    rules. A codebook too large for the bound still has every group NAMED, compactly, after
-    it: the asked block used to drop them, so a large custom codebook lost groups.
+    rules. Past the bound of those lines (_ASK_MAX_CHARS), EVERY other group is still named,
+    with no bound, by its key and up to eight value keys, exactly as the vocabulary named it:
+    nothing the two blocks said is lost, whatever the size of the codebook.
 
     `asked_variable_keys` stays the list of what is asked and recorded (`vars_asked`)."""
     by: dict[str, list[str]] = {}
+    value_keys: dict[str, list[str]] = {}
     names: dict[str, str] = {}
     for n in nodes:
         key = f"{n['sheet']}.{n['l1']}"
         by.setdefault(key, [])
+        value_keys.setdefault(key, [])
         label = (n.get("label_en") if (lang or "en").lower().startswith("en") else n.get("label_fr"))
         if not n.get("l2"):
             names.setdefault(key, label or n["l1"].replace("_", " "))
@@ -661,6 +667,8 @@ def codebook_prompt(nodes: list[dict[str, Any]], lang: str = "en") -> str:
             value = label or n["l2"].replace("_", " ")
             if value not in by[key] and len(by[key]) < _ASK_MAX_VALUES:
                 by[key].append(value)
+            if n["l2"] not in value_keys[key] and len(value_keys[key]) < _TAIL_MAX_VALUE_KEYS:
+                value_keys[key].append(n["l2"])
     if not by:
         return ""
     order = {s: i for i, s in enumerate(CODEBOOK_SHEETS)}
@@ -680,22 +688,17 @@ def codebook_prompt(nodes: list[dict[str, Any]], lang: str = "en") -> str:
         size += len(line)
     tail = ""
     if left:
+        # Every group past the bound, by sheet, with its value keys: never "and N more".
         n_left = sum(len(v) for v in left.values())
-        parts, used, named = [], 0, 0
+        parts = []
         for sheet in sorted(left, key=lambda s: order.get(s, len(order))):
-            groups = []
-            for g in left[sheet]:
-                if used + len(g) + 2 > _ASK_TAIL_MAX_CHARS:
-                    break
-                groups.append(g)
-                used += len(g) + 2
-            named += len(groups)
-            if groups:
-                parts.append(f"{sheet}: " + ", ".join(groups))
-        more = f"; and {n_left - named} more" if n_left > named else ""
+            items = "; ".join(g + (f" ({', '.join(value_keys[f'{sheet}.{g}'])})"
+                                   if value_keys.get(f"{sheet}.{g}") else "")
+                              for g in left[sheet])
+            parts.append(f"{sheet}: {items}")
         tail = (f"\n{n_left} more variables are not listed here in full for length. Their group "
-                f"names, by sheet: " + "; ".join(parts) + more
-                + ". Report them too when the paper gives data on them.")
+                f"names, by sheet, with their values:\n" + "\n".join(parts)
+                + "\nReport them too when the paper gives data on them.")
     return (f"\n\n{CODEBOOK_PROMPT_HEADER}, from its codebook. Report each of these when the paper "
             "gives data on it, one observation per value, with 'group' spelled exactly as the "
             "group name in brackets and 'covariate' in the paper's own words. A variable the "

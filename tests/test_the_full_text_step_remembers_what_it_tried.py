@@ -126,7 +126,7 @@ def _later(conn, secs: int) -> None:
 def test_a_second_download_over_the_same_failing_rows_fetches_nothing(seeded, monkeypatch):
     asked: list = []
 
-    def _nothing(row):
+    def _nothing(row, accept=None):
         asked.append(row["id"])
         return None, None, ["unpaywall:not_oa(is_oa=False)"]
     monkeypatch.setattr(P, "_fulltext_of", _nothing)
@@ -150,7 +150,7 @@ def test_a_second_download_over_the_same_failing_rows_fetches_nothing(seeded, mo
 
 # ── A5-26: a service failure is an error, a missing open-access text is not ─────
 def test_a_service_failure_is_an_error_and_a_missing_text_is_not(seeded, monkeypatch):
-    def _fail(row):
+    def _fail(row, accept=None):
         if row["id"] == 9861:
             raise RuntimeError("unpaywall: connection reset")
         return None, None, ["pmcid:not_resolved"]
@@ -396,7 +396,7 @@ def test_the_panel_counts_to_do_what_the_batch_takes(seeded, monkeypatch):
     taken = [r["id"] for r in P.rows_without_fulltext(SID, "all")]
     assert taken == [9862, 9863] and status["fulltext"]["todo"] == len(taken)
     assert P.fulltext_todo_sql() in main._scope_counts_sql()
-    monkeypatch.setattr(P, "_fulltext_of", lambda row: (None, None, ["unpaywall:http_404"]))
+    monkeypatch.setattr(P, "_fulltext_of", lambda row, accept=None: (None, None, ["unpaywall:http_404"]))
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["total"], rep["not_available"]) == (2, 2)
     assert main.get_enrichment_status(scenario_id=SID, scope="all")["fulltext"]["todo"] == 0

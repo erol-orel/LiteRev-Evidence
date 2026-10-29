@@ -171,9 +171,12 @@ erDiagram
   abstract and again when its text arrives. `extraction.needs_extraction_sql` is the
   SQL twin of `_needs_extraction`: right before each paid call, one statement claims
   the article (`extraction_claimed_at`, `extraction_claimed_by`) only if no live run
-  holds it, it is still relevant at the threshold in force and still needs the read,
-  and returns `corpus_moved_at`; a run whose subset moves reads the new one in a next
-  generation of the same job (docs/ops-runbook.md, section 19).
+  holds it, it is still relevant at the threshold in force, still needs the read, and
+  the scenario's scores answer its current scoring question (`scores_stale_sql`), and
+  returns `corpus_moved_at`; a run whose subset moves reads the new one in a next
+  generation of the same job (docs/ops-runbook.md, section 19). Every pass that fetches
+  full texts settles the errors it leaves (`pipeline.settle_waiting_fulltexts`), so no
+  relevant paper waits on nobody.
 - **`article_scenarios`** - the heart of the model: the **many-to-many** join that
   says "this document belongs to this scenario, with this relevance score." One
   document can be scored into many scenarios. Composite primary key

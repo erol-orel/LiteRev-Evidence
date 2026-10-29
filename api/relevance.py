@@ -468,6 +468,56 @@ def note_full_score_pass(scenario_id: str, query: str, kind: str) -> None:
         logger.warning(f"note_full_score_pass {scenario_id}/{kind}: {_e}")
 
 
+def mark_scoring_question(scenario_id: str, query: str) -> bool:
+    """Après qu'une question de scoring est enregistrée : dire si les scores en base
+    répondent à une AUTRE, et le retenir pour l'extraction (`scores_question_sha`,
+    `scores_stale_since` ; `scenario_store.scores_stale_sql`).
+
+    Enregistrer la question ne rescore rien et ne date aucun mouvement du corpus : sans
+    cette marque, une extraction lancée pendant ou juste après payait tout le sous-ensemble
+    pertinent de l'ancienne question, que la nouvelle allait défaire. La marque porte
+    l'empreinte de la nouvelle question, celle que tout balayage complet enregistrera
+    (`note_full_score_pass` résout la question comme ici) ; dès qu'il l'a fait, l'extraction
+    reprend.
+
+    Marquée seulement quand le scénario porte des scores, qu'une question NON VIDE est posée
+    et qu'aucun balayage complet ne l'a enregistrée (le score sémantique, et le
+    cross-encoder quand il est allumé). Sinon la marque est effacée : une question vide fait
+    lire la stratégie, dont l'empreinte dépend du texte que chaque passage reçoit, et une
+    marque qu'aucun balayage ne pourrait lever bloquerait l'extraction pour toujours.
+    Rend True quand la marque est posée. Jamais bloquant."""
+    from .scenario_store import cross_encoder_enabled
+    try:
+        question = scenario_scoring_question(scenario_id)
+        with engine.connect() as _c:
+            scored = bool(_c.execute(text(
+                "SELECT EXISTS (SELECT 1 FROM article_scenarios WHERE scenario_id = :sid "
+                "AND (similarity_score IS NOT NULL OR rerank_score IS NOT NULL))"),
+                {"sid": scenario_id}).scalar())
+        kinds = ("semantic", "rerank") if cross_encoder_enabled() else ("semantic",)
+        stale = bool(question) and scored and any(needs_full_score_pass(scenario_id, query, k) for k in kinds)
+        with engine.begin() as _c:
+            if stale:
+                _c.execute(text("""
+                    INSERT INTO scenario_settings (scenario_id, scores_question_sha, scores_stale_since, updated_at)
+                    VALUES (:sid, :sha, NOW(), NOW())
+                    ON CONFLICT (scenario_id) DO UPDATE SET
+                        scores_stale_since = CASE WHEN scenario_settings.scores_question_sha
+                                                       IS DISTINCT FROM EXCLUDED.scores_question_sha
+                                                  THEN NOW()
+                                                  ELSE COALESCE(scenario_settings.scores_stale_since, NOW()) END,
+                        scores_question_sha = EXCLUDED.scores_question_sha
+                """), {"sid": scenario_id, "sha": score_query_sha(question)})
+            else:
+                _c.execute(text("UPDATE scenario_settings SET scores_question_sha = NULL, scores_stale_since = NULL "
+                                "WHERE scenario_id = :sid AND scores_question_sha IS NOT NULL"),
+                           {"sid": scenario_id})
+        return stale
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"mark_scoring_question {scenario_id}: {_e}")
+        return False
+
+
 def forget_score_passes(scenario_id: str) -> None:
     """Oublier les balayages d'un scénario : le prochain repartira de zéro. Appelé quand
     un relecteur demande un rescore complet.
@@ -1480,6 +1530,14 @@ def _ensure_scenario_settings_table():
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_started_at TIMESTAMP"))
         conn.execute(text(
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_finished_at TIMESTAMP"))
+        # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
+        # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
+        # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et
+        # l'extraction ne paie rien (`scenario_store.scores_stale_sql`, `mark_scoring_question`).
+        conn.execute(text(
+            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_question_sha VARCHAR(40)"))
+        conn.execute(text(
+            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_stale_since TIMESTAMP"))
     logger.info("Table scenario_settings vérifiée/créée.")
 
 try:

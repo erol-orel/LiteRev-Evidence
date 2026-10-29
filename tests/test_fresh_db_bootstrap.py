@@ -47,8 +47,9 @@ REQUIRED_TABLES = {
 }
 
 # The one-shot data migrations a first boot must record as done, so that the next boot
-# skips them.
-REQUIRED_MIGRATIONS = {"ars_screening_from_document"}
+# skips them. `fulltext_chunk_flag_v1`: the first full agreement of `has_fulltext_chunk` with
+# the stored chunks (api/schema_boot.py, Cost PR C).
+REQUIRED_MIGRATIONS = {"ars_screening_from_document", "fulltext_chunk_flag_v1"}
 
 # Tables the app serves fine WITHOUT, but whose absence costs something that is hard to
 # notice. llm_usage is the token accounting: if its boot DDL silently fails, every OpenAI
@@ -79,8 +80,20 @@ REQUIRED_SCENARIO_COLUMNS = {"pipeline_done_at", "pipeline_budget_paused_at", "p
 REQUIRED_SCORE_PASS_COLUMNS = {"scenario_id", "kind", "query_sha", "query_vector"}
 
 # The date of the last full-text attempt, read by the full-text step to skip what it tried
-# recently (api/pipeline.py); created by the startup DDL of api/schema_boot.py.
-REQUIRED_FULLTEXT_COLUMNS = {"fulltext_checked_at"}
+# recently (api/pipeline.py); created by the startup DDL of api/schema_boot.py. And what Cost
+# PR C reads in every predicate of the extraction, the PICO worker, the claims, both panels
+# and the full-text batch: the stored "has a full-text chunk" flag, the outcome of the last
+# attempt (its errors in a row, why a page was refused), the in-flight claim of an article
+# and its timeouts. Without one of them, each of those queries fails in production; without
+# the flag's triggers, it is never kept.
+REQUIRED_FULLTEXT_COLUMNS = {"fulltext_checked_at", "has_fulltext_chunk", "fulltext_outcome",
+                             "fulltext_errors", "fulltext_refused_reason", "extraction_claimed_at",
+                             "extraction_claimed_by", "extraction_timeouts"}
+REQUIRED_CHUNK_TRIGGERS = {"trg_fulltext_flag_ins", "trg_fulltext_flag_del", "trg_fulltext_flag_upd",
+                           "trg_fulltext_flag_trunc"}
+# What the extraction reads of a scenario's settings before each paid call: the dated move of
+# its relevant subset and the mark of a scoring question its scores do not answer yet.
+REQUIRED_SETTINGS_COLUMNS = {"corpus_moved_at", "scores_question_sha", "scores_stale_since"}
 
 
 def _admin_url():
@@ -195,6 +208,12 @@ with main.engine.begin() as c:
     out["_score_pass_columns"] = sorted(r[0] for r in c.execute(text(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_schema='public' AND table_name='scenario_score_pass'")))
+    out["_settings_columns"] = sorted(r[0] for r in c.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema='public' AND table_name='scenario_settings'")))
+    out["_chunk_triggers"] = sorted(r[0] for r in c.execute(text(
+        "SELECT tgname FROM pg_trigger WHERE tgrelid = to_regclass('document_chunk') "
+        "AND NOT tgisinternal")))
     out["_migrations"] = {r[0]: r[1] for r in c.execute(text(
         "SELECT name, detail FROM schema_migration"))}
 print("RESULT " + json.dumps(out))
@@ -226,7 +245,11 @@ print("RESULT " + json.dumps(out))
     lacking = REQUIRED_ATTEMPT_COLUMNS - columns
     assert not lacking, f"a fresh database is missing attempt counters: {sorted(lacking)}"
     lacking = REQUIRED_FULLTEXT_COLUMNS - columns
-    assert not lacking, f"a fresh database is missing the full-text attempt stamp: {sorted(lacking)}"
+    assert not lacking, f"a fresh database is missing full-text or claim columns: {sorted(lacking)}"
+    lacking = REQUIRED_CHUNK_TRIGGERS - set(got.pop("_chunk_triggers"))
+    assert not lacking, f"a fresh database does not keep has_fulltext_chunk, triggers missing: {sorted(lacking)}"
+    lacking = REQUIRED_SETTINGS_COLUMNS - set(got.pop("_settings_columns"))
+    assert not lacking, f"a fresh database is missing scenario settings columns: {sorted(lacking)}"
 
     # What a restart, the daily cost ceiling and the pin read: the list of scenarios selects
     # them, so a missing one would fail the whole list.
