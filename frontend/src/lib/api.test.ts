@@ -242,9 +242,13 @@ describe("calls that start server-side work carry the interface language", () =>
   });
 
   it("reads the server's caps and time budget for the search screen", async () => {
-    const fetchMock = stubFetch(reply(200, { per_source: 100000, ranked_per_source: 2000, budget_s: 2700 }),
+    const fetchMock = stubFetch(reply(200, { per_source: 100000, ranked_per_source: 2000, budget_s: 2700,
+                                             cross_encoder_enabled: false }),
                                 reply(200, { standard_per_source: 2000, exhaustive_per_source: 20000, ranked_per_source: 2000 }));
-    expect(await fetchSearchLimits()).toEqual({ per_source: 100000, ranked_per_source: 2000, budget_s: 2700 });
+    // The cross-encoder's switch comes with them: the search page shows nothing of a rerank
+    // while it is off (lib/crossEncoder.ts).
+    expect(await fetchSearchLimits()).toEqual({ per_source: 100000, ranked_per_source: 2000, budget_s: 2700,
+                                                cross_encoder_enabled: false });
     // An older server's answer: the screen keeps its defaults.
     expect(await fetchSearchLimits()).toBeNull();
     expect(String(fetchMock.mock.calls[0][0])).toBe("/api/search/limits");

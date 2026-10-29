@@ -15,7 +15,7 @@ from gesica_i18n import localize_gesica as _localize_gesica
 from .core import _msg, app, engine, logger
 from .documents import _extract_gesica_evidence
 from .corpus import _canonical_source
-from .scenario_store import CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, screening_status_sql
+from .scenario_store import CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, cross_encoder_enabled, screening_status_sql
 
 # GESICA_ENRICHED et GESICA_SCENARIO_METADATA sont désormais stockés en base de données (user_scenarios is_system=TRUE)
 # Les imports statiques ci-dessous sont conservés pour compatibilité ascendante uniquement
@@ -742,6 +742,9 @@ def get_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dic
             "year_min": stats["year_min"],
             "year_max": stats["year_max"],
         },
+        # Comme le détail d'un scénario utilisateur : la page ne montre rien du rerank
+        # tant que l'interrupteur du cross-encoder est éteint.
+        "cross_encoder_enabled": cross_encoder_enabled(),
     }
 
 

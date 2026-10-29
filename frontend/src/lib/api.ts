@@ -995,6 +995,9 @@ export interface ScenarioDetail {
   };
   /** Le jeu de compteurs commun, d'un seul instantané (cf. CorpusCounts). */
   counts?: CorpusCounts;
+  /** The server's cross-encoder switch, read when the detail is served. The scenario page
+   *  shows nothing of a rerank while it is off (lib/crossEncoder.ts). */
+  cross_encoder_enabled?: boolean;
 }
 
 export interface CorpusArticle {
@@ -3379,6 +3382,9 @@ export interface SearchLimits {
   ranked_per_source: number;
   /** How long the databases are given to return everything, in seconds. */
   budget_s: number;
+  /** The server's cross-encoder switch: while it is off the search page shows no rerank
+   *  step, notice or score (lib/crossEncoder.ts). */
+  cross_encoder_enabled?: boolean;
 }
 
 /** null when the server cannot say (older API, network): the screen keeps its defaults. */
