@@ -5537,8 +5537,8 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
                 {num(ident.kept_reviewed_links) > 0 && (
                   <PrismaRow label={t("scenarioDetail.prisma.keptReviewedLinks")} value={`+${num(ident.kept_reviewed_links).toLocaleString()}`} />
                 )}
-                {/* Ajoutés à la main (fichier déposé) et non retrouvés par la recherche :
-                    gardés eux aussi, sur leur ligne. */}
+                {/* Ajoutés à la main (fichier déposé ou panneau de recherche en direct) et non
+                    retrouvés par la recherche : gardés eux aussi, sur leur ligne. */}
                 {num(ident.kept_added_links) > 0 && (
                   <PrismaRow label={t("scenarioDetail.prisma.keptAddedLinks")} value={`+${num(ident.kept_added_links).toLocaleString()}`} />
                 )}

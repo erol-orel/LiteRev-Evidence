@@ -1191,7 +1191,7 @@ export interface ScenarioPrisma {
      *  Counted in records_screened. */
     kept_reviewed_links?: number;
     /** Records the search did not match, kept because a reviewer added them by hand (an
-     *  uploaded file). Counted in records_screened. */
+     *  uploaded file, or the live search panel's add button). Counted in records_screened. */
     kept_added_links?: number;
     removed_not_matching?: number;
     removed_other_reasons?: number;

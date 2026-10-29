@@ -1269,9 +1269,10 @@ def _set_scenario_corpus(scenario_id: str, ids: list, allow_empty: bool = False,
         à la main avec son motif et ses votes dès que sa requête n'appariait plus
         l'article. Ils restent, et la carte PRISMA les compte (`kept_reviewed_links`).
       - Ceux ajoutés à la main (`added_by_hand_sql` : un fichier déposé par un relecteur,
-        api/additions.py). Même raison : un article qu'une personne a mis dans le corpus
-        n'en sort pas parce qu'une requête ne le retrouve pas. La carte les compte
-        (`kept_added_links`).
+        api/additions.py, ou une notice ajoutée depuis le panneau de recherche en direct,
+        `ingest_live_records`). Même raison : un article qu'une personne a mis dans le
+        corpus n'en sort pas parce qu'une requête ne le retrouve pas. La carte les compte
+        (`kept_added_links`), sur une ligne qui nomme les deux façons d'en ajouter.
       - Ceux dont le document est dans `keep` : le corpus d'avant une recherche dont la
         fédération n'a pas abouti (une source en échec, ou coupée par le budget de
         temps). Une source qui n'a pas répondu ne dit rien des liens qu'elle aurait
@@ -1700,7 +1701,8 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
     kept_reviewed_links    : les liens que la recherche n'a pas appariés et qui restent parce
                              qu'un relecteur en a décidé (inclus, exclu, vote, arbitrage).
     kept_added_links       : ceux qui restent parce qu'un relecteur les a ajoutés à la main
-                             (un fichier déposé, api/additions.py), sans décision encore.
+                             (un fichier déposé, api/additions.py, ou le panneau de recherche
+                             en direct, `ingest_live_records`), sans décision encore.
     year_slices            : les sources dont la requête a été lue par tranches d'années de
                              publication, et ces tranches (PubMed : eutils ne rend pas plus
                              de 10 000 identifiants par recherche). Le total de la source
