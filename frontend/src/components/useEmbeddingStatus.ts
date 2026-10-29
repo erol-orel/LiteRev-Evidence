@@ -1,6 +1,6 @@
 import React from "react";
 import { fetchUserScenarioEmbeddingStatus, type EmbeddingStatus } from "../lib/api";
-import { EMBEDDING_STATUS_POLL_MS } from "../lib/embeddingStatus";
+import { EMBEDDING_STATUS_POLL_MS, scoresPendingWhile } from "../lib/embeddingStatus";
 import { pollJob } from "../lib/poll";
 
 /** Whether the browser tab is shown: false while it sits in the background (another tab,
@@ -25,7 +25,7 @@ function pageShown(): boolean {
  *  recomputation of the scores has just finished, say). */
 export function useEmbeddingStatus(
   scenarioId: string,
-  /** A stable function (`scoresPending`, `indexingPending`): a new one restarts the reads. */
+  /** A stable function (`indexingPending`, `scoresPendingWhile(...)`): a new one restarts the reads. */
   pending: (s: EmbeddingStatus) => boolean,
   refreshKey: string | number = 0,
 ): { status: EmbeddingStatus | null; anchorRef: (el: HTMLElement | null) => void } {
@@ -75,4 +75,19 @@ export function useEmbeddingStatus(
   }, [inView, shown, key, scenarioId, pending]);
 
   return { status, anchorRef: setAnchor };
+}
+
+/** The relevance scores card of the corpus tab. It reads the status once on view, and
+ *  again every EMBEDDING_STATUS_POLL_MS only while a scoring pass runs (`scoringRunning`,
+ *  the corpus answer's `rerank_running`) and articles still wait for a score. When the
+ *  pass starts or ends, the status is read once more at once, so the card shows the
+ *  final figures without waiting for the next tick. A pipeline's own scoring phase is
+ *  not a pass of this kind: the page remounts the section when the pipeline ends. */
+export function useScoresStatus(
+  scenarioId: string,
+  scoringRunning: boolean,
+  refreshKey: string | number = 0,
+): { status: EmbeddingStatus | null; anchorRef: (el: HTMLElement | null) => void } {
+  return useEmbeddingStatus(scenarioId, scoresPendingWhile(scoringRunning),
+                            `${refreshKey}.${scoringRunning ? "running" : "idle"}`);
 }

@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useEmbeddingStatus } from "./useEmbeddingStatus";
+import { useEmbeddingStatus, useScoresStatus } from "./useEmbeddingStatus";
 import { EMBEDDING_STATUS_POLL_MS, indexingPending } from "../lib/embeddingStatus";
 
 // The embedding status took 5 to 10 s and was read on every scenario page, then every 4 s
@@ -27,6 +27,13 @@ function answer(body: unknown) {
 function Panel() {
   const { status, anchorRef } = useEmbeddingStatus("usr-abc", indexingPending);
   return <div ref={anchorRef} data-testid="anchor">{status ? `pending ${status.total_pending_chunks}` : "none"}</div>;
+}
+
+/** The scores card of the corpus tab, as CorpusSection holds it: `running` is the corpus
+ *  answer's `rerank_running`. */
+function ScoresCard({ running }: { running: boolean }) {
+  const { status, anchorRef } = useScoresStatus("usr-abc", running, "0.0");
+  return <div ref={anchorRef} data-testid="scores">{status ? `scored ${status.ranking?.scored}` : "none"}</div>;
 }
 
 beforeEach(() => {
@@ -141,6 +148,40 @@ describe("useEmbeddingStatus", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("polls the scores card only while a scoring pass runs", async () => {
+    // The daily ceiling reached, or a scenario budget-paused: 3 000 articles stay unscored
+    // and not failed, and no pass runs. The card read the status every 15 s until
+    // midnight, 0.4 to 2 s of database time a read.
+    vi.useFakeTimers();
+    vi.stubGlobal("IntersectionObserver", undefined);             // taken to be on screen
+    const ranking = { total: 40000, scored: 37000, reranked: 0, complete: false, failed: 0 };
+    const fetchMock = vi.fn().mockResolvedValue(answer({ total_pending_chunks: 0, ranking }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(<ScoresCard running={false} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("scores")).toHaveTextContent("scored 37000");
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_600_000); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);                    // not one read in an hour
+
+    // A pass starts: read at once, then every 15 s while it runs.
+    view.rerender(<ScoresCard running={true} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2 * EMBEDDING_STATUS_POLL_MS); });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    // It ends (done, or paused by a quota with articles left): one read at once for the
+    // final figures, then none.
+    fetchMock.mockResolvedValue(answer({ total_pending_chunks: 0, ranking: { ...ranking, scored: 39000 } }));
+    view.rerender(<ScoresCard running={false} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(screen.getByTestId("scores")).toHaveTextContent("scored 39000");
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_600_000); });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
   it("does not read on a page opened in the background", async () => {
