@@ -86,6 +86,25 @@ describe("a limit's row", () => {
     await waitFor(() => expect(onReset).toHaveBeenCalledWith("LLM_DAILY_COST_BUDGET_USD"));
   });
 
+  it("says that going back to a server value of no ceiling, while the ceiling refuses, relaunches the waiting pipelines", async () => {
+    // $10.20 spent over an override of $10, the server file saying 0 (no ceiling), the brake
+    // off, three pipelines of new scenarios waiting: the reset lets calls through and the server
+    // relaunches all three at once.
+    const onReset = vi.fn();
+    const refusing = { ...CTX, cost_today_usd: 10.2, relaunchable: 3 };
+    withLang(<SettingRow setting={{ ...BUDGET, fallback: { value: 0, source: "env" } }} context={refusing} busy={false}
+      error={null} onSave={vi.fn()} onReset={onReset} />);
+    fireEvent.click(screen.getByRole("button", { name: L.backToServer.replace("{value}", "$0.00") }));
+    const box = screen.getByTestId("limit-confirmation");
+    expect(box).toHaveTextContent(en.admin.noCeiling);
+    expect(box).toHaveTextContent(L.budgetNoCeilingResumes);
+    expect(box).toHaveTextContent(L.confirmRelaunch.replace("{n}", "3"));
+    expect(box).not.toHaveTextContent(L.budgetNoCeiling);
+    expect(onReset).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: L.confirm }));
+    await waitFor(() => expect(onReset).toHaveBeenCalledWith("LLM_DAILY_COST_BUDGET_USD"));
+  });
+
   it("says what the brake stops before it is pulled", async () => {
     const onSave = vi.fn();
     withLang(<SettingRow setting={BRAKE} context={CTX} busy={false} error={null} onSave={onSave} onReset={vi.fn()} emphasis />);

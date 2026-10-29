@@ -220,8 +220,9 @@ export interface LimitsContext {
   budget_resets_at: string;
   ceiling_refusing: boolean;
   brake_on: boolean;
-  /** The waiting pipelines a release of the brake relaunches at once (each runs its paid
-   *  steps), when the ceiling lets calls through then; null when the server could not count. */
+  /** The waiting pipelines relaunched at once (each runs its paid steps) by a change that leaves
+   *  calls allowed: a release of the brake under a ceiling not reached, or a ceiling set above
+   *  today's spend, or removed, with the brake off; null when the server could not count. */
   relaunchable?: number | null;
   /** The papers read from a text cut at the size limit, by the limit they were cut at; null
    *  when the server could not count them. Raising EXTRACTION_MAX_CHARS above a limit makes
@@ -476,6 +477,21 @@ export function createAdminPoller(o: {
 
 export type Translate = (key: string) => string;
 
+/** How many waiting pipelines a lift of the refusals relaunches at once, each with its paid
+ *  steps (`_relaunch_today` on the server, after the brake is released or the ceiling raised
+ *  or removed, calls allowed): empty when none waits; without the count when the server could
+ *  not count them, or empty then when `quietWhenUnknown`. */
+function relaunchSentence(ctx: LimitsContext | null, t: Translate, quietWhenUnknown = false): string {
+  const n = ctx ? ctx.relaunchable : 0;
+  if (n == null) return quietWhenUnknown ? "" : t("admin.limits.confirmRelaunchUnknown");
+  return n > 0 ? t("admin.limits.confirmRelaunch").replace("{n}", String(n)) : "";
+}
+
+/** A sentence followed by another, when there is one. */
+function withSentence(first: string, second: string): string {
+  return second ? `${first} ${second}` : first;
+}
+
 /** What saving `next` for `s` will do, in one or two sentences: for the ceiling, today's spend,
  *  the old and new ceiling and whether calls resume now; for the brake, what stops (or that
  *  calls resume); otherwise the old and new values and when the change applies. */
@@ -491,11 +507,7 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     if (ctx?.ceiling_refusing) return t("admin.limits.confirmBrakeOffCeilingHolds");
     // Released while the ceiling lets calls through, the brake relaunches at once every
     // waiting pipeline of a new scenario, each with its paid steps: said, with how many.
-    const n = ctx ? ctx.relaunchable : 0;
-    const relaunch = n == null
-      ? t("admin.limits.confirmBrakeOffRelaunchUnknown")
-      : n > 0 ? t("admin.limits.confirmBrakeOffRelaunch").replace("{n}", String(n)) : "";
-    return relaunch ? `${t("admin.limits.confirmBrakeOff")} ${relaunch}` : t("admin.limits.confirmBrakeOff");
+    return withSentence(t("admin.limits.confirmBrakeOff"), relaunchSentence(ctx, t));
   }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next
@@ -516,15 +528,21 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     const n = Number(next);
     // The brake holds every call whatever the ceiling: a ceiling raised then lifts nothing
     // until it is released, which relaunches what the ceiling stopped today.
-    const outcome = n > 0 && spent != null && spent >= n
-      ? t("admin.limits.budgetRefuses")
-      : ctx?.brake_on
-        ? t("admin.limits.budgetBrakeHolds")
-        : n <= 0
-          ? t("admin.limits.budgetNoCeiling")
-          : ctx?.ceiling_refusing
-            ? t("admin.limits.budgetResumes")
-            : t("admin.limits.budgetAllows");
+    let outcome: string;
+    if (n > 0 && spent != null && spent >= n) outcome = t("admin.limits.budgetRefuses");
+    else if (ctx?.brake_on) outcome = t("admin.limits.budgetBrakeHolds");
+    else {
+      // Calls allowed after the change: the server lifts the ceiling's refusal and relaunches at
+      // once every waiting pipeline of a new scenario (`_after_budget_change`), whether the new
+      // ceiling is a higher one or none at all (0), each with its paid steps: said, with how
+      // many. While the ceiling refuses, even an unknown count is said; otherwise only a known
+      // one, since nothing is likely to wait then.
+      const refusing = Boolean(ctx?.ceiling_refusing);
+      const lifted = n <= 0
+        ? t(refusing ? "admin.limits.budgetNoCeilingResumes" : "admin.limits.budgetNoCeiling")
+        : t(refusing ? "admin.limits.budgetResumes" : "admin.limits.budgetAllows");
+      outcome = withSentence(lifted, relaunchSentence(ctx, t, !refusing));
+    }
     return t("admin.limits.confirmBudget")
       .replace("{spent}", formatUsd(spent))
       .replace("{old}", Number(s.value) > 0 ? formatUsd(Number(s.value)) : t("admin.noCeiling"))
