@@ -1,0 +1,88 @@
+import { act, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useEmbeddingStatus } from "./useEmbeddingStatus";
+import { EMBEDDING_STATUS_POLL_MS, indexingPending } from "../lib/embeddingStatus";
+
+// The embedding status took 5 to 10 s and was read on every scenario page, then every 4 s
+// by the Assistant tab (audit A0-05, A4-23). A panel now reads it only while it is on
+// screen, and again every 15 s only while work is pending.
+
+class FakeObserver {
+  static instances: FakeObserver[] = [];
+  callback: IntersectionObserverCallback;
+  constructor(cb: IntersectionObserverCallback) { this.callback = cb; FakeObserver.instances.push(this); }
+  observe() {}
+  disconnect() {}
+  unobserve() {}
+  takeRecords() { return []; }
+  show(isIntersecting: boolean) {
+    this.callback([{ isIntersecting } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+  }
+}
+
+function answer(body: unknown) {
+  return { ok: true, status: 200, json: async () => body } as unknown as Response;
+}
+
+function Panel() {
+  const { status, anchorRef } = useEmbeddingStatus("usr-abc", indexingPending);
+  return <div ref={anchorRef} data-testid="anchor">{status ? `pending ${status.total_pending_chunks}` : "none"}</div>;
+}
+
+beforeEach(() => {
+  FakeObserver.instances = [];
+  vi.stubGlobal("IntersectionObserver", FakeObserver);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("useEmbeddingStatus", () => {
+  it("reads nothing while the panel is off screen, and reads once it comes into view", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(answer({ total_pending_chunks: 0, chunkless: 0 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Panel />);
+    expect(screen.getByTestId("anchor")).toHaveTextContent("none");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    act(() => FakeObserver.instances[0].show(true));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(String(fetchMock.mock.calls[0][0])).toBe("/api/user-scenarios/usr-abc/embedding-status");
+    expect(await screen.findByText("pending 0")).toBeInTheDocument();
+
+    // Nothing pending: leaving and coming back does not read it again.
+    act(() => FakeObserver.instances[0].show(false));
+    act(() => FakeObserver.instances[0].show(true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads again every 15 s while work is pending, and stops when it is done", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("IntersectionObserver", undefined);             // taken to be on screen
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(answer({ total_pending_chunks: 5, chunkless: 0 }))
+      .mockResolvedValueOnce(answer({ total_pending_chunks: 2, chunkless: 0 }))
+      .mockResolvedValue(answer({ total_pending_chunks: 0, chunkless: 0 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Panel />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("anchor")).toHaveTextContent("pending 5");
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(EMBEDDING_STATUS_POLL_MS - 1000); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);                    // not every 4 s any more
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("anchor")).toHaveTextContent("pending 2");
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(EMBEDDING_STATUS_POLL_MS); });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(screen.getByTestId("anchor")).toHaveTextContent("pending 0");
+    await act(async () => { await vi.advanceTimersByTimeAsync(5 * EMBEDDING_STATUS_POLL_MS); });
+    expect(fetchMock).toHaveBeenCalledTimes(3);                    // done: no more reads
+  });
+});

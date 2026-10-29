@@ -11,7 +11,7 @@ import {
   fetchEvidenceSummary,
   fetchGesicaScenarios,
   fetchCorpusStats,
-  getFilterOptions,
+  getYearBounds,
   getReadableExcerpt,
 
   fetchTerrainMeteo,
@@ -90,6 +90,7 @@ import {
   effectiveKind,
   looksBoolean,
   scenarioDisplayName,
+  scenarioQueryText,
   yearBoundsFilter,
   yearRangeOf,
   yearSliderBounds,
@@ -1430,7 +1431,7 @@ function ScenariosView({
             </div>
             <p className="mt-1 text-sm leading-5 text-forest-400 line-clamp-2">
               {isUser && scenario.query
-                ? `${t("scenarios.savedSearchPrefix")}${(scenario as UserScenario).combined_query || scenario.query}`
+                ? `${t("scenarios.savedSearchPrefix")}${scenarioQueryText(scenario as UserScenario)}`
                 : scenario.description}
             </p>
           </div>
@@ -1733,7 +1734,7 @@ function ScenariosView({
     if (!scenarioTerms.length) return true;
     const hay = [
       (s as GesicaScenario).title, (s as any).name, (s as any).query,
-      (s as UserScenario).combined_query, (s as GesicaScenario).description,
+      scenarioQueryText(s as UserScenario), (s as GesicaScenario).description,
       (s as GesicaScenario).cluster,
     ].filter(Boolean).join(" ").toLowerCase();
     return scenarioTerms.every(term => hay.includes(term));
@@ -1747,7 +1748,7 @@ function ScenariosView({
   // identique disparaît immédiatement, sans attendre la purge backend à la prochaine liste.
   // Clé = expression COMPLÈTE (« (A) AND (B) ») + mode : « A » et « (A) AND (B) »
   // partagent la même `query` (facette principale) mais sont deux recherches.
-  const _scenKey = (s: UserScenario) => `${s.combined_query ?? s.query ?? ''}\u0000${(s as any).mode ?? ''}`;
+  const _scenKey = (s: UserScenario) => `${scenarioQueryText(s)}\u0000${(s as any).mode ?? ''}`;
   const _pinnedKeys = new Set(userScenarios.filter(s => s.pinned).map(_scenKey));
   const recentScenarios = allRecent.filter(
     s => !s.pinned && !(s as any).folder_id && !_pinnedKeys.has(_scenKey(s)),
@@ -2229,8 +2230,11 @@ export default function App() {
   const loadedSortRef = useRef<"relevance" | "year_desc" | "year_asc">("relevance");
 
 
+  // Les bornes du curseur Années : deux entiers, lus une fois (/corpus/year-bounds). Ils
+  // venaient de /filters-options, sept balayages de la bibliothèque à chaque ouverture de
+  // page pour sept listes dont six ne servaient à rien (audit A0-03).
   useEffect(() => {
-    getFilterOptions()
+    getYearBounds()
       .then((opts) => {
         setFilterOptions(opts);
         const b = yearSliderBounds(opts.year);
@@ -2702,9 +2706,9 @@ export default function App() {
       // Mettre à jour les listes locales (scénario désormais construit).
       // Identité d'une recherche = expression COMPLÈTE (facettes + ET/OU) + mode :
       // « A » et « (A) AND (B) » ne se remplacent pas l'une l'autre dans la liste.
-      const _newKey = newScenario.combined_query ?? newScenario.query;
+      const _newKey = scenarioQueryText(newScenario);
       setUserScenarios(prev => {
-        const filtered = prev.filter(s => !((s.combined_query ?? s.query) === _newKey && s.mode === newScenario.mode && !s.pinned));
+        const filtered = prev.filter(s => !(scenarioQueryText(s) === _newKey && s.mode === newScenario.mode && !s.pinned));
         return [{ ...newScenario, result_count: corpus.total, articleCount: corpus.total }, ...filtered].slice(0, 50);
       });
       setSavedSearches(prev => {
