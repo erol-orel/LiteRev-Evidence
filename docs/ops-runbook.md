@@ -506,9 +506,14 @@ and that address gets 429 for the rest of the window.
    writes it into `/etc/literev-api.env` like the source keys, and its log says
    `ADMIN_API_KEY: read from ADMIN_API_KEY`, or that none of its names is set, never a value.
 4. Open the app with `#admin` at the end of its address (`https://.../#admin`) and paste the
-   key in the prompt. It stays in that browser only (`localStorage`, its own entry, apart from
-   the write key); "Forget the admin key" in the panel removes it. Without a stored key
-   nothing of the monitor renders, for anyone.
+   key in the prompt, which calls it the **monitor key**: the header's "Admin key" is the write
+   key, and pasting that one here is refused (and counted). It stays in that browser only
+   (`localStorage`, its own entry, apart from the write key); "Forget the monitor key" in the
+   panel removes it. Without a stored key nothing of the monitor renders, for anyone.
+
+Every method and every sub-path of `/admin/monitor` and `/admin/limits` meets the key's gate
+before the router: without the key, a wrong method or a trailing slash answers 404 (no key on
+the server) or 401, never 405 or a redirect that would show the routes exist.
 
 A small rectangle then sits in the bottom-right corner (today's spend against the ceiling and
 the processes running); a click opens the panel. It polls every 5 seconds while open, every 30
@@ -524,7 +529,11 @@ or next-day relaunch). The article caps are deliberately not there. Raising the 
 today's spend while it refuses calls lifts the refusal at once and relaunches the pipelines it
 stopped today, by the rule of the next day (scenarios new at the refusal only).
 If the brake is on at that moment, it still holds every call: those pipelines are relaunched
-when the brake is released.
+when the brake is released. A pipeline the ceiling refused that was still running its free
+steps at the raise ends ceiling-held a moment later: the background worker relaunches it at
+its next cycle (the raise's instant is kept in memory; after a restart, it waits for midnight).
+The release of the brake relaunches every waiting pipeline of a new scenario at once, each with
+its paid steps: its confirmation says how many.
 
 A pipeline whose paid steps the brake refused does not end "done": it waits, like one the
 ceiling stopped (`pipeline_budget_paused_at`, with `pipeline_budget_paused_by = 'brake'`). A

@@ -20,11 +20,17 @@ from .core import (
     _openai_pause_reason,
     _pause_after_llm_error,
     app,
+    ceiling_lifted_at,
     engine,
     install_log_redaction,
     logger,
+    openai_pause_summary,
     redact_keys,
 )
+
+#: The model roles the background worker calls: the embeddings, then the PICO's chat. Its
+#: record names the pause of either (`openai_pause_summary`), not the "bulk" role's alone.
+_WORKER_ROLES = ("embedding", "bulk")
 from .documents import EmbeddingStopped, _embed_chunks_resilient
 from llm_usage import model_for as _model
 
@@ -844,12 +850,26 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day
     Un pipeline arrêté par le FREIN d'urgence du panneau (`pipeline_budget_paused_by =
     'brake'`) n'attend pas minuit : il est relancé, par la même règle, dès que les appels sont
     de nouveau permis, c'est-à-dire au premier cycle du worker après que le frein est relâché
-    (ou tout de suite, par le panneau qui le relâche). Ce n'est pas le budget qui manquait."""
+    (ou tout de suite, par le panneau qui le relâche). Ce n'est pas le budget qui manquait.
+
+    Sans `same_day`, la coupure n'est pas toujours minuit : quand le panneau a levé le refus
+    du plafond AUJOURD'HUI (`ceiling_lifted_at`, un plafond relevé ou le frein relâché, les
+    appels permis), un pipeline que le plafond avait refusé AVANT cet instant est relancé au
+    cycle suivant. Encore en cours au relèvement (ses étapes gratuites, le rerank Cohere), il
+    échappait à la relance du panneau (`pipeline_status` à `running`) et, fini peu après avec
+    l'instant du refus, attendait minuit alors que les appels étaient permis."""
     if _openai_pause_reason() is not None or not _llm_usage.calls_allowed():
         return []
     _only_sql = " AND id = :only" if only else ""
     from datetime import datetime as _dt, timezone as _tz
-    _params: dict = {"day_start": (_dt.now(_tz.utc) if same_day else _llm_usage.budget_day_start(now)),
+    if same_day:
+        _cutoff = _dt.now(_tz.utc)
+    else:
+        _cutoff = _llm_usage.budget_day_start(now)
+        _lifted = ceiling_lifted_at()
+        if _lifted > 0:
+            _cutoff = max(_cutoff, _dt.fromtimestamp(_lifted, tz=_tz.utc))
+    _params: dict = {"day_start": _cutoff,
                      "new_hours": relaunch_new_scenario_hours(), **({"only": only} if only else {})}
     with engine.connect() as _c:
         rows = _c.execute(text(f"""
@@ -1056,7 +1076,7 @@ def startup_event() -> None:
                 openai_key = os.getenv("OPENAI_API_KEY")
                 if not openai_key:
                     _worker_note(phase="no_openai_key", cycle_ended_at=_time.time(),
-                                 last_cycle={**_did, "pico": "no_openai_key"}, pause=_openai_pause_reason())
+                                 last_cycle={**_did, "pico": "no_openai_key"}, pause=openai_pause_summary(_WORKER_ROLES))
                     _time.sleep(_CYCLE_SLEEP)
                     continue
 
@@ -1165,7 +1185,7 @@ def startup_event() -> None:
                 _did["error"] = redact_keys(_we)[:200]
 
             _worker_note(phase="sleeping", cycle_ended_at=_time.time(), last_cycle=_did,
-                         pause=_openai_pause_reason())
+                         pause=openai_pause_summary(_WORKER_ROLES))
             _time.sleep(_CYCLE_SLEEP)
 
     threading.Thread(target=_background_enrichment_worker, daemon=True, name="bg-enrichment").start()

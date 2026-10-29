@@ -538,6 +538,77 @@ def test_releasing_the_brake_relaunches_nothing_while_the_ceiling_still_refuses(
         C.lift_openai_pause(lambda reason: True)
 
 
+def test_a_pipeline_still_running_when_the_ceiling_is_raised_is_relaunched_once_it_ends(
+        paused_scenarios, monkeypatch):
+    """The ceiling refused a new scenario's paid steps; at the raise its pipeline was still
+    running its free steps (the Cohere rerank), so the panel's relaunch skipped it. It ends a
+    moment later, written ceiling-held with the instant of the refusal: the worker's next
+    relaunch takes it, instead of waiting for midnight with calls allowed."""
+    conn = paused_scenarios
+    started: list = []
+    monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
+    _spend_today(conn, 1.20)
+    llm_usage.forget_ceiling_refusal()
+    with pytest.raises(llm_usage.LLMCostCeilingReached) as refused:
+        llm_usage.check_allowed("test")
+    C._pause_after_llm_error(refused.value)
+    with conn.cursor() as cur:                              # running: nothing marked yet
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'running', pipeline_budget_paused_at = NULL "
+                    "WHERE id = ANY(%s)", ([NEW, OLD],))
+    assert C.ceiling_lifted_at() == 0.0
+    r = _put({"LLM_DAILY_COST_BUDGET_USD": 20})
+    assert r.json()["effects"]["budget"]["calls_resume"] is True
+    assert r.json()["effects"]["budget"]["relaunched"] == [] and started == [], "still running at the raise"
+    assert C.ceiling_lifted_at() > 0
+    # Both end, ceiling-held, with the instant of the refusal (a minute ago, before the raise).
+    with conn.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'done', "
+                    "pipeline_budget_paused_at = NOW() - interval '1 minute' WHERE id = ANY(%s)", ([NEW, OLD],))
+    assert SB.relaunch_budget_paused_pipelines() == [NEW], "the next cycle of the worker, a new scenario only"
+    assert started == [NEW]
+    assert SB.relaunch_budget_paused_pipelines() == [], "once"
+    # A refusal AFTER the raise (the ceiling lowered under the spend again, then raised back
+    # by another hand) is not taken from the earlier raise: it waits for its own lifting.
+    with conn.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_budget_paused_at = NOW() + interval '1 minute' "
+                    "WHERE id = %s", (NEW,))
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == []
+    # Yesterday's instant does not move today's cutoff: midnight is the rule again.
+    C.note_ceiling_lifted(time.time() - 3 * 86400)
+    with conn.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_budget_paused_at = NOW() - interval '1 minute' "
+                    "WHERE id = %s", (NEW,))
+    assert SB.relaunch_budget_paused_pipelines(only=NEW) == []
+
+
+def test_the_release_of_the_brake_notes_the_ceiling_lifted_only_when_calls_go(paused_scenarios, monkeypatch):
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "1")
+    _spend_today(paused_scenarios, 1.20)
+    try:
+        _put({"OPENAI_PAUSED": True})
+        _put({"OPENAI_PAUSED": False})
+        assert C.ceiling_lifted_at() == 0.0, "the ceiling still refuses: nothing was lifted"
+        monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "0")
+        llm_usage.forget_ceiling_refusal()
+        _put({"OPENAI_PAUSED": True})
+        _put({"OPENAI_PAUSED": False})
+        assert C.ceiling_lifted_at() > 0
+    finally:
+        C.lift_openai_pause(lambda reason: True)
+
+
+def test_the_limits_say_how_many_waiting_pipelines_a_release_relaunches(paused_scenarios):
+    """The release of the brake relaunches at once every waiting pipeline of a new scenario:
+    the confirmation says how many, from the limits' context and from the monitor."""
+    ctx = _client().get("/admin/limits", headers={"X-Admin-Key": KEY}).json()["context"]
+    assert ctx["relaunchable"] >= 1, "NEW waits and resumes alone; OLD does not count"
+    with paused_scenarios.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'running' WHERE id = %s", (NEW,))
+    after = _client().get("/admin/limits", headers={"X-Admin-Key": KEY}).json()["context"]
+    assert after["relaunchable"] == ctx["relaunchable"] - 1, "a running pipeline is not relaunched"
+
+
 def test_a_reset_of_the_brake_releases_it_too(admin):
     _put({"OPENAI_PAUSED": True})
     assert llm_usage.openai_paused() is True

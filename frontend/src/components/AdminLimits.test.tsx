@@ -5,7 +5,9 @@ import { SettingRow, LimitsSection } from "./AdminLimits";
 import { AdminMonitor } from "./AdminMonitor";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
-import { CONFIRM_BUTTON, clearAdminKey, setAdminKey, switchTone, type LimitSetting, type LimitsPayload } from "../lib/adminMonitor";
+import { fr } from "../i18n/locales/fr";
+import { CONFIRM_BUTTON, SAVE_KEY_BUTTON, clearAdminKey, setAdminKey, switchTone, type LimitSetting,
+  type LimitsPayload } from "../lib/adminMonitor";
 
 const L = en.admin.limits;
 
@@ -158,6 +160,21 @@ describe("a limit's row", () => {
     expect(confirm.className).not.toMatch(/(^|\s)bg-amber-500(\s|$)/);
   });
 
+  it("says a number field's unit in the interface's language", () => {
+    const workers: LimitSetting = { ...BUDGET, name: "EXTRACTION_WORKERS", kind: "int", value: 4, unit: "workers",
+                                    min: 1, max: 16, applies: "next_run" };
+    localStorage.setItem("literev-lang", "fr");
+    const { unmount } = render(<LanguageProvider><SettingRow setting={workers} context={CTX} busy={false} error={null}
+      onSave={vi.fn()} onReset={vi.fn()} /></LanguageProvider>);
+    expect(screen.getByTestId("setting-EXTRACTION_WORKERS")).toHaveTextContent(fr.admin.limits.units.workers);
+    expect(screen.queryByText("workers")).toBeNull();
+    unmount();
+    // A unit the locales do not know: the server's word.
+    withLang(<SettingRow setting={{ ...workers, unit: "parsecs" }} context={CTX} busy={false} error={null}
+      onSave={vi.fn()} onReset={vi.fn()} />);
+    expect(screen.getByText("parsecs")).toBeInTheDocument();
+  });
+
   it("shows the server's error in place", () => {
     withLang(<SettingRow setting={BUDGET} context={CTX} busy={false} error="expected a value from 0 to 500"
       onSave={vi.fn()} onReset={vi.fn()} />);
@@ -177,6 +194,17 @@ describe("the limits section", () => {
     expect(screen.queryByTestId("setting-OPENAI_PAUSED")).toBeNull();
     const details = screen.getByText(L.history).closest("details");
     expect(details).not.toHaveAttribute("open");
+  });
+
+  it("writes the history's times in the zone it is given", () => {
+    const data: LimitsPayload = {
+      settings: [BUDGET, BRAKE], context: CTX,
+      changes: [{ name: "LLM_DAILY_COST_BUDGET_USD", action: "set", old: 10, new: 15, changed_at: "2026-10-29T23:30:00+00:00" }],
+    };
+    withLang(<LimitsSection data={data} context={CTX} busyName={null} errors={{}} generalError={null}
+      onSave={vi.fn()} onReset={vi.fn()} timeZone="Europe/Zurich" />);
+    // Half past midnight on the 30th in Geneva, whatever the browser's zone.
+    expect(screen.getByText(/30\/10\/2026 00:30/)).toBeInTheDocument();
   });
 });
 
@@ -253,11 +281,111 @@ describe("the admin monitor", () => {
     withLang(<AdminMonitor />);
     expect(await screen.findByText(en.admin.spend.alreadyReached)).toBeInTheDocument();
     expect(screen.queryByText(en.admin.spend.notBeforeReset)).toBeNull();
-    const clock = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-    expect(screen.getByText(en.admin.processes.currentCycle.replace("{time}", clock("2026-10-29T10:05:00+00:00"))))
+    // Every time of the panel in the budget's zone (Geneva, UTC+1 on that day), which the
+    // header names once, whatever the browser's zone.
+    expect(screen.getByText(en.admin.processes.currentCycle.replace("{time}", "11:05"))).toBeInTheDocument();
+    expect(screen.getByText(en.admin.processes.lastCycle.replace("{start}", "11:00").replace("{end}", "11:04")))
       .toBeInTheDocument();
-    expect(screen.getByText(en.admin.processes.lastCycle.replace("{start}", clock("2026-10-29T10:00:00+00:00"))
-      .replace("{end}", clock("2026-10-29T10:04:00+00:00")))).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(en.admin.timesIn.replace("{zone}", "Europe/Zurich")))).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(en.admin.updatedAt.replace("{time}", "11:00")))).toBeInTheDocument();
+  });
+
+  const BASE = {
+    generated_at: "2026-10-29T10:00:00+00:00",
+    spend: { cost_today_usd: 4.2, daily_cost_budget_usd: 10, budget_source: "env", share_used: 0.42,
+             budget_resets_at: "2026-10-29T23:00:00+00:00", budget_timezone: "Europe/Zurich",
+             cost_last_15m_usd: 0.1, cost_last_hour_usd: 0.4, hourly_rate_usd: 0.4, ceiling_reached_at: null,
+             calls_last_5m: 3, by_purpose: [] },
+    pauses: { openai_pause: null, role_pauses: [], ceiling_refusing: false, brake_on: false, calls_allowed: true,
+              refusal: null },
+    processes: { count: 0, items: [], worker: null, budget_waiting: [], interrupted: [], relaunchable: 0 },
+    system: {},
+  };
+  const serve = (payload: unknown, limits: { status: number; body: unknown } = { status: 503, body: { detail: "later" } }) =>
+    vi.fn((url: string) => Promise.resolve(url.endsWith("/admin/monitor")
+      ? { ok: true, status: 200, json: async () => payload }
+      : { ok: limits.status < 300, status: limits.status, json: async () => limits.body }));
+
+  it("says a model role's own pause, and no deadline for the brake's pause", async () => {
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const payload = { ...BASE, pauses: { ...BASE.pauses, brake_on: true, calls_allowed: false, refusal: "x",
+      openai_pause: { reason: "calls refused: OpenAI calls paused from the admin panel; calls resume when the brake is released",
+                      until: "2026-10-29T23:00:00+00:00" },
+      role_pauses: [{ role: "embedding", reason: "calls refused by the provider (configuration): 404 model",
+                      until: "2026-10-29T10:01:00+00:00" }] } };
+    vi.stubGlobal("fetch", serve(payload));
+    withLang(<AdminMonitor />);
+    const box = await screen.findByTestId("admin-pauses");
+    await waitFor(() => expect(box).toHaveTextContent(en.admin.pauses.brakeOn));
+    expect(box).not.toHaveTextContent(en.admin.pauses.until.replace("{time}", "00:00"));
+    expect(box).not.toHaveTextContent(en.admin.pauses.none);
+    expect(screen.getByTestId("admin-role-pause")).toHaveTextContent(
+      en.admin.pauses.role.replace("{role}", en.admin.pauses.roles.embedding)
+        .replace("{reason}", "calls refused by the provider (configuration): 404 model"));
+    expect(screen.getByTestId("admin-role-pause")).toHaveTextContent(en.admin.pauses.until.replace("{time}", "11:01"));
+  });
+
+  it("shows a scoring sweep's last error muted, not as a pause, and names the epidemiological extraction", async () => {
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const item = { scenario_id: "s1", scenario_name: "Flu", step: null, started_at: null, age_s: 60, heartbeat: null };
+    const payload = { ...BASE, processes: { ...BASE.processes, count: 2, items: [
+      { ...item, kind: "scoring", progress: { done: 200, total: 900 }, paused: null,
+        detail: { scored: 900, batches_failed: 1, last_error: "Cohere: 429 Too Many Requests" } },
+      { ...item, kind: "epi_parameters", progress: { done: 4, total: 12 }, paused: null, detail: null }] } };
+    vi.stubGlobal("fetch", serve(payload));
+    withLang(<AdminMonitor />);
+    const err = await screen.findByTestId("process-last-error");
+    expect(err).toHaveTextContent(en.admin.processes.lastError.replace("{error}", "Cohere: 429 Too Many Requests"));
+    expect(err.className).not.toContain("amber");
+    expect(screen.queryByText(new RegExp(en.admin.processes.pausedBy.replace("{reason}", "")))).toBeNull();
+    expect(screen.getByText(en.admin.processes.kinds.epi_parameters)).toBeInTheDocument();
+  });
+
+  it("says the limits could not be read in the interface's words, a 429 included", async () => {
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    vi.stubGlobal("fetch", serve(BASE, { status: 429, body: { detail: "Too many refused admin keys; try again later." } }));
+    withLang(<AdminMonitor />);
+    expect((await screen.findAllByText(en.admin.tooManyRefused)).length).toBeGreaterThan(0);
+    expect(screen.queryByText("Too many refused admin keys; try again later.")).toBeNull();
+  });
+
+  it("never says 0 running before it knows, and marks figures it cannot refresh", async () => {
+    setAdminKey("a".repeat(64));
+    let fail = false;
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(() => {
+      calls += 1;
+      if (fail) return Promise.reject(new Error("network down"));
+      return new Promise((resolve) => setTimeout(() => resolve(
+        { ok: true, status: 200, json: async () => ({ ...BASE, processes: { ...BASE.processes, count: 3 } }) }), 20));
+    }));
+    withLang(<AdminMonitor />);
+    const corner = await screen.findByTestId("admin-corner");
+    expect(corner).toHaveTextContent(en.admin.running.replace("{n}", "…"));
+    expect(corner).not.toHaveTextContent(en.admin.running.replace("{n}", "0"));
+    await waitFor(() => expect(corner).toHaveTextContent(en.admin.running.replace("{n}", "3")));
+    expect(screen.queryByTestId("admin-corner-stale")).toBeNull();
+    fail = true;
+    fireEvent.click(screen.getByRole("button", { name: en.admin.open }));   // opening reads at once
+    await waitFor(() => expect(calls).toBeGreaterThan(1));
+    expect(await screen.findByTestId("admin-corner-stale")).toHaveTextContent(en.admin.cornerReadError);
+    expect(corner).toHaveTextContent(en.admin.running.replace("{n}", "3"));  // the last figures, marked
+  });
+
+  it("draws the key prompt's Save in the shade both themes keep", () => {
+    window.location.hash = "#admin";
+    withLang(<AdminMonitor />);
+    const save = screen.getByTestId("admin-key-save");
+    expect(save.className).toContain(SAVE_KEY_BUTTON);
+    expect(save.className).toContain("text-onsolid");
+    expect(save.className).not.toMatch(/bg-brand-(600|700|400)/);
+    expect(save.className).not.toMatch(/hover:bg-brand-(400|600)/);
+    // Named apart from the header's "Admin key", which is the write key.
+    expect(screen.getByRole("dialog", { name: en.admin.promptTitle })).toHaveTextContent(en.admin.promptBody);
+    expect(en.admin.promptTitle).not.toBe(en.header.adminKeyActive);
   });
 
   it("says the recent spend is unknown when it cannot be read, instead of zeros", async () => {

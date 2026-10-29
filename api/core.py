@@ -435,6 +435,22 @@ def client_ip(request: Request) -> str:
     return ip[:45]                     # une adresse IPv6 tient en 45 signes
 
 
+#: Every path of the admin monitor's routes (api/admin.py), with any method or trailing part:
+#: the middleware gates them before the router (`admin_refusal`). The older /admin/*
+#: maintenance routes take the write key and are not matched.
+ADMIN_PATH = re.compile(r"^/admin/(?:monitor|limits)(?:/.*)?$")
+
+
+def _route_path(request: Request) -> str:
+    """The path the router matches: the request's path without the application's root path,
+    as Starlette's router reads it."""
+    path = request.scope.get("path") or ""
+    root = request.scope.get("root_path") or ""
+    if root and path.startswith(root) and path[len(root):len(root) + 1] in ("", "/"):
+        return path[len(root):] or "/"
+    return path
+
+
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     client_ip_value = client_ip(request)
@@ -463,6 +479,20 @@ async def rate_limit_middleware(request: Request, call_next):
             content={"detail": "Too many requests. Please try again later."},
             headers={"Retry-After": str(limiter.window_seconds)},
         )
+
+    # The admin monitor's routes are gated BEFORE the router: the router answers a wrong
+    # method (405 with its Allow header) and a trailing slash (307 to the real path) before
+    # any dependency runs, so a request without the key learnt that the routes exist and which
+    # methods they take, on a deployment without the key too. Here every method and every
+    # sub-path of /admin/monitor and /admin/limits meets the gate first: 404 where the feature
+    # does not exist, 429 or 401 without the key, and the router only once the key has passed.
+    # A CORS preflight never reaches this point (CORSMiddleware is the outer one).
+    if ADMIN_PATH.match(_route_path(request)):
+        refused = admin_refusal(request, request.headers.get("x-admin-key"))
+        if refused is not None:
+            from starlette.responses import JSONResponse as _JSONResponse
+            status, detail, headers = refused
+            return _JSONResponse(status_code=status, content={"detail": detail}, headers=headers or None)
 
     # Le plafond du processus sur les routes coûteuses : une adresse qui change ne le remet
     # pas à zéro. La clé d'écriture en dispense (le travail de l'exploitant n'attend pas
@@ -678,20 +708,30 @@ ADMIN_FAILURE_WINDOW_S = 600
 admin_failures = _FailedAttempts(ADMIN_FAILURE_LIMIT, ADMIN_FAILURE_WINDOW_S)
 
 
-def require_admin_key(request: Request, x_admin_key: str | None = Header(default=None)) -> None:
-    """The admin routes' gate. 404 when the deployment has no admin key (the feature does not
-    exist there); 429 for an address past ADMIN_FAILURE_LIMIT refused keys in
-    ADMIN_FAILURE_WINDOW_S seconds; 401 for a missing or wrong key, the write key included."""
+def admin_refusal(request: Request, x_admin_key: str | None) -> tuple[int, str, dict[str, str]] | None:
+    """Why a request to an admin route is refused, as (status, detail, headers), or None when
+    its key opens it. 404 when the deployment has no admin key (the feature does not exist
+    there); 429 for an address past ADMIN_FAILURE_LIMIT refused keys in ADMIN_FAILURE_WINDOW_S
+    seconds; 401 for a missing or wrong key, the write key included (and counted)."""
     if admin_key_state() != "configured":
-        raise HTTPException(status_code=404, detail="Not Found")
+        return 404, "Not Found", {}
     ip = client_ip(request)
     if admin_failures.blocked(ip):
-        raise HTTPException(status_code=429, detail="Too many refused admin keys; try again later.",
-                            headers={"Retry-After": str(ADMIN_FAILURE_WINDOW_S)})
+        return 429, "Too many refused admin keys; try again later.", {"Retry-After": str(ADMIN_FAILURE_WINDOW_S)}
     if not admin_key_is_valid(x_admin_key):
         admin_failures.record(ip)
         logger.warning("admin: a request with a missing or wrong admin key was refused")
-        raise HTTPException(status_code=401, detail="Invalid admin key")
+        return 401, "Invalid admin key", {}
+    return None
+
+
+def require_admin_key(request: Request, x_admin_key: str | None = Header(default=None)) -> None:
+    """The admin routes' gate, as a dependency (`admin_refusal`). The same gate runs before the
+    router, in the middleware (`ADMIN_PATH`), whatever the method or a trailing slash."""
+    refused = admin_refusal(request, x_admin_key)
+    if refused is not None:
+        status, detail, headers = refused
+        raise HTTPException(status_code=status, detail=detail, headers=headers or None)
 
 
 # Seuil minimal de similarité (cosinus) pour qu'un chunk soit jugé pertinent par
@@ -786,11 +826,62 @@ def _openai_pause_reason(role: str = "bulk") -> str | None:
     le sont pas : la pause commune d'abord, puis celle du rôle. La sonde des `ProviderWatch`
     (les passes de chat sont du rôle « bulk », d'où le défaut) : un job arrêté par la pause
     dit laquelle, et une clé refusée ne se lit plus « quota épuisé »."""
-    if _openai_in_cooldown():
-        until, why = _OPENAI_COOLDOWN_REASON[0]
-        return why if (why and until == _OPENAI_QUOTA_COOLDOWN_UNTIL[0]) else "the quota circuit breaker is open"
+    common = _openai_common_pause()
+    if common is not None:
+        return common[1]
     until, why = _OPENAI_ROLE_PAUSE.get(role, (0.0, None))
     return why if time.time() < until else None
+
+
+def _openai_common_pause() -> tuple[float, str] | None:
+    """The common pause in force, as (deadline, reason), or None: the one every role reads
+    first (`_openai_pause_reason`)."""
+    if not _openai_in_cooldown():
+        return None
+    until, why = _OPENAI_COOLDOWN_REASON[0]
+    deadline = _OPENAI_QUOTA_COOLDOWN_UNTIL[0]
+    return deadline, (why if (why and until == deadline) else "the quota circuit breaker is open")
+
+
+def _openai_role_pauses() -> dict[str, tuple[float, str]]:
+    """The pauses of one model's role in force now (`_pause_openai_role`), role -> (deadline,
+    reason). For the admin monitor, which showed only the common pause: a mistyped
+    EMBEDDING_MODEL held every embedding step while the panel said "no pause"."""
+    now = time.time()
+    return {role: (until, why) for role, (until, why) in list(_OPENAI_ROLE_PAUSE.items())
+            if why and now < until}
+
+
+def openai_pause_summary(roles: tuple[str, ...] | None = None) -> str | None:
+    """What holds a process that calls the models of several roles: the common pause's reason,
+    else the pause of each of `roles` (every role when None) in force, named by its role. The
+    background worker calls the embedding model and the PICO's ("bulk"): reading the "bulk"
+    role alone, its record said nothing of a paused embedding step."""
+    common = _openai_common_pause()
+    if common is not None:
+        return common[1]
+    held = [f"{role}: {why}" for role, (_, why) in sorted(_openai_role_pauses().items())
+            if roles is None or role in roles]
+    return "; ".join(held) or None
+
+
+#: The instant (epoch seconds) the admin panel last lifted the daily ceiling's refusal: a
+#: ceiling raised above today's spend, or the brake released while calls are allowed. A
+#: pipeline the ceiling refused BEFORE it, still running its free steps then, ends afterwards
+#: as ceiling-held; the relaunch of the background worker (`relaunch_budget_paused_pipelines`)
+#: takes it from this instant on, instead of midnight. In memory: a restart forgets it, and
+#: such a pipeline waits for midnight as before. A one-element list, cleared by the tests.
+_CEILING_LIFTED_AT: list = [0.0]
+
+
+def note_ceiling_lifted(at: float | None = None) -> None:
+    """The panel lifted the ceiling's refusal now (or at `at`)."""
+    _CEILING_LIFTED_AT[0] = float(at if at is not None else time.time())
+
+
+def ceiling_lifted_at() -> float:
+    """When the panel last lifted the ceiling's refusal, epoch seconds; 0 for never."""
+    return float(_CEILING_LIFTED_AT[0] or 0.0)
 
 
 def _pause_openai_role(role: str, seconds: int, reason: str) -> None:
@@ -804,7 +895,7 @@ def _pause_openai_role(role: str, seconds: int, reason: str) -> None:
 
 
 def _openai_pause_until() -> float | None:
-    """The epoch second the pause in force ends, or None when there is none."""
+    """The epoch second the common pause in force ends, or None when there is none."""
     return _OPENAI_QUOTA_COOLDOWN_UNTIL[0] if _openai_in_cooldown() else None
 
 

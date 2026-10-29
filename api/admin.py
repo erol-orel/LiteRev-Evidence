@@ -15,7 +15,11 @@ GET, PUT and DELETE /admin/limits read and change the allowlist of `runtime_sett
 
 None of these routes is in the public schema (/openapi.json, /docs): `include_in_schema=False`,
 so that a deployment without the key shows no trace of them, and a request without the key
-learns nothing of their shape (the PUT reads its body only once the key has passed).
+learns nothing of their shape (the PUT reads its body only once the key has passed). For the
+same reason their gate runs twice: in the middleware, before the router, on every method and
+sub-path of /admin/monitor and /admin/limits (`core.ADMIN_PATH`), since the router answers a
+wrong method (405, with the methods it takes) and a trailing slash (307) before any
+dependency; then as each route's dependency.
 """
 from __future__ import annotations
 
@@ -35,14 +39,15 @@ import llm_usage as _llm_usage
 import runtime_settings as _runtime_settings
 
 from .core import (
-    _openai_pause_reason,
-    _openai_pause_until,
+    _openai_common_pause,
+    _openai_role_pauses,
     _pause_after_llm_error,
     _process_stats,
     app,
     engine,
     lift_openai_pause,
     logger,
+    note_ceiling_lifted,
     redact_keys,
     require_admin_key,
 )
@@ -79,6 +84,17 @@ def _as_iso(value: Any) -> str | None:
 
 
 # ── Spend ────────────────────────────────────────────────────────────────────
+def budget_zone_in_use() -> str:
+    """The zone the budget's day is counted in, as the server uses it: the zone database's
+    name of `llm_usage.budget_timezone()`, not the raw LLM_BUDGET_TIMEZONE. A name the database
+    lacks (Europe/Geneva) is counted in Europe/Zurich, and the panel named the one it does not
+    know while the browser, unable to use it, wrote the times in its own zone."""
+    try:
+        return str(getattr(_llm_usage.budget_timezone(), "key", None) or "UTC")
+    except Exception:                                        # noqa: BLE001 - a monitor never fails on a figure
+        return "UTC"
+
+
 def project_ceiling(spent: float, budget: float, rate_per_hour: float, now: datetime,
                     resets_at: datetime) -> datetime | None:
     """When the ceiling is reached if spending goes on at `rate_per_hour` dollars an hour, or
@@ -102,7 +118,7 @@ def _spend() -> dict[str, Any]:
         "cost_today_usd": 0.0, "daily_cost_budget_usd": budget,
         "budget_source": _runtime_settings.source("LLM_DAILY_COST_BUDGET_USD"),
         "share_used": None, "budget_resets_at": resets.isoformat(),
-        "budget_timezone": _llm_usage.budget_timezone_name(),
+        "budget_timezone": budget_zone_in_use(),
         "cost_last_15m_usd": 0.0, "cost_last_hour_usd": 0.0, "hourly_rate_usd": 0.0,
         "ceiling_reached_at": None, "calls_last_5m": 0, "by_purpose": [],
     }
@@ -168,17 +184,21 @@ def ceiling_refusing() -> bool:
 
 
 def _pauses() -> dict[str, Any]:
-    """The OpenAI pause in force (the application's, after a refusal), and whether a call would
-    be refused right now, and by what."""
-    reason = _openai_pause_reason()
+    """The OpenAI pauses in force (the application's, after a refusal): the common one, which
+    every call reads, and each model role's own (a 403 or a 404 on one model pauses only its
+    role), each with its deadline; then whether a call would be refused right now, and by
+    what."""
+    common = _openai_common_pause()
     refusal = None
     try:
         refusal = _llm_usage._refusal()
     except Exception as e:                                   # noqa: BLE001
         logger.debug(f"admin monitor refusal probe: {e}")
     return {
-        "openai_pause": ({"reason": redact_keys(reason)[:300], "until": _as_iso(_openai_pause_until())}
-                         if reason else None),
+        "openai_pause": ({"reason": redact_keys(common[1])[:300], "until": _as_iso(common[0])}
+                         if common else None),
+        "role_pauses": [{"role": role, "reason": redact_keys(why)[:300], "until": _as_iso(until)}
+                        for role, (until, why) in sorted(_openai_role_pauses().items())],
         "ceiling_refusing": ceiling_refusing(),
         "brake_on": bool(_llm_usage.openai_paused()),
         "calls_allowed": refusal is None,
@@ -265,11 +285,26 @@ def _running_processes(now: float) -> list[dict[str, Any]]:
         if not _job_is_active(job, stale_after=relevance._RERANK_STALE_S):
             continue
         job = dict(job)
+        # A refused Cohere batch is the LAST ERROR of a sweep that goes on with the next batch
+        # (`_run_cross_encoder_rerank`), never cleared: shown as such, not as a pause. A sweep
+        # that stops on it ends at once, and leaves this list.
+        last_error = job.get("rerank_last_error")
         items.append(_item("scoring", sid, step=job.get("phase"), done=job.get("reranked"),
                            total=job.get("rerank_candidates"), started=job.get("started_at"),
                            heartbeat=job.get("heartbeat"),
-                           paused=job.get("rerank_last_error"), detail={"scored": job.get("updated")},
+                           detail={"scored": job.get("updated"),
+                                   "batches_failed": job.get("rerank_batches_failed"),
+                                   "last_error": redact_keys(last_error)[:300] if last_error else None},
                            now=now))
+
+    # The targeted extraction of the epidemiological parameters (WP-08: a background thread
+    # with its own registry), tens of paid batches.
+    for sid, job in list(variables._EPI_EXTRACT_JOBS.items()):
+        if not _job_is_active(job, stale_after=variables.EPI_EXTRACT_STALE_S):
+            continue
+        job = dict(job)
+        items.append(_item("epi_parameters", sid, done=job.get("batches_done"), total=job.get("batches"),
+                           started=job.get("started_at"), heartbeat=job.get("heartbeat"), now=now))
 
     for sid, job in list(clustering._clustering_jobs.items()):
         if job.get("status") == "running":
@@ -330,28 +365,62 @@ def _running_processes(now: float) -> list[dict[str, Any]]:
     return items
 
 
-def _scenario_lists(ids: set[str]) -> tuple[dict[str, str], list[dict], list[dict]]:
-    """The names of the scenarios in `ids`, the pipelines waiting for the budget and the
-    scenarios a restart interrupted, from user_scenarios (three reads of a small table)."""
+def _relaunchable_sql() -> str:
+    """The waiting pipelines a relaunch by the panel takes at once, when calls are allowed
+    (`relaunch_budget_paused_pipelines(same_day=True)`, after the brake is released or the
+    ceiling raised): a scenario new at the refusal (`budget_resume_sql`), whose pipeline and
+    search are not running. Parameter `:new_hours`."""
+    from .schema_boot import budget_resume_sql
+    return (f"({budget_resume_sql()} AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting') "
+            f"AND COALESCE(populate_status, '') <> 'running')")
+
+
+def relaunchable_count() -> int | None:
+    """How many waiting pipelines the panel's relaunch would start now (`_relaunchable_sql`),
+    or None when it cannot be read. For the confirmation of a release of the brake: every one
+    of them runs its paid steps."""
+    from .schema_boot import relaunch_new_scenario_hours
+    try:
+        with engine.connect() as c:
+            return int(c.execute(text(f"""
+                SELECT COUNT(*) FROM user_scenarios
+                WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
+                  AND {_relaunchable_sql()}
+            """), {"new_hours": relaunch_new_scenario_hours()}).scalar() or 0)
+    except Exception as e:                                   # noqa: BLE001 - the confirmation says less
+        logger.debug(f"admin: waiting pipelines unreadable: {type(e).__name__}")
+        return None
+
+
+def _scenario_lists(ids: set[str]) -> tuple[dict[str, str], list[dict], list[dict], int | None]:
+    """The names of the scenarios in `ids`, the pipelines waiting for the budget, how many of
+    those a relaunch by the panel would start now, and the scenarios a restart interrupted,
+    from user_scenarios (three reads of a small table)."""
     from .schema_boot import INTERRUPTED_STEP, budget_resume_sql, relaunch_new_scenario_hours
     names: dict[str, str] = {}
     waiting: list[dict] = []
     interrupted: list[dict] = []
+    relaunchable: int | None = None
     try:
         with engine.connect() as c:
             if ids:
                 names = {str(r[0]): r[1] for r in c.execute(text(
                     "SELECT id, name FROM user_scenarios WHERE id = ANY(:ids)"), {"ids": sorted(ids)}).all()}
             # `by`: the ceiling (resumes after midnight) or the admin brake (resumes when it is
-            # released): a pipeline the brake stopped waits too, it has not finished.
-            waiting = [{"scenario_id": r[0], "scenario_name": r[1], "paused_at": _as_iso(r[2]),
-                        "resumes_alone": bool(r[3]), "by": r[4]} for r in c.execute(text(f"""
+            # released): a pipeline the brake stopped waits too, it has not finished. The count
+            # over every waiting row (the window, before the LIMIT) is what a release of the
+            # brake relaunches at once.
+            rows = c.execute(text(f"""
                 SELECT id, name, pipeline_budget_paused_at, {budget_resume_sql()},
-                       COALESCE(pipeline_budget_paused_by, 'ceiling')
+                       COALESCE(pipeline_budget_paused_by, 'ceiling'),
+                       COUNT(*) FILTER (WHERE {_relaunchable_sql()}) OVER ()
                 FROM user_scenarios
                 WHERE pipeline_budget_paused_at IS NOT NULL AND COALESCE(is_system, FALSE) = FALSE
                 ORDER BY pipeline_budget_paused_at DESC LIMIT 30
-            """), {"new_hours": relaunch_new_scenario_hours()}).all()]
+            """), {"new_hours": relaunch_new_scenario_hours()}).all()
+            waiting = [{"scenario_id": r[0], "scenario_name": r[1], "paused_at": _as_iso(r[2]),
+                        "resumes_alone": bool(r[3]), "by": r[4]} for r in rows]
+            relaunchable = int(rows[0][5]) if rows else 0
             interrupted = [{"scenario_id": r[0], "scenario_name": r[1],
                             "what": "pipeline" if r[2] == INTERRUPTED_STEP else "search",
                             "at": _as_iso(r[3] or r[4])} for r in c.execute(text("""
@@ -365,14 +434,15 @@ def _scenario_lists(ids: set[str]) -> tuple[dict[str, str], list[dict], list[dic
             """), {"step": INTERRUPTED_STEP}).all()]
     except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a list
         logger.debug(f"admin monitor scenarios: {e}")
-    return names, waiting, interrupted
+    return names, waiting, interrupted, relaunchable
 
 
 def _processes() -> dict[str, Any]:
     from .schema_boot import background_worker_state
     now = time.time()
     items = _running_processes(now)
-    names, waiting, interrupted = _scenario_lists({i["scenario_id"] for i in items if i["scenario_id"]})
+    names, waiting, interrupted, relaunchable = _scenario_lists(
+        {i["scenario_id"] for i in items if i["scenario_id"]})
     for i in items:
         i["scenario_name"] = names.get(i["scenario_id"]) if i["scenario_id"] else None
     items.sort(key=lambda i: (-(i["age_s"] or 0), i["kind"]))
@@ -388,7 +458,7 @@ def _processes() -> dict[str, Any]:
     if worker.get("pause"):
         worker["pause"] = redact_keys(worker["pause"])[:300]
     return {"count": len(items), "items": items, "worker": worker,
-            "budget_waiting": waiting, "interrupted": interrupted}
+            "budget_waiting": waiting, "relaunchable": relaunchable, "interrupted": interrupted}
 
 
 # ── System ───────────────────────────────────────────────────────────────────
@@ -490,6 +560,7 @@ def _limits_context() -> dict[str, Any]:
             "budget_resets_at": _llm_usage.budget_resets_at().isoformat(),
             "ceiling_refusing": ceiling_refusing(),
             "brake_on": bool(_llm_usage.openai_paused()),
+            "relaunchable": relaunchable_count(),
             "extraction_cut": _extraction_cut()}
 
 
@@ -540,7 +611,17 @@ def _after_brake_change() -> dict[str, Any]:
         _put_the_brake_pause_on()
         return {"on": True}
     lifted = lift_openai_pause(_llm_usage.is_admin_pause_reason)
+    if _calls_allowed_now():
+        # What the ceiling refused before now, a pipeline still running included, may go on.
+        note_ceiling_lifted()
     return {"on": False, "pause_lifted": lifted, "relaunched": _relaunch_today("brake released")}
+
+
+def _calls_allowed_now() -> bool:
+    try:
+        return bool(_llm_usage.calls_allowed())
+    except Exception:                                        # noqa: BLE001 - then nothing is noted
+        return False
 
 
 def _after_budget_change() -> dict[str, Any]:
@@ -560,6 +641,10 @@ def _after_budget_change() -> dict[str, Any]:
         return {"calls_resume": False, **figures}
     lifted = lift_openai_pause(_llm_usage.is_cost_ceiling_reason)
     _llm_usage.forget_ceiling_refusal()
+    # The ceiling refuses nothing from now on: a pipeline it refused before, still running its
+    # free steps and so left out of the relaunch below, is relaunched by the worker once it
+    # ends (`relaunch_budget_paused_pipelines`), instead of at midnight.
+    note_ceiling_lifted()
     if _llm_usage.openai_paused():
         _put_the_brake_pause_on()
         return {"calls_resume": False, "brake_holds": True, "pause_lifted": lifted, "relaunched": [], **figures}

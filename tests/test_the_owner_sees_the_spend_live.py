@@ -78,6 +78,53 @@ def test_the_admin_routes_do_not_exist_without_a_long_enough_key(monkeypatch):
     assert client.get("/admin/monitor", headers={"X-Admin-Key": long_write}).status_code == 404
 
 
+#: Requests the router answered before any dependency ran: a wrong method (405, with the
+#: methods the route takes in its Allow header) and a trailing slash (307 to the real path).
+SHAPE_PROBES = (("POST", "/admin/monitor"), ("PUT", "/admin/monitor"), ("DELETE", "/admin/monitor"),
+                ("HEAD", "/admin/monitor"), ("OPTIONS", "/admin/monitor"), ("POST", "/admin/limits"),
+                ("PATCH", "/admin/limits"), ("GET", "/admin/limits/OPENAI_PAUSED"),
+                ("PUT", "/admin/limits/OPENAI_PAUSED"), ("GET", "/admin/monitor/"), ("GET", "/admin/limits/"),
+                ("PUT", "/admin/limits/"), ("DELETE", "/admin/limits/X/"), ("GET", "/admin/limits/a/b"))
+
+
+def test_a_request_without_the_key_learns_nothing_of_the_routes_shape(monkeypatch):
+    """The gate runs before the router: without the key, a wrong method or a trailing slash
+    answers as a route that does not exist would (404) where the feature is off, and 401 where
+    it is on, never 405 with an Allow header or 307 to the real path."""
+    client = _client()
+    C.admin_failures.clear()
+    monkeypatch.setattr(C, "ADMIN_API_KEY", "")
+    assert client.post("/admin/nothing").status_code == 404, "the baseline: a route that does not exist"
+    for method, path in SHAPE_PROBES:
+        r = client.request(method, path, follow_redirects=False)
+        assert r.status_code == 404, (method, path, r.status_code, dict(r.headers))
+        assert "allow" not in r.headers and "location" not in r.headers, (method, path)
+    monkeypatch.setattr(C, "ADMIN_API_KEY", KEY)
+    for method, path in SHAPE_PROBES:
+        for headers in ({}, {"X-Admin-Key": "wrong"}, {"X-API-Key": C.WRITE_API_KEY}):
+            r = client.request(method, path, headers=headers, follow_redirects=False)
+            assert r.status_code == 401, (method, path, headers.keys(), r.status_code)
+            assert "allow" not in r.headers and "location" not in r.headers, (method, path)
+            C.admin_failures.clear()
+    # And each one counts toward the limit of refused keys, like any refused key.
+    for i in range(C.ADMIN_FAILURE_LIMIT):
+        assert client.post("/admin/monitor", headers={"X-Admin-Key": f"g{i}"}).status_code == 401
+    assert client.get("/admin/monitor/", headers={"X-Admin-Key": KEY}, follow_redirects=False).status_code == 429
+    C.admin_failures.clear()
+    # With the key, the router answers as before.
+    r = client.post("/admin/monitor", headers={"X-Admin-Key": KEY})
+    assert r.status_code == 405
+    assert client.get("/admin/monitor/", headers={"X-Admin-Key": KEY}, follow_redirects=False).status_code == 307
+    assert client.get("/admin/limits/a/b", headers={"X-Admin-Key": KEY}).status_code == 404
+    # A path that only begins like them is not gated, and the older /admin/* routes neither.
+    assert client.get("/admin/monitoring").status_code == 404
+    # A CORS preflight is the CORS middleware's, which answers it alike for any path.
+    pre = {"Origin": "http://localhost", "Access-Control-Request-Method": "GET"}
+    assert client.options("/admin/monitor", headers=pre).status_code == \
+        client.options("/admin/nothing", headers=pre).status_code
+    C.admin_failures.clear()
+
+
 BAD_BODIES = (b"{not json", b"", b'{"OPENAI_PAUSED": tru', b"\xff\xfe", b"[" * 100_000)
 
 
@@ -307,12 +354,50 @@ def test_the_monitor_payload_has_its_four_parts(admin_key):
         "cost_today_usd", "daily_cost_budget_usd", "share_used", "budget_resets_at", "budget_timezone",
         "cost_last_15m_usd", "cost_last_hour_usd", "hourly_rate_usd", "ceiling_reached_at",
         "calls_last_5m", "by_purpose", "budget_source"}
-    assert set(body["pauses"]) >= {"openai_pause", "ceiling_refusing", "brake_on", "calls_allowed", "refusal"}
-    assert set(body["processes"]) >= {"count", "items", "worker", "budget_waiting", "interrupted"}
+    assert set(body["pauses"]) >= {"openai_pause", "role_pauses", "ceiling_refusing", "brake_on",
+                                   "calls_allowed", "refusal"}
+    assert set(body["processes"]) >= {"count", "items", "worker", "budget_waiting", "relaunchable", "interrupted"}
     assert set(body["system"]) >= {"rss_mb", "uptime_s", "threads", "db_pool", "commit"}
-    assert body["spend"]["budget_timezone"] == llm_usage.budget_timezone_name()
+    assert body["spend"]["budget_timezone"] == llm_usage.budget_timezone().key
     assert set(body["processes"]["worker"]) >= {"phase", "cycle_started_at", "last_cycle_started_at",
                                                  "last_cycle_ended_at", "last_cycle", "pause", "pico_enabled"}
+
+
+def test_the_budget_zone_named_is_the_one_the_server_counts_in(admin_key, monkeypatch):
+    """A name the zone database lacks is counted in Europe/Zurich: the panel names that zone,
+    and the browser can write the times in it."""
+    monkeypatch.setenv("LLM_BUDGET_TIMEZONE", "Europe/Geneva")
+    AD.bust_monitor_cache()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()
+    assert body["spend"]["budget_timezone"] == "Europe/Zurich"
+    monkeypatch.setenv("LLM_BUDGET_TIMEZONE", "America/New_York")
+    assert AD.budget_zone_in_use() == "America/New_York"
+
+
+def test_a_pause_of_one_model_role_is_shown_with_its_deadline(admin_key):
+    """A 403 or a 404 on one model pauses only its role (WP-08): the panel said "no pause" and
+    "calls allowed" while every embedding step was held."""
+    before = time.time()
+    C._pause_openai_role("embedding", 60, "calls refused by the provider (configuration): 404 model")
+    AD.bust_monitor_cache()
+    pauses = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["pauses"]
+    assert pauses["openai_pause"] is None, "no common pause"
+    [held] = pauses["role_pauses"]
+    assert held["role"] == "embedding" and "404 model" in held["reason"]
+    until = datetime.fromisoformat(held["until"]).timestamp()
+    assert before + 55 <= until <= time.time() + 65
+    # The common pause, read apart, with its own deadline; the role's stays listed.
+    C._trip_openai_cooldown(120, "calls refused by the provider (key): 401")
+    AD.bust_monitor_cache()
+    pauses = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["pauses"]
+    assert "401" in pauses["openai_pause"]["reason"] and pauses["openai_pause"]["until"]
+    assert [p["role"] for p in pauses["role_pauses"]] == ["embedding"]
+    # The worker's record names a pause of either role it calls, the common one first.
+    assert "401" in C.openai_pause_summary(SB._WORKER_ROLES)
+    C._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+    assert C.openai_pause_summary(SB._WORKER_ROLES) == "embedding: calls refused by the provider (configuration): 404 model"
+    assert C.openai_pause_summary(("bulk",)) is None
+    assert C._openai_pause_reason("bulk") is None, "the bulk role is not held by the embedding's pause"
 
 
 def test_the_ceiling_projection_is_null_unless_reached_before_the_reset():
@@ -444,6 +529,20 @@ def test_a_running_pipeline_search_and_extraction_appear_in_processes(admin_key,
     with EX._jobs_lock:
         EX._jobs[SID] = {"running": True, "started_at": now - 60, "total": 10, "done": 3, "failed": 1,
                          "paused": None}
+    # The targeted extraction of the epidemiological parameters (WP-08's background job), its
+    # progress written by `_job_beat`.
+    from api import relevance as R
+    from api import variables as V
+    monkeypatch.setitem(V._EPI_EXTRACT_JOBS, SID, {
+        "status": "running", "started_at": now - 90, "heartbeat": now - 3,
+        "phase": "epidemic_parameters", "batches_done": 4, "batches": 12})
+    monkeypatch.setitem(V._EPI_EXTRACT_JOBS, "usr-admin-epi-dead", {
+        "status": "running", "started_at": now - 86400, "heartbeat": now - V.EPI_EXTRACT_STALE_S - 5})
+    # A scoring sweep that met one refused Cohere batch goes on with the next: running, not paused.
+    monkeypatch.setitem(R._RERANK_JOBS, SID, {
+        "status": "running", "phase": "rerank", "started_at": now - 30, "heartbeat": now - 1,
+        "reranked": 200, "rerank_candidates": 900, "rerank_batches_failed": 1, "updated": 900,
+        "rerank_last_error": "Cohere: 429 Too Many Requests"})
     # A dead entry (no sign of life for hours) is not a running process.
     monkeypatch.setitem(SC._user_scenario_pipeline_jobs, "usr-admin-dead", {
         "overall_status": "running", "current_step": "pico", "started_at": now - 86400, "heartbeat": now - 86400})
@@ -454,8 +553,8 @@ def test_a_running_pipeline_search_and_extraction_appear_in_processes(admin_key,
         with EX._jobs_lock:
             EX._jobs.pop(SID, None)
     mine = {p["kind"]: p for p in body["items"] if p["scenario_id"] == SID}
-    assert set(mine) >= {"pipeline", "search", "extraction"}
-    assert not any(p["scenario_id"] == "usr-admin-dead" for p in body["items"])
+    assert set(mine) >= {"pipeline", "search", "extraction", "epi_parameters", "scoring"}
+    assert not any(p["scenario_id"] in ("usr-admin-dead", "usr-admin-epi-dead") for p in body["items"])
     pipe = mine["pipeline"]
     assert pipe["scenario_name"] == "Avian flu, monitored"
     assert pipe["step"] == "pico" and pipe["progress"] == {"done": 2, "total": 4}
@@ -463,7 +562,14 @@ def test_a_running_pipeline_search_and_extraction_appear_in_processes(admin_key,
     assert mine["search"]["step"] == "federation" and mine["search"]["detail"]["ingested"] == 42
     ext = mine["extraction"]
     assert ext["progress"] == {"done": 3, "total": 10} and ext["detail"]["failed"] == 1
-    assert body["count"] >= 3
+    epi = mine["epi_parameters"]
+    assert epi["progress"] == {"done": 4, "total": 12} and epi["heartbeat"] and 85 <= epi["age_s"] <= 200
+    assert epi["scenario_name"] == "Avian flu, monitored"
+    scoring = mine["scoring"]
+    assert scoring["paused"] is None, "one refused batch is not a pause"
+    assert scoring["detail"]["last_error"] == "Cohere: 429 Too Many Requests"
+    assert scoring["progress"] == {"done": 200, "total": 900}
+    assert body["count"] >= 5
 
 
 def test_the_paid_work_after_a_search_appears_in_processes(admin_key, a_scenario, monkeypatch):
@@ -510,6 +616,17 @@ def test_the_waiting_and_interrupted_scenarios_are_listed(admin_key, a_scenario,
     waiting = [w for w in body["budget_waiting"] if w["scenario_id"] == SID]
     assert waiting and waiting[0]["resumes_alone"] is True, "a new scenario at the refusal resumes alone"
     assert waiting[0]["by"] == "ceiling"
+    # What a release of the brake (or a raise of the ceiling) relaunches at once: it, unless
+    # its pipeline is running.
+    counted = body["relaunchable"]
+    assert counted >= 1 and AD.relaunchable_count() == counted
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'running' WHERE id = %s", (SID,))
+    AD.bust_monitor_cache()
+    body = _client().get("/admin/monitor", headers={"X-Admin-Key": KEY}).json()["processes"]
+    assert body["relaunchable"] == counted - 1 and AD.relaunchable_count() == counted - 1
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'done' WHERE id = %s", (SID,))
     # A pipeline the admin brake stopped waits too, and says by what.
     with db_conn.cursor() as cur:
         cur.execute("UPDATE user_scenarios SET pipeline_budget_paused_by = 'brake' WHERE id = %s", (SID,))
@@ -564,7 +681,10 @@ def test_the_background_worker_keeps_a_state_record_the_monitor_reads(admin_key,
     src = inspect.getsource(SB.startup_event)
     for phase in ("relaunch", "abstract_backfill", "embedding", "pico", "sleeping", "no_openai_key"):
         assert f'phase="{phase}"' in src, phase
-    assert "last_cycle=_did" in src and "pause=_openai_pause_reason()" in src
+    # Its pause: the common one, else either role it calls (embeddings, the PICO's "bulk").
+    assert "last_cycle=_did" in src and "pause=openai_pause_summary(_WORKER_ROLES)" in src
+    assert "pause=_openai_pause_reason()" not in src
+    assert set(SB._WORKER_ROLES) == {"embedding", "bulk"}
     assert '_runtime_settings.value("PICO_AUTOEXTRACT_ENABLED")' in src, "the switch is read at each cycle"
     assert 'os.getenv("PICO_AUTOEXTRACT_ENABLED"' not in src
 

@@ -61,8 +61,10 @@ def _no_openai_pause_carried_over():
 
     The pause is process-wide (`api.core`): a refused key or a blocked call met by one test
     paused every paid pass of the tests after it for a minute, which production must do and a
-    test must not inherit. So does the pause of one model role (`_OPENAI_ROLE_PAUSE`). Cleared
-    in place: other modules hold the same one-element list."""
+    test must not inherit. So does the pause of one model role (`_OPENAI_ROLE_PAUSE`), and the
+    instant the admin panel last lifted the daily ceiling's refusal (`_CEILING_LIFTED_AT`),
+    which lets the worker relaunch what the ceiling refused before it. Cleared in place: other
+    modules hold the same one-element list."""
     try:
         from api import core
     except Exception:                                         # pragma: no cover - no fastapi
@@ -73,6 +75,7 @@ def _no_openai_pause_carried_over():
         core._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
         core._OPENAI_COOLDOWN_REASON[0] = (0.0, None)
         core._OPENAI_ROLE_PAUSE.clear()
+        core._CEILING_LIFTED_AT[0] = 0.0
     _clear()
     yield
     _clear()

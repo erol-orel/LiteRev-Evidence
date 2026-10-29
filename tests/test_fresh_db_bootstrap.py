@@ -51,6 +51,13 @@ REQUIRED_TABLES = {
 # query on the production corpus) and /health merely reports engine="like".
 EXPECTED_TABLES = {"llm_usage", "document_search"}
 
+# The admin panel's limits (runtime_settings.py), created once at startup by the app's own DDL
+# (api/schema_boot.py `_ensure_runtime_setting_tables`). Without them every setting quietly
+# reads its environment value, every PUT /admin/limits answers 503, and the emergency brake
+# cannot be pulled. The limits tests create them themselves, so only this test proves the
+# startup does.
+RUNTIME_SETTING_TABLES = {"runtime_setting", "runtime_setting_change"}
+
 # The per-article attempt counters of the paid passes, all created by the startup DDL
 # (api/schema_boot.py and api/extraction.py), never by a worker thread.
 REQUIRED_ATTEMPT_COLUMNS = {"pico_attempts", "metadata_attempts", "extraction_attempts",
@@ -206,6 +213,9 @@ print("RESULT " + json.dumps(out))
     tables = set(got.pop("_tables"))
     missing = REQUIRED_TABLES - tables
     assert not missing, f"a fresh database is missing required tables: {sorted(missing)}"
+    missing = RUNTIME_SETTING_TABLES - tables
+    assert not missing, (f"a fresh database is missing the admin panel's limits tables {sorted(missing)}: "
+                         "the emergency brake could not be pulled")
 
     # The attempt counters every paid pass reads from its selection: a missing one makes
     # the whole selection fail, and the panel with it (a worker thread used to create

@@ -16,6 +16,7 @@ import {
   fetchAdminMonitor,
   formatAge,
   formatClock,
+  formatDay,
   formatUsd,
   getAdminKey,
   isRateLimited,
@@ -178,6 +179,10 @@ describe("formatting", () => {
     expect(formatClock(reset, "en", "Not/AZone")).toBe(own);
     expect(formatClock(reset, "en")).toBe(own);
     expect(formatClock(null, "en", "Europe/Zurich")).toBe("-");
+    // The date too: 23:30 UTC on the 29th is already the 30th in Geneva.
+    expect(formatDay("2026-10-29T23:30:00+00:00", "en", "Europe/Zurich")).toBe("30/10/2026");
+    expect(formatDay("2026-10-29T23:30:00+00:00", "en", "America/New_York")).toBe("29/10/2026");
+    expect(formatDay(null, "en", "Europe/Zurich")).toBe("");
   });
 });
 
@@ -294,6 +299,25 @@ describe("the confirmation of a change", () => {
                                   fallback: { value: false, source: "default" }, min: null, max: null };
     expect(confirmationText(brake, true, ctx, t)).toBe(en.admin.limits.confirmBrakeOn);
     expect(confirmationText({ ...brake, value: true }, false, ctx, t)).toBe(en.admin.limits.confirmBrakeOff);
+  });
+
+  it("says how many waiting pipelines a release of the brake relaunches, each with its paid steps", () => {
+    const pulled: LimitSetting = { ...budget, name: "OPENAI_PAUSED", kind: "bool", value: true, unit: "",
+                                   fallback: { value: false, source: "default" }, min: null, max: null };
+    const open = { ...ctx, ceiling_refusing: false, brake_on: true };
+    const five = confirmationText(pulled, false, { ...open, relaunchable: 5 }, t);
+    expect(five).toContain(en.admin.limits.confirmBrakeOff);
+    expect(five).toContain(en.admin.limits.confirmBrakeOffRelaunch.replace("{n}", "5"));
+    // Nothing waits: the plain sentence; the count unknown: said without it.
+    expect(confirmationText(pulled, false, { ...open, relaunchable: 0 }, t)).toBe(en.admin.limits.confirmBrakeOff);
+    expect(confirmationText(pulled, false, { ...open, relaunchable: null }, t))
+      .toContain(en.admin.limits.confirmBrakeOffRelaunchUnknown);
+    // The ceiling still refuses: the release relaunches nothing.
+    expect(confirmationText(pulled, false, { ...open, ceiling_refusing: true, relaunchable: 5 }, t))
+      .toBe(en.admin.limits.confirmBrakeOff);
+    // The reset of an override "on" to a server value "off" says it too.
+    expect(resetConfirmationText({ ...pulled, source: "override" }, { ...open, relaunchable: 2 }, t))
+      .toContain(en.admin.limits.confirmBrakeOffRelaunch.replace("{n}", "2"));
   });
 
   it("names the setting, the old and new values and when it applies, for the others", () => {

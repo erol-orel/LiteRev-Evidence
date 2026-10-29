@@ -5,6 +5,7 @@ import {
   CONFIRM_BUTTON,
   confirmationText,
   formatClock,
+  formatDay,
   formatSettingValue,
   parseSettingInput,
   resetConfirmationText,
@@ -76,6 +77,12 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
   const label = t(`admin.limits.settings.${s.name}.label`);
   const effect = t(`admin.limits.settings.${s.name}.effect`);
   const id = `limit-${s.name}`;
+  // The server names the unit in English ("workers", "characters", "hours"): said in the
+  // interface's language, the server's word only for a unit the locales do not know.
+  const unitText = (unit: string) => {
+    const said = t(`admin.limits.units.${unit}`);
+    return said.startsWith("admin.") ? unit : said;
+  };
 
   const confirmText = pending == null ? ""
     : pending.kind === "set" ? confirmationText(s, pending.value, context, t)
@@ -120,7 +127,7 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
               onChange={(e) => setDraft(e.target.value)} aria-invalid={invalid}
               className={`w-32 rounded-lg border bg-[rgb(var(--surface))] px-2 py-1 text-xs text-white ${
                 invalid ? "border-rose-500/60" : "border-white/15"}`} />
-            {s.unit && s.kind !== "usd" && <span className="text-[11px] text-white/50">{s.unit}</span>}
+            {s.unit && s.kind !== "usd" && <span className="text-[11px] text-white/50">{unitText(s.unit)}</span>}
           </span>
         )}
         {s.kind !== "bool" && (
@@ -176,7 +183,7 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
   );
 }
 
-function ChangeLine({ change, settings }: { change: LimitChange; settings: LimitSetting[] }) {
+function ChangeLine({ change, settings, timeZone }: { change: LimitChange; settings: LimitSetting[]; timeZone?: string }) {
   const { t, lang } = useI18n();
   const s = settings.find((x) => x.name === change.name);
   const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
@@ -185,10 +192,11 @@ function ChangeLine({ change, settings }: { change: LimitChange; settings: Limit
   const text = change.action === "reset"
     ? t("admin.limits.historyReset").replace("{name}", label).replace("{new}", fmt(change.new))
     : t("admin.limits.historySet").replace("{name}", label).replace("{old}", fmt(change.old)).replace("{new}", fmt(change.new));
-  const day = change.changed_at ? new Date(change.changed_at).toLocaleDateString(lang === "fr" ? "fr-CH" : "en-GB") : "";
   return (
     <li className="flex gap-2 text-[11px] text-white/65">
-      <span className="shrink-0 tabular-nums text-white/40">{day} {formatClock(change.changed_at, lang)}</span>
+      <span className="shrink-0 tabular-nums text-white/40">
+        {formatDay(change.changed_at, lang, timeZone)} {formatClock(change.changed_at, lang, timeZone)}
+      </span>
       <span className="min-w-0 break-words">{text}</span>
     </li>
   );
@@ -202,11 +210,13 @@ export interface LimitsSectionProps {
   generalError: string | null;
   onSave: LimitAction<[name: string, value: SettingValue]>;
   onReset: LimitAction<[name: string]>;
+  /** The zone the panel writes its times in (the budget's), the browser's when absent. */
+  timeZone?: string;
 }
 
 /** Every limit but the brake (drawn at the top of the panel), then the change history,
  *  collapsed. */
-export function LimitsSection({ data, context, busyName, errors, generalError, onSave, onReset }: LimitsSectionProps) {
+export function LimitsSection({ data, context, busyName, errors, generalError, onSave, onReset, timeZone }: LimitsSectionProps) {
   const { t } = useI18n();
   if (!data) return <p className="text-[11px] text-white/40">{generalError ?? t("admin.loading")}</p>;
   const rows = data.settings.filter((s) => s.name !== "OPENAI_PAUSED");
@@ -222,7 +232,8 @@ export function LimitsSection({ data, context, busyName, errors, generalError, o
         <summary className="cursor-pointer text-[11px] font-medium text-white/70">{t("admin.limits.history")}</summary>
         {data.changes.length === 0
           ? <p className="mt-2 text-[11px] text-white/40">{t("admin.limits.historyEmpty")}</p>
-          : <ul className="mt-2 space-y-1">{data.changes.map((c, i) => <ChangeLine key={`${c.changed_at}-${i}`} change={c} settings={data.settings} />)}</ul>}
+          : <ul className="mt-2 space-y-1">{data.changes.map((c, i) => (
+            <ChangeLine key={`${c.changed_at}-${i}`} change={c} settings={data.settings} timeZone={timeZone} />))}</ul>}
       </details>
     </div>
   );

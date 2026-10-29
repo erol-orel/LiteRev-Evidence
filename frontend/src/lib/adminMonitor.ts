@@ -120,7 +120,10 @@ export interface MonitorSpend {
 }
 
 export interface MonitorPauses {
+  /** The common pause, which every call reads. */
   openai_pause: { reason: string; until: string | null } | null;
+  /** The pause of one model's role (a 403 or a 404 on one model): bulk, write, chat, embedding. */
+  role_pauses?: Array<{ role: string; reason: string; until: string | null }>;
   ceiling_refusing: boolean;
   brake_on: boolean;
   calls_allowed: boolean;
@@ -170,6 +173,9 @@ export interface MonitorPayload {
      *  or by the admin brake (they resume when it is released). */
     budget_waiting: Array<{ scenario_id: string; scenario_name: string | null; paused_at: string | null;
       resumes_alone: boolean; by?: "ceiling" | "brake" }>;
+    /** How many of them a release of the brake (or a raise of the ceiling) relaunches at once,
+     *  when calls are allowed then: a new scenario's, not running; null when unreadable. */
+    relaunchable?: number | null;
     interrupted: Array<{ scenario_id: string; scenario_name: string | null; what: "pipeline" | "search"; at: string | null }>;
   };
   system: {
@@ -210,6 +216,9 @@ export interface LimitsContext {
   budget_resets_at: string;
   ceiling_refusing: boolean;
   brake_on: boolean;
+  /** The waiting pipelines a release of the brake relaunches at once (each runs its paid
+   *  steps), when the ceiling lets calls through then; null when the server could not count. */
+  relaunchable?: number | null;
   /** The papers read from a text cut at the size limit, by the limit they were cut at; null
    *  when the server could not count them. Raising EXTRACTION_MAX_CHARS above a limit makes
    *  those papers due again, and paid for, at the next extraction run of their scenario. */
@@ -297,6 +306,12 @@ export function switchTone(name: string, on: boolean): { track: string; knob: st
  *  opposite there. */
 export const CONFIRM_BUTTON = "border-amber-500/60 bg-amber-500/25 text-amber-100 hover:bg-amber-500/35";
 
+/** The key prompt's Save, the panel's one solid button: brand-500, the one shade both themes
+ *  keep, on which white reads at about 5.2:1. brand-600 turns into its pale opposite in the
+ *  light theme (about 3.3:1 for white), and so would a hover on brand-400 in the dark one:
+ *  darkened on hover instead, never paler. */
+export const SAVE_KEY_BUTTON = "bg-brand-500 text-onsolid hover:brightness-90";
+
 /** The width of the bar, in percent of its track, 0 to 100. */
 export function barPercent(share: number | null | undefined): number {
   if (share == null || !Number.isFinite(share)) return 0;
@@ -346,6 +361,22 @@ export function formatClock(iso: string | null | undefined, lang: "fr" | "en" = 
     }
   }
   return d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+}
+
+/** A date in the interface's language, or "", in `timeZone` when one is given (as `formatClock`). */
+export function formatDay(iso: string | null | undefined, lang: "fr" | "en" = "en", timeZone?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const locale = lang === "fr" ? "fr-CH" : "en-GB";
+  if (timeZone) {
+    try {
+      return d.toLocaleDateString(locale, { timeZone });
+    } catch {
+      /* an unknown zone: the browser's own below */
+    }
+  }
+  return d.toLocaleDateString(locale);
 }
 
 /** A setting's value as the panel shows it. */
@@ -445,7 +476,14 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
   const oldText = formatSettingValue(s, s.value, onOff);
   const newText = formatSettingValue(s, next, onOff);
   if (s.name === "OPENAI_PAUSED") {
-    return next ? t("admin.limits.confirmBrakeOn") : t("admin.limits.confirmBrakeOff");
+    if (next) return t("admin.limits.confirmBrakeOn");
+    // Released while the ceiling lets calls through, the brake relaunches at once every
+    // waiting pipeline of a new scenario, each with its paid steps: said, with how many.
+    const n = ctx && !ctx.ceiling_refusing ? ctx.relaunchable : 0;
+    const relaunch = n == null
+      ? t("admin.limits.confirmBrakeOffRelaunchUnknown")
+      : n > 0 ? t("admin.limits.confirmBrakeOffRelaunch").replace("{n}", String(n)) : "";
+    return relaunch ? `${t("admin.limits.confirmBrakeOff")} ${relaunch}` : t("admin.limits.confirmBrakeOff");
   }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next

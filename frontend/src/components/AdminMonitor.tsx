@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Gauge, KeyRound, PauseCircle, X } from "lucide-react";
+import { AlertTriangle, Gauge, KeyRound, PauseCircle, X } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
   AdminKeyRefused,
   AdminNotConfigured,
+  SAVE_KEY_BUTTON,
   TONE_BAR,
   TONE_TEXT,
   adminHashRequested,
@@ -31,7 +32,7 @@ import {
   type MonitorProcess,
   type SettingValue,
 } from "../lib/adminMonitor";
-import { pauseReasonText } from "../lib/llmPause";
+import { isAdminPause, pauseReasonText } from "../lib/llmPause";
 import { LimitsSection, SettingRow } from "./AdminLimits";
 
 /** What the server said of the stored key: fine, refused (401), or no admin key there (404). */
@@ -61,6 +62,9 @@ function ProcessLine({ p }: { p: MonitorProcess }) {
   const P = (k: string) => t(`admin.processes.${k}`);
   const kind = t(`admin.processes.kinds.${p.kind}`);
   const pct = p.progress && p.progress.total > 0 ? Math.round((100 * p.progress.done) / p.progress.total) : null;
+  // The last error of a job that goes on (a refused Cohere batch in a scoring sweep): muted,
+  // never drawn as a pause.
+  const lastError = typeof p.detail?.last_error === "string" && p.detail.last_error ? p.detail.last_error : null;
   return (
     <li className="rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11px]">
       <div className="flex flex-wrap items-baseline gap-x-2">
@@ -74,6 +78,8 @@ function ProcessLine({ p }: { p: MonitorProcess }) {
         {p.step && <span>{P("step").replace("{step}", p.step)}</span>}
         {p.progress && <span className="tabular-nums">{p.progress.done.toLocaleString()} / {p.progress.total.toLocaleString()}{pct != null ? ` (${pct} %)` : ""}</span>}
         {p.paused && <span className="text-amber-300">{P("pausedBy").replace("{reason}", pauseReasonText(p.paused, t))}</span>}
+        {lastError && <span className="text-white/40" data-testid="process-last-error">
+          {P("lastError").replace("{error}", pauseReasonText(lastError, t))}</span>}
       </div>
       {p.progress && (
         <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/10">
@@ -158,16 +164,20 @@ export function AdminMonitor() {
       setLimits(await fetchAdminLimits());
       setLimitsError(null);
     } catch (e) {
-      if (!failed(e)) setLimitsError(e instanceof Error ? e.message : String(e));
+      // In the interface's language, as the poller says it: the server's 429 is in English.
+      if (failed(e)) return;
+      setLimitsError(isRateLimited(e) ? t("admin.tooManyRefused")
+        : t("admin.readError").replace("{error}", e instanceof Error ? e.message : String(e)));
     }
-  }, [failed]);
+  }, [failed, t]);
 
   useEffect(() => {
     openRef.current = open;
-    if (open) {
-      pollerRef.current?.poke();
-      void loadLimits();
-    }
+    if (!open) return;
+    pollerRef.current?.poke();
+    // Loaded once the effect has run, not inside it: the limits set state.
+    const id = setTimeout(() => { void loadLimits(); }, 0);
+    return () => clearTimeout(id);
   }, [open, loadLimits]);
 
   useEffect(() => {
@@ -230,7 +240,9 @@ export function AdminMonitor() {
     if (!limits) return null;
     if (!data) return limits.context;
     return { ...limits.context, cost_today_usd: data.spend.cost_today_usd,
-             ceiling_refusing: data.pauses.ceiling_refusing, brake_on: data.pauses.brake_on };
+             ceiling_refusing: data.pauses.ceiling_refusing, brake_on: data.pauses.brake_on,
+             relaunchable: data.processes.relaunchable !== undefined
+               ? data.processes.relaunchable : limits.context.relaunchable };
   }, [limits, data]);
 
   // ── Key prompt ────────────────────────────────────────────────────────────
@@ -252,8 +264,8 @@ export function AdminMonitor() {
         <div className="flex justify-end gap-2">
           <button type="button" onClick={() => setPrompt(false)}
             className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/70 hover:bg-white/10">{A("promptCancel")}</button>
-          <button type="submit" disabled={!keyDraft.trim()}
-            className="rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-onsolid hover:bg-brand-500 disabled:opacity-40">{A("promptSave")}</button>
+          <button type="submit" disabled={!keyDraft.trim()} data-testid="admin-key-save"
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 ${SAVE_KEY_BUTTON}`}>{A("promptSave")}</button>
         </div>
       </form>
     </div>
@@ -290,10 +302,18 @@ export function AdminMonitor() {
             <div className={`h-full rounded-full ${brake ? "bg-rose-500" : TONE_BAR[tone]}`} style={{ width: `${barPercent(spend?.share_used)}%` }} />
           </div>
           <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-white/55">
-            <span>{A("running").replace("{n}", String(data?.processes.count ?? 0))}</span>
+            {/* Unknown before the first answer: "…", never "0 running". */}
+            <span>{A("running").replace("{n}", data ? String(data.processes.count) : "…")}</span>
             {brake ? <span className="font-semibold text-rose-300">{A("paused")}</span>
               : pauses?.ceiling_refusing ? <span className="font-semibold text-rose-300">{A("ceilingReached")}</span> : null}
           </div>
+          {/* The reads fail: the figures above are the last ones read, or none, and say so. */}
+          {(limited || readError) && (
+            <p data-testid="admin-corner-stale" className="mt-1 flex items-center gap-1 text-[10px] font-medium text-amber-300">
+              <AlertTriangle size={10} className="shrink-0" />
+              {limited ? A("cornerLimited") : A("cornerReadError")}
+            </p>
+          )}
         </button>
       )}
     </div>
@@ -313,6 +333,11 @@ export function AdminMonitor() {
   // midnight in Geneva from New York.
   const budgetTz = spend?.budget_timezone || undefined;
   const unknown = (v: string) => (spendFailed ? "-" : v);
+  const rolePauses = pauses?.role_pauses ?? [];
+  const roleLabel = (role: string) => {
+    const said = t(`admin.pauses.roles.${role}`);
+    return said.startsWith("admin.") ? role : said;
+  };
   const panel = open && (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setOpen(false)}>
       <aside role="dialog" aria-modal="true" aria-label={A("title")} onClick={(e) => e.stopPropagation()}
@@ -321,7 +346,9 @@ export function AdminMonitor() {
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-white">{A("title")}</h2>
             <p className="text-[10px] text-white/45">
-              {data ? A("updatedAt").replace("{time}", formatClock(data.generated_at, lang)) : A("loading")}
+              {data ? A("updatedAt").replace("{time}", formatClock(data.generated_at, lang, budgetTz)) : A("loading")}
+              {/* Every time in the panel is written in the budget's zone, named once here. */}
+              {data && budgetTz && ` · ${A("timesIn").replace("{zone}", budgetTz)}`}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -385,16 +412,26 @@ export function AdminMonitor() {
                   <Figure label={A("spend.resetsAt")} value={formatClock(spend.budget_resets_at, lang, budgetTz)} hint={spend.budget_timezone} />
                   <Figure label={A("spend.calls5")} value={unknown(String(spend.calls_last_5m))} />
                 </div>
-                <div className="space-y-1 rounded-lg border border-white/10 px-2.5 py-2 text-[11px]">
-                  {!pauses?.openai_pause && !pauses?.refusal && <p className="text-white/50">{A("pauses.none")}</p>}
+                <div className="space-y-1 rounded-lg border border-white/10 px-2.5 py-2 text-[11px]" data-testid="admin-pauses">
+                  {!pauses?.openai_pause && !pauses?.refusal && rolePauses.length === 0
+                    && <p className="text-white/50">{A("pauses.none")}</p>}
                   {pauses?.brake_on && <p className="font-medium text-rose-300">{A("pauses.brakeOn")}</p>}
                   {pauses?.openai_pause && (
                     <p className="text-amber-300">
                       {A("pauses.pause").replace("{reason}", pauseReasonText(pauses.openai_pause.reason, t))}
-                      {pauses.openai_pause.until && ` (${A("pauses.until").replace("{time}",
-                        `${formatClock(pauses.openai_pause.until, lang, budgetTz)}${budgetTz ? ` ${budgetTz}` : ""}`)})`}
+                      {/* The brake's own pause lasts as long as the brake, which the line above
+                          says: its deadline (the next midnight) would read as the brake's end. */}
+                      {pauses.openai_pause.until && !(pauses.brake_on && isAdminPause(pauses.openai_pause.reason))
+                        && ` (${A("pauses.until").replace("{time}",
+                          `${formatClock(pauses.openai_pause.until, lang, budgetTz)}${budgetTz ? ` ${budgetTz}` : ""}`)})`}
                     </p>
                   )}
+                  {rolePauses.map((rp) => (
+                    <p key={rp.role} className="text-amber-300" data-testid="admin-role-pause">
+                      {A("pauses.role").replace("{role}", roleLabel(rp.role)).replace("{reason}", pauseReasonText(rp.reason, t))}
+                      {rp.until && ` (${A("pauses.until").replace("{time}", formatClock(rp.until, lang, budgetTz))})`}
+                    </p>
+                  ))}
                   {pauses?.refusal && !pauses.brake_on && (
                     <p className="text-rose-300">{A("pauses.refusing").replace("{reason}", pauseReasonText(pauses.refusal, t))}</p>
                   )}
@@ -419,7 +456,7 @@ export function AdminMonitor() {
                               <td className="max-w-[14rem] truncate py-0.5 pr-2" title={`${r.purpose} (${r.model})`}>{r.purpose}<span className="text-white/35"> · {r.model}</span></td>
                               <td className="py-0.5 pr-2 text-right tabular-nums">{r.calls.toLocaleString()}</td>
                               <td className="py-0.5 pr-2 text-right tabular-nums">{formatUsd(r.estimated_usd)}</td>
-                              <td className="py-0.5 text-right tabular-nums text-white/50">{formatClock(r.last_call, lang)}</td>
+                              <td className="py-0.5 text-right tabular-nums text-white/50">{formatClock(r.last_call, lang, budgetTz)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -443,12 +480,12 @@ export function AdminMonitor() {
                     <p>{A("processes.workerPhase").replace("{phase}", t(`admin.processes.phases.${worker.phase}`).startsWith("admin.") ? worker.phase : t(`admin.processes.phases.${worker.phase}`))}</p>
                     {worker.cycle_started_at && (
                       <p className="text-white/50">{A("processes.currentCycle")
-                        .replace("{time}", formatClock(worker.cycle_started_at, lang))}</p>
+                        .replace("{time}", formatClock(worker.cycle_started_at, lang, budgetTz))}</p>
                     )}
                     {worker.last_cycle_ended_at && (
                       <p className="text-white/50">{A("processes.lastCycle")
-                        .replace("{start}", formatClock(worker.last_cycle_started_at, lang))
-                        .replace("{end}", formatClock(worker.last_cycle_ended_at, lang))}</p>
+                        .replace("{start}", formatClock(worker.last_cycle_started_at, lang, budgetTz))
+                        .replace("{end}", formatClock(worker.last_cycle_ended_at, lang, budgetTz))}</p>
                     )}
                     {worker.last_cycle && (
                       <p className="text-white/50">{A("processes.cycleSummary")
@@ -503,7 +540,7 @@ export function AdminMonitor() {
 
           <Section title={t("admin.limits.title")}>
             <LimitsSection data={limits} context={context} busyName={busyName} errors={fieldErrors}
-              generalError={limitsError} onSave={onSave} onReset={onReset} />
+              generalError={limitsError} onSave={onSave} onReset={onReset} timeZone={budgetTz} />
           </Section>
         </div>
       </aside>
