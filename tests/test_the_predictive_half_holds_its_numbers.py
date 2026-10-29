@@ -6,10 +6,12 @@ Findings of the 28 October audit pinned here (WP-12):
   training failed at persistence (`json.dumps`).
 - A6-04: the monitor scored the raw CSV, without the column resolution training applied.
 - A6-05: re-running the epidemiological extraction rebuilt the whole model spec and wiped
-  manual edits, outcome templates and the version.
+  manual edits, outcome templates and the version; read before its pass and written
+  after it, it also erased what was accepted or edited while it ran.
 - A6-11: the model comparison picked its winner on the holdout it then reported.
 - A6-13: the demo scenario came back at every boot after deletion, with no switch, and its
-  hand-written SEIR parameters were served as literature.
+  hand-written SEIR parameters were served as literature, from the cache too; the tab
+  then showed an empty warning box under the demo banner.
 - A6-16: a case fatality above 1 was clamped to 1.0, certain death, instead of being read
   as a percentage or dropped.
 - A6-17: an empty cached extraction counted as "an article with an epidemiological value".
@@ -274,6 +276,61 @@ def test_an_edit_then_an_extraction_keeps_features_family_and_version(edited_spe
     assert "_epidemic_normalisation" not in blob, "the passing key is removed"
 
 
+def test_a_proposal_accepted_during_the_extraction_stays(edited_spec, db_conn, monkeypatch):
+    """The pass runs for minutes in the background. It read the spec before its batches and
+    wrote the whole blob after them, so an R0 accepted and a spec edited meanwhile were
+    erased without a word. It now reads the row locked, in the transaction that writes it,
+    and rebuilds on that blob."""
+    from conftest import patch_app
+    assert "FOR UPDATE" in inspect.getsource(main._run_epidemic_parameter_extraction)
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
+        if cur.fetchone()[0]:
+            main._ensure_user_scenarios_table()
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (edited_spec,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
+                    " VALUES (%s, 'Calls', 'q', 'boolean', '{}')", (edited_spec,))
+    try:
+        saved = main.save_scenario_question(edited_spec, main.QuestionIn(
+            question="R0?", answer="R0 was estimated at 3.6."))
+        assert [p["key"] for p in saved["proposals"]] == ["r0"]
+        targeted = main.extract_epidemic_observations(edited_spec)      # the fixture's stand-in
+
+        def _while_the_batches_run(sid, **k):
+            # The reviewer, in the Q&A tab and the spec editor, while the pass runs.
+            main.decide_proposal(sid, saved["id"], main.ProposalDecision(key="r0", decision="accepted"))
+            with db_conn.cursor() as cur:
+                cur.execute("UPDATE scenario_settings SET variables_json = jsonb_set(jsonb_set("
+                            "variables_json, '{model_spec,version}', '4'),"
+                            " '{model_spec,algorithm,family}', '\"random_forest\"')"
+                            " WHERE scenario_id = %s", (sid,))
+            return targeted
+
+        patch_app(monkeypatch, "extract_epidemic_observations", _while_the_batches_run)
+        out = main._run_epidemic_parameter_extraction(edited_spec)
+        assert out["status"] == "ok", out
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT variables_json FROM scenario_settings WHERE scenario_id = %s", (edited_spec,))
+            blob = cur.fetchone()[0]
+        spec = blob["model_spec"]
+        assert (spec["version"], spec["algorithm"]["family"]) == (4, "random_forest"), \
+            "the spec edited during the pass was erased"
+        params = spec["epidemic_parameters"]["params"]
+        assert params["r0"]["source"] == "assistant_answer" and params["r0"]["value"] == pytest.approx(3.6), \
+            "the R0 accepted during the pass was erased by the extracted 1.8"
+        assert out["parameters"]["r0"]["value"] == pytest.approx(3.6)
+        assert params["incubation_period_days"]["source"] == "assistant_answer"
+        assert params["cfr"]["value"] == pytest.approx(0.025), "the pass still wrote what is its own"
+        assert [f["machine_name"] for f in spec["features"]] == ["added_by_hand"]
+        assert blob["_meta"]["kept"] == "yes" and blob["_meta"]["cfr_values_read_as_percent"] == 1
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('scenario_question') IS NOT NULL")
+            if cur.fetchone()[0]:
+                cur.execute("DELETE FROM scenario_question WHERE scenario_id = %s", (edited_spec,))
+            cur.execute("DELETE FROM user_scenarios WHERE id = %s", (edited_spec,))
+
+
 def test_the_local_message_no_longer_shadows_the_helper():
     src = inspect.getsource(main._run_epidemic_parameter_extraction)
     assert "_msg =" not in src and "_message =" in src
@@ -421,6 +478,40 @@ def test_the_demo_projection_says_it_is_a_demo(db_conn):
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
 
 
+def test_a_cached_projection_written_before_is_demo_is_recomputed_once(db_conn):
+    """The SEIR tab is served the cached default projection, and the demo's cache was
+    written before the payload said `is_demo`. Nothing else invalidates it: the demo has
+    no corpus and no `variables_generated_at`. A payload without the key is stale,
+    recomputed once (a simulation, no model call), then served from the cache."""
+    if not _engine_ok():
+        pytest.skip("no database")
+    import demo_seed
+    main._ensure_scenario_settings_table()
+    main._ensure_spec_proposal_columns()
+    sid = "usr-wp12-demo-cache"
+    before = {"applicable": True, "scenario_id": sid, "model": "SEIR", "r0_source": "literature",
+              "parameter_sources": {"r0": "literature", "infectious_period_days": "literature"},
+              "population": 1e6, "initial_infected": 10, "effective_parameters": {}}
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
+        cur.execute("INSERT INTO scenario_settings (scenario_id, variables_json, seir_projection_json,"
+                    " seir_projection_generated_at) VALUES (%s, %s, %s, NOW())",
+                    (sid, json.dumps(demo_seed.demo_variables_json()), json.dumps(before)))
+    try:
+        c = _client()
+        r = c.get(f"/scenarios/{sid}/seir/projection")
+        assert r.status_code == 200, r.text
+        first = r.json()
+        assert first["from_cache"] is False, "the payload without is_demo was served as stored"
+        assert first["is_demo"] is True and first["r0_source"] == "demo"
+        assert "literature" not in first["parameter_sources"].values()
+        again = c.get(f"/scenarios/{sid}/seir/projection").json()
+        assert again["from_cache"] is True and again["is_demo"] is True, "recomputed once, then cached"
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
+
+
 # ── A6-07: a projection computed on demand is checked and keyed ──────────────
 
 def test_a_nan_population_is_a_422_and_the_key_is_asked(review_scenario):
@@ -477,3 +568,19 @@ def test_the_spec_editor_is_keyed_on_the_spec_version():
     src = _page()
     i = src.index("<SpecEditor ")
     assert "key={`spec-${modelSpec.version" in src[i:i + 200]
+
+
+def test_the_demo_gets_no_empty_warning_box():
+    """r0_source "demo" is neither typed nor assumed, and the demo banner already says
+    where it comes from. The second banner opened on any source but "literature" and had
+    no sentence for "demo": an empty gold box under the demo's explanation. It now opens
+    on what it has to say."""
+    src = _page()
+    assert 'notSourced = r0Source !== "literature"' not in src
+    assert 'const notSourced = r0Note !== "" || assumed.length > 0;' in src
+    i = src.index("const r0Note =")
+    note = src[i:src.index("const notSourced =", i)]
+    assert note.count('t("scenarioDetail.seirTab.') == 2 and '"demo"' not in note
+    # The separator before the assumed parameters follows the sentence actually written.
+    assert '{r0Note !== "" ? " " : ""}' in src
+    assert '{r0Source !== "literature" || proj.forced === true ? " " : ""}' not in src
