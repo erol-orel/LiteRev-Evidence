@@ -501,6 +501,7 @@ def fetch_fulltext_batch(
     limit: Optional[int] = None,
     scope: Optional[str] = None,
     progress: Optional[Callable[[int, int], None]] = None,
+    retry_recent: bool = False,
 ):
     """
     Télécharge le texte intégral en ACCÈS OUVERT d'un lot d'articles (PMC et Europe PMC,
@@ -514,18 +515,22 @@ def fetch_fulltext_batch(
 
     `scope` : `relevant` pour le sous-ensemble pertinent, `all` pour tout le scénario.
     Sans scénario : la bibliothèque entière, ce que seul un administrateur demande.
+    Les deux sélections lisent `fulltext_todo_sql`, l'écart des articles cherchés
+    récemment AVANT la borne : la bibliothèque l'appliquait après coup, à ses mille
+    premiers articles sans texte, et chaque lot de la semaine les écartait sans aller plus
+    loin. `retry_recent` : les redemander quand même.
     """
-    from .pipeline import NO_FULLTEXT_CHUNK_SQL, download_fulltext, rows_without_fulltext  # lazy: pipeline imports this module's neighbours
+    from .pipeline import download_fulltext, fulltext_todo_sql, rows_without_fulltext  # lazy: pipeline imports this module's neighbours
 
     scope = _scope(scope)
     if scenario_id:
-        rows = rows_without_fulltext(scenario_id, scope, limit)
+        rows = rows_without_fulltext(scenario_id, scope, limit, retry_recent=retry_recent)
     else:
         with engine.connect() as conn:
             rows = [dict(r) for r in conn.execute(text(f"""
-                SELECT ld.id, ld.external_id, ld.doi, ld.pmid, ld.source
+                SELECT ld.id, ld.external_id, ld.doi, ld.pmid, ld.source, ld.url
                 FROM literature_document ld
-                WHERE ld.project_context = 'literev' AND {NO_FULLTEXT_CHUNK_SQL}
+                WHERE ld.project_context = 'literev' AND {fulltext_todo_sql(retry_recent)}
                 ORDER BY ld.id
                 LIMIT :lim
             """), {"lim": limit}).mappings().fetchall()]
@@ -535,7 +540,7 @@ def fetch_fulltext_batch(
         if progress:
             progress(done, total)
 
-    res = download_fulltext(rows, progress=_progress)
+    res = download_fulltext(rows, progress=_progress, retry_recent=retry_recent)
     # Les erreurs RÉELLES du téléchargement (un service ou le serveur a failli), distinctes
     # des articles sans accès ouvert : le lot disait `errors: 0` quoi qu'il arrive (A5-26).
     _errors = int(res.get("errors") or 0)
@@ -581,8 +586,11 @@ def _scope_counts_sql() -> str:
                  " AND c.chunk_type IN ('fulltext_section', 'full_text'))")
     done_ft = _ft_chunk
     # Le lot télécharge aussi sans DOI (PMID, PMCID, identifiant OpenAlex) : tout article
-    # sans texte est à faire.
-    todo_ft = f"NOT {_ft_chunk}"
+    # sans texte est à faire, sauf celui que le lot écarte parce que son texte a été cherché
+    # il y a moins d'une semaine (`fulltext_todo_sql`, le prédicat du lot lui-même). Le
+    # panneau en annonçait huit cents quand le lot n'en prenait aucun.
+    from .pipeline import fulltext_todo_sql  # lazy: pipeline imports this module's neighbours
+    todo_ft = fulltext_todo_sql()
     cols = []
     for scope in SCOPES:
         gate = scenario_scope_sql(scope)
@@ -634,6 +642,8 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                 "by_scope": by_scope,
             }
         else:
+            # Le « à faire » du texte intégral est ce que le lot de la bibliothèque prend.
+            from .pipeline import fulltext_todo_sql  # lazy: pipeline imports this module's neighbours
             row = conn.execute(text(f"""
                 SELECT
                     COUNT(*) as total,
@@ -644,8 +654,7 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                     COUNT(CASE WHEN ld.metadata_json IS NOT NULL AND ld.metadata_json != '{{}}'::jsonb THEN 1 END) as with_metadata,
                     COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata,
                     COUNT(CASE WHEN ld.has_fulltext = true THEN 1 END) as with_fulltext,
-                    COUNT(*) FILTER (WHERE (ld.has_fulltext IS NULL OR ld.has_fulltext = false)
-                        AND ld.doi IS NOT NULL) as todo_fulltext
+                    COUNT(*) FILTER (WHERE {fulltext_todo_sql()}) as todo_fulltext
                 FROM literature_document ld
                 WHERE ld.project_context = 'literev'
             """)).mappings().fetchone()
@@ -947,10 +956,13 @@ def _job_view(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def start_enrichment_batch(kind: str, scenario_id: Optional[str], limit: Optional[int],
-                           scope: Optional[str], wait: bool = False) -> dict[str, Any]:
+                           scope: Optional[str], wait: bool = False,
+                           retry_recent: bool = False) -> dict[str, Any]:
     """Lance (ou attend, avec `wait`) le lot `kind`. La portée et la clé du modèle sont
     vérifiées AVANT de lancer quoi que ce soit : une erreur de saisie répond 400 et une
-    configuration manquante 503, au lieu d'un job qui échoue dans le dos de l'écran."""
+    configuration manquante 503, au lieu d'un job qui échoue dans le dos de l'écran.
+    `retry_recent` (texte intégral seulement) : redemander aussi les articles cherchés il
+    y a moins de FULLTEXT_RECHECK_AFTER_S."""
     if kind not in ENRICHMENT_KINDS:
         raise HTTPException(status_code=400, detail=f"Lot inconnu : {kind!r}")
     scope_v = _scope(scope)
@@ -958,8 +970,10 @@ def start_enrichment_batch(kind: str, scenario_id: Optional[str], limit: Optiona
     if kind != "fulltext" and not os.getenv("OPENAI_API_KEY"):
         raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
     worker = _batch_worker(kind)
+    # Passé au lot seulement quand on le demande : les autres lots ne le connaissent pas.
+    opts: dict[str, Any] = {"retry_recent": True} if (kind == "fulltext" and retry_recent) else {}
     if wait:
-        return worker(scenario_id=scenario_id, limit=lim, scope=scope_v)
+        return worker(scenario_id=scenario_id, limit=lim, scope=scope_v, **opts)
 
     key = (kind, scenario_id or "*")
     with _enrich_jobs_lock:
@@ -967,7 +981,7 @@ def start_enrichment_batch(kind: str, scenario_id: Optional[str], limit: Optiona
         if current and current.get("status") == "running":
             return {"status": "running", "job": _job_view(current)}
         job: dict[str, Any] = {
-            "kind": kind, "scenario_id": scenario_id, "scope": scope_v, "limit": lim,
+            "kind": kind, "scenario_id": scenario_id, "scope": scope_v, "limit": lim, **opts,
             "status": "running", "processed": 0, "total": None,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "started_ts": time.time(), "finished_ts": None,
@@ -981,7 +995,7 @@ def start_enrichment_batch(kind: str, scenario_id: Optional[str], limit: Optiona
 
     def _run() -> None:
         try:
-            result = worker(scenario_id=scenario_id, limit=lim, scope=scope_v, progress=_progress)
+            result = worker(scenario_id=scenario_id, limit=lim, scope=scope_v, progress=_progress, **opts)
             with _enrich_jobs_lock:
                 job.update(status="done", result=result)
         except HTTPException as e:
@@ -1024,10 +1038,13 @@ def start_metadata_batch(scenario_id: Optional[str] = None, limit: int = 0,
 @app.post("/fulltext/fetch")
 def start_fulltext_batch(scenario_id: Optional[str] = None, limit: int = 0,
                          scope: Optional[str] = None, wait: bool = False,
+                         retry_recent: bool = False,
                          _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Le texte intégral en accès ouvert, téléchargé et rangé, en arrière-plan ; mêmes
-    paramètres que /pico/extract. La réponse compte des textes, pas des liens."""
-    return start_enrichment_batch("fulltext", scenario_id, limit, scope, wait)
+    paramètres que /pico/extract. La réponse compte des textes, pas des liens.
+    `retry_recent=true` : redemander aussi les articles dont le texte a été cherché il y a
+    moins de FULLTEXT_RECHECK_AFTER_S, que le lot écarte sinon."""
+    return start_enrichment_batch("fulltext", scenario_id, limit, scope, wait, retry_recent=retry_recent)
 
 
 @app.get("/enrichment/jobs")
