@@ -136,16 +136,29 @@ In platform.openai.com:
   only the brake (`OPENAI_PAUSED`, section 10a) or `OPENAI_ENABLED=0` does, and the day's
   figure is limited only by the throughput of the embedding writers (the pipeline, the scoring
   pass, the full-text download, the background worker). They embed what has no vector yet
-  (`embedding IS NULL`), so the spend follows what is ingested and downloaded. Measured in
-  production over the 24 hours to the morning of 29 October 2026: 74.4 million tokens of
-  `text-embedding-3-small` at 0.02 dollar per million, about 1.49 dollars (the full pipeline
-  29.2M, the scoring pass 21.9M, the full-text download 15.6M, the background worker 7.2M, the
-  pipeline's embed step 0.5M). An abstract is about 234 tokens (the scoring pass's 21.9M over
-  935 batches of up to 100), so embedding all the abstracts of the largest scenario (about
-  100,700 articles) again is about 24 million tokens, about 0.47 dollar; a full-text section
-  (4,000 characters, about 1,000 tokens) is about 0.00002 dollar. Watch
-  `embedding_cost_today_usd` (on `/llm-usage`, and beside the bar in the monitor), and pull
-  the brake if it runs away.
+  (`embedding IS NULL`), so the spend follows what is ingested and downloaded. The scoring
+  pass embeds the title and abstract of EVERY article a search linked to the scenario (each
+  one that is not a duplicate and has a text to score), not only the relevant ones, so the
+  size of a search, not of its relevant subset, sets its cost. Production's figures, for
+  `text-embedding-3-small` at 0.02 dollar per million tokens:
+  - a day the ceiling did not hold back: 101.7 million tokens, about 2.03 dollars, over the
+    24 hours to 06:40 UTC on 29 October 2026 (the scoring pass 38.3M, the full pipeline 36.1M,
+    the full-text download 15.8M, the background worker 11.5M). A window that runs into hours
+    the ceiling spent refusing embeddings understates it: the 24 hours to 16:33 UTC that day
+    gave 74.4 million tokens, about 1.49 dollars, with no embedding after 09:15 UTC;
+  - the worst day of the three weeks to 29 October: 287.8 million tokens, about 5.76 dollars,
+    over the 24 hours to 06:39 UTC on 25 October, 254.2M of them from the full-text download;
+  - a search the size of the largest scenario (about 450,750 linked articles on 29 October;
+    six others were above 100,000): an abstract is about 234 to 273 tokens (the scoring pass
+    averaged about 270 a text that week, 260.3M over 9,620 batches of up to 100), so one full
+    scoring pass over its abstracts is about 105 to 123 million tokens, about 2.10 to 2.50
+    dollars, and each new search of that size adds as much;
+  - the full texts of its relevant subset: about 13,400 tokens a paper (the week's 277.3M over
+    20,656 download calls, one a paper; a 4,000-character section is about 1,000 tokens), so
+    its 3,078 relevant articles are at most about 41 million tokens, about 0.82 dollar.
+
+  Watch `embedding_cost_today_usd` (on `/llm-usage`, and beside the bar in the monitor), and
+  pull the brake if it runs away.
 - Belt-and-suspenders already in code: set `PICO_AUTOEXTRACT_ENABLED=0` in
   `/etc/literev-api.env` (+ restart) to hard-stop the background PICO worker instantly.
 - Faster, from the app: the owner's admin monitor (section 10a) shows the spend live and has
