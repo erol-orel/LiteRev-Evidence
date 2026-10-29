@@ -974,6 +974,17 @@ def startup_event() -> None:
             logger.warning(f"Startup: {_n_int} entraînement(s) de modèle interrompu(s) par le redémarrage.")
     except Exception as _se2:                                 # noqa: BLE001
         logger.warning(f"Startup: marquage des entraînements interrompus: {_se2}")
+    # Les articles qu'une extraction de l'ancien processus tenait en cours de lecture : ses
+    # appels sont morts avec lui. Rendus en arrière-plan (un parcours de la table), pour que
+    # le passage suivant les lise sans attendre que leur prise se périme (un seul worker
+    # uvicorn en production : aucun autre processus de cet hôte n'en tient).
+    try:
+        import threading as _claims_threading
+        from .extraction import release_claims_of_this_host  # lazy: extraction is loaded after this module
+        _claims_threading.Thread(target=release_claims_of_this_host, daemon=True,
+                                 name="release-extraction-claims").start()
+    except Exception as _ce:                                  # noqa: BLE001
+        logger.warning(f"Startup: claims d'extraction: {_ce}")
 
     import threading
     # ── Worker d'enrichissement automatique (embedding + PICO) ──────────────
@@ -1448,6 +1459,16 @@ def _ensure_bibliographic_columns():
         #     jusqu'à sept services pour un article sans accès ouvert (audit A1-09,
         #     `pipeline.FULLTEXT_RECHECK_AFTER_S`).
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS fulltext_checked_at TIMESTAMP",
+        #   fulltext_outcome : l'issue de cette tentative, `stored` (un texte rangé, une dépose
+        #     comprise), `not_found` (aucun texte lisible en accès ouvert), `error` (un service
+        #     ou le serveur a failli) ou `refused` (une page qui n'était pas l'article,
+        #     api/fulltext_check.py) ; fulltext_errors : les erreurs d'affilée ; et
+        #     fulltext_refused_reason : pourquoi un texte a été refusé. L'extraction lit une
+        #     fois l'article quand cette issue est DÉFINITIVE (`fulltext_settled_sql`), au lieu
+        #     de le lire dans son résumé puis de nouveau quand son texte arrive (Cost PR C).
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS fulltext_outcome TEXT",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS fulltext_errors INTEGER DEFAULT 0",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS fulltext_refused_reason TEXT",
     ]
     # Une instruction par transaction : une seule qui échoue ne doit pas faire annuler
     # les précédentes (cf. _exec_ddl_isolated).

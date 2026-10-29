@@ -50,8 +50,8 @@ from .relevance import rerank_scorable_sql, semantic_scorable_sql
 from .variables import epi_has_value_sql
 from .scenario_store import (CAP_MODEL, DEFAULT_SIMILARITY_THRESHOLD,
                              _get_scenario_threshold, _get_user_scenario_or_404,
-                             capabilities_for, has_fulltext_chunk_sql, normalise_kind,
-                             relevant_gate_sql)
+                             capabilities_for, fulltext_settled_sql, has_fulltext_chunk_sql,
+                             normalise_kind, relevant_gate_sql)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # The vocabulary of the contract
@@ -225,12 +225,15 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
     # Le texte DÉTENU (un morceau de texte intégral en base), et non le drapeau d'un lien
     # Unpaywall ; et le travail, c'est l'essai : un article que l'étape a déjà cherché
     # (`fulltext_checked_at`, WP-10) sans trouver de texte en accès ouvert ne le trouvera
-    # pas en le redemandant demain (audit A3-16).
+    # pas en le redemandant demain (audit A3-16). « Fait » est l'issue DÉFINITIVE que
+    # l'extraction attend pour lire l'article une fois (`fulltext_settled_sql`) : un article
+    # tombé une fois en erreur n'est pas encore tranché, le panneau et l'extraction le disent
+    # ensemble.
     _coverage("fulltext", has_fulltext_chunk_sql("d"), OF_RELEVANT,
               "fulltext", FREE,
               "Full texts", "Textes intégraux",
               "POST /fulltext/fetch", "enrichment",
-              done=f"{has_fulltext_chunk_sql('d')} OR d.fulltext_checked_at IS NOT NULL"),
+              done=fulltext_settled_sql("d")),
     # Les trois passes payantes qui LISENT un article. Chacune a sa règle pour « il n'y a
     # rien à lire » et son plafond d'essais, et chacune les écrit là où vit son worker : le
     # panneau les LIT (`done`) au lieu d'en tenir une quatrième copie. Sans cela il réclamait

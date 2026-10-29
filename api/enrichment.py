@@ -554,8 +554,9 @@ def fetch_fulltext_batch(
 
     Le lot ne trouvait que des LIENS (Unpaywall) et n'en téléchargeait aucun : seul le
     pipeline complet savait télécharger, et sur tout le scénario. Le lien d'Unpaywall reste
-    rangé (`oa_url`), même quand son PDF ne se lit pas. Un article qui gagne un texte est
-    relu par la prochaine extraction.
+    rangé (`oa_url`), même quand son PDF ne se lit pas. Chaque tentative écrit son issue
+    (`fulltext_outcome`) : un article qui attendait son texte pour être extrait est lu une
+    fois, depuis lui ; un article déjà lu depuis son résumé n'est relu que sur demande.
 
     `scope` : `relevant` pour le sous-ensemble pertinent, `all` pour tout le scénario.
     Sans scénario : la bibliothèque entière, ce que seul un administrateur demande.
@@ -564,7 +565,8 @@ def fetch_fulltext_batch(
     premiers articles sans texte, et chaque lot de la semaine les écartait sans aller plus
     loin. `retry_recent` : les redemander quand même.
     """
-    from .pipeline import download_fulltext, fulltext_todo_sql, rows_without_fulltext  # lazy: pipeline imports this module's neighbours
+    from .pipeline import (FULLTEXT_ROW_COLUMNS, download_fulltext, fulltext_todo_sql,  # lazy: pipeline imports this module's neighbours
+                           rows_without_fulltext)
 
     scope = _scope(scope)
     if scenario_id:
@@ -572,7 +574,7 @@ def fetch_fulltext_batch(
     else:
         with engine.connect() as conn:
             rows = [dict(r) for r in conn.execute(text(f"""
-                SELECT ld.id, ld.external_id, ld.doi, ld.pmid, ld.source, ld.url
+                SELECT {FULLTEXT_ROW_COLUMNS}
                 FROM literature_document ld
                 WHERE ld.project_context = 'literev' AND {fulltext_todo_sql(retry_recent)}
                 ORDER BY ld.id

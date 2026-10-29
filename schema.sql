@@ -232,7 +232,8 @@ BEGIN
           INTO v_body
           FROM document_chunk
          WHERE document_id = p_id
-           AND chunk_type IS DISTINCT FROM 'title_abstract';
+           AND chunk_type IS DISTINCT FROM 'title_abstract'
+           AND chunk_type IS DISTINCT FROM 'fulltext_refused';
     EXCEPTION WHEN program_limit_exceeded THEN
         v_body := NULL;
     END;

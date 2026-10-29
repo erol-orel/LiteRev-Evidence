@@ -1871,17 +1871,34 @@ export interface ExtractionStatus {
   n_given_up_reread?: number;
   /** Read through the condensed retry: the answer was cut off, so fewer rows were kept. */
   n_condensed?: number;
+  /** Answer cut at the model's ceiling, its complete rows kept from that one call. */
+  n_salvaged?: number;
   /** Read from a text cut at `max_chars` characters: the end of the paper was not read. */
   n_truncated?: number;
   max_chars?: number;
-  /** Of `n_pending`, the extracted ones the next run reads again (cut under a smaller limit, or full text arrived). */
+  /** Of `n_pending`, the extracted ones the next run reads again (cut under a smaller limit, or a new extraction version). */
   n_to_reread?: number;
+  /** Read once: relevant articles whose full text is not settled yet, waiting for it instead of being read twice. */
+  n_waiting_fulltext?: number;
+  /** Read from their abstract, a full text stored since: read again only on demand, at about `upgrade_estimate_usd`. */
+  n_upgradable?: number;
+  upgrade_estimate_usd?: number;
   /** Rows of the answers that named no sheet of the template, or no covariate. */
   n_rows_dropped?: number;
   running: boolean;
   /** `transient`: failures that cost no attempt (an outage); `skipped`: not tried once the run paused;
    *  `paused`: why the run stopped early (the provider looked down), or null. */
-  job: { total: number; done: number; failed: number; transient?: number; skipped?: number; paused?: string | null } | null;
+  job: {
+    total: number; done: number; failed: number; transient?: number; skipped?: number; paused?: string | null;
+    /** Answers paid: divided by `done`, the calls per article. */
+    calls?: number;
+    /** No call paid: left the relevant subset or no longer needed a read (`stale`), read by another run (`busy`). */
+    stale?: number; busy?: number;
+    /** The relevant subset moved during the run: each move starts a generation over the new one. */
+    generation?: number; stopped?: string | null;
+    /** `fulltext` while a run started by hand fetches the full texts it waits for. */
+    phase?: string | null; fulltext_done?: number; fulltext_total?: number;
+  } | null;
   /** A run whose start is recorded and whose end never was, with no job in memory: an API
    *  restart cut it. */
   interrupted?: boolean;
@@ -2029,8 +2046,10 @@ export async function fetchArticleExtraction(scenarioId: string, articleId: numb
 /** Starts the background extraction (needs the admin key). `status` is started, running, no_llm, or
  *  paused (no call can be made: the master switch, the budget, the quota breaker; `reason` says which).
  *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures. */
-export async function startExtraction(scenarioId: string, retryGivenUp = false): Promise<{ status: string; n_reset?: number; reason?: string }> {
-  const q = retryGivenUp ? "?retry_given_up=true" : "";
+export async function startExtraction(scenarioId: string, retryGivenUp = false, rereadFulltext = false): Promise<{
+  status: string; n_reset?: number; reason?: string; n_reread?: number; estimate_usd?: number;
+}> {
+  const q = rereadFulltext ? "?reread_fulltext=true" : retryGivenUp ? "?retry_given_up=true" : "";
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/run${q}`, {
     method: "POST", headers: authHeaders(),
   });

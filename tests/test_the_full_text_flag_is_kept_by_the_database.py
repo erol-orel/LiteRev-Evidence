@@ -49,8 +49,8 @@ def docs(db_conn):
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (IDS,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
         for i in IDS:
-            cur.execute("INSERT INTO literature_document (id, title, abstract, project_context) "
-                        "VALUES (%s, %s, 'an abstract', 'literev')", (i, f"doc {i}"))
+            cur.execute("INSERT INTO literature_document (id, title, abstract, project_context, source) "
+                        "VALUES (%s, %s, 'an abstract', 'literev', 'pubmed')", (i, f"doc {i}"))
     yield db_conn
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (IDS,))

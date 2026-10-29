@@ -112,6 +112,9 @@ def ensure_document_columns(cur) -> bool:
                      # batch's selection, by the enrichment panel's `todo` and by the
                      # readiness panel's full-text row (WP-13).
                      ("fulltext_checked_at", "TIMESTAMP"),
+                     # Its outcome, and whether it is definitive (Cost PR C: read once).
+                     ("fulltext_outcome", "TEXT"), ("fulltext_errors", "INTEGER DEFAULT 0"),
+                     ("fulltext_refused_reason", "TEXT"),
                      ("concepts_attempts", "INTEGER DEFAULT 0"),
                      ("has_fulltext", "BOOLEAN"),
                      ("project_context", "VARCHAR(32) DEFAULT 'literev'")):

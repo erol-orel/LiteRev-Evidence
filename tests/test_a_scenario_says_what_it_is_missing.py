@@ -379,12 +379,13 @@ def test_a_bounded_coverage_declares_how_the_work_is_proven():
             f"article: {o['done']!r}")
     # A3-15: the scores row proves its work by what the scoring CAN score: a record with
     # too little text for a chunk will never carry a score. A3-16: the full-text row
-    # reads the stored text, and the work is the attempt (`fulltext_checked_at`).
+    # reads the stored text, and the work is the attempt (`fulltext_checked_at`), done once
+    # its outcome is definitive: the same rule the extraction waits on (Cost PR C).
     assert by_key["scores"]["done"] == (
         f"ars.similarity_score IS NOT NULL OR NOT ({main.semantic_scorable_sql('d')})")
     assert by_key["fulltext"]["expr"] == main.has_fulltext_chunk_sql("d")
-    assert by_key["fulltext"]["done"] == (
-        f"{main.has_fulltext_chunk_sql('d')} OR d.fulltext_checked_at IS NOT NULL")
+    assert by_key["fulltext"]["done"] == main.fulltext_settled_sql("d")
+    assert "d.fulltext_checked_at IS NOT NULL" in by_key["fulltext"]["done"]
 
 
 def test_a_paper_that_measures_no_parameter_is_read_not_missing(seeded):

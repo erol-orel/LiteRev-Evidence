@@ -6,6 +6,7 @@ tools and tests.
 from __future__ import annotations
 
 import datetime as _dt
+import os
 from typing import Any, Optional
 
 from fastapi import HTTPException
@@ -217,6 +218,37 @@ def has_fulltext_chunk_sql(doc: str = "d") -> str:
 
 def _fulltext_types_sql() -> str:
     return ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
+
+
+#: Les erreurs du téléchargement (un service sans réponse, le serveur en panne) après
+#: lesquelles l'issue du texte intégral est tenue pour DÉFINITIVE : l'article est lu, une
+#: fois, depuis son résumé. Une seule erreur ne suffit pas, elle se lève souvent au passage
+#: suivant (un budget OpenAlex épuisé jusqu'à minuit UTC, un 429 de Semantic Scholar).
+FULLTEXT_SETTLE_ERRORS = max(1, int(os.getenv("FULLTEXT_SETTLE_ERRORS", "2") or 2))
+
+
+def fulltext_settled_sql(doc: str = "d") -> str:
+    """« L'issue du texte intégral de `doc` est DÉFINITIVE » : un texte est rangé, ou l'étape
+    du texte intégral a essayé et tranché qu'aucun ne viendra.
+
+    VRAI quand un morceau de texte intégral est rangé (`has_fulltext_chunk_sql`) ; quand la
+    dernière tentative n'a trouvé aucun texte lisible en accès ouvert (`not_found`) ou a
+    refusé une page qui n'était pas l'article (`refused`, api/fulltext_check.py) ; quand les
+    tentatives ont échoué en erreur FULLTEXT_SETTLE_ERRORS fois d'affilée ; et pour une
+    tentative datée avant que l'issue soit écrite (`fulltext_checked_at` sans
+    `fulltext_outcome`, WP-10). Un lien connu dont le texte ne se lit pas est `not_found` :
+    `oa_url_found_at` n'y ajoute rien.
+
+    C'est la porte du « lire une fois » : l'extraction n'appelle le modèle pour un article
+    qu'une fois cette issue connue, pour ne pas le lire dans son résumé puis de nouveau quand
+    son texte arrive (les 2,6 appels par article pertinent de la facture du 28 octobre). Le
+    panneau de complétude lit la même règle pour sa ligne « textes intégraux ». VRAI ou
+    FAUX, jamais NULL. Pur."""
+    return (f"COALESCE({has_fulltext_chunk_sql(doc)}"
+            f" OR {doc}.fulltext_outcome IN ('not_found', 'refused')"
+            f" OR ({doc}.fulltext_outcome = 'error'"
+            f" AND COALESCE({doc}.fulltext_errors, 0) >= {int(FULLTEXT_SETTLE_ERRORS)})"
+            f" OR ({doc}.fulltext_outcome IS NULL AND {doc}.fulltext_checked_at IS NOT NULL), FALSE)")
 
 
 def screening_status_sql(doc: str = "d", link: str = "ars") -> str:

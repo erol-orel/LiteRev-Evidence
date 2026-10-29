@@ -14,6 +14,9 @@ MODULES = (
     "search",
     "sources",
     "corpus",
+    # Un texte rapporté est-il l'article ? Pur, plus le nettoyage des pages d'accueil rangées
+    # comme textes intégraux (Cost PR C) ; lu par le pipeline et par additions à l'appel.
+    "fulltext_check",
     "enrichment",
     "gesica",
     "terrain",

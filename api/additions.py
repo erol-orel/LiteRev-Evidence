@@ -693,12 +693,23 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
                 included = True
     if rec.get("fulltext"):
         try:
+            # A text HELD is a stored chunk (`has_fulltext_chunk`), never the `has_fulltext`
+            # flag, which a link found by Unpaywall set with no text behind it: such an
+            # article refused the reviewer's own file.
             with engine.connect() as c:
-                has_ft = c.execute(text("SELECT has_fulltext FROM literature_document WHERE id = :d"),
+                has_ft = c.execute(text("SELECT has_fulltext_chunk FROM literature_document WHERE id = :d"),
                                    {"d": doc_id}).scalar()
             if is_new or not has_ft:
                 chunks = _chunk_text_ft(rec["fulltext"])
                 if chunks:
+                    # A reviewer's own file is never refused as a landing page: the check
+                    # that guards the downloads is only logged here (api/fulltext_check.py).
+                    from .fulltext_check import fulltext_verdict
+                    _ok, _why, _signals = fulltext_verdict(rec["fulltext"], rec.get("title"),
+                                                           rec.get("abstract"), "upload")
+                    if not _ok:
+                        logger.info(f"add_records {scenario_id}: the full text of {doc_id} reads as "
+                                    f"{_why} ({_signals}); kept, a reviewer added it")
                     _insert_fulltext_chunks_ft(doc_id, chunks, "upload")
                     fulltext_stored = True
         except Exception as e:                               # noqa: BLE001 - the record is in

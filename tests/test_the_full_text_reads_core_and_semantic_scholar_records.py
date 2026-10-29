@@ -125,4 +125,7 @@ def test_a_semantic_scholar_record_is_looked_up_by_its_own_paper_id(calls, monke
 
 
 def test_the_rows_to_download_carry_the_record_link():
-    assert "ld.url" in inspect.getsource(P.rows_without_fulltext)
+    # The columns are written once for every selection of the batch (with the title and the
+    # abstract a downloaded page is checked against, Cost PR C).
+    assert "FULLTEXT_ROW_COLUMNS" in inspect.getsource(P.rows_without_fulltext)
+    assert "ld.url" in P.FULLTEXT_ROW_COLUMNS
