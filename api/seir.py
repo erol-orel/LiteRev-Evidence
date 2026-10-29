@@ -378,9 +378,10 @@ def _seir_projection_payload(
 # La projection est une simulation numérique (pas de LLM) mais ses 300 tirages prenaient
 # quelques secondes à chaque ouverture de l'onglet Modèle. Le pipeline la calcule après
 # les variables et la range dans scenario_settings ; l'onglet la lit telle quelle. Elle
-# est périmée dès que le spec (variables_json) est plus récent qu'elle. La série observée
-# (`observed`) n'est pas mise en cache : elle est relue à chaque fois (un jeu de données
-# peut avoir été attaché entre-temps).
+# est périmée dès que le spec (variables_json) est plus récent qu'elle, ou qu'elle ne porte
+# pas `is_demo` (écrite avant que la réponse le dise). La série observée (`observed`)
+# n'est pas mise en cache : elle est relue à chaque fois (un jeu de données peut avoir été
+# attaché entre-temps).
 
 def _json_default(o):
     return o.item() if hasattr(o, "item") else str(o)
@@ -396,7 +397,14 @@ def _seir_cache_read(scenario_id: str) -> dict | None:
         return None
     if row["vat"] is not None and row["at"] is not None and row["at"] < row["vat"]:
         return None                                  # spec régénéré depuis : à recalculer
-    return dict(row["j"])
+    cached = dict(row["j"])
+    # Un payload écrit avant `is_demo` ne dit pas qu'il vient de la démonstration, et ses
+    # sources s'y lisent « literature » : il est périmé, recalculé une fois (une simulation,
+    # sans LLM). La démonstration n'a ni corpus ni `variables_generated_at`, donc rien
+    # d'autre ne l'invaliderait : elle le servait indéfiniment (audit A6-13).
+    if "is_demo" not in cached:
+        return None
+    return cached
 
 
 def _seir_cache_write(scenario_id: str, payload: dict) -> None:
