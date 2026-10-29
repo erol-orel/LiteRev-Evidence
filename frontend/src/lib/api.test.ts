@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  appendCorpusPage,
   askScenarioRagStreamFiltered,
   clearApiKey,
   exportArticleIds,
@@ -15,6 +16,8 @@ import {
   fetchScenarioDetail,
   fetchSearchLimits,
   fetchThresholdCurve,
+  fetchUserScenarios,
+  getYearBounds,
   applyScenarioSubset,
   previewScenarioSubset,
   getApiKey,
@@ -27,6 +30,7 @@ import {
   setApiKey,
   startUserScenarioPipeline,
   extractEpidemicParameters,
+  type ScenarioCorpus,
 } from "./api";
 import { en } from "../i18n/locales/en";
 
@@ -487,5 +491,59 @@ describe("the epidemiological extraction runs on the server and is followed", ()
       reply(200, { status: "error", error: "the model refused" }),
     );
     await expect(extractEpidemicParameters("usr-abc", { intervalMs: 1 })).rejects.toThrow("the model refused");
+  });
+});
+
+
+// ── The three calls behind every page open (WP-14) ───────────────────────────
+describe("the calls of a page open", () => {
+  it("reads the year slider's bounds from /corpus/year-bounds, not the seven lists of /filters-options", async () => {
+    const fetchMock = stubFetch(reply(200, { year_min: 1845, year_max: 2026 }), reply(200, { year_min: null, year_max: null }));
+    expect(await getYearBounds()).toEqual({
+      year: [{ value: 1845, label: "1845" }, { value: 2026, label: "2026" }],
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/corpus/year-bounds");
+    expect(await getYearBounds()).toEqual({ year: [] });           // an empty library
+  });
+
+  it("maps a light row of the scenario list into a card", async () => {
+    const row = {
+      id: "usr-abc", name: "Dengue vaccines", query: "dengue",
+      sub_queries: [{ kind: "boolean", text: "dengue", op: null }, { kind: "natural", text: "vaccine efficacy", op: null }],
+      combinator: "intersection", mode: "boolean", kind: "review", filters: {}, pinned: true,
+      article_count: 12, included_count: 2, excluded_count: 1, model: { has_model: false },
+      result_count: 30, folder_id: null, created_at: null, created_ip: null, is_user_scenario: true,
+      populate_status: "done", pipeline_status: "done", pipeline_interrupted: false,
+      pipeline_budget_paused_at: null, pipeline_budget_resume: null,
+    };
+    const fetchMock = stubFetch(reply(200, [row]));
+    const [card] = await fetchUserScenarios();
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios");
+    expect(card.title).toBe("Dengue vaccines");
+    expect(card.cluster).toBe("user");
+    expect(card.description).toBe("(dengue) AND (vaccine efficacy)");
+    expect(card.articleCount).toBe(12);
+    expect(card.recommendedActions).toEqual([]);                 // read from their own route
+    expect(card.kind).toBe("review");
+    expect(card.is_user_scenario).toBe(true);
+  });
+
+  it("keeps the first page's counters and distributions when a later page is appended", () => {
+    const first = {
+      scenario_id: "usr-abc", total: 500, counts: { total: 500 }, filtered_total: null,
+      offset: 0, limit: 100, articles: [{ id: 1 }], rerank_running: true,
+      year_distribution: [{ year: 2024, count: 500 }], source_distribution: [{ source: "pubmed", count: 500 }],
+    } as unknown as ScenarioCorpus;
+    const later = {
+      scenario_id: "usr-abc", offset: 100, limit: 100, articles: [{ id: 2 }], rerank_running: false,
+      page_only: true,
+    } as unknown as ScenarioCorpus;
+    const both = appendCorpusPage(first, later);
+    expect(both.articles.map((a) => a.id)).toEqual([1, 2]);
+    expect(both.total).toBe(500);
+    expect(both.counts).toEqual({ total: 500 });
+    expect(both.year_distribution).toEqual([{ year: 2024, count: 500 }]);
+    expect(both.rerank_running).toBe(false);                      // what the later page says replaces
+    expect(both.offset).toBe(100);
   });
 });
