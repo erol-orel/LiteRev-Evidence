@@ -42,7 +42,9 @@ SID = "usr-wp08-one-pass"
 IDS = (9901, 9902, 9903)
 QUERY = "rsv AND wastewater"
 HDR = {"X-API-Key": "test-write-key"}
-DIM = 8
+#: The deployment's dimension (schema.sql, `vector(1536)`): on a database with pgvector the
+#: fallback writes these vectors back into a vector column, which takes no other length.
+DIM = 1536
 
 
 # ── Fakes for the embedding model ─────────────────────────────────────────────
@@ -191,14 +193,53 @@ def test_a_fallback_pass_leaves_embedded_chunks_and_the_next_pass_embeds_nothing
     scores_before = _scores(seeded)
     assert all(v == pytest.approx(0.6, abs=1e-6) for v in scores_before.values())
 
-    # A second FULL pass on the unchanged question: nothing embedded, nothing changed.
+    # A second FULL pass on the unchanged question: nothing embedded, nothing rewritten.
     calls.clear()
     rep2: dict = {}
     R._run_semantic_rerank_inline(SID, QUERY, report=rep2)
     assert calls == [], "the question or an article was embedded again"
     assert rep2["query_vector_reused"] is True
-    assert rep2["changed"] == 0 and rep2["fallback"] == 0
-    assert _scores(seeded) == scores_before
+    assert rep2["fallback"] == 0                       # every chunk carries its vector now
+    assert _scores(seeded) == pytest.approx(scores_before, abs=1e-6)
+    # The path this pass took, said rather than assumed. Without pgvector the fast path
+    # cannot run: it recomputes nothing, so `changed == 0` would hold whatever the scoring
+    # computes. The Done-when on `changed` is proven over pgvector, by the next test.
+    if R._chunk_embedding_is_vector():
+        assert rep2["fast"] == 3 and rep2["partial"] is False
+    else:
+        assert rep2["partial_reason"] == "fast_path" and rep2["fast"] == 0
+
+
+def _moved_at(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT corpus_moved_at FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
+def test_two_full_passes_on_an_unchanged_question_move_nothing_over_pgvector(seeded, monkeypatch):
+    """The Done-when, where it can be proven: the second full pass recomputes in pgvector
+    the three scores the first one wrote through the fallback (numpy, float64), none counts
+    as `changed`, and the corpus does not move. Skipped where `document_chunk.embedding` is
+    not a pgvector column, so a run that did not prove it says so."""
+    if not R._chunk_embedding_is_vector():
+        pytest.skip("no pgvector column here: the fast path cannot run, the Done-when on "
+                    "`changed` is unproven on this database")
+    calls: list = []
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", lambda *a, **k: _EmbeddingClient(calls))
+    R._backfill_title_abstract_chunks(SID)
+    rep1: dict = {}
+    R._run_semantic_rerank_inline(SID, QUERY, report=rep1)
+    assert rep1["fallback"] == 3 and rep1["embedded_back"] == 3
+    moved = _moved_at(seeded)
+
+    calls.clear()
+    rep2: dict = {}
+    R._run_semantic_rerank_inline(SID, QUERY, report=rep2)
+    assert calls == [], "the question or an article was embedded again"
+    assert rep2["partial"] is False and rep2["fast"] == 3 and rep2["fallback"] == 0
+    assert rep2["changed"] == 0 and rep2["newly_scored"] == 0 and rep2["crossed_threshold"] == 0
+    assert _moved_at(seeded) == moved, "a pass that changed nothing moved the corpus"
 
 
 def test_the_question_vector_is_kept_under_the_sha_of_what_was_embedded(seeded, monkeypatch):
@@ -215,10 +256,19 @@ def test_the_question_vector_is_kept_under_the_sha_of_what_was_embedded(seeded, 
     assert sha == want and json.loads(raw) == _vec(1.0)
     # The sha binds the model too: another model is another vector.
     assert R.query_vector_sha(embedded_text, "another-model") != want
-    # A rescore asked for by hand forgets the passes, the vector with them: embedded once more.
+    # A rescore asked for by hand ("Recalculer scores") forgets the passes, NOT the vector:
+    # its sha already binds the text and the model, and a redrawn vector marked every score
+    # "changed" and moved the corpus (A3-11).
+    R.note_full_score_pass(SID, QUERY, "semantic")
     R.forget_score_passes(SID)
+    assert R.needs_full_score_pass(SID, QUERY, "semantic") is True
     calls.clear()
-    R._run_semantic_rerank_inline(SID, QUERY, report={})
+    rep: dict = {}
+    R._run_semantic_rerank_inline(SID, QUERY, report=rep)
+    assert [c[0] for c in calls].count("query") == 0 and rep["query_vector_reused"] is True
+    # Another question is another sha: embedded once.
+    calls.clear()
+    R._run_semantic_rerank_inline(SID, QUERY + " AND sewage", report={})
     assert [c[0] for c in calls].count("query") == 1
 
 
@@ -322,25 +372,120 @@ def test_a_search_leaves_clustering_and_the_graph_to_the_pipeline_that_follows(m
     monkeypatch.setattr(S, "_launch_full_pipeline",
                         lambda sid, lang=None, **k: counts.__setitem__("pipeline", counts["pipeline"] + 1) or "started")
     P._user_scenario_populate_jobs.pop("usr-wp08-plan", None)
+    P._user_scenario_pipeline_jobs.pop("usr-wp08-plan", None)
 
     P._post_search_background("usr-wp08-plan", "q", "en", follow_with_pipeline=True)
     assert counts == {"clustering": 0, "kg": 0, "pipeline": 1, "ce": 1}
     P._post_search_background("usr-wp08-plan", "q", "en", follow_with_pipeline=False)
     assert counts == {"clustering": 1, "kg": 1, "pipeline": 1, "ce": 2}
-    assert P.post_search_plan(True) == {"cross_encoder": True, "clustering": False,
-                                        "knowledge_graph": False, "pipeline": True}
+    assert P.post_search_plan(frozenset(P.POST_SEARCH_MAPS)) == {
+        "cross_encoder": True, "clustering": False, "knowledge_graph": False}
+    assert P.post_search_plan() == {"cross_encoder": True, "clustering": True, "knowledge_graph": True}
     # The search thread calls the shared function, and nothing else computes the maps.
     src = inspect.getsource(P._run_user_scenario_populate)
     assert "_post_search_background" in src
     assert "_run_clustering_background(" not in src and "_precompute_user_kg(" not in src
 
 
+def test_the_search_computes_the_maps_a_pipeline_will_not(monkeypatch):
+    """The plan is decided AFTER the launch, from what it did. It was decided before: a
+    search during a pipeline already past its clustering got `already_running`, and the
+    themes stayed those of the previous corpus (review of WP-08)."""
+    sid = "usr-wp08-plan-late"
+    counts = {"clustering": 0, "kg": 0, "pipeline": 0}
+    answer = {"launch": "already_running"}
+
+    def _launch(s, lang=None, **k):
+        counts["pipeline"] += 1
+        if answer["launch"] == "raise":
+            raise RuntimeError("the database went away")
+        return answer["launch"]
+    monkeypatch.setattr(R, "_run_cross_encoder_rerank",
+                        lambda s, q, only_missing=False, progress=None: {"scored": 0, "candidates": 0,
+                                                                          "batches_failed": 0})
+    monkeypatch.setattr(R, "needs_full_score_pass", lambda s, q, kind: False)
+    monkeypatch.setattr(P, "_run_clustering_background",
+                        lambda s, force, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda s: counts.__setitem__("kg", counts["kg"] + 1))
+    monkeypatch.setattr(S, "_launch_full_pipeline", _launch)
+
+    def _running(**steps):
+        P._user_scenario_pipeline_jobs[sid] = {
+            "overall_status": "running", "started_at": time.time(), "heartbeat": time.time(),
+            "steps": {k: {"status": v} for k, v in steps.items()}}
+    try:
+        # A pipeline already past its maps: it will not compute them again, the search does.
+        _running(clustering="done", knowledge_graph="done", evidence="running")
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        assert counts == {"clustering": 1, "kg": 1, "pipeline": 1}
+        # Past its clustering only: the graph is still to come there, the clustering is not.
+        _running(clustering="done", knowledge_graph="pending")
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        assert counts == {"clustering": 2, "kg": 1, "pipeline": 2}
+        # A pipeline that has not reached them (the one hosting the search, one just started
+        # by a pin): they are left to it, launch or no launch.
+        _running(ingest="running", clustering="pending", knowledge_graph="pending")
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=False)
+        assert counts == {"clustering": 2, "kg": 1, "pipeline": 3}
+        # An entry without a sign of life for the stale window is no pipeline at all.
+        P._user_scenario_pipeline_jobs[sid]["heartbeat"] = time.time() - S.PIPELINE_STALE_S - 5
+        P._user_scenario_pipeline_jobs[sid]["started_at"] = time.time() - S.PIPELINE_STALE_S - 5
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=False)
+        assert counts == {"clustering": 3, "kg": 2, "pipeline": 3}
+        # A launch that raises leaves nothing behind it: the search computes them.
+        P._user_scenario_pipeline_jobs.pop(sid, None)
+        answer["launch"] = "raise"
+        P._post_search_background(sid, "q", "en", follow_with_pipeline=True)
+        assert counts == {"clustering": 4, "kg": 3, "pipeline": 4}
+    finally:
+        P._user_scenario_pipeline_jobs.pop(sid, None)
+        P._user_scenario_populate_jobs.pop(sid, None)
+
+
 # ── A1-06: the generators and the annotation wait for the threshold like the PICO ──
 def test_the_generators_and_the_annotation_wait_for_the_threshold():
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     assert "_precompute_concept_graph(scenario_id, extract=not _enrich_waits)" in src
-    for step in ("evidence", "variables", "actions"):
+    for step in ("variables", "actions"):
         assert f'update_step("{step}", "skipped", reason=_WAIT_REASON)' in src, step
+    # The report waits inside its step, the corpus portrait beside it does not (next test).
+    assert '_evidence_step(scenario_id, lang or "fr", _enrich_waits, _WAIT_REASON, update_step)' in src
+    assert 'update_step("evidence", "skipped", reason=wait_reason, portrait=_portrait)' \
+        in inspect.getsource(P._evidence_step)
+
+
+def test_the_corpus_portrait_is_built_while_the_report_waits_for_the_threshold(monkeypatch):
+    """The portrait is SQL: it costs nothing, and it is what the Evidence tab waits ten to
+    fourteen seconds for. The wait skipped the whole step, portrait included; only the
+    report, a model call on the relevant subset, waits for the threshold (review of WP-08)."""
+    stored, asked, steps = [], [], []
+    monkeypatch.setattr(EV, "_build_evidence_brief", lambda sid: {"n_articles": 3})
+    monkeypatch.setattr(EV, "store_evidence_brief", lambda sid, brief: stored.append(brief) or True)
+    monkeypatch.setattr(EV, "_generate_evidence_brief_llm",
+                        lambda sid, lang=None, **k: asked.append(lang) or {"_meta": {}})
+
+    def _update(step, status, **kw):
+        steps.append((step, status, kw))
+
+    P._evidence_step("usr-wp08-portrait", "en", True, "waiting", _update)
+    assert stored == [{"n_articles": 3}], "the free portrait waited with the paid report"
+    assert asked == [], "the report was paid on a subset nobody chose"
+    assert steps[-1] == ("evidence", "skipped", {"reason": "waiting", "portrait": True})
+
+    # The threshold chosen: both, the step done.
+    stored.clear()
+    P._evidence_step("usr-wp08-portrait", "en", False, "waiting", _update)
+    assert stored == [{"n_articles": 3}] and asked == ["en"]
+    assert steps[-1][:2] == ("evidence", "done")
+    # A report that comes back in error is a step in error: it read "done".
+    monkeypatch.setattr(EV, "_generate_evidence_brief_llm", lambda sid, lang=None, **k: {"error": "quota"})
+    P._evidence_step("usr-wp08-portrait", "en", False, "waiting", _update)
+    assert steps[-1] == ("evidence", "error", {"error": "quota"})
+    # A portrait that fails costs neither the step nor the report.
+    monkeypatch.setattr(EV, "_build_evidence_brief", lambda sid: (_ for _ in ()).throw(RuntimeError("slow")))
+    P._evidence_step("usr-wp08-portrait", "en", True, "waiting", _update)
+    assert steps[-1] == ("evidence", "skipped", {"reason": "waiting", "portrait": False})
 
 
 def test_the_actions_are_served_from_cache_while_their_context_is_unchanged(seeded, monkeypatch):
@@ -380,6 +525,47 @@ def test_the_actions_are_served_from_cache_while_their_context_is_unchanged(seed
     from fastapi.testclient import TestClient
     body = TestClient(main.app).get(f"/scenarios/{SID}/recommended-actions?lang=en").json()
     assert body["status"] == "ready" and len(body["actions"]) == 4
+
+
+def _output_states(lang: str = "en") -> dict:
+    from api.outputs import scenario_outputs
+    return {r["key"]: r["state"] for r in scenario_outputs(SID, lang=lang)["outputs"]}
+
+
+def test_actions_served_from_cache_are_dated_and_the_rebuild_clears_their_staleness(seeded, monkeypatch):
+    """A scoring pass that notes papers below the threshold dates the corpus without
+    changing the actions' context. Served from the cache without a date, the actions read
+    "older than the corpus" for good, on the card and in the readiness panel, and the
+    panel's rebuild, served by the same cache, changed nothing (review of WP-08). The hit
+    now dates them, as the report's does."""
+    import api.digest as DG
+    from fastapi.testclient import TestClient
+    from api.outputs import _rebuild_steps
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET similarity_score = 0.9 WHERE scenario_id = %s", (SID,))
+    calls: list = []
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        lambda *a, **k: _ChatClient({"recommended_actions": ["Test wastewater weekly",
+                                                                             "Report RSV peaks"]}, calls))
+    monkeypatch.setattr(DG, "corpus_digest", lambda sid, thr=None: {"n_articles": 3})
+    monkeypatch.setattr(DG, "digest_to_prompt", lambda d: "")
+    monkeypatch.setattr(DG, "digest_coverage_note", lambda d, n: "")
+    A._generate_recommended_actions(SID, lang="en")
+    assert len(calls) == 1
+
+    # The corpus moved an hour ago, the actions were written yesterday: stale, everywhere.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET actions_generated_at = NOW() - interval '1 day',"
+                    " corpus_moved_at = NOW() - interval '1 hour' WHERE scenario_id = %s", (SID,))
+    client = TestClient(main.app)
+    assert client.get(f"/scenarios/{SID}/recommended-actions?lang=en").json()["stale"] is True
+    assert _output_states()["actions"] == "stale"
+
+    # The panel's rebuild runs the same generator: the cache answers, and dates them.
+    _rebuild_steps(SID, "en")["actions"]()
+    assert len(calls) == 1, "an unchanged context was sent to the model again"
+    assert client.get(f"/scenarios/{SID}/recommended-actions?lang=en").json()["stale"] is False
+    assert _output_states()["actions"] == "ready"
 
 
 # ── A6-06, A6-09: a reused spec costs nothing and keeps what it had ──────────
@@ -432,7 +618,12 @@ def test_a_reused_spec_is_recognised_before_any_paid_fetch_and_keeps_its_validat
                     " seir_projection_json IS NOT NULL FROM scenario_settings WHERE scenario_id = %s", (SID,))
         validated, has_i18n, generated_at, has_projection = cur.fetchone()
     assert validated is True and has_i18n and has_projection, "reusing the spec demoted it or wiped its caches"
-    assert generated_at.strftime("%Y-%m-%d") == "2026-10-01"
+    # The row is DATED by the reuse (the panel reads that date), never rewritten: the
+    # spec's own writing date stays in its `_meta`.
+    assert generated_at.strftime("%Y-%m-%d") != "2026-10-01"
+    with seeded.cursor() as cur:
+        cur.execute("SELECT variables_json FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        assert cur.fetchone()[0]["_meta"]["generated_at"] == "2026-10-01T00:00:00+00:00"
 
     # A changed evidence (one article left the relevant subset) regenerates: the fetch is paid.
     with seeded.cursor() as cur:
@@ -453,6 +644,53 @@ def test_a_reused_spec_is_recognised_before_any_paid_fetch_and_keeps_its_validat
 def test_the_pipeline_keeps_the_projection_of_a_reused_spec():
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     assert "_default_seir_projection(scenario_id, refresh=not _spec_reused)" in src
+
+
+def test_a_reused_spec_is_dated_so_the_panel_and_its_rebuild_converge(seeded, monkeypatch):
+    """Reused without a date, the active spec read "older than the corpus" after any pass
+    that dated the corpus without changing the relevant subset, and the panel's rebuild,
+    which falls back on the same reuse, left it so (review of WP-08). The reuse dates it,
+    and dates with it the projection that was current for it: the projection reads stale
+    when it is older than the spec, and recomputing it would give the same curves."""
+    import api.digest as DG
+    from api.outputs import _rebuild_steps
+    from api.seir import _seir_cache_read
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET similarity_score = 0.9 WHERE scenario_id = %s", (SID,))
+    thr = V._get_scenario_threshold(SID)
+    ids = [a["id"] for a in V._get_above_threshold_articles(SID, thr, full_rows=0)]
+    _store_spec(seeded, R._evidence_fingerprint(ids, thr, "fr", V.VARIABLES_CONTEXT_VERSION)[:16])
+    with seeded.cursor() as cur:
+        # The projection was computed after the spec; the corpus moved since, both read stale.
+        cur.execute("UPDATE scenario_settings SET seir_projection_generated_at = '2026-10-02 00:00:00',"
+                    " corpus_moved_at = '2026-10-15 00:00:00' WHERE scenario_id = %s", (SID,))
+    states = _output_states("fr")
+    assert states["variables"] == "stale" and states["seir"] == "stale"
+    monkeypatch.setattr(DG, "corpus_digest", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the digest was paid")))
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("the model was called")))
+
+    _rebuild_steps(SID, "fr")["variables"]()
+    states = _output_states("fr")
+    assert states["variables"] == "ready", "the rebuild left the reused spec stale"
+    assert states["seir"] == "ready"
+    assert _seir_cache_read(SID) is not None, "the projection of the reused spec reads stale"
+    with seeded.cursor() as cur:
+        cur.execute("SELECT variables_validated, variables_i18n IS NOT NULL FROM scenario_settings"
+                    " WHERE scenario_id = %s", (SID,))
+        assert cur.fetchone() == (True, True)
+
+    # A projection already older than its spec stays older: it is not revived.
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET variables_generated_at = '2026-10-01 00:00:00',"
+                    " seir_projection_generated_at = '2026-09-30 00:00:00' WHERE scenario_id = %s", (SID,))
+    assert V._confirm_spec_is_current(SID) is True
+    with seeded.cursor() as cur:
+        cur.execute("SELECT seir_projection_generated_at, variables_generated_at FROM scenario_settings"
+                    " WHERE scenario_id = %s", (SID,))
+        seir_at, spec_at = cur.fetchone()
+    assert seir_at.strftime("%Y-%m-%d") == "2026-09-30" and spec_at > seir_at
+    assert _seir_cache_read(SID) is None
 
 
 # ── A6-10: the per-article cache is keyed by the disease ──────────────────────
@@ -560,6 +798,49 @@ def test_a_finished_pipeline_writes_what_it_read(seeded, monkeypatch):
     assert status == "done" and sha == S.pipeline_run_sha(SID, QUERY, "fr") and dated
     assert S._pipeline_is_current(SID, QUERY, "fr") is True
     assert 'done_sha=_done_sha' in inspect.getsource(P._run_user_scenario_full_pipeline)
+
+
+def test_only_a_run_that_produced_its_outputs_tells_the_pin_it_is_current(seeded, monkeypatch):
+    """The sha was written for every run that ended `done`: a pin then answered
+    `up_to_date` for a run whose brief, variables and actions had failed during a quota
+    pause, for one that waited for a threshold applied while it ran, and for a review
+    turned into a model whose variables were never generated (review of WP-08)."""
+    src = inspect.getsource(P._run_user_scenario_full_pipeline)       # read before it is patched
+    ok = {"ingest": {"status": "done"}, "evidence": {"status": "done"},
+          "actions": {"status": "skipped", "reason": "no key"}}
+    assert P.pipeline_produced_its_outputs(ok, False, False) is True
+    assert P.pipeline_produced_its_outputs({**ok, "variables": {"status": "error"}}, False, True) is False
+    # Waited for a threshold that is chosen now: the generators never ran on it.
+    assert P.pipeline_produced_its_outputs(ok, True, True) is False
+    # Waited, and nobody has chosen since: the same run again would skip the same steps.
+    assert P.pipeline_produced_its_outputs(ok, True, False) is True
+    assert P.pipeline_produced_its_outputs(None, False, False) is True
+
+    launched: list = []
+    patch_app(monkeypatch, "_run_user_scenario_full_pipeline", lambda *a, **k: launched.append(a))
+    S._user_scenario_pipeline_jobs.pop(SID, None)
+    sha = S.pipeline_run_sha(SID, QUERY, "fr")
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=sha)
+    assert S._pipeline_is_current(SID, QUERY, "fr") is True
+    # A run that ends without its outputs clears the sha of the run before it: the pin relaunches.
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=None)
+    assert S._pipeline_is_current(SID, QUERY, "fr") is False
+    assert S._launch_full_pipeline(SID, lang="fr", only_if_changed=True) == "started"
+    S._user_scenario_pipeline_jobs.pop(SID, None)
+
+    # The kind decides the steps (a review skips the variables): it is in the sha.
+    P._persist_pipeline_end(SID, "done", step="done", progress=100, article_count=3, done_sha=sha)
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET kind = 'review' WHERE id = %s", (SID,))
+    assert S.pipeline_run_sha(SID, QUERY, "fr") != sha
+    assert S._pipeline_is_current(SID, QUERY, "fr") is False
+
+    # The end of the run asks before writing, and a generator that comes back empty or in
+    # error is a step in error, not "done".
+    assert 'pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),' in src
+    assert 'scenario_threshold_info(scenario_id)["chosen"]' in src
+    assert 'update_step("variables", "error", error=str(_vars["error"])[:500])' in src
+    assert 'update_step("actions", "error",' in src
 
 
 # ── A5-05, A6-01: the generation jobs beat, and are not started twice ─────────

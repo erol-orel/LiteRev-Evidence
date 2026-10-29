@@ -454,12 +454,18 @@ def note_full_score_pass(scenario_id: str, query: str, kind: str) -> None:
 
 def forget_score_passes(scenario_id: str) -> None:
     """Oublier les balayages d'un scénario : le prochain repartira de zéro. Appelé quand
-    un relecteur demande un rescore complet."""
+    un relecteur demande un rescore complet.
+
+    Le vecteur de la question (`QUERY_VECTOR_KIND`) est GARDÉ : son empreinte lie déjà le
+    texte plongé et le modèle, donc une autre question ou un autre modèle le replongent
+    d'eux-mêmes. Oublié avec les balayages, il était replongé à chaque « Recalculer
+    scores », un vecteur à peine différent marquait chaque score « changé », le corpus
+    bougeait et un article au bord du seuil pouvait changer de côté (audit A3-11)."""
     _ensure_score_pass_table()
     try:
         with engine.begin() as _c:
-            _c.execute(text("DELETE FROM scenario_score_pass WHERE scenario_id = :sid"),
-                       {"sid": scenario_id})
+            _c.execute(text("DELETE FROM scenario_score_pass WHERE scenario_id = :sid AND kind <> :qv"),
+                       {"sid": scenario_id, "qv": QUERY_VECTOR_KIND})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"forget_score_passes {scenario_id}: {_e}")
 
@@ -1598,6 +1604,7 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                 # Un rescore demandé à la main refait TOUT, et le dit : les balayages
                 # enregistrés sont oubliés, puis réenregistrés à la fin, pour que les
                 # passages automatiques qui suivront ne recalculent plus que les manques.
+                # Le vecteur de la question est gardé (cf. `forget_score_passes`).
                 forget_score_passes(scenario_id)
                 n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, progress=_beat)
                 note_full_score_pass(scenario_id, query, "semantic")

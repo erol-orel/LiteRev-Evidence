@@ -42,6 +42,27 @@ def _actions_fingerprints(stored) -> dict[str, str]:
     return {}
 
 
+def _confirm_actions_are_current(scenario_id: str) -> bool:
+    """Date les actions d'aujourd'hui sans les réécrire : leur contexte n'a pas bougé.
+
+    La même règle que le rapport (`evidence._confirm_brief_is_current`). Une passe de
+    scoring qui note des articles sous le seuil date le corpus (`corpus_moved_at`) sans
+    rien changer au contexte des actions : servies du cache sans être datées, elles se
+    lisaient « plus vieilles que le corpus » pour toujours, sur la carte comme dans le
+    panneau de complétude, et le rebuild du panneau, servi par ce même cache, ne changeait
+    rien. Ne lève pas : une date qui ne s'écrit pas ne doit pas faire échouer la réponse."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE scenario_settings SET actions_generated_at = NOW(), updated_at = NOW()
+                WHERE scenario_id = :sid
+            """), {"sid": scenario_id})
+        return True
+    except Exception as _e:                                  # noqa: BLE001
+        logger.warning(f"Actions {scenario_id}: date non confirmée ({_e})")
+        return False
+
+
 def _action_context_line(a: dict) -> str:
     """Un article reproduit, en une ligne : titre, année, devis, outcome, résultat
     principal. Rien n'y est coupé ; les retours à la ligne sont repliés. PUR."""
@@ -71,7 +92,8 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
     recommandées » des cartes GESICA. Cache dans scenario_settings.
 
     Les actions en cache sont rendues SANS appel quand l'empreinte de leur contexte
-    (articles, seuil, langue) n'a pas changé (audit A1-06) ; `force` régénère quand même.
+    (articles, seuil, langue) n'a pas changé (audit A1-06), et DATÉES de ce constat
+    (`_confirm_actions_are_current`) ; `force` régénère quand même.
     """
     import json as _json
     from llm_usage import MeteredOpenAI as _OAI
@@ -98,6 +120,7 @@ def _generate_recommended_actions(scenario_id: str, lang: str | None = None,
         if _cached.get(_lang_norm) and _actions_fingerprints(_prev["j"] if _prev else None).get(_lang_norm) == _fp:
             logger.info(f"Actions {scenario_id} ({_lang_norm}): contexte inchangé (empreinte {_fp}), "
                         f"servies depuis le cache sans appel.")
+            _confirm_actions_are_current(scenario_id)
             return _cached[_lang_norm]
 
     scenario_name = _get_scenario_name(scenario_id)

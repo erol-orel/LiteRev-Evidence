@@ -164,9 +164,9 @@ def _ensure_user_scenarios_table() -> None:
             # `pipeline_done_at` (la fin du dernier pipeline complet allé au bout) est créée À
             # PART, avec son rattrapage : cf. _ensure_pipeline_done_at, juste après. L'ajouter
             # ici la créerait avant lui, qui la trouverait présente et ne rattraperait rien.
-            # Ce que ce passage a lu (question, seuil, langue : `pipeline_run_sha`), écrit avec
-            # `pipeline_done_at` : un épinglage qui ne change rien n'en relance pas un identique
-            # (audit A4-22).
+            # Ce que le dernier pipeline FINI, et qui a produit ses sorties, a lu (question,
+            # seuil, langue, nature : `pipeline_run_sha`), écrit avec `pipeline_done_at` : un
+            # épinglage qui ne change rien n'en relance pas un identique (audit A4-22).
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_done_sha VARCHAR(40)",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER DEFAULT 0",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_strategy JSONB",
@@ -1778,11 +1778,14 @@ def get_user_scenario_populate_status(scenario_id: str) -> dict[str, Any]:
 
 def pipeline_run_sha(scenario_id: str, query: str | None, lang: str | None) -> str:
     """L'empreinte de ce qu'un passage complet du pipeline lit : la question réellement
-    notée (`scoring_query_text`), le seuil et la langue de production. Deux passages de
-    même empreinte, sur un corpus qui n'a pas bougé, écrivent la même chose."""
+    notée (`scoring_query_text`), le seuil, la langue de production et la nature du
+    scénario. Deux passages de même empreinte, sur un corpus qui n'a pas bougé, écrivent
+    la même chose. La nature y est parce qu'elle décide des étapes : une revue saute les
+    variables, et passer d'une revue à un modèle puis épingler répondait « à jour » sur un
+    passage qui ne les avait jamais générées."""
     import hashlib
     from .relevance import scoring_query_text          # lazy: relevance is loaded after this module
-    from .scenario_store import scenario_threshold_info
+    from .scenario_store import scenario_kind, scenario_threshold_info
     try:
         thr = scenario_threshold_info(scenario_id).get("threshold")
     except Exception:                                        # noqa: BLE001 - l'empreinte reste calculable
@@ -1791,15 +1794,21 @@ def pipeline_run_sha(scenario_id: str, query: str | None, lang: str | None) -> s
         q = scoring_query_text(scenario_id, query or "")
     except Exception:                                        # noqa: BLE001
         q = query or ""
-    key = f"{(q or '').strip()}|thr={thr}|lang={_norm_lang(lang) or 'fr'}"
+    try:
+        kind = scenario_kind(scenario_id)
+    except Exception:                                        # noqa: BLE001
+        kind = None
+    key = f"{(q or '').strip()}|thr={thr}|lang={_norm_lang(lang) or 'fr'}|kind={kind}"
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:40]
 
 
 def _pipeline_is_current(scenario_id: str, query: str | None, lang: str | None) -> bool:
-    """Le dernier pipeline FINI a lu la même question, le même seuil et la même langue, et
-    le sous-ensemble pertinent n'a pas bougé depuis : le relancer réécrirait la même chose
-    (audit A4-22). Faux au moindre doute : une base sans les colonnes, un passage jamais
-    fini, un corpus qui a bougé."""
+    """Le dernier pipeline FINI a lu la même question, le même seuil, la même langue et la
+    même nature, il a produit ses sorties, et le sous-ensemble pertinent n'a pas bougé
+    depuis : le relancer réécrirait la même chose (audit A4-22). Faux au moindre doute : une
+    base sans les colonnes, un passage jamais fini ou fini sans toutes ses sorties (son
+    empreinte n'est alors pas écrite, cf. `pipeline.pipeline_produced_its_outputs`), un
+    corpus qui a bougé."""
     try:
         from .scenario_store import corpus_moved_at, is_stale
         with engine.connect() as _c:
@@ -1832,8 +1841,9 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
     régénéré ou traduit à l'ouverture sous le toggle anglais.
 
     `only_if_changed` (l'épinglage) : rien n'est lancé, et 'up_to_date' est rendu, quand le
-    dernier pipeline fini a lu la même question, le même seuil et la même langue sur un
-    corpus qui n'a pas bougé (audit A4-22). Un POST /pipeline explicite relance toujours."""
+    dernier pipeline fini a lu la même question, le même seuil, la même langue et la même
+    nature, et produit ses sorties, sur un corpus qui n'a pas bougé (audit A4-22). Un POST
+    /pipeline explicite relance toujours."""
     from .pipeline import _run_user_scenario_full_pipeline  # lazy: pipeline is loaded after this module
     import threading
     try:

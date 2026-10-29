@@ -46,8 +46,11 @@ def test_the_endpoint_serves_the_cache_and_can_be_forced():
 
 
 def test_the_pipeline_fills_the_cache_so_the_tab_never_waits():
-    src = inspect.getsource(P._run_user_scenario_full_pipeline)
-    step = src[src.index('update_step("evidence", "running")'):src.index('update_step("evidence", "done")')]
+    # The evidence step lives in `_evidence_step`, which the pipeline calls; the portrait is
+    # stored there BEFORE the threshold gate, so a run waiting for it still fills the cache.
+    assert "_evidence_step(scenario_id" in inspect.getsource(P._run_user_scenario_full_pipeline)
+    src = inspect.getsource(P._evidence_step)
+    step = src[src.index('update_step("evidence", "running")'):src.index("if enrich_waits:")]
     assert "store_evidence_brief(scenario_id, _build_evidence_brief(scenario_id))" in step
 
 
