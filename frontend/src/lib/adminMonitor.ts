@@ -104,14 +104,19 @@ export interface PurposeRow {
 }
 
 export interface MonitorSpend {
+  /** Today's spend of the CHAT models: the figure the ceiling compares (the bar). */
   cost_today_usd: number;
+  /** Today's spend of the embeddings, metered and never capped; absent from an older server. */
+  embedding_cost_today_usd?: number;
   daily_cost_budget_usd: number;
   budget_source: "override" | "env" | "default";
   share_used: number | null;
   budget_resets_at: string;
   budget_timezone: string;
+  /** Every call's, the embeddings included. */
   cost_last_15m_usd: number;
   cost_last_hour_usd: number;
+  /** The chat models' last hour, per hour: the rate the projection follows. */
   hourly_rate_usd: number;
   ceiling_reached_at: string | null;
   calls_last_5m: number;
@@ -119,15 +124,35 @@ export interface MonitorSpend {
   error?: string;
 }
 
+export interface RolePause { role: string; reason: string; until: string | null }
+
 export interface MonitorPauses {
   /** The common pause, which every call reads. */
   openai_pause: { reason: string; until: string | null } | null;
-  /** The pause of one model's role (a 403 or a 404 on one model): bulk, write, chat, embedding. */
-  role_pauses?: Array<{ role: string; reason: string; until: string | null }>;
+  /** The pause of one model's role: a 403 or a 404 on one model (bulk, write, chat, embedding),
+   *  or a daily ceiling's refusal, which pauses the chat roles (bulk, write, chat) only. */
+  role_pauses?: RolePause[];
   ceiling_refusing: boolean;
   brake_on: boolean;
+  /** Whether a chat call would go through now; `refusal` says why not. */
   calls_allowed: boolean;
+  /** Whether an embedding would go through now: the daily ceilings never refuse one. */
+  embeddings_allowed?: boolean;
   refusal: string | null;
+}
+
+/** The role pauses with the same reason and deadline, together: a daily ceiling's refusal
+ *  pauses the three chat roles at once, and reads as one line naming the three. In the order
+ *  the server gave. */
+export function groupRolePauses(pauses: RolePause[] | null | undefined):
+  Array<{ roles: string[]; reason: string; until: string | null }> {
+  const groups: Array<{ roles: string[]; reason: string; until: string | null }> = [];
+  for (const p of pauses ?? []) {
+    const same = groups.find((g) => g.reason === p.reason && g.until === p.until);
+    if (same) same.roles.push(p.role);
+    else groups.push({ roles: [p.role], reason: p.reason, until: p.until });
+  }
+  return groups;
 }
 
 export interface MonitorProcess {

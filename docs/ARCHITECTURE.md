@@ -203,10 +203,16 @@ erDiagram
   (`pipeline_done_at`) and created less than `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago.
   Those of an existing scenario are marked interrupted, leave `/activity`, and are
   relaunched from the scenario's card.
-- **A day of OpenAI calls costs ten dollars at most.** Every metered call asks
-  `llm_usage.check_allowed` first; once the calls recorded since midnight in Geneva
-  cost `LLM_DAILY_COST_BUDGET_USD` (10) at the prices of `llm_usage.prices()`, every
-  call is refused until the next midnight there. The background worker pauses until
+- **A day of OpenAI chat calls costs ten dollars at most; the embeddings are never
+  capped.** Every metered call asks `llm_usage.check_allowed` first; once the chat calls
+  (the roles bulk, write and chat, `llm_usage.CHAT_ROLES`) recorded since midnight in Geneva
+  cost `LLM_DAILY_COST_BUDGET_USD` (10) at the prices of `llm_usage.prices()`, every chat
+  call is refused until the next midnight there. An embedding call is never refused by the
+  ceiling (nor by the token budget) and never counts toward it; it is metered apart
+  (`llm_usage.embedding_spend_today_usd`). The pause the refusal sets holds the chat roles
+  only (`core._pause_after_llm_error`), so the embed step, the scoring, the worker's
+  embedding phase and the full-text embedding go on; the emergency brake (`OPENAI_PAUSED`)
+  still stops every call. The background worker's PICO pauses until
   then and resumes by itself; a pipeline whose own paid steps were refused (its
   `llm_usage.CeilingScope`, or a step that reports the ceiling, or the extraction it
   left running, when it ends: `extraction.when_extraction_ends`) is marked

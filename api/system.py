@@ -190,6 +190,12 @@ def get_llm_usage(hours: int = Query(24, ge=1, le=24 * 90),
     `daily_cost_budget_usd` (0 = aucun plafond) et `budget_resets_at`, le prochain minuit à
     Genève, quand des appels refusés par le plafond reprennent.
 
+    Le plafond ne compte que les appels de CHAT (décision du 29 octobre 2026 : aucun plafond
+    pour les embeddings) : `cost_today_usd` est la dépense de chat qu'il compare, répétée en
+    `chat_cost_today_usd`, et `embedding_cost_today_usd` celle des embeddings, mesurée et
+    jamais plafonnée. `tokens_today` compte les tokens des appels de chat, ceux du budget de
+    tokens.
+
     Protégé par la clé d'écriture : c'est de la donnée d'exploitation, pas du contenu."""
     return _llm_usage.summary(hours=hours)
 
