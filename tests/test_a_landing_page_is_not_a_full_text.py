@@ -63,6 +63,9 @@ OTHER_ABSTRACT = ("Ticks were collected from cattle in five districts and screen
                   "Babesia and Theileria species; prevalence varied with altitude and season, and "
                   "acaricide use was irregular across the surveyed herds and their owners.")
 OTHER_PAPER = _article(OTHER_TITLE, OTHER_ABSTRACT, n=40)
+#: Another paper's first pages, with no reference list: it does not read as a whole paper.
+OTHER_PAGES = (f"{OTHER_TITLE}\nAbstract\n{OTHER_ABSTRACT}\nIntroduction\n{_prose(40)}\nMethods\n{_prose(40)}"
+               f"\nResults\n{_prose(40)}")
 LETTER = (f"{TITLE}\nTo the Editor: {ABSTRACT}\n" + _prose(65)
           + "\nReferences\n1. Author A. A study of birds. Emerg Infect Dis. 2018.\n"
             "2. Author B. Markets and birds. Lancet. 2019.\n3. Author C. Gloves. Vaccine. 2020.")
@@ -73,7 +76,7 @@ LETTER = (f"{TITLE}\nTo the Editor: {ABSTRACT}\n" + _prose(65)
 def test_pages_that_are_not_the_paper_are_refused_with_their_reason():
     assert F.fulltext_verdict(LANDING, TITLE, ABSTRACT, "unpaywall")[:2] == (False, "landing_page")
     assert F.fulltext_verdict(ABSTRACT_PAGE, TITLE, ABSTRACT, "openalex_oa")[:2] == (False, "abstract_only")
-    assert F.fulltext_verdict(OTHER_PAPER, TITLE, ABSTRACT, "semanticscholar")[:2] == (False, "not_the_paper")
+    assert F.fulltext_verdict(OTHER_PAGES, TITLE, ABSTRACT, "semanticscholar")[:2] == (False, "not_the_paper")
     assert F.fulltext_verdict("Page not found. " * 20, TITLE, ABSTRACT, "core")[:2] == (False, "too_short")
     short_no_sections = TITLE + " " + _prose(40)
     assert 2000 < len(short_no_sections) < F.SECTIONS_SHORT_CHARS
@@ -166,8 +169,89 @@ def test_real_papers_in_any_shape_are_kept():
 def test_the_cleanup_does_not_count_these_real_papers():
     """The dry run applies the same verdict: it no longer counts them as junk to relabel."""
     for body, title, abstract in ((CASE_REPORT, CASE_TITLE, CASE_ABSTRACT), (SPANISH, HANTA_TITLE, HANTA_ABSTRACT),
-                                  (GERMAN, FOX_TITLE, FOX_ABSTRACT)):
+                                  (GERMAN, FOX_TITLE, FOX_ABSTRACT)) + OTHER_VERSIONS:
         assert F.fulltext_verdict(body, title, abstract, "unknown")[0] is True
+
+
+# The same paper as the record, in another language or another version: neither its title nor
+# its abstract is in the text, and the first verdict refused it for good as another paper
+# (`not_the_paper`, a definitive outcome), so the extraction read the abstract alone (second
+# review of Cost PR C).
+PT_TITLE = "Soroprevalência de hantavírus em trabalhadores rurais do sul do Brasil"
+PT_ABSTRACT = ("Objetivo: Estimar a soroprevalência de anticorpos contra hantavírus em trabalhadores rurais. "
+               "Métodos: Estudo transversal com 412 trabalhadores de 23 municípios; soros testados por ELISA IgG "
+               "com antígeno recombinante. Resultados: A soroprevalência foi de 3,4% (IC95%: 1,9-5,6), associada "
+               "ao armazenamento de grãos e à limpeza de galpões. Conclusões: A infecção subclínica é frequente "
+               "entre trabalhadores expostos e medidas de proteção respiratória devem ser recomendadas durante a "
+               "limpeza de galpões.")
+EN_PDF = ("Hantavirus seroprevalence among rural workers in southern Brazil\nAbstract\nObjective: To estimate the "
+          "seroprevalence of hantavirus antibodies among rural workers. Methods: Cross-sectional study of 412 "
+          "workers in 23 municipalities; sera tested by IgG ELISA with recombinant antigen. Results: "
+          "Seroprevalence was 3.4% (95%CI: 1.9-5.6), associated with grain storage and shed cleaning. "
+          "Conclusions: Subclinical infection is frequent among exposed workers.\nIntroduction\n"
+          + "Hantaviruses are rodent-borne zoonoses. " * 80 + "\nMethods\n"
+          + "Workers were interviewed and sampled. " * 80 + "\nResults\n" + "Seroprevalence was 3.4%. " * 80
+          + "\nDiscussion\n" + "Our findings agree with earlier surveys. " * 80
+          + "\nReferences\n1. Author A. Title. 2020.\n")
+PUBMED_TITLE = "[Seroprevalence of avian influenza A(H5N1) antibodies among poultry workers in central Spain]"
+PUBMED_ABSTRACT = (
+    "Background: Highly pathogenic avian influenza A(H5N1) has caused repeated outbreaks in poultry farms in "
+    "Spain since 2022. We estimated the seroprevalence of antibodies against H5N1 among workers exposed to "
+    "infected flocks. Methods: Cross-sectional study of 312 workers from 18 farms with confirmed outbreaks; sera "
+    "were tested by haemagglutination inhibition and microneutralisation. Results: Eight workers (2.6%, 95% CI "
+    "1.1-5.0) had neutralising antibodies; seropositivity was associated with culling activities (adjusted OR "
+    "4.2, 95% CI 1.1-16.0) and lack of respirator use. Conclusions: Asymptomatic infection among exposed workers "
+    "is rare but not negligible; respiratory protection during culling should be reinforced.")
+ES_PDF = ("Seroprevalencia de anticuerpos frente a la gripe aviar A(H5N1) en trabajadores avícolas del centro de "
+          "España\nResumen\nFundamento: La gripe aviar altamente patógena A(H5N1) ha causado brotes repetidos en "
+          "granjas avícolas de España desde 2022. Métodos: Estudio transversal de 312 trabajadores de 18 granjas. "
+          "Resultados: Ocho trabajadores (2,6%) presentaron anticuerpos neutralizantes.\nIntroducción\n"
+          + ("La gripe aviar es una zoonosis de gran importancia para la salud pública. Los trabajadores de granjas "
+             "avícolas tienen un riesgo elevado de exposición durante el sacrificio de las aves. ") * 40
+          + "\nMétodos\n" + ("Se recogieron muestras de suero de los trabajadores y se analizaron mediante "
+                              "inhibición de la hemaglutinación y microneutralización. ") * 30
+          + "\nResultados\n" + "La seroprevalencia global fue del 2,6% y se asoció con el sacrificio. " * 30
+          + "\nDiscusión\n" + "Nuestros resultados son coherentes con estudios previos en Europa. " * 30
+          + "\nBibliografía\n1. Autor A. Título. Rev Esp Salud Publica. 2023;97:e1-e10.\n")
+PUBLISHED_TITLE = "Occupational exposure to H5N1 among dairy workers, Texas, 2024"
+PUBLISHED_ABSTRACT = (
+    "We conducted a serologic survey of workers on dairy farms affected by highly pathogenic avian influenza "
+    "A(H5N1) in Texas during spring 2024. Of 115 participants, 8 had evidence of recent infection by "
+    "microneutralization and hemagglutination inhibition assays. Milking parlor work and cleaning were associated "
+    "with seropositivity. Personal protective equipment use was low. Our findings support enhanced protection "
+    "and monitoring for workers on affected farms.")
+PREPRINT = ("Serological evidence of H5N1 infection in farm workers exposed to infected dairy herds\nAbstract\n"
+            "Background. Since March 2024 H5N1 clade 2.3.4.4b viruses have spread among US dairy cattle. Methods. "
+            "Between May and June 2024 we enrolled workers from two affected farms. Findings. Seven of 101 enrolled "
+            "workers showed neutralising antibody titres, mostly among those who milked cows or cleaned the "
+            "parlour.\nIntroduction\n" + "Dairy cattle infections raise concern about human exposure. " * 80
+            + "\nMethods\n" + "Sera were tested at the state laboratory. " * 80 + "\nResults\n"
+            + "Seropositivity was associated with milking. " * 80 + "\nDiscussion\n"
+            + "Our study has limitations. " * 80 + "\nReferences\n1. CDC. H5N1 update. 2024.\n")
+OTHER_VERSIONS = ((EN_PDF, PT_TITLE, PT_ABSTRACT), (ES_PDF, PUBMED_TITLE, PUBMED_ABSTRACT),
+                  (PREPRINT, PUBLISHED_TITLE, PUBLISHED_ABSTRACT))
+
+
+def test_the_same_paper_in_another_language_or_version_is_kept():
+    """A Portuguese record and its English PDF, a PubMed record carrying the English
+    translation of a Spanish paper and its Spanish PDF, and the preprint of a published
+    record whose title and abstract were revised: each reads as a paper (its sections, its
+    references, a paper's length), so a title and abstract mismatch alone refuses nothing.
+    It is a logged signal (`unconfirmed`), never a definitive outcome."""
+    for body, title, abstract in OTHER_VERSIONS:
+        assert len(body) >= F.SECTIONS_SHORT_CHARS
+        ok, why, signals = F.fulltext_verdict(body, title, abstract, "unpaywall")
+        assert (ok, why) == (True, None), signals
+        assert signals["unconfirmed"] and signals["reads_as_paper"] and not signals["title_found"], signals
+        assert signals["abstract_share"] < F.NOT_THE_PAPER_SHARE, signals
+    # Another paper whole reads as a paper too: kept, unconfirmed, as these cheap signals
+    # cannot tell it from a translation. Its first pages alone, with no reference list, do
+    # not read as the paper and are refused.
+    ok, why, signals = F.fulltext_verdict(OTHER_PAPER, TITLE, ABSTRACT, "semanticscholar")
+    assert (ok, why) == (True, None) and signals["unconfirmed"], signals
+    assert F.fulltext_verdict(OTHER_PAGES, TITLE, ABSTRACT, "semanticscholar")[:2] == (False, "not_the_paper")
+    # Where the title or the abstract is found, nothing is unconfirmed.
+    assert F.fulltext_verdict(_article(), TITLE, ABSTRACT, "unpaywall")[2]["unconfirmed"] is False
 
 
 # ── At storage ───────────────────────────────────────────────────────────────
@@ -321,12 +405,16 @@ def _store(cur, doc, body, source):
 
 
 def test_the_cleanup_counts_first_then_flags_only_the_junk_and_deletes_nothing(docs):
-    landing, abstract_page, paper, upload = IDS[2], IDS[3], IDS[4], IDS[5]
+    landing, abstract_page, paper, upload, translated = IDS[2], IDS[3], IDS[4], IDS[5], IDS[1]
     with docs.cursor() as cur:
         _store(cur, landing, LANDING, "unpaywall")
         _store(cur, abstract_page, ABSTRACT_PAGE, "openalex_oa")
         _store(cur, paper, _article(), "europepmc:PMC1")
         _store(cur, upload, LANDING, "upload")
+        # The English PDF of a Portuguese record: counted unconfirmed, never relabelled.
+        cur.execute("UPDATE literature_document SET title = %s, abstract = %s WHERE id = %s",
+                    (PT_TITLE, PT_ABSTRACT, translated))
+        _store(cur, translated, EN_PDF, "unpaywall")
         cur.execute("UPDATE literature_document SET extraction_json = '{\"source\": \"fulltext\"}' WHERE id = %s",
                     (landing,))
         cur.execute("SELECT COUNT(*) FROM document_chunk WHERE document_id = ANY(%s)", (IDS,))
@@ -339,7 +427,8 @@ def test_the_cleanup_counts_first_then_flags_only_the_junk_and_deletes_nothing(d
     assert ours(dry) == {landing: "landing_page", abstract_page: "abstract_only"}
     assert dry["by_source"]["unpaywall"]["landing_page"] >= 1 and dry["refused_extracted_from_text"] >= 1
     assert dry["applied"] == 0
-    for i in (landing, abstract_page, paper, upload):
+    assert translated in [u["id"] for u in dry["unconfirmed_samples"]] and dry["unconfirmed"] >= 1
+    for i in (landing, abstract_page, paper, upload, translated):
         assert _state(docs, i)[1] == {"fulltext_section": 1}, "a dry run changes nothing"
 
     done = F.flag_refused_fulltexts(dry_run=False, after_id=min(IDS) - 1, limit=5000)
@@ -355,6 +444,7 @@ def test_the_cleanup_counts_first_then_flags_only_the_junk_and_deletes_nothing(d
         cur.execute("SELECT COUNT(*) FROM document_chunk WHERE document_id = ANY(%s)", (IDS,))
         assert cur.fetchone()[0] == n_chunks
     assert _state(docs, paper)[0][2] is True and _state(docs, upload)[0][2] is True, "the paper and the upload stay"
+    assert _state(docs, translated)[1] == {"fulltext_section": 1}, "the translated paper stays"
 
     again = F.flag_refused_fulltexts(dry_run=False, after_id=min(IDS) - 1, limit=5000)
     assert ours(again) == {} and not any(i in IDS for i in [s["id"] for s in again["samples"]])

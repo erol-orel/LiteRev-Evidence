@@ -160,11 +160,14 @@ erDiagram
   article (`literature_document.has_fulltext_chunk`), kept true or false by
   statement-level triggers on `document_chunk` (insert, delete, update, truncate;
   `schema_boot._ensure_fulltext_chunk_flag`) and reconciled in batches at startup;
-  every predicate reads it through `has_fulltext_chunk_sql` (a per-row EXISTS
-  killed the parallel plans of the worker and the panels). A downloaded text that
-  is not the paper (a landing page, a login wall, the abstract alone) is never
-  stored (`api/fulltext_check.py`); one stored before is relabelled
-  `fulltext_refused`, kept, read by nothing.
+  every predicate and counter reads it through `has_fulltext_chunk_sql` (a per-row
+  EXISTS killed the parallel plans of the worker and the panels), the variable
+  register, the assistant, the corpus tab, PRISMA and GESICA included. A downloaded
+  text that is not the paper (a landing page, a login wall, the abstract alone) is
+  never stored (`api/fulltext_check.py`); one that reads as a paper (sections,
+  references, a paper's length) is kept even when neither its title nor its abstract
+  is in it (another language or version of the record), logged `unconfirmed`; one
+  stored before is relabelled `fulltext_refused`, kept, read by nothing.
 - **Read once, one call at a time.** Each full-text attempt writes its outcome
   (`fulltext_outcome`: stored, not_found, error, refused); the extraction reads a
   paper once that outcome is definitive (`fulltext_settled_sql`), never from its
@@ -172,11 +175,15 @@ erDiagram
   SQL twin of `_needs_extraction`: right before each paid call, one statement claims
   the article (`extraction_claimed_at`, `extraction_claimed_by`) only if no live run
   holds it, it is still relevant at the threshold in force, still needs the read, and
-  the scenario's scores answer its current scoring question (`scores_stale_sql`), and
-  returns `corpus_moved_at`; a run whose subset moves reads the new one in a next
-  generation of the same job (docs/ops-runbook.md, section 19). Every pass that fetches
-  full texts settles the errors it leaves (`pipeline.settle_waiting_fulltexts`), so no
-  relevant paper waits on nobody.
+  the scenario's scores answer its current scoring question (`scores_stale_sql`, lifted
+  only by a full score pass of the text it compared, `scored_query_sha`). A move of the
+  subset stops nothing (the claim is the guard): when its list is read, the run lists
+  the subset once more and reads what it had not seen in a next generation of the same
+  job, and a start asked meanwhile is queued on it (docs/ops-runbook.md, section 19).
+  An error of the full-text step counts only spaced from the previous one
+  (`FULLTEXT_ERROR_RETRY_S`): the same outage asked again at once settles nothing, and
+  the background worker asks it again past its delay, then reads it
+  (`pipeline.follow_up_fulltext_errors`), so no relevant paper waits on nobody.
 - **`article_scenarios`** - the heart of the model: the **many-to-many** join that
   says "this document belongs to this scenario, with this relevance score." One
   document can be scored into many scenarios. Composite primary key

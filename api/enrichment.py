@@ -592,10 +592,12 @@ def fetch_fulltext_batch(
     _errors = int(res.get("errors") or 0)
     _skipped = int(res.get("skipped_recent") or 0)
     # Les articles PERTINENTS du scénario restés en erreur non tranchée (ce lot-ci, ou un
-    # passage d'avant encore dans son délai) sont redemandés tout de suite, jusqu'à ce que
-    # leur issue soit définitive : l'extraction les attend, et le panneau de complétude les
-    # comptait à faire quand ce lot n'en prenait aucun (`pipeline.settle_waiting_fulltexts`).
-    # Seulement les erreurs : la borne du lot vaut pour les articles jamais cherchés.
+    # passage d'avant encore dans son délai) sont redemandés tout de suite : l'extraction les
+    # attend, et le panneau de complétude les comptait à faire quand ce lot n'en prenait
+    # aucun (`pipeline.settle_waiting_fulltexts`). Une erreur qui se répète aussitôt ne
+    # tranche rien (la même panne) : elle ne compte qu'espacée de FULLTEXT_ERROR_RETRY_S, et
+    # la relance de fond reprend l'article à ce terme. Seulement les erreurs : la borne du
+    # lot vaut pour les articles jamais cherchés.
     _retried = {"total": 0, "fetched": 0, "failed": 0, "errors": 0}
     if scenario_id:
         from .pipeline import settle_waiting_fulltexts  # lazy: pipeline imports this module's neighbours

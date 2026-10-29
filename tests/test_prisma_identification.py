@@ -162,6 +162,10 @@ def seeded(db_conn):
             "similarity_score double precision, rerank_score double precision,"
             "screening_status text, screening_reason text,"
             "PRIMARY KEY (scenario_id, document_id))")
+        # "A full text held" is the stored flag the database keeps by its triggers on
+        # document_chunk (`has_fulltext_chunk`), which the PRISMA card reads: the tables made
+        # here get it as production has it.
+        main._ensure_fulltext_chunk_flag(full=True)
         cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
         if cur.fetchone()[0]:
             main._ensure_user_scenarios_table()

@@ -11,7 +11,8 @@ at the end, none for the one the rescore dropped:
 - C: never looked for: waits, its text arrives during the run, read once, from the text;
 - D: read from its abstract, its text arrives after the run: no automatic second read;
 - E: relevant when the run listed it, dropped by the rescore: never called;
-- F: crosses into the subset by the rescore: read once, in the next generation;
+- F: crosses into the subset by the rescore: read once, in the next generation (the run
+  lists the subset once more when its list is read, and reads what it had not seen);
 - X: shared by two scenarios whose runs go at the same time: called once;
 - H: a 400,000-character text whose answer is cut at the ceiling: one call, salvaged.
 
@@ -107,7 +108,6 @@ def seeded(db_conn, monkeypatch):
                     "VALUES (%s, 0, %s, 'fulltext_section')",
                     (H, f"Paper {H}." + TEXT + " Table 4. veterinary staff 7 of 7." * 11000))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setattr(X, "_CORPUS_SETTLE_S", 0.0)
     monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
     for sid in (S1, S2):
         X._jobs.pop(sid, None)

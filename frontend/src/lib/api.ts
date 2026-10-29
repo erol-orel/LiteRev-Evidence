@@ -1880,6 +1880,10 @@ export interface ExtractionStatus {
   n_to_reread?: number;
   /** Read once: relevant articles whose full text is not settled yet, waiting for it instead of being read twice. */
   n_waiting_fulltext?: number;
+  /** Of the waiting, those whose last full-text attempt ended in an error (a source that did not
+   *  answer): asked again by the background worker after `fulltext_retry_hours`, then read once. */
+  n_waiting_fulltext_error?: number;
+  fulltext_retry_hours?: number;
   /** Read from their abstract, a full text stored since: read again only on demand, at about `upgrade_estimate_usd`. */
   n_upgradable?: number;
   upgrade_estimate_usd?: number;

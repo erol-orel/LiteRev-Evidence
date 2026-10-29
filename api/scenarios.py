@@ -29,6 +29,7 @@ from .scenario_store import (
     corpus_search_terms,
     delete_scenario_children,
     has_abstract_sql,
+    has_fulltext_chunk_sql,
     mark_scenario_deleted,
     normalise_kind,
     relevance_order_sql,
@@ -1408,10 +1409,9 @@ def get_user_scenario_corpus(
         conditions.append("d.source = :source")
         params["source"] = source
     if fulltext_only:
-        conditions.append("""EXISTS (
-            SELECT 1 FROM document_chunk c
-            WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-        )""")
+        # A full text held: the stored flag (`has_fulltext_chunk`), legacy `full_text` chunks
+        # included, as the extraction and the readiness panel read it.
+        conditions.append(has_fulltext_chunk_sql("d"))
     # Lié une fois pour toutes : la porte de pertinence et le tri le lisent, et les
     # requêtes de distribution partagent le même WHERE.
     params["threshold"] = eff_threshold
@@ -1481,10 +1481,7 @@ def get_user_scenario_corpus(
                 -- is_new : ingéré pendant CE scénario (vs déjà présent en base).
                 -- Donne un sens au badge "Nouveau" vs "Base locale" côté UI.
                 (:screated IS NOT NULL AND d.created_at >= :screated) AS is_new,
-                EXISTS (
-                    SELECT 1 FROM document_chunk c
-                    WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-                ) AS has_fulltext
+                {has_fulltext_chunk_sql('d')} AS has_fulltext
             FROM literature_document d
             JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
             WHERE {where}

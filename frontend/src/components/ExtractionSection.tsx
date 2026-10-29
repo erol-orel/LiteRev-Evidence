@@ -364,6 +364,14 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         {(status.n_waiting_fulltext ?? 0) > 0 && (
           <p className="text-[10px] text-white/40">{T("waitingFulltext").replace("{n}", String(status.n_waiting_fulltext))}</p>
         )}
+        {/* Of them, those whose last attempt met an outage: asked again by itself after the delay. */}
+        {(status.n_waiting_fulltext_error ?? 0) > 0 && (
+          <p className="text-[10px] text-white/40">
+            {T("waitingFulltextError")
+              .replace("{n}", String(status.n_waiting_fulltext_error))
+              .replace("{hours}", String(status.fulltext_retry_hours ?? 6))}
+          </p>
+        )}
         {/* Read from the abstract, a full text stored since: read again only on demand, priced. */}
         {(status.n_upgradable ?? 0) > 0 && !status.running && (
           <p className="text-[10px] text-white/40">
