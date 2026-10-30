@@ -653,6 +653,18 @@ model. The panel shows this table under the switch.
    and every OpenAI path works without it.
 3. Switch in the panel. Without the key, or without the package, the switch is refused in
    place (422) and nothing changes.
+4. The switch relaunches the work that waits (the owner's wish of 30 October 2026), by the rule
+   of a ceiling raise: the pipelines the ceiling or the brake stopped, of a scenario new at its
+   refusal, once, each with its paid steps on the provider now in force; the confirmation says
+   how many. Only when calls are allowed: under a ceiling still reached, or the brake, they go
+   on as they would have (midnight, or the brake's release). An older scenario's interrupted
+   pipeline stays interrupted, relaunched from its card.
+
+Switch in the panel rather than in `/etc/literev-api.env`: the file is read at a restart only,
+is not checked like the panel (with `LLM_PROVIDER=anthropic` there and no `ANTHROPIC_API_KEY`,
+every chat call fails as a configuration refusal), and a restart relaunches nothing that waits.
+The owner moved production's chat calls to Claude on 30 October 2026, the Anthropic account
+holding the budget, from the panel once this change was deployed.
 
 Before switching the bulk role over a large corpus, check the Anthropic organisation's rate
 limits in the Console, and run one scenario (and `scripts/gold_standard.py`) on Claude: its
