@@ -996,21 +996,32 @@ def relaunch_unranked_pipelines(now: float | None = None) -> list[str]:
     from its card. Only a scenario whose pipeline ran: a search saved without one gets its
     scores from the automatic scoring (`relevance._maybe_autorerank`), and no paid step it did
     not ask for. Nothing while the embeddings are paused or calls refused, without reading the
-    base. Called at each cycle of the background worker. Returns the scenarios relaunched."""
+    base. Called at each cycle of the background worker. Returns the scenarios relaunched.
+
+    Only a scenario with not one score: `populate_status` is written by the search, and a later
+    pipeline that scored the corpus left it at `unranked` until #436. On its deploy, at 16:30
+    UTC on 30 October 2026, the first cycle relaunched the full pipeline of a 100,675-article
+    scenario scored that morning. A search left `unranked` that has scores reads `done` here
+    instead, and is never relaunched."""
     if (not os.getenv("OPENAI_API_KEY") or _openai_pause_reason("embedding") is not None
             or not _llm_usage.calls_allowed()):
         return []
     import time as _t
     now = _t.time() if now is None else now
-    with engine.connect() as _c:
-        rows = _c.execute(text("""
-            SELECT id, pipeline_lang FROM user_scenarios
-            WHERE populate_status = 'unranked'
-              AND pipeline_done_at IS NOT NULL
-              AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
-              AND COALESCE(is_system, FALSE) = FALSE
-              AND created_at >= LOCALTIMESTAMP - make_interval(hours => :new_hours)
-            ORDER BY created_at
+    _scored = ("EXISTS (SELECT 1 FROM article_scenarios a WHERE a.scenario_id = us.id "
+               "AND a.similarity_score IS NOT NULL)")
+    with engine.begin() as _c:
+        _c.execute(text(f"UPDATE user_scenarios us SET populate_status = 'done' "
+                        f"WHERE us.populate_status = 'unranked' AND {_scored}"))
+        rows = _c.execute(text(f"""
+            SELECT us.id, us.pipeline_lang FROM user_scenarios us
+            WHERE us.populate_status = 'unranked'
+              AND us.pipeline_done_at IS NOT NULL
+              AND COALESCE(us.pipeline_status, '') NOT IN ('running', 'starting')
+              AND COALESCE(us.is_system, FALSE) = FALSE
+              AND us.created_at >= LOCALTIMESTAMP - make_interval(hours => :new_hours)
+              AND NOT {_scored}
+            ORDER BY us.created_at
         """), {"new_hours": relaunch_new_scenario_hours()}).mappings().fetchall()
     started: list[str] = []
     for r in rows:
