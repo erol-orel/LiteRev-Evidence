@@ -55,6 +55,7 @@ import logging
 import math
 import os
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -604,36 +605,52 @@ def _translate(exc: BaseException, model: str) -> llm_usage.LLMProviderError | N
                   status if isinstance(status, int) and status >= 400 else None)
 
 
-def _seen(stream: Any, model: str) -> tuple[Any, int]:
+#: An upper bound of a Claude model's output speed, in tokens per second, above every published
+#: figure (fast mode included): what a stream that failed mid-thought may have written per
+#: second it ran (`_seen`).
+OUTPUT_TOKENS_PER_S_BOUND = 250
+
+
+def _seen(stream: Any, model: str, request: dict | None = None,
+          started: float | None = None) -> tuple[Any, int, int]:
     """What a stream that failed after it opened had been billed, as far as the API said: the
     usage of its message so far (from `message_start`: the whole prompt with its cache reads and
-    writes) and the characters of output (text and thinking) received since. (None, 0) when the
-    API had sent nothing yet."""
+    writes), the characters of output (text and thinking) received since, and, for a request
+    that lets the model think (`_thinks`: its thinking is streamed as empty blocks,
+    display "omitted", billed as output no character shows), the bound of the output it may have written unseen
+    since `started` (`time.monotonic()` when the stream was opened): its seconds times
+    `OUTPUT_TOKENS_PER_S_BOUND`, never more than the request's `max_tokens`. (None, 0, 0) when
+    the API had sent nothing yet."""
     try:
         snapshot = stream.current_message_snapshot
     except Exception:                            # noqa: BLE001 - nothing yet (the SDK asserts), or no snapshot
-        return None, 0
+        return None, 0, 0
     if snapshot is None:
-        return None, 0
+        return None, 0, 0
     chars = 0
     for block in getattr(snapshot, "content", None) or []:
         for field in ("text", "thinking"):
             piece = getattr(block, field, None)
             if isinstance(piece, str):
                 chars += len(piece)
-    return usage_of(snapshot, model), chars
+    bound = 0
+    if started is not None and _thinks((request or {}).get("thinking")):
+        elapsed = max(0.0, time.monotonic() - started)
+        bound = min(int((request or {}).get("max_tokens") or 0), math.ceil(elapsed * OUTPUT_TOKENS_PER_S_BOUND))
+    return usage_of(snapshot, model), chars, bound
 
 
-def _raise_translated(exc: BaseException, model: str, seen: tuple[Any, int] = (None, 0)):
+def _raise_translated(exc: BaseException, model: str, seen: tuple[Any, int, int] = (None, 0, 0)):
     """Raise the exception translated (`_translate`), carrying what the call had been billed
     when it failed after the API began to answer (`seen`, from `_seen`): llm_usage records it
     before re-raising, so a stream cut by an error still counts toward the daily ceiling."""
     translated = _translate(exc, model)
     target = translated if translated is not None else exc
-    usage, chars = seen
+    usage, chars, bound = seen
     if (isinstance(target, llm_usage.LLMProviderError) and target.usage is None
             and (usage is not None or chars)):
         target.usage, target.streamed_chars = usage, chars
+        target.output_bound_tokens = bound
     if translated is None:
         raise exc
     raise translated from exc
@@ -696,8 +713,10 @@ class _Stream:
     raised after the usage chunk (`declined`): the meter has the usage, and the consumer an
     error instead of an end, so a declined partial is never taken for a finished answer."""
 
-    def __init__(self, manager: Any, stream: Any, model: str):
+    def __init__(self, manager: Any, stream: Any, model: str, request: dict | None = None,
+                 started: float | None = None):
         self._manager, self._stream, self._model = manager, stream, model
+        self._request, self._started = request, started
 
     def __iter__(self):
         try:
@@ -706,7 +725,7 @@ class _Stream:
                     yield _chunk(self._model, content=text)
             final = self._stream.get_final_message()
         except Exception as exc:                 # noqa: BLE001 - translated, or re-raised as is
-            _raise_translated(exc, self._model)
+            _raise_translated(exc, self._model, _seen(self._stream, self._model, self._request, self._started))
         else:
             yield from _final_chunks(final, self._model)
             _raise_if_declined(final, self._model, with_usage=False)
@@ -725,8 +744,10 @@ class _Stream:
 class _AsyncStream:
     """Async twin of `_Stream`; it closes its call's client when it ends."""
 
-    def __init__(self, manager: Any, stream: Any, model: str, client: Any):
+    def __init__(self, manager: Any, stream: Any, model: str, client: Any, request: dict | None = None,
+                 started: float | None = None):
         self._manager, self._stream, self._model, self._client = manager, stream, model, client
+        self._request, self._started = request, started
 
     async def __aiter__(self):
         try:
@@ -735,7 +756,7 @@ class _AsyncStream:
                     yield _chunk(self._model, content=text)
             final = await self._stream.get_final_message()
         except Exception as exc:                 # noqa: BLE001 - translated, or re-raised as is
-            _raise_translated(exc, self._model)
+            _raise_translated(exc, self._model, _seen(self._stream, self._model, self._request, self._started))
         else:
             for chunk in _final_chunks(final, self._model):
                 yield chunk
@@ -772,16 +793,17 @@ def create(kwargs: dict, timeout: float | None = None):
     request, stream, json_object = build_request(kwargs)
     model = request["model"]
     client = _client(timeout)
+    started = time.monotonic()
     try:
         if kwargs.get("stream"):
             manager = client.beta.messages.stream(**request)
-            return _Stream(manager, manager.__enter__(), model)
+            return _Stream(manager, manager.__enter__(), model, request, started)
         if stream:
             with client.beta.messages.stream(**request) as s:
                 try:
                     message = s.get_final_message()
                 except Exception as exc:         # noqa: BLE001 - translated, or re-raised as is
-                    _raise_translated(exc, model, _seen(s, model))
+                    _raise_translated(exc, model, _seen(s, model, request, started))
         else:
             message = client.beta.messages.create(**request)
     except Exception as exc:                     # noqa: BLE001 - translated, or re-raised as is
@@ -796,18 +818,19 @@ async def acreate(kwargs: dict, timeout: float | None = None):
     model = request["model"]
     client = _async_client(timeout)
     handed_over = False
+    started = time.monotonic()
     try:
         if kwargs.get("stream"):
             manager = client.beta.messages.stream(**request)
             opened = await manager.__aenter__()
             handed_over = True
-            return _AsyncStream(manager, opened, model, client)
+            return _AsyncStream(manager, opened, model, client, request, started)
         if stream:
             async with client.beta.messages.stream(**request) as s:
                 try:
                     message = await s.get_final_message()
                 except Exception as exc:         # noqa: BLE001 - translated, or re-raised as is
-                    _raise_translated(exc, model, _seen(s, model))
+                    _raise_translated(exc, model, _seen(s, model, request, started))
         else:
             message = await client.beta.messages.create(**request)
     except Exception as exc:                     # noqa: BLE001 - translated, or re-raised as is

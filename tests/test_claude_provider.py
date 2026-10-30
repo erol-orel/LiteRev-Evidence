@@ -476,9 +476,11 @@ def test_a_spend_limit_reached_is_a_quota_refusal_with_its_own_reason_never_char
     assert other.category == "bad_request" and not isinstance(other, llm_usage.LLMProviderQuotaExhausted)
 
 
-def test_a_spend_limit_takes_the_long_pause_on_the_claude_roles_and_a_switch_lifts_it():
+def test_a_spend_limit_takes_the_long_pause_on_the_claude_roles_and_a_switch_lifts_it(monkeypatch):
     pytest.importorskip("fastapi")
     from api import core
+    # The roles are on Claude when Claude refuses (a role on OpenAI is never paused for it).
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "anthropic")
     body = {"type": "error", "error": {"type": "invalid_request_error", "message": SPEND_LIMIT}}
     err = cp._translate(_sdk_error("BadRequestError", 400, body=body, message_text=SPEND_LIMIT), HAIKU)
     try:

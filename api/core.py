@@ -972,30 +972,62 @@ def _is_provider_refusal_reason(reason: str) -> bool:
             or reason.startswith((CREDIT_EXHAUSTED_MARKER, SPEND_LIMIT_MARKER)))
 
 
-def lift_provider_pauses() -> bool:
-    """The provider of the chat roles was switched from the admin panel: the pause a refusal of
-    a provider set (an exhausted credit or quota, a refused key) is lifted at once, and so is
-    every model role's own pause (their models changed with the provider). True when a common
-    pause was lifted. The next call meets the new provider; should it refuse, it pauses again."""
-    lifted = lift_openai_pause(_is_provider_refusal_reason)
-    if _OPENAI_ROLE_PAUSE:
-        # A Claude credit or key refused pauses the chat roles alone (`_pause_after_llm_error`):
-        # one of those in force counts as a pause lifted, as the common pause did.
-        lifted = lifted or any(_is_provider_refusal_reason(why) for _, why in _openai_role_pauses().values())
-        _OPENAI_ROLE_PAUSE.clear()
-        logger.warning("OpenAI : pauses par rôle levées (changement de fournisseur).")
+def lift_provider_pauses(to_provider: str | None = None) -> bool:
+    """The provider of the chat roles was switched from the admin panel (`to_provider`, the one
+    now in force): the pause a refusal of a provider set (an exhausted credit or quota, a
+    refused key) is lifted at once, and so is each chat role's own pause for its model (a 403
+    or a 404: their models changed with the provider). True when a pause was lifted. The next
+    call meets the new provider; should it refuse, it pauses again.
+
+    Never the daily ceiling's nor the brake's (`llm_usage.is_hold_reason`): since the ceiling
+    holds the chat roles alone (#422), its pause is a pause of those roles, and a switch that
+    cleared every role's pause lifted it, the worker and the jobs starting again only to be
+    refused. Never the embedding role's own pause either: the embeddings stay on OpenAI,
+    whatever answers the chat roles. And a common pause OpenAI's quota or key set is still
+    OpenAI's for the embeddings: on a switch to Claude it is kept on the embedding role alone,
+    for the time it had left, instead of being lifted and tripped again by the next embedding."""
+    import math
+    from llm_usage import CHAT_ROLES, CREDIT_EXHAUSTED_MARKER, SPEND_LIMIT_MARKER, is_hold_reason
+    lifted = False
+    common = _openai_common_pause()
+    if common is not None and _is_provider_refusal_reason(common[1]):
+        _OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+        _OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+        lifted = True
+        logger.warning(f"OpenAI : pause commune levée (changement de fournisseur) : {common[1][:160]}")
+        left = math.ceil(common[0] - time.time())
+        if (to_provider == "anthropic" and left > 0
+                and not common[1].startswith((CREDIT_EXHAUSTED_MARKER, SPEND_LIMIT_MARKER))):
+            _pause_openai_role("embedding", left, common[1])
+    now = time.time()
+    for role in CHAT_ROLES:
+        entry = _OPENAI_ROLE_PAUSE.get(role)
+        if entry and entry[1] and now < entry[0] and not is_hold_reason(entry[1]):
+            # Only the entry read here: a pause set meanwhile, for another reason, stays.
+            if _OPENAI_ROLE_PAUSE.get(role) == entry:
+                _OPENAI_ROLE_PAUSE.pop(role, None)
+                lifted = True
+                logger.warning(f"Pause du rôle {role} levée (changement de fournisseur) : {entry[1][:160]}")
     return lifted
 
 
 def _pause_claude_roles(seconds: int, reason: str) -> None:
-    """The pause a refusal of the Anthropic account sets: every role Claude answers
-    (`llm_usage.CLAUDE_ROLES`), never the embedding role, whose calls go to OpenAI. As the
-    common pause did, it holds the passes that read their role's pause and shows in the monitor
-    with its reason; unlike it, the embeddings, the relevance scoring and the "Force index"
-    button keep running on an OpenAI key and quota that are fine."""
-    from llm_usage import CLAUDE_ROLES
+    """The pause a refusal of the Anthropic account sets: every chat role Claude answers NOW
+    (`llm_usage.model_for` names a Claude model), never the embedding role, whose calls go to
+    OpenAI, nor a chat role on OpenAI: switched back to OpenAI while a Claude call was still
+    running, or kept there by an `LLM_CLAUDE_MODEL_*` naming an OpenAI model, a role whose next
+    call goes to OpenAI has nothing to wait for. As the common pause did, it holds the passes
+    that read their role's pause and shows in the monitor with its reason; unlike it, the
+    embeddings, the relevance scoring and the "Force index" button keep running on an OpenAI
+    key and quota that are fine."""
+    from llm_usage import CLAUDE_ROLES, is_claude_model, model_for
     for claude_role in CLAUDE_ROLES:
-        _pause_openai_role(claude_role, seconds, reason)
+        try:
+            on_claude = is_claude_model(model_for(claude_role))
+        except Exception:                                     # noqa: BLE001 - jamais bloquant
+            on_claude = True
+        if on_claude:
+            _pause_openai_role(claude_role, seconds, reason)
 
 
 def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:

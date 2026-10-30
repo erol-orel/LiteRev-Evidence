@@ -2918,10 +2918,12 @@ def _generate_scoring_question(query: str) -> str:
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         return ""
+    # Read once: the model asked is the one whose answer is judged reproducible below, even
+    # if the provider is switched while the call runs.
+    _bulk = _model("bulk")
     try:
         from llm_usage import MeteredOpenAI as _OAI_sq, json_content as _json_content
         _client = _OAI_sq(api_key=openai_key)
-        _bulk = _model("bulk")
         _response = _client.chat.completions.create(
             model=_bulk,
             messages=[{"role": "system", "content": _SCORING_QUESTION_SYSTEM_PROMPT},
@@ -2943,7 +2945,7 @@ def _generate_scoring_question(query: str) -> str:
             return ""
         # Réponse coupée ou illisible : retenue comme inutilisable si elle était reproductible.
         logger.warning(f"_generate_scoring_question: réponse inutilisable ({_e}), la requête est gardée.")
-        _remember_unusable_question(_cache_key, _model("bulk"))
+        _remember_unusable_question(_cache_key, _bulk)
         return ""
     # Ce que le modèle rend n'est une question que s'il a suivi la consigne : une stratégie
     # recopiée (opérateurs, tags de champ) serait exactement le texte qu'on cherche à

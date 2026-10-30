@@ -734,17 +734,22 @@ class LLMProviderError(RuntimeError):
 
     A call that failed after the provider began to answer was billed anyway: `usage` is what
     the provider had counted (an OpenAI-shaped usage, None when it counted nothing) and
-    `streamed_chars` the output received after that count. The metered client records them
+    `streamed_chars` the output received after that count. `output_bound_tokens`, when not 0, is
+    an upper bound of the output tokens the call may have been billed for that no character
+    shows: a model that thinks streams its thinking as empty blocks (display "omitted"), so a
+    stream cut mid-thought had written tokens nobody received. The metered client records them
     before re-raising (`_end_of_failed_call`)."""
 
     def __init__(self, message: str, *, category: str, provider: str = "anthropic",
-                 status_code: int | None = None, usage: Any = None, streamed_chars: int = 0):
+                 status_code: int | None = None, usage: Any = None, streamed_chars: int = 0,
+                 output_bound_tokens: int = 0):
         super().__init__(message)
         self.category = category if category in PROVIDER_ERROR_CATEGORIES else "bad_request"
         self.provider = provider
         self.status_code = status_code
         self.usage = usage
         self.streamed_chars = streamed_chars
+        self.output_bound_tokens = output_bound_tokens
 
 
 class LLMProviderQuotaExhausted(LLMProviderError):
@@ -1943,13 +1948,17 @@ def _end_of_failed_call(purpose: str, model: str, exc: BaseException) -> None:
         return
     usage = exc.usage
     chars = _int0(exc.streamed_chars)
+    bound = _int0(getattr(exc, "output_bound_tokens", 0))
     if usage is None and not chars:
         return
     if usage is not None:
         _record_quietly(purpose, model, usage)
     try:
         prompt, counted, _ = _usage_fields(usage)
-        unseen = max(0, math.ceil(chars / _CHARS_PER_TOKEN_ESTIMATE) - counted)
+        # The characters received, or, for a model that thinks unseen, the bound of what it may
+        # have written in the time the stream ran: the dearer reading, as for a total with no
+        # breakdown. The bound only ever adds to the ceiling's estimate, never to the table.
+        unseen = max(0, max(math.ceil(chars / _CHARS_PER_TOKEN_ESTIMATE), bound) - counted)
         if unseen:
             usd = cost_usd(model or "unknown", 0, unseen, long_prompt=prompt > LONG_PROMPT_TOKENS)
             _add_cost(usd, recorded=False)

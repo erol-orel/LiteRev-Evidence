@@ -58,7 +58,7 @@ export const fr = {
       sourceOverride: "plafond réglé ici",
       unavailable: "La dépense récente ne peut pas être lue en ce moment ({error}) : les chiffres ci-dessous sont inconnus, pas nuls.",
       byPurposeUnavailable: "Indisponible tant que la dépense ne peut pas être lue.",
-      byProvider: "OpenAI {openai} · Claude {anthropic}",
+      byProvider: "Par compte aujourd'hui, embeddings compris : OpenAI {openai} · Claude {anthropic}",
     },
     pauses: {
       title: "Pauses",
@@ -446,7 +446,7 @@ export const fr = {
     forceIndexing: "Indexation…",
     forceIndexDone: "Indexé",
     forceIndexRemaining: "restants",
-    forceIndexCooldown: "En pause (appels aux modèles suspendus : quota, plafond du jour ou frein) - réessayez plus tard",
+    forceIndexCooldown: "En pause (appels d'embedding suspendus : quota, clé refusée ou frein) - réessayez plus tard",
     chunkDetail: "Détail des chunks",
     chunkFulltext: "Texte intégral (chunks)",
     chunkAbstract: "Résumé (titre + abstract)",

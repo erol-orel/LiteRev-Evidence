@@ -777,7 +777,8 @@ def _after(changes: list[dict[str, Any]]) -> dict[str, Any]:
         # The next chat call names the new provider's model (`llm_usage.model_for`). A pause a
         # refusal of the other provider set (a credit spent, a key refused) no longer holds it;
         # the ceiling's and the brake's still do.
-        effects["provider"] = {"provider": _provider_in_force(), "pause_lifted": lift_provider_pauses()}
+        now_in_force = _provider_in_force()
+        effects["provider"] = {"provider": now_in_force, "pause_lifted": lift_provider_pauses(now_in_force)}
     bust_monitor_cache()
     return effects
 

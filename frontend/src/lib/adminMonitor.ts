@@ -123,7 +123,8 @@ export interface MonitorSpend {
   by_purpose: PurposeRow[];
   /** The provider answering the chat roles now: "openai" or "anthropic". */
   provider?: string;
-  /** Today's cost per provider, under the one ceiling that counts both. */
+  /** Today's cost per provider account, embeddings included: what each account pays, not the
+   *  ceiling's figure, which counts the chat calls only. */
   by_provider?: Array<{ provider: string; cost_today_usd: number; calls: number }>;
   error?: string;
 }

@@ -60,7 +60,7 @@ export const en: Translations = {
       sourceOverride: "ceiling set here",
       unavailable: "The recent spend cannot be read right now ({error}): the figures below are unknown, not zero.",
       byPurposeUnavailable: "Unavailable while the spend cannot be read.",
-      byProvider: "OpenAI {openai} · Claude {anthropic}",
+      byProvider: "Per account today, embeddings included: OpenAI {openai} · Claude {anthropic}",
     },
     pauses: {
       title: "Pauses",
@@ -446,7 +446,7 @@ export const en: Translations = {
     forceIndexing: "Indexing…",
     forceIndexDone: "Indexed",
     forceIndexRemaining: "remaining",
-    forceIndexCooldown: "Paused (model calls on hold: a quota, the daily ceiling or the brake) - try again later",
+    forceIndexCooldown: "Paused (embedding calls on hold: a quota, a refused key or the brake) - try again later",
     chunkDetail: "Chunk breakdown",
     chunkFulltext: "Full-text chunks",
     chunkAbstract: "Abstract (title + abstract)",

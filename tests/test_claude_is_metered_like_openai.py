@@ -354,9 +354,11 @@ def test_a_spent_credit_stops_the_jobs_and_takes_the_long_pause_with_its_reason(
         core._OPENAI_ROLE_PAUSE.clear()
 
 
-def test_a_refused_anthropic_key_pauses_the_claude_roles_and_never_the_embeddings():
+def test_a_refused_anthropic_key_pauses_the_claude_roles_and_never_the_embeddings(monkeypatch):
     pytest.importorskip("fastapi")
     from api import core
+    # The roles are on Claude when Claude refuses (a role on OpenAI is never paused for it).
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "anthropic")
     key = llm_usage.LLMProviderError("Claude (claude-haiku-5-5): key: authentication_error", category="key",
                                      status_code=401)
     try:
