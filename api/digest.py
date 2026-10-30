@@ -91,23 +91,17 @@ def _rows(conn, sql: str, sid: str, thr: float, **extra) -> list[dict]:
 _MATRIX_MAX_LABELS = 10
 
 
-def concept_matrix(scenario_id: str, row_type: str, col_type: str,
-                   threshold: float | None = None,
-                   max_labels: int = _MATRIX_MAX_LABELS) -> dict[str, Any]:
-    """Articles pairing each `row_type` concept with each `col_type` concept.
+def concept_types(scenario_id: str, threshold: float | None = None) -> dict[str, Any]:
+    """What the gap matrix can be drawn from: how many relevant articles carry concepts
+    (`coverage`) and the concept types they carry, most common first (`available_types`).
 
-    Every relevant article is counted. An article is counted once per (row, col) pair it
-    carries, and `DISTINCT` guards the case of an article carrying the same label twice.
-
-    What an empty cell means, exactly, and what it does not: no article in this corpus
-    carries both labels. It is not evidence that the pairing is unstudied in the
-    literature, and it cannot be, because the corpus is one search over a few sources. It
-    also cannot see articles whose concepts were never extracted, which is why
-    `coverage` reports how many relevant articles the matrix could read at all. A gap
-    figure that hides its own denominator is the thing this is meant to replace."""
+    It was computed inside every `concept_matrix` call, and the default view of the gaps
+    and the evidence report each called the matrix twice, once with empty axes only to
+    learn the types: the coverage, the types and a pair query that could match nothing, all
+    run twice (audit A5-22, A7-36). The callers now ask for the types once and hand them to
+    the matrix (`types=`). Never raises: a failure comes back as `complete: False`."""
     thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
-    out: dict[str, Any] = {"scenario_id": scenario_id, "threshold": thr,
-                           "row_type": row_type, "col_type": col_type}
+    out: dict[str, Any] = {"threshold": thr}
     try:
         with engine.connect() as conn:
             cov = _rows(conn, f"""
@@ -135,21 +129,70 @@ def concept_matrix(scenario_id: str, row_type: str, col_type: str,
                   AND c->>'t' IS NOT NULL
                 GROUP BY 1 ORDER BY n DESC
             """, scenario_id, thr)
+        out["complete"] = True
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"concept_types {scenario_id}: {e}")
+        out.update({"complete": False, "error": str(e)[:300]})
+    return out
 
-            pairs = _rows(conn, f"""
-                SELECT r->>'en' AS row_label, c->>'en' AS col_label,
-                       COUNT(DISTINCT d.id) AS n
-                FROM literature_document d
-                JOIN article_scenarios ars ON ars.document_id = d.id
-                CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS r
-                CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS c
-                WHERE ars.scenario_id = :sid
-                  AND {relevant_gate_sql('d', 'ars', ':thr')}
-                  AND jsonb_typeof(d.concepts_json->'concepts') = 'array'
-                  AND r->>'t' = :row_type AND c->>'t' = :col_type
-                  AND r->>'en' IS NOT NULL AND c->>'en' IS NOT NULL
-                GROUP BY 1, 2
-            """, scenario_id, thr, row_type=row_type, col_type=col_type)
+
+def default_axes(types: dict[str, Any], rows: str | None = None, cols: str | None = None) -> tuple[str, str]:
+    """The axes the matrix is drawn on when the caller names none: the two most populated
+    concept types, the second one distinct from the first. Pure."""
+    names = [t["value"] for t in (types.get("available_types") or [])]
+    rows = rows or (names[0] if names else "")
+    cols = cols or next((t for t in names if t != rows), rows)
+    return rows, cols
+
+
+def concept_matrix(scenario_id: str, row_type: str, col_type: str,
+                   threshold: float | None = None,
+                   max_labels: int = _MATRIX_MAX_LABELS,
+                   types: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Articles pairing each `row_type` concept with each `col_type` concept.
+
+    Every relevant article is counted. An article is counted once per (row, col) pair it
+    carries, and `DISTINCT` guards the case of an article carrying the same label twice.
+
+    What an empty cell means, exactly, and what it does not: no article in this corpus
+    carries both labels. It is not evidence that the pairing is unstudied in the
+    literature, and it cannot be, because the corpus is one search over a few sources. It
+    also cannot see articles whose concepts were never extracted, which is why
+    `coverage` reports how many relevant articles the matrix could read at all. A gap
+    figure that hides its own denominator is the thing this is meant to replace.
+
+    `types`: what `concept_types` already returned for this scenario and threshold, so the
+    coverage and the types are not read a second time. Without an axis there is no pair to
+    count, and the pair query is not sent: its answer could only be empty."""
+    thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
+    out: dict[str, Any] = {"scenario_id": scenario_id, "threshold": thr,
+                           "row_type": row_type, "col_type": col_type}
+    if types is None or not types.get("complete") or float(types.get("threshold", thr)) != thr:
+        types = concept_types(scenario_id, thr)
+    if not types.get("complete"):
+        out.update({"complete": False, "error": types.get("error"), "rows": [], "cols": [],
+                    "cells": [], "gaps": []})
+        return out
+    out["coverage"] = types["coverage"]
+    out["available_types"] = types["available_types"]
+    try:
+        pairs: list[dict] = []
+        if row_type and col_type:
+            with engine.connect() as conn:
+                pairs = _rows(conn, f"""
+                    SELECT r->>'en' AS row_label, c->>'en' AS col_label,
+                           COUNT(DISTINCT d.id) AS n
+                    FROM literature_document d
+                    JOIN article_scenarios ars ON ars.document_id = d.id
+                    CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS r
+                    CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS c
+                    WHERE ars.scenario_id = :sid
+                      AND {relevant_gate_sql('d', 'ars', ':thr')}
+                      AND jsonb_typeof(d.concepts_json->'concepts') = 'array'
+                      AND r->>'t' = :row_type AND c->>'t' = :col_type
+                      AND r->>'en' IS NOT NULL AND c->>'en' IS NOT NULL
+                    GROUP BY 1, 2
+                """, scenario_id, thr, row_type=row_type, col_type=col_type)
         out.update(build_matrix(pairs, max_labels=max_labels))
         out["complete"] = True
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant

@@ -413,3 +413,105 @@ def test_the_variables_route_tests_existence_without_loading_the_subset(corpus, 
         cur.execute("UPDATE article_scenarios SET screening_status = NULL WHERE scenario_id = %s "
                     "AND screening_status = 'included'", (SID,))
     assert V.get_scenario_variables(SID, lang="en")["status"] == "empty"
+
+
+# ── A5-22, A7-36, A5-18: the gaps, the report and the brief read each thing once ──
+_CONCEPT_TYPES = ("pathogen", "intervention", "outcome", "population")
+
+
+def _with_concepts(cur) -> None:
+    """Concepts on most articles, so the gap matrix has axes to pick and pairs to count."""
+    import json
+    rng = random.Random(5)
+    for i in DOCS:
+        if i % 5 == 0:
+            continue
+        concepts = [{"t": t, "en": f"{t} {rng.randint(1, 4)}", "fr": "x"} for t in rng.sample(_CONCEPT_TYPES, 3)]
+        cur.execute("UPDATE literature_document SET concepts_json = %s WHERE id = %s",
+                    (json.dumps({"v": 1, "concepts": concepts}), i))
+
+
+def _kinds(seen: list[str]) -> dict[str, int]:
+    """How many times each gap-matrix query was sent."""
+    return {"coverage": sum("AS with_concepts" in s for s in seen),
+            "types": sum("c->>'t' AS value" in s for s in seen),
+            "pairs": sum("AS row_label" in s for s in seen)}
+
+
+def test_the_default_gaps_view_reads_the_types_once(corpus):
+    """The default view computed the matrix twice, the first time with empty axes only to
+    learn the types. It reads the coverage, the types and the pairs once, and answers what
+    the matrix computed on its own answers."""
+    from api.digest import concept_matrix
+    with corpus.cursor() as cur:
+        _with_concepts(cur)
+    with _statements() as seen:
+        got = main.get_user_scenario_evidence_gaps(SID, rows=None, cols=None, max_labels=10)
+    assert _kinds(seen) == {"coverage": 1, "types": 1, "pairs": 1}, _kinds(seen)
+    assert got["row_type"] and got["col_type"] and got["cells"]
+    assert got == concept_matrix(SID, got["row_type"], got["col_type"], max_labels=10)
+    with _statements() as seen:                                 # both axes named: no type probe
+        main.get_user_scenario_evidence_gaps(SID, rows=got["row_type"], cols=got["col_type"], max_labels=10)
+    assert _kinds(seen) == {"coverage": 1, "types": 1, "pairs": 1}
+
+
+def test_without_concepts_the_gaps_say_so_without_a_pair_query(corpus):
+    with corpus.cursor() as cur:
+        cur.execute("UPDATE literature_document SET concepts_json = NULL WHERE id = ANY(%s)", (list(DOCS),))
+    with _statements() as seen:
+        got = main.get_user_scenario_evidence_gaps(SID, rows=None, cols=None, max_labels=10)
+    assert "aucun concept" in got["note"] and got["cells"] == [] and got["complete"] is True
+    assert _kinds(seen) == {"coverage": 1, "types": 1, "pairs": 0}
+
+
+def _store_llm_brief(cur) -> None:
+    import json
+    ids = list(DOCS)[1:4]
+    cur.execute("UPDATE scenario_settings SET evidence_brief_llm_json = %s, brief_generated_at = NOW(), "
+                "evidence_brief_json = NULL WHERE scenario_id = %s",
+                (json.dumps({"executive_summary": f"Summary [{ids[0]}] and [{ids[1]}].",
+                             "key_findings": [f"A finding [{ids[2]}]."],
+                             "claims": [{"text": "c", "article_ids": [ids[0]]}],
+                             "_corpus_fingerprint": "stale", "lang": "en"}), SID))
+
+
+def test_the_report_reads_the_cached_portrait_and_the_matrix_once(corpus, monkeypatch):
+    """With a portrait in cache the report does not recompute it, and it reads the gap
+    matrix's coverage, types and pairs once each. The document is the one the recomputed
+    portrait gives."""
+    from api import evidence
+    with corpus.cursor() as cur:
+        _with_concepts(cur)
+        _store_llm_brief(cur)
+    cold = main.evidence_report(SID, download=False, gaps_rows=None, gaps_cols=None, lang=None)
+    assert cold["figures"] >= 1
+    main.get_user_scenario_evidence_brief(SID)                  # the Evidence tab stores the portrait
+    assert evidence.cached_evidence_brief(SID) is not None
+
+    def _never(*a, **k):
+        raise AssertionError("the report recomputed a portrait that is in cache")
+    monkeypatch.setattr(evidence, "_build_evidence_brief", _never)
+    with _statements() as seen:
+        warm = main.evidence_report(SID, download=False, gaps_rows=None, gaps_cols=None, lang=None)
+    assert _kinds(seen) == {"coverage": 1, "types": 1, "pairs": 1}, _kinds(seen)
+    assert warm == cold
+
+
+def test_the_brief_get_loads_the_relevant_subset_once(corpus, monkeypatch):
+    """GET .../evidence-brief/llm loaded the relevant rows for its fingerprint, then again to
+    resolve the citations: once now, and the same references."""
+    from api import evidence, relevance
+    with corpus.cursor() as cur:
+        _store_llm_brief(cur)
+    loads = []
+    real = relevance._get_above_threshold_articles
+
+    def _counted(*a, **k):
+        loads.append(a)
+        return real(*a, **k)
+    monkeypatch.setattr(relevance, "_get_above_threshold_articles", _counted)
+    monkeypatch.setattr(evidence, "_get_above_threshold_articles", _counted)
+    got = main.get_llm_evidence_brief(SID, lang="en")
+    assert len(loads) == 1
+    assert got["references"] and got["references"] == evidence.with_resolved_references(
+        evidence.stored_llm_brief(SID), SID)["references"]

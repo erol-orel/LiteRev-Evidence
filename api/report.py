@@ -620,7 +620,7 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
     _get_user_scenario_or_404(scenario_id)
     from fastapi.responses import PlainTextResponse
 
-    from .digest import concept_matrix, corpus_digest
+    from .digest import concept_matrix, concept_types, corpus_digest, default_axes
 
     threshold = _get_scenario_threshold(scenario_id)
     # Le brief LLM EN CACHE, jamais une génération. Le rapport doit pouvoir être demandé
@@ -639,23 +639,30 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
         return {"status": "no_brief", "message": _detail}
     digest = corpus_digest(scenario_id, threshold)
 
+    # La matrice UNE fois : les types disponibles, puis la grille sur eux. Elle était
+    # calculée deux fois, la première avec des axes vides pour apprendre les types, soit la
+    # couverture, les types et une requête de paires vide, deux fois (audit A7-36).
     matrix = None
     try:
-        types = [t["value"] for t in
-                 (concept_matrix(scenario_id, "", "", threshold).get("available_types") or [])]
-        rows = gaps_rows or (types[0] if types else "")
-        cols = gaps_cols or next((t for t in types if t != rows), rows)
+        types = concept_types(scenario_id, threshold)
+        rows, cols = default_axes(types, gaps_rows, gaps_cols)
         if rows:
-            matrix = concept_matrix(scenario_id, rows, cols, threshold)
+            matrix = concept_matrix(scenario_id, rows, cols, threshold, types=types)
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"evidence_report matrix {scenario_id}: {e}")
 
     # L'entonnoir de screening (notices, doublons, écartés) vient des agrégats SQL du
-    # brief structuré, qui les calcule déjà. Pas de second passage lourd, et pas de LLM.
+    # brief structuré, LU DANS SON CACHE d'abord : le portrait est rangé, avec son
+    # empreinte, par l'onglet Preuves et le pipeline, et le rapport le recalculait à chaque
+    # appel (six agrégats sur tout le corpus, audit A7-36). Absent ou périmé, il est
+    # calculé ici, sans être rangé : un GET de rapport n'écrit rien. Pas de LLM.
     funnel = None
     try:
-        from .evidence import _build_evidence_brief
-        funnel = (_build_evidence_brief(scenario_id) or {}).get("corpus_stats")
+        from .evidence import _build_evidence_brief, cached_evidence_brief
+        portrait = cached_evidence_brief(scenario_id)
+        if portrait is None:
+            portrait = _build_evidence_brief(scenario_id) or {}
+        funnel = portrait.get("corpus_stats")
     except Exception as e:                                   # noqa: BLE001
         logger.info(f"evidence_report funnel {scenario_id}: {e}")
 
