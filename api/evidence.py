@@ -20,7 +20,7 @@ from .gesica import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles
 from .pico_map import json_completion
 from llm_usage import model_for as _model
-from llm_usage import reasoning_effort_for as _reasoning_effort_for
+from llm_usage import provenance as _provenance
 
 # ─────────────────────────────────────────────────────────────────────────────
 # What a claim is allowed to assert
@@ -1056,10 +1056,15 @@ Retourne UNIQUEMENT le JSON valide."""
         # par l'interface, donc la latence ne bloque personne.
         client = _OAI(timeout=300.0, purpose="evidence_brief")
         _beat("llm")
+        # The model is read once for the generation: the shorter retry goes to the same one,
+        # and the provenance below names what this generation asked for. Each answer is kept:
+        # the last one is the text of the brief, and it names the model that served it.
+        write_model = _model("write")
+        answers: list[Any] = []
 
         def _ask(messages):
-            return client.chat.completions.create(
-                model=_model("write"),
+            answer = client.chat.completions.create(
+                model=write_model,
                 messages=messages,
                 temperature=0.2,
                 # 3000 coupait le brief EN PLEINE CHAÎNE : les dix-sept champs demandés
@@ -1072,6 +1077,8 @@ Retourne UNIQUEMENT le JSON valide."""
                 max_tokens=12000,
                 response_format={"type": "json_object"},
             )
+            answers.append(answer)
+            return answer
 
         # Coupé malgré tout au plafond : redemandé une fois, plus court, plutôt que perdu.
         brief = _json.loads(json_completion(
@@ -1110,9 +1117,12 @@ Retourne UNIQUEMENT le JSON valide."""
             # et c'est le champ de provenance qu'un article reprend. Le test qui interdit
             # les noms de modèles en dur ne cherchait que les affectations `model = "..."`
             # et passait devant une valeur de dictionnaire.
-            "model": _model("write"),
-            # Claude's effort for its role when Claude wrote it, the OpenAI setting otherwise.
-            "reasoning_effort": _reasoning_effort_for(_model("write")) or "api-default",
+            # Read off the answer, not the setting: the model that served it (with Claude's
+            # server-side refusal fallback, another model than the one asked for, then named
+            # in `fallback_from`), its provider, and the effort the request was actually sent
+            # at (`llm_usage.provenance`): `model`, `provider`, `reasoning_effort`, and for
+            # Claude `thinking`.
+            **_provenance(answers[-1] if answers else None, write_model),
             # Le plafond que le barème des affirmations a appliqué : sans lui, une force
             # « Faible » ne se distingue pas d'un plafonnement par le corpus.
             "grade_ceiling": _ceiling_label,

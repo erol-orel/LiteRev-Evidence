@@ -243,7 +243,8 @@ def test_the_claude_prices_and_the_unpriced_models_of_each_provider(monkeypatch)
     assert llm_usage.price_of(OPUS) == (4.0, 20.0) and llm_usage.price_of(SONNET) == (2.0, 10.0)
     assert llm_usage.price_detail_of(OPUS)["cache_read"] == 0.20, "Opus 5.5 reads at 0.05x"
     assert llm_usage.price_of("claude-opus-5") == (5.0, 25.0), "a fallback target is priced"
-    assert llm_usage.price_of("claude-next-ultra") == (5.0, 25.0), "an unknown Claude model: the dearest Claude"
+    assert llm_usage.price_of("claude-next-ultra") == (10.0, 50.0), \
+        "an unknown Claude model: the dearest Claude list price, not the dearest of the table"
     assert llm_usage.price_of("gpt-9-ultra") == (2.0, 8.0), "an unknown other model: the dearest OpenAI"
     assert llm_usage.price_of("anthropic/claude-haiku-5-5") == (0.10, 0.50)
 
@@ -258,7 +259,38 @@ def test_the_price_override_reaches_a_claude_model_in_both_forms(monkeypatch):
     sonnet = llm_usage.price_detail_of(SONNET)
     assert (sonnet["input"], sonnet["output"], sonnet["cache_read"]) == (3.0, 15.0, 0.3)
     assert sonnet["cache_write"] == pytest.approx(3.75), "derived in proportion"
-    assert llm_usage.price_of("claude-x") == (5.0, 25.0), "an unreadable entry is ignored"
+    assert llm_usage.price_of("claude-x") == (10.0, 50.0), "an unreadable entry is ignored"
+
+
+
+def test_a_claude_model_the_table_does_not_carry_is_charged_the_dearest_claude_list_price(
+        claude, monkeypatch, caplog):
+    """LLM_CLAUDE_MODEL_WRITE=claude-fable-5-1 is a model the skill documents at $10 / $50, and
+    the table carries none dearer than $5 / $25 (Opus 5, Opus 4.8): charged at the table's
+    dearest, it counted half its cost, and the daily ceiling let twice its dollars through."""
+    import logging
+
+    monkeypatch.setenv("LLM_CLAUDE_MODEL_WRITE", "claude-fable-5-1")
+    assert max(c["output"] for m, c in llm_usage.CLAUDE_PRICES_USD_PER_MTOK.items()) < 50.0
+    with caplog.at_level(logging.WARNING, logger="llm-usage"):
+        first = llm_usage.price_detail_of("claude-fable-5-1")
+        llm_usage.price_detail_of("claude-fable-5-1")
+    assert (first["input"], first["output"]) == llm_usage.CLAUDE_UNPRICED_USD_PER_MTOK == (10.0, 50.0)
+    assert (first["cache_read"], first["cache_write"]) == (pytest.approx(1.0), pytest.approx(12.5)), \
+        "the cache rates derived from it, never cheaper than the documented 0.025x read"
+    said = [r.getMessage() for r in caplog.records if "claude-fable-5-1" in r.getMessage()]
+    assert len(said) == 1 and "$10.00 / $50.00" in said[0], "one warning, with the price charged"
+    # The panel's switch quotes it, and the ceiling counts it, at that price.
+    assert llm_usage.prices_by_provider()["write"]["anthropic"] == {"input": 10.0, "output": 50.0}
+    llm_usage.record("brief:chat", "claude-fable-5-1",
+                     type("U", (), {"prompt_tokens": 100_000, "completion_tokens": 100_000,
+                                    "total_tokens": 200_000})())
+    assert llm_usage.spend_today_usd() == pytest.approx(1.0 + 5.0)
+    # A dearer Claude price named in LLM_PRICES_JSON still wins; OpenAI's unknown models keep
+    # the dearest OpenAI price.
+    monkeypatch.setenv("LLM_PRICES_JSON", '{"claude-future-max": [20, 100]}')
+    assert llm_usage.price_of("claude-next-ultra") == (20.0, 100.0)
+    assert llm_usage.price_of("gpt-9-ultra") == (2.0, 8.0)
 
 
 # ── The ceiling and the brake refuse a Claude call before it is made ─────────

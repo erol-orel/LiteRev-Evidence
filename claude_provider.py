@@ -269,20 +269,25 @@ def _thinks(thinking: dict[str, str] | None) -> bool:
     return thinking is None or thinking["type"] != "disabled"
 
 
+def sent_settings(request: dict) -> dict[str, Any]:
+    """What a built Claude request (`build_request`) carries besides its text: `effort` (None:
+    none sent, the model's default), `thinking` ("off", "adaptive", or "default" when none is
+    sent) and `fallback` (the server-side refusal fallback). A fallback model runs the same
+    request, at the same effort."""
+    thinking = request.get("thinking")
+    return {"effort": (request.get("output_config") or {}).get("effort"),
+            "thinking": ("default" if not thinking
+                         else "off" if thinking.get("type") == "disabled" else thinking.get("type")),
+            "fallback": bool(request.get("fallbacks"))}
+
+
 def request_settings(model: str) -> dict[str, Any]:
     """What a request of the call sites (none sends an effort) to this Claude model is sent
-    besides its own text, as `build_request` decides it: `effort` (None: none sent, the
-    model's default), `thinking` ("off", "adaptive", or "default" when none is sent) and
-    `fallback` (the server-side refusal fallback). For the admin panel and /health, which say
-    that the panel's reasoning effort, OpenAI's setting, does not reach Claude."""
-    role = llm_usage.claude_role_of(model) or "bulk"
-    profile = _profile(model)
-    effort = _effort({}, role)
-    thinking = _thinking_of(profile, effort)
-    return {"effort": effort if profile else None,
-            "thinking": "default" if thinking is None else ("off" if thinking["type"] == "disabled"
-                                                            else thinking["type"]),
-            "fallback": bool(profile.get("fallback"))}
+    besides its own text, read off the request `build_request` makes (`sent_settings`). For the
+    admin panel, /health and the records that name an extractor (scripts/gold_standard.py),
+    which say that the panel's reasoning effort, OpenAI's setting, does not reach Claude."""
+    request, _, _ = build_request({"model": model, "messages": [{"role": "user", "content": "."}]})
+    return sent_settings(request)
 
 
 def build_request(kwargs: dict) -> tuple[dict, bool, bool]:
@@ -400,10 +405,29 @@ def _refusal_category(message: Any) -> str | None:
     return getattr(details, "category", None) if details is not None else None
 
 
-def to_completion(message: Any, requested_model: str, json_object: bool = False) -> SimpleNamespace:
+def fallback_served(message: Any) -> bool:
+    """Whether a fallback model, not the one requested, served this answer: a `fallback_message`
+    entry in `usage.iterations`, the signal the API documents (a turn served by the fallback
+    from its start carries no fallback block), on an answer that is not a refusal (a fallback
+    model can decline too)."""
+    if getattr(message, "stop_reason", None) == "refusal":
+        return False
+    usage = getattr(message, "usage", None)
+    entries = getattr(usage, "iterations", None) if usage is not None else None
+    return any(getattr(entry, "type", None) == "fallback_message" for entry in (entries or []))
+
+
+def to_completion(message: Any, requested_model: str, json_object: bool = False,
+                  request: dict | None = None) -> SimpleNamespace:
     """A Claude message as the OpenAI completion the call sites read. The text is the text
     blocks in order (thinking, redacted thinking and fallback markers are not text); a refusal
-    has none, even after a partial."""
+    has none, even after a partial.
+
+    For a record of what wrote it (`llm_usage.provenance`): `model` is the model that SERVED
+    the answer, as the API names it (a refusal fallback answers on another model inside the
+    same call), `requested_model` the one asked for, `fallback_from` the requested model when a
+    fallback served (else None), and `sent` what the request carried besides its text
+    (`sent_settings`: the effort and the thinking actually sent), None when not given."""
     stop = getattr(message, "stop_reason", None)
     text = "".join(str(getattr(b, "text", "") or "") for b in (getattr(message, "content", None) or [])
                    if getattr(b, "type", None) == "text")
@@ -416,6 +440,9 @@ def to_completion(message: Any, requested_model: str, json_object: bool = False)
     return SimpleNamespace(
         id=getattr(message, "id", None), object="chat.completion", provider="anthropic",
         model=str(getattr(message, "model", None) or requested_model), stop_reason=stop,
+        requested_model=requested_model,
+        fallback_from=requested_model if fallback_served(message) else None,
+        sent=sent_settings(request) if request is not None else None,
         choices=[SimpleNamespace(index=0, finish_reason=_FINISH.get(stop or "", "stop"),
                                  message=SimpleNamespace(role="assistant", content=text))],
         usage=usage_of(message, requested_model))
@@ -760,7 +787,7 @@ def create(kwargs: dict, timeout: float | None = None):
     except Exception as exc:                     # noqa: BLE001 - translated, or re-raised as is
         _raise_translated(exc, model)
     _raise_if_declined(message, model)
-    return to_completion(message, model, json_object)
+    return to_completion(message, model, json_object, request)
 
 
 async def acreate(kwargs: dict, timeout: float | None = None):
@@ -792,4 +819,4 @@ async def acreate(kwargs: dict, timeout: float | None = None):
             except Exception as e:               # noqa: BLE001 - closing never fails a call
                 logger.debug(f"Claude client close: {type(e).__name__}")
     _raise_if_declined(message, model)
-    return to_completion(message, model, json_object)
+    return to_completion(message, model, json_object, request)

@@ -71,7 +71,7 @@ def _extraction_config() -> dict:
     prompt, and it does not survive either of them changing. Recording this is what lets
     a reader of the paper know which system the figures describe, and lets the next run
     notice that the system moved."""
-    from llm_usage import model_for, reasoning_effort
+    from llm_usage import call_settings, model_for
     try:
         from api.variables import _EPI_EXTRACT_SYSTEM
         prompt_hash = hashlib.sha256(_EPI_EXTRACT_SYSTEM.encode("utf-8")).hexdigest()[:16]
@@ -80,8 +80,14 @@ def _extraction_config() -> dict:
     # The effort belongs here next to the model: the same model at a different reasoning
     # effort is a different extractor, and at anything but "none" it stops being
     # reproducible at all, because the temperature and seed are then refused and dropped.
-    return {"model": model_for("bulk"), "prompt_sha": prompt_hash,
-            "reasoning_effort": reasoning_effort() or "api-default",
+    # It is the effort the bulk role is SENT at under its provider (`call_settings`): the
+    # panel's reasoning effort is OpenAI's setting, and a Claude model never reads it (bulk
+    # on Claude Haiku 5.5 is sent effort medium with thinking off, and no temperature or
+    # seed at any effort).
+    model = model_for("bulk")
+    sent = call_settings(model)
+    return {"model": model, "provider": sent["provider"], "prompt_sha": prompt_hash,
+            "reasoning_effort": sent["reasoning_effort"], "thinking": sent["thinking"],
             "regex_fingerprint": _regex_fingerprint()}
 
 
@@ -388,7 +394,9 @@ def cmd_score(args: argparse.Namespace) -> int:
 
     was = sample.get("extraction_config") or {}
     now = _extraction_config()
-    moved = [k for k in ("model", "prompt_sha") if was.get(k) and was[k] != now[k]]
+    # A sample drawn before a field was recorded is compared on the fields it has.
+    moved = [k for k in ("provider", "model", "reasoning_effort", "thinking", "prompt_sha")
+             if was.get(k) and was[k] != now.get(k)]
     if moved:
         print(f"WARNING: the extraction has changed since the sample was drawn "
               f"({', '.join(f'{k}: {was[k]} -> {now[k]}' for k in moved)}).\n"

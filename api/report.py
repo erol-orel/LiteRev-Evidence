@@ -116,6 +116,7 @@ _REPORT_STRINGS = {
         "funnel": {"total": "Notices du corpus", "duplicates": "Doublons",
                    "excluded": "Écartés au screening", "pending": "En attente de screening"},
         "model": "modèle de rédaction `{m}`",
+        "model_fallback": "modèle de rédaction `{m}` (à la place de `{r}`, qui a décliné la demande)",
         "effort": "effort de raisonnement `{e}`",
         "ceiling": "plafond de certitude du corpus `{c}`",
         "not_recorded": "non renseigné",
@@ -190,6 +191,7 @@ _REPORT_STRINGS = {
         "funnel": {"total": "Records in the corpus", "duplicates": "Duplicates",
                    "excluded": "Excluded at screening", "pending": "Awaiting screening"},
         "model": "writing model `{m}`",
+        "model_fallback": "writing model `{m}` (in place of `{r}`, which declined the request)",
         "effort": "reasoning effort `{e}`",
         "ceiling": "corpus certainty ceiling `{c}`",
         "not_recorded": "not recorded",
@@ -500,7 +502,11 @@ def build_report(brief: dict, digest: dict, matrix: dict | None, funnel: dict | 
                 facts.append(f"{s['funnel'][fkey]}{sep}{funnel[fkey]}")
     if facts:
         lines += ["- " + "\n- ".join(facts), ""]
-    model_bits = [s["model"].format(m=meta.get("model", s["not_recorded"]))]
+    # The model that served the brief; with Claude's server-side refusal fallback, another
+    # than the one asked for, which is then named too.
+    written_by = meta.get("model", s["not_recorded"])
+    model_bits = [s["model_fallback"].format(m=written_by, r=meta["fallback_from"])
+                  if meta.get("fallback_from") else s["model"].format(m=written_by)]
     if meta.get("reasoning_effort"):
         model_bits.append(s["effort"].format(e=meta["reasoning_effort"]))
     if meta.get("grade_ceiling"):

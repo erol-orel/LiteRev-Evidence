@@ -253,12 +253,52 @@ def claude_role_of(model: str | None) -> str | None:
     return None
 
 
-def reasoning_effort_for(model: str | None) -> str:
-    """The effort a call to this model is made at: its role's Claude effort for a Claude
-    model, the OpenAI setting (`reasoning_effort`) otherwise. For provenance records."""
-    if is_claude_model(model):
-        return CLAUDE_ROLE_EFFORT.get(claude_role_of(model) or "bulk", "medium")
-    return reasoning_effort()
+def call_settings(model: str | None) -> dict[str, Any]:
+    """How a call of the call sites (none sends an effort of its own) to this model is
+    actually sent, for a record that names what produced an answer (the evidence brief's
+    `_meta`, the gold standard's extractor): `provider`, `reasoning_effort` and `thinking`.
+
+    A Claude model: what `claude_provider` sends it (`request_settings`), its role's effort
+    with its profile's thinking (bulk on Haiku 5.5: effort medium, thinking off), or
+    "model-default" for a model it sends no effort; never the panel's reasoning effort, which is
+    OpenAI's and does not reach Claude. An OpenAI model: the effort `shape_chat_kwargs` leaves in
+    the request, "api-default" when none is sent (the setting `default`, or a model of the old
+    shape, which takes none), and no `thinking`."""
+    name = str(model or "")
+    if is_claude_model(name):
+        import claude_provider                       # never imports the SDK
+        said = claude_provider.request_settings(name)
+        return {"provider": "anthropic", "reasoning_effort": said["effort"] or "model-default",
+                "thinking": said["thinking"]}
+    shaped = shape_chat_kwargs({"model": name})
+    return {"provider": "openai", "reasoning_effort": shaped.get("reasoning_effort") or "api-default",
+            "thinking": None}
+
+
+def provenance(response: Any, requested_model: str) -> dict[str, Any]:
+    """Who wrote an answer, and how, for a record people quote (the evidence brief's `_meta` and
+    its report): `model`, the model that SERVED it as the answer names it (a Claude refusal
+    fallback answers on another model than the one asked for, inside the same call; OpenAI names
+    its dated snapshot), else `requested_model`; `provider`; `reasoning_effort`, the effort the
+    request was actually sent at (the one `claude_provider` sent, which a fallback model ran too;
+    for OpenAI, `call_settings`); for Claude, `thinking`; and `fallback_from`, the model asked for,
+    only when a fallback served the answer."""
+    requested = str(requested_model or "")
+    said = getattr(response, "model", None)
+    served = said.strip() if isinstance(said, str) and said.strip() else requested
+    settings = call_settings(requested)
+    sent = getattr(response, "sent", None)
+    if settings["provider"] == "anthropic" and isinstance(sent, dict):
+        settings.update(reasoning_effort=sent.get("effort") or "model-default",
+                        thinking=sent.get("thinking") or settings["thinking"])
+    out: dict[str, Any] = {"model": served, "provider": settings["provider"],
+                           "reasoning_effort": settings["reasoning_effort"]}
+    if settings["thinking"]:
+        out["thinking"] = settings["thinking"]
+    replaced = getattr(response, "fallback_from", None)
+    if settings["provider"] == "anthropic" and isinstance(replaced, str) and replaced:
+        out["fallback_from"] = replaced
+    return out
 
 
 def answers_reproducible(model: str | None) -> bool:
@@ -920,6 +960,14 @@ CLAUDE_PRICES_USD_PER_MTOK: dict[str, dict[str, float]] = {
     "claude-opus-4-8": {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
 }
 
+#: The least a Claude model the table does not carry is charged, input and output: the dearest
+#: list price the Claude API documents, $10 / $50 per million tokens (Claude Fable 5.1 and
+#: Claude Fable 5, Claude Mythos 5.1 and Claude Mythos 5: shared/models.md of the claude-api
+#: skill). The dearest Claude price of the table alone, $5 / $25 (Opus 5, Opus 4.8), would
+#: charge an LLM_CLAUDE_MODEL_* naming one of those at half its price, and the daily ceiling
+#: would let twice its dollars through. A price table naming a dearer Claude model still wins.
+CLAUDE_UNPRICED_USD_PER_MTOK: tuple[float, float] = (10.00, 50.00)
+
 #: The owner's decision of 29 October 2026.
 DEFAULT_DAILY_COST_BUDGET_USD = 10.0
 #: Geneva's zone: the day the budget counts starts at midnight there, not at midnight UTC.
@@ -1118,14 +1166,17 @@ def _is_embedding_model(name: str) -> bool:
 def unpriced_price(table: dict[str, tuple[float, float]] | None = None,
                    claude: bool = False) -> tuple[float, float]:
     """What a model absent from the table is charged: the most expensive chat input and
-    output prices of the table, among the models of its own provider (an unknown Claude model
-    at the dearest Claude price, any other at the dearest other chat price). An unpriced model
-    must never spend freely, and a new model is more often dearer than the cheapest one."""
+    output prices of the table, among the models of its own provider (any other model at the
+    dearest other chat price), and an unknown Claude model never less than the dearest Claude
+    list price the API documents (`CLAUDE_UNPRICED_USD_PER_MTOK`). An unpriced model must never
+    spend freely, and a new model is more often dearer than the cheapest one."""
     table = table if table is not None else prices()
     chat = ([p for m, p in table.items() if not _is_embedding_model(m) and is_claude_model(m) == claude]
             or [p for m, p in table.items() if not _is_embedding_model(m)] or list(table.values()))
     if not chat:
-        return DEFAULT_PRICES_USD_PER_MTOK["gpt-4.1"]
+        chat = [DEFAULT_PRICES_USD_PER_MTOK["gpt-4.1"]]
+    if claude:
+        chat = [*chat, CLAUDE_UNPRICED_USD_PER_MTOK]
     return max(p[0] for p in chat), max(p[1] for p in chat)
 
 
@@ -1151,9 +1202,11 @@ def price_detail_of(model: str) -> dict[str, float | None]:
         return cards[snap.group("base")]
     claude = is_claude_model(name)
     fallback = unpriced_price(claude=claude)
-    _warn_once(f"unpriced:{name}", f"no price for the model {model!r}: it is charged at the most "
-               f"expensive {'Claude' if claude else 'chat'} price of the table (${fallback[0]:.2f} / "
-               f"${fallback[1]:.2f} per million tokens) until LLM_PRICES_JSON names it")
+    said = ("the dearest Claude list price" if claude
+            else "the most expensive chat price of the table")
+    _warn_once(f"unpriced:{name}", f"no price for the model {model!r}: it is charged at {said} "
+               f"(${fallback[0]:.2f} / ${fallback[1]:.2f} per million tokens) until "
+               "LLM_PRICES_JSON names it")
     return _full_card({"input": fallback[0], "output": fallback[1]}, claude)
 
 

@@ -140,3 +140,64 @@ def test_a_malformed_observation_is_dropped_rather_than_crashing_the_score():
                                             {"article_id": 9, "value": 3.0}]}}},
         ["r0"])
     assert out == {9: {"r0": 3.0}}
+
+
+# ── WHAT was validated: the extractor as it is sent ─────────────────────────
+
+def test_the_extractor_recorded_is_the_one_the_bulk_role_is_sent_under_its_provider(monkeypatch):
+    """The record named a Claude model beside the panel's reasoning effort, OpenAI's setting,
+    which no Claude request carries: a paper would have reported an extractor that never ran.
+    It now records the provider and what the bulk role is actually sent under it."""
+    import claude_provider as cp
+    import llm_usage
+
+    for var in ("LLM_MODEL_BULK", "LLM_CLAUDE_MODEL_BULK"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "high")
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "openai")
+    cfg = gs._extraction_config()
+    assert (cfg["provider"], cfg["model"], cfg["reasoning_effort"], cfg["thinking"]) == (
+        "openai", "gpt-5.6-luna", "high", None)
+
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "anthropic")
+    cfg = gs._extraction_config()
+    assert (cfg["provider"], cfg["model"], cfg["reasoning_effort"], cfg["thinking"]) == (
+        "anthropic", "claude-haiku-5-5", "medium", "off"), "never the panel's effort"
+    # The same as the request the adapter builds for the extraction.
+    req, _, _ = cp.build_request({"model": cfg["model"], "messages": [{"role": "user", "content": "x"}]})
+    assert req["output_config"]["effort"] == cfg["reasoning_effort"]
+    assert req["thinking"] == {"type": "disabled"}
+
+
+def test_the_score_says_when_the_provider_or_the_effort_moved_since_the_sample(monkeypatch, tmp_path, capsys):
+    import json as _json
+
+    import llm_usage
+
+    for var in ("LLM_MODEL_BULK", "LLM_CLAUDE_MODEL_BULK"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "none")
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "openai")
+    sample = {"parameters": gs._params(), "regex_fingerprint": gs._regex_fingerprint(),
+              "extraction_config": gs._extraction_config()}
+    (tmp_path / "sample.json").write_text(_json.dumps(sample), encoding="utf-8")
+    args = type("A", (), {"out": str(tmp_path)})()
+
+    assert gs.cmd_score(args) == 1, "no annotation workbook yet"
+    assert "WARNING" not in capsys.readouterr().out, "the same extractor"
+
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "medium")
+    gs.cmd_score(args)
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "reasoning_effort: none -> medium" in out
+
+    monkeypatch.setattr(llm_usage, "llm_provider", lambda: "anthropic")
+    gs.cmd_score(args)
+    out = capsys.readouterr().out
+    assert "provider: openai -> anthropic" in out and "model: gpt-5.6-luna -> claude-haiku-5-5" in out
+
+    # A sample drawn before the provider was recorded is compared on the fields it has.
+    del sample["extraction_config"]["provider"]
+    (tmp_path / "sample.json").write_text(_json.dumps(sample), encoding="utf-8")
+    gs.cmd_score(args)
+    assert "provider:" not in capsys.readouterr().out

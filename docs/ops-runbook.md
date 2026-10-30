@@ -607,12 +607,18 @@ unusable scoring question from Claude is asked again at the next populate instea
 remembered, and an untranslatable variables spec is remembered only after two unusable answers
 in a row. The panel's `LLM_REASONING_EFFORT` is OpenAI's setting: each Claude role thinks at
 its own effort (bulk medium with thinking off, write medium, chat low), which the panel shows
-under each Claude model and `/health` reports role by role (`llm_requests`).
+under each Claude model and `/health` reports role by role (`llm_requests`). The evidence
+brief's provenance (`_meta`, and the report's methods) names the model that served it, read
+off the answer: when Opus 5.5 declines and the server-side fallback writes the brief, that
+model, with `fallback_from`, and the effort the request was sent at. `scripts/gold_standard.py`
+records the provider, the effort and the thinking the bulk role is sent at under it.
 
 One meter, one ceiling, one brake. Every Claude call is recorded in `llm_usage` (its model,
 purpose and tokens, with the cache reads and writes in `cache_read_tokens` and
 `cache_write_tokens`, parts of `prompt_tokens`), priced from `llm_usage.py`'s table
-(`LLM_PRICES_JSON` still overrides), counted by `LLM_DAILY_COST_BUDGET_USD` and refused by the
+(`LLM_PRICES_JSON` still overrides; a Claude model the table does not carry, an
+`LLM_CLAUDE_MODEL_*` naming another, is charged $10 / $50, the dearest Claude list price,
+until `LLM_PRICES_JSON` names it), counted by `LLM_DAILY_COST_BUDGET_USD` and refused by the
 brake and by `OPENAI_ENABLED=0`, before any request. A call that fails after Claude began to
 answer (an overload inside a stream, a dropped connection, a refusal) is recorded too, at what
 it had been billed. The monitor shows today's spend per provider under the spend bar, and the
