@@ -67,6 +67,16 @@ abandoned), and the consumers skip a chunk without choices (`_answer_events`,
 api/assistant.py). A stream the API answered without a usage chunk is still a row at zero
 tokens, so the gap is visible in the table rather than absent from it. The assistant's
 streamed answers were the one spender the daily budget could not see.
+
+Two providers, one meter (29 October 2026). LLM_PROVIDER, a setting of the admin panel
+("openai" by default), hands the three chat roles to Claude: `model_for` then answers the
+Claude model of the role (`_CLAUDE_MODEL_ROLES`), and a chat request naming a Claude model is
+sent by `claude_provider`, the one module that imports the Anthropic SDK, which translates the
+OpenAI-shaped request of the call sites and hands back an OpenAI-shaped answer. It passes
+through the same switch, brake and ceiling first and is recorded in the same table, priced
+from the same table (`CLAUDE_PRICES_USD_PER_MTOK`, cache reads and writes included).
+Embeddings stay on OpenAI whatever the setting: every vector of document_chunk was made by
+text-embedding-3-small, and Anthropic offers no embedding model.
 """
 from __future__ import annotations
 
@@ -78,6 +88,7 @@ import re
 import threading
 import time
 from datetime import date, datetime, time as dtime, timedelta, timezone
+from typing import Any
 
 # The admin panel's overrides (PUT /admin/limits): the daily cost ceiling, the emergency brake
 # and the reasoning effort are read through it. A top-level module that imports nothing of the
@@ -130,16 +141,74 @@ CHAT_ROLES = ("bulk", "write", "chat")
 EMBEDDING_ROLE = "embedding"
 
 
-def model_for(role: str) -> str:
-    """The model to use for a job, overridable per role by environment variable.
+#: The providers that can answer the chat roles (the admin panel's LLM_PROVIDER). One tuple,
+#: held by runtime_settings, which may not import this module.
+PROVIDERS = runtime_settings.PROVIDER_CHOICES
 
-    Read at CALL time, not at import: a deployment can change a model and restart the
-    API without a code change, which is the point of having this at all."""
+#: The Claude model of each chat role, when the provider is "anthropic" (the owner's decision
+#: of 29 October 2026, each overridable like the OpenAI ones). No embedding role: Anthropic has
+#: no embedding model, and the vectors already stored are text-embedding-3-small's.
+_CLAUDE_MODEL_ROLES = {
+    # Thousands of calls whose JSON code consumes: the cheapest model, $0.10 / $0.50 per
+    # million tokens (prompts up to 100K tokens; $0.50 / $2.50 above), thinking off.
+    "bulk": ("LLM_CLAUDE_MODEL_BULK", "claude-haiku-5-5"),
+    # Few calls, prose people read and quote: $4 / $20, thinking always on, effort medium.
+    "write": ("LLM_CLAUDE_MODEL_WRITE", "claude-opus-5-5"),
+    # The assistant: interactive, latency counts: $2 / $10, effort low.
+    "chat": ("LLM_CLAUDE_MODEL_CHAT", "claude-sonnet-5-5"),
+}
+
+#: The roles Claude can answer: the ones a refusal of the Anthropic account (its credit, its key)
+#: concerns, and pauses (`api.core._pause_after_llm_error`). Never the embedding role.
+CLAUDE_ROLES = tuple(_CLAUDE_MODEL_ROLES)
+
+#: How hard a Claude model thinks for each role (`output_config.effort`), written out where the
+#: API's default would do the same, since a default can move with the next model: medium is
+#: Haiku 5.5's and Opus 5.5's default, low the level the skill gives for chat on Sonnet 5.5.
+CLAUDE_ROLE_EFFORT = {"bulk": "medium", "write": "medium", "chat": "low"}
+
+
+def llm_provider() -> str:
+    """Which provider answers the chat roles now: "openai" or "anthropic". The admin panel's
+    override first (runtime_settings, read at every call: a switch applies to the next call,
+    no restart), else LLM_PROVIDER, else "openai"."""
+    return runtime_settings.value("LLM_PROVIDER")
+
+
+def _role_entry(role: str) -> tuple[str, str]:
     try:
-        var, default = _MODEL_ROLES[role]
+        return _MODEL_ROLES[role]
     except KeyError:
         raise ValueError(f"unknown model role {role!r}; known: {sorted(_MODEL_ROLES)}") from None
+
+
+def openai_model_for(role: str) -> str:
+    """The OpenAI model of a role, whatever the provider (the embedding role's always)."""
+    var, default = _role_entry(role)
     return os.getenv(var) or default
+
+
+def claude_model_for(role: str) -> str | None:
+    """The Claude model of a chat role, whatever the provider; None for the embedding role."""
+    _role_entry(role)
+    if role not in _CLAUDE_MODEL_ROLES:
+        return None
+    var, default = _CLAUDE_MODEL_ROLES[role]
+    return os.getenv(var) or default
+
+
+def model_for(role: str) -> str:
+    """The model to use for a job, overridable per role by environment variable: the Claude
+    model of a chat role when the provider is "anthropic", the OpenAI one otherwise, and the
+    OpenAI embedding model always.
+
+    Read at CALL time, not at import: a deployment can change a model and restart the
+    API without a code change, which is the point of having this at all; and the provider
+    can change between two calls, from the admin panel."""
+    _role_entry(role)
+    if role in _CLAUDE_MODEL_ROLES and llm_provider() == "anthropic":
+        return claude_model_for(role)
+    return openai_model_for(role)
 
 
 def models_in_use() -> dict[str, str]:
@@ -147,6 +216,121 @@ def models_in_use() -> dict[str, str]:
     asked which models it is actually running, and recorded by any measurement that
     depends on them."""
     return {role: model_for(role) for role in _MODEL_ROLES}
+
+
+def models_by_provider() -> dict[str, dict[str, str | None]]:
+    """Each role's model under each provider, for the admin panel: {role: {"openai": model,
+    "anthropic": model or None}}; the embedding role has no Claude model."""
+    return {role: {"openai": openai_model_for(role), "anthropic": claude_model_for(role)}
+            for role in _MODEL_ROLES}
+
+
+def prices_by_provider() -> dict[str, dict[str, dict[str, float] | None]]:
+    """What each role's model costs under each provider, in dollars per million tokens, input and
+    output, from the price table the ceiling uses (`price_detail_of`, LLM_PRICES_JSON included):
+    {role: {"openai": {"input", "output"}, "anthropic": {...} or None}}, with the long-prompt
+    card where the model has one (`long_input`, `long_output`, and `long_above_tokens`, the
+    prompt size above which it applies: Haiku 5.5 bills a prompt over 100K tokens five times
+    its short price, and a long extraction prompt can pass it on Claude's tokenizer). For the
+    admin panel's switch, whose confirmation says what a change of provider costs before it is
+    made."""
+    out: dict[str, dict[str, dict[str, float] | None]] = {}
+    for role, models in models_by_provider().items():
+        out[role] = {}
+        for provider, model in models.items():
+            card = price_detail_of(model) if model else None
+            if not card:
+                out[role][provider] = None
+                continue
+            shown: dict[str, float] = {"input": float(card["input"]), "output": float(card["output"])}
+            if card.get("long_input") is not None and card.get("long_output") is not None:
+                shown.update(long_input=float(card["long_input"]), long_output=float(card["long_output"]),
+                             long_above_tokens=LONG_PROMPT_TOKENS)
+            out[role][provider] = shown
+    return out
+
+
+def is_claude_model(model: str | None) -> bool:
+    """True for a Claude model name (`claude-haiku-5-5`, `anthropic/claude-opus-5-5`): the
+    request goes to `claude_provider`, not to OpenAI."""
+    return _model_family(model or "").startswith("claude")
+
+
+def provider_of(model: str | None) -> str:
+    """The provider that serves this model name: "anthropic" for a Claude model, else "openai"."""
+    return "anthropic" if is_claude_model(model) else "openai"
+
+
+def claude_role_of(model: str | None) -> str | None:
+    """The chat role whose Claude model this is (write first, then chat, then bulk, should two
+    roles share one), or None. The call sites name a model, not a role; the role decides the
+    effort and the headroom a Claude request is given (`claude_provider`)."""
+    name = _model_family(model or "")
+    for role in ("write", "chat", "bulk"):
+        if _model_family(claude_model_for(role) or "") == name:
+            return role
+    return None
+
+
+def call_settings(model: str | None) -> dict[str, Any]:
+    """How a call of the call sites (none sends an effort of its own) to this model is
+    actually sent, for a record that names what produced an answer (the evidence brief's
+    `_meta`, the gold standard's extractor): `provider`, `reasoning_effort` and `thinking`.
+
+    A Claude model: what `claude_provider` sends it (`request_settings`), its role's effort
+    with its profile's thinking (bulk on Haiku 5.5: effort medium, thinking off), or
+    "model-default" for a model it sends no effort; never the panel's reasoning effort, which is
+    OpenAI's and does not reach Claude. An OpenAI model: the effort `shape_chat_kwargs` leaves in
+    the request, "api-default" when none is sent (the setting `default`, or a model of the old
+    shape, which takes none), and no `thinking`."""
+    name = str(model or "")
+    if is_claude_model(name):
+        import claude_provider                       # never imports the SDK
+        said = claude_provider.request_settings(name)
+        return {"provider": "anthropic", "reasoning_effort": said["effort"] or "model-default",
+                "thinking": said["thinking"]}
+    shaped = shape_chat_kwargs({"model": name})
+    return {"provider": "openai", "reasoning_effort": shaped.get("reasoning_effort") or "api-default",
+            "thinking": None}
+
+
+def provenance(response: Any, requested_model: str) -> dict[str, Any]:
+    """Who wrote an answer, and how, for a record people quote (the evidence brief's `_meta` and
+    its report): `model`, the model that SERVED it as the answer names it (a Claude refusal
+    fallback answers on another model than the one asked for, inside the same call; OpenAI names
+    its dated snapshot), else `requested_model`; `provider`; `reasoning_effort`, the effort the
+    request was actually sent at (the one `claude_provider` sent, which a fallback model ran too;
+    for OpenAI, `call_settings`); for Claude, `thinking`; and `fallback_from`, the model asked for,
+    only when a fallback served the answer."""
+    requested = str(requested_model or "")
+    said = getattr(response, "model", None)
+    served = said.strip() if isinstance(said, str) and said.strip() else requested
+    settings = call_settings(requested)
+    sent = getattr(response, "sent", None)
+    if settings["provider"] == "anthropic" and isinstance(sent, dict):
+        settings.update(reasoning_effort=sent.get("effort") or "model-default",
+                        thinking=sent.get("thinking") or settings["thinking"])
+    out: dict[str, Any] = {"model": served, "provider": settings["provider"],
+                           "reasoning_effort": settings["reasoning_effort"]}
+    if settings["thinking"]:
+        out["thinking"] = settings["thinking"]
+    replaced = getattr(response, "fallback_from", None)
+    if settings["provider"] == "anthropic" and isinstance(replaced, str) and replaced:
+        out["fallback_from"] = replaced
+    return out
+
+
+def answers_reproducible(model: str | None) -> bool:
+    """Whether a call to this model that asks for temperature 0 and a seed is sent them, so that
+    the same request gives the same answer again (as far as OpenAI's seed promises): an OpenAI
+    model of the old request shape, or of the new one at reasoning effort "none". Only then may
+    a caller remember an unusable answer for good, as the scoring question and the variables'
+    translation do. False for a Claude model (`claude_provider` drops the temperature and the
+    seed, which the API version the SDK sends refuses), and for an OpenAI model that reasons
+    (`shape_chat_kwargs` strips them): a second call may well answer."""
+    if is_claude_model(model):
+        return False
+    return legacy_request_shape(model or "") or reasoning_effort() == "none"
 
 
 # ── The request shape each generation of model accepts ───────────────────────
@@ -342,19 +526,46 @@ def request_policy() -> dict:
     process about the models it is pointed at.
 
     Reported by /health: a deployment repairing every call is a deployment whose model
-    configuration is wrong, and that is otherwise visible only in the logs."""
+    configuration is wrong, and that is otherwise visible only in the logs. When Claude answers
+    a chat role, `reasoning_effort` and `sampling_params` are given per role (a Claude role's
+    effort is its own, its temperature dropped), `claude_thinking` says whether each Claude
+    role thinks, and `openai_reasoning_effort` is the panel's setting, which only OpenAI reads."""
     effort = reasoning_effort()
     with _REPAIRS_LOCK:
         learned = {model: {p: (r or "dropped") for p, r in params.items()}
                    for model, params in _REPAIRS.items()}
-    return {
+    chat_models = {role: model for role, model in models_in_use().items() if role != "embedding"}
+    policy: dict[str, Any] = {
+        "provider": llm_provider(),
         "reasoning_effort": effort or "api-default",
         "sampling_params": "sent" if effort == "none" else "stripped",
+        # A Claude request always takes `max_tokens` (claude_provider translates either name).
         "token_ceiling_param": {
-            role: ("max_tokens" if legacy_request_shape(model) else "max_completion_tokens")
-            for role, model in models_in_use().items() if role != "embedding"},
+            role: ("max_tokens" if (is_claude_model(model) or legacy_request_shape(model))
+                   else "max_completion_tokens")
+            for role, model in chat_models.items()},
         "learned_repairs": learned,
     }
+    if any(is_claude_model(model) for model in chat_models.values()):
+        # A role Claude answers never reads the panel's effort (OpenAI's setting): it thinks at
+        # its role's effort (`claude_provider.request_settings`), and no temperature reaches it.
+        # So the effort and the sampling are said role by role, and the OpenAI setting apart.
+        import claude_provider
+        efforts: dict[str, str] = {}
+        sampling: dict[str, str] = {}
+        thinking: dict[str, str] = {}
+        for role, model in chat_models.items():
+            if is_claude_model(model):
+                said = claude_provider.request_settings(model)
+                efforts[role] = said["effort"] or "model-default"
+                sampling[role] = "dropped"
+                thinking[role] = said["thinking"]
+            else:
+                efforts[role] = policy["reasoning_effort"]
+                sampling[role] = policy["sampling_params"]
+        policy.update(reasoning_effort=efforts, sampling_params=sampling, claude_thinking=thinking,
+                      openai_reasoning_effort=effort or "api-default")
+    return policy
 
 
 #: Set by `configure()` from main.py. Without it, recording is skipped (never fatal).
@@ -379,6 +590,11 @@ DDL = (
     )""",
     "CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage (ts DESC)",
     "CREATE INDEX IF NOT EXISTS idx_llm_usage_purpose_ts ON llm_usage (purpose, ts DESC)",
+    # The prompt tokens a Claude answer read from its prompt cache, and those it wrote there
+    # (migration d4b8e2f6a1c3). Both are PARTS of prompt_tokens, which stays the whole prompt as
+    # OpenAI counts it: priced at their own rates (`cost_usd`), 0 for every other row.
+    "ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS cache_write_tokens INTEGER NOT NULL DEFAULT 0",
 )
 
 
@@ -493,6 +709,69 @@ def json_content(response, label: str = "") -> str:
     return content
 
 
+# ── A provider's refusal, whichever provider ─────────────────────────────────
+#: What a failed call of a provider other than OpenAI is, for the readers below and for the
+#: application's pause (`api.core._pause_after_llm_error`), which never import its SDK.
+PROVIDER_ERROR_CATEGORIES = ("quota", "key", "configuration", "rate_limit", "timeout",
+                             "connection", "server", "bad_request")
+#: Categories after which the same call may well succeed later: never charged to the item.
+_TRANSIENT_CATEGORIES = frozenset({"quota", "key", "configuration", "rate_limit", "timeout",
+                                   "connection", "server"})
+
+#: The words a refusal for an exhausted Claude credit starts with: the reason of the pause it
+#: sets, as the monitor shows it.
+CREDIT_EXHAUSTED_MARKER = "Claude credit exhausted"
+#: Its sibling for a spend limit reached (the owner's own in the Anthropic Console, or the usage
+#: tier's): the same long pause, the same lifting by a switch of provider, another remedy.
+SPEND_LIMIT_MARKER = "Claude spend limit reached"
+
+
+class LLMProviderError(RuntimeError):
+    """A call refused or left unanswered by a provider other than OpenAI (`claude_provider`
+    raises it from the Anthropic SDK's typed exceptions), in the categories the readers below
+    and the application's pause already know: `category` is one of PROVIDER_ERROR_CATEGORIES,
+    `status_code` the HTTP status when there was one.
+
+    A call that failed after the provider began to answer was billed anyway: `usage` is what
+    the provider had counted (an OpenAI-shaped usage, None when it counted nothing) and
+    `streamed_chars` the output received after that count. The metered client records them
+    before re-raising (`_end_of_failed_call`)."""
+
+    def __init__(self, message: str, *, category: str, provider: str = "anthropic",
+                 status_code: int | None = None, usage: Any = None, streamed_chars: int = 0):
+        super().__init__(message)
+        self.category = category if category in PROVIDER_ERROR_CATEGORIES else "bad_request"
+        self.provider = provider
+        self.status_code = status_code
+        self.usage = usage
+        self.streamed_chars = streamed_chars
+
+
+class LLMProviderQuotaExhausted(LLMProviderError):
+    """The provider's credit or quota is spent: every next call is refused the same way, so the
+    application takes its long common pause, as for OpenAI's `insufficient_quota`
+    (`api.core._is_openai_quota_error`). Never a silent switch to the other provider."""
+
+    def __init__(self, message: str, *, provider: str = "anthropic", status_code: int | None = None):
+        super().__init__(message, category="quota", provider=provider, status_code=status_code)
+
+
+class LLMProviderDeclined(LLMProviderError):
+    """The model declined the request (Claude's `stop_reason` "refusal", which no server-side
+    fallback recovered): no answer, and the same request would most likely be declined again,
+    so it is charged to the item like a malformed request. `refusal_category` is the policy
+    category the API gave (`bio`, `cyber`...), None when it gave none."""
+
+    def __init__(self, message: str, *, refusal_category: str | None = None, provider: str = "anthropic",
+                 usage: Any = None):
+        super().__init__(message, category="bad_request", provider=provider, usage=usage)
+        self.refusal_category = refusal_category
+
+
+def _provider_category(exc: BaseException) -> str | None:
+    return exc.category if isinstance(exc, LLMProviderError) else None
+
+
 # ── A failure that says nothing about the question asked ─────────────────────
 #: Exception classes (matched by name along the MRO, so the SDK is never imported here) of a
 #: call that never got an answer: the openai SDK's, httpx's and the standard library's.
@@ -519,7 +798,10 @@ def is_configuration_llm_error(exc: BaseException) -> bool:
     rights, the model name): a 401, 403 or 404, or the SDK class that carries one. Such a
     failure says nothing about the item, so it is never charged to it, and it repeats on every
     call until someone fixes the configuration, so a batch job stops at the first one instead
-    of failing through its whole queue (audit A5-01)."""
+    of failing through its whole queue (audit A5-01). A provider error says it by its category."""
+    category = _provider_category(exc)
+    if category is not None:
+        return category in ("key", "configuration")
     if any(c.__name__ in _CONFIG_CLASSES for c in type(exc).__mro__):
         return True
     status = getattr(exc, "status_code", None)
@@ -531,6 +813,9 @@ def is_key_llm_error(exc: BaseException) -> bool:
     every call made with it is refused, whatever the model. A 403 or a 404 is a configuration
     failure too, but it may concern one model only (a mistyped model name, a project without
     access to that model), and then says nothing about the calls made to the others."""
+    category = _provider_category(exc)
+    if category is not None:
+        return category == "key"
     if any(c.__name__ == "AuthenticationError" for c in type(exc).__mro__):
         return True
     status = getattr(exc, "status_code", None)
@@ -546,11 +831,18 @@ def is_transient_llm_error(exc: BaseException) -> bool:
     outages used to give up every article still in the queue.
 
     False for what repeats identically at temperature 0 and fixed seed: an answer cut at its
-    ceiling (`LLMTruncated`), an unreadable answer, a refused parameter. Those are charged."""
+    ceiling (`LLMTruncated`), an unreadable answer, a refused parameter. Those are charged.
+
+    A provider error (`LLMProviderError`, Claude's) is read by its category alone: a credit
+    exhausted, a key, the configuration, a rate limit, a timeout, a connection or a server error
+    are transient; a request the provider refused as malformed is charged."""
     if isinstance(exc, LLMCallBlocked):
         return True
     if isinstance(exc, LLMTruncated):
         return False
+    category = _provider_category(exc)
+    if category is not None:
+        return category in _TRANSIENT_CATEGORIES
     if is_configuration_llm_error(exc):
         return True
     if any(c.__name__ in _TRANSIENT_CLASSES for c in type(exc).__mro__):
@@ -708,6 +1000,35 @@ DEFAULT_PRICES_USD_PER_MTOK: dict[str, tuple[float, float]] = {
     "gpt-4o-mini": (0.15, 0.60),
 }
 
+#: A prompt above this many tokens is billed on a model's long-prompt card, where it has one
+#: (Claude Haiku 5.5: prompts up to 100K tokens at $0.10 / $0.50, longer ones at $0.50 /
+#: $2.50). One threshold for every model, so that a sum of calls can be priced exactly: the
+#: aggregations group the rows by it (`spend_today_usd`, `summary`, the admin monitor).
+LONG_PROMPT_TOKENS = 100_000
+
+#: Claude's list prices, dollars per million tokens: input, output, a cache read, a 5-minute
+#: cache write (the only TTL the adapter asks for), and the long-prompt card where the model
+#: has one. With the three models of the chat roles, the targets of the server-side refusal
+#: fallback: a turn one of them served is billed at its own rates and recorded under its name.
+CLAUDE_PRICES_USD_PER_MTOK: dict[str, dict[str, float]] = {
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125,
+                         "long_input": 0.50, "long_output": 2.50, "long_cache_read": 0.05,
+                         "long_cache_write": 0.625},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.20, "cache_write": 2.50},
+    "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00},
+    "claude-sonnet-5": {"input": 2.00, "output": 10.00, "cache_read": 0.20, "cache_write": 2.50},
+    "claude-opus-5": {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
+    "claude-opus-4-8": {"input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25},
+}
+
+#: The least a Claude model the table does not carry is charged, input and output: the dearest
+#: list price the Claude API documents, $10 / $50 per million tokens (Claude Fable 5.1 and
+#: Claude Fable 5, Claude Mythos 5.1 and Claude Mythos 5: shared/models.md of the claude-api
+#: skill). The dearest Claude price of the table alone, $5 / $25 (Opus 5, Opus 4.8), would
+#: charge an LLM_CLAUDE_MODEL_* naming one of those at half its price, and the daily ceiling
+#: would let twice its dollars through. A price table naming a dearer Claude model still wins.
+CLAUDE_UNPRICED_USD_PER_MTOK: tuple[float, float] = (10.00, 50.00)
+
 #: The owner's decision of 29 October 2026.
 DEFAULT_DAILY_COST_BUDGET_USD = 10.0
 #: Geneva's zone: the day the budget counts starts at midnight there, not at midnight UTC.
@@ -761,13 +1082,90 @@ def _env_daily_cost_budget_usd() -> float:
     return value
 
 
-_PRICES_CACHE: dict = {"raw": None, "table": None}
+_PRICES_CACHE: dict = {"raw": None, "table": None, "cards": None}
+
+#: A model's price card: input and output, a cache read and a cache write, and the long-prompt
+#: card (`long_*`, None for a model without one), dollars per million tokens.
+_CARD_KEYS = ("input", "output", "cache_read", "cache_write",
+              "long_input", "long_output", "long_cache_read", "long_cache_write")
+#: Claude's cache rates as multiples of the input price, for a Claude model the table does not
+#: carry: a read 0.1x, a 5-minute write 1.25x (shared/prompt-caching.md).
+_CLAUDE_CACHE_READ_X, _CLAUDE_CACHE_WRITE_X = 0.1, 1.25
 
 
-def _price_overrides(raw: str) -> dict[str, tuple[float, float]]:
-    """LLM_PRICES_JSON: a JSON object {model: [input, output]} in dollars per million
-    tokens. An entry that cannot be read is skipped with a warning (the default price, or
-    the unpriced one, applies to that model); the rest are kept."""
+def _full_card(card: dict, claude: bool) -> dict[str, float | None]:
+    """`card` with every key of `_CARD_KEYS`. A cache rate it lacks is derived from its input
+    price: 0.1x and 1.25x for a Claude model, the input price itself for any other (no OpenAI
+    row records cache tokens, so that rate is never used, and never cheaper than the input).
+    The long-prompt card exists only when both its input and its output are given; its cache
+    rates are derived the same way."""
+    p_in, p_out = float(card["input"]), float(card["output"])
+    read_x = _CLAUDE_CACHE_READ_X if claude else 1.0
+    write_x = _CLAUDE_CACHE_WRITE_X if claude else 1.0
+    read = card.get("cache_read")
+    write = card.get("cache_write")
+    out: dict[str, float | None] = {
+        "input": p_in, "output": p_out,
+        "cache_read": float(read) if read is not None else p_in * read_x,
+        "cache_write": float(write) if write is not None else p_in * write_x,
+        "long_input": None, "long_output": None, "long_cache_read": None, "long_cache_write": None}
+    if card.get("long_input") is not None and card.get("long_output") is not None:
+        l_in = float(card["long_input"])
+        ratio_read = out["cache_read"] / p_in if p_in else read_x
+        ratio_write = out["cache_write"] / p_in if p_in else write_x
+        out.update(long_input=l_in, long_output=float(card["long_output"]),
+                   long_cache_read=(float(card["long_cache_read"]) if card.get("long_cache_read") is not None
+                                    else l_in * ratio_read),
+                   long_cache_write=(float(card["long_cache_write"]) if card.get("long_cache_write") is not None
+                                     else l_in * ratio_write))
+    return out
+
+
+def _default_cards() -> dict[str, dict[str, float | None]]:
+    cards = {m: _full_card({"input": p[0], "output": p[1]}, False)
+             for m, p in DEFAULT_PRICES_USD_PER_MTOK.items()}
+    cards.update({m: _full_card(c, True) for m, c in CLAUDE_PRICES_USD_PER_MTOK.items()})
+    return cards
+
+
+def _price_number(value) -> float:
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ValueError
+    return number
+
+
+def _override_card(name: str, p_in: float, p_out: float, extra: dict[str, float]) -> dict:
+    """The card of an LLM_PRICES_JSON entry. A model of the table keeps the shape of its card:
+    its cache rates follow the new input price in the same proportion, and so does its
+    long-prompt card (input and output each by its own factor); `extra` (the object form's
+    other prices) then wins. Any other model gets the derived rates of `_full_card`."""
+    base = _default_cards().get(name)
+    card: dict[str, float] = {"input": p_in, "output": p_out}
+    if base is not None and base["input"]:
+        f_in = p_in / base["input"]
+        card.update(cache_read=base["cache_read"] * f_in, cache_write=base["cache_write"] * f_in)
+        if base["long_input"] is not None and base["output"]:
+            f_out = p_out / base["output"]
+            card.update(long_input=base["long_input"] * f_in, long_output=base["long_output"] * f_out,
+                        long_cache_read=base["long_cache_read"] * f_in,
+                        long_cache_write=base["long_cache_write"] * f_in)
+    if "long_input" in extra:
+        # A long-prompt card given anew: its cache rates are its own, or derived from it.
+        card.pop("long_cache_read", None)
+        card.pop("long_cache_write", None)
+    card.update(extra)
+    return _full_card(card, is_claude_model(name))
+
+
+def _price_overrides(raw: str) -> dict[str, dict[str, float | None]]:
+    """LLM_PRICES_JSON: a JSON object {model: [input, output]} or {model: {"input", "output"[,
+    "cache_read", "cache_write", "long_input", "long_output", "long_cache_read",
+    "long_cache_write"]}} in dollars per million tokens. An entry that cannot be read is
+    skipped with a warning (the default price, or the unpriced one, applies to that model);
+    the rest are kept."""
     try:
         data = json.loads(raw)
     except ValueError:
@@ -777,31 +1175,48 @@ def _price_overrides(raw: str) -> dict[str, tuple[float, float]]:
         _warn_once(f"prices:{raw}", "LLM_PRICES_JSON is not a JSON object {model: [input, output]}; "
                    "using the default prices")
         return {}
-    out: dict[str, tuple[float, float]] = {}
-    for model, pair in data.items():
+    out: dict[str, dict[str, float | None]] = {}
+    for model, entry in data.items():
+        name = str(model).strip().lower()
         try:
-            if isinstance(pair, (str, bytes)) or len(pair) != 2:
-                raise ValueError
-            p_in, p_out = float(pair[0]), float(pair[1])
-            if not (math.isfinite(p_in) and math.isfinite(p_out)) or p_in < 0 or p_out < 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            _warn_once(f"price:{model}:{pair!r}", f"LLM_PRICES_JSON: the price of {model!r} must be "
-                       f"[input, output] in dollars per million tokens, not {pair!r}; ignored")
+            if isinstance(entry, dict):
+                if set(entry) - set(_CARD_KEYS) or ("long_input" in entry) != ("long_output" in entry):
+                    raise ValueError
+                p_in, p_out = _price_number(entry["input"]), _price_number(entry["output"])
+                extra = {k: _price_number(v) for k, v in entry.items()
+                         if k not in ("input", "output") and v is not None}
+            else:
+                if isinstance(entry, (str, bytes)) or len(entry) != 2:
+                    raise ValueError
+                p_in, p_out = _price_number(entry[0]), _price_number(entry[1])
+                extra = {}
+        except (KeyError, TypeError, ValueError):
+            _warn_once(f"price:{model}:{entry!r}", f"LLM_PRICES_JSON: the price of {model!r} must be "
+                       "[input, output], or an object with \"input\" and \"output\" and optionally "
+                       f"the cache and long-prompt prices, in dollars per million tokens, not {entry!r}; "
+                       "ignored")
             continue
-        out[str(model).strip().lower()] = (p_in, p_out)
+        out[name] = _override_card(name, p_in, p_out, extra)
     return out
 
 
-def prices() -> dict[str, tuple[float, float]]:
-    """The price table in force: the defaults, with LLM_PRICES_JSON over them. Read again
-    only when the setting changes."""
+def price_cards() -> dict[str, dict[str, float | None]]:
+    """Every model's price card in force: the defaults (OpenAI's and Claude's), with
+    LLM_PRICES_JSON over them. Read again only when the setting changes."""
     raw = os.getenv("LLM_PRICES_JSON") or ""
-    if _PRICES_CACHE["table"] is None or _PRICES_CACHE["raw"] != raw:
-        table = dict(DEFAULT_PRICES_USD_PER_MTOK)
+    if _PRICES_CACHE["cards"] is None or _PRICES_CACHE["raw"] != raw:
+        cards = _default_cards()
         if raw.strip():
-            table.update(_price_overrides(raw))
-        _PRICES_CACHE.update(raw=raw, table=table)
+            cards.update(_price_overrides(raw))
+        _PRICES_CACHE.update(raw=raw, cards=cards,
+                             table={m: (c["input"], c["output"]) for m, c in cards.items()})
+    return dict(_PRICES_CACHE["cards"])
+
+
+def prices() -> dict[str, tuple[float, float]]:
+    """The price table in force, (input, output) per model: the defaults, with LLM_PRICES_JSON
+    over them (`price_cards` has the cache and long-prompt prices too)."""
+    price_cards()
     return dict(_PRICES_CACHE["table"])
 
 
@@ -839,64 +1254,100 @@ def embedding_row_sql(purpose: str = "purpose", model: str = "model") -> str:
             f" OR lower({model}) LIKE :emb_model))")
 
 
-def unpriced_price(table: dict[str, tuple[float, float]] | None = None) -> tuple[float, float]:
+def unpriced_price(table: dict[str, tuple[float, float]] | None = None,
+                   claude: bool = False) -> tuple[float, float]:
     """What a model absent from the table is charged: the most expensive chat input and
-    output prices of the table. An unpriced model must never spend freely, and a new
-    model is more often dearer than the cheapest one."""
+    output prices of the table, among the models of its own provider (any other model at the
+    dearest other chat price), and an unknown Claude model never less than the dearest Claude
+    list price the API documents (`CLAUDE_UNPRICED_USD_PER_MTOK`). An unpriced model must never
+    spend freely, and a new model is more often dearer than the cheapest one."""
     table = table if table is not None else prices()
-    chat = [p for m, p in table.items() if not _is_embedding_model(m)] or list(table.values())
+    chat = ([p for m, p in table.items() if not _is_embedding_model(m) and is_claude_model(m) == claude]
+            or [p for m, p in table.items() if not _is_embedding_model(m)] or list(table.values()))
     if not chat:
-        return DEFAULT_PRICES_USD_PER_MTOK["gpt-4.1"]
+        chat = [DEFAULT_PRICES_USD_PER_MTOK["gpt-4.1"]]
+    if claude:
+        chat = [*chat, CLAUDE_UNPRICED_USD_PER_MTOK]
     return max(p[0] for p in chat), max(p[1] for p in chat)
 
 
-#: A dated snapshot of a model in the table (`gpt-4.1-mini-2025-04-14`, `gpt-4-0613`) is
-#: priced as that model. Nothing looser: `gpt-5.6-luna-pro` is not `gpt-5.6-luna`.
-_RE_SNAPSHOT = re.compile(r"^(?P<base>.+?)-(?:\d{4}-\d{2}-\d{2}|\d{4})$")
+#: A dated snapshot of a model in the table (`gpt-4.1-mini-2025-04-14`, `gpt-4-0613`,
+#: `claude-opus-4-5-20251101`) is priced as that model. Nothing looser: `gpt-5.6-luna-pro` is
+#: not `gpt-5.6-luna`.
+_RE_SNAPSHOT = re.compile(r"^(?P<base>.+?)-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4})$")
+
+
+def price_detail_of(model: str) -> dict[str, float | None]:
+    """The price card of one model name, as the table records it: exact, then without a
+    provider prefix, then a dated snapshot of a model in the table; anything else at
+    `unpriced_price` (its cache rates derived), with one warning per model."""
+    cards = price_cards()
+    name = (model or "").strip().lower()
+    if name in cards:
+        return cards[name]
+    family = _model_family(name)
+    if family in cards:
+        return cards[family]
+    snap = _RE_SNAPSHOT.match(family)
+    if snap and snap.group("base") in cards:
+        return cards[snap.group("base")]
+    claude = is_claude_model(name)
+    fallback = unpriced_price(claude=claude)
+    said = ("the dearest Claude list price" if claude
+            else "the most expensive chat price of the table")
+    _warn_once(f"unpriced:{name}", f"no price for the model {model!r}: it is charged at {said} "
+               f"(${fallback[0]:.2f} / ${fallback[1]:.2f} per million tokens) until "
+               "LLM_PRICES_JSON names it")
+    return _full_card({"input": fallback[0], "output": fallback[1]}, claude)
 
 
 def price_of(model: str) -> tuple[float, float]:
-    """(input, output) in dollars per million tokens for one model name, as the table
-    records it: exact, then without a provider prefix, then a dated snapshot of a model in
-    the table; anything else at `unpriced_price`, with one warning per model."""
-    table = prices()
-    name = (model or "").strip().lower()
-    if name in table:
-        return table[name]
-    family = _model_family(name)
-    if family in table:
-        return table[family]
-    snap = _RE_SNAPSHOT.match(family)
-    if snap and snap.group("base") in table:
-        return table[snap.group("base")]
-    fallback = unpriced_price(table)
-    _warn_once(f"unpriced:{name}", f"no price for the model {model!r}: it is charged at the most "
-               f"expensive chat price of the table (${fallback[0]:.2f} / ${fallback[1]:.2f} per "
-               "million tokens) until LLM_PRICES_JSON names it")
-    return fallback
+    """(input, output) in dollars per million tokens for one model name (`price_detail_of`)."""
+    card = price_detail_of(model)
+    return card["input"], card["output"]
 
 
 def cost_usd(model: str, prompt_tokens: int, completion_tokens: int,
-             total_tokens: int | None = None) -> float:
+             total_tokens: int | None = None, cache_read_tokens: int = 0,
+             cache_write_tokens: int = 0, long_prompt: bool | None = None) -> float:
     """What these tokens cost, in dollars. Tokens a usage reports beyond its prompt and its
     completion (a total with no breakdown) are charged at the output price: the dearer
-    reading of an answer that did not say."""
-    p_in, p_out = price_of(model)
+    reading of an answer that did not say.
+
+    `prompt_tokens` is the whole prompt; the part read from a prompt cache and the part written
+    to it are priced at the card's cache rates, the rest at its input price. A prompt above
+    `LONG_PROMPT_TOKENS` is billed on the model's long-prompt card when it has one; for a SUM
+    of calls the caller says which card applies (`long_prompt`), since a sum of short prompts
+    can exceed the threshold."""
+    card = price_detail_of(model)
     prompt, completion = max(0, int(prompt_tokens or 0)), max(0, int(completion_tokens or 0))
+    read = min(max(0, int(cache_read_tokens or 0)), prompt)
+    write = min(max(0, int(cache_write_tokens or 0)), prompt - read)
     extra = max(0, int(total_tokens or 0) - prompt - completion) if total_tokens is not None else 0
-    return (prompt * p_in + (completion + extra) * p_out) / 1_000_000
+    long = (prompt > LONG_PROMPT_TOKENS) if long_prompt is None else bool(long_prompt)
+    if long and card["long_input"] is not None:
+        p_in, p_out = card["long_input"], card["long_output"]
+        p_read, p_write = card["long_cache_read"], card["long_cache_write"]
+    else:
+        p_in, p_out, p_read, p_write = card["input"], card["output"], card["cache_read"], card["cache_write"]
+    return ((prompt - read - write) * p_in + read * p_read + write * p_write
+            + (completion + extra) * p_out) / 1_000_000
 
 
 def cost_of_rows(rows) -> float:
-    """The cost of usage rows: mappings or tuples of (model, prompt_tokens,
-    completion_tokens[, total_tokens]), one per call or one per model."""
+    """The cost of usage rows: mappings, or tuples of (model, prompt_tokens,
+    completion_tokens[, total_tokens[, cache_read_tokens, cache_write_tokens[, long_prompt]]]),
+    one per call or one per model (then with `long_prompt`, the card the sum is priced on)."""
     total = 0.0
     for r in rows:
         if isinstance(r, dict) or hasattr(r, "keys"):
             total += cost_usd(r["model"], r.get("prompt_tokens") or 0, r.get("completion_tokens") or 0,
-                              r.get("total_tokens"))
+                              r.get("total_tokens"), r.get("cache_read_tokens") or 0,
+                              r.get("cache_write_tokens") or 0, r.get("long_prompt"))
         else:
-            total += cost_usd(r[0], r[1] or 0, r[2] or 0, r[3] if len(r) > 3 else None)
+            total += cost_usd(r[0], r[1] or 0, r[2] or 0, r[3] if len(r) > 3 else None,
+                              (r[4] or 0) if len(r) > 4 else 0, (r[5] or 0) if len(r) > 5 else 0,
+                              r[6] if len(r) > 6 else None)
     return total
 
 
@@ -988,6 +1439,17 @@ def _cached_split() -> tuple[float, float]:
             float((_cost_cache.get("emb_usd") or 0.0) + (_cost_cache.get("emb_unrecorded") or 0.0)))
 
 
+def usage_sums_sql(keys: str, where: str) -> str:
+    """The SELECT that sums usage rows for pricing: `keys` (a column list ending with `model`),
+    then the sums of the prompt, completion and total tokens, of the cache reads and writes,
+    and whether the group is of long prompts, GROUP BY the keys and that flag. Priced with
+    `cost_of_rows`: a group never mixes prompts of the two cards of a model."""
+    return (f"SELECT {keys}, COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),"
+            " COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),"
+            f" COALESCE(SUM(cache_write_tokens), 0), (prompt_tokens > {int(LONG_PROMPT_TOKENS)})"
+            f" FROM llm_usage {where} GROUP BY {keys}, (prompt_tokens > {int(LONG_PROMPT_TOKENS)})")
+
+
 def _spend_split(force: bool = False) -> tuple[float, float]:
     """(chat, embedding): what the calls recorded since the start of the budget's day cost, in
     dollars, apart (`is_embedding_usage`, `embedding_row_sql`): the table summed by model and
@@ -1006,13 +1468,13 @@ def _spend_split(force: bool = False) -> tuple[float, float]:
             from sqlalchemy import text
             since = budget_day_start().astimezone(timezone.utc)
             with _engine.connect() as c:
-                rows = c.execute(text(
-                    f"SELECT model, {embedding_row_sql()} AS emb, COALESCE(SUM(prompt_tokens), 0),"
-                    " COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0)"
-                    " FROM llm_usage WHERE ts >= :since GROUP BY 1, 2"),
-                    {"since": since, **EMBEDDING_ROW_PARAMS}).all()
-            chat = cost_of_rows([(r[0], r[2], r[3], r[4]) for r in rows if not r[1]])
-            emb = cost_of_rows([(r[0], r[2], r[3], r[4]) for r in rows if r[1]])
+                # The embedding flag first, then the columns `cost_of_rows` prices: a group
+                # never mixes chat and embedding rows, nor prompts of a model's two cards.
+                rows = c.execute(text(usage_sums_sql(f"{embedding_row_sql()}, model",
+                                                     "WHERE ts >= :since")),
+                                 {"since": since, **EMBEDDING_ROW_PARAMS}).all()
+            chat = cost_of_rows([tuple(r[1:]) for r in rows if not r[0]])
+            emb = cost_of_rows([tuple(r[1:]) for r in rows if r[0]])
         except Exception as e:
             logger.debug(f"llm_usage spend_today_usd failed: {e}")
             with _cost_lock:
@@ -1056,7 +1518,7 @@ def _note_ceiling_refusal(refusal: "LLMCostCeilingReached") -> None:
         first = _ceiling_refusals["day"] != day
         _ceiling_refusals["day"] = day
     if first:
-        logger.warning(f"{refusal}: every OpenAI chat call is refused until then "
+        logger.warning(f"{refusal}: every chat call (OpenAI or Claude) is refused until then "
                        "(LLM_DAILY_COST_BUDGET_USD); the embeddings go on, never capped.")
 
 
@@ -1147,6 +1609,13 @@ def is_cost_ceiling_reason(reason: object) -> bool:
 
 # ── recording ────────────────────────────────────────────────────────────────
 
+def _int0(v) -> int:
+    try:
+        return max(0, int(v))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _usage_fields(usage) -> tuple[int, int, int]:
     """(prompt, completion, total) from a response's `usage`, whatever shape it has.
 
@@ -1154,17 +1623,12 @@ def _usage_fields(usage) -> tuple[int, int, int]:
     usage at all. Missing means zero, never an exception - accounting must not be able
     to break the call it is accounting for.
     """
-    def _int(v):
-        try:
-            return max(0, int(v))
-        except (TypeError, ValueError):
-            return 0
     if usage is None:
         return 0, 0, 0
     get = usage.get if isinstance(usage, dict) else lambda k, d=None: getattr(usage, k, d)
-    prompt = _int(get("prompt_tokens", 0))
-    completion = _int(get("completion_tokens", 0))
-    total = _int(get("total_tokens", 0)) or (prompt + completion)
+    prompt = _int0(get("prompt_tokens", 0))
+    completion = _int0(get("completion_tokens", 0))
+    total = _int0(get("total_tokens", 0)) or (prompt + completion)
     return prompt, completion, total
 
 
@@ -1184,6 +1648,30 @@ def _stored_purpose(purpose: str | None) -> str:
     return p[:_PURPOSE_MAX_CHARS]
 
 
+def _usage_rows(model: str, usage) -> list[dict]:
+    """The rows one call's usage is recorded as: one, under the model of the call, or one per
+    model when the usage says which model ran which part (`by_model`: a Claude turn a refusal
+    fallback served is billed at the fallback model's rates). Each row: model, prompt,
+    completion, total, cache_read, cache_write, the cache tokens being parts of the prompt."""
+    prompt, completion, total = _usage_fields(usage)
+    get = ((usage.get if isinstance(usage, dict) else lambda k, d=None: getattr(usage, k, d))
+           if usage is not None else (lambda k, d=None: d))
+    by_model = get("by_model", None)
+    if isinstance(by_model, (list, tuple)) and by_model:
+        rows = []
+        for entry in by_model:
+            e = entry.get if isinstance(entry, dict) else lambda k, d=None, x=entry: getattr(x, k, d)
+            p, c = _int0(e("prompt_tokens", 0)), _int0(e("completion_tokens", 0))
+            rows.append({"model": str(e("model", None) or model or "unknown"), "prompt": p,
+                         "completion": c, "total": p + c,
+                         "cache_read": _int0(e("cache_read_tokens", 0)),
+                         "cache_write": _int0(e("cache_write_tokens", 0))})
+        return rows
+    return [{"model": model or "unknown", "prompt": prompt, "completion": completion, "total": total,
+             "cache_read": _int0(get("cache_read_tokens", 0)),
+             "cache_write": _int0(get("cache_write_tokens", 0))}]
+
+
 def record(purpose: str, model: str, usage) -> int:
     """Persist one call's usage. Returns the total tokens recorded (0 if not recorded).
 
@@ -1194,12 +1682,14 @@ def record(purpose: str, model: str, usage) -> int:
     goes to the embedding figure and its tokens to no budget, the daily ceilings counting the
     chat calls only.
     """
-    prompt, completion, total = _usage_fields(usage)
+    rows = _usage_rows(model, usage)
+    total = sum(r["total"] for r in rows)
     embedding = is_embedding_usage(purpose, model)
     # What the call cost, for the ceiling: added in process whether or not a row is written,
     # so the ceiling neither lags a burst nor forgets a call the table did not keep.
     try:
-        usd = cost_usd(model or "unknown", prompt, completion, total)
+        usd = sum(cost_usd(r["model"], r["prompt"], r["completion"], r["total"],
+                           r["cache_read"], r["cache_write"]) for r in rows)
     except Exception as e:                           # noqa: BLE001 - accounting never breaks a call
         logger.debug(f"llm_usage cost failed ({purpose}/{model}): {e}")
         usd = 0.0
@@ -1209,11 +1699,22 @@ def record(purpose: str, model: str, usage) -> int:
     try:
         from sqlalchemy import text
         with _engine.begin() as c:
-            c.execute(text(
-                "INSERT INTO llm_usage (purpose, model, prompt_tokens, completion_tokens,"
-                " total_tokens) VALUES (:p, :m, :pt, :ct, :tt)"),
-                {"p": _stored_purpose(purpose), "m": (model or "unknown")[:80],
-                 "pt": prompt, "ct": completion, "tt": total})
+            for r in rows:
+                params = {"p": _stored_purpose(purpose), "m": (r["model"] or "unknown")[:80],
+                          "pt": r["prompt"], "ct": r["completion"], "tt": r["total"]}
+                if r["cache_read"] or r["cache_write"]:
+                    # The cache columns only when there is something to put in them: a process
+                    # that meets a table its boot DDL has not yet widened keeps recording
+                    # every other call.
+                    c.execute(text(
+                        "INSERT INTO llm_usage (purpose, model, prompt_tokens, completion_tokens,"
+                        " total_tokens, cache_read_tokens, cache_write_tokens)"
+                        " VALUES (:p, :m, :pt, :ct, :tt, :cr, :cw)"),
+                        {**params, "cr": r["cache_read"], "cw": r["cache_write"]})
+                else:
+                    c.execute(text(
+                        "INSERT INTO llm_usage (purpose, model, prompt_tokens, completion_tokens,"
+                        " total_tokens) VALUES (:p, :m, :pt, :ct, :tt)"), params)
     except Exception as e:
         logger.debug(f"llm_usage record failed ({purpose}/{model}): {e}")
         _add_cost(usd, recorded=False, embedding=embedding)
@@ -1429,6 +1930,35 @@ def _end_of_stream(purpose: str, model: str, usage, request: dict | None, comple
         logger.debug(f"llm_usage stream estimate failed ({purpose}): {e}")
 
 
+def _end_of_failed_call(purpose: str, model: str, exc: BaseException) -> None:
+    """A call raised after the provider had begun to answer, and was billed for it: a Claude
+    request streamed by the adapter and cut by an error event or a dropped connection (every
+    write-role call and every extraction is one), or an answer the model declined. The error
+    carries what the provider had counted (`usage`) and the output received since
+    (`streamed_chars`); without this, nothing of it reached the table nor the ceiling, and an
+    overload during an extraction pass sent the whole queue unseen by the $10 ceiling. As for a
+    stream (`_end_of_stream`), the row is what was seen, and the ceiling counts in this process an
+    estimate of the output written after the provider's last count."""
+    if not isinstance(exc, LLMProviderError):
+        return
+    usage = exc.usage
+    chars = _int0(exc.streamed_chars)
+    if usage is None and not chars:
+        return
+    if usage is not None:
+        _record_quietly(purpose, model, usage)
+    try:
+        prompt, counted, _ = _usage_fields(usage)
+        unseen = max(0, math.ceil(chars / _CHARS_PER_TOKEN_ESTIMATE) - counted)
+        if unseen:
+            usd = cost_usd(model or "unknown", 0, unseen, long_prompt=prompt > LONG_PROMPT_TOKENS)
+            _add_cost(usd, recorded=False)
+            logger.info(f"llm_usage: {purpose} ({model}) failed after {chars} characters of output; "
+                        f"${usd:.4f} estimated for the daily ceiling")
+    except Exception as e:                               # noqa: BLE001 - accounting never breaks a call
+        logger.debug(f"llm_usage failed-call estimate failed ({purpose}): {e}")
+
+
 class _MeteredStream:
     """A stream passed through chunk by chunk. The usage sits in the chunk that carries
     it (the last one when the API was asked for it); it is recorded when the iteration
@@ -1495,7 +2025,47 @@ def _check_for(purpose: str, scope: CeilingScope | None, embedding: bool = False
         raise
 
 
-def _wrap(create, purpose: str, kind: str):
+#: Seconds a Claude request waits when neither the client nor the call names a timeout: the
+#: OpenAI SDK's own default, which the call sites' clients otherwise carry.
+DEFAULT_CALL_TIMEOUT_S = 600.0
+
+
+def _client_timeout(client) -> float:
+    """The timeout the call site gave its OpenAI client (a number, or an httpx Timeout whose
+    read timeout counts), for the Claude request a call through it becomes."""
+    t = getattr(client, "timeout", None)
+    if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+        return float(t)
+    read = getattr(t, "read", None)
+    if isinstance(read, (int, float)) and read > 0:
+        return float(read)
+    return DEFAULT_CALL_TIMEOUT_S
+
+
+def _call_timeout(kwargs: dict, client_timeout: float) -> float:
+    t = kwargs.get("timeout")
+    if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0:
+        return float(t)
+    read = getattr(t, "read", None)
+    return float(read) if isinstance(read, (int, float)) and read > 0 else client_timeout
+
+
+def _routes_to_claude(kind: str, kwargs: dict) -> bool:
+    """A chat request naming a Claude model goes to `claude_provider`. Decided by the model the
+    call site asked for (`model_for` at its call time), never by a second reading of the
+    setting: the model chosen is the provider called, and a switch never sends a request named
+    for one provider to the other."""
+    return kind == "chat" and is_claude_model(kwargs.get("model"))
+
+
+def _claude():
+    """The adapter, imported at its first use: the API boots, and every OpenAI path works,
+    without the Anthropic SDK (`claude_provider` imports it inside its functions only)."""
+    import claude_provider
+    return claude_provider
+
+
+def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT_S):
     # The work this client was created for: a pass creates its client, then hands it to a pool
     # of workers whose threads have no scope of their own.
     scope = current_ceiling_scope()
@@ -1505,9 +2075,19 @@ def _wrap(create, purpose: str, kind: str):
 
     def metered(*args, **kwargs):
         _check_for(purpose, scope, embedding)
-        kwargs = _ask_for_stream_usage(kwargs)
-        resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
-                else create(*args, **kwargs))
+        if _routes_to_claude(kind, kwargs):
+            # The same refusals first (above), the same metering after (below); the shaping and
+            # the repairs that follow are OpenAI's and do not apply. A call that failed after
+            # Claude began to answer is metered too, then re-raised.
+            try:
+                resp = _claude().create(kwargs, timeout=_call_timeout(kwargs, timeout))
+            except Exception as exc:
+                _end_of_failed_call(f"{purpose}:{kind}", kwargs.get("model") or "unknown", exc)
+                raise
+        else:
+            kwargs = _ask_for_stream_usage(kwargs)
+            resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
+                    else create(*args, **kwargs))
         try:
             model = kwargs.get("model") or getattr(resp, "model", "") or "unknown"
             if kwargs.get("stream"):
@@ -1541,11 +2121,13 @@ def _warn_if_truncated(resp, purpose: str, model: str, kwargs: dict) -> None:
 
 
 def instrument(client, purpose: str):
-    """Wrap a live OpenAI client's two spending surfaces in place, then return it."""
+    """Wrap a live OpenAI client's two spending surfaces in place, then return it. A chat call
+    naming a Claude model is answered by `claude_provider`, within the client's timeout."""
+    timeout = _client_timeout(client)
     for attr, kind in (("chat", "chat"), ("embeddings", "embeddings")):
         try:
             target = client.chat.completions if attr == "chat" else client.embeddings
-            target.create = _wrap(target.create, purpose, kind)
+            target.create = _wrap(target.create, purpose, kind, timeout)
         except Exception as e:                       # SDK shape changed - never fatal
             logger.warning(f"llm_usage could not instrument {attr}: {e}")
     return client
@@ -1582,13 +2164,21 @@ def instrument_async(client, purpose: str):
     """Async twin of `instrument`: the same two surfaces, awaited, and a streamed call
     handed back as a metered async iterator (see `_MeteredAsyncStream`)."""
     scope = current_ceiling_scope()
+    timeout = _client_timeout(client)
 
     def _wrap_async(create, kind: str):
         async def metered(*a, **kw):
             _check_for(purpose, scope, kind == "embeddings")
-            kw = _ask_for_stream_usage(kw)
-            resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"
-                    else await create(*a, **kw))
+            if _routes_to_claude(kind, kw):
+                try:
+                    resp = await _claude().acreate(kw, timeout=_call_timeout(kw, timeout))
+                except Exception as exc:
+                    _end_of_failed_call(f"{purpose}:{kind}", kw.get("model") or "unknown", exc)
+                    raise
+            else:
+                kw = _ask_for_stream_usage(kw)
+                resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"
+                        else await create(*a, **kw))
             try:
                 model = kw.get("model") or getattr(resp, "model", "") or "unknown"
                 if kw.get("stream"):
@@ -1656,25 +2246,39 @@ def summary(hours: int = 24) -> dict:
     try:
         from sqlalchemy import text
         with _engine.connect() as c:
-            rows = c.execute(text("""
+            # Grouped by the long-prompt card too (`usage_sums_sql`), then merged per purpose and
+            # model once each group is priced on its own card.
+            rows = c.execute(text(f"""
                 SELECT purpose, model, COUNT(*) AS calls,
                        SUM(prompt_tokens) AS prompt_tokens,
                        SUM(completion_tokens) AS completion_tokens,
                        SUM(total_tokens) AS total_tokens,
+                       COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                       COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                       (prompt_tokens > {int(LONG_PROMPT_TOKENS)}) AS long_prompt,
                        MAX(ts) AS last_call
                 FROM llm_usage WHERE ts >= now() - make_interval(hours => :h)
-                GROUP BY purpose, model ORDER BY SUM(total_tokens) DESC NULLS LAST
+                GROUP BY purpose, model, (prompt_tokens > {int(LONG_PROMPT_TOKENS)})
             """), {"h": max(1, int(hours))}).mappings().all()
-        out["by_purpose"] = [{
-            "purpose": r["purpose"], "model": r["model"], "calls": int(r["calls"] or 0),
-            "prompt_tokens": int(r["prompt_tokens"] or 0),
-            "completion_tokens": int(r["completion_tokens"] or 0),
-            "total_tokens": int(r["total_tokens"] or 0),
-            "estimated_usd": round(cost_usd(r["model"], int(r["prompt_tokens"] or 0),
-                                            int(r["completion_tokens"] or 0),
-                                            int(r["total_tokens"] or 0)), 4),
-            "last_call": r["last_call"].isoformat() if r["last_call"] else None,
-        } for r in rows]
+        merged: dict[tuple[str, str], dict] = {}
+        for r in rows:
+            usd = cost_usd(r["model"], int(r["prompt_tokens"] or 0), int(r["completion_tokens"] or 0),
+                           int(r["total_tokens"] or 0), int(r["cache_read_tokens"] or 0),
+                           int(r["cache_write_tokens"] or 0), bool(r["long_prompt"]))
+            row = merged.setdefault((r["purpose"], r["model"]), {
+                "purpose": r["purpose"], "model": r["model"], "provider": provider_of(r["model"]),
+                "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "estimated_usd": 0.0, "last_call": None})
+            for k in ("calls", "prompt_tokens", "completion_tokens", "total_tokens",
+                      "cache_read_tokens", "cache_write_tokens"):
+                row[k] += int(r[k] or 0)
+            row["estimated_usd"] += usd
+            if r["last_call"] and (row["last_call"] is None or r["last_call"] > row["last_call"]):
+                row["last_call"] = r["last_call"]
+        out["by_purpose"] = sorted(({
+            **row, "estimated_usd": round(row["estimated_usd"], 4),
+            "last_call": row["last_call"].isoformat() if row["last_call"] else None,
+        } for row in merged.values()), key=lambda x: -x["total_tokens"])
         out["total_tokens"] = sum(r["total_tokens"] for r in out["by_purpose"])
         out["total_calls"] = sum(r["calls"] for r in out["by_purpose"])
         out["total_estimated_usd"] = round(sum(r["estimated_usd"] for r in out["by_purpose"]), 4)

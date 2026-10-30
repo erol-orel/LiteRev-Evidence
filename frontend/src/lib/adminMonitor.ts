@@ -121,10 +121,75 @@ export interface MonitorSpend {
   ceiling_reached_at: string | null;
   calls_last_5m: number;
   by_purpose: PurposeRow[];
+  /** The provider answering the chat roles now: "openai" or "anthropic". */
+  provider?: string;
+  /** Today's cost per provider, under the one ceiling that counts both. */
+  by_provider?: Array<{ provider: string; cost_today_usd: number; calls: number }>;
   error?: string;
 }
 
 export interface RolePause { role: string; reason: string; until: string | null }
+
+/** The models of one role under each provider; the embedding role has no Claude model. */
+export interface RoleModels {
+  openai: string;
+  anthropic: string | null;
+}
+
+/** A model's price in dollars per million tokens, from the server's price table, with its
+ *  long-prompt card where it has one (Claude Haiku 5.5: five times the price above 100K tokens). */
+export interface PriceCard {
+  input: number;
+  output: number;
+  long_input?: number;
+  long_output?: number;
+  long_above_tokens?: number;
+}
+
+/** What a request to a role's Claude model is sent besides its text: its effort (null: the
+ *  model's default) and its thinking ("off", "adaptive", "default"). */
+export interface ClaudeSettings {
+  effort: string | null;
+  thinking: string;
+  fallback: boolean;
+}
+
+/** What the provider row of the limits shows: the provider in force, whether the server can
+ *  switch to Claude (its key by presence only, its SDK), each role's models and what they cost
+ *  (absent on an older server). */
+export interface ProviderContext {
+  current: string;
+  anthropic_key: boolean;
+  anthropic_sdk: boolean;
+  models: Record<string, RoleModels>;
+  prices?: Record<string, { openai: PriceCard | null; anthropic: PriceCard | null }> | null;
+  /** Each Claude model's effort and thinking, by role (absent on an older server). */
+  claude_settings?: Record<string, ClaudeSettings> | null;
+}
+
+/** "$0.20 / $1.20": a price card, input then output, per million tokens; with its long-prompt
+ *  card where it has one, "$0.10 / $0.50, $0.50 / $2.50 above 100K prompt tokens". */
+export function priceCardLabel(card: PriceCard | null | undefined, t: Translate): string {
+  if (!card) return "-";
+  const short = `${formatUsd(card.input)} / ${formatUsd(card.output)}`;
+  if (card.long_input == null || card.long_output == null || !card.long_above_tokens) return short;
+  const long = t("admin.limits.provider.longPrompt")
+    .replace("{price}", `${formatUsd(card.long_input)} / ${formatUsd(card.long_output)}`)
+    .replace("{n}", String(Math.round(card.long_above_tokens / 1000)));
+  return `${short}, ${long}`;
+}
+
+/** "effort medium, thinking off": what a Claude model is sent, in the interface's words. */
+export function claudeSettingsLabel(s: ClaudeSettings | null | undefined, t: Translate): string {
+  if (!s) return "";
+  const effort = s.effort
+    ? t("admin.limits.provider.claudeEffort").replace("{effort}", s.effort)
+    : t("admin.limits.provider.effortDefault");
+  const thinking = s.thinking === "off" ? t("admin.limits.provider.thinkingOff")
+    : s.thinking === "adaptive" ? t("admin.limits.provider.thinkingAdaptive")
+      : t("admin.limits.provider.thinkingDefault");
+  return `${effort}, ${thinking}`;
+}
 
 export interface MonitorPauses {
   /** The common pause, which every call reads. */
@@ -254,6 +319,8 @@ export interface LimitsContext {
    *  when the server could not count them. Raising EXTRACTION_MAX_CHARS above a limit makes
    *  those papers due again, and paid for, at the next extraction run of their scenario. */
   extraction_cut?: Array<{ max_chars: number; papers: number }> | null;
+  /** The provider of the chat roles and each role's models (absent on an older server). */
+  provider?: ProviderContext;
 }
 
 export interface LimitsPayload {
@@ -279,6 +346,11 @@ export function limitErrors(err: unknown): Record<string, string> | null {
 }
 
 // ─── Formatting ──────────────────────────────────────────────────────────────
+
+/** Today's cost of one provider's calls, 0 when the server listed none for it. */
+export function providerCost(spend: Pick<MonitorSpend, "by_provider">, provider: string): number {
+  return spend.by_provider?.find((p) => p.provider === provider)?.cost_today_usd ?? 0;
+}
 
 /** Dollars, two decimals; a small non-zero amount says it is below a cent. */
 export function formatUsd(v: number | null | undefined): string {
@@ -421,13 +493,18 @@ export function ripeLookupUrl(ip: string): string {
   return `https://apps.db.ripe.net/db-web-ui/query?searchtext=${encodeURIComponent(ip)}`;
 }
 
-/** A setting's value as the panel shows it. */
-export function formatSettingValue(s: Pick<LimitSetting, "kind" | "unit">, v: SettingValue | null | undefined,
-                                   onOff: { on: string; off: string } = { on: "on", off: "off" }): string {
+/** A setting's value as the panel shows it. A choice is named in the interface's words when a
+ *  translator is given (`choiceLabel`): the history, the reset button and its confirmation said
+ *  "openai -> anthropic" where the select said "OpenAI" and "Claude (Anthropic)". */
+export function formatSettingValue(s: Pick<LimitSetting, "kind" | "unit"> & { name?: string },
+                                   v: SettingValue | null | undefined,
+                                   onOff: { on: string; off: string } = { on: "on", off: "off" },
+                                   t?: Translate): string {
   if (v == null) return "-";
   if (s.kind === "bool") return v ? onOff.on : onOff.off;
   if (s.kind === "usd") return formatUsd(Number(v));
   if (s.kind === "int") return Number(v).toLocaleString("en-US").replace(/,/g, " ");
+  if (s.kind === "choice" && t && s.name) return choiceLabel(s.name, v, t);
   return String(v);
 }
 
@@ -524,14 +601,22 @@ function withSentence(first: string, second: string): string {
   return second ? `${first} ${second}` : first;
 }
 
+/** A choice as the panel names it (`admin.limits.choices.NAME.VALUE`), the raw value when the
+ *  locales name none. */
+export function choiceLabel(name: string, value: SettingValue, t: Translate): string {
+  const key = `admin.limits.choices.${name}.${String(value)}`;
+  const said = t(key);
+  return said === key || said.startsWith("admin.") ? String(value) : said;
+}
+
 /** What saving `next` for `s` will do, in one or two sentences: for the ceiling, today's spend,
  *  the old and new ceiling and whether calls resume now; for the brake, what stops (or that
  *  calls resume); otherwise the old and new values and when the change applies. */
 export function confirmationText(s: LimitSetting, next: SettingValue, ctx: LimitsContext | null, t: Translate): string {
   const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
   const label = t(`admin.limits.settings.${s.name}.label`);
-  const oldText = formatSettingValue(s, s.value, onOff);
-  const newText = formatSettingValue(s, next, onOff);
+  const oldText = formatSettingValue(s, s.value, onOff, t);
+  const newText = formatSettingValue(s, next, onOff, t);
   if (s.name === "OPENAI_PAUSED") {
     if (next) return t("admin.limits.confirmBrakeOn");
     // Released while the ceiling refuses calls, the brake lets nothing through: the calls stay
@@ -540,6 +625,20 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     // Released while the ceiling lets calls through, the brake relaunches at once every
     // waiting pipeline of a new scenario, each with its paid steps: said, with how many.
     return withSentence(t("admin.limits.confirmBrakeOff"), relaunchSentence(ctx, t));
+  }
+  if (s.name === "LLM_PROVIDER") {
+    // Who answers the chat roles from the next call; the ceiling and the brake hold both. Then
+    // what it costs, role by role: the two providers' prices differ several times over, both ways.
+    const said = t("admin.limits.confirmProvider").replace("{provider}", choiceLabel(s.name, next, t));
+    const prices = providerPriceChanges(ctx?.provider, String(s.value), String(next), t);
+    return prices ? `${said} ${prices}` : said;
+  }
+  if (s.name === "LLM_REASONING_EFFORT" && ctx?.provider?.current === "anthropic") {
+    // Claude answers the chat roles at each role's own effort: the change waits for OpenAI.
+    const generic = t("admin.limits.confirmGeneric")
+      .replace("{name}", label).replace("{old}", oldText).replace("{new}", newText)
+      .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
+    return `${generic} ${t("admin.limits.confirmEffortOpenAiOnly")}`;
   }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next
@@ -588,6 +687,29 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
 }
 
+/** The sentence a switch of provider adds to its confirmation: for each role whose model
+ *  changes, its price per million tokens from the old provider's to the new one's, and who
+ *  bills it. Empty when the server sent no prices (an older one) or nothing changes. */
+export function providerPriceChanges(provider: ProviderContext | null | undefined, from: string, to: string,
+                                     t: Translate): string {
+  const prices = provider?.prices;
+  if (!prices || from === to) return "";
+  const pick = (row: { openai: PriceCard | null; anthropic: PriceCard | null }, p: string) =>
+    p === "anthropic" ? row.anthropic : p === "openai" ? row.openai : null;
+  const changes = Object.entries(prices).flatMap(([role, row]) => {
+    const before = pick(row, from);
+    const after = pick(row, to);
+    if (!before || !after) return [];                     // the embedding role: OpenAI's either way
+    const roleKey = `admin.pauses.roles.${role}`;
+    const roleSaid = t(roleKey);
+    return [t("admin.limits.confirmProviderPrice")
+      .replace("{role}", roleSaid === roleKey || roleSaid.startsWith("admin.") ? role : roleSaid)
+      .replace("{old}", priceCardLabel(before, t))
+      .replace("{new}", priceCardLabel(after, t))];
+  });
+  return changes.length ? t("admin.limits.confirmProviderPrices").replace("{changes}", changes.join("; ")) : "";
+}
+
 /** How many papers raising the extraction's text limit from `current` to `next` makes due
  *  again: those cut at a limit from `current` (included) up to `next` (excluded). Those cut
  *  below `current` are due already, whatever the change. Null when the server could not count
@@ -604,7 +726,7 @@ export function papersDueAgain(ctx: Pick<LimitsContext, "extraction_cut"> | null
 export function resetConfirmationText(s: LimitSetting, ctx: LimitsContext | null, t: Translate): string {
   if (s.fallback.value === s.value) {
     const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
-    return t("admin.limits.confirmResetSame").replace("{value}", formatSettingValue(s, s.value, onOff));
+    return t("admin.limits.confirmResetSame").replace("{value}", formatSettingValue(s, s.value, onOff, t));
   }
   return confirmationText(s, s.fallback.value, ctx, t);
 }

@@ -39,7 +39,8 @@ logger = logging.getLogger("literev-api")
 URL_KEY_SETTINGS = ("OPENALEX_API_KEY", "NCBI_API_KEY", "SEMANTIC_SCHOLAR_API_KEY", "CORE_API_KEY")
 #: Les autres secrets du processus : jamais dans une URL, mais une ligne de journal qui en
 #: porterait un par accident sort caviardée elle aussi.
-_OTHER_KEY_SETTINGS = ("WRITE_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY", "ADMIN_API_KEY")
+_OTHER_KEY_SETTINGS = ("WRITE_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY", "ADMIN_API_KEY",
+                       "ANTHROPIC_API_KEY")
 _URL_KEY_PARAM_RE = re.compile(r"(?i)\b(api[_-]?key=)[^&\s'\"<>]+")
 #: Le champ `api-key` (ou `api_key`, `apiKey`) d'un corps JSON : NCBI répond à un dépassement
 #: de quota par `{"error": "API rate limit exceeded", "api-key": "<valeur>", ...}`.
@@ -50,6 +51,12 @@ _KEY_FIELD_RE = re.compile(r"(?i)(\"api[_-]?key\"\s*:\s*\")[^\"]*(\")")
 #: key is still most of the real key.
 _KEY_HEADER_RE = re.compile(
     r"(?i)((?:\bx[-_])?(?:admin|api)[-_]?key['\"]?\s*(?:[:=]|,)\s*(?:b?['\"])?)([^\s&'\"<>,;)}\]]+)")
+#: A bearer credential however a line prints it (`Authorization: Bearer v`): the Anthropic SDK
+#: sends its key that way, and a key it refused is not the configured one, so only its place
+#: can catch it. Eight characters at least: "Bearer token" in prose is not a credential.
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}")
+#: An Anthropic key by its prefix, wherever it appears.
+_ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{8,}")
 
 
 def redact_keys(text: object) -> str:
@@ -62,6 +69,8 @@ def redact_keys(text: object) -> str:
     out = _URL_KEY_PARAM_RE.sub(r"\1<redacted>", "" if text is None else str(text))
     out = _KEY_FIELD_RE.sub(r"\1<redacted>\2", out)
     out = _KEY_HEADER_RE.sub(r"\1<redacted>", out)
+    out = _BEARER_RE.sub(r"\1<redacted>", out)
+    out = _ANTHROPIC_KEY_RE.sub("<redacted>", out)
     values = [(name, (os.getenv(name) or "").strip()) for name in URL_KEY_SETTINGS + _OTHER_KEY_SETTINGS]
     # The admin key as this process holds it, should the environment no longer carry it.
     values.append(("ADMIN_API_KEY", (globals().get("ADMIN_API_KEY") or "").strip()))
@@ -181,7 +190,7 @@ engine = create_engine(
 #: `_`, an `http_` prefix for a WSGI environment). Sentry's own filter masks Authorization,
 #: Cookie and X-Api-Key, not X-Admin-Key, and its default scrubber knows `x_api_key` only.
 _SENTRY_SECRET_HEADERS = frozenset({"x_admin_key", "x_api_key", "authorization", "cookie", "set_cookie",
-                                    "admin_api_key", "write_api_key"})
+                                    "admin_api_key", "write_api_key", "anthropic_api_key"})
 _SENTRY_FILTERED = "[Filtered]"
 
 
@@ -244,7 +253,8 @@ def _init_sentry(dsn: str | None) -> bool:
         try:
             from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
             options["event_scrubber"] = EventScrubber(denylist=list(DEFAULT_DENYLIST) + sorted(
-                {"x-admin-key", "x_admin_key", "http_x_admin_key", "x-api-key", "admin_api_key"}))
+                {"x-admin-key", "x_admin_key", "http_x_admin_key", "x-api-key", "admin_api_key",
+                 "anthropic_api_key"}))
         except Exception:                                   # noqa: BLE001 - an SDK without it: before_send does it
             pass
         sentry_sdk.init(**options)
@@ -790,6 +800,11 @@ _OPENAI_ROLE_PAUSE: dict = {}
 
 
 def _is_openai_quota_error(exc: object) -> bool:
+    """A provider's credit or quota spent: OpenAI's `insufficient_quota`, or Claude's credit
+    exhausted (`llm_usage.LLMProviderQuotaExhausted`), which takes the same long pause."""
+    from llm_usage import LLMProviderQuotaExhausted
+    if isinstance(exc, LLMProviderQuotaExhausted):
+        return True
     s = str(exc).lower()
     return "insufficient_quota" in s or "exceeded your current quota" in s
 
@@ -804,8 +819,12 @@ def _openai_in_cooldown() -> bool:
 #: d'un seul rôle de modèle (`_OPENAI_ROLE_PAUSE`).
 OPENAI_SHORT_COOLDOWN_S = 60
 
+#: The long pause of a spent quota or credit: `_trip_openai_cooldown`'s default, named for the
+#: pause of the Claude roles, which takes the same.
+_CREDIT_PAUSE_S = 300
 
-def _trip_openai_cooldown(seconds: int = 300, reason: str | None = None) -> None:
+
+def _trip_openai_cooldown(seconds: int = _CREDIT_PAUSE_S, reason: str | None = None) -> None:
     """Suspend les appels OpenAI d'arrière-plan pendant `seconds`. Sans `reason`, c'est le
     quota épuisé (le cas historique) ; avec, une autre panne, dite telle quelle. La pause ne
     se raccourcit jamais : une pause longue en cours n'est pas remplacée par une courte."""
@@ -941,6 +960,44 @@ def lift_openai_pause(matches) -> bool:
     return bool(lifted)
 
 
+def _is_provider_refusal_reason(reason: str) -> bool:
+    """A pause set by a provider's refusal: a quota or a credit spent, a key or a configuration
+    refused. Never the daily ceiling's nor the brake's (`llm_usage.is_hold_reason`), which a
+    switch of provider does not lift: they count and refuse the calls of both."""
+    from llm_usage import CREDIT_EXHAUSTED_MARKER, SPEND_LIMIT_MARKER, is_hold_reason
+    if is_hold_reason(reason):
+        return False
+    return (reason == "the quota circuit breaker is open"
+            or reason.startswith("calls refused by the provider")
+            or reason.startswith((CREDIT_EXHAUSTED_MARKER, SPEND_LIMIT_MARKER)))
+
+
+def lift_provider_pauses() -> bool:
+    """The provider of the chat roles was switched from the admin panel: the pause a refusal of
+    a provider set (an exhausted credit or quota, a refused key) is lifted at once, and so is
+    every model role's own pause (their models changed with the provider). True when a common
+    pause was lifted. The next call meets the new provider; should it refuse, it pauses again."""
+    lifted = lift_openai_pause(_is_provider_refusal_reason)
+    if _OPENAI_ROLE_PAUSE:
+        # A Claude credit or key refused pauses the chat roles alone (`_pause_after_llm_error`):
+        # one of those in force counts as a pause lifted, as the common pause did.
+        lifted = lifted or any(_is_provider_refusal_reason(why) for _, why in _openai_role_pauses().values())
+        _OPENAI_ROLE_PAUSE.clear()
+        logger.warning("OpenAI : pauses par rôle levées (changement de fournisseur).")
+    return lifted
+
+
+def _pause_claude_roles(seconds: int, reason: str) -> None:
+    """The pause a refusal of the Anthropic account sets: every role Claude answers
+    (`llm_usage.CLAUDE_ROLES`), never the embedding role, whose calls go to OpenAI. As the
+    common pause did, it holds the passes that read their role's pause and shows in the monitor
+    with its reason; unlike it, the embeddings, the relevance scoring and the "Force index"
+    button keep running on an OpenAI key and quota that are fine."""
+    from llm_usage import CLAUDE_ROLES
+    for claude_role in CLAUDE_ROLES:
+        _pause_openai_role(claude_role, seconds, reason)
+
+
 def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
     """La pause qu'un appel refusé pose sur les appels OpenAI d'arrière-plan de ce processus ;
     `role` est celui du modèle appelé (`llm_usage.model_for`).
@@ -957,6 +1014,10 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
     pause pour un appel resté sans réponse (délai, connexion, 5xx, 429 de débit) : un seul
     délai dépassé arrêtait toutes les passes. Ces échecs-là, c'est le `ProviderWatch` de chaque
     job qui les compte, et qui s'arrête après plusieurs d'affilée.
+
+    Un refus du compte Anthropic (son crédit épuisé, longue ; sa clé refusée, courte) ne pause
+    que les rôles que Claude sert (`_pause_claude_roles`) : les embeddings vont chez OpenAI, dont
+    la clé et le quota ne sont pas en cause.
 
     La raison est écrite comme celle du `ProviderWatch`, puisque c'est elle que liront les
     autres jobs arrêtés par la pause.
@@ -980,8 +1041,19 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
     refusé pour la journée finie, reposait une pause."""
     import math
     import llm_usage as _lu
-    from llm_usage import LLMCallBlocked, is_configuration_llm_error, is_key_llm_error
-    if _is_openai_quota_error(exc):
+    from llm_usage import (LLMCallBlocked, LLMProviderError, LLMProviderQuotaExhausted,
+                           is_configuration_llm_error, is_key_llm_error)
+    if isinstance(exc, LLMProviderQuotaExhausted):
+        # Claude's credit spent, or its spend limit reached: the same long pause as OpenAI's
+        # quota, with its own reason (the monitor shows it), and never a silent switch of the
+        # calls to the other provider. On the roles Claude answers only: the common pause also
+        # held the OpenAI embeddings, and the "Force index" button then blamed OpenAI's quota.
+        _pause_claude_roles(_CREDIT_PAUSE_S, str(exc)[:300])
+    elif isinstance(exc, LLMProviderError) and exc.provider == "anthropic" and is_key_llm_error(exc):
+        # The Anthropic key refused: every Claude call is refused the same way, no OpenAI call is.
+        _pause_claude_roles(OPENAI_SHORT_COOLDOWN_S,
+                            f"calls refused by the provider (configuration): {str(exc)[:200]}")
+    elif _is_openai_quota_error(exc):
         _trip_openai_cooldown()
     elif isinstance(exc, LLMCallBlocked):
         _resumes_at = getattr(exc, "resumes_at", None)

@@ -16,6 +16,13 @@ requests>=2.31.0
 # alone, so `>=1.0.0` would have kept whatever version the server happened to install
 # first. 1.99 is comfortably past both parameters.
 openai>=1.99.0
+# Claude, when the admin panel's LLM_PROVIDER hands it the chat calls. Imported only by
+# claude_provider.py, inside its functions: the API boots, and every OpenAI path works, without
+# it. The floor is the release tested here: the first line to send API version 2026-10-21 (which
+# refuses temperature, top_p and top_k, and the adapter sends none), with `fallbacks: "default"`,
+# `output_config` (effort and format), `cache_control` and `transform_schema`. It requires Python
+# 3.10 or later, the server's version (docs/INFRASTRUCTURE.md, and the version CI tests with).
+anthropic>=2.3.0
 tiktoken>=0.5.0
 # ── Données & ML ─────────────────────────────────────────────────────────────
 numpy>=1.24.0

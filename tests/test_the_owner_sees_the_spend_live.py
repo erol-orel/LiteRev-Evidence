@@ -480,8 +480,8 @@ def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
     assert purposes[0] == "pico:chat", "dearest first"
     assert "old:chat" not in purposes, "yesterday is not today"
     row = next(r for r in body["by_purpose"] if r["purpose"] == "brief:chat")
-    assert row == {"purpose": "brief:chat", "model": "gpt-5.6-luna", "calls": 1, "estimated_usd": pytest.approx(0.20),
-                   "last_call": row["last_call"]}
+    assert row == {"purpose": "brief:chat", "model": "gpt-5.6-luna", "provider": "openai", "calls": 1,
+                   "estimated_usd": pytest.approx(0.20), "last_call": row["last_call"]}
     assert row["last_call"]
 
 
@@ -802,7 +802,7 @@ def test_the_deploy_writes_the_admin_key_like_the_other_keys_of_the_environment(
     assert 'echo "$target: read from ${n#*_}"' in pick
     # Sent and written by the same two loops as the source keys.
     loops = re.findall(r"for name in ([A-Z_ ]+); do", step)
-    assert loops[:2] == ["SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY"] * 2, loops
+    assert loops[:2] == ["SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY"] * 2, loops
     # What the step echoes names keys, never their values.
     for said in re.findall(r'echo "([^"]*)"', step):
         assert "${!" not in said and "$ADMIN_API_KEY" not in said and "A1_ADMIN" not in said, said
