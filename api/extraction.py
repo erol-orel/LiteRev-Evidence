@@ -748,6 +748,12 @@ class ExtractionCutTwice(LLMTruncated):
     will not fit, and its remaining attempts are spent at once instead of one per run."""
 
 
+class ExtractionClaimLost(RuntimeError):
+    """The article's claim was taken over by another run while its first answer was being
+    written (it outlived EXTRACTION_CLAIM_STALE_S): the condensed second call is NOT made, since
+    that run reads the article and would pay for it too. Nothing is charged to the article."""
+
+
 def _is_rate_limit(exc: BaseException) -> bool:
     """A 429 (or the SDK's RateLimitError) that is NOT an exhausted quota: refused before any
     generation, so retrying it is free. A quota is not retried (`_is_openai_quota_error`)."""
@@ -784,12 +790,15 @@ def _refuses_ceiling(exc: BaseException) -> bool:
 
 def extract_article(client, row: dict, source_text: str, source: str, truncated: bool,
                     disease_hint: str | None = None, system: str | None = None,
-                    text_info: dict | None = None, on_answer=None) -> dict[str, Any]:
+                    text_info: dict | None = None, on_answer=None, before_retry=None) -> dict[str, Any]:
     """One LLM call for one article, parsed and checked. Raises on any failure, so the
     caller counts an attempt instead of caching an empty result as if it were an answer.
     `text_info` (from `_article_text_info`) says how much of the paper `source_text` is.
     `on_answer()` is called once per answer the provider returned (the calls llm_usage
-    meters), so a run can say how many calls it paid per article."""
+    meters), so a run can say how many calls it paid per article. `before_retry()` is asked
+    right before the condensed second call: the run renews its claim on the article there
+    (`_renew_claim`), and False (the claim was taken over) raises `ExtractionClaimLost`
+    instead of paying that call."""
     system = system or _EXTRACTION_SYSTEM
     payload = {"disease_of_interest": disease_hint or None, "text_is": source, "text": source_text}
     model = _model("bulk")
@@ -859,6 +868,12 @@ def extract_article(client, row: dict, source_text: str, source: str, truncated:
         if raw is None and condensed:
             raise ExtractionCutTwice(str(first_cut)) from None
         if raw is None:
+            # The first answer took up to the call's timeout, and a claim older than
+            # EXTRACTION_CLAIM_STALE_S is taken over by another run: renewed here, before a
+            # second call of the same length, or given up if another run holds it already.
+            if before_retry is not None and before_retry() is False:
+                raise ExtractionClaimLost(f"extraction {row.get('id')}: claim taken over before the "
+                                          "condensed call") from None
             system = system + _CONDENSED_RULE
             condensed = True
             try:
@@ -1297,6 +1312,21 @@ def _release(article_id: int, me: str) -> None:
         logger.warning(f"extraction claim {article_id}: not released ({e})")
 
 
+def _renew_claim(article_id: int, me: str) -> bool:
+    """Date the claim again, now, if it is still ours: True. False when another run holds it
+    (it outlived EXTRACTION_CLAIM_STALE_S and was taken over): the caller pays no further call
+    for that article. A failed write is not a lost claim (True, logged)."""
+    try:
+        with engine.begin() as conn:
+            n = conn.execute(text("UPDATE literature_document SET extraction_claimed_at = LOCALTIMESTAMP"
+                                  " WHERE id = :id AND extraction_claimed_by = :me"),
+                             {"id": int(article_id), "me": me}).rowcount
+        return bool(n)
+    except Exception as e:                                   # noqa: BLE001 - never blocks the call
+        logger.warning(f"extraction claim {article_id}: not renewed ({e})")
+        return True
+
+
 def release_claims_of_this_host() -> int:
     """At startup: the claims an earlier process of THIS host left (a restart cut its calls).
     Production runs one uvicorn worker, so no other live process of the host holds one;
@@ -1543,7 +1573,8 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                     return "stale"
                 t0 = time.monotonic()
                 result = extract_article(client, row, info["text"], info["source"], info["truncated"],
-                                         disease_hint, system, text_info=info, on_answer=lambda: _count("calls"))
+                                         disease_hint, system, text_info=info, on_answer=lambda: _count("calls"),
+                                         before_retry=lambda: _renew_claim(row["id"], me))
                 # Ce qui a été DEMANDÉ à cet article, pour que l'ajout d'une variable sache
                 # quels articles ne l'ont jamais été. Écrit par le job, pas par le parseur :
                 # c'est une propriété de l'appel, pas de la réponse du modèle.
@@ -1559,6 +1590,14 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                 held = False
                 return "done"
             except Exception as e:                           # noqa: BLE001 - one article never stops the run
+                if isinstance(e, ExtractionClaimLost):
+                    # Another run holds it now and reads it: no second call here, nothing
+                    # charged, and the claim is not ours to give back.
+                    held = False
+                    with _jobs_lock:
+                        busy.add(int(row["id"]))
+                    logger.warning(f"{e}; left to the run that holds it")
+                    return "busy"
                 if is_transient_llm_error(e):
                     watch.failure(e)
                     _pause_after_llm_error(e)

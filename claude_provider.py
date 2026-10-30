@@ -69,6 +69,11 @@ logger = logging.getLogger("claude-provider")
 #: fails is then three attempts, as on the OpenAI path, so the batch jobs' ProviderWatch
 #: (4 transient failures in a row) keeps meaning the same thing, and the wall clock of a
 #: failing call stays bounded by three times its timeout. A refusal (4xx) is never retried.
+#: It is the DEFAULT, for a caller that says nothing: a caller that says how many (the
+#: OpenAI client it built, `max_retries`, which llm_usage passes on to `create` and `acreate`)
+#: is honoured. The extraction builds its client with none (`extraction._SDK_MAX_RETRIES`):
+#: an unstreamed request retried after a read timeout is a long answer billed again, out of
+#: sight of the meter, and the SDK retries a timeout the same way on both providers.
 MAX_RETRIES = 2
 
 #: Above this many output tokens a request is streamed and read whole: the skill's limit for
@@ -676,11 +681,30 @@ def _api_key() -> str:
     return key
 
 
-def _client(timeout: float | None):
-    """The process's client (one per key: a rotated key replaces it), with this call's timeout."""
+def _retries(max_retries: Any) -> int | None:
+    """The caller's retries, a whole number from 0, or None when it said none (MAX_RETRIES
+    then applies). Pure."""
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int):
+        return None
+    return max(0, max_retries)
+
+
+def _with_retries(client: Any, retries: int | None) -> Any:
+    """A client from a test seam with the caller's retries, when it takes them (the SDK's
+    `with_options`); a fake without that method is handed back as it is."""
+    if retries is None:
+        return client
+    with_options = getattr(client, "with_options", None)
+    return with_options(max_retries=retries) if callable(with_options) else client
+
+
+def _client(timeout: float | None, max_retries: int | None = None):
+    """The process's client (one per key: a rotated key replaces it), with this call's timeout
+    and the caller's retries (`max_retries`, MAX_RETRIES when None)."""
     key = _api_key()
+    retries = _retries(max_retries)
     if _make_client is not None:
-        return _make_client(timeout)
+        return _with_retries(_make_client(timeout), retries)
     anthropic = _sdk()
     fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     with _clients_lock:
@@ -688,17 +712,23 @@ def _client(timeout: float | None):
         if client is None:
             _clients.clear()
             client = _clients[fingerprint] = anthropic.Anthropic(api_key=key, max_retries=MAX_RETRIES)
-    return client.with_options(timeout=timeout) if timeout else client
+    options: dict[str, Any] = {}
+    if timeout:
+        options["timeout"] = timeout
+    if retries is not None and retries != MAX_RETRIES:
+        options["max_retries"] = retries
+    return client.with_options(**options) if options else client
 
 
-def _async_client(timeout: float | None):
+def _async_client(timeout: float | None, max_retries: int | None = None):
     """A client for one async call, closed when the call (or its stream) ends: an async client
-    is tied to the event loop it first ran on."""
+    is tied to the event loop it first ran on. The caller's retries as in `_client`."""
     key = _api_key()
+    retries = _retries(max_retries)
     if _make_async_client is not None:
-        return _make_async_client(timeout)
+        return _with_retries(_make_async_client(timeout), retries)
     anthropic = _sdk()
-    options: dict[str, Any] = {"api_key": key, "max_retries": MAX_RETRIES}
+    options: dict[str, Any] = {"api_key": key, "max_retries": MAX_RETRIES if retries is None else retries}
     if timeout:
         options["timeout"] = timeout
     return anthropic.AsyncAnthropic(**options)
@@ -785,14 +815,15 @@ async def _close_async(client: Any) -> None:
             await result
 
 
-def create(kwargs: dict, timeout: float | None = None):
+def create(kwargs: dict, timeout: float | None = None, max_retries: int | None = None):
     """An OpenAI chat request answered by Claude: an OpenAI-shaped completion, or for a call
     that asked to stream, an iterator of OpenAI-shaped chunks (`_Stream`). A refusal is raised
     (`declined`), with its usage; so is a stream read here that fails after it opened, with what
-    it had been billed (`_seen`)."""
+    it had been billed (`_seen`). `max_retries`: the SDK's retries the caller asked for (its
+    OpenAI client's), MAX_RETRIES when None."""
     request, stream, json_object = build_request(kwargs)
     model = request["model"]
-    client = _client(timeout)
+    client = _client(timeout, max_retries)
     started = time.monotonic()
     try:
         if kwargs.get("stream"):
@@ -812,11 +843,11 @@ def create(kwargs: dict, timeout: float | None = None):
     return to_completion(message, model, json_object, request)
 
 
-async def acreate(kwargs: dict, timeout: float | None = None):
+async def acreate(kwargs: dict, timeout: float | None = None, max_retries: int | None = None):
     """Async twin of `create`."""
     request, stream, json_object = build_request(kwargs)
     model = request["model"]
-    client = _async_client(timeout)
+    client = _async_client(timeout, max_retries)
     handed_over = False
     started = time.monotonic()
     try:

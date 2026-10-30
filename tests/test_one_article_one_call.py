@@ -700,6 +700,69 @@ def test_only_a_read_timeout_is_charged_to_the_article(seeded, monkeypatch):
     assert calls.count(victim) == 2 and st["n_pending"] == 1 and st["n_given_up"] == 0
 
 
+def _cut_unsalvageable():
+    """An answer cut before its coverage: its rows cannot be kept, so it is asked condensed."""
+    msg = types.SimpleNamespace(content='{"ref": {"description": "d"')
+    return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="length")])
+
+
+def _age_claim(conn, doc):
+    """The first answer took long: the claim is older than EXTRACTION_CLAIM_STALE_S now."""
+    _sql(conn, "UPDATE literature_document SET extraction_claimed_at = LOCALTIMESTAMP - make_interval(secs => %s) "
+               "WHERE id = %s", X.EXTRACTION_CLAIM_STALE_S + 60, doc)
+
+
+def test_the_claim_is_renewed_before_the_condensed_call(seeded, monkeypatch):
+    """A cut answer whose rows cannot be kept is asked again condensed: a second call as long as
+    the first. The claim was dated once, before the first, and two long calls outlived
+    EXTRACTION_CLAIM_STALE_S: another run could take the article and pay for it too (third
+    review of Cost PR C). It is renewed right before the second call."""
+    target = IDS[1]
+    at_second: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        if i == target:
+            if X._CONDENSED_RULE not in kw["messages"][0]["content"]:
+                _age_claim(seeded, target)
+                return _cut_unsalvageable()
+            with seeded.cursor() as cur:
+                cur.execute("SELECT extraction_claimed_by, extraction_claimed_at > LOCALTIMESTAMP - make_interval("
+                            "secs => %s) FROM literature_document WHERE id = %s", (X.EXTRACTION_CLAIM_STALE_S, target))
+                at_second.append(cur.fetchone())
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    _run(S1)
+    assert len(at_second) == 1 and at_second[0][0] is not None, "still ours at the second call"
+    assert at_second[0][1] is True, "dated again right before the second call, not left stale"
+    assert X._jobs[S1]["done"] == len(IDS) and set(_claims(seeded).values()) == {None}
+
+
+def test_a_claim_taken_over_during_the_first_call_pays_no_second_call(seeded, monkeypatch):
+    target = IDS[1]
+    calls: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        calls.append(i)
+        if i == target:
+            # Taken over by another run while the first answer was written.
+            _sql(seeded, "UPDATE literature_document SET extraction_claimed_by = 'elsewhere:3:alive', "
+                         "extraction_claimed_at = LOCALTIMESTAMP WHERE id = %s", target)
+            return _cut_unsalvageable()
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    _run(S1)
+    assert calls.count(target) == 1, "no condensed call: the run that holds it reads it"
+    assert X._jobs[S1]["busy"] == 1 and X._jobs[S1]["done"] == len(IDS) - 1
+    with seeded.cursor() as cur:
+        cur.execute("SELECT extraction_attempts, extraction_timeouts, extraction_claimed_by FROM literature_document "
+                    "WHERE id = %s", (target,))
+        assert cur.fetchone() == (0, 0, "elsewhere:3:alive"), "nothing charged, the claim not ours to give back"
+
+
 def test_the_panel_says_what_was_not_paid_for_and_why():
     import pathlib
     import re

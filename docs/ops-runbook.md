@@ -1170,19 +1170,29 @@ it actually compared, taken when it STARTS (`scored_query_sha` in its report,
 rescore, and the extraction that follows pays nothing on the old question's subset (it used to
 record the question in force when the pass ENDED, which lifted the mark).
 
-**No hidden retries.** The extraction client is built with `max_retries=0` (the openai SDK's
-default is 2: with a 600 s timeout, one metered call could hide three billed generations). A
-timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A READ timeout is
-billed all the same (the request was sent and the answer was being written: the SDK's
-`APITimeoutError` caused by `httpx.ReadTimeout`, or any timeout after a call that ran 90% of its
-600 s): it is counted on the article (`extraction_timeouts`), and the second in a row spends its
-attempts at once, so it is never asked again by itself (`n_given_up_timeout` on the panel,
-`?retry_given_up=true` gives it back). A connect, pool or write timeout (the SDK raises
-`APITimeoutError` for those too), a 408, or a gateway's 504 page that says "timeout" reached no
-model: a plain transient failure, charged to nobody. A DNS or proxy outage during two runs used to
-give up the head of the queue. A rate-limit 429
-that is not a quota is refused before any generation: it is asked again, at most twice, after its
-`Retry-After` (at most 30 s). A quota 429 pauses the run.
+**No hidden retries, on either provider.** The extraction client is built with `max_retries=0`
+(the openai SDK's default is 2: with a 600 s timeout, one metered call could hide three billed
+generations). A call routed to Claude goes through the same client: llm_usage passes the client's
+`max_retries` to `claude_provider.create` (`_client_max_retries`), which builds the Anthropic
+client with it (`with_options`), so the Anthropic SDK does not retry an extraction call either.
+`claude_provider.MAX_RETRIES` (2) applies only to a caller that says nothing. On Claude, an answer
+above 16,000 tokens (the extraction's 24,000, 36,000 with the tokenizer margin) is streamed, and
+the SDK never retries a stream once it has opened; an unstreamed one (`EXTRACTION_MAX_TOKENS` at
+10,666 or under) would otherwise be retried after a read timeout, its answer written and billed.
+A timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A READ timeout
+is billed all the same (the request was sent and the answer was being written: the SDK's
+`APITimeoutError` caused by `httpx.ReadTimeout`, Claude's timeout caused by the same, or any
+timeout after a call that ran 90% of its 600 s): it is counted on the article
+(`extraction_timeouts`), and the second in a row spends its attempts at once, so it is never asked
+again by itself (`n_given_up_timeout` on the panel, `?retry_given_up=true` gives it back). A connect, pool
+or write timeout (the SDK raises `APITimeoutError` for those too), a 408, or a gateway's 504 page
+that says "timeout" reached no model: a plain transient failure, charged to nobody. A DNS or proxy
+outage during two runs used to give up the head of the queue. A rate-limit 429 that is not a
+quota is refused before any generation: it is asked again, at most twice, after its `Retry-After`
+(at most 30 s). A quota 429 pauses the run. Before the condensed second call of a cut answer, the
+run dates its claim on the article again (`_renew_claim`): two long calls outlived the claim's 30
+minutes, and another run could take the article and pay for it too; a claim taken over by then
+pays no second call (`busy`).
 
 **A cut answer is one call.** An answer cut at the 24,000-token ceiling keeps its complete rows
 (`salvaged`, `cut_answer` on the extraction, `n_salvaged` on the panel and in the workbook's REF
