@@ -14,7 +14,7 @@ from fastapi import Depends, Query
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
-                   engine, logger, require_api_key)
+                   engine, logger, require_api_key, register_job_registry)
 from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
 from .gesica import _get_scenario_name
@@ -28,6 +28,7 @@ from llm_usage import model_for as _model
 # ─── VARIABLES & MODÈLE AUTO-REMPLI DEPUIS PICO ──────────────────────────────
 
 _VARIABLES_GENERATION_JOBS: dict[str, dict] = {}
+register_job_registry("variables", _VARIABLES_GENERATION_JOBS)
 
 
 # ─── EXTRACTION CIBLÉE DES PARAMÈTRES ÉPIDÉMIOLOGIQUES (famille SEIR) ─────────
@@ -1969,6 +1970,7 @@ def get_epidemic_parameter_candidates(scenario_id: str, limit: int = 0) -> dict[
 #: (des dizaines de lots payants) DANS la requête, sans verrou : deux clics, deux passes
 #: en parallèle, et un délai HTTP qui tuait la lecture sans arrêter la dépense (audit A6-02).
 _EPI_EXTRACT_JOBS: dict[str, dict] = {}
+register_job_registry("epi_parameters", _EPI_EXTRACT_JOBS)
 _epi_extract_lock = threading.Lock()
 #: Silence au-delà duquel une extraction « en cours » est tenue pour morte. Un lot donne
 #: signe de vie à chaque réponse ; dix minutes couvrent un lot scindé et repris.

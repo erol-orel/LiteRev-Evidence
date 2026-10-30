@@ -51,7 +51,7 @@ from .codebook import (annotate, asked_variable_keys, codebook_prompt, get_codeb
                        get_index, normalise, sheet_key)
 from .diseases import disease_key
 from .core import (_env_int, _is_openai_quota_error, _openai_pause_reason, _pause_after_llm_error, app,
-                   engine, logger, require_api_key)
+                   engine, logger, require_api_key, register_job_registry)
 from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
 from .digest import _rows
@@ -1195,6 +1195,7 @@ def _mark_readable(conn, rows: list[dict]) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
+register_job_registry("extraction", _jobs)
 
 
 def _llm_client():

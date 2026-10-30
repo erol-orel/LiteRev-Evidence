@@ -43,7 +43,7 @@ from fastapi import Depends, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import app, engine, logger, require_api_key, register_job_registry
 from .documents import _normalize_doi, sanitize_db_text
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
@@ -892,6 +892,7 @@ def list_scenario_additions(scenario_id: str, limit: int = 500) -> dict[str, Any
 # et Crossref ou OpenAlex le connaissent. Les chercher transforme du bruit en preuve.
 #: Un job par scénario, en mémoire, comme les autres travaux de fond.
 _abstract_jobs: dict[str, dict[str, Any]] = {}
+register_job_registry("abstracts", _abstract_jobs)
 #: Pause entre deux appels, pour rester poli avec des API publiques et gratuites.
 ABSTRACT_FETCH_PAUSE_S = 0.2
 #: Les notices par PAGE de travail : Crossref une par une, puis UN appel OpenAlex pour ce

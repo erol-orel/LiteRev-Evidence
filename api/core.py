@@ -467,10 +467,11 @@ def client_ip(request: Request) -> str:
     return ip[:45]                     # une adresse IPv6 tient en 45 signes
 
 
-#: Every path of the admin monitor's routes (api/admin.py), with any method or trailing part:
+#: Every path of the admin monitor's routes (api/admin.py: the monitor, the limits, the memory
+#: snapshot), with any method or trailing part:
 #: the middleware gates them before the router (`admin_refusal`). The older /admin/*
 #: maintenance routes take the write key and are not matched.
-ADMIN_PATH = re.compile(r"^/admin/(?:monitor|limits)(?:/.*)?$")
+ADMIN_PATH = re.compile(r"^/admin/(?:monitor|limits|memory)(?:/.*)?$")
 
 
 def _route_path(request: Request) -> str:
@@ -637,6 +638,8 @@ async def rate_limit_middleware(request: Request, call_next):
     # la relancer telle quelle (Starlette renvoie son 500 habituel - aucun
     # changement de comportement). Les HTTPException sont déjà converties en
     # réponses en amont et ne remontent donc pas ici.
+    # Les enregistrements de tâches finies, oubliés au plus tard une heure après (WP-19).
+    maybe_prune_finished_jobs()
     _t0 = _time_mod.perf_counter()
     try:
         response = await call_next(request)
@@ -1340,6 +1343,140 @@ def _job_beat(jobs: dict, key: str, **fields) -> None:
     if job is not None and job.get("status") == "running":
         job.update(fields)
         job["heartbeat"] = time.time()
+
+
+# ─── Memory: what a long-lived process keeps (WP-19, audit A0-16) ─────────────
+# The API grew from 0.8 GB to 2.4 GB resident over its life, measured and not explained.
+# Three things here: every background job registry forgets its finished records after
+# JOB_RECORD_TTL_S; the end of each search and of each pipeline step writes `rss_mb=` in
+# the log, so that a growth is dated and placed; and the admin's tracemalloc route
+# (api/admin.py) names the lines that hold what grew.
+
+#: How long a finished job record stays in its registry. The registries kept every finished
+#: record for the life of the process, a clustering's whole payload among them; the status
+#: routes answer `not_started` once it is gone, as after a restart, and the screens poll
+#: only while a job runs.
+JOB_RECORD_TTL_S = float(_env_int("JOB_RECORD_TTL_S", 3600, minimum=60))
+#: How often a request runs the sweep of the registries (a few microseconds).
+JOB_SWEEP_EVERY_S = 300.0
+_RUNNING_STATES = frozenset({"running", "starting", "pending", "queued"})
+_JOB_REGISTRIES: list[tuple[str, dict, Any]] = []
+#: (registry, key) -> (fingerprint of the record, when it was first seen finished).
+_job_finished_seen: dict[tuple[str, Any], tuple[tuple, float]] = {}
+_job_sweep_lock = threading.Lock()
+_job_sweep_at = [0.0]
+
+
+def job_record_running(job: Any) -> bool:
+    """Is this job record still running: `running` true, or a `status` or `overall_status`
+    that is not an end. Anything but a dict counts as running, and is never pruned. Pure."""
+    if not isinstance(job, dict):
+        return True
+    return (job.get("running") is True or job.get("status") in _RUNNING_STATES
+            or job.get("overall_status") in _RUNNING_STATES)
+
+
+def register_job_registry(name: str, registry: dict, running=None) -> dict:
+    """Have `prune_finished_jobs` forget the finished records of `registry` after
+    JOB_RECORD_TTL_S. `running(job)` says which records are not finished
+    (`job_record_running` by default). Returns the registry."""
+    _JOB_REGISTRIES.append((name, registry, running or job_record_running))
+    return registry
+
+
+def registered_job_registries() -> dict[str, int]:
+    """The name of each registered registry, and how many records it holds now."""
+    return {name: len(reg) for name, reg, _ in _JOB_REGISTRIES}
+
+
+def _job_ended_at(job: dict) -> float | None:
+    """When a finished record says it ended, as an epoch second, or None."""
+    from datetime import datetime as _dt
+    for key in ("finished_at", "ended_at", "finished_ts", "done_at"):
+        v = job.get(key)
+        if isinstance(v, (int, float)) and v > 0:
+            return float(v)
+        if isinstance(v, str) and v:
+            try:
+                d = _dt.fromisoformat(v.replace("Z", "+00:00"))
+                return d.timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def _job_fingerprint(job: dict) -> tuple:
+    """What tells two runs apart under the same key: the record itself, or its start when
+    the record is updated in place."""
+    return (id(job), job.get("started_at"), job.get("started_ts"), job.get("started"))
+
+
+def prune_finished_jobs(now: float | None = None, ttl: float | None = None) -> int:
+    """Forget every finished job record older than `ttl` seconds (JOB_RECORD_TTL_S) in the
+    registered registries; returns how many were forgotten. A record is old from the end it
+    states (`finished_at` and the like), else from the first sweep that saw it finished; a
+    new run under the same key starts the count again. A running record is never touched."""
+    now = time.time() if now is None else float(now)
+    ttl = JOB_RECORD_TTL_S if ttl is None else float(ttl)
+    removed = 0
+    alive: set = set()
+    for name, registry, running in list(_JOB_REGISTRIES):
+        for key, job in list(registry.items()):
+            mark = (name, key)
+            try:
+                if running(job):
+                    _job_finished_seen.pop(mark, None)
+                    continue
+            except Exception:                                # noqa: BLE001 - kept when unsure
+                continue
+            alive.add(mark)
+            fp = _job_fingerprint(job) if isinstance(job, dict) else (id(job),)
+            seen = _job_finished_seen.get(mark)
+            if seen is None or seen[0] != fp:
+                ended = _job_ended_at(job) if isinstance(job, dict) else None
+                seen = (fp, min(now, ended) if ended is not None else now)
+                _job_finished_seen[mark] = seen
+            if now - seen[1] >= ttl and registry.get(key) is job:
+                registry.pop(key, None)
+                _job_finished_seen.pop(mark, None)
+                alive.discard(mark)
+                removed += 1
+    for mark in [m for m in _job_finished_seen if m not in alive]:
+        _job_finished_seen.pop(mark, None)
+    if removed:
+        logger.info(f"job records: {removed} finished record(s) older than {int(ttl)} s forgotten")
+    return removed
+
+
+def maybe_prune_finished_jobs() -> None:
+    """The sweep, at most every JOB_SWEEP_EVERY_S, from the request path; never raises and
+    never waits for another request's sweep."""
+    now = time.monotonic()
+    if now - _job_sweep_at[0] < JOB_SWEEP_EVERY_S or not _job_sweep_lock.acquire(blocking=False):
+        return
+    try:
+        _job_sweep_at[0] = now
+        prune_finished_jobs()
+    except Exception as e:                                   # noqa: BLE001 - a sweep never fails a request
+        logger.warning(f"job records sweep: {e}")
+    finally:
+        _job_sweep_lock.release()
+
+
+def log_rss(event: str, scenario_id: str | None = None) -> float | None:
+    """One line `rss_mb=<resident> peak_mb=<high water mark> after <event>` in the log: at the
+    end of each search and of each pipeline step, so that a growth of the process is dated
+    and placed (`journalctl -u literev-api | grep rss_mb=`). Returns the resident size, or
+    None where /proc cannot be read. Never raises."""
+    try:
+        st = _process_stats()
+        rss = st.get("rss_mb")
+        if rss is not None:
+            logger.info(f"rss_mb={rss} peak_mb={st.get('rss_peak_mb')} after {event}"
+                        + (f" ({scenario_id})" if scenario_id else ""))
+        return rss
+    except Exception:                                        # noqa: BLE001
+        return None
 
 
 # ─── Localisation NON DESTRUCTIVE des Variables/Modèle (affichage FR/EN) ──────

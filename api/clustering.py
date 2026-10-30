@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import Depends, Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger, require_api_key_if_forced
+from .core import _norm_lang, app, engine, logger, require_api_key_if_forced, register_job_registry
 from .documents import _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_tail_sql)
@@ -37,6 +37,7 @@ class _NumpyEncoder(json.JSONEncoder):
 
 # ── Tâches de clustering en cours ────────────────────────────────────────────
 _clustering_jobs: dict[str, dict] = {}  # scenario_id -> {"status": "running"|"done"|"error", "result": ...}
+register_job_registry("clustering", _clustering_jobs)
 
 
 def _forget_clustering_result(scenario_id: str) -> None:

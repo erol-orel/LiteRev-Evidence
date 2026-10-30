@@ -15,7 +15,7 @@ from sqlalchemy import text, bindparam
 
 from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, _norm_lang,
                    _openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
-                   require_api_key)
+                   require_api_key, register_job_registry, log_rss)
 from .documents import (
     _llm_lang_directive,
     _normalize_doi,
@@ -179,6 +179,9 @@ def _auto_pipeline_after_search() -> bool:
 #: lit déjà « done » et aucun autre registre ne les tient ; le moniteur d'administration les
 #: lit ici (GET /admin/monitor).
 _POST_SEARCH_JOBS: dict[str, dict] = {}
+# Removed by its owner when the work ends: registered so that every registry is
+# accounted for, never pruned while it holds a record.
+register_job_registry("post_search", _POST_SEARCH_JOBS, running=lambda job: True)
 
 
 # ── Une page qui échoue se réessaie, un nombre BORNÉ de fois ─────────────────────
@@ -4312,6 +4315,7 @@ def _run_user_scenario_populate(
 
         logger.info(f"Populate user_scenario {scenario_id}: {ingested} articles ingérés "
                     f"({len(source_funcs)} sources, parallèle).")
+        log_rss("search", scenario_id)
         return ingested
 
     except Exception as e:
@@ -4336,6 +4340,7 @@ def _run_user_scenario_populate(
                                     "WHERE id = :sid"), {"sid": scenario_id})
         except Exception as _e2:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"populate_status=error {scenario_id}: {_e2}")
+        log_rss("search (error)", scenario_id)
         return 0
 
 
@@ -5156,6 +5161,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             # La ligne du scénario n'existe plus : supprimé, par ce processus ou un autre.
             raise ScenarioDeleted(scenario_id)
         logger.info(f"Pipeline {scenario_id} [{step}]: {status} {kwargs}")
+        if status not in ("running", "pending"):
+            # La mémoire du processus à la fin de chaque étape : une croissance se date et se
+            # place dans le journal (WP-19, audit A0-16).
+            log_rss(f"pipeline step {step} ({status})", scenario_id)
 
     def ingest_callback(event: str, value):
         if event == "pubmed_found":

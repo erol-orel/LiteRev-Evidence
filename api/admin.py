@@ -13,6 +13,10 @@ interrupted scenarios from `user_scenarios`.
 
 GET, PUT and DELETE /admin/limits read and change the allowlist of `runtime_settings`.
 
+POST, GET and DELETE /admin/memory/tracemalloc start Python's allocation tracing, list the
+lines that hold the most memory and what grew since the start, and stop it (WP-19, audit
+A0-16: the process grew from 0.8 to 2.4 GB resident, measured, not explained).
+
 None of these routes is in the public schema (/openapi.json, /docs): `include_in_schema=False`,
 so that a deployment without the key shows no trace of them, and a request without the key
 learns nothing of their shape (the PUT reads its body only once the key has passed). For the
@@ -39,6 +43,7 @@ import llm_usage as _llm_usage
 import runtime_settings as _runtime_settings
 
 from .core import (
+    JOB_RECORD_TTL_S,
     _openai_common_pause,
     _openai_pause_reason,
     _openai_role_pauses,
@@ -51,6 +56,7 @@ from .core import (
     logger,
     note_ceiling_lifted,
     redact_keys,
+    registered_job_registries,
     require_admin_key,
 )
 
@@ -591,6 +597,109 @@ def get_admin_monitor() -> dict[str, Any]:
     force; everything running in this process; the process itself. Admin key only
     (X-Admin-Key); 404 where the deployment has none."""
     return monitor_payload()
+
+
+# ── Memory ───────────────────────────────────────────────────────────────────
+# What holds the memory of the process, named by line. Tracing costs memory and time on every
+# allocation, so it is off until the owner starts it, and stopped by the owner (or a restart).
+# The usual reading: start it after a restart, use the application for a while, then read
+# `growth`, the lines whose allocations still held grew most since the start. Every
+# search and pipeline step also writes `rss_mb=` in the log (`core.log_rss`), to date it.
+
+#: Frames kept per allocation while tracing: enough to see who called the library that
+#: allocated.
+TRACEMALLOC_FRAMES = 10
+TRACEMALLOC_GROUPS = ("lineno", "filename", "traceback")
+_trace_lock = threading.Lock()
+_trace: dict[str, Any] = {"baseline": None, "started_at": None}
+_ROOT = str(Path(__file__).resolve().parent.parent) + os.sep
+
+
+def _where(frames) -> str:
+    """A traceback as `file:line` lines, the repository's own paths relative, a library's from
+    its package."""
+    out = []
+    for f in frames:
+        name = f.filename
+        if name.startswith(_ROOT):
+            name = name[len(_ROOT):]
+        elif "site-packages" + os.sep in name:
+            name = name.split("site-packages" + os.sep, 1)[1]
+        out.append(f"{name}:{f.lineno}")
+    return " <- ".join(out)
+
+
+def _memory_state() -> dict[str, Any]:
+    import tracemalloc
+    stats = _process_stats()
+    out: dict[str, Any] = {"rss_mb": stats.get("rss_mb"), "rss_peak_mb": stats.get("rss_peak_mb"),
+                           "tracing": tracemalloc.is_tracing(), "started_at": _trace["started_at"],
+                           "job_records": registered_job_registries(),
+                           "job_record_ttl_s": JOB_RECORD_TTL_S}
+    if tracemalloc.is_tracing():
+        current, peak = tracemalloc.get_traced_memory()
+        out.update(traced_mb=round(current / 1048576, 1), traced_peak_mb=round(peak / 1048576, 1),
+                   frames=tracemalloc.get_traceback_limit())
+    return out
+
+
+@app.post("/admin/memory/tracemalloc", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def start_memory_trace(frames: int = TRACEMALLOC_FRAMES) -> dict[str, Any]:
+    """Start tracing the allocations (`frames` per allocation, 1 to 25) and take the baseline
+    the growth is read against. Already tracing: a new baseline. Admin key only."""
+    import tracemalloc
+    with _trace_lock:
+        if not tracemalloc.is_tracing():
+            tracemalloc.start(max(1, min(int(frames), 25)))
+        _trace["baseline"] = tracemalloc.take_snapshot()
+        _trace["started_at"] = datetime.now(timezone.utc).isoformat()
+    logger.info("admin: tracemalloc started")
+    return _memory_state()
+
+
+@app.get("/admin/memory/tracemalloc", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def get_memory_snapshot(limit: int = 25, group_by: str = "lineno") -> dict[str, Any]:
+    """The process's memory: its resident size, the records held by each job registry, and,
+    while tracing, the `limit` lines holding the most (`top`) and those that grew most since
+    the baseline (`growth`), grouped by `lineno`, `filename` or `traceback`. Admin key only."""
+    import tracemalloc
+    if group_by not in TRACEMALLOC_GROUPS:
+        raise HTTPException(status_code=422, detail=f"group_by must be one of {', '.join(TRACEMALLOC_GROUPS)}")
+    limit = max(1, min(int(limit), 200))
+    with _trace_lock:
+        out = _memory_state()
+        if not tracemalloc.is_tracing():
+            out["hint"] = "POST /admin/memory/tracemalloc starts the tracing; DELETE stops it."
+            return out
+        ignore = (tracemalloc.Filter(False, tracemalloc.__file__),
+                  tracemalloc.Filter(False, "<frozen importlib._bootstrap>"),
+                  tracemalloc.Filter(False, "<frozen importlib._bootstrap_external>"),
+                  tracemalloc.Filter(False, "<unknown>"))
+        snap = tracemalloc.take_snapshot().filter_traces(ignore)
+        out["top"] = [{"where": _where(st.traceback), "size_kb": round(st.size / 1024, 1), "count": st.count}
+                      for st in snap.statistics(group_by)[:limit]]
+        base = _trace["baseline"]
+        if base is not None:
+            diff = [d for d in snap.compare_to(base.filter_traces(ignore), group_by) if d.size_diff > 0]
+            diff.sort(key=lambda d: d.size_diff, reverse=True)
+            out["growth"] = [{"where": _where(d.traceback), "size_kb": round(d.size / 1024, 1),
+                              "size_diff_kb": round(d.size_diff / 1024, 1), "count_diff": d.count_diff}
+                             for d in diff[:limit]]
+        del snap
+    return out
+
+
+@app.delete("/admin/memory/tracemalloc", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def stop_memory_trace() -> dict[str, Any]:
+    """Stop tracing and forget the baseline: the memory tracing holds is given back. Admin
+    key only."""
+    import tracemalloc
+    with _trace_lock:
+        if tracemalloc.is_tracing():
+            tracemalloc.stop()
+        _trace.update(baseline=None, started_at=None)
+    logger.info("admin: tracemalloc stopped")
+    return _memory_state()
 
 
 # ── Limits ───────────────────────────────────────────────────────────────────

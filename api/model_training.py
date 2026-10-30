@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query
 from sqlalchemy import text
 
-from .core import _msg, app, engine, logger, require_api_key
+from .core import _msg, app, engine, logger, require_api_key, register_job_registry
 from .variables import _TS_ALGO_FAMILIES
 from .model_data import (
     MODEL_DATA_DIR,
@@ -29,6 +29,7 @@ from .model_data import (
 # prédictions. Remplace les formules mock par un modèle réellement appris.
 
 _MODEL_TRAIN_JOBS: dict[str, dict] = {}
+register_job_registry("model_training", _MODEL_TRAIN_JOBS)
 _model_train_lock = threading.Lock()
 
 

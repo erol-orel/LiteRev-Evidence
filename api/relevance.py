@@ -29,6 +29,7 @@ from .core import (
     engine,
     logger,
     redact_keys,
+    register_job_registry,
     require_api_key,
 )
 from .documents import _truncate_to_tokens
@@ -1473,6 +1474,7 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
 # ─── SCORING SÉMANTIQUE POST-INGESTION ───────────────────────────────────────
 
 _RERANK_JOBS: dict[str, dict] = {}
+register_job_registry("scoring", _RERANK_JOBS)
 #: Le verrou qui rend « lire puis écrire » indivisible. Deux appels simultanés
 #: pouvaient tous deux voir « pas de job » et démarrer leur fil.
 _rerank_jobs_lock = threading.Lock()

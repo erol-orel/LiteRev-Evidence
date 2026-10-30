@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query
 from sqlalchemy import text
 
-from .core import GENERATION_JOB_STALE_S, _job_beat, _job_is_active, app, engine, logger, require_api_key
+from .core import GENERATION_JOB_STALE_S, _job_beat, _job_is_active, app, engine, logger, require_api_key, register_job_registry
 from .variables import (
     MODEL_SPEC_SCHEMA,
     _DTYPES,
@@ -146,6 +146,7 @@ def get_scenario_model_spec(scenario_id: str, lang: str | None = Query(None)) ->
 # spec devient actif (version +1) et le modèle est ré-entraîné.
 
 _SPEC_PROPOSAL_JOBS: dict[str, dict] = {}
+register_job_registry("model_spec", _SPEC_PROPOSAL_JOBS)
 
 
 # Les colonnes du spec en attente de validation, des actions, des caches de visualisation,

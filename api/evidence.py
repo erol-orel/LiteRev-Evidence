@@ -11,7 +11,7 @@ from fastapi import Depends, Query
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app, engine, logger,
-                   require_api_key)
+                   require_api_key, register_job_registry)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
@@ -904,6 +904,7 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str, lang: str | None = Qu
 # ─── EVIDENCE BRIEF LLM AUTOMATIQUE ──────────────────────────────────────────
 
 _BRIEF_GENERATION_JOBS: dict[str, dict] = {}
+register_job_registry("brief", _BRIEF_GENERATION_JOBS)
 
 # Version du CONTEXTE du brief, partagée par l'écrivain et le lecteur du cache. Une SEULE
 # constante, parce que les deux ont divergé une fois (« v4 » écrit, « v3 » cherché) :
