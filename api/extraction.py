@@ -49,7 +49,7 @@ from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
 from .digest import _rows
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, screening_status_sql)
+                             has_fulltext_chunk_sql, relevant_gate_sql, screening_status_sql)
 from .schema_boot import _exec_ddl_isolated
 import runtime_settings
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
@@ -119,8 +119,7 @@ def extraction_text_sql(doc: str = "d") -> str:
     tile disagreed with the panel's "cannot be extracted" (audit A5-08). TRUE or FALSE, never
     NULL. Pure."""
     return (f"COALESCE(LENGTH(TRIM(COALESCE({doc}.abstract, ''))) >= {_MIN_ABSTRACT_CHARS}"
-            f" OR EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = {doc}.id"
-            f" AND c.chunk_type IN ('fulltext_section', 'full_text')), FALSE)")
+            f" OR {has_fulltext_chunk_sql(doc)}, FALSE)")
 #: A row's verbatim quote and its description, in characters. They were 300 and 400: a serology
 #: table row or an adjusted odds ratio with its interval and covariates did not fit, and the
 #: quote, cut, no longer held the figures it was meant to prove. Rows extracted before keep
@@ -805,10 +804,7 @@ _ARTICLE_ROWS_SQL = f"""
            -- « On DÉTIENT le texte », qui n'est pas « un lien existe » : c'est la
            -- présence d'un morceau de texte intégral, la même question que se pose
            -- scenario_store.scenario_counts_sql.
-           EXISTS (SELECT 1 FROM document_chunk c
-                    WHERE c.document_id = d.id
-                      AND c.chunk_type IN ('fulltext_section', 'full_text'))
-               AS has_fulltext_chunk,
+           {has_fulltext_chunk_sql('d')} AS has_fulltext_chunk,
            {screening_status_sql('d', 'ars')} AS screening_status
     FROM literature_document d
     JOIN article_scenarios ars ON ars.document_id = d.id

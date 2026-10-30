@@ -24,8 +24,9 @@ from .documents import (
     sanitize_db_text,
 )
 from .scenario_store import (ENRICH_WAIT_REASON, ScenarioDeleted, _get_scenario_threshold,
-                             _get_user_scenario_or_404, clean_after_deleted_scenario, enrich_gate,
-                             has_abstract_sql, mark_corpus_moved, pipeline_enrich_gate,
+                             _get_user_scenario_or_404, clean_after_deleted_scenario,
+                             date_left_undated, date_own_move, enrich_gate, gate_rows_written,
+                             has_abstract_sql, has_fulltext_chunk_sql, pipeline_enrich_gate,
                              pipeline_enrich_scope, scenario_deleted, scenario_row_exists,
                              scenario_scope_sql, scenario_threshold_info)
 from .search import (
@@ -134,6 +135,21 @@ def _extraction_wait_budget_s() -> float:
         return float(EXTRACTION_WAIT_S)
     return value if value >= 0 else float(EXTRACTION_WAIT_S)
 
+
+
+def _enrich_coverage(scenario_id: str, done_sql: str) -> tuple[int, int]:
+    """(articles du périmètre des étapes d'enrichissement, ceux qui portent le fait). Le
+    pourcentage d'une étape se calcule sur CE périmètre, celui qu'elle couvre : il l'était
+    sur tout le corpus, et une étape PICO finie sur les 1 075 articles pertinents de
+    HPAI_last affichait 6 % des 17 510 (audit A1-21)."""
+    with engine.connect() as _c:
+        row = _c.execute(text(f"""
+            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE {done_sql}) AS done
+            FROM literature_document ld
+            JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+            WHERE {_enrich_gate()}
+        """), {"sid": scenario_id}).mappings().first() or {}
+    return int(row.get("total") or 0), int(row.get("done") or 0)
 
 
 def _enrich_gate() -> str:
@@ -1056,8 +1072,7 @@ def _fetch_and_store_fulltext(row, emb_client=None) -> tuple[bool, str | None]:
 #: même question que l'extraction se pose (`has_fulltext_chunk`). Le drapeau `has_fulltext`
 #: ne la tranche pas : un lien trouvé l'a longtemps posé sans qu'aucun texte soit rangé, et
 #: un article ainsi marqué n'était plus jamais téléchargé.
-NO_FULLTEXT_CHUNK_SQL = ("NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = ld.id"
-                         " AND c.chunk_type IN ('fulltext_section', 'full_text'))")
+NO_FULLTEXT_CHUNK_SQL = f"NOT {has_fulltext_chunk_sql('ld')}"
 
 
 def fulltext_todo_sql(retry_recent: bool = False) -> str:
@@ -1799,9 +1814,27 @@ def _run_user_scenario_populate(
     # dernier lot écrit. Lus et écrits sous `_corpus_lock`, comme le gel qui les suit.
     _pending_links: list[int] = []
     _links_flushed_at = [_time.time()]
+    # UNE RECHERCHE QUI DÉPLACE LE SOUS-ENSEMBLE PERTINENT LE DATE, comme les autres chemins
+    # qui le déplacent. Elle ne le faisait pas, et c'est le plus gros mouvement de tous :
+    # mesuré sur la revue exposition COVID, la reprise a porté le corpus de 86 716 à 112 182
+    # liens sans que `corpus_moved_at` bouge. Chacune de ses écritures de liens (ceux de la
+    # base locale et des sources booléennes-natives posés en route, le gel, la dédup) date
+    # SON mouvement dans sa transaction (`date_own_move`), lu sur ses propres lignes : un
+    # article qui entre dans la porte ou en sort. Un lien posé sans score reste dehors sous
+    # un seuil non nul et ne date rien ; comparer l'ensemble BRUT des liens rendait
+    # « périmés » tous les résultats payés à chaque recherche (audit A3-18), et ceux qui
+    # entrent par leur score, le passage de scoring les date. Elle comparait ensuite le
+    # sous-ensemble à une empreinte relevée à son départ, si bien que son gel, des minutes
+    # plus tard, datait aussi ce qu'une inclusion à la main ou un score avait déplacé, et
+    # déjà daté, pendant la fédération : les actions payées entre les deux lisaient
+    # « périmées » (revue de WP-13). Ce témoin passe à [True] quand une de ses dates n'a pas
+    # pu s'écrire, et le filet (`date_left_undated`) la rattrape.
+    _move_undated: list[bool] = [False]
 
     def _flush_links_unlocked() -> None:
-        """Écrit les liens en attente, en UNE instruction. Appelé sous `_corpus_lock`."""
+        """Écrit les liens en attente, en UNE instruction. Appelé sous `_corpus_lock`.
+        Sans score, un lien n'entre dans la porte que sous un seuil nul : il date alors son
+        mouvement (`gate_rows_written`)."""
         if not _pending_links:
             return
         _ids = sorted(set(_pending_links))
@@ -1809,13 +1842,15 @@ def _run_user_scenario_populate(
         _links_flushed_at[0] = _time.time()
         try:
             with engine.begin() as _lc:
-                _lc.execute(text(
+                _in = gate_rows_written(
+                    _lc,
                     "INSERT INTO article_scenarios (document_id, scenario_id, similarity_score) "
-                    "SELECT d.id, :s, NULL FROM literature_document d "
+                    "SELECT d.id, :sid, NULL FROM literature_document d "
                     "WHERE d.id = ANY(CAST(:ids AS bigint[]))"
                     + (f" AND NOT {preprint_sql('d')}" if _no_preprints else "")
-                    + " ON CONFLICT (document_id, scenario_id) DO NOTHING"),
-                    {"ids": _ids, "s": scenario_id})
+                    + " ON CONFLICT (document_id, scenario_id) DO NOTHING",
+                    {"ids": _ids, "sid": scenario_id})
+                date_own_move(_lc, scenario_id, _in != 0, _move_undated)
         except Exception as _le:                             # noqa: BLE001 - best-effort
             logger.debug(f"Populate {scenario_id}: {len(_ids)} liens source-union non écrits ({_le})")
 
@@ -2310,12 +2345,14 @@ def _run_user_scenario_populate(
                 # (_set_scenario_corpus).
                 # Insertion en masse (un seul aller-retour), tableau côté serveur : le
                 # corpus local doit être lié quasi instantanément, sans une requête ni
-                # un paramètre par document.
-                _lc2.execute(text("""
+                # un paramètre par document. Sans score, un lien n'entre dans la porte que
+                # sous un seuil nul : il date alors son mouvement, ici, et non au gel.
+                _in = gate_rows_written(_lc2, """
                     INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
                     SELECT unnest(CAST(:ids AS bigint[])), :sid, NULL
                     ON CONFLICT (document_id, scenario_id) DO NOTHING
-                """), {"ids": list(_local_ids), "sid": scenario_id})
+                """, {"ids": list(_local_ids), "sid": scenario_id})
+                date_own_move(_lc2, scenario_id, _in != 0, _move_undated)
                 local_linked = len(_local_ids)
             _inc("db_cache", local_linked)
             # La base locale est une source interrogée comme les autres : ses
@@ -3594,7 +3631,8 @@ def _run_user_scenario_populate(
                         "SELECT document_id FROM article_scenarios WHERE scenario_id = :sid"),
                         {"sid": scenario_id}).scalars().all()]
             _keep = _ids_within_criteria(_before, filters)
-        _n_corpus = _set_scenario_corpus(scenario_id, _matched, allow_empty=_allow_empty, keep=_keep)
+        _n_corpus = _set_scenario_corpus(scenario_id, _matched, allow_empty=_allow_empty, keep=_keep,
+                                         undated=_move_undated)
         # « assemblé, AVANT nettoyage » : les lignes doublons sont retirées juste après -
         # le corpus retenu (article_count, « passés au screening » du PRISMA) est
         # journalisé plus bas avec les chiffres PRISMA. Étiqueté « final » auparavant, ce
@@ -3604,32 +3642,6 @@ def _run_user_scenario_populate(
                     f"{'multi ' + '/'.join(_facet_ops(_sub_queries, _combinator)) if _sub_queries else 'mono'})"
                     + (f" ; fédération incomplète ({', '.join(_incomplete_sources) or 'budget'}) : "
                        f"les {len(_keep)} liens d'avant la recherche restent" if _keep is not None else ""))
-        # UNE RECHERCHE QUI CHANGE LE CORPUS LE DATE, comme les huit autres chemins qui le
-        # déplacent. Elle ne le faisait pas, et c'est le plus gros mouvement de tous :
-        # mesuré sur la revue exposition COVID, la reprise a porté le corpus de 86 716 à
-        # 112 182 liens sans que `corpus_moved_at` bouge (il portait encore la date du
-        # scoring de la veille). Un artefact reconstruit entre cette recherche et le
-        # prochain scoring se disait donc à jour en décrivant un corpus 25 000 articles
-        # plus petit : exactement ce que la datation existe pour empêcher. La comparaison
-        # porte sur l'ENSEMBLE des liens, pas sur leur nombre, parce qu'une recherche peut
-        # en échanger un contre un autre ; et un rejeu qui ne change rien ne date rien, de
-        # sorte qu'il n'efface pas les caches gratuits pour rien.
-        if _previous_links is not None:
-            try:
-                with engine.begin() as _mc:
-                    # L'appartenance TELLE QU'ELLE EST, relue après le gel : c'est
-                    # `_set_scenario_corpus` qui décide (il garde aussi les liens qu'un
-                    # relecteur a jugés), et une comparaison reconstruite ici dériverait
-                    # de ce qu'il fait. Une requête indexée sur une colonne de clé.
-                    _now_links = {int(x) for x in _mc.execute(text(
-                        "SELECT document_id FROM article_scenarios WHERE scenario_id = :sid"),
-                        {"sid": scenario_id}).scalars().all()}
-                    if _now_links != set(_previous_links):
-                        mark_corpus_moved(_mc, scenario_id)
-                        logger.info(f"Populate {scenario_id}: corpus daté comme déplacé "
-                                    f"({len(_previous_links)} → {len(_now_links)} liens)")
-            except Exception as _e_moved:                    # noqa: BLE001 - jamais bloquant
-                logger.warning(f"Populate {scenario_id}: corpus non daté ({_e_moved})")
     except Exception as _e_corpus:
         logger.warning(f"Rebuild corpus {scenario_id}: {_e_corpus}")
 
@@ -3653,7 +3665,7 @@ def _run_user_scenario_populate(
         # Fige le compte de façon déterministe (cf. _dedup_scenario_links). Une copie
         # sans résumé gardée au détriment d'une copie complète du même article reçoit le
         # résumé de l'autre : la dédup le recopie sur le survivant.
-        _n_dup_rows = _dedup_scenario_links(scenario_id)
+        _n_dup_rows = _dedup_scenario_links(scenario_id, undated=_move_undated)
 
         # ── Mettre à jour article_count (avant rerank) ──────────────────────
         # NB : on ne marque PAS encore populate_status='done' ici - le scoring
@@ -3806,6 +3818,14 @@ def _run_user_scenario_populate(
                         f"{_figures['records_screened']} au screening.")
         except Exception as _e_pi:
             logger.warning(f"Populate {scenario_id}: chiffres PRISMA non stockés: {_e_pi}")
+
+        # ── Une recherche qui déplace le sous-ensemble pertinent le date ─────
+        # Ses écritures l'ont daté dans leur transaction ; ici le filet, avant le scoring,
+        # qui date lui-même ce qu'il fait entrer : la date qu'une d'elles n'a pas pu écrire
+        # (cf. `_move_undated`), et rien d'autre. Pas pour un scénario supprimé : la date
+        # recréerait sa ligne de réglages.
+        if _move_undated[0] and not _scenario_gone():
+            date_left_undated(scenario_id, _move_undated)
 
         # ── Scores sémantiques (cosinus) - SANS suppression ─────────────────
         # Soft filter : le seuil filtre l'affichage et l'aval, JAMAIS par
@@ -3976,6 +3996,11 @@ def _run_user_scenario_populate(
 
     except Exception as e:
         logger.error(f"Populate user_scenario {scenario_id} fatal: {e}", exc_info=True)
+        # Le gel a pu déplacer le sous-ensemble pertinent avant l'erreur sans pouvoir le
+        # dater : il l'est, sauf pour un scénario supprimé (la date recréerait sa ligne de
+        # réglages).
+        if _move_undated[0] and not _scenario_gone():
+            date_left_undated(scenario_id, _move_undated)
         if _pipeline_callback is None:
             _user_scenario_populate_jobs[scenario_id] = {
                 **(_user_scenario_populate_jobs.get(scenario_id) or {}),   # complétée, pas remplacée
@@ -5155,20 +5180,15 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 except Exception as _fe:
                     logger.warning(f"Pipeline résultats principaux {scenario_id}: {_fe}")
                     _findings = {"status": "error", "error": str(_fe)[:300]}
-                # Total coverage from DB (includes previously extracted articles)
-                with engine.connect() as _pico_stat_conn:
-                    _pico_total_in_scenario = _pico_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = :sid
-                    """), {"sid": scenario_id}).scalar() or 0
-                    _pico_total_with = _pico_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM literature_document ld
-                        JOIN article_scenarios ars ON ars.document_id = ld.id
-                        WHERE ars.scenario_id = :sid AND ld.pico_json IS NOT NULL
-                    """), {"sid": scenario_id}).scalar() or 0
+                # La couverture sur le périmètre que l'étape couvre (A1-21), PICO de faible
+                # confiance compris comme « à reprendre » : la règle du lot.
+                from .enrichment import pico_done_sql
+                _pico_total_in_scenario, _pico_total_with = _enrich_coverage(
+                    scenario_id, pico_done_sql("ld"))
                 update_step("pico", "done",
                             extracted_this_run=pico_extracted,
                             total_with_pico=_pico_total_with,
-                            total_articles=_pico_total_in_scenario,
+                            total_articles=_pico_total_in_scenario, scope=_enrich_scope,
                             pct=round(_pico_total_with / _pico_total_in_scenario * 100, 1) if _pico_total_in_scenario > 0 else 0,
                             errors=pico_errors,
                             skipped=pico_skipped,
@@ -5232,20 +5252,12 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                         meta_errors += 1
                     _time.sleep(0.05)
                 # Total coverage from DB (includes previously extracted articles)
-                with engine.connect() as _meta_stat_conn:
-                    _meta_total_in_scenario = _meta_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = :sid
-                    """), {"sid": scenario_id}).scalar() or 0
-                    _meta_total_with = _meta_stat_conn.execute(text("""
-                        SELECT COUNT(*) FROM literature_document ld
-                        JOIN article_scenarios ars ON ars.document_id = ld.id
-                        WHERE ars.scenario_id = :sid
-                          AND ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb
-                    """), {"sid": scenario_id}).scalar() or 0
+                _meta_total_in_scenario, _meta_total_with = _enrich_coverage(
+                    scenario_id, "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb")
                 update_step("metadata", "done",
                             extracted_this_run=meta_extracted,
                             total_with_metadata=_meta_total_with,
-                            total_articles=_meta_total_in_scenario,
+                            total_articles=_meta_total_in_scenario, scope=_enrich_scope,
                             pct=round(_meta_total_with / _meta_total_in_scenario * 100, 1) if _meta_total_in_scenario > 0 else 0,
                             errors=meta_errors,
                             skipped=meta_skipped,

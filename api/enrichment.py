@@ -22,7 +22,8 @@ from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_updat
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
 from .scenario_store import (SCOPES, _get_scenario_threshold, _get_user_scenario_or_404,
-                             relevance_order_sql, relevant_gate_sql, scenario_scope_sql)
+                             has_fulltext_chunk_sql, held_fulltext_ids_sql, relevance_order_sql,
+                             relevant_gate_sql, scenario_scope_sql)
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import model_for as _model
 
@@ -611,8 +612,7 @@ def _scope_counts_sql() -> str:
     # texte intégral en base, la même question que pose scenario_counts_sql. Le drapeau
     # `has_fulltext` répondait « un lien d'accès ouvert existe », si bien que ce panneau
     # et l'onglet Corpus annonçaient deux nombres différents pour la même chose.
-    _ft_chunk = ("EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = ld.id"
-                 " AND c.chunk_type IN ('fulltext_section', 'full_text'))")
+    _ft_chunk = has_fulltext_chunk_sql("ld")
     done_ft = _ft_chunk
     # Le lot télécharge aussi sans DOI (PMID, PMCID, identifiant OpenAlex) : tout article
     # sans texte est à faire, sauf celui que le lot écarte parce que son texte a été cherché
@@ -633,6 +633,28 @@ def _scope_counts_sql() -> str:
             f"FROM literature_document ld\n"
             f"JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid\n"
             f"WHERE ld.project_context = 'literev'")
+
+
+def library_fulltext_held_sql() -> str:
+    """Combien d'articles de la BIBLIOTHÈQUE ont leur texte intégral en base : la règle
+    de `has_fulltext_chunk_sql`, comptée UNE fois par une semi-jointure (`id IN`, dans le
+    WHERE) sur les morceaux de texte intégral, que sert `ix_doc_chunk_type`. Le statut
+    global posait le prédicat corrélé deux fois dans des `COUNT(*) FILTER`, où PostgreSQL
+    ne peut pas le remonter en jointure : deux sondes de `document_chunk` par ligne, sur
+    le million de lignes de la bibliothèque, à chaque ouverture du panneau Corpus. Ce qui
+    reste à faire est ce que le lot prend (`library_fulltext_todo_sql`)."""
+    return (f"SELECT COUNT(*) FROM literature_document ld\n"
+            f"WHERE ld.project_context = 'literev' AND ld.id IN ({held_fulltext_ids_sql()})")
+
+
+def library_fulltext_todo_sql() -> str:
+    """Combien d'articles de la BIBLIOTHÈQUE un lot « texte intégral » prendrait : le
+    prédicat du lot lui-même (`pipeline.fulltext_todo_sql` : sans texte détenu, et pas
+    cherché cette semaine), posé dans le WHERE, où PostgreSQL fait de son NOT EXISTS une
+    anti-jointure au lieu d'une sonde de `document_chunk` par ligne."""
+    from .pipeline import fulltext_todo_sql  # lazy: pipeline imports this module's neighbours
+    return (f"SELECT COUNT(*) FROM literature_document ld\n"
+            f"WHERE ld.project_context = 'literev' AND {fulltext_todo_sql()}")
 
 
 @app.get("/enrichment/status")
@@ -671,20 +693,24 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
                 "by_scope": by_scope,
             }
         else:
-            # Le « à faire » du texte intégral est ce que le lot de la bibliothèque prend.
-            from .pipeline import fulltext_todo_sql  # lazy: pipeline imports this module's neighbours
             row = conn.execute(text(f"""
                 SELECT
                     COUNT(*) as total,
                     COUNT(*) FILTER (WHERE {pico_done_sql('ld')} AND NOT {pico_todo_sql('ld')}) as with_pico,
                     COUNT(*) FILTER (WHERE {pico_todo_sql('ld')}) as todo_pico,
                     COUNT(CASE WHEN ld.metadata_json IS NOT NULL AND ld.metadata_json != '{{}}'::jsonb THEN 1 END) as with_metadata,
-                    COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata,
-                    COUNT(CASE WHEN ld.has_fulltext = true THEN 1 END) as with_fulltext,
-                    COUNT(*) FILTER (WHERE {fulltext_todo_sql()}) as todo_fulltext
+                    COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata
                 FROM literature_document ld
                 WHERE ld.project_context = 'literev'
             """)).mappings().fetchone()
+            # Le texte détenu, compté une fois sur toute la bibliothèque, et non sondé
+            # deux fois par ligne (cf. `library_fulltext_held_sql`). Le « à faire » est ce
+            # que le lot de la bibliothèque prend (`library_fulltext_todo_sql`) : le total
+            # moins le texte détenu comptait aussi les articles cherchés cette semaine, que
+            # le lot écarte.
+            held = int(conn.execute(text(library_fulltext_held_sql())).scalar() or 0)
+            todo = int(conn.execute(text(library_fulltext_todo_sql())).scalar() or 0)
+            row = {**row, "with_fulltext": held, "todo_fulltext": todo}
 
     total = row["total"] or 1
     return {

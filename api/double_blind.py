@@ -12,9 +12,9 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from .core import app, engine, logger, require_api_key
-from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, mark_corpus_moved,
-                             screening_status_sql)
+from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
+                             corpus_change, in_gate_sql, mark_corpus_change,
+                             relevance_order_sql, relevant_gate_sql, screening_status_sql)
 
 def _learning():
     """api.learning, later in the import order (it reads the link table this module
@@ -191,50 +191,64 @@ def _write_ars_screening(
     *,
     mark_moved: bool = True,
     screened_at: Any = _STAMP,
-) -> bool:
+) -> int:
     """La décision de screening de CETTE revue, écrite sur son lien (scenario_id,
     document_id) et nulle part ailleurs. Sans effet sur un article qui n'est pas dans le
     scénario (l'UPDATE ne touche rien).
 
     Toutes les décisions de screening passent par ici (le bouton d'un article, l'accord
-    de deux relecteurs, un arbitrage, un import). Quand le statut CHANGE de côté, le
-    sous-ensemble pertinent a bougé : les cartes calculées dessus sont périmées dans la
-    même transaction (mark_corpus_moved). Elles ne l'étaient pas, et une inclusion à la
-    main restait absente des thèmes, du graphe et de la carte des concepts pendant 30 jours.
+    de deux relecteurs, un arbitrage, un import). Quand l'article CHANGE de côté de la
+    porte (`in_gate_sql`, lu avant et après l'écriture), le sous-ensemble pertinent a
+    bougé : les cartes calculées dessus sont périmées dans la même transaction
+    (`mark_corpus_moved`). Elles ne l'étaient pas, et une inclusion à la main restait
+    absente des thèmes, du graphe et de la carte des concepts pendant 30 jours. Le côté
+    est celui de la PORTE, et non du seul statut : l'exclusion d'un article sous le seuil,
+    ou l'inclusion d'un article déjà au-dessus, ne déplace aucun article et ne date rien
+    (audit A3-18). Mais l'inclusion d'un article déjà au-dessus, ou son retour à « en
+    attente », le déplace dans l'ORDRE de pertinence, où le graphe de similarité tire ses
+    400 nœuds : les caches gratuits sont alors effacés, sans rien dater
+    (`mark_corpus_reordered`, revue de WP-13).
 
     `mark_moved=False` : l'appelant écrit plusieurs décisions dans une boucle et marque le
     mouvement UNE fois après elle, s'il y en a eu un ; un import de N décisions faisait N
     écritures de `scenario_settings` dans sa transaction (audit A4-34). `screened_at` : la
     date à écrire telle quelle (un retour en arrière remet celle d'avant) ; par défaut
     maintenant, et NULL quand le statut est effacé, au lieu de dater « jugé » un article
-    qu'un retour en arrière rend à « jamais jugé ». Renvoie si l'article a changé de côté."""
-    before = conn.execute(text("""
-        SELECT screening_status FROM article_scenarios
-        WHERE scenario_id = :sid AND document_id = :doc_id
+    qu'un retour en arrière rend à « jamais jugé ». Renvoie ce que l'écriture a fait au
+    sous-ensemble pertinent (`corpus_change`), pour la marque d'après la boucle."""
+    before = conn.execute(text(f"""
+        SELECT ars.screening_status, {in_gate_sql('ars')} AS inside
+        FROM article_scenarios ars
+        WHERE ars.scenario_id = :sid AND ars.document_id = :doc_id
         FOR UPDATE
     """), {"sid": scenario_id, "doc_id": document_id}).first()
     if screened_at is _STAMP:
         when_sql, when = "CASE WHEN CAST(:status AS text) IS NULL THEN NULL ELSE NOW() END", {}
     else:
         when_sql, when = ":screened_at", {"screened_at": screened_at}
-    conn.execute(text(f"""
-        UPDATE article_scenarios
+    after = conn.execute(text(f"""
+        UPDATE article_scenarios ars
         SET screening_status = :status,
             screening_reason = :reason,
             screening_notes  = :notes,
             screened_at      = {when_sql}
-        WHERE scenario_id = :sid AND document_id = :doc_id
+        WHERE ars.scenario_id = :sid AND ars.document_id = :doc_id
+        RETURNING {in_gate_sql('ars')} AS inside
     """), {"status": status, "reason": reason, "notes": notes,
-           "sid": scenario_id, "doc_id": document_id, **when})
-    # « En attente » et « jamais jugé » se lisent pareil à la porte : passer de l'un à
-    # l'autre ne change aucun article de côté.
-    def _side(s):
-        return s if s in ("included", "excluded") else None
-
-    moved = before is not None and _side(before[0]) != _side(status)
-    if moved and mark_moved:
-        mark_corpus_moved(conn, scenario_id)
-    return moved
+           "sid": scenario_id, "doc_id": document_id, **when}).first()
+    # Le côté de la PORTE avant et après : « en attente » et « jamais jugé » s'y lisent
+    # pareil, et un statut qui change sans faire entrer ni sortir l'article ne déplace
+    # rien. Resté dedans, il change de place quand son inclusion change : l'ordre de
+    # pertinence met les inclusions en tête (`relevance_order_sql`).
+    change = CORPUS_KEPT
+    if before is not None and after is not None:
+        inside_before, inside_after = bool(before[1]), bool(after[0])
+        change = corpus_change(inside_before != inside_after,
+                               inside_before and inside_after
+                               and (before[0] == "included") != (status == "included"))
+    if mark_moved:
+        mark_corpus_change(conn, scenario_id, change)
+    return change
 
 
 def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: str | None,
@@ -664,6 +678,10 @@ def get_user_scenario_double_blind_queue(
                        ars.reviewer_1_status, ars.reviewer_2_status,
                        (au.document_id IS NOT NULL) AS audit_sample,
                        (sg.document_id IS NOT NULL) AS below_threshold,
+                       -- L'ordre de pertinence de l'application, porté jusqu'à la
+                       -- fenêtre : elle triait par son propre COALESCE (audit A5-15).
+                       ROW_NUMBER() OVER (ORDER BY {relevance_order_sql('d', 'ars', ':thr')})
+                           AS relevance_rank,
                        CASE WHEN au.document_id IS NOT NULL
                             THEN md5(ars.scenario_id || ':' || ars.document_id::text) END AS audit_key
                 FROM article_scenarios ars
@@ -688,8 +706,7 @@ def get_user_scenario_double_blind_queue(
                        ROW_NUMBER() OVER (PARTITION BY audit_sample
                            ORDER BY audit_key,
                                     learned_score DESC NULLS LAST,
-                                    COALESCE(rerank_score, similarity_score, 0) DESC NULLS LAST,
-                                    id) AS rn,
+                                    relevance_rank) AS rn,
                        COUNT(*) OVER (PARTITION BY audit_sample) AS n_part
                 FROM q
             ) ranked

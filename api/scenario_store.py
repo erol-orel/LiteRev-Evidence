@@ -196,6 +196,38 @@ def has_abstract_sql(doc: str = "d") -> str:
     return f"({doc}.abstract IS NOT NULL AND length(TRIM({doc}.abstract)) >= {ABSTRACT_MIN_CHARS})"
 
 
+#: Les types de morceau qui portent un TEXTE INTÉGRAL : ce que l'ingestion du texte écrit
+#: (`fulltext_section`) et ce que les anciens chemins écrivaient (`full_text`).
+FULLTEXT_CHUNK_TYPES = ("fulltext_section", "full_text")
+
+
+def has_fulltext_chunk_sql(doc: str = "d") -> str:
+    """« On DÉTIENT le texte intégral de `doc` » : un morceau de texte intégral rangé en base.
+
+    Jamais le drapeau `has_fulltext`, que l'enrichissement pose dès qu'Unpaywall rend un
+    lien, sans un mot de texte derrière. La question s'écrivait de trois façons (le
+    drapeau, un seul type de morceau, les deux types), dans le digest, le panneau de
+    complétude, l'enrichissement, les compteurs, le portrait et l'extraction, et leurs
+    chiffres ne s'accordaient pas (audit A5-11). VRAI ou FAUX, jamais NULL. Pur."""
+    return (f"EXISTS (SELECT 1 FROM document_chunk _ftc WHERE _ftc.document_id = {doc}.id"
+            f" AND _ftc.chunk_type IN ({_fulltext_types_sql()}))")
+
+
+def held_fulltext_ids_sql() -> str:
+    """Les documents dont on DÉTIENT le texte intégral, en UN ensemble : la règle même de
+    `has_fulltext_chunk_sql`, écrite pour un `id IN (...)` dans un WHERE, que PostgreSQL
+    lit une fois (une semi-jointure, servie par `ix_doc_chunk_type`). Le prédicat corrélé
+    posé dans un `COUNT(*) FILTER` est sondé ligne à ligne : sur le million de lignes de la
+    bibliothèque, deux sondes par ligne pour le seul statut global de l'enrichissement.
+    Pur."""
+    return (f"SELECT _fth.document_id FROM document_chunk _fth"
+            f" WHERE _fth.chunk_type IN ({_fulltext_types_sql()})")
+
+
+def _fulltext_types_sql() -> str:
+    return ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
+
+
 def screening_status_sql(doc: str = "d", link: str = "ars") -> str:
     """Le statut de screening d'un article DANS CETTE REVUE.
 
@@ -600,8 +632,7 @@ def scenario_counts_sql() -> str:
     connexion, testable hors base. Paramètres liés : `sid`, et `thr` (seuil forcé,
     NULL → le seuil en vigueur du scénario, cf. scenario_threshold_sql)."""
     status = screening_status_sql("d", "ars")
-    fulltext = ("EXISTS (SELECT 1 FROM document_chunk c"
-                " WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section')")
+    fulltext = has_fulltext_chunk_sql("d")
     chunkless = "NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id)"
     in_range = "d.year BETWEEN 1800 AND EXTRACT(YEAR FROM CURRENT_DATE)::int"
     # Les notices sans résumé forment leur propre case : ni au-dessus, ni en dessous du
@@ -874,13 +905,119 @@ FREE_CACHE_RESET = """
 # dans aucune des deux listes : ils portent leur propre empreinte et se datent eux-mêmes.
 
 
+# ── Ce qui date le corpus : un article qui change de côté de la porte ─────────
+# UNE règle pour tous les chemins qui écrivent `corpus_moved_at` : le sous-ensemble
+# pertinent a bougé quand un article y est entré ou en est sorti (un score qui passe la
+# porte dans un sens ou dans l'autre, une décision qui change l'article de côté, un lien
+# posé ou retiré à l'intérieur), ou quand le seuil a été réglé. Un lien qui arrive hors
+# de la porte, un score qui bouge sans la franchir, une décision réenregistrée ne datent
+# rien. Ils dataient tout : la recherche comparait l'ensemble BRUT des liens et le scoring
+# comptait chaque premier score, si bien que deux cents liens arrivés sous le seuil
+# rendaient « périmés » le clustering, la carte des concepts, les actions, le rapport et
+# les variables, et le panneau proposait de les repayer (audit A3-18, revue de WP-13).
+#
+# Entre les deux, l'ORDRE : un article qui reste dans la porte mais y change de place (une
+# inclusion à la main le met en tête, un score bouge sans franchir le seuil) ne date rien,
+# mais efface les caches gratuits que l'ordre décide (`mark_corpus_reordered`). Et la date
+# s'écrit DANS la transaction de l'écriture qui a fait bouger la porte, jamais après elle :
+# un redémarrage entre les deux gardait le mouvement et perdait la date.
+#
+# Chaque écriture ne date que SON mouvement, lu sur les lignes qu'elle écrit, jamais sur le
+# sous-ensemble entier comparé à une empreinte relevée avant elle : une recherche relevait
+# la sienne à son départ, et son gel, des minutes plus tard, datait comme le sien ce qu'une
+# décision avait déplacé et daté entre-temps. Les actions payées dans l'intervalle
+# lisaient « périmées » sans qu'un article ait bougé depuis (revue de WP-13).
+#
+# Ce qu'une écriture a fait, du plus faible au plus fort : rien, l'ordre, le contenu.
+# Rangés, pour qu'une boucle de décisions garde le plus fort (`max`) et le marque UNE fois
+# après elle (`mark_corpus_change`).
+CORPUS_KEPT, CORPUS_REORDERED, CORPUS_MOVED = 0, 1, 2
+
+
+def corpus_change(crossed, reordered=0) -> int:
+    """Ce que disent les deux comptes d'une écriture : des articles qui ont franchi la
+    porte (`crossed`), ou des articles restés dedans dont la place dans l'ordre de
+    pertinence a changé (`reordered`). Pur."""
+    if crossed:
+        return CORPUS_MOVED
+    return CORPUS_REORDERED if reordered else CORPUS_KEPT
+
+
+def in_gate_sql(link: str = "ars", thr: str | None = None) -> str:
+    """« Cet article est DANS le sous-ensemble pertinent de son scénario », lu sur la seule
+    ligne de lien `link` (article_scenarios) : la porte (`relevant_gate_sql`) avec son
+    document, au seuil EN VIGUEUR du scénario de la ligne, lu dans la requête (ou `thr`,
+    un paramètre lié qui porte déjà ce seuil). Se pose avant une écriture (un SELECT, ou la
+    ligne telle qu'une instruction l'a trouvée) et après (son RETURNING) : un article dont
+    la réponse change a changé de côté. VRAI ou FAUX, jamais NULL. Pur."""
+    t = thr if thr is not None else scenario_threshold_sql(f"{link}.scenario_id")
+    return (f"EXISTS (SELECT 1 FROM literature_document _gd WHERE _gd.id = {link}.document_id"
+            f" AND {relevant_gate_sql('_gd', link, t)})")
+
+
+def relevant_ids_among(conn, scenario_id: str, ids, *, quiet: bool = False) -> set[int] | None:
+    """Ceux des articles `ids` du scénario qui sont DANS la porte, à cet instant de la
+    transaction `conn`. Lu avant puis après une écriture sur ces lignes : la différence
+    symétrique, ce sont les articles qui ont changé de côté. Deux lectures indexées sur
+    les seules lignes écrites, et non un balayage du corpus.
+
+    `quiet` : sous un point de sauvegarde, pour une écriture que sa date ne doit jamais
+    défaire (la dédup d'une recherche) : une porte illisible rend None, journalisé, et la
+    transaction de l'appelant continue."""
+    ids = sorted({int(i) for i in (ids or [])})
+    if not ids:
+        return set()
+    sql = text(f"""
+        SELECT ars.document_id FROM article_scenarios ars
+        WHERE ars.scenario_id = :sid AND ars.document_id = ANY(CAST(:ids AS bigint[]))
+          AND {in_gate_sql('ars')}
+    """)
+    if not quiet:
+        return {int(x) for x in conn.execute(sql, {"sid": scenario_id, "ids": ids}).scalars().all()}
+    try:
+        with conn.begin_nested():
+            return {int(x) for x in conn.execute(sql, {"sid": scenario_id, "ids": ids}).scalars().all()}
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"relevant_ids_among {scenario_id}: porte illisible ({e})")
+        return None
+
+
+def gate_rows_written(conn, write_sql: str, params: dict) -> int | None:
+    """Exécute, dans la transaction `conn`, une écriture EN BLOC de liens (`write_sql` : un
+    INSERT ou un DELETE sur article_scenarios, sans RETURNING, le scénario lié en `:sid`)
+    et rend combien des lignes qu'ELLE a posées ou retirées sont DANS la porte
+    (`in_gate_sql`) : un lien posé dedans y fait entrer un article, un lien retiré de
+    dedans l'en fait sortir.
+
+    La porte est lue sur les lignes de l'instruction même (son RETURNING : la ligne
+    retirée telle qu'elle était), et non sur le sous-ensemble entier comparé à une
+    empreinte d'avant : une recherche relevait la sienne à son départ, et son gel, des
+    minutes plus tard, datait comme le sien le mouvement qu'une décision avait fait et
+    daté pendant la fédération (revue de WP-13). Ce que d'autres écrivent pendant ce
+    temps n'entre pas dans ce compte.
+
+    Une porte illisible (un schéma incomplet) ne bloque pas l'écriture : elle est faite
+    sans elle, hors du point de sauvegarde, et la réponse est None, que l'appelant date
+    faute de pouvoir dire que rien n'a bougé."""
+    try:
+        with conn.begin_nested():
+            return int(conn.execute(text(
+                f"WITH w AS ({write_sql} RETURNING *) SELECT COUNT(*) FROM w"
+                f" WHERE {in_gate_sql('w', scenario_threshold_sql(':sid'))}"), params).scalar() or 0)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"gate_rows_written {params.get('sid')}: porte illisible, écrit sans elle ({e})")
+    conn.execute(text(write_sql), params)
+    return None
+
+
 def mark_corpus_moved(conn, scenario_id: str) -> None:
     """LE SOUS-ENSEMBLE PERTINENT A BOUGÉ. Dans la transaction de l'appelant : la date du
     mouvement est écrite, ce qui se refait pour rien est effacé, ce qui se paie est gardé.
 
-    Appelée par les six chemins qui déplacent la porte : le seuil, le scoring sémantique,
-    le cross-encoder, la reconstruction du corpus, un découpage et une décision de
-    relecture. Un seul article qui change de côté suffit, et c'est juste : une carte
+    Appelée par les chemins qui déplacent la porte, et seulement quand elle a bougé (la
+    règle ci-dessus) : le seuil, le scoring sémantique, le cross-encoder, la recherche, la
+    reconstruction du corpus, un découpage, une décision de relecture, un ajout à la main
+    et la veille. Un seul article qui change de côté suffit, et c'est juste : une carte
     calculée sur l'ensemble d'avant décrit l'ensemble d'avant.
 
     `corpus_moved_at` est la seule chose qui reste de l'ancien effacement total. Elle est
@@ -904,6 +1041,98 @@ def mark_corpus_moved(conn, scenario_id: str) -> None:
         _forget_clustering_result(scenario_id)
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"mark_corpus_moved {scenario_id}: {e}")
+
+
+def mark_corpus_reordered(conn, scenario_id: str) -> None:
+    """L'ORDRE DU SOUS-ENSEMBLE PERTINENT A CHANGÉ, PAS SON CONTENU. Dans la transaction de
+    l'appelant : les caches gratuits sont effacés (FREE_CACHE_RESET), rien n'est daté.
+
+    Une inclusion à la main met l'article en tête de l'ordre de pertinence
+    (`relevance_order_sql`), un retour à « en attente » l'en retire, un score qui bouge sans
+    franchir le seuil le déplace dans la file : aucun article n'entre ni ne sort, mais les
+    projections plafonnées tirent leurs articles dans cet ordre, le graphe de similarité
+    ses 400 premiers, le portrait ses quinze. Dater ces mouvements rendait « périmés » les
+    résultats payés (audit A3-18) ; les ignorer laissait le graphe en cache, qui vit 30
+    jours, servi comme à jour sans l'article que le relecteur venait d'inclure (revue de
+    WP-13). Ce qui se refait pour rien est donc effacé. Ce qui se paie (le clustering et sa
+    copie en mémoire, la carte des concepts, les actions) n'est ni effacé ni daté : le
+    sous-ensemble qu'il décrit n'a pas bougé, et le clustering dit combien d'articles son
+    plafond laisse hors de la carte."""
+    conn.execute(text(f"UPDATE scenario_settings SET {FREE_CACHE_RESET} WHERE scenario_id = :sid"),
+                 {"sid": scenario_id})
+
+
+def mark_corpus_change(conn, scenario_id: str, change: int, *, quiet: bool = False) -> None:
+    """Marque, dans la transaction de l'appelant, ce qu'une écriture a fait au sous-ensemble
+    pertinent (`corpus_change`) : son contenu (`mark_corpus_moved`), son seul ordre
+    (`mark_corpus_reordered`), ou rien.
+
+    `quiet` : sous un point de sauvegarde, pour les écritures dont la marque ne doit jamais
+    défaire le travail (un lot de scores) : une erreur est journalisée, et l'écriture
+    qu'elle accompagne est validée quand même."""
+    if change not in (CORPUS_MOVED, CORPUS_REORDERED):
+        return
+    mark = mark_corpus_moved if change == CORPUS_MOVED else mark_corpus_reordered
+    if not quiet:
+        mark(conn, scenario_id)
+        return
+    try:
+        with conn.begin_nested():
+            mark(conn, scenario_id)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"mark_corpus_change {scenario_id}: corpus non marqué ({e})")
+
+
+def date_own_move(conn, scenario_id: str, moved: bool, undated: list | None = None) -> bool:
+    """Date, DANS la transaction `conn` d'une écriture en bloc de l'appartenance (le gel
+    d'une recherche, sa dédup, les liens qu'elle pose en route, une reconstruction), le
+    mouvement que CETTE écriture a fait au sous-ensemble pertinent : `moved`, lu sur ses
+    propres lignes (`gate_rows_written`, `relevant_ids_among`).
+
+    Dans la transaction, et non après elle : une recherche datait le corpus au bout de son
+    assemblage, des dizaines de secondes après le gel sur un gros scénario, et un
+    déploiement qui redémarrait l'API entre les deux gardait le gel sans la date. La
+    recherche relancée ne voyait plus rien bouger, et les articles pertinents retirés
+    restaient décrits par des résultats lus « à jour » (revue de WP-13). L'écriture et sa
+    date sont validées ensemble, ou pas du tout.
+
+    Sous un point de sauvegarde : une erreur est journalisée, ne défait pas l'écriture
+    qu'elle accompagne (jamais bloquant), et passe le témoin `undated` à [True], pour que
+    le filet (`date_left_undated`) date ce mouvement-là, et lui seul. Renvoie si le corpus
+    a été daté."""
+    if not moved:
+        return False
+    try:
+        with conn.begin_nested():
+            mark_corpus_moved(conn, scenario_id)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"date_own_move {scenario_id}: corpus non daté ({e})")
+        if undated is not None:
+            undated[0] = True
+        return False
+    logger.info(f"Corpus {scenario_id} daté comme déplacé par une écriture en bloc")
+    return True
+
+
+def date_left_undated(scenario_id: str, undated: list) -> bool:
+    """LE FILET des écritures en bloc d'une recherche ou d'une reconstruction : date, dans
+    sa propre transaction, le mouvement qu'une d'elles a fait sans pouvoir le dater
+    (`date_own_move` a échoué, le témoin `undated` vaut [True]), et rien d'autre.
+
+    Il comparait l'empreinte du sous-ensemble pertinent à celle relevée au départ de la
+    recherche, et datait donc aussi ce que d'autres avaient déplacé, et déjà daté, pendant
+    la fédération : une inclusion à la main, un score qui franchit le seuil (revue de
+    WP-13). Jamais bloquant ; renvoie si le corpus a été daté."""
+    if not (undated and undated[0]):
+        return False
+    try:
+        with engine.begin() as c:
+            mark_corpus_moved(c, scenario_id)
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"date_left_undated {scenario_id}: corpus non daté ({e})")
+        return False
+    undated[0] = False
+    return True
 
 
 def corpus_moved_at(conn, scenario_id: str):

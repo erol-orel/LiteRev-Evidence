@@ -29,13 +29,13 @@ from sqlalchemy import text
 
 from .core import engine, logger
 from .pico_map import FINDING_DIRECTIONS
-from .study_design import raw_design_sql
+from .study_design import design_case, raw_design_sql
 
 #: Le devis brut d'un article, écrit une seule fois.
 _raw_design_d = raw_design_sql("d")
 
-from .scenario_store import (_get_scenario_threshold, relevant_gate_sql,
-                             screening_status_sql)
+from .scenario_store import (_get_scenario_threshold, has_fulltext_chunk_sql,
+                             relevance_order_sql, relevant_gate_sql, screening_status_sql)
 
 # Sous-ensemble PERTINENT : même porte que partout ailleurs (jamais les exclus ; inclus
 # manuellement OU au-dessus du seuil). Une seule définition, reprise par chaque agrégat.
@@ -290,7 +290,8 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
                        COUNT(*) FILTER (WHERE {screening_status_sql('d', 'ars')} = 'included') AS n_included,
                        COUNT(*) FILTER (WHERE d.pico_json IS NOT NULL) AS n_with_pico,
                        COUNT(*) FILTER (WHERE d.concepts_json IS NOT NULL) AS n_with_concepts,
-                       COUNT(*) FILTER (WHERE d.has_fulltext IS TRUE) AS n_with_fulltext,
+                       -- Le texte DÉTENU, et non le drapeau d'un lien trouvé (A5-11).
+                       COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('d')}) AS n_with_fulltext,
                        COUNT(*) FILTER (WHERE d.abstract IS NOT NULL) AS n_with_abstract,
                        MIN(d.year) AS year_min, MAX(d.year) AS year_max,
                        -- Une moyenne sur les seuls articles NOTÉS, et leur nombre. La
@@ -320,13 +321,27 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
             """, scenario_id, thr)
 
             # Devis d'étude : l'expression COMMUNE (cf. api/study_design.raw_design_sql),
-            # qui traite les marqueurs d'absence comme une absence des deux côtés.
-            out["by_design"] = _rows(conn, f"""
-                SELECT LOWER({_raw_design_d}) AS value, COUNT(*) AS n
-                {_relevant()}
-                GROUP BY 1 HAVING LOWER({_raw_design_d}) <> ''
-                ORDER BY n DESC LIMIT :top
+            # rangée dans le VOCABULAIRE que l'écran affiche (`design_case`). Le brief
+            # recevait le texte libre (« retrospective cohort study », « cohort »,
+            # « a cohort of 200 patients » : trois lignes pour un devis), là où le profil de
+            # preuve en montrait une (audit A5-09). Ce que la coupe à `_TOP_N` laisse est
+            # compté (`by_design_total`) et dit dans le prompt (« +N more »).
+            # Les articles SANS devis sont gardés, comme à l'écran : `design_case` les range
+            # dans « Devis non précisé » avec ceux dont le devis ne se reconnaît pas. Les
+            # écarter laissait sous ce libellé les seuls devis non reconnus, et le brief
+            # annonçait un compte que l'écran ne montrait pas.
+            _by_design = _rows(conn, f"""
+                WITH b AS (
+                    SELECT LOWER({_raw_design_d}) AS raw_design
+                    {_relevant()}
+                )
+                SELECT {design_case("raw_design")} AS value, COUNT(*) AS n,
+                       COUNT(*) OVER () AS n_values
+                FROM b
+                GROUP BY 1 ORDER BY n DESC, 1 LIMIT :top
             """, scenario_id, thr, top=_TOP_N)
+            out["by_design_total"] = int(_by_design[0]["n_values"]) if _by_design else 0
+            out["by_design"] = [{"value": r["value"], "n": r["n"]} for r in _by_design]
 
             out["by_country"] = _rows(conn, f"""
                 SELECT UPPER(TRIM(d.country)) AS value, COUNT(*) AS n
@@ -534,6 +549,9 @@ def digest_to_prompt(digest: dict, max_chars: int = PROMPT_BLOCK_CHARS) -> str:
             sections.append((label, f"{label}: " + ", ".join(fmt(r) for r in rows if r.get("value"))))
 
     _dist("Devis d'etude", d.get("by_design"))
+    _more_designs = int(d.get("by_design_total") or 0) - len(d.get("by_design") or [])
+    if d.get("by_design") and _more_designs > 0:
+        sections[-1] = (sections[-1][0], sections[-1][1] + f" (+{_more_designs} more)")
     _dist("Pays", d.get("by_country"))
     totals = d.get("concepts_total") or {}
     for t, items in (d.get("concepts") or {}).items():

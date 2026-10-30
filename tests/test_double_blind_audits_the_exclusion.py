@@ -40,7 +40,7 @@ def seeded(db_conn):
         cur.execute(
             "CREATE TABLE literature_document ("
             "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL DEFAULT 'pubmed',"
-            "abstract text, doi text, year int, journal text, is_duplicate boolean DEFAULT false,"
+            "abstract text, doi text, year int, citation_count int, journal text, is_duplicate boolean DEFAULT false,"
             "screening_status text, project_context text DEFAULT 'literev')")
         cur.execute(
             "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"

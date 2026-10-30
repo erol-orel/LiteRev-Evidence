@@ -253,29 +253,46 @@ def test_the_search_dates_the_corpus_it_changed():
     freeze and the dating sit together, which is the thing that was missing."""
     import inspect
 
-    from api import pipeline as P
+    from api import pipeline as P, search as S
+
+    from api.scenario_store import date_own_move, gate_rows_written
 
     src = inspect.getsource(P._run_user_scenario_populate)
     assert "_set_scenario_corpus(" in src, "the fixture reads the right function"
-    assert "mark_corpus_moved(" in src, (
-        "a search that changes the corpus must date it, like every other path that moves it")
+    # In the transaction of the freeze and of the dedup, not tens of seconds after them: a
+    # restart in between kept the move and lost the date (review of WP-13).
+    assert src.count("undated=_move_undated") == 2, "the freeze and the dedup date their own move"
+    assert "date_left_undated(scenario_id, _move_undated)" in src, (
+        "the net writes a date the freeze or the dedup could not write")
     # And it must be conditional: a replay that changes nothing dates nothing, or it would
-    # drop the free caches on every re-run for no reason.
-    assert "_previous_links" in src and "!= set(_previous_links)" in src, (
-        "the dating must compare the membership before and after, not fire unconditionally")
+    # drop the free caches on every re-run for no reason. What it reads is the RELEVANT
+    # subset, not the raw link set: links arriving unscored are outside the gate, and
+    # dating them staled every paid artefact on every search (audit A3-18). And it reads
+    # the freeze's OWN rows, not a digest of the whole subset taken when the search began:
+    # that dated, as the search's, what a reviewer moved during the federation.
+    freeze = inspect.getsource(S._set_scenario_corpus)
+    assert freeze.count("gate_rows_written(") == 2 and "date_own_move(" in freeze
+    assert "mark_corpus_moved(" in inspect.getsource(date_own_move)
+    written = inspect.getsource(gate_rows_written)
+    assert "RETURNING *" in written and "in_gate_sql(" in written
+    assert "relevant_subset_digest" not in src, "a digest taken at the start is someone else's move"
 
 
 def test_every_path_that_moves_a_corpus_goes_through_the_one_function():
     """The list, so a path added tomorrow cannot date the corpus one way here and another
-    way there. Nine now: the search is the ninth."""
+    way there. Nine now: the search is the ninth. A path reaches it directly, or through
+    the doors `scenario_store` opens on it: `mark_corpus_change` (a write that moved the
+    subset, or only reordered it), `date_own_move` (a bulk write, read on its own rows)
+    and `date_left_undated` (the net of a bulk write whose date failed)."""
     import pathlib
 
+    doors = ("mark_corpus_moved(", "mark_corpus_change(", "date_own_move(", "date_left_undated(")
     root = pathlib.Path(__file__).resolve().parent.parent
     callers = {
         p.name
         for p in list(root.glob("api/*.py")) + [root / "living_review_scheduler.py"]
-        if p.exists() and "mark_corpus_moved(" in p.read_text(encoding="utf-8")
-        and p.name != "scenario_store.py"            # where it is defined
+        if p.exists() and any(d in p.read_text(encoding="utf-8") for d in doors)
+        and p.name != "scenario_store.py"            # where they are defined
     }
     assert "pipeline.py" in callers, "the search is one of them"
     for expected in ("relevance.py", "double_blind.py", "subsets.py",

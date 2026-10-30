@@ -604,6 +604,13 @@ def _db_or_skip():
 def scenario_row(preset):
     _db_or_skip()
     main._ensure_user_scenarios_table()      # article_scenarios, and its assigned_at default
+    # The link column the gate reads (`in_gate_sql`, WP-13), which the startup DDL adds and
+    # `_ensure_user_scenarios_table` does not: a file that ran before this one
+    # (tests/test_lexical_search.py) rebuilds article_scenarios without it.
+    with main.engine.begin() as c:
+        # TEXT, its type in schema.sql and the migrations: a VARCHAR left here made every later
+        # `SET screening_status = :status ... CAST(:status AS text)` ambiguous.
+        c.execute(text("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_status TEXT"))
 
     def _clean():
         with main.engine.begin() as c:
@@ -640,12 +647,13 @@ def test_the_links_are_written_with_their_date_and_only_once(monkeypatch, scenar
                                  {"s": scenario_row}).first()
     assert [(r[0], r[1]) for r in rows] == [(990_001, None)]
     assert rows[0][2] is not None, "the link carries the date it was made"
-    # The watch brought in new papers, so every view computed on the previous corpus
-    # describes the previous corpus. The clustering is not destroyed for it (its summaries
-    # cost a model call each) but the move is dated, which is what stops it passing for
-    # the current one.
+    # The watch brought in a paper, linked without a score: it is outside the relevant
+    # subset, so nothing computed on that subset is any older for it. The clustering is
+    # not destroyed (its summaries cost a model call each) and the corpus is not dated:
+    # every cycle that brought a paper read every paid view "stale" (audit A3-18). The
+    # scoring that follows dates the corpus if the paper enters (`_mark_scored`).
     assert cache is not None, "a paid view was destroyed by a watch run"
-    assert moved is not None, "the views computed on the old corpus would pass for current"
+    assert moved is None, "an arrival outside the gate dated the views computed on the subset"
 
     # The same paper again: the ingest finds it, the link exists, nothing changes.
     monkeypatch.setattr(S, "_ingest_doc_direct", lambda **kw: (990_001, False))
