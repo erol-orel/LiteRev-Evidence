@@ -851,27 +851,30 @@ def export_scenario_subset(scenario_id: str, payload: dict[str, Any],
     (`_build_plan`), donc le fichier contient exactement ce que l'aperçu annonce, et le
     fichier porte sa propre définition dans `coverage` : une liste d'articles qui circule
     sans dire de quelle sélection elle vient n'est pas une donnée, c'est une rumeur."""
-    from .exports import articles_by_ids, articles_export_response
+    from .exports import _normalize_format, _snapshot_response, articles_export_response, open_rows_by_ids
 
+    fmt = _normalize_format(format)
     _get_user_scenario_or_404(scenario_id)
     plan = _build_plan(scenario_id, payload)
     ids = [int(i) for i in plan["keep_ids"]]
-    articles = articles_by_ids(scenario_id, ids) if ids else []
     undecided = int(plan.get("undecided") or 0)
+    # Les lignes lues au fil du fichier, comptées d'abord (WP-19) : la liste des articles
+    # gardés n'est jamais tenue entière en mémoire.
+    snap = open_rows_by_ids(scenario_id, ids, include_abstract)
     coverage = (f"Articles gardés par la sélection : {plan['kept_phrase'] or 'tous'}. "
-                f"{len(articles)} article(s) sur les {plan['relevant']} pertinents"
+                f"{snap.count} article(s) sur les {plan['relevant']} pertinents"
                 + (f", dont {undecided} que la sélection ne sait pas juger (gardés)."
                    if undecided else ".")
                 + " Aucun découpage n'a été appliqué au scénario.")
-    return articles_export_response(
-        scenario_id, format, articles, include_abstract,
+    return _snapshot_response(snap, lambda: articles_export_response(
+        scenario_id, fmt, snap, include_abstract, n_articles=snap.count, on_close=snap.close,
         subset="selection", subset_label="selection",
         coverage=coverage,
         extra_meta={"selection": plan["kept_phrase"], "exclusion_reason": plan["reason"],
-                    "kept": len(articles),
+                    "kept": snap.count,
                     "relevant": plan["relevant"], "undecided": undecided,
                     "combine": str(payload.get("combine") or "all"),
-                    "applied": False})
+                    "applied": False}))
 
 
 @app.post("/user-scenarios/{scenario_id}/subset/apply")
