@@ -37,7 +37,6 @@ class _NumpyEncoder(json.JSONEncoder):
 
 # ── Tâches de clustering en cours ────────────────────────────────────────────
 _clustering_jobs: dict[str, dict] = {}  # scenario_id -> {"status": "running"|"done"|"error", "result": ...}
-register_job_registry("clustering", _clustering_jobs)
 
 
 def _forget_clustering_result(scenario_id: str) -> None:
@@ -841,6 +840,7 @@ def _run_clustering_background(scenario_id: str, force_refresh: bool = False, la
 #: avait pas : le test et l'écriture du job étaient deux instructions séparées, et
 #: `force_refresh` sautait le test.
 _clustering_start_lock = threading.Lock()
+register_job_registry("clustering", _clustering_jobs, lock=_clustering_start_lock)
 
 
 @app.get("/user-scenarios/{scenario_id}/clustering")

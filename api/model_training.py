@@ -29,8 +29,8 @@ from .model_data import (
 # prédictions. Remplace les formules mock par un modèle réellement appris.
 
 _MODEL_TRAIN_JOBS: dict[str, dict] = {}
-register_job_registry("model_training", _MODEL_TRAIN_JOBS)
 _model_train_lock = threading.Lock()
+register_job_registry("model_training", _MODEL_TRAIN_JOBS, lock=_model_train_lock)
 
 
 def _claim_model_train(scenario_id: str) -> bool:

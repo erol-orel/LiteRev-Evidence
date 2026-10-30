@@ -1195,7 +1195,7 @@ def _mark_readable(conn, rows: list[dict]) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
-register_job_registry("extraction", _jobs)
+register_job_registry("extraction", _jobs, lock=_jobs_lock)
 
 
 def _llm_client():

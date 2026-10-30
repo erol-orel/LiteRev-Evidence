@@ -1633,9 +1633,9 @@ _populate_jobs_lock = threading.Lock()
 _pipeline_jobs_lock = threading.Lock()
 
 _user_scenario_populate_jobs: dict[str, dict] = {}
-register_job_registry("search", _user_scenario_populate_jobs)
+register_job_registry("search", _user_scenario_populate_jobs, lock=_populate_jobs_lock)
 _user_scenario_pipeline_jobs: dict[str, dict] = {}
-register_job_registry("pipeline", _user_scenario_pipeline_jobs)
+register_job_registry("pipeline", _user_scenario_pipeline_jobs, lock=_pipeline_jobs_lock)
 #: Un pipeline qui a fini ses étapes en laissant son extraction tourner en arrière-plan :
 #: son job (`job`, le dict de ce passage-là), ce qu'il a lu (`sha`) et depuis quand
 #: (`read_from`), jusqu'à ce que la fin de l'extraction écrive sa date et son empreinte

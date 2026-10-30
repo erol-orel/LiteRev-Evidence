@@ -1360,7 +1360,7 @@ JOB_RECORD_TTL_S = float(_env_int("JOB_RECORD_TTL_S", 3600, minimum=60))
 #: How often a request runs the sweep of the registries (a few microseconds).
 JOB_SWEEP_EVERY_S = 300.0
 _RUNNING_STATES = frozenset({"running", "starting", "pending", "queued"})
-_JOB_REGISTRIES: list[tuple[str, dict, Any]] = []
+_JOB_REGISTRIES: list[tuple[str, dict, Any, Any]] = []
 #: (registry, key) -> (fingerprint of the record, when it was first seen finished).
 _job_finished_seen: dict[tuple[str, Any], tuple[tuple, float]] = {}
 _job_sweep_lock = threading.Lock()
@@ -1376,17 +1376,20 @@ def job_record_running(job: Any) -> bool:
             or job.get("overall_status") in _RUNNING_STATES)
 
 
-def register_job_registry(name: str, registry: dict, running=None) -> dict:
+def register_job_registry(name: str, registry: dict, running=None, lock=None) -> dict:
     """Have `prune_finished_jobs` forget the finished records of `registry` after
     JOB_RECORD_TTL_S. `running(job)` says which records are not finished
-    (`job_record_running` by default). Returns the registry."""
-    _JOB_REGISTRIES.append((name, registry, running or job_record_running))
+    (`job_record_running` by default); `lock`, the module's own lock over the registry,
+    is taken (never waited for) while a record is checked and removed, so that a run
+    starting under the same key at that moment is not the one removed. Returns the
+    registry."""
+    _JOB_REGISTRIES.append((name, registry, running or job_record_running, lock))
     return registry
 
 
 def registered_job_registries() -> dict[str, int]:
     """The name of each registered registry, and how many records it holds now."""
-    return {name: len(reg) for name, reg, _ in _JOB_REGISTRIES}
+    return {name: len(reg) for name, reg, _, _ in _JOB_REGISTRIES}
 
 
 def _job_ended_at(job: dict) -> float | None:
@@ -1420,7 +1423,7 @@ def prune_finished_jobs(now: float | None = None, ttl: float | None = None) -> i
     ttl = JOB_RECORD_TTL_S if ttl is None else float(ttl)
     removed = 0
     alive: set = set()
-    for name, registry, running in list(_JOB_REGISTRIES):
+    for name, registry, running, lock in list(_JOB_REGISTRIES):
         for key, job in list(registry.items()):
             mark = (name, key)
             try:
@@ -1436,11 +1439,20 @@ def prune_finished_jobs(now: float | None = None, ttl: float | None = None) -> i
                 ended = _job_ended_at(job) if isinstance(job, dict) else None
                 seen = (fp, min(now, ended) if ended is not None else now)
                 _job_finished_seen[mark] = seen
-            if now - seen[1] >= ttl and registry.get(key) is job:
-                registry.pop(key, None)
-                _job_finished_seen.pop(mark, None)
-                alive.discard(mark)
-                removed += 1
+            if now - seen[1] < ttl:
+                continue
+            if lock is not None and not lock.acquire(blocking=False):
+                continue                                     # busy: the next sweep
+            try:
+                # Checked again under the lock: the same record, still finished.
+                if registry.get(key) is job and not running(job):
+                    registry.pop(key, None)
+                    _job_finished_seen.pop(mark, None)
+                    alive.discard(mark)
+                    removed += 1
+            finally:
+                if lock is not None:
+                    lock.release()
     for mark in [m for m in _job_finished_seen if m not in alive]:
         _job_finished_seen.pop(mark, None)
     if removed:

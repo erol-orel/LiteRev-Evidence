@@ -72,13 +72,29 @@ def test_a_new_run_under_the_same_key_starts_the_count_again(registry):
     assert C.prune_finished_jobs(now=t0 + 4 * ttl - 1) == 0
 
 
+def test_a_registry_busy_under_its_lock_is_left_for_the_next_sweep():
+    """The module's lock is taken, never waited for, while a record is checked and removed:
+    a run starting under the same key at that moment is not the one removed."""
+    import threading
+    reg: dict = {"k": {"status": "done", "finished_at": 1.0}}
+    lock = threading.Lock()
+    C.register_job_registry("test-locked", reg, lock=lock)
+    try:
+        with lock:
+            assert C.prune_finished_jobs(now=10_000_000.0) == 0 and "k" in reg
+        assert C.prune_finished_jobs(now=10_000_000.0) == 1 and reg == {}
+        assert not lock.locked()
+    finally:
+        C._JOB_REGISTRIES[:] = [r for r in C._JOB_REGISTRIES if r[1] is not reg]
+
+
 def test_every_job_registry_of_the_api_is_registered():
     """Every module-level dictionary of job records of the api package expires: the audit
     counted seven without expiry (plan, counts to re-run at the end)."""
     import importlib
 
     import api
-    registered = {id(reg) for _, reg, _ in C._JOB_REGISTRIES}
+    registered = {id(entry[1]) for entry in C._JOB_REGISTRIES}
     found = []
     for path in glob.glob(os.path.join(ROOT, "api", "*.py")):
         mod = os.path.basename(path)[:-3]

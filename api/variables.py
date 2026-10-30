@@ -1970,8 +1970,8 @@ def get_epidemic_parameter_candidates(scenario_id: str, limit: int = 0) -> dict[
 #: (des dizaines de lots payants) DANS la requête, sans verrou : deux clics, deux passes
 #: en parallèle, et un délai HTTP qui tuait la lecture sans arrêter la dépense (audit A6-02).
 _EPI_EXTRACT_JOBS: dict[str, dict] = {}
-register_job_registry("epi_parameters", _EPI_EXTRACT_JOBS)
 _epi_extract_lock = threading.Lock()
+register_job_registry("epi_parameters", _EPI_EXTRACT_JOBS, lock=_epi_extract_lock)
 #: Silence au-delà duquel une extraction « en cours » est tenue pour morte. Un lot donne
 #: signe de vie à chaque réponse ; dix minutes couvrent un lot scindé et repris.
 EPI_EXTRACT_STALE_S = 600.0
