@@ -75,13 +75,18 @@ def test_the_provider_decides_the_model_of_each_chat_role_and_never_the_embeddin
     assert llm_usage.request_policy()["provider"] == "openai"
 
 
-def test_health_says_the_effort_each_claude_role_thinks_at_not_the_panels(claude, monkeypatch):
-    """The panel's reasoning effort is OpenAI's setting: under Claude, /health said "high" and
-    "sampling sent" while each role thought at its own effort and no temperature was sent."""
+def test_health_says_the_effort_each_claude_role_thinks_at(claude, monkeypatch):
+    """Under Claude, /health said "high" and "sampling sent" while no temperature was sent: the
+    effort and the sampling are said role by role. Since 30 October 2026 the panel's effort is
+    each Claude role's from low to max, the bulk role held at high; at none, the role's own."""
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "none")
+    assert llm_usage.request_policy()["reasoning_effort"] == {"bulk": "medium", "write": "medium", "chat": "low"}
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "max")
+    assert llm_usage.request_policy()["reasoning_effort"] == {"bulk": "high", "write": "max", "chat": "max"}
     monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "high")
     policy = llm_usage.request_policy()
     assert policy["provider"] == "anthropic"
-    assert policy["reasoning_effort"] == {"bulk": "medium", "write": "medium", "chat": "low"}
+    assert policy["reasoning_effort"] == {"bulk": "high", "write": "high", "chat": "high"}
     assert policy["sampling_params"] == {"bulk": "dropped", "write": "dropped", "chat": "dropped"}
     assert policy["claude_thinking"] == {"bulk": "off", "write": "adaptive", "chat": "adaptive"}
     assert policy["openai_reasoning_effort"] == "high"

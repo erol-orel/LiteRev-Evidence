@@ -640,11 +640,12 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     return withSentence(withPrices, relaunches);
   }
   if (s.name === "LLM_REASONING_EFFORT" && ctx?.provider?.current === "anthropic") {
-    // Claude answers the chat roles at each role's own effort: the change waits for OpenAI.
+    // Claude answers the chat roles, and since 30 October 2026 the panel's effort is theirs too
+    // (claude_provider._effort): say what it does to them, and that their thinking is billed.
     const generic = t("admin.limits.confirmGeneric")
       .replace("{name}", label).replace("{old}", oldText).replace("{new}", newText)
       .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
-    return `${generic} ${t("admin.limits.confirmEffortOpenAiOnly")}`;
+    return `${generic} ${t("admin.limits.confirmEffortClaude")}`;
   }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next

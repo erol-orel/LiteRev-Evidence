@@ -195,7 +195,7 @@ export const en: Translations = {
       confirmProvider: "From the next call, the per-article, writing and assistant calls are answered by {provider}. Embeddings stay on OpenAI, never capped; the daily ceiling counts the chat calls of both providers, and the brake holds every call.",
       confirmProviderPrices: "Price per million tokens, input / output: {changes}. Each provider bills its calls to its own account (Claude's to the Anthropic credit), and the thinking of Claude's writing and assistant models is billed as output.",
       confirmProviderPrice: "{role} from {old} to {new}",
-      confirmEffortOpenAiOnly: "Claude answers the chat calls now: this setting reaches only OpenAI's models, so it changes nothing until the provider is switched back.",
+      confirmEffortClaude: "Claude answers the chat calls now: from low to max this becomes each Claude role's effort (the bulk role stays without thinking, at high at most), and none gives each role back its own. A higher effort makes Claude think longer, and its thinking is billed.",
       choices: {
         LLM_PROVIDER: {
           openai: "OpenAI",
@@ -218,7 +218,7 @@ export const en: Translations = {
         thinkingOff: "thinking off",
         thinkingAdaptive: "adaptive thinking",
         thinkingDefault: "the model's default thinking",
-        effortNote: "Claude's models think at their role's fixed effort, shown under each: the panel's reasoning effort reaches OpenAI's models only, and no temperature reaches Claude.",
+        effortNote: "Claude's models are sent the panel's reasoning effort, from low to max (the bulk role, without thinking, at high at most); at none each keeps its role's effort, shown under each. No temperature reaches Claude.",
       },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
@@ -251,7 +251,7 @@ export const en: Translations = {
         },
         LLM_REASONING_EFFORT: {
           label: "Reasoning effort",
-          effect: "How hard OpenAI's models are asked to think at every chat call; above none, temperatures are dropped and reasoning tokens are billed. Claude's models ignore it: each thinks at its role's fixed effort.",
+          effect: "How hard the models are asked to think at every chat call. OpenAI: above none, temperatures are dropped and reasoning tokens are billed. Claude: from low to max it is each role's effort (the bulk role stays without thinking, at high at most), and at none each keeps its own.",
         },
         RELAUNCH_NEW_SCENARIO_HOURS: {
           label: "Age of a new scenario",

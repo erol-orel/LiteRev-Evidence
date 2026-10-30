@@ -527,9 +527,10 @@ def request_policy() -> dict:
 
     Reported by /health: a deployment repairing every call is a deployment whose model
     configuration is wrong, and that is otherwise visible only in the logs. When Claude answers
-    a chat role, `reasoning_effort` and `sampling_params` are given per role (a Claude role's
-    effort is its own, its temperature dropped), `claude_thinking` says whether each Claude
-    role thinks, and `openai_reasoning_effort` is the panel's setting, which only OpenAI reads."""
+    a chat role, `reasoning_effort` and `sampling_params` are given per role (the effort a
+    Claude role is sent: the panel's from low to max, its own at none; its temperature
+    dropped), `claude_thinking` says whether each Claude role thinks, and
+    `openai_reasoning_effort` is the panel's setting as OpenAI reads it."""
     effort = reasoning_effort()
     with _REPAIRS_LOCK:
         learned = {model: {p: (r or "dropped") for p, r in params.items()}
@@ -547,8 +548,8 @@ def request_policy() -> dict:
         "learned_repairs": learned,
     }
     if any(is_claude_model(model) for model in chat_models.values()):
-        # A role Claude answers never reads the panel's effort (OpenAI's setting): it thinks at
-        # its role's effort (`claude_provider.request_settings`), and no temperature reaches it.
+        # A role Claude answers is sent the panel's effort from low to max, its own at none,
+        # the bulk role held at high (`claude_provider._effort`), and no temperature reaches it.
         # So the effort and the sampling are said role by role, and the OpenAI setting apart.
         import claude_provider
         efforts: dict[str, str] = {}

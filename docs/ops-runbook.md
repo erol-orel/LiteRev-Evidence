@@ -686,9 +686,12 @@ on OpenAI while write and chat use Claude. Claude takes no temperature and no se
 version 2026-10-21 refuses them), so a repeated call is probable rather than identical: an
 unusable scoring question from Claude is asked again at the next populate instead of being
 remembered, and an untranslatable variables spec is remembered only after two unusable answers
-in a row. The panel's `LLM_REASONING_EFFORT` is OpenAI's setting: each Claude role thinks at
-its own effort (bulk medium with thinking off, write medium, chat low), which the panel shows
-under each Claude model and `/health` reports role by role (`llm_requests`). The evidence
+in a row. The panel's `LLM_REASONING_EFFORT` drives Claude too since 30 October 2026 (the
+owner's decision): from low to max it is each Claude role's effort, the bulk role held at high
+so its thinking stays off; at none (or `default`) each role keeps its own (bulk medium with
+thinking off, write medium, chat low). The panel shows what each Claude model is sent under it,
+and `/health` reports it role by role (`llm_requests`). A higher effort makes Claude think
+longer, and the thinking is billed as output. The evidence
 brief's provenance (`_meta`, and the report's methods) names the model that served it, read
 off the answer: when Opus 5.5 declines and the server-side fallback writes the brief, that
 model, with `fallback_from`, and the effort the request was sent at. `scripts/gold_standard.py`
