@@ -169,11 +169,11 @@ def test_the_full_text_batch_downloads_texts_with_the_pipelines_code(monkeypatch
 
     asked = {}
 
-    def rows(sid, scope, limit=None):
-        asked.update(sid=sid, scope=scope, limit=limit)
+    def rows(sid, scope, limit=None, retry_recent=False):
+        asked.update(sid=sid, scope=scope, limit=limit, retry_recent=retry_recent)
         return [{"id": 1}, {"id": 2}]
 
-    def download(rows_, progress=None):
+    def download(rows_, progress=None, retry_recent=False):
         progress(1, 2, 0)
         progress(2, 2, 1)
         return {"total": 2, "fetched": 1, "failed": 1}
@@ -183,7 +183,7 @@ def test_the_full_text_batch_downloads_texts_with_the_pipelines_code(monkeypatch
     seen = []
     out = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="relevant",
                                     progress=lambda done, total: seen.append((done, total)))
-    assert asked == {"sid": SID, "scope": "relevant", "limit": None}
+    assert asked == {"sid": SID, "scope": "relevant", "limit": None, "retry_recent": False}
     assert (out["fetched"], out["not_available"], out["errors"], out["total"]) == (1, 1, 0, 2)
     assert out["message"].startswith("1 textes intégraux téléchargés sur 2 articles sans texte")
     assert seen[-1] == (2, 2)                            # the progress a job reports

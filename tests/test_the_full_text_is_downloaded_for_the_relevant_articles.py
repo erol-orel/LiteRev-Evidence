@@ -17,19 +17,22 @@ from api import pipeline as P  # noqa: E402
 
 def test_an_article_without_a_text_is_one_without_a_full_text_chunk():
     src = inspect.getsource(P.rows_without_fulltext)
-    assert "NO_FULLTEXT_CHUNK_SQL" in src and "has_fulltext" not in src
+    # The batch's predicate (`fulltext_todo_sql`), which the panel's `todo` reads too.
+    assert "fulltext_todo_sql(" in src and "has_fulltext" not in src
+    assert "NO_FULLTEXT_CHUNK_SQL" in inspect.getsource(P.fulltext_todo_sql)
     assert "document_chunk" in P.NO_FULLTEXT_CHUNK_SQL and "fulltext_section" in P.NO_FULLTEXT_CHUNK_SQL
     assert "scenario_scope_sql(scope" in src
 
 
 def test_the_download_counts_texts_and_reports_progress(monkeypatch):
     monkeypatch.setattr(P, "_fetch_and_store_fulltext", lambda row, emb_client=None: (row["id"] % 2 == 1, None))
+    monkeypatch.setattr(P, "_recently_checked_ids", lambda ids: set())
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     seen = []
     out = P.download_fulltext([{"id": i} for i in range(1, 22)], progress=lambda d, t, f: seen.append((d, t, f)))
-    assert out == {"total": 21, "fetched": 11, "failed": 10}
+    assert out == {"total": 21, "fetched": 11, "failed": 10, "errors": 0, "skipped_recent": 0}
     assert seen[-1] == (21, 21, 10) and all(t == 21 for _d, t, _f in seen)
-    assert P.download_fulltext([]) == {"total": 0, "fetched": 0, "failed": 0}
+    assert P.download_fulltext([]) == {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "skipped_recent": 0}
 
 
 def test_the_pipeline_downloads_after_the_scores_and_waits_for_a_chosen_threshold():
