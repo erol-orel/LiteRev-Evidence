@@ -192,7 +192,7 @@ export const en: Translations = {
         hours: "hours",
       },
       confirmResetSame: "Back to the server value ({value}): nothing changes now, the panel just stops overriding it.",
-      confirmProvider: "From the next call, the per-article, writing and assistant calls are answered by {provider}. Embeddings stay on OpenAI, and the daily ceiling and the brake count and hold the calls of both.",
+      confirmProvider: "From the next call, the per-article, writing and assistant calls are answered by {provider}. Embeddings stay on OpenAI, never capped; the daily ceiling counts the chat calls of both providers, and the brake holds every call.",
       confirmProviderPrices: "Price per million tokens, input / output: {changes}. Each provider bills its calls to its own account (Claude's to the Anthropic credit), and the thinking of Claude's writing and assistant models is billed as output.",
       confirmProviderPrice: "{role} from {old} to {new}",
       confirmEffortOpenAiOnly: "Claude answers the chat calls now: this setting reaches only OpenAI's models, so it changes nothing until the provider is switched back.",
