@@ -314,6 +314,23 @@ def test_the_salvage_reads_json_and_nothing_else():
     assert len(s(whole)["observations"]) == 2
 
 
+def test_a_cut_answer_in_a_code_fence_keeps_its_rows_in_one_call_too():
+    """Claude is asked for no fence, and claude_provider removes one only around a whole
+    answer: a fenced answer cut at its ceiling still opens with its fence line, and the salvage
+    found no '{' there, so the paper paid the condensed call (third review of Cost PR C)."""
+    s = extraction.salvage_cut_answer
+    cut = _cut({"ref": REF, "coverage": COVERAGE, "observations": _rows(38)})
+    for fence in ("```json\n", "```\n", "  ```JSON  \n\n"):
+        got = s(fence + cut)
+        assert got is not None and len(got["observations"]) == 37, fence
+    whole = json.dumps({"ref": REF, "coverage": COVERAGE, "observations": _rows(2)})
+    assert len(s("```json\n" + whole + "\n```")["observations"]) == 2
+    assert s("```json") is None and s("```json\n") is None and s("```json\nnot json") is None
+    client, seen = _client([_text_answer("```json\n" + cut, "length"), _answer()])
+    out = extraction.extract_article(client, {"id": 1}, PAPER, "fulltext", False)
+    assert len(seen) == 1 and out["salvaged"] is True and len(out["observations"]) == 37
+
+
 def test_the_size_rule_is_off_unless_asked(monkeypatch):
     """Kept as a knob for the owner, off: measured, it would save 1 call for 122 rows lost."""
     assert extraction.EXTRACTION_CONDENSED_FIRST_CHARS == 0
