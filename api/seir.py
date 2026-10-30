@@ -217,9 +217,8 @@ def _seir_projection_payload(
                                "articles_with_values": None,
                                "values_never_extracted": True}
         try:
-            from .variables import _parameter_candidate_articles
-            out["articles_reporting_parameters"] = len(
-                _parameter_candidate_articles(scenario_id, None, 0))
+            from .variables import parameter_candidates
+            out["articles_reporting_parameters"] = len(parameter_candidates(scenario_id))
         except Exception as _e:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"seir scan counts {scenario_id}: {_e}")
         try:

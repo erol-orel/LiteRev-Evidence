@@ -108,6 +108,7 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
                ft.in_fulltext
         FROM literature_document d
         JOIN article_scenarios ars ON ars.document_id = d.id
+        {param_terms_join_sql('d', 'pt')}
         CROSS JOIN LATERAL (
             SELECT EXISTS (SELECT 1 FROM document_chunk c
                            WHERE c.document_id = d.id
@@ -117,7 +118,10 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
         WHERE ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE
           AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-          AND ((COALESCE(d.title, '') || ' ' || COALESCE(d.abstract, '')) ~* :rx OR ft.in_fulltext)
+          -- Le terme dans le titre ou le résumé : le drapeau rangé par article
+          -- (api/param_terms.py), l'expression régulière pour un article qu'il n'a pas
+          -- encore atteint. La même réponse, sans relire chaque résumé à chaque appel.
+          AND ({reports_param_ta_sql('d', 'pt', ':rx')} OR ft.in_fulltext)
         ORDER BY
           CASE WHEN COALESCE(d.study_design, '') ~* 'systematic|meta-analy|méta-analy' THEN 0 ELSE 1 END,
           d.quality_score DESC NULLS LAST,
@@ -128,7 +132,7 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
     """)
     # NULL en LIMIT = pas de limite en SQL : le défaut lit tout le corpus pertinent.
     _cap = int(limit) if int(limit or 0) > 0 else None
-    rx = _param_regex(boundary=r"\y")
+    rx = PARAM_RX
     with engine.connect() as conn:
         rows = [dict(r) for r in conn.execute(
             sql, {"sid": scenario_id, "thr": threshold, "rx": rx, "cap": _cap}).mappings().all()]
@@ -140,6 +144,78 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
         r["params_mentioned"] = params_mentioned(
             f"{r.get('title') or ''} {r.get('abstract') or ''} {r['fulltext_passages']}")
     return [r for r in rows if r["params_mentioned"]]
+
+
+# ── Le balayage des candidats, mis en cache par empreinte du corpus (audit A6-08) ──
+# Le panneau des paramètres et le compteur de l'onglet SEIR posent la même question à chaque
+# ouverture : quels articles pertinents rapportent un paramètre, et lesquels. La réponse est
+# décidée en Python, sur le titre, le résumé et les PASSAGES du texte intégral autour de
+# chaque terme de mesure (fenêtres fusionnées, 3 000 caractères au plus) : un trigger ne la
+# reproduit pas, et un drapeau écrit à l'ingestion changerait `by_parameter` aux marges (un
+# terme au-delà de la fenêtre, un terme coupé par un saut de ligne). Elle est donc gardée
+# telle que la fonction la rend, contre une EMPREINTE du corpus qui la décide : l'ensemble
+# pertinent (la porte, seuil et rerank compris), le texte et les colonnes que la liste
+# affiche ou trie de chacun de ses articles, les morceaux de texte intégral qu'ils portent
+# (leur nombre et la somme de leurs id : un texte ajouté, retiré ou remplacé la change), la
+# version de l'expression régulière. L'empreinte est UNE requête sans expression régulière ;
+# le balayage, lui, en lance une sur chaque morceau de texte intégral (5 s sur le scénario
+# COVID le 28 octobre). Un texte réécrit sur place sans changer de ligne ne la change pas :
+# la durée de vie le rattrape.
+PARAM_CANDIDATES_TTL_S = _env_int("PARAM_CANDIDATES_TTL_S", 3600, 0)
+_PARAM_CANDIDATES_MAX = 64
+_PARAM_CANDIDATES_CACHE: dict[str, tuple[str, float, list[dict]]] = {}
+_param_candidates_lock = threading.Lock()
+#: Ce que la liste des candidats garde de chaque article : ce que l'API sert, rien de plus.
+_CANDIDATE_FIELDS = ("id", "title", "year", "doi", "study_design", "quality_score", "params_mentioned")
+
+
+def _parameter_candidates_fingerprint(scenario_id: str, threshold: float) -> str:
+    """L'empreinte de ce qui décide la liste des candidats. Une requête, sans regex."""
+    with engine.connect() as conn:
+        row = conn.execute(text(f"""
+            WITH rel AS (
+                SELECT d.id,
+                       hashtext(concat_ws('|', d.id, d.title, d.abstract, d.year, d.doi, d.study_design,
+                                          d.quality_score, d.citation_count)) AS h
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id
+                WHERE ars.scenario_id = :sid
+                  AND d.is_duplicate IS NOT TRUE
+                  AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+            )
+            SELECT (SELECT COUNT(*) FROM rel) AS n,
+                   (SELECT COALESCE(SUM(h::bigint), 0) FROM rel) AS h,
+                   (SELECT COUNT(*) FROM document_chunk c
+                     WHERE c.document_id IN (SELECT id FROM rel)
+                       AND c.chunk_type IN ('fulltext_section', 'full_text')) AS n_chunks,
+                   (SELECT COALESCE(SUM(c.id), 0) FROM document_chunk c
+                     WHERE c.document_id IN (SELECT id FROM rel)
+                       AND c.chunk_type IN ('fulltext_section', 'full_text')) AS chunk_ids
+        """), {"sid": scenario_id, "thr": threshold}).mappings().first()
+    from .param_terms import PARAM_RX_VERSION
+    return f"{threshold}|{PARAM_RX_VERSION}|{row['n']}|{row['h']}|{row['n_chunks']}|{row['chunk_ids']}"
+
+
+def parameter_candidates(scenario_id: str) -> list[dict]:
+    """Les articles pertinents qui rapportent un paramètre, avec ceux qu'ils mesurent : la
+    sortie de `_parameter_candidate_articles` sur TOUT le corpus (jamais d'échantillon),
+    réduite aux champs que l'API sert, et servie depuis le cache tant que l'empreinte du
+    corpus n'a pas bougé. L'extraction payante, elle, relit tout (`_parameter_candidate_articles`)."""
+    import time as _time
+    threshold = _get_scenario_threshold(scenario_id)
+    fp = _parameter_candidates_fingerprint(scenario_id, threshold)
+    now = _time.time()
+    with _param_candidates_lock:
+        hit = _PARAM_CANDIDATES_CACHE.get(scenario_id)
+    if hit and hit[0] == fp and now - hit[1] < PARAM_CANDIDATES_TTL_S:
+        return [dict(a) for a in hit[2]]
+    arts = [{k: a.get(k) for k in _CANDIDATE_FIELDS}
+            for a in _parameter_candidate_articles(scenario_id, threshold, 0)]
+    with _param_candidates_lock:
+        _PARAM_CANDIDATES_CACHE[scenario_id] = (fp, now, arts)
+        while len(_PARAM_CANDIDATES_CACHE) > _PARAM_CANDIDATES_MAX:
+            _PARAM_CANDIDATES_CACHE.pop(min(_PARAM_CANDIDATES_CACHE, key=lambda k: _PARAM_CANDIDATES_CACHE[k][1]))
+    return [dict(a) for a in arts]
 
 
 def _fulltext_passages(conn, ids: list[int], rx: str) -> dict[int, str]:
@@ -1871,7 +1947,7 @@ def get_epidemic_parameter_candidates(scenario_id: str, limit: int = 0) -> dict[
     répondait « 40 » pour n'importe quel corpus au-delà de 40, donc un chiffre différent
     de celui annoncé par l'extraction pour le même scénario. `limit > 0` ne tronque que la
     LISTE renvoyée (`articles`), jamais les compteurs."""
-    arts = _parameter_candidate_articles(scenario_id, None, 0)      # jamais d'échantillon
+    arts = parameter_candidates(scenario_id)        # tout le corpus, jamais d'échantillon ; en cache
     by_param: dict[str, int] = {}
     for a in arts:
         for p in a["params_mentioned"]:

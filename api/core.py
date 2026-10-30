@@ -402,6 +402,11 @@ EXPENSIVE_PATHS = {
     "/user-scenarios/{scenario_id}/articles/export",
     "/gesica/scenarios/{scenario_id}/articles/export",
     "/user-scenarios/{scenario_id}/subset/export",
+    # Le balayage des candidats aux paramètres épidémiologiques : servi depuis un cache par
+    # empreinte du corpus (WP-18), mais un cache froid relance une expression régulière sur
+    # chaque morceau de texte intégral du sous-ensemble pertinent, des secondes de base par
+    # appel anonyme.
+    "/scenarios/{scenario_id}/epidemic-parameters/candidates",
 }
 
 def _compile_expensive_patterns(paths: set[str]) -> list[re.Pattern]:

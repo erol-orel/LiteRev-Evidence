@@ -241,3 +241,110 @@ def test_the_flag_is_written_at_ingest_and_follows_the_text(corpus):
         with main.engine.begin() as c:
             c.execute(text("DELETE FROM literature_document WHERE id = :i"), {"i": doc})
     assert _flag(doc) is None
+
+
+# ── A6-08: the parameter candidate scan, cached per corpus fingerprint ───────
+def _old_candidate_ids(scenario_id: str) -> list[int]:
+    """The candidate scan's selection before WP-18: the regex over the title and the abstract
+    of every relevant article, or over its full-text chunks."""
+    from api.param_terms import PARAM_RX
+    from api.scenario_store import _get_scenario_threshold, relevant_gate_tail_sql
+    with main.engine.connect() as conn:
+        return sorted(int(r[0]) for r in conn.execute(text(f"""
+            SELECT d.id
+            FROM literature_document d
+            JOIN article_scenarios ars ON ars.document_id = d.id
+            CROSS JOIN LATERAL (
+                SELECT EXISTS (SELECT 1 FROM document_chunk c
+                               WHERE c.document_id = d.id
+                                 AND c.chunk_type IN ('fulltext_section', 'full_text')
+                                 AND c.content ~* :rx) AS in_fulltext
+            ) ft
+            WHERE ars.scenario_id = :sid
+              AND d.is_duplicate IS NOT TRUE
+              AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+              AND ((COALESCE(d.title, '') || ' ' || COALESCE(d.abstract, '')) ~* :rx OR ft.in_fulltext)
+        """), {"sid": scenario_id, "thr": _get_scenario_threshold(scenario_id), "rx": PARAM_RX}))
+
+
+def _fulltext(cur, doc: int, body: str) -> None:
+    cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
+                "VALUES (%s, 1, %s, 'fulltext_section')", (doc, body))
+
+
+def test_the_candidate_scan_selects_what_the_regex_selected(corpus):
+    """The scan reads the stored flag for the title and the abstract: the same articles as
+    the regex, with the flags current or lying."""
+    from api import variables
+    from api.param_terms import backfill_param_terms
+    with corpus.cursor() as cur:
+        cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(DOCS),))
+        _fulltext(cur, DOCS[1], "Methods. The generation time was estimated at 12 days.")
+    ref = _old_candidate_ids(SID)
+    assert ref
+    backfill_param_terms()
+    assert sorted(a["id"] for a in variables._parameter_candidate_articles(SID)) == ref
+    with main.engine.begin() as c:
+        c.execute(text("UPDATE document_param_terms SET in_title_abstract = NOT in_title_abstract, "
+                       "ta_hash = ta_hash + 1 WHERE document_id = ANY(:ids)"), {"ids": list(DOCS)})
+    assert sorted(a["id"] for a in variables._parameter_candidate_articles(SID)) == ref
+
+
+def test_the_candidates_route_is_served_from_its_cache_until_the_corpus_moves(corpus, monkeypatch):
+    """The route answers exactly what the full scan answers. A second call reads the corpus
+    fingerprint only (the threshold, one statement) and does not scan; a full text added to a
+    relevant article, an abstract rewritten or a threshold moved changes the fingerprint, and
+    the next call scans again and agrees with the scan."""
+    from fastapi.testclient import TestClient
+
+    from api import variables
+    from api.core import _EXPENSIVE_PATTERNS
+    variables._PARAM_CANDIDATES_CACHE.clear()
+    # The route is on the expensive list now: its calls here must not spend the per-address
+    # budget of the tests that follow.
+    monkeypatch.setattr(main.expensive_limiter, "is_allowed", lambda ip: True)
+    monkeypatch.setattr(main.global_expensive_limiter, "is_allowed", lambda ip: True)
+    scans = []
+    real = variables._parameter_candidate_articles
+
+    def _counted(*a, **k):
+        scans.append(a)
+        return real(*a, **k)
+    monkeypatch.setattr(variables, "_parameter_candidate_articles", _counted)
+    client = TestClient(main.app)
+
+    def _expected():
+        arts = real(SID, None, 0)
+        by: dict[str, int] = {}
+        for a in arts:
+            for p in a["params_mentioned"]:
+                by[p] = by.get(p, 0) + 1
+        return len(arts), by, [(a["id"], a["params_mentioned"]) for a in arts]
+
+    def _got():
+        body = client.get(f"/scenarios/{SID}/epidemic-parameters/candidates").json()
+        return body["n_candidates"], body["by_parameter"], [(a["id"], a["parameters"]) for a in body["articles"]]
+
+    with corpus.cursor() as cur:
+        cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(DOCS),))
+    assert _got() == _expected() and len(scans) == 1
+    want = _expected()
+    with _statements() as seen:
+        assert _got() == want
+    assert len(scans) == 1, "a warm call does not scan"
+    # The scenario check, the threshold and the fingerprint: nothing reads a chunk's text.
+    assert not any("~*" in s for s in seen), seen
+    relevant = [a["id"] for a in main._get_above_threshold_articles(SID, full_rows=0)]
+    plain = next(i for i in relevant if i not in {a for a, _ in _expected()[2]})
+    for change in (
+            lambda cur: _fulltext(cur, plain, "Results. The case fatality ratio was 2%."),
+            lambda cur: cur.execute("UPDATE literature_document SET abstract = %s WHERE id = %s",
+                                    ("the incubation period lasted a week " + "y" * 40, relevant[0])),
+            lambda cur: cur.execute("UPDATE scenario_settings SET similarity_threshold = 0.2 "
+                                    "WHERE scenario_id = %s", (SID,))):
+        with corpus.cursor() as cur:
+            change(cur)
+        before = len(scans)
+        assert _got() == _expected()
+        assert len(scans) == before + 1, "the corpus moved: the scan runs again"
+    assert any(rx.match(f"/scenarios/{SID}/epidemic-parameters/candidates") for rx in _EXPENSIVE_PATTERNS)
