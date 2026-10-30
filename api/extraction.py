@@ -1883,39 +1883,63 @@ def reset_given_up(scenario_id: str) -> int:
     return len(ids)
 
 
-#: What a call that reads a full text costs when llm_usage has too few of them to say: the
-#: measured average of the 28 October bill (about 10k input and 3.1k output tokens, at the
-#: bulk model's price). And the prompt size from which a metered extraction call is taken
-#: for one that read a full text (an abstract call is 1.8k to 3.8k input tokens).
-FULLTEXT_CALL_COST_USD = 0.0057
+#: What a call that reads a full text uses, when llm_usage has too few of them to say: the
+#: measured average of the 28 October bill, about 10k prompt and 3.1k output tokens (0.0057 USD
+#: on the OpenAI bulk model it was measured on). Of the prompt, the system prompt (about 1.5k
+#: tokens) is what a provider with a prompt cache reads from it after the first call: Claude's
+#: bulk role marks it for the cache (`claude_provider._CACHED_ROLES`), at a tenth of the input
+#: price on Haiku. And the prompt size from which a metered extraction call is taken for one
+#: that read a full text (an abstract call is 1.8k to 3.8k input tokens).
+FULLTEXT_CALL_PROMPT_TOKENS = 10000
+FULLTEXT_CALL_COMPLETION_TOKENS = 3100
+FULLTEXT_CALL_CACHED_PROMPT_TOKENS = 1500
 _FULLTEXT_CALL_MIN_PROMPT_TOKENS = 6000
 _COST_SAMPLE_MIN_CALLS = 50
 
 
+def _fulltext_call_fallback_usd(model: str) -> float:
+    """The measured average call (FULLTEXT_CALL_*_TOKENS) at the price of `model`, its system
+    prompt read from the cache when `model` is a Claude model. Never raises."""
+    try:
+        import llm_usage as _lu
+        cached = FULLTEXT_CALL_CACHED_PROMPT_TOKENS if _lu.is_claude_model(model) else 0
+        return round(_lu.cost_usd(model, FULLTEXT_CALL_PROMPT_TOKENS, FULLTEXT_CALL_COMPLETION_TOKENS,
+                                  cache_read_tokens=cached), 6)
+    except Exception as e:                                   # noqa: BLE001 - an estimate, never blocking
+        logger.debug(f"fulltext_call_fallback_usd: {e}")
+        return 0.0057
+
+
 def fulltext_call_cost_usd() -> float:
-    """The average price of one extraction call that read a full text, from what llm_usage
-    metered over 30 days (`extraction:chat` calls with a full-text-sized prompt), or the
-    measured FULLTEXT_CALL_COST_USD when fewer than 50 such calls were metered. Never
-    raises: the estimate is shown beside a button, it must not take the panel down."""
+    """The average price of one extraction call that read a full text ON THE BULK MODEL IN
+    FORCE (`_model("bulk")`, which the provider switch moves): what llm_usage metered for that
+    model over 30 days (`extraction:chat` calls with a full-text-sized prompt), its cache reads
+    and writes priced at their own rates; or the measured average call at that model's price
+    (`_fulltext_call_fallback_usd`) when fewer than 50 such calls were metered. It averaged
+    every model of the 30 days at a single price per token, so after a switch to Claude the
+    re-read was priced at a mix of both providers, and from the OpenAI constant when Claude had
+    too few calls; Claude's prompt counts its cache reads, priced as full input. Never raises:
+    the estimate is shown beside a button, it must not take the panel down."""
+    model = _model("bulk")
     try:
         import llm_usage as _lu
         with engine.connect() as conn:
-            rows = conn.execute(text("""
-                SELECT model, COUNT(*) AS n, AVG(prompt_tokens) AS p, AVG(completion_tokens) AS c
+            row = conn.execute(text("""
+                SELECT COUNT(*) AS n, AVG(prompt_tokens) AS p, AVG(completion_tokens) AS c,
+                       AVG(COALESCE(cache_read_tokens, 0)) AS r, AVG(COALESCE(cache_write_tokens, 0)) AS w
                 FROM llm_usage
-                WHERE purpose = 'extraction:chat' AND ts > now() - interval '30 days'
+                WHERE purpose = 'extraction:chat' AND model = :model AND ts > now() - interval '30 days'
                   AND prompt_tokens >= :min_prompt
-                GROUP BY model
-            """), {"min_prompt": _FULLTEXT_CALL_MIN_PROMPT_TOKENS}).mappings().all()
-        n = sum(int(r["n"] or 0) for r in rows)
-        if n < _COST_SAMPLE_MIN_CALLS:
-            return FULLTEXT_CALL_COST_USD
-        total = sum(_lu.cost_usd(r["model"], int(float(r["p"] or 0)), int(float(r["c"] or 0))) * int(r["n"])
-                    for r in rows)
-        return round(total / n, 6) if total > 0 else FULLTEXT_CALL_COST_USD
+            """), {"model": model, "min_prompt": _FULLTEXT_CALL_MIN_PROMPT_TOKENS}).mappings().first()
+        if not row or int(row["n"] or 0) < _COST_SAMPLE_MIN_CALLS:
+            return _fulltext_call_fallback_usd(model)
+        cost = _lu.cost_usd(model, int(float(row["p"] or 0)), int(float(row["c"] or 0)),
+                            cache_read_tokens=int(float(row["r"] or 0)),
+                            cache_write_tokens=int(float(row["w"] or 0)))
+        return round(cost, 6) if cost > 0 else _fulltext_call_fallback_usd(model)
     except Exception as e:                                   # noqa: BLE001 - an estimate, never blocking
         logger.debug(f"fulltext_call_cost_usd: {e}")
-        return FULLTEXT_CALL_COST_USD
+        return _fulltext_call_fallback_usd(model)
 
 
 def _fulltext_retry_hours() -> float:

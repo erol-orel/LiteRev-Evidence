@@ -1212,13 +1212,17 @@ with no cap, as the vocabulary did: nothing either block said is lost.
 
 **Reading calls per article after a deploy.** `job.calls` in
 `GET /user-scenarios/{id}/extraction/status` counts the answers a run paid; divided by `job.done`
-it is the calls per article (target 1.0 to 1.01). Over the whole server, hour by hour:
+it is the calls per article (target 1.0 to 1.01). Over the whole server, hour by hour, with the
+answers that reached their ceiling: 24,000 tokens on OpenAI, 36,000 on Claude (the extraction's
+24,000 times the tokenizer margin, `claude_provider.TOKENIZER_MARGIN`; a Claude model that thinks
+adds its thinking room, `THINKING_HEADROOM`, and Haiku's thinking is off):
 
 ```sql
-SELECT date_trunc('hour', ts) AS h, COUNT(*) AS calls,
-       COUNT(*) FILTER (WHERE completion_tokens >= 23500) AS at_ceiling
+SELECT date_trunc('hour', ts) AS h, model, COUNT(*) AS calls,
+       COUNT(*) FILTER (WHERE completion_tokens >= CASE
+           WHEN model LIKE 'claude%' OR model LIKE 'anthropic/%' THEN 35500 ELSE 23500 END) AS at_ceiling
 FROM llm_usage WHERE purpose = 'extraction:chat' AND ts > now() - interval '2 days'
-GROUP BY 1 ORDER BY 1;
+GROUP BY 1, 2 ORDER BY 1, 2;
 -- beside the writes of the same hours:
 SELECT date_trunc('hour', extraction_at) AS h, COUNT(*) FROM literature_document
 WHERE extraction_at > now() - interval '2 days' GROUP BY 1 ORDER BY 1;

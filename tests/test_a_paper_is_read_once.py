@@ -602,6 +602,50 @@ def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded, monkeypatc
     assert needs_by_limit[2 * X.EXTRACTION_MAX_CHARS] > needs_by_limit[None] > needs_by_limit[50000]
 
 
+# ── What a re-read costs, on the model that would make it ────────────────────
+
+def test_the_re_read_is_priced_on_the_bulk_model_in_force(db_conn, monkeypatch):
+    """The re-read's price averaged every model of the last 30 days at one price per token,
+    and fell back to a constant measured on OpenAI: after the switch to Claude, the button
+    priced Haiku's calls at a mix of both providers, its cache reads at the full input price
+    (third review of Cost PR C). It reads the bulk model in force alone, its cache at the
+    cache's rate, and falls back to the measured call at that model's price."""
+    import llm_usage
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    haiku, luna = "claude-haiku-5-5", "gpt-5.6-luna"
+    monkeypatch.delenv("LLM_PRICES_JSON", raising=False)
+    with db_conn.cursor() as cur:
+        for sql in llm_usage.DDL:
+            cur.execute(sql)
+        cur.execute("DELETE FROM llm_usage WHERE purpose = 'extraction:chat'")
+    try:
+        fallback = {}
+        for model in (luna, haiku):
+            monkeypatch.setattr(X, "_model", lambda role, m=model: m)
+            # The measured call: 10k prompt tokens, 3.1k out, its 1.5k-token system prompt read
+            # from Claude's prompt cache.
+            fallback[model] = X.fulltext_call_cost_usd()
+            assert fallback[model] == round(llm_usage.cost_usd(model, 10000, 3100,
+                                                               cache_read_tokens=1500 if model == haiku else 0), 6)
+        assert fallback[luna] == pytest.approx(0.0057, abs=1e-4), "the bill's measured call, on OpenAI"
+        assert fallback[haiku] < fallback[luna] / 2
+        with db_conn.cursor() as cur:
+            cur.execute("INSERT INTO llm_usage (purpose, model, prompt_tokens, completion_tokens, total_tokens, "
+                        "cache_read_tokens) SELECT 'extraction:chat', %s, 20000, 5000, 25000, 0 "
+                        "FROM generate_series(1, 60)", (luna,))
+            cur.execute("INSERT INTO llm_usage (purpose, model, prompt_tokens, completion_tokens, total_tokens, "
+                        "cache_read_tokens) SELECT 'extraction:chat', %s, 12000, 4000, 16000, 8000 "
+                        "FROM generate_series(1, 60)", (haiku,))
+        monkeypatch.setattr(X, "_model", lambda role: haiku)
+        assert X.fulltext_call_cost_usd() == round(llm_usage.cost_usd(haiku, 12000, 4000, cache_read_tokens=8000), 6)
+        monkeypatch.setattr(X, "_model", lambda role: luna)
+        assert X.fulltext_call_cost_usd() == round(llm_usage.cost_usd(luna, 20000, 5000), 6)
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM llm_usage WHERE purpose = 'extraction:chat'")
+
+
 # ── The panel says why an article waits ──────────────────────────────────────
 
 def test_the_panel_says_why_an_article_waits_and_what_a_re_read_costs():
