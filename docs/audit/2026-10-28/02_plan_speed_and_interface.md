@@ -80,6 +80,16 @@ Same conventions as part 1.
   deleted routes answer 404 and `main.app.routes` no longer lists them.
 - Pin: a response-size test on `fulltext-stats`; the heatmap builder tested once; a
   route-table test for the deletions.
+- As done: the three payloads are kept in memory ten minutes (`DashboardCache`,
+  `api/corpus.py`); an expired one is served ten minutes more while one background read
+  replaces it, and the corpus maintenance and the forced indexing drop them. The heatmap and
+  the scenario-by-year matrix are read in one pass, the full text held read on the stored
+  flag of each article (`has_fulltext_chunk_sql`, the column Cost PR C keeps by triggers,
+  the legacy `full_text` chunks included), with no join to the chunks. The status
+  route became `GET .../clustering?poll=true`, a read that never starts a computation, and
+  `/pico`, `/screening` (the same bytes as `/screening-progress`, under the same A0-13) and
+  `/clustering/status` answer 307 with a relative `Location` for this release. The release
+  after deletes them: `REDIRECTED_ALIASES` in `api/gesica_routes.py`.
 - Effort: M (a day).
 
 ### WP-17. Indexes, and every table and column created at startup

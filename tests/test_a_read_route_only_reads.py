@@ -10,8 +10,8 @@ never evaluated its dependency; or a read did a write "for convenience".
   given, so the first read with a mistyped code took the second reviewer's seat for good
   (A3-22, A11-04).
 - The GESICA clustering alias lost the key check of a forced recompute (A7-08, A11-03),
-  the knowledge-graph alias lost the cache and the bounds of its twin (A7-09, A11-09), and
-  the root alias passed a `Query` object as `lang` (A7-11).
+  and the knowledge-graph alias lost the cache and the bounds of its twin (A7-09, A11-09).
+  (The root alias, which passed a `Query` object as `lang` (A7-11), is gone: WP-16.)
 - GET .../search-strategy regenerated and stored the strategy on every read (A2-18, A8-09).
 - GET .../concept-graph?refresh=true recomputed the map and overwrote the cache (A11-26).
 - /model/run and /model/monitor served what is computed from the uploaded data without
@@ -145,13 +145,6 @@ def test_the_knowledge_graph_alias_is_bounded_and_served_from_the_cache(scenario
     r = c.get(f"/gesica/scenarios/{SID}/knowledge-graph")
     assert r.status_code == 200, r.text[:200]
     assert r.json()["served"] == "cache"
-
-
-def test_the_root_alias_passes_the_language_it_was_given(monkeypatch):
-    patch_app(monkeypatch, "get_scenario_detail", lambda sid, lang=None: {"id": sid, "lang": lang})
-    c = _client()
-    assert c.get(f"/gesica/scenarios/{SID}?lang=en").json()["lang"] == "en"
-    assert c.get(f"/gesica/scenarios/{SID}").json()["lang"] is None   # None, not a Query object
 
 
 # ── Model: the three routes that read the uploaded data ask the same key ─────

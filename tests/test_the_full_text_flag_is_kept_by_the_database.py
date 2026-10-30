@@ -176,6 +176,36 @@ def test_a_concurrent_insert_is_never_lost_behind_a_delete(docs):
         t2.close()
 
 
+def test_a_reconcile_never_unsets_the_flag_behind_a_concurrent_insert(docs):
+    """The reconcile's unset pass was one `UPDATE ... WHERE flag AND NOT EXISTS (chunk)`.
+    Waiting for the lock a concurrent insert holds on the article, it rechecked the row but not
+    its subquery, which kept the statement's older snapshot: it set the flag FALSE behind the
+    chunk the insert had just committed (third review of Cost PR C). It locks first, in id
+    order, then counts in a new statement, as the trigger's recount does."""
+    import psycopg
+
+    a = IDS[0]
+    with docs.cursor() as cur:
+        cur.execute("UPDATE literature_document SET has_fulltext_chunk = TRUE WHERE id = %s", (a,))
+    info = docs.info
+    t1 = psycopg.connect(host=info.host, port=info.port, dbname=info.dbname, user=info.user,
+                         password=info.password)
+    try:
+        with t1.cursor() as cur:
+            _chunk(cur, a)                                   # T1 holds its insert, uncommitted
+        got: dict = {}
+        th = threading.Thread(target=lambda: got.update(main.reconcile_fulltext_chunk_flag(full=True)))
+        th.start()
+        time.sleep(0.5)
+        assert th.is_alive(), "the unset pass waits for the insert's lock"
+        t1.commit()
+        th.join(15)
+        assert not th.is_alive() and "set_false" in got
+        assert _flags(docs)[a] is True, "the text T1 stored is held"
+    finally:
+        t1.close()
+
+
 def test_a_reconcile_fixes_what_was_written_without_triggers_then_changes_nothing(docs):
     a, b = IDS[0], IDS[1]
     with docs.cursor() as cur:
@@ -247,12 +277,17 @@ def test_no_reader_of_the_text_held_probes_the_chunks():
     import inspect
     from api import assistant, corpus, gesica, review, scenarios, variables_of_interest as V
     for fn in (assistant.ask_stream_filtered, scenarios.get_user_scenario_corpus, review.get_user_scenario_prisma,
-               gesica.get_scenario_detail, gesica.get_corpus_stats_by_year_named, corpus.get_fulltext_stats,
-               V._head_counts):
+               gesica.get_scenario_detail, V._head_counts):
         src = inspect.getsource(fn)
         assert "chunk_type = 'fulltext_section'" not in src, fn.__name__
         assert "has_fulltext_chunk_sql(" in src, fn.__name__
         assert "d.has_fulltext IS TRUE" not in src, fn.__name__
+    # The Stats tab's full-text figures (WP-16 moved the heatmap to api/corpus.py and wrote
+    # both readers as SQL constants): the flag, never the chunks.
+    for name in ("FULLTEXT_BY_SOURCE_SQL", "SCENARIO_MATRICES_SQL"):
+        sql = getattr(corpus, name)
+        assert S.has_fulltext_chunk_sql("d") in sql and "document_chunk" not in sql, name
+        assert "d.has_fulltext IS TRUE" not in sql, name
     modality = dict(V._VALUE_SOURCES)["has_fulltext"]
     assert "has_fulltext_chunk" in modality and "d.has_fulltext IS" not in modality
 

@@ -192,7 +192,7 @@ def federation(db_conn, monkeypatch):
         except Exception:                                # noqa: BLE001 - a schema without document_chunk
             pass
 
-    P._ensure_source_fetch_cursor()
+    main._ensure_source_fetch_cursor()      # created at startup (api/schema_boot.py)
     _clean()
     with main.engine.begin() as c:
         c.execute(text("INSERT INTO user_scenarios (id, name, query, article_count) "

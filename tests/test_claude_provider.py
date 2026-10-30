@@ -507,6 +507,50 @@ def test_the_real_client_is_built_with_the_key_and_two_retries(monkeypatch):
     assert len(cp._clients) == 1
 
 
+def test_the_callers_retries_are_the_sdks_retries(monkeypatch):
+    """The extraction builds its client with no SDK retry (`extraction._SDK_MAX_RETRIES`): an
+    unstreamed request retried after a read timeout is a long answer billed again, out of sight
+    of the meter. A call routed to Claude went through a client built with MAX_RETRIES whatever
+    the caller said (third review of Cost PR C). The caller's retries are the SDK's now; None
+    keeps MAX_RETRIES. Counted on the real SDK over a mocked transport: no network."""
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-0000000000")
+    monkeypatch.setattr(cp, "_clients", {})
+    assert cp._client(42.0, 0).max_retries == 0 and cp._client(42.0, 0).timeout == 42.0
+    assert cp._client(42.0).max_retries == cp.MAX_RETRIES == cp._client(42.0, None).max_retries
+    assert cp._client(42.0, 1).max_retries == 1 and len(cp._clients) == 1, "one client per key"
+    for retries, expected in ((0, 0), (None, cp.MAX_RETRIES)):
+        aclient = cp._async_client(42.0, retries)
+        assert aclient.max_retries == expected
+        asyncio.run(aclient.close())
+
+    hits: list = []
+    mode = {"fail": "500"}
+
+    def handler(request):
+        hits.append(1)
+        if mode["fail"] == "timeout":
+            raise httpx2.ReadTimeout("read timed out", request=request)
+        return httpx2.Response(500, headers={"retry-after-ms": "1"},
+                               json={"type": "error", "error": {"type": "api_error", "message": "boom"}})
+
+    def make(timeout):
+        client = anthropic.Anthropic(api_key="sk-ant-test-0000000000", max_retries=cp.MAX_RETRIES,
+                                     http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
+        return client.with_options(timeout=timeout) if timeout else client
+    monkeypatch.setattr(cp, "_make_client", make)
+    request = {"model": HAIKU, "max_tokens": 8000, "messages": [{"role": "user", "content": "Q"}]}
+    assert cp.build_request(request)[1] is False, "unstreamed: a timeout is retried after the answer was written"
+    for fail in ("500", "timeout"):
+        mode["fail"] = fail
+        for retries, expected in ((None, 1 + cp.MAX_RETRIES), (0, 1), (1, 2)):
+            hits.clear()
+            with pytest.raises(llm_usage.LLMProviderError):
+                cp.create(request, timeout=60, max_retries=retries)
+            assert len(hits) == expected, (fail, retries, len(hits))
+
+
 # ── An error inside a stream, read by its type ───────────────────────────────
 
 def _stream_error(error_type: str | None, body: dict | None = None):
