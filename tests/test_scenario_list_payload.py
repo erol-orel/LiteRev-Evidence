@@ -221,10 +221,14 @@ def test_the_card_fields_are_still_there(listed):
     assert (row["included_count"], row["excluded_count"]) == (2, 1)
     assert row["model"] == {"has_model": False}
     assert row["query"] == "AI OR ML AND infection" and row["name"] == "User scenario"
-    for kept in ("pinned", "folder_id", "created_at", "created_ip", "kind", "mode", "filters",
+    for kept in ("pinned", "folder_id", "created_at", "kind", "mode", "filters",
                  "result_count", "populate_status", "pipeline_status", "pipeline_interrupted",
-                 "pipeline_budget_paused_at", "pipeline_budget_resume", "is_user_scenario"):
+                 "pipeline_budget_paused_at", "pipeline_budget_resume", "pipeline_budget_paused_by",
+                 "is_user_scenario"):
         assert kept in row, kept
+    # The creator's address is read through the admin key only (#421): never in this list,
+    # which anyone reads.
+    assert "created_ip" not in row
 
 
 def test_the_list_runs_the_same_statements_whatever_the_number_of_scenarios(listed):
