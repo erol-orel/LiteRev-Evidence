@@ -972,6 +972,59 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day
     return started
 
 
+# ─── Pipelines allés au bout sans un article scoré (embeddings refusés) ──────────────
+#: The first wait before a pipeline that found nothing scored is relaunched again, doubled at
+#: each relaunch up to `_UNRANKED_RELAUNCH_MAX_S`: never a tight loop on embeddings that keep
+#: failing.
+UNRANKED_RELAUNCH_FIRST_S = 1800
+_UNRANKED_RELAUNCH_MAX_S = 6 * 3600
+#: scenario id -> (no relaunch before this epoch second, the next wait). In memory: a restart
+#: forgets it, and the next cycle may relaunch once more, which is what a restart is for.
+_UNRANKED_RELAUNCHED: dict[str, tuple[float, float]] = {}
+
+
+def relaunch_unranked_pipelines(now: float | None = None) -> list[str]:
+    """Relaunch, once the embeddings work again, the pipeline of a NEW scenario that went to
+    its end without a single article scored (`populate_status = 'unranked'`, the search's
+    scoring refused; the pipeline's own embeddings refused too). On 30 October 2026, OpenAI's
+    credit spent, every search of the day ended so: nothing relevant, so no full text, no PICO,
+    no brief, no visualisation, and the card said to set a threshold. The pipeline embeds,
+    scores and runs the rest; once it finds scores the search reads `done`
+    (`pipeline._mark_ranked`) and is not relaunched again.
+
+    New as for the restart (`relaunch_new_scenario_hours`): an older scenario is relaunched
+    from its card. Only a scenario whose pipeline ran: a search saved without one gets its
+    scores from the automatic scoring (`relevance._maybe_autorerank`), and no paid step it did
+    not ask for. Nothing while the embeddings are paused or calls refused, without reading the
+    base. Called at each cycle of the background worker. Returns the scenarios relaunched."""
+    if (not os.getenv("OPENAI_API_KEY") or _openai_pause_reason("embedding") is not None
+            or not _llm_usage.calls_allowed()):
+        return []
+    import time as _t
+    now = _t.time() if now is None else now
+    with engine.connect() as _c:
+        rows = _c.execute(text("""
+            SELECT id, pipeline_lang FROM user_scenarios
+            WHERE populate_status = 'unranked'
+              AND pipeline_done_at IS NOT NULL
+              AND COALESCE(pipeline_status, '') NOT IN ('running', 'starting')
+              AND COALESCE(is_system, FALSE) = FALSE
+              AND created_at >= LOCALTIMESTAMP - make_interval(hours => :new_hours)
+            ORDER BY created_at
+        """), {"new_hours": relaunch_new_scenario_hours()}).mappings().fetchall()
+    started: list[str] = []
+    for r in rows:
+        not_before, wait = _UNRANKED_RELAUNCHED.get(r["id"], (0.0, float(UNRANKED_RELAUNCH_FIRST_S)))
+        if now < not_before:
+            continue
+        _UNRANKED_RELAUNCHED[r["id"]] = (now + wait, min(float(_UNRANKED_RELAUNCH_MAX_S), wait * 2))
+        status = _start_full_pipeline(r["id"], r.get("pipeline_lang"))
+        logger.warning(f"Pipeline {r['id']} (scénario neuf) allé au bout sans un article scoré, "
+                       f"embeddings de nouveau permis → relancé ({status}).")
+        started.append(r["id"])
+    return started
+
+
 def _mark_interrupted_runs() -> int:
     """Les entraînements de modèle que le redémarrage a coupés : leur ligne
     `scenario_model_run` reste à `running` sans fil pour la finir. Marquées `interrupted`,
@@ -1158,6 +1211,12 @@ def startup_event() -> None:
                     _did["relaunched"] = len(relaunch_budget_paused_pipelines() or [])
                 except Exception as _bpe:                     # noqa: BLE001 - jamais bloquant
                     logger.warning(f"BG relance des pipelines arrêtés par le plafond: {_bpe}")
+                # Et ceux qu'aucun score n'a laissés avancer (embeddings refusés), une fois
+                # les embeddings de nouveau permis.
+                try:
+                    _did["relaunched_unranked"] = len(relaunch_unranked_pipelines() or [])
+                except Exception as _upe:                     # noqa: BLE001 - jamais bloquant
+                    logger.warning(f"BG relance des pipelines sans score: {_upe}")
 
                 # ── 0. BACKFILL DES RÉSUMÉS (notices sans abstract, via DOI ou PMID) ──
                 # Beaucoup de notices Crossref/OpenAlex arrivent sans résumé. On

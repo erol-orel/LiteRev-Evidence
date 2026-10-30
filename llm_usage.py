@@ -2074,6 +2074,36 @@ def _claude():
     return claude_provider
 
 
+#: The model a Claude call is asked again on, once, when a model WITHOUT the server-side
+#: refusal fallback declined it (Haiku 5.5, the bulk role: "safeguard refusals with no
+#: server-side fallback"). Sonnet 5.5 carries the fallback, routed by the category of the
+#: refusal. On 30 October 2026 Haiku declined an article of the extraction ("bio") at every
+#: attempt: in a corpus of epidemic diseases the classifier meets pathogens all day.
+#: `LLM_CLAUDE_REFUSAL_RETRY_MODEL` names another Claude model, or `off`.
+CLAUDE_REFUSAL_RETRY_MODEL = "claude-sonnet-5-5"
+
+
+def claude_retry_after_refusal(kwargs: dict, exc: BaseException) -> dict | None:
+    """The request to send again after `exc`, or None: a refusal (`LLMProviderDeclined`) of an
+    unstreamed call, by a model without the server-side fallback, asked again on
+    `CLAUDE_REFUSAL_RETRY_MODEL` (a Claude model, never another provider: the owner's switch
+    decides that). Each attempt is metered on its own model, the refusal included (its input
+    is billed)."""
+    if not isinstance(exc, LLMProviderDeclined) or kwargs.get("stream"):
+        return None
+    retry = (os.getenv("LLM_CLAUDE_REFUSAL_RETRY_MODEL") or CLAUDE_REFUSAL_RETRY_MODEL).strip()
+    model = str(kwargs.get("model") or "")
+    if (retry.lower() in ("", "0", "off", "none", "false") or not is_claude_model(retry)
+            or _model_family(retry) == _model_family(model)):
+        return None
+    try:
+        if _claude().has_server_fallback(model):
+            return None
+    except Exception:                                        # noqa: BLE001 - no retry in doubt
+        return None
+    return {**kwargs, "model": retry}
+
+
 def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT_S):
     # The work this client was created for: a pass creates its client, then hands it to a pool
     # of workers whose threads have no scope of their own.
@@ -2092,7 +2122,18 @@ def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT
                 resp = _claude().create(kwargs, timeout=_call_timeout(kwargs, timeout))
             except Exception as exc:
                 _end_of_failed_call(f"{purpose}:{kind}", kwargs.get("model") or "unknown", exc)
-                raise
+                again = claude_retry_after_refusal(kwargs, exc)
+                if again is None:
+                    raise
+                logger.warning(f"{purpose}:{kind}: {kwargs.get('model')} declined the request, "
+                               f"asked again on {again['model']}")
+                _check_for(purpose, scope, embedding)
+                try:
+                    resp = _claude().create(again, timeout=_call_timeout(again, timeout))
+                except Exception as exc2:
+                    _end_of_failed_call(f"{purpose}:{kind}", again["model"], exc2)
+                    raise
+                kwargs = again
         else:
             kwargs = _ask_for_stream_usage(kwargs)
             resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
@@ -2183,7 +2224,18 @@ def instrument_async(client, purpose: str):
                     resp = await _claude().acreate(kw, timeout=_call_timeout(kw, timeout))
                 except Exception as exc:
                     _end_of_failed_call(f"{purpose}:{kind}", kw.get("model") or "unknown", exc)
-                    raise
+                    again = claude_retry_after_refusal(kw, exc)
+                    if again is None:
+                        raise
+                    logger.warning(f"{purpose}:{kind}: {kw.get('model')} declined the request, "
+                                   f"asked again on {again['model']}")
+                    _check_for(purpose, scope, kind == "embeddings")
+                    try:
+                        resp = await _claude().acreate(again, timeout=_call_timeout(again, timeout))
+                    except Exception as exc2:
+                        _end_of_failed_call(f"{purpose}:{kind}", again["model"], exc2)
+                        raise
+                    kw = again
             else:
                 kw = _ask_for_stream_usage(kw)
                 resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"

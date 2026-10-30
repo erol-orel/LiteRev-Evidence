@@ -528,6 +528,8 @@ export const fr = {
     pipelineInProgress: "en cours",
     pipelineCountsProvisional: "nombre d'articles provisoire jusqu'à la fin du pipeline",
     pipelineWaitingThreshold: "En attente du seuil de pertinence : réglez-le, puis relancez le pipeline. Le texte intégral, le PICO et les métadonnées couvrent les articles pertinents.",
+    pipelineWaitingThresholdLarge: "En attente du seuil de pertinence : celui par défaut garde {n} articles, plus que les {max} qui partent seuls. Réglez-le, puis relancez le pipeline.",
+    pipelineUnranked: "Pas encore classé : aucun article n'a pu être scoré, les embeddings ont été refusés. Rien n'est pertinent tant qu'ils ne passent pas ; le pipeline d'un scénario neuf repart alors seul.",
     pipelineInterrupted: "Interrompu par un redémarrage du serveur, non relancé : « Tout recalculer » sur cette carte le relance.",
     pipelineWaitingBudgetAuto: "En pause : le budget LLM du jour est épuisé. Le pipeline reprendra de lui-même après minuit, heure de Genève.",
     pipelineWaitingBudgetManual: "En pause : le budget LLM du jour est épuisé. Après minuit, heure de Genève, « Tout recalculer » sur cette carte le reprend.",
