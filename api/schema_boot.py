@@ -551,25 +551,19 @@ def _ensure_performance_indexes() -> None:
 # Startup
 # ─────────────────────────────────────────────────────────────────────────────
 def _warm_clustering_kernels() -> None:
-    """Compile les noyaux numba d'UMAP et d'HDBSCAN sur un jeu minuscule, une fois par
-    processus. Sans cela, la PREMIÈRE visualisation après un redémarrage payait ≈ 30 s de
-    compilation sous les yeux de l'utilisateur (et le préchauffage figurait au runbook
-    comme geste manuel). Best-effort : n'échoue jamais, ne bloque pas le démarrage."""
+    """Charge HDBSCAN sur un jeu minuscule, une fois par processus. Best-effort : n'échoue
+    jamais, ne bloque pas le démarrage.
+
+    UMAP n'est plus préchauffé ici (WP-19) : il tourne dans un processus à part
+    (`clustering._umap_2d`, `api.umap_projection`), qui compile ses noyaux lui-même. Le
+    préchauffer dans l'API compilait des noyaux que l'API n'exécute plus jamais, environ
+    11 s de CPU et 300 Mo de mémoire résidente gardés pour toute la vie du processus
+    (mesuré : 377 Mo de pic pour importer umap et projeter 60 points)."""
     import time as _t
     t0 = _t.time()
     try:
         import numpy as _np
-        X = _np.random.RandomState(0).rand(60, 16).astype("float32")
-        try:
-            import umap as _umap
-            # MÊME configuration que le clustering réel (_cluster_core) : métrique cosinus,
-            # low_memory, n_epochs. Préchauffer la métrique euclidienne par défaut
-            # compilait un noyau que l'application n'utilise jamais, et la première
-            # visualisation payait quand même la compilation.
-            _umap.UMAP(n_neighbors=8, n_components=2, metric="cosine", random_state=42,
-                       low_memory=True, n_epochs=200).fit_transform(X)
-        except Exception as _e:                              # noqa: BLE001
-            logger.info(f"warm-up UMAP: {_e}")
+        X = _np.random.RandomState(0).rand(60, 2).astype("float32")
         try:
             import hdbscan as _hdb
             _hdb.HDBSCAN(min_cluster_size=5).fit(X)
@@ -1458,8 +1452,8 @@ def startup_event() -> None:
     except Exception as _e:
         logger.warning(f"spawn _ensure_performance_indexes: {_e}")
 
-    # Préchauffage des noyaux UMAP/HDBSCAN (≈ 30 s de compilation numba, en arrière-plan),
-    # pour que la première visualisation après ce redémarrage ne les paie pas.
+    # Préchauffage d'HDBSCAN (en arrière-plan). UMAP n'est plus préchauffé dans l'API : il
+    # tourne dans un processus à part, qui compile ses noyaux (WP-19).
     # WARM_ON_STARTUP=0 pour désactiver (tests, CI).
     if _startup_flag("WARM_ON_STARTUP"):
         try:

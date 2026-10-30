@@ -5659,13 +5659,15 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 # ── Embeddings → UMAP → HDBSCAN (cœur partagé _cluster_core) ──
                 _cc = _cluster_core(cl_docs, texts, openai_key=None,
                                     allow_openai_embeddings=False, tfidf_min_df=1)
+                # Les documents PROJETÉS : un document sans vecteur stocké est laissé hors de
+                # la carte (et compté), plus posé au centroïde (audit A7-14).
+                cl_docs = _cc["docs"]
                 labels = _cc["labels"]
-                embedding_2d = _cc["embedding_2d"]
                 method_used = _cc["method"]
-                feature_names = _cc["feature_names"]
-                X_dense = _cc["X_dense"]
-                logger.info(f"Pipeline clustering {scenario_id}: {len(cl_docs)} docs, "
-                            f"source={_cc['embedding_source']}, method={method_used}")
+                logger.info(f"Pipeline clustering {scenario_id}: {len(cl_docs)} docs projected "
+                            f"({_cc['n_no_vector']} without a vector left out), "
+                            f"source={_cc['embedding_source']}, method={method_used}, "
+                            f"projection={_cc['projection']}")
 
                 n_clusters = len(set(int(l) for l in labels if int(l) != -1))
 

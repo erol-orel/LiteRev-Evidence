@@ -573,3 +573,16 @@ describe("the model export says when its dataset was cut (audit A6-15)", () => {
     expect(datasetCut(null)).toBeNull();
   });
 });
+
+describe("the cluster map says how it was drawn (audit A7-13)", () => {
+  it("names the reason a map is a PCA projection, and nothing for UMAP", async () => {
+    const { projectionNote } = await import("./api");
+    expect(projectionNote(undefined)).toBeNull();
+    expect(projectionNote({ method: "umap", umap: { status: "done" } })).toBeNull();
+    expect(projectionNote({ method: "pca", umap: { status: "timeout", timeout_s: 60 } }))
+      .toEqual({ key: "umapTimedOut", vars: { s: 60 } });
+    expect(projectionNote({ method: "pca", umap: { status: "skipped", max_docs: 8000 } }))
+      .toEqual({ key: "umapSkipped", vars: { max: 8000 } });
+    expect(projectionNote({ method: "pca", umap: { status: "unavailable" } })?.key).toBe("umapUnavailable");
+  });
+});

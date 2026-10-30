@@ -1096,6 +1096,26 @@ export interface ScenarioClustering {
   // keeps them all. points_shown < points_total ⇒ the plot is a sample.
   points_total?: number;
   points_shown?: number;
+  /** Relevant articles without a stored vector, left out of a map drawn from the vectors. */
+  n_docs_no_vector?: number;
+  /** How the map was drawn: UMAP, or PCA when UMAP was stopped at its timeout, not started
+   *  above `max_docs` articles, or unavailable. */
+  projection?: ClusterProjection;
+}
+
+export interface ClusterProjection {
+  method: "umap" | "pca";
+  umap?: { status: "done" | "timeout" | "skipped" | "unavailable" | "error"; timeout_s?: number; max_docs?: number; seconds?: number };
+}
+
+/** What the map's caption says of how it was drawn, as a locale key and its values, or null for
+ *  a UMAP map. Pure. */
+export function projectionNote(p: ClusterProjection | undefined): { key: string; vars: Record<string, number> } | null {
+  if (!p || p.method !== "pca") return null;
+  const u = p.umap;
+  if (u?.status === "timeout") return { key: "umapTimedOut", vars: { s: Math.round(u.timeout_s ?? 60) } };
+  if (u?.status === "skipped") return { key: "umapSkipped", vars: { max: u.max_docs ?? 0 } };
+  return { key: "umapUnavailable", vars: {} };
 }
 
 export interface ScenarioRagResponse {

@@ -35,6 +35,7 @@ import {
   fetchScenarioClusteringStatus,
   askScenarioRagStreamFiltered,
   type RagMeta,
+  projectionNote,
   fetchScenarioPrisma,
   fetchScenarioCounts,
   uploadModelData,
@@ -4129,19 +4130,34 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
               {/* Carte UMAP 2D (SVG) */}
               <div className="lg:col-span-1 space-y-4">
                 <div className="rounded-2xl border border-white/5 bg-white/2 p-4 flex flex-col gap-3">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-gold-400">{t("scenarioDetail.clustering.umapProjection")}</span>
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-gold-400">
+                    {t(data.projection?.method === "pca" ? "scenarioDetail.clustering.pcaProjection" : "scenarioDetail.clustering.umapProjection")}
+                  </span>
                   <p className="text-[10px] text-white/40 leading-4">{t("scenarioDetail.clustering.umapCaption")}</p>
+                  {(() => {
+                    // The map says how it was drawn when UMAP did not draw it (WP-19).
+                    const note = projectionNote(data.projection);
+                    return note && (
+                      <p role="note" className="text-[10px] text-amber-300/80 leading-4">
+                        {Object.entries(note.vars).reduce((acc, [k, v]) => acc.replace(`{${k}}`, v.toLocaleString()),
+                          t(`scenarioDetail.clustering.${note.key}`))}
+                      </p>
+                    );
+                  })()}
                   <div className="w-full bg-[rgb(var(--surface))] rounded-xl border border-white/5 overflow-hidden">
                     <UmapScatterPlot clusters={data.clusters} selectedCluster={selectedCluster} onSelectCluster={setSelectedCluster}/>
                   </div>
                   <div className="flex items-center justify-between text-[10px] text-white/25 font-mono">
-                    <span>← UMAP dim 1 →</span>
+                    <span>← {data.projection?.method === "pca" ? "PCA" : "UMAP"} dim 1 →</span>
                     <span>
                       {data.n_docs} {t("scenarioDetail.clustering.articles")} · {data.n_clusters} {t("scenarioDetail.clustering.articlesClustersSeparator")}
                       {data.n_docs_total != null && data.n_docs_total > data.n_docs && (
                         <> · {t("scenarioDetail.clustering.docsCapped")
                           .replace("{n}", data.n_docs.toLocaleString())
                           .replace("{total}", data.n_docs_total.toLocaleString())}</>
+                      )}
+                      {!!data.n_docs_no_vector && (
+                        <> · {t("scenarioDetail.clustering.docsNoVector").replace("{n}", data.n_docs_no_vector.toLocaleString())}</>
                       )}
                       {data.points_total != null && data.points_shown != null && data.points_shown < data.points_total && (
                         <> · {t("scenarioDetail.clustering.pointsSampled")
