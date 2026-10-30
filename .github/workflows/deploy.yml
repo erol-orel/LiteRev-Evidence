@@ -171,6 +171,13 @@ jobs:
           # Unset, the panel refuses to switch to Claude and says why.
           N1_ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           N2_CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+          # The OpenAI key (the embeddings, and the chat roles when LLM_PROVIDER says openai):
+          # a secret only, under a name of its own. Unset, the line the server already has is
+          # kept, as it was written by hand; set, a new key (another account's, a rotated one)
+          # reaches the server with the next deploy, without SSH. Not the usual OPENAI_API_KEY:
+          # a forgotten repository secret of that name, which this job would also see, would
+          # replace the key in service.
+          P1_LITEREV_OPENAI_API_KEY: ${{ secrets.LITEREV_OPENAI_API_KEY }}
         run: |
           mkdir -p ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
@@ -189,14 +196,15 @@ jobs:
           pick OPENALEX_API_KEY O1_OPENALEX_API_KEY O2_OPENALEX_KEY O3_OPENALEX_API_KEY_VAR
           pick ADMIN_API_KEY A1_ADMIN_API_KEY A2_ADMIN_KEY
           pick ANTHROPIC_API_KEY N1_ANTHROPIC_API_KEY N2_CLAUDE_API_KEY
+          pick OPENAI_API_KEY P1_LITEREV_OPENAI_API_KEY
           {
-            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY; do
+            for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
               if [ -n "${!name:-}" ]; then printf 'export %s=%q\n' "$name" "${!name}"; fi
             done
             cat <<'REMOTE'
           set -e
           f=/etc/literev-api.env
-          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY; do
+          for name in SEMANTIC_SCHOLAR_API_KEY COHERE_API_KEY OPENALEX_API_KEY ADMIN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
             if [ -z "${!name:-}" ]; then echo "$name: no secret in this environment, server line left as it is"; continue; fi
             tmp=$(mktemp)
             grep -v "^${name}=" "$f" > "$tmp" || true

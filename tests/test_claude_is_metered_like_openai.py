@@ -75,13 +75,18 @@ def test_the_provider_decides_the_model_of_each_chat_role_and_never_the_embeddin
     assert llm_usage.request_policy()["provider"] == "openai"
 
 
-def test_health_says_the_effort_each_claude_role_thinks_at_not_the_panels(claude, monkeypatch):
-    """The panel's reasoning effort is OpenAI's setting: under Claude, /health said "high" and
-    "sampling sent" while each role thought at its own effort and no temperature was sent."""
+def test_health_says_the_effort_each_claude_role_thinks_at(claude, monkeypatch):
+    """Under Claude, /health said "high" and "sampling sent" while no temperature was sent: the
+    effort and the sampling are said role by role. Since 30 October 2026 the panel's effort is
+    each Claude role's from low to max, the bulk role held at high; at none, the role's own."""
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "none")
+    assert llm_usage.request_policy()["reasoning_effort"] == {"bulk": "medium", "write": "medium", "chat": "low"}
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "max")
+    assert llm_usage.request_policy()["reasoning_effort"] == {"bulk": "high", "write": "max", "chat": "max"}
     monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "high")
     policy = llm_usage.request_policy()
     assert policy["provider"] == "anthropic"
-    assert policy["reasoning_effort"] == {"bulk": "medium", "write": "medium", "chat": "low"}
+    assert policy["reasoning_effort"] == {"bulk": "high", "write": "high", "chat": "high"}
     assert policy["sampling_params"] == {"bulk": "dropped", "write": "dropped", "chat": "dropped"}
     assert policy["claude_thinking"] == {"bulk": "off", "write": "adaptive", "chat": "adaptive"}
     assert policy["openai_reasoning_effort"] == "high"
@@ -190,7 +195,8 @@ def test_a_stream_that_failed_before_any_answer_records_nothing(claude):
     assert claude["recorded"] == [] and llm_usage.spend_today_usd() == 0
 
 
-def test_a_declined_json_call_is_metered_and_named(claude):
+def test_a_declined_json_call_is_metered_and_named(claude, monkeypatch):
+    monkeypatch.setenv("LLM_CLAUDE_REFUSAL_RETRY_MODEL", "off")
     claude["sync"].reply = message("", stop="refusal", category="bio", input_tokens=700, output_tokens=0)
     with pytest.raises(llm_usage.LLMProviderDeclined) as refused:
         _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
@@ -198,6 +204,18 @@ def test_a_declined_json_call_is_metered_and_named(claude):
     purpose, model, usage = claude["recorded"][0]
     assert (purpose, model, usage.prompt_tokens) == ("pico:chat", HAIKU, 700)
     assert llm_usage.spend_today_usd() == pytest.approx(700 * 0.10 / 1e6)
+
+
+def test_a_declined_bulk_call_is_asked_again_on_sonnet_and_both_are_metered(claude, monkeypatch):
+    """Haiku 5.5 has no server-side refusal fallback: its refusal is asked once more on Sonnet
+    5.5 (`llm_usage.claude_retry_after_refusal`). Declined there too, the second refusal is the
+    one raised, and both are metered."""
+    monkeypatch.delenv("LLM_CLAUDE_REFUSAL_RETRY_MODEL", raising=False)
+    claude["sync"].reply = message("", stop="refusal", category="bio", input_tokens=700, output_tokens=0)
+    with pytest.raises(llm_usage.LLMProviderDeclined):
+        _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
+    assert [r[0] for r in claude["recorded"]] == ["pico:chat", "pico:chat"]
+    assert [r[2].prompt_tokens for r in claude["recorded"]] == [700, 700]
 
 
 def test_the_async_stream_cut_by_an_error_is_metered_too(claude):
