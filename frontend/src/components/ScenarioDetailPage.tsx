@@ -12,6 +12,7 @@ import { levelBadge, levelText } from "../lib/gradeLevels";
 import { useI18n } from "../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../theme/ThemeProvider";
 import { buildBriefHtml } from "../lib/briefPdf";
+import { CrossEncoderContext, crossEncoderOnIn, useCrossEncoderOn } from "../lib/crossEncoder";
 import {
   ArrowLeft, Brain,
   ChevronDown, ChevronUp, Database, ExternalLink, FileText,
@@ -272,6 +273,8 @@ const LIVE_PANEL_PER_SOURCE = 50;
 
 function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenarioId: string }) {
   const { t } = useI18n();
+  // Le cross-encoder éteint, un seul score lit la question : les textes le disent.
+  const ceOn = useCrossEncoderOn();
   const [showPrompt, setShowPrompt] = useState(false);
   const [strategy, setStrategy] = useState<SearchStrategy | null>(null);
   const [strategyLoading, setStrategyLoading] = useState(false);
@@ -538,7 +541,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
             )}
           </div>
           <p className="text-[11px] text-white/45 leading-5">
-            {t("scenarioDetail.queries.scoringQuestionHint")}
+            {t(ceOn ? "scenarioDetail.queries.scoringQuestionHint" : "scenarioDetail.queries.scoringQuestionHintSemantic")}
           </p>
           {qEditing ? (
             <div className="space-y-2">
@@ -578,7 +581,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
             </p>
           ) : (
             <p className="text-[11px] text-white/40 leading-5">
-              {t("scenarioDetail.queries.scoringQuestionNone")
+              {t(ceOn ? "scenarioDetail.queries.scoringQuestionNone" : "scenarioDetail.queries.scoringQuestionNoneSemantic")
                 .replace("{chars}", (strategy?.general || detail.query || "").length.toLocaleString())}
             </p>
           )}
@@ -3169,6 +3172,9 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
     onUseAsThreshold?: (kind: "similarity" | "rerank", value: number) => void;
     onCorpusChanged?: () => void }) {
   const { t } = useI18n();
+  // Éteint, la carte des scores ne parle que du score sémantique : ni ligne de rerank, ni
+  // voyant Cohere, ni « non configuré ».
+  const ceOn = useCrossEncoderOn();
   const [data, setData] = useState<ScenarioCorpus | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -3363,7 +3369,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
                   {scoreFailedReason ? ` (${scoreFailedReason})` : ""}
                 </p>
               )}
-              {cohereConfigured && (
+              {ceOn && cohereConfigured && (
                 <p className={`text-[11px] ${cohereReady ? 'text-white/70' : 'text-gold-300/90'}`}>
                   {t("scenarioDetail.corpus.rerankLine")
                     .replace("{reranked}", reranked.toLocaleString())
@@ -3376,11 +3382,13 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
                   <span className={`h-1.5 w-1.5 rounded-full ${dot(semanticState)}`} />
                   {t("scenarioDetail.corpus.semantic")}{semanticState === 'pending' ? t("scenarioDetail.corpus.semanticInProgress") : ''}
                 </span>
-                <span title={t("scenarioDetail.corpus.cohereTooltip")}
-                  className={`text-[10px] flex items-center gap-1 ${txt(cohereState)}`}>
-                  <span className={`h-1.5 w-1.5 rounded-full ${dot(cohereState)}`} />
-                  {t("scenarioDetail.corpus.cohere")}{cohereSuffix}
-                </span>
+                {ceOn && (
+                  <span title={t("scenarioDetail.corpus.cohereTooltip")}
+                    className={`text-[10px] flex items-center gap-1 ${txt(cohereState)}`}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${dot(cohereState)}`} />
+                    {t("scenarioDetail.corpus.cohere")}{cohereSuffix}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -3680,6 +3688,8 @@ function ArticleRow({
   onScreeningChange?: (id: number, status: string) => void;
 }) {
   const { t } = useI18n();
+  // Le score de rerank d'un article, même stocké, ne s'affiche que cross-encoder allumé.
+  const ceOn = useCrossEncoderOn();
   const [screeningStatus, setScreeningStatus] = React.useState<string>(article.screening_status ?? 'pending');
   const [screeningLoading, setScreeningLoading] = React.useState(false);
   const [exclusionReason, setExclusionReason] = React.useState('');
@@ -3769,8 +3779,9 @@ function ArticleRow({
               </span>
             )}
             {/* Score de PERTINENCE (Cohere) = celui qui détermine le classement,
-                affiché en premier pour que l'ordre soit lisible. */}
-            {article.rerank_score !== undefined && article.rerank_score !== null && (
+                affiché en premier pour que l'ordre soit lisible. Cross-encoder éteint, il
+                ne décide plus rien, et ne s'affiche pas. */}
+            {ceOn && article.rerank_score !== undefined && article.rerank_score !== null && (
               <button
                 type="button"
                 disabled={!onUseAsThreshold}
@@ -5311,6 +5322,9 @@ function PrismaConnector() {
 
 function PrismaSection({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
+  // Le seuil de rerank, même stocké, ne figure pas au PRISMA tant que le cross-encoder est
+  // éteint : la porte le lit 0, il ne retire rien.
+  const ceOn = useCrossEncoderOn();
   const [data, setData] = useState<ScenarioPrisma | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -5892,7 +5906,7 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
             <PrismaRow label={t("scenarioDetail.prisma.similarityThreshold")} value={`≥ ${(num(sem.threshold) * 100).toFixed(0)}%`} />
             {/* Le second seuil, quand il est posé : il retire des articles de l'ensemble de
                 preuves, et l'étape 4 contredisait l'étape 2 sans que rien ne dise pourquoi. */}
-            {num(sem.rerank_threshold) > 0 && (
+            {ceOn && num(sem.rerank_threshold) > 0 && (
               <>
                 <PrismaRow label={t("scenarioDetail.prisma.rerankThreshold")} value={`≥ ${num(sem.rerank_threshold).toFixed(2)}`} />
                 <PrismaRow label={t("scenarioDetail.prisma.belowRerankThreshold")} value={num(sem.below_rerank_threshold)} />
@@ -7060,6 +7074,8 @@ const EXCLUSION_REASONS = ["population", "exposure", "outcome", "design",
 
 function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
+  // Le score de rerank d'un article de la file, seulement cross-encoder allumé.
+  const ceOn = useCrossEncoderOn();
   const [kappa, setKappa] = React.useState<KappaStats | null>(null);
   const [conflicts, setConflicts] = React.useState<any[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -7449,7 +7465,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                         existait, et la similarité qui décide du seuil disparaissait. */}
                     {art.similarity_score != null
                       ? <span>sim {art.similarity_score.toFixed(3)}</span> : null}
-                    {art.rerank_score != null
+                    {ceOn && art.rerank_score != null
                       ? <span>rerank {art.rerank_score.toFixed(3)}</span> : null}
                     {art.learned_score != null
                       ? <span className="text-brand-300/80">{t("scenarioDetail.doubleBlind.learningBadge").replace("{score}", art.learned_score.toFixed(2))}</span>
@@ -8087,6 +8103,11 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   incoming?: { kind: "similarity" | "rerank"; value: number; nonce: number };
 }) {
   const { t } = useI18n();
+  // L'interrupteur du cross-encoder, celui du serveur, lu dans le détail du scénario
+  // (lib/crossEncoder.ts). Éteint, cette section ne parle que du score sémantique et de son
+  // seuil : ni curseur de rerank, ni seuil endormi, ni ligne de couverture, ni étiquette
+  // « éteint ». Le seuil de rerank stocké reste en base, intact, et la porte le lit 0.
+  const ceOn = useCrossEncoderOn();
   const [threshold, setThreshold] = React.useState<number>(DEFAULT_SIMILARITY_THRESHOLD);
   // Le second seuil. 0 = pas de filtrage, donc la porte d'avant, pour tout scénario
   // auquel personne n'a touché.
@@ -8098,10 +8119,6 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   // Les deux seuils tels qu'ils sont enregistrés, pour savoir ce que l'utilisateur a bougé.
   const [savedThresholds, setSavedThresholds] =
     React.useState<{ similarity: number; rerank: number } | null>(null);
-  // Le seuil de rerank STOCKÉ, quand il diffère de celui en vigueur : le cross-encoder est
-  // éteint, donc la porte lit 0, et le réglage dort en base. L'écran le dit au lieu
-  // d'afficher un curseur qui ne coupe rien, ou d'effacer un réglage qui existe encore.
-  const [rerankDormant, setRerankDormant] = React.useState<number | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [saved, setSaved] = React.useState(false);
   const [rerankStatus, setRerankStatus] = React.useState<string | null>(null);
@@ -8109,12 +8126,11 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   // en rouge, au lieu d'un « Lancement du scoring... » qui restait affiché des heures.
   const [rerankError, setRerankError] = React.useState<string | null>(null);
   const [saveError, setSaveError] = React.useState<string | null>(null);
-  // Ce que le bouton va VRAIMENT faire : combien d'articles n'ont pas de score, et
-  // combien n'en auront jamais faute de résumé exploitable.
-  // `disabled` : le cross-encoder est éteint, donc `missing` vaut zéro parce qu'aucun
-  // passage ne viendra, et il n'y a plus de bouton pour en lancer un.
+  // Ce que le bouton va VRAIMENT faire : combien d'articles n'ont pas de score de rerank,
+  // et combien n'en auront jamais faute de résumé exploitable. Lu seulement cross-encoder
+  // allumé : éteint, aucun passage ne viendra, et ni bouton ni ligne n'en parlent.
   const [coverage, setCoverage] = React.useState<
-    { scorable: number; missing: number; unscorable: number; disabled?: boolean } | null>(null);
+    { scorable: number; missing: number; unscorable: number } | null>(null);
   const [showCurve, setShowCurve] = React.useState(false);
   const [curveKey, setCurveKey] = React.useState(0);
   const pollRef = React.useRef<PollHandle<unknown> | null>(null);
@@ -8122,7 +8138,9 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   // Ce que fait le scoring en cours, en une ligne : la phase, puis les lots notés et
   // refusés. Sans elle, l'écran restait sur « Lancement du scoring... » jusqu'à la fin.
   const describeJob = (s: RerankJob): string => {
-    if (s.phase === "cosine") return t("scenarioDetail.seuil.progressCosine");
+    // Cross-encoder éteint, le passage n'est QUE le score sémantique : pas de « 0 sur 0
+    // rerankés » à la fin du cosinus.
+    if (!ceOn || s.phase === "cosine") return t("scenarioDetail.seuil.progressCosine");
     let line = t("scenarioDetail.seuil.progressRerank")
       .replace("{scored}", (s.reranked ?? 0).toLocaleString())
       .replace("{candidates}", (s.rerank_candidates ?? 0).toLocaleString());
@@ -8145,12 +8163,8 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
       running: s => s.status === "running",
       onStatus: s => {
         // La couverture suit le scoring : le bouton « Noter les N manquants » descend
-        // au fil des lots écrits. `disabled` est reporté ici aussi, sans quoi l'étiquette
-        // « cross-encoder éteint » dépendait d'un champ que ces deux lectures ne
-        // remplissaient pas : elle ne s'affichait jamais, et l'écran se contentait de ne
-        // plus proposer de bouton, sans dire pourquoi.
-        setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0,
-                      disabled: s.disabled });
+        // au fil des lots écrits.
+        setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0 });
         if (s.status === "running") setRerankStatus(describeJob(s));
       },
     });
@@ -8163,15 +8177,16 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
         return;
       }
       const s = out.status;
+      // Cross-encoder off: "0 of 0 reranked" means nothing; the cosine count is the pass.
+      const semanticOnly = !ceOn || !!s.rerank_disabled;
       if (s.status === "done") {
-        // Cross-encoder off: "0 of 0 reranked" means nothing; the cosine count is the pass.
         const cosine = t("scenarioDetail.seuil.scoringDoneCosine").replace("{n}", (s.updated ?? 0).toLocaleString());
-        let msg = s.rerank_disabled
+        let msg = semanticOnly
           ? cosine
           : t("scenarioDetail.seuil.scoringDone")
               .replace("{reranked}", (s.reranked ?? 0).toLocaleString())
               .replace("{candidates}", (s.rerank_candidates ?? 0).toLocaleString());
-        if (!s.rerank_disabled && (s.updated ?? 0) > 0) {
+        if (!semanticOnly && (s.updated ?? 0) > 0) {
           msg += " · " + cosine;
         }
         setRerankStatus(msg);
@@ -8185,10 +8200,12 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
         setRerankStatus(null);
         setRerankError(s.status === "stalled"
           ? t("scenarioDetail.seuil.scoringStalled")
-          : t("scenarioDetail.seuil.scoringStopped")
-              .replace("{scored}", (s.reranked ?? 0).toLocaleString())
-              .replace("{candidates}", (s.rerank_candidates ?? 0).toLocaleString())
-              .replace("{reason}", s.rerank_stopped || s.error || "?"));
+          : semanticOnly
+            ? t("scenarioDetail.seuil.scoringStoppedSemantic").replace("{reason}", s.error || "?")
+            : t("scenarioDetail.seuil.scoringStopped")
+                .replace("{scored}", (s.reranked ?? 0).toLocaleString())
+                .replace("{candidates}", (s.rerank_candidates ?? 0).toLocaleString())
+                .replace("{reason}", s.rerank_stopped || s.error || "?"));
       }
       onSaved?.("scores");   // final refresh so the computed scores/badges show
     });
@@ -8203,13 +8220,11 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
         setRerankThreshold(rerank);
         setThresholdChosen(s.threshold_chosen ?? true);
         setSavedThresholds({ similarity, rerank });
-        setRerankDormant(s.rerank_threshold_dormant ? (s.rerank_threshold_stored ?? 0) : null);
       })
       .catch(() => {});
     getRerankStatus(scenarioId)
       .then(s => {
-        setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0,
-                      disabled: s.disabled });
+        setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0 });
         // Un scoring lancé avant d'ouvrir la page (ou avant un rechargement) se suit aussi.
         if (s.status === "running") { setRerankStatus(describeJob(s)); startPolling(); }
       })
@@ -8224,7 +8239,7 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   React.useEffect(() => {
     if (!incoming) return;
     const v = Math.min(1, Math.max(0, incoming.value));
-    if (incoming.kind === "rerank") setRerankThreshold(v);
+    if (incoming.kind === "rerank") { if (ceOn) setRerankThreshold(v); }
     else { setThreshold(v); onThresholdChange?.(v); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incoming?.nonce]);
@@ -8240,8 +8255,10 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
     // seuil EN VIGUEUR, c'est-à-dire 0 : l'envoyer écraserait la valeur réglée (0,6412 sur
     // le scénario B de l'ISS) au premier enregistrement du seuil de similarité. Il n'est
     // donc pas envoyé du tout, et ce que la base porte est gardé pour le jour où quelqu'un
-    // rallume.
-    const rerankLive = !coverage?.disabled;
+    // rallume. L'interrupteur est celui du détail du scénario, connu avant que la section
+    // s'affiche : lu sur `/rerank/status`, il manquait tant que cette lecture n'était pas
+    // revenue, et un enregistrement fait entre-temps envoyait le 0.
+    const rerankLive = ceOn;
     const rerankMoved = rerankLive && savedThresholds !== null
       && rerankThreshold !== savedThresholds.rerank;
     const sendSimilarity = thresholdChosen || similarityMoved || !rerankMoved;
@@ -8332,18 +8349,10 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
       </div>
       {/* Le second seuil n'a de sens que si un score de rerank peut encore être calculé.
           Le cross-encoder éteint, la porte le lit 0 partout : le curseur disparaît plutôt
-          que de promettre une coupe que rien ne fera, et si la base porte encore un
-          réglage, la ligne le dit, avec sa valeur, pour que personne ne le croie perdu. */}
-      {coverage?.disabled ? (
-        rerankDormant ? (
-          <div className="flex items-center gap-2 text-xs text-white/40"
-               title={t("scenarioDetail.seuil.rerankDormantHint")}>
-            <Target size={12} className="text-white/30 shrink-0" />
-            <span>{t("scenarioDetail.seuil.rerankDormant")
-              .replace("{value}", rerankDormant.toFixed(4))}</span>
-          </div>
-        ) : null
-      ) : (
+          que de promettre une coupe que rien ne fera. Un seuil réglé avant l'extinction
+          reste en base, intact, et revient en vigueur si l'on rallume : la section n'en
+          dit rien, elle ne parle que du score sémantique. */}
+      {ceOn && (
       <div className="flex items-center gap-2 text-xs text-white/60"
            title={t("scenarioDetail.seuil.rerankHelp")}>
         <Target size={12} className="text-gold-400 shrink-0" />
@@ -8377,7 +8386,8 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
             rechargeait la liste pour rien. Exception : un seuil de départ que personne n'a
             choisi s'applique tel quel, et ce clic-là est une décision (`thresholdChosen`). */}
         <button onClick={handleSave} disabled={saving || !canApply}
-          title={canApply ? undefined : t("scenarioDetail.seuil.inForceHint")}
+          title={canApply ? undefined
+            : t(ceOn ? "scenarioDetail.seuil.inForceHint" : "scenarioDetail.seuil.inForceHintSemantic")}
           className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
             canApply
               ? "bg-brand-500/15 hover:bg-brand-500/25 border-brand-500/20 text-brand-300"
@@ -8388,22 +8398,16 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
                  : canApply ? t("scenarioDetail.seuil.save") : t("scenarioDetail.seuil.inForce")}
         </button>
         <button onClick={() => handleRerank(false)}
-          title={t("scenarioDetail.seuil.rescoreAllHint")}
+          title={t(ceOn ? "scenarioDetail.seuil.rescoreAllHint" : "scenarioDetail.seuil.rescoreAllHintSemantic")}
           className="flex items-center gap-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/50 hover:text-white/70 px-2.5 py-1 text-[11px] font-medium transition">
           <RefreshCw size={10} />
           {t("scenarioDetail.seuil.recalculateScores")}
         </button>
-        {/* Le cross-encoder est éteint : plus de bouton pour le lancer, et la ligne dit
-            pourquoi. Il était payant et, mesuré sur les décisions d'une équipe de
-            relecteurs, il classait moins bien que le score sémantique, qui est gratuit.
-            Le bouton « recalculer » à côté reste : il refait le score sémantique. */}
-        {coverage?.disabled && (
-          <span className="text-[10px] text-white/35"
-                title={t("scenarioDetail.seuil.crossEncoderOffHint")}>
-            {t("scenarioDetail.seuil.crossEncoderOff")}
-          </span>
-        )}
-        {coverage && !coverage.disabled && coverage.missing > 0 && (
+        {/* Le cross-encoder est éteint : plus de bouton pour le lancer, et rien qui en
+            parle. Il était payant et, mesuré sur les décisions d'une équipe de relecteurs,
+            il classait moins bien que le score sémantique, qui est gratuit. Le bouton
+            « recalculer » à côté reste : il refait le score sémantique. */}
+        {ceOn && coverage && coverage.missing > 0 && (
           <button onClick={() => handleRerank(true)}
             title={t("scenarioDetail.seuil.scoreMissingHint")}
             className="flex items-center gap-1 rounded-lg bg-gold-400/15 hover:bg-gold-400/25 border border-gold-400/30 text-gold-300 px-2.5 py-1 text-[11px] font-medium transition">
@@ -8436,8 +8440,10 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
         {t("scenarioDetail.seuil.footerMain")}
         <span className="ml-1 text-white/20">{t("scenarioDetail.seuil.footerLegend")}</span>
       </p>
-      <p className="text-[10px] text-white/30 w-full -mt-2">{t("scenarioDetail.seuil.rerankFooter")}</p>
-      {coverage && (
+      {ceOn && (
+        <p className="text-[10px] text-white/30 w-full -mt-2">{t("scenarioDetail.seuil.rerankFooter")}</p>
+      )}
+      {ceOn && coverage && (
         <p className="text-[10px] w-full -mt-2">
           <span className={coverage.missing > 0 ? "text-gold-400/80" : "text-white/30"}>
             {t("scenarioDetail.seuil.coverageLine")
@@ -8456,7 +8462,7 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           key={curveKey}
           scenarioId={scenarioId}
           onPick={v => { setThreshold(v); onThresholdChange?.(v); }}
-          onPickRerank={v => setRerankThreshold(v)}
+          onPickRerank={ceOn ? (v => setRerankThreshold(v)) : undefined}
         />
       )}
     </div>
@@ -8683,6 +8689,9 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
 
 function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId: string; onPick: (v: number) => void; onPickRerank?: (v: number) => void }) {
   const { t } = useI18n();
+  // La courbe du rerank n'est proposée que cross-encoder allumé : éteint, ni le choix du
+  // score ni sa note sur les articles non notés.
+  const ceOn = useCrossEncoderOn();
   const [data, setData] = React.useState<ThresholdCurve | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -8716,6 +8725,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
           className="w-20 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/80 font-mono"
         />
         <span className="text-white/40">{t("scenarioDetail.seuil.curve.targetUnit")}</span>
+        {ceOn && (
         <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 p-0.5">
           {(["similarity", "rerank"] as CurveScore[]).map(k => (
             <button key={k}
@@ -8727,6 +8737,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
             </button>
           ))}
         </div>
+        )}
         <button
           onClick={() => load(askedFor > 0 ? askedFor : undefined)}
           className="rounded-lg bg-brand-500/15 hover:bg-brand-500/25 border border-brand-500/20 text-brand-300 px-2.5 py-1 font-medium transition">
@@ -8864,8 +8875,8 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
   );
 }
 
-/** ReviewTab : Corpus + PRISMA + Double-Aveugle (sous-tabs) */
-function ReviewTab({ scenarioId, detail, counts, onRefreshCounts }: { scenarioId: string; detail: ScenarioDetail; counts?: CorpusCounts; onRefreshCounts?: () => void }) {
+/** ReviewTab : Corpus + PRISMA + Double-Aveugle (sous-tabs). Exporté pour ses tests. */
+export function ReviewTab({ scenarioId, detail, counts, onRefreshCounts }: { scenarioId: string; detail: ScenarioDetail; counts?: CorpusCounts; onRefreshCounts?: () => void }) {
   const { t } = useI18n();
   const [sub, setSub] = React.useState<"corpus" | "prisma" | "screening">("corpus");
   const [corpusRefreshKey, setCorpusRefreshKey] = React.useState(0);
@@ -10786,6 +10797,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
   }
 
   return (
+    // L'interrupteur du cross-encoder, lu une fois dans le détail du scénario, pour toute la
+    // page : éteint, aucune section ne montre rien du rerank (lib/crossEncoder.ts).
+    <CrossEncoderContext.Provider value={crossEncoderOnIn(detail)}>
     <div className="space-y-6">
       {/* En-tête */}
       <div className="flex items-start gap-4">
@@ -10977,5 +10991,6 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
         </div>
       </ErrorBoundary>
     </div>
+    </CrossEncoderContext.Provider>
   );
 }

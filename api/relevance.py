@@ -19,6 +19,7 @@ from .core import (
     _OPENAI_ROLE_PAUSE,
     _env_int,
     _job_is_active,
+    _msg,
     _openai_pause_reason,
     _pause_after_llm_error,
     app,
@@ -568,6 +569,13 @@ def _embedding_pause_left_s() -> int:
     return max(0, int(until - _t.time()) + 1)
 
 
+def _pass_error_text(exc: BaseException) -> str:
+    """Une erreur rencontrée par un passage de scoring, telle que son compte rendu la garde
+    (`last_error`) : son type et son texte, sans clé (une erreur de fournisseur peut citer
+    une URL, donc une clé), et bornée."""
+    return redact_keys(f"{type(exc).__name__}: {exc}")[:300]
+
+
 def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | None = None,
                                 missing_only: bool = False,
                                 progress: Callable[[dict], None] | None = None) -> int:
@@ -614,8 +622,12 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     dater), `cleared`, `fallback_failed` (articles des lots en
     échec), `partial` et `partial_reason` (`cooldown`, `failures`, `fast_path` ou
     `query_embedding`),
-    `retry_after_s`, `unscored` (articles qui attendent un score pour entrer) et
-    `retryable` (ceux qu'un nouveau passage peut scorer)."""
+    `retry_after_s`, `unscored` (articles qui attendent un score pour entrer),
+    `retryable` (ceux qu'un nouveau passage peut scorer), `error` (ce qui a arrêté le
+    passage d'emblée : le plongement de la question) et `last_error` (la dernière erreur
+    d'un chemin ou d'un lot, que le passage a journalisée et contournée : un lot sauté sur
+    un délai dépassé ne posait aucune pause et n'était écrit nulle part, si bien qu'un
+    passage qui finissait sans aucun score se disait arrêté par une panne inconnue)."""
     rep = report if report is not None else {}
     rep.update({"fast": 0, "fallback": 0, "newly_scored": 0, "changed": 0,
                 "crossed_threshold": 0, "crossed_gate": 0, "reordered": 0, "cleared": 0,
@@ -623,7 +635,8 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
                 "fallback_batches_failed": 0, "fallback_batches": 0, "embedded_back": 0,
                 "query_vector_reused": False,
                 "partial": False, "partial_reason": None,
-                "retry_after_s": None, "unscored": None, "retryable": None, "error": None})
+                "retry_after_s": None, "unscored": None, "retryable": None, "error": None,
+                "last_error": None})
 
     def _tick() -> None:
         if progress is None:
@@ -728,6 +741,7 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         # partiel au lieu de rendre 0 pour tout le corpus.
         logger.warning(f"Rerank {scenario_id}: cosinus pgvector en échec ({_e}), repli seul.")
         rep["partial"], rep["partial_reason"] = True, "fast_path"
+        rep["last_error"] = _pass_error_text(_e)
     _tick()
 
     # 2) Un ancien score qu'aucune règle actuelle ne peut plus produire : ni chunk
@@ -811,6 +825,7 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         except Exception as _e:
             logger.warning(f"Rerank fallback {scenario_id}: lecture du lot en échec ({_e}).")
             rep["partial"], rep["partial_reason"] = True, "failures"
+            rep["last_error"] = _pass_error_text(_e)
             break
         if not batch:
             break
@@ -884,6 +899,11 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
             # leur chance. Il arrêtait tout le repli, si bien qu'une erreur passagère
             # laissait le reste du corpus sans score, à 0 pour la porte.
             logger.warning(f"Rerank fallback {scenario_id} (lot après l'id {after}): {_e}")
+            # Gardée au compte rendu, et non plus au seul journal : un délai dépassé ou une
+            # panne du fournisseur (5xx, 429 de débit) ne pose aucune pause, et le passage
+            # qui finissait sans aucun score se disait arrêté par une panne inconnue alors
+            # qu'il tenait l'erreur (cf. empty_scoring_reason).
+            rep["last_error"] = _pass_error_text(_e)
             rep["fallback_failed"] += len(batch)
             rep["fallback_batches_failed"] += 1
             rep["fallback_batches"] += 1
@@ -960,6 +980,148 @@ def _close_scoring_report(scenario_id: str, rep: dict) -> None:
         _autoscore_note(scenario_id, rep)
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"Rerank {scenario_id}: réarmement du scoring automatique ({_e}).")
+
+
+#: Les causes d'un passage de scoring sémantique qui n'a écrit AUCUN score, dans l'ordre où
+#: elles sont cherchées. Chacune est un `reason_code` que l'interface traduit
+#: (frontend/src/lib/unranked.ts) ; `no_scores` est celle qu'aucun fait connu ne nomme.
+#: Jamais le plafond quotidien : depuis #422 il ne compte ni ne refuse un embedding, et le
+#: scoring ne fait que plonger.
+EMPTY_SCORING_CAUSES = ("nothing_to_embed", "no_openai_key", "brake", "openai_paused", "no_scores")
+
+#: Les pauses que l'interface dit dans sa langue (`pause_kind`), reconnues à la raison que
+#: `core._openai_pause_reason` rend : une phrase ANGLAISE, écrite par qui pose la pause, que
+#: la page française recopiait telle quelle au milieu de sa phrase. Dans l'ordre :
+#:   quota         le disjoncteur du quota (core._pause_openai_account, sans raison propre :
+#:                 OpenAI a dit le crédit du compte épuisé ; commun, ou du seul rôle embedding
+#:                 quand Claude sert le chat, #434) ;
+#:   disabled      l'interrupteur OPENAI_ENABLED=0 (llm_usage._refusal) ;
+#:   refused       la clé ou le modèle refusé par le fournisseur (core._pause_after_llm_error).
+#: Une pause qu'aucune ne reconnaît est `other`, dite avec sa raison brute en détail
+#: technique. Le frein d'urgence n'en est pas : il a sa propre cause, `brake`. Ni les budgets
+#: quotidiens (les jetons, les dollars) : ils ne refusent jamais un embedding (#422).
+OPENAI_PAUSE_KINDS: tuple[tuple[str, str], ...] = (
+    ("quota", "quota circuit breaker"),
+    ("disabled", "OPENAI_ENABLED=0"),
+    ("refused", "refused by the provider"),
+)
+
+
+def openai_pause_kind(reason: str | None) -> str:
+    """Le genre d'une pause des appels OpenAI, d'après sa raison (`OPENAI_PAUSE_KINDS`)."""
+    text = reason or ""
+    return next((kind for kind, marker in OPENAI_PAUSE_KINDS if marker in text), "other")
+
+
+def empty_scoring_reason(report: dict | None, scorable: int | None,
+                         lang: str | None = None) -> dict[str, Any]:
+    """Pourquoi un passage de scoring sémantique n'a produit aucun score, dit à partir de ce
+    qu'il sait : son compte rendu (`report`, cf. `_run_semantic_rerank_inline` ; `error`,
+    ce qui l'a arrêté ou ce que le pipeline a attrapé, sinon `last_error`, la dernière
+    erreur d'un de ses lots), le nombre d'articles qui ont un résumé, les seuls qu'un score
+    fait entrer dans le sous-ensemble pertinent (`scorable`, None s'il n'a pas pu être
+    compté), la clé, et la pause des appels d'embedding en vigueur.
+
+    La raison disait « clé OpenAI indisponible ? » quoi qu'il fût arrivé. Le 28 octobre
+    2026, c'était le plafond quotidien de dépense (#419) qui refusait les embeddings : la
+    page envoyait vérifier une clé qui fonctionnait. Depuis #422, le plafond ne compte ni ne
+    refuse un embedding : il n'est jamais la cause, et la raison ne le nomme pas.
+
+    Dans l'ordre : aucun résumé, quand le passage n'a rencontré aucune erreur, aucune clé
+    configurée, le frein d'urgence du panneau d'administration (qui refuse tout appel payant,
+    embeddings compris, jusqu'à ce qu'il soit desserré), une autre pause en vigueur (avec son
+    genre, `pause_kind`, que l'interface dit dans sa langue, et sa raison brute, `detail`), et
+    sinon `no_scores`, avec l'erreur du passage quand il en a une. Ce qu'un fournisseur a
+    répondu passe par `redact_keys` : il peut citer une URL, donc une clé.
+
+    « Aucun résumé » ne se dit jamais d'un passage qui a échoué : le pipeline ne déclare pas
+    non classé un corpus sans résumé (`_scorable == 0` y vaut `done`), si bien qu'il ne
+    demandait cette raison que lorsque le passage avait cassé, et elle cachait alors
+    l'erreur (un délai de la base) derrière des résumés manquants. Elle ne dit pas non plus
+    que le scoring n'avait rien à noter : il note aussi un titre seul, assez long
+    (`_scorable_text_sql`) ; c'est le sous-ensemble pertinent qui demande un résumé.
+
+    Rend {"ok": False, "reason_code", "reason", ...} : `reason` en clair dans la langue
+    demandée (le journal, l'API), `reason_code` pour l'interface, qui le traduit."""
+    import llm_usage as _lu
+
+    rep = report or {}
+    error = redact_keys(str(rep.get("error") or rep.get("last_error") or ""))[:300]
+    pause = _openai_pause_reason("embedding")
+    pause_text = redact_keys(pause)[:300] if pause else ""
+    out: dict[str, Any] = {"ok": False}
+
+    if not error and scorable is not None and int(scorable) <= 0:
+        out["reason_code"] = "nothing_to_embed"
+        out["reason"] = _msg(
+            lang,
+            "Aucun article de ce corpus n'a de résumé, et seul un article qui en a un entre "
+            "dans le sous-ensemble pertinent par son score de similarité : chacun se juge "
+            "sur son titre.",
+            "No article of this corpus has an abstract, and only an article with one enters "
+            "the relevant subset on its similarity score: each one is screened on its title.")
+        return out
+    if not (os.getenv("OPENAI_API_KEY") or "").strip():
+        out["reason_code"] = "no_openai_key"
+        out["reason"] = _msg(
+            lang,
+            "Aucune clé OpenAI n'est configurée sur le serveur (OPENAI_API_KEY) : le scoring "
+            "sémantique ne peut rien plonger. Corpus construit mais non classé.",
+            "No OpenAI key is configured on the server (OPENAI_API_KEY): the semantic "
+            "scoring cannot embed anything. Corpus built but not ranked.")
+        return out
+    if _lu.is_admin_pause_reason(pause_text) or _lu.is_admin_pause_reason(error):
+        out["reason_code"] = "brake"
+        out["reason"] = _msg(
+            lang,
+            "Le frein d'urgence du panneau d'administration refuse tout appel payant, "
+            "embeddings compris : le scoring sémantique n'a rien pu plonger, et reprendra quand "
+            "le frein sera desserré. Corpus construit mais non classé.",
+            "The admin panel's emergency brake refuses every paid call, embeddings included: "
+            "the semantic scoring could not embed anything, and resumes once the brake is "
+            "released. Corpus built but not ranked.")
+        return out
+    if pause_text:
+        retry = rep.get("retry_after_s")
+        kind = openai_pause_kind(pause_text)
+        out.update({
+            "reason_code": "openai_paused",
+            "pause_kind": kind,
+            "detail": pause_text,
+            "retry_after_s": int(retry) if retry else _embedding_pause_left_s(),
+        })
+        # La pause dite dans la langue demandée ; la raison brute, anglaise, ne reste qu'en
+        # détail technique, là où elle est la seule à dire quoi (une clé, un modèle refusés).
+        fr_why, en_why = {
+            "quota": ("OpenAI a signalé le quota du compte épuisé (disjoncteur du quota ouvert)",
+                      "OpenAI reported the account's quota as spent (the quota circuit breaker "
+                      "is open)"),
+            "disabled": ("les appels OpenAI sont coupés sur ce serveur (OPENAI_ENABLED=0)",
+                         "OpenAI calls are switched off on this server (OPENAI_ENABLED=0)"),
+            "refused": ("OpenAI a refusé la clé ou le modèle d'embedding configuré "
+                        f"(détail technique : {pause_text})",
+                        "OpenAI refused the configured key or embedding model "
+                        f"(technical detail: {pause_text})"),
+        }.get(kind, (f"pause sans cause reconnue (détail technique : {pause_text})",
+                     f"a pause of no known cause (technical detail: {pause_text})"))
+        out["reason"] = _msg(
+            lang,
+            f"Les appels d'embedding OpenAI sont en pause : {fr_why}. Le scoring sémantique "
+            "n'a rien pu plonger. Corpus construit mais non classé.",
+            f"OpenAI embedding calls are paused: {en_why}. The semantic scoring could not "
+            "embed anything. Corpus built but not ranked.")
+        return out
+    out["reason_code"] = "no_scores"
+    out["detail"] = error or None
+    _why_fr = f" ({error})" if error else ""
+    out["reason"] = _msg(
+        lang,
+        f"Le scoring sémantique n'a produit aucun score{_why_fr} : corpus construit mais "
+        "non classé. L'ordre des articles et le seuil de similarité ne s'appliquent pas tant "
+        "qu'il n'a pas tourné.",
+        f"The semantic scoring produced no score{_why_fr}: corpus built but not ranked. The "
+        "order of the articles and the similarity threshold do not apply until it has run.")
+    return out
 
 
 #: Le rerank est limité en débit côté fournisseur, et le dépassement est la panne

@@ -132,7 +132,17 @@ In platform.openai.com:
   scoring pass refused for another reason every next batch would meet (the brake, a refused
   key, a quota) stops at the first refused batch, charges no attempt to any article, and
   re-arms after the pause. A pipeline whose chat steps the ceiling refused still waits for
-  the budget exactly as before; its embed and scoring steps complete.
+  the budget exactly as before; its embed and scoring steps complete. A search whose
+  scoring produced no score at all ends `unranked` and says why
+  (`api/relevance.empty_scoring_reason`): `brake`, the emergency brake, until it is released;
+  `openai_paused`, with the pause's kind (`pause_kind`: `quota`, `disabled`, `refused`,
+  `other`) and its raw reason; `no_openai_key`; `nothing_to_embed` (no article has an
+  abstract, never said of a pass that failed); or `no_scores`, with the pass's error, or the
+  last error of its batches (`last_error`: a timeout or a 5xx sets no pause, and is still
+  named). Never the daily ceiling, which does not count the embeddings. It used to say
+  "OpenAI key unavailable?" whatever had happened. The search page says each kind of pause in
+  its own language and keeps the raw English reason only as a technical detail, where it
+  alone says which key, model or pause.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
   Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`, the chat spend
   the ceiling compares, also `chat_cost_today_usd`; `embedding_cost_today_usd`, never capped;
@@ -929,6 +939,17 @@ caller can spend whatever it does; the scan stops before even reading the corpus
 `skipped_disabled`; the completeness panel stops asking for a pass that will not come; and
 the button that launched a catch-up scan is gone from the threshold bar.
 
+The interface says nothing of it while it is off (owner's request, 29 October 2026). The
+pages read the switch from the payloads they already load, `cross_encoder_enabled` in a
+scenario's detail and in `/search/limits` (`frontend/src/lib/crossEncoder.ts`), and then
+show no rerank line, no "Cohere (rerank)" light, no rerank slider, coverage line or footer,
+no rerank score on an article, no rerank curve, no cross-encoder row in the readiness
+strip's detail, no "refining the ranking" step or notice on the search page, and no "off"
+badge either. The texts that spoke of two scores (the scoring
+question's hint, the rescore button's tooltip, the scoring progress and end messages) have
+a variant that speaks of the semantic score alone. Switched back on, the interface is as it
+was.
+
 The 960,321 scores already stored stay, and nothing recomputes them. But nothing of them
 DECIDES any more either, which was the first attempt's mistake: leaving the gate and the
 order in place kept nothing, it only froze two decisions onto a signal that will never be
@@ -944,8 +965,8 @@ computed again.
   subset of 100. Those subsets widen back on deploy, which only ADDS articles, and the
   background enrichment worker then extracts the PICO of the newcomers, 50 per 30-second
   cycle. The stored value is kept and still served as `rerank_threshold_stored`, with
-  `rerank_threshold_dormant` saying it sleeps; the threshold bar names it instead of
-  showing a slider that cuts nothing, and a save no longer overwrites it.
+  `rerank_threshold_dormant` saying it sleeps; the threshold bar shows neither a slider
+  that cuts nothing nor the sleeping value, and a save no longer overwrites it.
   To restore one deliberately: `PATCH /scenarios/{id}/settings` with `rerank_threshold`,
   which takes effect only if the cross-encoder is switched on again.
 - **The order.** `relevance_order_sql` drops the rerank clauses while it is off. This is

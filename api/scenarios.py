@@ -27,6 +27,7 @@ from .scenario_store import (
     capabilities_for,
     corpus_search_ids_sql,
     corpus_search_terms,
+    cross_encoder_enabled,
     delete_scenario_children,
     has_abstract_sql,
     mark_scenario_deleted,
@@ -1354,6 +1355,11 @@ def get_user_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -
         "filters": row.get("filters") or {},
         "pinned": bool(row.get("pinned", False)),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
+        # L'interrupteur du cross-encoder, lu À LA LECTURE (cf. scenario_store) : la page
+        # du scénario en tire tout ce qu'elle montre du rerank. Éteint, elle n'en montre
+        # rien, ni ligne, ni colonne, ni curseur. Elle le devinait d'un champ de
+        # `/rerank/status`, une seconde lecture qui arrivait après le reste de la page.
+        "cross_encoder_enabled": cross_encoder_enabled(),
     }
 
 

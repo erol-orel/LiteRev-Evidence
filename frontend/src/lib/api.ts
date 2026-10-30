@@ -995,6 +995,9 @@ export interface ScenarioDetail {
   };
   /** Le jeu de compteurs commun, d'un seul instantané (cf. CorpusCounts). */
   counts?: CorpusCounts;
+  /** The server's cross-encoder switch, read when the detail is served. The scenario page
+   *  shows nothing of a rerank while it is off (lib/crossEncoder.ts). */
+  cross_encoder_enabled?: boolean;
 }
 
 export interface CorpusArticle {
@@ -3386,6 +3389,9 @@ export interface SearchLimits {
   ranked_per_source: number;
   /** How long the databases are given to return everything, in seconds. */
   budget_s: number;
+  /** The server's cross-encoder switch: while it is off the search page shows no rerank
+   *  step, notice or score (lib/crossEncoder.ts). */
+  cross_encoder_enabled?: boolean;
 }
 
 /** null when the server cannot say (older API, network): the screen keeps its defaults. */
@@ -3429,6 +3435,28 @@ export async function populateUserScenario(
   return r.json();
 }
 
+/** Why a search's semantic scoring produced no score (api/relevance.empty_scoring_reason).
+ *  `reason_code`: `nothing_to_embed` (no article has an abstract), `no_openai_key`, `brake` (the
+ *  admin panel's emergency brake, which refuses the embeddings too), `cost_ceiling` (only on a
+ *  reason recorded before #422, when the daily ceiling still refused the embeddings, with its
+ *  figures and `resumes_at`), `openai_paused` (another pause: `pause_kind` names it,
+ *  `detail` is its raw English reason), or `no_scores` (no known fact names it, `detail`
+ *  carries the pass's error when there is one). */
+export interface UnrankedScoring {
+  ok: boolean;
+  reason_code: 'nothing_to_embed' | 'no_openai_key' | 'brake' | 'cost_ceiling' | 'openai_paused' | 'no_scores' | string;
+  reason: string;
+  /** With `openai_paused` (api/relevance.OPENAI_PAUSE_KINDS): `quota` (the quota breaker),
+   *  `disabled` (OPENAI_ENABLED=0), `token_budget` (LLM_DAILY_TOKEN_BUDGET), `refused` (a key or
+   *  model refused by the provider), `other`. */
+  pause_kind?: 'quota' | 'disabled' | 'token_budget' | 'refused' | 'other' | string | null;
+  detail?: string | null;
+  resumes_at?: string | null;
+  spent?: number | null;
+  ceiling?: number | null;
+  retry_after_s?: number | null;
+}
+
 export async function fetchUserScenarioPopulateStatus(
   scenarioId: string,
 ): Promise<{
@@ -3442,8 +3470,9 @@ export async function fetchUserScenarioPopulateStatus(
   phase?: 'local' | 'federation' | 'scoring' | 'done';
   // Statut du cross-encoder Cohere qui réordonne en arrière-plan après l'affichage.
   rerank_status?: 'idle' | 'running' | 'done' | 'skipped';
-  /** Present only when `status === 'unranked'`: why no score was produced. */
-  scoring?: { ok: boolean; reason_code: string; reason: string };
+  /** Present only when `status === 'unranked'`: why no score was produced. The interface
+   *  says it from `reason_code` (lib/unranked.ts); `reason` is the server's own sentence. */
+  scoring?: UnrankedScoring;
   sources?: Record<string, number>;
   /** Sources replayed from the cache of the last identical search (no network call). */
   cached_sources?: string[];

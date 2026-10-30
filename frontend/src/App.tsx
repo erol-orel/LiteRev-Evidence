@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
 import { RecommendedActions } from "./components/RecommendedActions";
 import { fetchActivity } from "./lib/api";
-import type { ActivityItem } from "./lib/api";
+import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
 import { Activity, BarChart2, BookOpen, Cloud, Download, ExternalLink, FolderOpen, MapPin, AlertTriangle, Users, Pill, Radio, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap, Lock, KeyRound, Wrench, Trash2, PlayCircle, X } from "lucide-react";
 
@@ -84,6 +84,9 @@ import { pollDelay, pollJob, POLL_MAX_ERRORS } from "./lib/poll";
 import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
 import { QueryProposal } from "./components/QueryProposal";
 import { SourcePlanPanel } from "./components/SourcePlanPanel";
+import { SearchRerankChip, SearchRerankNotice } from "./components/SearchRerank";
+import { crossEncoderOnIn, scoringSteps, searchScoreTooltip, waitsForRefinedRanking } from "./lib/crossEncoder";
+import { unrankedWarning } from "./lib/unranked";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { AdminMonitor } from "./components/AdminMonitor";
 import {
@@ -2031,6 +2034,15 @@ export default function App() {
     fetchSearchLimits().then((l) => { if (alive && l) setSearchLimits(l); });
     return () => { alive = false; };
   }, []);
+  // L'interrupteur du cross-encoder, lu dans la même réponse (lib/crossEncoder.ts). Éteint,
+  // la page ne dit rien d'un rerank : ni l'étape d'affinage, ni l'avis d'un classement
+  // encore affiné, ni le score de rerank d'un article, même stocké avant l'extinction.
+  const crossEncoderOn = crossEncoderOnIn(searchLimits);
+  // Le même, lu à la fin d'une recherche : la fonction de recherche est une fermeture créée
+  // au clic, peut-être avant que /search/limits ait répondu ; la référence porte la valeur
+  // du dernier rendu, celle du serveur.
+  const crossEncoderOnRef = useRef(crossEncoderOn);
+  crossEncoderOnRef.current = crossEncoderOn;
   const [query, setQuery] = useState("");
   // Type de la requête principale : "auto" (détecté) par défaut, comme les sous-requêtes ;
   // cliquable pour forcer. Remplace l'ancien toggle mode (défaut "boolean") qui traitait
@@ -2145,7 +2157,6 @@ export default function App() {
   const [searchAbstractDocs, setSearchAbstractDocs] = useState<number | null>(null);
   const [searchLiveNewCount, setSearchLiveNewCount] = useState<number | null>(null);
   const [searchScoreType, setSearchScoreType] = useState<string | null>(null);
-  const [searchScoreLabel, setSearchScoreLabel] = useState<string | null>(null);
   // Requête booléenne (mode booléen) : affichée à l'utilisateur et utilisée comme
   // base du corpus (même requête → compteur == taille du corpus).
   const [booleanStrategy, setBooleanStrategy] = useState<SearchStrategy | null>(null);
@@ -2224,11 +2235,11 @@ export default function App() {
   // Sources rejouées depuis le cache de la dernière recherche identique : explique
   // pourquoi une relance prend quelques secondes au lieu de la fédération complète.
   const [searchCachedSources, setSearchCachedSources] = useState<string[] | null>(null);
-  // Corpus construit mais NON CLASSÉ (le scoring sémantique n'a produit aucun score,
-  // clé OpenAI indisponible p. ex.). Ce n'est pas un échec de la recherche : les
-  // articles sont là et s'affichent, mais leur ORDRE et le seuil de similarité ne
-  // veulent rien dire, et l'interface doit le dire au lieu de les présenter comme
-  // classés par pertinence.
+  // Corpus construit mais NON CLASSÉ (le scoring sémantique n'a produit aucun score : le
+  // plafond quotidien de dépense, une pause, une clé absente...). Ce n'est pas un échec de
+  // la recherche : les articles sont là et s'affichent, mais leur ORDRE et le seuil de
+  // similarité ne veulent rien dire, et l'interface doit le dire, avec la cause que le
+  // serveur nomme (lib/unranked.ts), au lieu de les présenter comme classés par pertinence.
   const [searchUnranked, setSearchUnranked] = useState<string | null>(null);
   const [searchFinalizing, setSearchFinalizing] = useState(false);
   const [folders, setFolders] = useState<ScenarioFolder[]>([]);
@@ -2397,12 +2408,14 @@ export default function App() {
       // "relevance" (défaut) = MÊME ordre de pertinence que le backend : rerank
       // Cohere quand présent (sous-ensemble pertinent), sinon cosinus. On TIERE
       // (rerankés d'abord) pour ne pas mélanger deux échelles de score distinctes.
-      const aHas = a.rerankScore != null, bHas = b.rerankScore != null;
+      // Le cross-encoder éteint, le serveur n'ordonne plus sur le rerank
+      // (scenario_store.relevance_order_sql) : la liste non plus.
+      const aHas = crossEncoderOn && a.rerankScore != null, bHas = crossEncoderOn && b.rerankScore != null;
       if (aHas !== bHas) return aHas ? -1 : 1;
       if (aHas && bHas && a.rerankScore !== b.rerankScore) return (b.rerankScore as number) - (a.rerankScore as number);
       return (b.semanticScore ?? 0) - (a.semanticScore ?? 0);
     });
-  }, [results, sortBy]);
+  }, [results, sortBy, crossEncoderOn]);
 
   const uniqueDocCount = dedupedResults.length;
 
@@ -2589,10 +2602,9 @@ export default function App() {
         setSearchFulltextDocs(corpus.docs_with_fulltext ?? null);
         setSearchAbstractDocs(corpus.docs_abstract_only ?? null);
         // Le score sémantique (cosinus) est calculé pour tous les documents → on
-        // l'affiche. L'ordre "Pertinence" l'affine via le rerank Cohere sur le
-        // sous-ensemble pertinent.
+        // l'affiche. Son infobulle ne parle du rerank que s'il est allumé
+        // (searchScoreTooltip).
         setSearchScoreType('semantic');
-        setSearchScoreLabel('Score sémantique (cosinus) · l\'ordre « Pertinence » est affiné par le rerank Cohere sur le sous-ensemble pertinent');
         lastTotal = corpus.total;
         const first = corpusResults[0] ?? null;
         if (first && !firstDetailLoaded) {
@@ -2630,10 +2642,12 @@ export default function App() {
         if (activeSearchRef.current !== mySearch) return;   // une recherche plus récente a démarré → on abandonne
         let status = 'pending';
         let phase: 'local' | 'federation' | 'scoring' | 'done' | null = null;
+        let scoring: UnrankedScoring | null = null;
         try {
           const st = await fetchUserScenarioPopulateStatus(sid);
           status = st.status;
           phase = st.phase ?? null;
+          scoring = st.scoring ?? null;
           if (st.sources) setSearchSourceProgress(st.sources);
           if (st.cached_sources?.length) setSearchCachedSources(st.cached_sources);
           readErrors = 0;
@@ -2658,7 +2672,9 @@ export default function App() {
         // Corpus construit mais non classé : on SORT de la boucle comme pour 'done'
         // et on affiche les articles, avec l'avertissement. Les jeter derrière un
         // message d'échec serait faux : ils sont en base et lisibles.
-        if (status === 'unranked') { reachedDone = true; setSearchUnranked(t("search.corpusUnranked")); break; }
+        // La cause est celle que le serveur nomme (plafond du jour, pause, clé absente, rien
+        // à noter), jamais une supposition.
+        if (status === 'unranked') { reachedDone = true; setSearchUnranked(unrankedWarning(scoring, t, lang)); break; }
         if (status === 'error') throw new Error(t("search.corpusBuildFailed"));
         // `not_started` : le serveur ne connaît pas (ou plus) ce travail. Après un
         // redémarrage, il est relancé et repasse « en cours » ; s'il ne l'est pas en deux
@@ -2680,8 +2696,11 @@ export default function App() {
       // Le rerank est attendu 80 s au plus avant l'affichage. S'il tourne encore, la liste
       // s'affiche quand même, le DIT, et le suivi continue : l'ordre affiné est proposé
       // quand il est prêt (followRerank), au lieu d'un abandon silencieux.
+      // Le cross-encoder éteint, rien à attendre : le serveur répondrait `skipped` d'emblée,
+      // et la requête de plus laissait l'étape du scoring décochée le temps de son aller-retour.
+      const refines = waitsForRefinedRanking(crossEncoderOnRef.current);
       let rerankStill = false;
-      if (reachedDone) {
+      if (reachedDone && refines) {
         setSearchFinalizing(true);
         for (let j = 0; j < 40; j++) {
           let rerank: string = 'done';
@@ -2711,7 +2730,7 @@ export default function App() {
           await renderCorpus(); // une erreur ici remonte au catch externe (message lisible)
         }
       }
-      if (rerankStill && activeSearchRef.current === mySearch) followRerank(sid, mySearch);
+      if (refines && rerankStill && activeSearchRef.current === mySearch) followRerank(sid, mySearch);
       const corpus = { total: lastTotal };
       // Mettre à jour les listes locales (scénario désormais construit).
       // Identité d'une recherche = expression COMPLÈTE (facettes + ET/OU) + mode :
@@ -3658,7 +3677,7 @@ export default function App() {
                       </p>
                     ) : null}
                     <p className="mt-1.5 text-[11px] text-white/40 leading-5">
-                      {t("search.scoringQuestionHint")}
+                      {t(crossEncoderOn ? "search.scoringQuestionHint" : "search.scoringQuestionHintSemantic")}
                     </p>
                   </div>
                 )}
@@ -3720,8 +3739,11 @@ export default function App() {
                       ? (fetchedSoFar > 0 ? `${fetchedSoFar} ${t("search.referencesFetched")}` : liveSources[searchElapsed % liveSources.length])
                       : undefined,
                   }] : []),
-                  { label: t("search.stepScoring"), done: rank > 3 && !searchFinalizing, active: rank === 3 },
-                  { label: t("search.stepRerank"), done: false, active: searchFinalizing },
+                  // Le scoring, puis l'affinage par le cross-encoder : une étape tant qu'il est
+                  // allumé, aucune sinon, et le scoring garde alors sa coche (scoringSteps).
+                  ...scoringSteps(crossEncoderOn, rank, searchFinalizing, {
+                    scoring: t("search.stepScoring"), refine: () => t("search.stepRerank"),
+                  }),
                 ];
                 return (
                   <div className="rounded-3xl border border-brand-400/20 bg-white/5 p-6">
@@ -3812,24 +3834,15 @@ export default function App() {
                         </p>
                       )}
                       {/* Le rerank tournait encore à l'affichage : l'ordre est provisoire,
-                          et le classement affiné est proposé quand il est prêt. */}
-                      {searchRerank && (
-                        <p className="flex flex-wrap items-center gap-2 text-xs text-white/50">
-                          {searchRerank === "running" && <RefreshCw size={11} className="animate-spin" />}
-                          <span>{t(searchRerank === "running" ? "search.rerankRunning"
-                            : searchRerank === "ready" ? "search.rerankReady" : "jobs.lostContact")}</span>
-                          {searchRerank !== "running" && currentSearchSid && (
-                            <button type="button" className="text-brand-300 underline hover:text-brand-200"
-                              onClick={() => {
-                                reloadSearchTop(currentSearchSid)
-                                  .then(() => { setSearchRerank(null); setPage(1); })
-                                  .catch(() => { /* le bouton reste, on peut réessayer */ });
-                              }}>
-                              {t("search.reloadList")}
-                            </button>
-                          )}
-                        </p>
-                      )}
+                          et le classement affiné est proposé quand il est prêt. Rien
+                          tant que le cross-encoder est éteint. */}
+                      <SearchRerankNotice
+                        on={crossEncoderOn} state={searchRerank}
+                        onReload={currentSearchSid ? () => {
+                          reloadSearchTop(currentSearchSid)
+                            .then(() => { setSearchRerank(null); setPage(1); })
+                            .catch(() => { /* le bouton reste, on peut réessayer */ });
+                        } : undefined} />
                       {liveRefreshing && (
                         <p className="flex items-center gap-2 text-xs text-emerald-300/80">
                           <span className="h-3 w-3 animate-spin rounded-full border-2 border-emerald-300/30 border-t-emerald-300" />
@@ -4002,7 +4015,7 @@ export default function App() {
                                 searchScoreType === 'hybrid' ? 'bg-violet-500/20 text-violet-300' :
                                 searchScoreType === 'semantic' ? 'bg-blue-500/20 text-blue-300' :
                                 'bg-white/5'
-                              }`} title={searchScoreLabel ?? undefined}>
+                              }`} title={searchScoreTooltip(crossEncoderOn, t)}>
                                 {searchScoreType === 'hybrid' ? '⊕' :
                                  searchScoreType === 'semantic' ? '◎' :
                                  '≡'} {(result.score ?? 0).toFixed(3)}
@@ -4010,13 +4023,9 @@ export default function App() {
                             )}
                             {/* Score de reranking (cross-encoder Cohere) quand présent - c'est
                                 LUI qui ordonne le sous-ensemble pertinent en tête de liste
-                                (échelle distincte du cosinus, d'où l'affichage des deux). */}
-                            {result.rerankScore != null && (
-                              <span className="rounded-full bg-violet-500/15 px-2 py-1 text-violet-300 border border-violet-500/25"
-                                title={t("search.rerankTooltip")}>
-                                ⊕ Rerank {(result.rerankScore).toFixed(2)}
-                              </span>
-                            )}
+                                (échelle distincte du cosinus, d'où l'affichage des deux).
+                                Rien tant que le cross-encoder est éteint. */}
+                            <SearchRerankChip on={crossEncoderOn} score={result.rerankScore} />
                             {/* Décomposition (hybride uniquement : sinon redondant avec le score global) */}
                             {searchScoreType === 'hybrid' && result.semanticScore != null && (
                               <span className="rounded-full bg-blue-500/10 px-2 py-1 text-blue-300 border border-blue-500/20" title={t("search.semanticTooltip")}>
