@@ -176,6 +176,36 @@ def test_a_concurrent_insert_is_never_lost_behind_a_delete(docs):
         t2.close()
 
 
+def test_a_reconcile_never_unsets_the_flag_behind_a_concurrent_insert(docs):
+    """The reconcile's unset pass was one `UPDATE ... WHERE flag AND NOT EXISTS (chunk)`.
+    Waiting for the lock a concurrent insert holds on the article, it rechecked the row but not
+    its subquery, which kept the statement's older snapshot: it set the flag FALSE behind the
+    chunk the insert had just committed (third review of Cost PR C). It locks first, in id
+    order, then counts in a new statement, as the trigger's recount does."""
+    import psycopg
+
+    a = IDS[0]
+    with docs.cursor() as cur:
+        cur.execute("UPDATE literature_document SET has_fulltext_chunk = TRUE WHERE id = %s", (a,))
+    info = docs.info
+    t1 = psycopg.connect(host=info.host, port=info.port, dbname=info.dbname, user=info.user,
+                         password=info.password)
+    try:
+        with t1.cursor() as cur:
+            _chunk(cur, a)                                   # T1 holds its insert, uncommitted
+        got: dict = {}
+        th = threading.Thread(target=lambda: got.update(main.reconcile_fulltext_chunk_flag(full=True)))
+        th.start()
+        time.sleep(0.5)
+        assert th.is_alive(), "the unset pass waits for the insert's lock"
+        t1.commit()
+        th.join(15)
+        assert not th.is_alive() and "set_false" in got
+        assert _flags(docs)[a] is True, "the text T1 stored is held"
+    finally:
+        t1.close()
+
+
 def test_a_reconcile_fixes_what_was_written_without_triggers_then_changes_nothing(docs):
     a, b = IDS[0], IDS[1]
     with docs.cursor() as cur:

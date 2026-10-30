@@ -264,6 +264,9 @@ def _fulltext_types_sql() -> str:
 #: une erreur ne compte qu'ESPACÉE de la précédente de `pipeline.FULLTEXT_ERROR_RETRY_S`
 #: (`pipeline._stamp_fulltext_check`) : redemandée aussitôt, c'est la même panne.
 FULLTEXT_SETTLE_ERRORS = max(1, int(os.getenv("FULLTEXT_SETTLE_ERRORS", "2") or 2))
+#: Le seul contexte dont l'étape du texte intégral cherche les textes (le lot, la relance de
+#: fond des erreurs, le bouton de l'extraction : `ld.project_context = 'literev'`).
+FULLTEXT_PROJECT_CONTEXT = "literev"
 
 
 def fulltext_settled_sql(doc: str = "d") -> str:
@@ -277,7 +280,10 @@ def fulltext_settled_sql(doc: str = "d") -> str:
     comptée espacée de la précédente (`pipeline._stamp_fulltext_check`) ; et pour une
     tentative datée avant que l'issue soit écrite (`fulltext_checked_at` sans
     `fulltext_outcome`, WP-10). Un lien connu dont le texte ne se lit pas est `not_found` :
-    `oa_url_found_at` n'y ajoute rien.
+    `oa_url_found_at` n'y ajoute rien. Et pour un article hors du contexte `literev`
+    (FULLTEXT_PROJECT_CONTEXT) : aucune étape ne cherche son texte (le lot, la relance de fond
+    et le bouton ne prennent que ce contexte, `pipeline.rows_waiting_for_fulltext`), et il
+    attendait, pertinent, une issue qui ne viendrait jamais, sans être jamais lu.
 
     C'est la porte du « lire une fois » : l'extraction n'appelle le modèle pour un article
     qu'une fois cette issue connue, pour ne pas le lire dans son résumé puis de nouveau quand
@@ -285,6 +291,7 @@ def fulltext_settled_sql(doc: str = "d") -> str:
     panneau de complétude lit la même règle pour sa ligne « textes intégraux ». VRAI ou
     FAUX, jamais NULL. Pur."""
     return (f"COALESCE({has_fulltext_chunk_sql(doc)}"
+            f" OR {doc}.project_context IS DISTINCT FROM '{FULLTEXT_PROJECT_CONTEXT}'"
             f" OR {doc}.fulltext_outcome IN ('not_found', 'refused')"
             f" OR ({doc}.fulltext_outcome = 'error'"
             f" AND COALESCE({doc}.fulltext_errors, 0) >= {int(FULLTEXT_SETTLE_ERRORS)})"

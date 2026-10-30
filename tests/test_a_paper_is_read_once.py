@@ -179,6 +179,32 @@ def test_an_article_waits_until_the_outcome_of_its_full_text_is_definitive(seede
         assert cur.fetchone() == ("error", 2)
 
 
+def test_an_article_no_full_text_step_fetches_does_not_wait_for_one(seeded, monkeypatch):
+    """The full-text step, its follow-up and the button fetch the `literev` context alone
+    (`rows_waiting_for_fulltext`). A relevant article of another context, or of none, waited
+    for an outcome no step would ever give it: never read, and the button promised to fetch a
+    text it never asked for (third review of Cost PR C). It is read once, from its abstract."""
+    calls: list = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_llm_client", lambda: _fake_client(calls))
+    other, none_, fetched = IDS[:3]
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET project_context = 'eva' WHERE id = %s", (other,))
+        cur.execute("UPDATE literature_document SET project_context = NULL WHERE id = %s", (none_,))
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
+                    "WHERE id = ANY(%s)", (IDS[3:],))
+    assert [r["id"] for r in P.rows_waiting_for_fulltext(SID)] == [fetched], "the step fetches this one alone"
+    rows = {r["id"]: r for r in X._relevant_rows(SID)}
+    for doc in (other, none_):
+        assert not X._waiting_for_fulltext(rows[doc]) and X._needs_extraction(rows[doc]), doc
+        assert rows[doc]["fulltext_settled"], "settled in SQL too: the claim agrees"
+    assert X._waiting_for_fulltext(rows[fetched]) and not X._needs_extraction(rows[fetched])
+    st = X.extraction_status(SID)
+    assert st["n_waiting_fulltext"] == 1 and st["n_pending"] == len(IDS) - 1
+    assert _run()["done"] == len(IDS) - 1
+    assert sorted(calls) == sorted((i, "abstract") for i in IDS if i != fetched)
+
+
 def test_an_article_read_once_from_a_settled_abstract_is_not_read_again_by_itself(seeded, monkeypatch):
     calls: list = []
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
@@ -398,6 +424,41 @@ def test_an_outage_in_the_pipeline_step_settles_nothing_and_the_worker_comes_bac
     assert P.follow_up_fulltext_errors()["scenarios"] == 0, "throttled"
 
 
+def test_the_follow_up_reads_only_what_its_own_fetch_settled(seeded, monkeypatch):
+    """The follow-up starts a run nobody clicked. It started a FULL run: every article the
+    scenario had pending was paid for (a version move or a larger text limit re-reads the
+    whole corpus), every fifteen minutes, in every scenario with a due error (third review of
+    Cost PR C). It reads the articles its own fetch settled, and nothing else."""
+    asked: list = []
+    monkeypatch.setattr(P, "_fulltext_of", _unanswered(asked))
+    _no_embedding_client(monkeypatch)
+    a = IDS[0]
+    with seeded.cursor() as cur:
+        # The others are pending for another reason: settled, never read (left to a click).
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
+                    "WHERE id = ANY(%s)", (IDS[1:],))
+    X.note_extraction_step(SID)                              # an extraction was asked here once
+    P._stamp_fulltext_check(a, error=True)
+    _after_the_delay(seeded, a)
+    st = X.extraction_status(SID)
+    assert st["n_pending"] == len(IDS) - 1 and st["n_waiting_fulltext_error"] == 1
+    calls: list = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_llm_client", lambda: _fake_client(calls))
+    got = P.follow_up_fulltext_errors(force=True)
+    _wait_for_the_run()
+    assert asked == [a] and got["settled"] == 1 and got["extractions"] == 1
+    assert calls == [(a, "abstract")], "A alone: the others wait for a pipeline or a click"
+    st = X.extraction_status(SID)
+    assert st["n_pending"] == len(IDS) - 1 and st["n_waiting_fulltext"] == 0
+    # Restricted to what it was given, whatever the ids say: no article outside the
+    # relevant set, none that no longer needs the read.
+    rows = X._relevant_rows(SID)
+    assert X._run_rows(rows, [], only_ids=[a]) == [], "A is read now"
+    assert [r["id"] for r in X._run_rows(rows, [], only_ids=[IDS[1], 10 ** 9])] == [IDS[1]]
+    assert len(X._run_rows(rows, [])) == len(IDS) - 1, "no restriction without ids"
+
+
 def test_the_button_fetches_an_error_inside_its_delay_and_reads_it_once_it_is_settled(seeded, monkeypatch):
     """The button said "Fetch the 1 waiting full texts, then extract" and fetched nothing for
     six hours: its fetch applied the error's delay. It fetches exactly what it counts, errors
@@ -515,7 +576,12 @@ def test_the_pipeline_step_starts_no_run_while_every_article_waits(seeded):
 
 # ── The SQL twin, checked right before each paid call ────────────────────────
 
-def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded):
+def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded, monkeypatch):
+    """For every row state, and for the text limit of the server, of the admin panel raised
+    above it, and of the panel lowered under it (`extraction_max_chars`): the SQL twin read the
+    module's EXTRACTION_MAX_CHARS, so a limit raised in the panel listed the cut papers for a
+    re-read that every claim refused (third review of Cost PR C)."""
+    import runtime_settings
     from sqlalchemy import text
     v = X.EXTRACTION_VERSION
     extractions = [None, {"v": v, "source": "abstract"}, {"v": v, "source": "fulltext"},
@@ -539,17 +605,71 @@ def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded):
             if chunk:
                 cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
                             "VALUES (%s, 0, 'Methods.', 'fulltext_section')", (i,))
-    with main.engine.connect() as conn:
-        rows = conn.execute(text(f"""
-            SELECT d.id, d.abstract, d.extraction_json, COALESCE(d.extraction_attempts, 0) AS extraction_attempts,
-                   d.has_fulltext_chunk, {X.fulltext_settled_sql('d')} AS fulltext_settled,
-                   {X.needs_extraction_sql('d')} AS needs
-            FROM literature_document d WHERE d.id >= :lo ORDER BY d.id
-        """), {"lo": MATRIX_FROM}).mappings().all()
-    assert len(rows) == len(states)
-    for r in rows:
-        assert r["needs"] is X._needs_extraction(dict(r)), dict(r)
-    assert sum(r["needs"] for r in rows) > 0 and sum(not r["needs"] for r in rows) > 0
+    real_overrides = runtime_settings.overrides
+    needs_by_limit: dict = {}
+    for panel in (None, 2 * X.EXTRACTION_MAX_CHARS, 50000):
+        monkeypatch.setattr(runtime_settings, "overrides", (lambda: {}) if panel is None else
+                            (lambda p=panel: {**real_overrides(), "EXTRACTION_MAX_CHARS": {"value": p}}))
+        assert X.extraction_max_chars() == (panel or X.EXTRACTION_MAX_CHARS)
+        with main.engine.connect() as conn:
+            rows = conn.execute(text(f"""
+                SELECT d.id, d.abstract, d.extraction_json, COALESCE(d.extraction_attempts, 0) AS extraction_attempts,
+                       d.has_fulltext_chunk, {X.fulltext_settled_sql('d')} AS fulltext_settled,
+                       {X.needs_extraction_sql('d')} AS needs
+                FROM literature_document d WHERE d.id >= :lo ORDER BY d.id
+            """), {"lo": MATRIX_FROM}).mappings().all()
+        assert len(rows) == len(states)
+        for r in rows:
+            assert r["needs"] is X._needs_extraction(dict(r)), (panel, dict(r))
+        assert sum(r["needs"] for r in rows) > 0 and sum(not r["needs"] for r in rows) > 0
+        needs_by_limit[panel] = sum(r["needs"] for r in rows)
+    # The limit moves the answer: raised, a text cut at today's server limit is read again;
+    # lowered under 60,000, a legacy cut is not.
+    assert needs_by_limit[2 * X.EXTRACTION_MAX_CHARS] > needs_by_limit[None] > needs_by_limit[50000]
+
+
+# ── What a re-read costs, on the model that would make it ────────────────────
+
+def test_the_re_read_is_priced_on_the_bulk_model_in_force(db_conn, monkeypatch):
+    """The re-read's price averaged every model of the last 30 days at one price per token,
+    and fell back to a constant measured on OpenAI: after the switch to Claude, the button
+    priced Haiku's calls at a mix of both providers, its cache reads at the full input price
+    (third review of Cost PR C). It reads the bulk model in force alone, its cache at the
+    cache's rate, and falls back to the measured call at that model's price."""
+    import llm_usage
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    haiku, luna = "claude-haiku-5-5", "gpt-5.6-luna"
+    monkeypatch.delenv("LLM_PRICES_JSON", raising=False)
+    with db_conn.cursor() as cur:
+        for sql in llm_usage.DDL:
+            cur.execute(sql)
+        cur.execute("DELETE FROM llm_usage WHERE purpose = 'extraction:chat'")
+    try:
+        fallback = {}
+        for model in (luna, haiku):
+            monkeypatch.setattr(X, "_model", lambda role, m=model: m)
+            # The measured call: 10k prompt tokens, 3.1k out, its 1.5k-token system prompt read
+            # from Claude's prompt cache.
+            fallback[model] = X.fulltext_call_cost_usd()
+            assert fallback[model] == round(llm_usage.cost_usd(model, 10000, 3100,
+                                                               cache_read_tokens=1500 if model == haiku else 0), 6)
+        assert fallback[luna] == pytest.approx(0.0057, abs=1e-4), "the bill's measured call, on OpenAI"
+        assert fallback[haiku] < fallback[luna] / 2
+        with db_conn.cursor() as cur:
+            cur.execute("INSERT INTO llm_usage (purpose, model, prompt_tokens, completion_tokens, total_tokens, "
+                        "cache_read_tokens) SELECT 'extraction:chat', %s, 20000, 5000, 25000, 0 "
+                        "FROM generate_series(1, 60)", (luna,))
+            cur.execute("INSERT INTO llm_usage (purpose, model, prompt_tokens, completion_tokens, total_tokens, "
+                        "cache_read_tokens) SELECT 'extraction:chat', %s, 12000, 4000, 16000, 8000 "
+                        "FROM generate_series(1, 60)", (haiku,))
+        monkeypatch.setattr(X, "_model", lambda role: haiku)
+        assert X.fulltext_call_cost_usd() == round(llm_usage.cost_usd(haiku, 12000, 4000, cache_read_tokens=8000), 6)
+        monkeypatch.setattr(X, "_model", lambda role: luna)
+        assert X.fulltext_call_cost_usd() == round(llm_usage.cost_usd(luna, 20000, 5000), 6)
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM llm_usage WHERE purpose = 'extraction:chat'")
 
 
 # ── The panel says why an article waits ──────────────────────────────────────

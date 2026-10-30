@@ -450,8 +450,13 @@ def test_the_pipeline_row_is_written_on_transitions_and_every_fifteen_seconds():
     assert P.PIPELINE_STEP_WRITE_EVERY_S == 15.0
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     assert "if not step_write_due(_step_write_state, step, status, _hb.time()):" in src
-    # The in-memory job, which the interface reads, is updated before the gate.
-    assert src.index('job["steps"][step] = {"status": status, **kwargs}') < src.index("step_write_due(")
+    # The in-memory job, which the interface reads, is updated before the gate. Since the
+    # admin monitor (#421) the step's state is built by `_step_record` (its status and fields,
+    # plus `held_at` for a refusal of the ceiling or the brake), no longer written inline.
+    assert src.index('job["steps"][step] = _step_record(job["steps"].get(step), status, kwargs, '
+                     'job["heartbeat"])') < src.index("step_write_due(")
+    assert P._step_record(None, "running", {"done": 3, "total": 9}, 100.0) == \
+        {"status": "running", "done": 3, "total": 9}, "the status and every field, as before"
 
 
 # ── A1-26: Retry-After honoured up to the cap ─────────────────────────────────────

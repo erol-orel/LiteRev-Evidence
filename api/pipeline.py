@@ -1356,7 +1356,13 @@ def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
     sont redemandés (réseau seulement) : un texte rangé, aucun, une page refusée ou une
     seconde erreur espacée les tranchent tous. Puis, quand l'extraction a de quoi lire, elle
     est lancée (ou mise à la suite de celle qui tourne) : chacun est lu UNE fois, depuis son
-    texte ou depuis son résumé. Jamais bloquant ; rend les comptes."""
+    texte ou depuis son résumé. Jamais bloquant ; rend les comptes.
+
+    Cette extraction ne lit QUE les articles que la relance vient de trancher (`only_ids`) :
+    personne ne l'a demandée, elle ne paie donc rien d'autre. Lancée sans restriction, elle
+    lisait tout ce que le scénario avait en attente (une nouvelle version de l'extraction,
+    une limite de texte relevée : tout le corpus relu), toutes les quinze minutes, dans chaque
+    scénario dont un article avait une erreur échue, sans un clic."""
     import time as _t
     out = {"scenarios": 0, "fetched": 0, "settled": 0, "extractions": 0}
     if not force and _t.time() - _follow_up_last[0] < FULLTEXT_FOLLOW_UP_EVERY_S:
@@ -1396,7 +1402,7 @@ def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
                     name = (_get_user_scenario_or_404(sid) or {}).get("name")
                 except Exception:                            # noqa: BLE001
                     name = None
-                got = start_extraction(sid, name, 0)
+                got = start_extraction(sid, name, 0, only_ids=[int(r["id"]) for r in readable])
                 out["extractions"] += int(got.get("status") in ("started", "running"))
                 logger.info(f"follow_up_fulltext_errors {sid}: {len(rows)} redemandés, {len(readable)} à lire, "
                             f"extraction {got.get('status')}")

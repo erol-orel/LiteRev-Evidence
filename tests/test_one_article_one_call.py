@@ -700,6 +700,112 @@ def test_only_a_read_timeout_is_charged_to_the_article(seeded, monkeypatch):
     assert calls.count(victim) == 2 and st["n_pending"] == 1 and st["n_given_up"] == 0
 
 
+def test_a_claude_call_cut_after_it_was_billed_is_counted_like_a_billed_timeout(seeded, monkeypatch):
+    """A Claude stream cut by an overload or a dropped connection is transient, so it costs no
+    attempt, but it was billed: claude_provider raises it with what the API had counted (`usage`,
+    `streamed_chars`). Only a read timeout was counted, so the same article was paid at every
+    run, without bound (third review of Cost PR C). The same failure refused at the door, with
+    nothing billed, stays a plain outage charged to nobody."""
+    from llm_usage import LLMProviderError
+    billed, free = IDS[0], IDS[1]
+    calls: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        calls.append(i)
+        if i == billed:
+            raise LLMProviderError("Claude (claude-haiku-5-5): server: overloaded_error: Overloaded",
+                                   category="server", streamed_chars=5000, usage=types.SimpleNamespace(
+                                       prompt_tokens=10000, completion_tokens=0, total_tokens=10000))
+        if i == free:
+            raise LLMProviderError("Claude (claude-haiku-5-5): server: overloaded_error: Overloaded",
+                                   category="server", status_code=529)
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    monkeypatch.setattr(X, "_pause_after_llm_error", lambda *a, **k: None)
+
+    def state(doc):
+        with seeded.cursor() as cur:
+            cur.execute("SELECT extraction_attempts, extraction_timeouts FROM literature_document WHERE id = %s",
+                        (doc,))
+            return cur.fetchone()
+    _run(S1)
+    assert state(billed) == (0, 1) and state(free) == (0, 0)
+    _run(S1)
+    _run(S1)
+    assert calls.count(billed) == 2 and state(billed) == (X._MAX_ATTEMPTS, 2), "paid twice, never a third time"
+    assert calls.count(free) == 3 and state(free) == (0, 0), "nothing billed: asked again, charged to nobody"
+    assert X._billed_failure(LLMProviderError("x", category="connection", streamed_chars=1))
+    assert not X._billed_failure(LLMProviderError("x", category="timeout"))
+    assert not X._billed_failure(type("E", (Exception,), {"usage": object(), "streamed_chars": 9})("openai"))
+    assert set(_claims(seeded).values()) == {None}
+
+
+def _cut_unsalvageable():
+    """An answer cut before its coverage: its rows cannot be kept, so it is asked condensed."""
+    msg = types.SimpleNamespace(content='{"ref": {"description": "d"')
+    return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="length")])
+
+
+def _age_claim(conn, doc):
+    """The first answer took long: the claim is older than EXTRACTION_CLAIM_STALE_S now."""
+    _sql(conn, "UPDATE literature_document SET extraction_claimed_at = LOCALTIMESTAMP - make_interval(secs => %s) "
+               "WHERE id = %s", X.EXTRACTION_CLAIM_STALE_S + 60, doc)
+
+
+def test_the_claim_is_renewed_before_the_condensed_call(seeded, monkeypatch):
+    """A cut answer whose rows cannot be kept is asked again condensed: a second call as long as
+    the first. The claim was dated once, before the first, and two long calls outlived
+    EXTRACTION_CLAIM_STALE_S: another run could take the article and pay for it too (third
+    review of Cost PR C). It is renewed right before the second call."""
+    target = IDS[1]
+    at_second: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        if i == target:
+            if X._CONDENSED_RULE not in kw["messages"][0]["content"]:
+                _age_claim(seeded, target)
+                return _cut_unsalvageable()
+            with seeded.cursor() as cur:
+                cur.execute("SELECT extraction_claimed_by, extraction_claimed_at > LOCALTIMESTAMP - make_interval("
+                            "secs => %s) FROM literature_document WHERE id = %s", (X.EXTRACTION_CLAIM_STALE_S, target))
+                at_second.append(cur.fetchone())
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    _run(S1)
+    assert len(at_second) == 1 and at_second[0][0] is not None, "still ours at the second call"
+    assert at_second[0][1] is True, "dated again right before the second call, not left stale"
+    assert X._jobs[S1]["done"] == len(IDS) and set(_claims(seeded).values()) == {None}
+
+
+def test_a_claim_taken_over_during_the_first_call_pays_no_second_call(seeded, monkeypatch):
+    target = IDS[1]
+    calls: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        calls.append(i)
+        if i == target:
+            # Taken over by another run while the first answer was written.
+            _sql(seeded, "UPDATE literature_document SET extraction_claimed_by = 'elsewhere:3:alive', "
+                         "extraction_claimed_at = LOCALTIMESTAMP WHERE id = %s", target)
+            return _cut_unsalvageable()
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    _run(S1)
+    assert calls.count(target) == 1, "no condensed call: the run that holds it reads it"
+    assert X._jobs[S1]["busy"] == 1 and X._jobs[S1]["done"] == len(IDS) - 1
+    with seeded.cursor() as cur:
+        cur.execute("SELECT extraction_attempts, extraction_timeouts, extraction_claimed_by FROM literature_document "
+                    "WHERE id = %s", (target,))
+        assert cur.fetchone() == (0, 0, "elsewhere:3:alive"), "nothing charged, the claim not ours to give back"
+
+
 def test_the_panel_says_what_was_not_paid_for_and_why():
     import pathlib
     import re

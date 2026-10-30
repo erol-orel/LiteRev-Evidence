@@ -1106,7 +1106,9 @@ worker (`pipeline.follow_up_fulltext_errors`, every `FULLTEXT_FOLLOW_UP_EVERY_S`
 the relevant papers whose error delay has passed, in scenarios that have run an extraction (or
 whose pipeline's extraction step found every paper waiting: it dates that pass), which
 settles each (a text, none, a refused page, or a second spaced error), then starts the scenario's
-extraction (or queues it on the one running), which reads them once. The panel's button fetches
+extraction (or queues it on the one running) for the papers it settled ALONE (`only_ids`), which
+reads them once: nobody clicked that run, so nothing else the scenario has pending (a version
+move, a larger text limit) is paid by it. The panel's button fetches
 exactly the papers it counts as waiting, then reads (phase `fulltext` in `job`); a scenario's
 full-text batch (`POST /fulltext/fetch`, the readiness panel's action) asks its relevant errors
 again too (`retried_errors`). The attempts WP-10 dated before the outcome was recorded get one
@@ -1117,8 +1119,9 @@ dated more than half that before the boot is an `error` (waiting, one counted), 
 definitive outcome is NOT read again by itself when a text appears later: that automatic re-read
 was the largest second call. The panel offers it instead, with its price: `n_upgradable` papers
 read from their abstract with a full text stored since, about `upgrade_estimate_usd` (the average
-cost of a full-text-sized `extraction:chat` call metered over 30 days, $0.0057 when fewer than 50
-were). `POST /user-scenarios/{id}/extraction/run?reread_fulltext=true` reads exactly those; its
+cost of a full-text-sized `extraction:chat` call of the bulk model in force metered over 30 days,
+its cache reads at the cache rate; when fewer than 50 were, the measured call of 10k prompt and
+3.1k output tokens at that model's price: $0.0057 on gpt-5.6-luna, about $0.0024 on Haiku 5.5). `POST /user-scenarios/{id}/extraction/run?reread_fulltext=true` reads exactly those; its
 answer gives `n_reread` and `estimate_usd`. Only a stored text the extraction would READ is
 offered: more than 500 characters in all its chunks (`FULLTEXT_READ_MIN_CHARS`, the rule of
 `_article_text_info` and of `fulltext_readable_sql`); a shorter one (an old stored scrap, a short
@@ -1170,19 +1173,32 @@ it actually compared, taken when it STARTS (`scored_query_sha` in its report,
 rescore, and the extraction that follows pays nothing on the old question's subset (it used to
 record the question in force when the pass ENDED, which lifted the mark).
 
-**No hidden retries.** The extraction client is built with `max_retries=0` (the openai SDK's
-default is 2: with a 600 s timeout, one metered call could hide three billed generations). A
-timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A READ timeout is
-billed all the same (the request was sent and the answer was being written: the SDK's
-`APITimeoutError` caused by `httpx.ReadTimeout`, or any timeout after a call that ran 90% of its
-600 s): it is counted on the article (`extraction_timeouts`), and the second in a row spends its
-attempts at once, so it is never asked again by itself (`n_given_up_timeout` on the panel,
-`?retry_given_up=true` gives it back). A connect, pool or write timeout (the SDK raises
-`APITimeoutError` for those too), a 408, or a gateway's 504 page that says "timeout" reached no
-model: a plain transient failure, charged to nobody. A DNS or proxy outage during two runs used to
-give up the head of the queue. A rate-limit 429
-that is not a quota is refused before any generation: it is asked again, at most twice, after its
-`Retry-After` (at most 30 s). A quota 429 pauses the run.
+**No hidden retries, on either provider.** The extraction client is built with `max_retries=0`
+(the openai SDK's default is 2: with a 600 s timeout, one metered call could hide three billed
+generations). A call routed to Claude goes through the same client: llm_usage passes the client's
+`max_retries` to `claude_provider.create` (`_client_max_retries`), which builds the Anthropic
+client with it (`with_options`), so the Anthropic SDK does not retry an extraction call either.
+`claude_provider.MAX_RETRIES` (2) applies only to a caller that says nothing. On Claude, an answer
+above 16,000 tokens (the extraction's 24,000, 36,000 with the tokenizer margin) is streamed, and
+the SDK never retries a stream once it has opened; an unstreamed one (`EXTRACTION_MAX_TOKENS` at
+10,666 or under) would otherwise be retried after a read timeout, its answer written and billed.
+A timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A READ timeout
+is billed all the same (the request was sent and the answer was being written: the SDK's
+`APITimeoutError` caused by `httpx.ReadTimeout`, Claude's timeout caused by the same, or any
+timeout after a call that ran 90% of its 600 s): it is counted on the article
+(`extraction_timeouts`), and the second in a row spends its attempts at once, so it is never asked
+again by itself (`n_given_up_timeout` on the panel, `?retry_given_up=true` gives it back). So is a
+Claude call that failed after it was billed (`_billed_failure`: a stream cut by an overload or a
+dropped connection carries the usage the API had counted, `usage` or `streamed_chars` on the
+error); read as a plain outage, it was paid again at every run. A connect, pool
+or write timeout (the SDK raises `APITimeoutError` for those too), a 408, or a gateway's 504 page
+that says "timeout" reached no model: a plain transient failure, charged to nobody. A DNS or proxy
+outage during two runs used to give up the head of the queue. A rate-limit 429 that is not a
+quota is refused before any generation: it is asked again, at most twice, after its `Retry-After`
+(at most 30 s). A quota 429 pauses the run. Before the condensed second call of a cut answer, the
+run dates its claim on the article again (`_renew_claim`): two long calls outlived the claim's 30
+minutes, and another run could take the article and pay for it too; a claim taken over by then
+pays no second call (`busy`).
 
 **A cut answer is one call.** An answer cut at the 24,000-token ceiling keeps its complete rows
 (`salvaged`, `cut_answer` on the extraction, `n_salvaged` on the panel and in the workbook's REF
@@ -1199,13 +1215,17 @@ with no cap, as the vocabulary did: nothing either block said is lost.
 
 **Reading calls per article after a deploy.** `job.calls` in
 `GET /user-scenarios/{id}/extraction/status` counts the answers a run paid; divided by `job.done`
-it is the calls per article (target 1.0 to 1.01). Over the whole server, hour by hour:
+it is the calls per article (target 1.0 to 1.01). Over the whole server, hour by hour, with the
+answers that reached their ceiling: 24,000 tokens on OpenAI, 36,000 on Claude (the extraction's
+24,000 times the tokenizer margin, `claude_provider.TOKENIZER_MARGIN`; a Claude model that thinks
+adds its thinking room, `THINKING_HEADROOM`, and Haiku's thinking is off):
 
 ```sql
-SELECT date_trunc('hour', ts) AS h, COUNT(*) AS calls,
-       COUNT(*) FILTER (WHERE completion_tokens >= 23500) AS at_ceiling
+SELECT date_trunc('hour', ts) AS h, model, COUNT(*) AS calls,
+       COUNT(*) FILTER (WHERE completion_tokens >= CASE
+           WHEN model LIKE 'claude%' OR model LIKE 'anthropic/%' THEN 35500 ELSE 23500 END) AS at_ceiling
 FROM llm_usage WHERE purpose = 'extraction:chat' AND ts > now() - interval '2 days'
-GROUP BY 1 ORDER BY 1;
+GROUP BY 1, 2 ORDER BY 1, 2;
 -- beside the writes of the same hours:
 SELECT date_trunc('hour', extraction_at) AS h, COUNT(*) FROM literature_document
 WHERE extraction_at > now() - interval '2 days' GROUP BY 1 ORDER BY 1;
