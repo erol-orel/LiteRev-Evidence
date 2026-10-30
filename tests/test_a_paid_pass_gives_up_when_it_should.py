@@ -971,7 +971,7 @@ def test_the_embed_step_completes_while_the_ceiling_refuses_the_chat_calls(seede
         client.chat.completions.create(model="gpt-5.6-luna", messages=[])
     # The worker's embedding phase reads the same role, and is not held either.
     assert C._openai_pause_reason("embedding") is None
-    worker = inspect.getsource(SB.startup_event)
+    worker = inspect.getsource(SB._enrichment_cycle)
     assert 'if _chunks and _openai_pause_reason("embedding") is None:' in worker
 
 

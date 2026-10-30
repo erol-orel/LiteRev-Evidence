@@ -1427,8 +1427,11 @@ def classify_legacy_fulltext_outcomes(conn) -> str:
     has_table = conn.execute(text("SELECT to_regclass('literature_document') IS NOT NULL")).scalar()
     if not has_table or back <= 0:
         return "nothing to classify" if has_table else "no table"
-    cols = {r[0] for r in conn.execute(text(
-        "SELECT column_name FROM information_schema.columns WHERE table_name = 'literature_document'"))}
+    # The catalogue read of this one-off migration lives with the cleanup of the stored texts
+    # (api/fulltext_check.py): no module whose DDL moved to schema_boot probes the catalogue
+    # (WP-17).
+    from .fulltext_check import _columns  # lazy: keeps the import list short
+    cols = _columns(conn, "literature_document")
     if not {"fulltext_checked_at", "fulltext_outcome", "fulltext_errors", "has_fulltext_chunk"} <= cols:
         return "columns missing"
     got = conn.execute(text("""

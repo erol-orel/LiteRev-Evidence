@@ -876,4 +876,5 @@ def test_the_background_worker_runs_the_relaunch_every_cycle():
     assert worker.index("_backfill_abstracts_once(") < worker.index("if not openai_key:")
     assert (worker.index("if not openai_key:") < worker.index("relaunch_budget_paused_pipelines()")
             < worker.index("background_embedding_sql()") < worker.index("background_pico_sql()"))
-    assert "_enrichment_cycle()" in inspect.getsource(SB._background_enrichment_worker)
+    # The loop hands each cycle the record the admin monitor reads (`_new_cycle_record`).
+    assert "_enrichment_cycle(_did)" in inspect.getsource(SB._background_enrichment_worker)
