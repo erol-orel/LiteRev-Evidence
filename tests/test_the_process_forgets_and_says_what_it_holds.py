@@ -27,13 +27,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 @pytest.fixture()
-def registry():
+def registry(monkeypatch):
+    """A registry of the test's own, swept ALONE: the application's registries hold the
+    finished records earlier tests left, which a sweep at a made-up hour would count too."""
+    monkeypatch.setattr(C, "_JOB_REGISTRIES", [])
+    monkeypatch.setattr(C, "_job_finished_seen", {})
     reg: dict = {}
     C.register_job_registry("test-registry", reg)
-    yield reg
-    C._JOB_REGISTRIES[:] = [r for r in C._JOB_REGISTRIES if r[1] is not reg]
-    for mark in [m for m in C._job_finished_seen if m[0] == "test-registry"]:
-        C._job_finished_seen.pop(mark, None)
+    return reg
 
 
 def test_a_finished_job_record_expires(registry):
@@ -72,20 +73,19 @@ def test_a_new_run_under_the_same_key_starts_the_count_again(registry):
     assert C.prune_finished_jobs(now=t0 + 4 * ttl - 1) == 0
 
 
-def test_a_registry_busy_under_its_lock_is_left_for_the_next_sweep():
+def test_a_registry_busy_under_its_lock_is_left_for_the_next_sweep(monkeypatch):
     """The module's lock is taken, never waited for, while a record is checked and removed:
     a run starting under the same key at that moment is not the one removed."""
     import threading
+    monkeypatch.setattr(C, "_JOB_REGISTRIES", [])
+    monkeypatch.setattr(C, "_job_finished_seen", {})
     reg: dict = {"k": {"status": "done", "finished_at": 1.0}}
     lock = threading.Lock()
     C.register_job_registry("test-locked", reg, lock=lock)
-    try:
-        with lock:
-            assert C.prune_finished_jobs(now=10_000_000.0) == 0 and "k" in reg
-        assert C.prune_finished_jobs(now=10_000_000.0) == 1 and reg == {}
-        assert not lock.locked()
-    finally:
-        C._JOB_REGISTRIES[:] = [r for r in C._JOB_REGISTRIES if r[1] is not reg]
+    with lock:
+        assert C.prune_finished_jobs(now=10_000_000.0) == 0 and "k" in reg
+    assert C.prune_finished_jobs(now=10_000_000.0) == 1 and reg == {}
+    assert not lock.locked()
 
 
 def test_every_job_registry_of_the_api_is_registered():
