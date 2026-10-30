@@ -205,3 +205,25 @@ def test_no_module_of_the_api_imports_the_anthropic_sdk():
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"^\s*(import anthropic|from anthropic)", text, re.M), path.name
     assert not re.search(r"^(import anthropic|from anthropic)", (ROOT / "llm_usage.py").read_text(encoding="utf-8"), re.M)
+
+
+def test_a_switch_relaunches_the_waiting_pipelines_when_calls_are_allowed(admin, monkeypatch):
+    """The owner's wish of 30 October 2026: once the chat calls are switched, the work that
+    waits starts again, by the rule of a ceiling raise (a scenario new at its refusal, once).
+    Not under a ceiling still reached, nor a change that leaves the provider as it was."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_KEY)
+    _sdk_present(monkeypatch)
+    asked: list[str] = []
+    monkeypatch.setattr(AD, "_relaunch_today", lambda why: asked.append(why) or ["usr-waiting"])
+    monkeypatch.setattr(AD, "_calls_allowed_now", lambda: True)
+    r = _put({"LLM_PROVIDER": "anthropic"})
+    assert r.status_code == 200, r.text
+    assert r.json()["effects"]["provider"]["relaunched"] == ["usr-waiting"]
+    assert asked == ["provider switched"]
+    # The same provider again: nothing switched, nothing relaunched.
+    r = _put({"LLM_PROVIDER": "anthropic"})
+    assert r.json()["effects"].get("provider", {}).get("relaunched", []) == [] and len(asked) == 1
+    # The ceiling reached (or the brake on): calls are refused, a relaunch would be too.
+    monkeypatch.setattr(AD, "_calls_allowed_now", lambda: False)
+    r = _put({"LLM_PROVIDER": "openai"})
+    assert r.json()["effects"]["provider"]["relaunched"] == [] and len(asked) == 1
