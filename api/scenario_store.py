@@ -553,6 +553,77 @@ def pipeline_enrich_scope() -> str:
     return value if value in SCOPES else "relevant"
 
 
+#: Up to how many relevant articles, at a threshold nobody has chosen (the default), a
+#: pipeline runs its paid steps without waiting for one: the owner's decision of 30 October
+#: 2026. They all waited for a chosen threshold (audit A1-06), and a new scenario stood with
+#: no brief, no PICO and no full text until someone set it. Above the bound they still wait:
+#: the default can take a third of a large corpus. 0 waits always.
+PIPELINE_AUTO_ENRICH_DEFAULT_MAX = 1500
+
+#: Why the paid steps wait, as the pipeline's steps say it.
+ENRICH_WAIT_REASON = ("Seuil de pertinence non choisi : réglez-le, puis relancez le pipeline "
+                      "ou les lots du panneau d'enrichissement")
+ENRICH_UNRANKED_REASON = ("Aucun article n'a pu être scoré (les embeddings ont été refusés) : "
+                          "rien n'est encore pertinent")
+
+
+def pipeline_auto_enrich_max() -> int:
+    """`PIPELINE_AUTO_ENRICH_MAX_ARTICLES`, `PIPELINE_AUTO_ENRICH_DEFAULT_MAX` when unset or
+    unreadable, never below 0."""
+    import os
+    try:
+        return max(0, int(os.getenv("PIPELINE_AUTO_ENRICH_MAX_ARTICLES", "")))
+    except ValueError:
+        return PIPELINE_AUTO_ENRICH_DEFAULT_MAX
+
+
+def enrich_gate(scope: str, chosen: bool, total: int, scored: int, relevant: int,
+                auto_max: int, scoring_failed: bool = False) -> dict[str, Any]:
+    """Whether a pipeline's paid steps (full text, PICO, metadata, extraction, concepts,
+    brief, variables, actions) run now on the `relevant` scope, and if not, why. Pure.
+
+    - `unranked`: the scenario has articles, not one score, and its scoring failed
+      (`scoring_failed`: the embeddings refused, as all through 30 October 2026, OpenAI's
+      credit spent): nothing is relevant, whatever the threshold. The card said "set the
+      threshold", which could not help.
+    - a chosen threshold, or the scope `all`: they run.
+    - not chosen: they run on the default threshold when it keeps at least one article and
+      at most `auto_max` (`auto`), else they wait for a chosen one (keeping none, the default
+      has nothing to give them)."""
+    gate: dict[str, Any] = {"waits": False, "unranked": False, "auto": False, "reason": None,
+                            "relevant": int(relevant), "scored": int(scored), "auto_max": int(auto_max)}
+    if scope != "relevant":
+        return gate
+    if total > 0 and scored == 0 and scoring_failed:
+        gate.update(waits=True, unranked=True, reason=ENRICH_UNRANKED_REASON)
+    elif chosen:
+        pass
+    elif auto_max > 0 and 0 < relevant <= auto_max:
+        gate["auto"] = True
+    else:
+        gate.update(waits=True, reason=ENRICH_WAIT_REASON)
+    return gate
+
+
+def pipeline_enrich_gate(scenario_id: str, scope: str, scoring_failed: bool = False) -> dict[str, Any]:
+    """`enrich_gate` on the scenario as it stands, read in one statement (its links outside
+    the duplicates: how many, how many scored, how many relevant at the threshold in force)."""
+    with engine.connect() as conn:
+        row = conn.execute(text(f"""
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE asn.similarity_score IS NOT NULL) AS scored,
+                   COUNT(*) FILTER (WHERE {scenario_scope_sql('relevant', 'ld', 'asn')}) AS relevant,
+                   {scenario_threshold_chosen_sql(':sid')} AS chosen
+            FROM article_scenarios asn
+            JOIN literature_document ld ON ld.id = asn.document_id
+            WHERE asn.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE
+        """), {"sid": scenario_id}).mappings().first()
+    row = row or {}
+    return enrich_gate(scope, bool(row.get("chosen")), int(row.get("total") or 0),
+                       int(row.get("scored") or 0), int(row.get("relevant") or 0),
+                       pipeline_auto_enrich_max(), scoring_failed)
+
+
 def set_scenario_exclude_preprints(scenario_id: str, exclude: bool) -> None:
     """Enregistre l'exclusion des préprints dans les filtres du scénario, pour qu'une
     relance refasse la même recherche. La clé n'est écrite que quand elle est vraie : une

@@ -1544,9 +1544,21 @@ function ScenariosView({
         )}
 
         {/* Le pipeline est allé au bout de ce qui ne dépend pas du seuil : le texte intégral,
-            le PICO et les métadonnées attendent qu'on le choisisse, et la carte le dit. */}
-        {isUser && pipelineStatuses[scenario.id]?.overall_status === 'done' && pipelineStatuses[scenario.id]?.waiting_threshold && (
-          <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineWaitingThreshold")}</div>
+            le PICO et les métadonnées attendent qu'on le choisisse, et la carte le dit, avec
+            le nombre d'articles que le seuil par défaut garderait. Aucun article scoré (les
+            embeddings refusés) : aucun seuil n'y peut rien, et la carte dit la vraie raison. */}
+        {isUser && pipelineStatuses[scenario.id]?.overall_status === 'done' && pipelineStatuses[scenario.id]?.unranked && (
+          <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineUnranked")}</div>
+        )}
+        {isUser && pipelineStatuses[scenario.id]?.overall_status === 'done' && !pipelineStatuses[scenario.id]?.unranked
+          && pipelineStatuses[scenario.id]?.waiting_threshold && (
+          <div className="mt-2 pl-12 text-[11px] text-amber-300/90">
+            {pipelineStatuses[scenario.id]?.waiting_threshold_articles != null && pipelineStatuses[scenario.id]?.auto_enrich_max
+              ? t("scenarios.pipelineWaitingThresholdLarge")
+                  .replace("{n}", String(pipelineStatuses[scenario.id]?.waiting_threshold_articles))
+                  .replace("{max}", String(pipelineStatuses[scenario.id]?.auto_enrich_max))
+              : t("scenarios.pipelineWaitingThreshold")}
+          </div>
         )}
 
         {/* Le plafond quotidien de dépense OpenAI a refusé des étapes payantes : le pipeline

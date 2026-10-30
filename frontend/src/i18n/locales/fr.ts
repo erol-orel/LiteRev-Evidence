@@ -190,10 +190,10 @@ export const fr = {
         hours: "heures",
       },
       confirmResetSame: "Retour à la valeur du serveur ({value}) : rien ne change maintenant, le panneau cesse seulement de la remplacer.",
-      confirmProvider: "Dès le prochain appel, les appels par article, de rédaction et de l'assistant sont servis par {provider}. Les embeddings restent chez OpenAI, et le plafond quotidien et le frein comptent et retiennent les appels des deux.",
+      confirmProvider: "Dès le prochain appel, les appels par article, de rédaction et de l'assistant sont servis par {provider}. Les embeddings restent chez OpenAI, jamais plafonnés ; le plafond quotidien compte les appels de chat des deux fournisseurs, et le frein retient tous les appels.",
       confirmProviderPrices: "Prix par million de jetons, entrée / sortie : {changes}. Chaque fournisseur facture ses appels à son propre compte (ceux de Claude au crédit Anthropic), et la réflexion des modèles Claude de rédaction et de l'assistant est facturée en sortie.",
       confirmProviderPrice: "{role} de {old} à {new}",
-      confirmEffortOpenAiOnly: "Claude sert les appels de chat en ce moment : ce réglage n'atteint que les modèles d'OpenAI, il ne change donc rien tant que le fournisseur n'y est pas ramené.",
+      confirmEffortClaude: "Claude sert les appels de chat en ce moment : de low à max, ce réglage devient l'effort de chaque rôle Claude (le rôle bulk reste sans réflexion, à high au plus), et none rend à chaque rôle le sien. Un effort plus haut fait réfléchir Claude plus longtemps, et sa réflexion est facturée.",
       choices: {
         LLM_PROVIDER: {
           openai: "OpenAI",
@@ -216,7 +216,7 @@ export const fr = {
         thinkingOff: "réflexion coupée",
         thinkingAdaptive: "réflexion adaptative",
         thinkingDefault: "réflexion par défaut du modèle",
-        effortNote: "Les modèles Claude réfléchissent à l'effort fixe de leur rôle, indiqué sous chacun : l'effort de raisonnement du panneau n'atteint que les modèles d'OpenAI, et aucune température n'atteint Claude.",
+        effortNote: "Les modèles Claude reçoivent l'effort de raisonnement du panneau, de low à max (le rôle bulk, sans réflexion, à high au plus) ; à none chacun garde l'effort de son rôle, indiqué sous chacun. Aucune température n'atteint Claude.",
       },
       settings: {
         LLM_DAILY_COST_BUDGET_USD: {
@@ -249,7 +249,7 @@ export const fr = {
         },
         LLM_REASONING_EFFORT: {
           label: "Effort de raisonnement",
-          effect: "L'effort demandé aux modèles d'OpenAI à chaque appel de chat ; au-delà de none, les températures tombent et les jetons de raisonnement sont facturés. Les modèles Claude l'ignorent : chacun réfléchit à l'effort fixe de son rôle.",
+          effect: "L'effort demandé aux modèles à chaque appel de chat. OpenAI : au-delà de none, les températures tombent et les jetons de raisonnement sont facturés. Claude : de low à max, c'est l'effort de chaque rôle (le rôle bulk reste sans réflexion, à high au plus), et à none chacun garde le sien.",
         },
         RELAUNCH_NEW_SCENARIO_HOURS: {
           label: "Âge d'un scénario neuf",
@@ -529,6 +529,8 @@ export const fr = {
     pipelineInProgress: "en cours",
     pipelineCountsProvisional: "nombre d'articles provisoire jusqu'à la fin du pipeline",
     pipelineWaitingThreshold: "En attente du seuil de pertinence : réglez-le, puis relancez le pipeline. Le texte intégral, le PICO et les métadonnées couvrent les articles pertinents.",
+    pipelineWaitingThresholdLarge: "En attente du seuil de pertinence : celui par défaut garde {n} articles, plus que les {max} qui partent seuls. Réglez-le, puis relancez le pipeline.",
+    pipelineUnranked: "Pas encore classé : aucun article n'a pu être scoré, les embeddings ont été refusés. Rien n'est pertinent tant qu'ils ne passent pas ; le pipeline d'un scénario neuf repart alors seul.",
     pipelineInterrupted: "Interrompu par un redémarrage du serveur, non relancé : « Tout recalculer » sur cette carte le relance.",
     pipelineWaitingBudgetAuto: "En pause : le budget LLM du jour est épuisé. Le pipeline reprendra de lui-même après minuit, heure de Genève.",
     pipelineWaitingBudgetManual: "En pause : le budget LLM du jour est épuisé. Après minuit, heure de Genève, « Tout recalculer » sur cette carte le reprend.",
