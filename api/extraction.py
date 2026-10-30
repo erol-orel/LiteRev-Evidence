@@ -673,7 +673,12 @@ def salvage_cut_answer(content: str | None) -> dict[str, Any] | None:
 
     None, so the caller asks the condensed form instead, when "ref" or "coverage" is
     missing or not an object, when no observation is whole, or when more than
-    _SALVAGE_MAX_DUPLICATE_SHARE of the rows repeat another (a looping answer)."""
+    _SALVAGE_MAX_DUPLICATE_SHARE of the rows repeat another (a looping answer).
+
+    A leading code-fence line (a fence and its tag, "json") is skipped: Claude is asked for
+    no fence, and claude_provider removes one only around a WHOLE answer (`strip_fence` needs
+    both ends), so a fenced answer cut at its ceiling lost its complete rows and paid the
+    condensed call."""
     if not isinstance(content, str) or not content.strip():
         return None
     dec = json.JSONDecoder()
@@ -685,6 +690,11 @@ def salvage_cut_answer(content: str | None) -> dict[str, Any] | None:
         return i
 
     i = ws(0)
+    if s.startswith("```", i):
+        newline = s.find("\n", i)
+        if newline == -1:
+            return None
+        i = ws(newline + 1)
     if i >= n or s[i] != "{":
         return None
     i += 1
