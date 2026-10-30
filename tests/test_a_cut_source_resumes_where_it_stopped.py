@@ -124,3 +124,25 @@ def test_a_position_longer_than_the_column_is_cut_rather_than_lost(clean_cursors
     P._save_fetch_cursor(SID, "_fetch_openaire", QHASH, "x" * 5000, 5, 1)
     got = P._load_fetch_cursors(SID, QHASH)["_fetch_openaire"]
     assert len(got["position"]) == 2000
+
+
+# ── Une position qui ne nomme plus rien de ce tour : on repart du début ───────────
+def test_a_position_that_names_one_of_this_rounds_parts_is_kept():
+    skip = {"q": "b", "pos": "tok", "fetched_part": 7}
+    assert P.resume_within(skip, ["a", "b", "c"]) == skip
+
+
+@pytest.mark.parametrize("skip", [None, {}, "junk", {"q": "z", "pos": "tok"}, {"pos": "tok"}])
+def test_a_position_that_names_no_part_of_this_round_starts_the_source_over(skip):
+    """Une position orpheline faisait sauter TOUTES les requêtes comme déjà lues : la
+    source finissait vide, et ce vide était mis en cache douze heures (audit A1-02)."""
+    assert P.resume_within(skip, ["a", "b"]) == {}
+
+
+def test_openalex_keeps_a_position_only_for_a_pass_of_this_round():
+    passes = [("scoped", "q1", True, 2000), ("fulltext_top", "q1", True, 500)]
+    kept = {"kind": "fulltext_top", "q": "q1", "page": 3, "fetched_pass": 400}
+    assert P.openalex_resume_within(kept, passes) == kept
+    assert P.openalex_resume_within({"kind": "scoped", "q": "other"}, passes) is None
+    assert P.openalex_resume_within({"kind": "fulltext_all", "q": "q1"}, passes) is None
+    assert P.openalex_resume_within(None, passes) is None
