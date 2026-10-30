@@ -137,6 +137,7 @@ import {
   hasApiKey,
   fetchUserScenarioEmbeddingStatus,
   searchLive,
+  ingestLiveRecords,
   getSearchStrategy,
   type LiveSearchResult,
   type LiveSearchResponse,
@@ -336,6 +337,35 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
   const [liveLoading, setLiveLoading] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveSort, setLiveSort] = useState<"hybrid" | "semantic" | "lexical" | "year_desc">("hybrid");
+  // L'ajout au corpus des notices nouvelles de l'aperçu : une action explicite, jamais
+  // une recherche (audit A8-06).
+  const [liveIngesting, setLiveIngesting] = useState(false);
+  const [liveIngestNote, setLiveIngestNote] = useState<string | null>(null);
+
+  function ingestNewLiveRecords() {
+    if (!liveData) return;
+    const fresh = liveData.results.filter((r) => !r.in_local_db);
+    if (fresh.length === 0) return;
+    setLiveIngesting(true);
+    setLiveIngestNote(null);
+    ingestLiveRecords(scenarioId, fresh)
+      .then((rep) => {
+        setLiveIngestNote(t("scenarioDetail.queries.ingestedReport")
+          .replace("{added}", String(rep.added))
+          .replace("{already}", String(rep.already_in_corpus))
+          .replace("{failed}", String(rep.failed)));
+        // Les notices ajoutées sont désormais en bibliothèque : la liste le dit sans relire.
+        const ids = new Set(rep.records.filter((x) => x.status === "added" || x.status === "already_in_corpus")
+          .map((x) => x.title));
+        setLiveData({
+          ...liveData,
+          new_count: Math.max(0, liveData.new_count - rep.added - rep.already_in_corpus),
+          results: liveData.results.map((r) => (ids.has(r.title) ? { ...r, in_local_db: true } : r)),
+        });
+      })
+      .catch((e) => setLiveIngestNote(e.message))
+      .finally(() => setLiveIngesting(false));
+  }
 
   const sortedLiveResults = useMemo(() => {
     if (!liveData) return [];
@@ -926,9 +956,22 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                 {liveData.new_count > 0 && (
                   <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-300">
                     {liveData.new_count} {t("scenarioDetail.queries.newUnindexed")}
-                    {liveData.ingesting_background && t("scenarioDetail.queries.ingestingInProgress")}
                   </span>
                 )}
+                {liveData.new_count > 0 && hasApiKey() && (
+                  <button
+                    type="button"
+                    onClick={ingestNewLiveRecords}
+                    disabled={liveIngesting}
+                    className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[10px] text-amber-200 hover:bg-amber-500/20 transition disabled:opacity-50"
+                    title={t("scenarioDetail.queries.addNewToCorpusHint")}
+                  >
+                    {liveIngesting
+                      ? t("scenarioDetail.queries.addingToCorpus")
+                      : t("scenarioDetail.queries.addNewToCorpus").replace("{n}", String(liveData.new_count))}
+                  </button>
+                )}
+                {liveIngestNote && <span className="text-[11px] text-emerald-300">{liveIngestNote}</span>}
                 <span>{liveData.sources_queried.join(", ")}</span>
               </div>
               {/* L'état de CHAQUE source interrogée. L'API le calcule et le renvoie
@@ -943,7 +986,9 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                       title={st.error || t(`scenarioDetail.queries.sourceStatus.${st.status}`)}
                       className={`rounded px-2 py-0.5 ${
                         st.status === "ok" ? "bg-emerald-900/40 text-emerald-300"
-                        : st.status === "empty" ? "bg-white/5 text-forest-400"
+                        // Une source que les filtres écartent (les préprints exclus) n'a pas
+                        // échoué : neutre, comme une source qui n'a rien trouvé.
+                        : st.status === "empty" || st.status === "skipped" ? "bg-white/5 text-forest-400"
                         : st.status === "partial" ? "bg-amber-900/40 text-amber-300"
                         : st.status === "timeout" ? "bg-amber-900/30 text-amber-300/80"
                         : "bg-rose-900/40 text-rose-300"}`}
@@ -5492,8 +5537,8 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
                 {num(ident.kept_reviewed_links) > 0 && (
                   <PrismaRow label={t("scenarioDetail.prisma.keptReviewedLinks")} value={`+${num(ident.kept_reviewed_links).toLocaleString()}`} />
                 )}
-                {/* Ajoutés à la main (fichier déposé) et non retrouvés par la recherche :
-                    gardés eux aussi, sur leur ligne. */}
+                {/* Ajoutés à la main (fichier déposé ou panneau de recherche en direct) et non
+                    retrouvés par la recherche : gardés eux aussi, sur leur ligne. */}
                 {num(ident.kept_added_links) > 0 && (
                   <PrismaRow label={t("scenarioDetail.prisma.keptAddedLinks")} value={`+${num(ident.kept_added_links).toLocaleString()}`} />
                 )}
@@ -5785,6 +5830,13 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
                     ? t("scenarioDetail.prisma.perSourceCapRanked").replace("{rankedCap}", rankedCap.toLocaleString())
                     : t("scenarioDetail.prisma.perSourceCap"))
                     .replace("{cap}", ident.per_source_cap.toLocaleString())}
+              {/* Une source découpée reçoit le plafond PAR MORCEAU de requête : la carte
+                  annonçait un plafond par source pour ce qui en vaut plusieurs (audit A1-27). */}
+              {Object.keys(ident.split_queries ?? {}).length > 0 && (
+                <> {t("scenarioDetail.prisma.perSourceCapParts")
+                  .replace("{sources}", Object.entries(ident.split_queries ?? {})
+                    .map(([s, parts]) => `${SOURCE_LABELS_MAP[s] ?? s} (${parts.length})`).join(", "))}</>
+              )}
             </div>
           )}
           {/* La date de la recherche (PRISMA-S, item 9) : elle était stockée avec les

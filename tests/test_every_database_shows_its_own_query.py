@@ -75,11 +75,14 @@ def test_pubmed_alone_keeps_its_field_tags():
 
 def test_pubmed_takes_the_strategy_s_own_pubmed_variant():
     """A strategy carries a MeSH-tagged variant for PubMed and a portable one for the rest.
-    The plan must show PubMed the former: showing it the latter would be a query it never
-    receives, and the point of this panel is that it cannot lie."""
+    The plan must show PubMed the former, OR-ed with the portable boolean as the search
+    sends it (its recall fix, `pubmed_source_query`): showing the variant alone was a query
+    PubMed never receives, and the point of this panel is that it cannot lie."""
     pubmed_only = '"Influenza in Birds"[Majr] AND "Occupational Exposure"[Majr]'
     plan = _plan(SHORT, pubmed=pubmed_only)
-    assert plan["pubmed"]["sent"] == [pubmed_only]
+    portable = " ".join(S._strip_field_tags(SHORT).split())
+    assert plan["pubmed"]["sent"] == [f"({pubmed_only}) OR ({portable})"]
+    assert plan["pubmed"]["sent"] == [S.pubmed_source_query(SHORT, pubmed_only)]
     assert plan["openalex"]["sent"] != [pubmed_only], "the portable boolean, not PubMed's"
 
 
@@ -138,11 +141,17 @@ def test_the_plan_sends_what_the_search_derives_and_cannot_drift_from_it():
     assert plan["europepmc"]["sent"] == [epmc_query(LONG)]
     # CORE: the clean boolean in a POST body, whatever its length.
     assert plan["core"]["sent"] == [clean]
-    # OpenAlex and ClinicalTrials.gov: split on the URL limit with the generic renderer.
+    # ClinicalTrials.gov: split on the URL limit with the generic renderer.
     assert plan["clinicaltrials"]["sent"] == S._split_boolean(
         portable, S.URL_QUERY_MAX_ENCODED, measure=S._url_encoded_len)
+    # OpenAlex: split on the URL limit AND its operator cap, as the search does (it
+    # refuses a query of too many operators even when it fits the URL). The plan used to
+    # split it on the URL alone, and this test pinned that wrong side (audit A2-13).
     assert plan["openalex"]["sent"] == S._split_boolean(
-        portable, S.URL_QUERY_MAX_ENCODED, measure=S._url_encoded_len)
+        portable, S.URL_QUERY_MAX_ENCODED, measure=S._url_encoded_len,
+        max_operators=S.OPENALEX_MAX_OPERATORS, max_parts=S.OPENALEX_SPLIT_MAX_PARTS)
+    assert plan["openalex"]["sent"] == S._url_source_parts("openalex", portable)
+    assert all(S._count_operators(p) <= S.OPENALEX_MAX_OPERATORS for p in plan["openalex"]["sent"])
     # Semantic Scholar and arXiv: their own compilers, their own split.
     assert plan["semantic_scholar"]["sent"] == S._split_boolean(
         portable, S.S2_MAX_QUERY_ENCODED, render=S._boolean_to_s2, measure=S._url_encoded_len)
@@ -211,7 +220,9 @@ def test_the_plan_describes_the_strategy_the_search_sends_not_the_question_typed
     assert body["query_chars"] == len(SHORT)
     plan = {r["source"]: r for r in body["plan"]}
     assert plan["openalex"]["how"] == "whole", "the boolean reaches OpenAlex, not keywords"
-    assert plan["pubmed"]["sent"] == [SHORT]
+    # The pasted strategy is its own PubMed variant, OR-ed with its untagged form.
+    portable = " ".join(S._strip_field_tags(SHORT).split())
+    assert plan["pubmed"]["sent"] == [f"({SHORT}) OR ({portable})"]
     assert body["pubmed_query"] == SHORT
 
 
