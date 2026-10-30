@@ -128,14 +128,14 @@ describe("the provider of the chat calls", () => {
     expect(said("chat")).toHaveTextContent(`${L.provider.claudeEffort.replace("{effort}", "low")}, ${L.provider.thinkingAdaptive}`);
     expect(within(screen.getByTestId("provider-role-embedding")).queryByTestId("provider-claude-settings")).toBeNull();
     expect(screen.getByTestId("provider-effort-note")).toHaveTextContent(L.provider.effortNote);
-    // The row of the reasoning effort says, in both languages, that it reaches OpenAI's models only.
-    expect(L.settings.LLM_REASONING_EFFORT.effect).toMatch(/OpenAI's models/);
-    expect(L.settings.LLM_REASONING_EFFORT.effect).toMatch(/Claude's models ignore it/);
-    expect(fr.admin.limits.settings.LLM_REASONING_EFFORT.effect).toMatch(/modèles d'OpenAI/);
-    expect(fr.admin.limits.settings.LLM_REASONING_EFFORT.effect).toMatch(/Les modèles Claude l'ignorent/);
+    // The row of the reasoning effort says, in both languages, what it does to each provider.
+    expect(L.settings.LLM_REASONING_EFFORT.effect).toMatch(/OpenAI: above none/);
+    expect(L.settings.LLM_REASONING_EFFORT.effect).toMatch(/Claude: from low to max/);
+    expect(fr.admin.limits.settings.LLM_REASONING_EFFORT.effect).toMatch(/OpenAI : au-delà de none/);
+    expect(fr.admin.limits.settings.LLM_REASONING_EFFORT.effect).toMatch(/Claude : de low à max/);
   });
 
-  it("says a change of the reasoning effort reaches nothing while Claude answers", () => {
+  it("says what a change of the reasoning effort does to Claude while it answers", () => {
     const effort: LimitSetting = { ...PROVIDER, name: "LLM_REASONING_EFFORT", value: "none",
       fallback: { value: "none", source: "default" }, default: "none",
       choices: ["none", "low", "medium", "high", "xhigh", "max", "default"] };
@@ -148,8 +148,8 @@ describe("the provider of the chat calls", () => {
       view.unmount();
       return text;
     };
-    expect(save(ctx({ current: "anthropic" }))).toContain(L.confirmEffortOpenAiOnly);
-    expect(save(ctx({ current: "openai" }))).not.toContain(L.confirmEffortOpenAiOnly);
+    expect(save(ctx({ current: "anthropic" }))).toContain(L.confirmEffortClaude);
+    expect(save(ctx({ current: "openai" }))).not.toContain(L.confirmEffortClaude);
   });
 
   it("names the provider in the interface's words in the history, the reset button and its confirmation", () => {

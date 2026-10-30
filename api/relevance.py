@@ -18,13 +18,10 @@ from .core import (
     _OPENAI_QUOTA_COOLDOWN_UNTIL,
     _OPENAI_ROLE_PAUSE,
     _env_int,
-    _is_openai_quota_error,
     _job_is_active,
     _msg,
-    _openai_in_cooldown,
     _openai_pause_reason,
     _pause_after_llm_error,
-    _trip_openai_cooldown,
     app,
     engine,
     logger,
@@ -671,7 +668,8 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
         rep["partial"], rep["partial_reason"] = True, "query_embedding"
         # Le rôle du modèle appelé : un modèle d'embedding refusé (403, 404) ne met en pause
         # que l'embedding, et non le PICO, la métadonnée ni l'extraction (cf.
-        # core._pause_after_llm_error) ; le quota, la clé et le frein, tout le processus.
+        # core._pause_after_llm_error) ; le quota et la clé, tous les rôles qu'OpenAI sert
+        # (l'embedding seul quand le chat est passé à Claude) ; le frein, tout le processus.
         _pause_after_llm_error(_e, role="embedding")
         if _openai_pause_reason("embedding") is not None:
             rep["retry_after_s"] = _embedding_pause_left_s()
@@ -1658,7 +1656,7 @@ def _embed_query_vector(query: str) -> str | None:
     de texte intégral par pertinence à la requête du scénario."""
     if not query or not query.strip():
         return None
-    if not os.getenv("OPENAI_API_KEY") or _openai_in_cooldown():
+    if not os.getenv("OPENAI_API_KEY") or _openai_pause_reason("embedding") is not None:
         return None
     try:
         from llm_usage import MeteredOpenAI as _OAI2
@@ -1668,8 +1666,7 @@ def _embed_query_vector(query: str) -> str | None:
         ).data[0].embedding
         return "[" + ",".join(str(x) for x in _emb) + "]"
     except Exception as _e:
-        if _is_openai_quota_error(_e):
-            _trip_openai_cooldown()
+        _pause_after_llm_error(_e, role="embedding")
         logger.warning(f"_embed_query_vector: {_e}")
         return None
 

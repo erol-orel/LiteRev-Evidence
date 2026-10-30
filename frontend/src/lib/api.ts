@@ -3111,6 +3111,13 @@ export interface UserScenarioPipelineStatus {
   current_step?: string;
   // Le texte intégral, le PICO et les métadonnées attendent qu'une personne choisisse le seuil.
   waiting_threshold?: boolean;
+  /** How many articles the default threshold keeps, over `auto_enrich_max`: above it the paid
+   *  steps wait for a chosen threshold; at or under it they run alone. */
+  waiting_threshold_articles?: number;
+  auto_enrich_max?: number;
+  /** No article could be scored (the embeddings were refused): nothing is relevant yet, and
+   *  a threshold cannot help. A new scenario's pipeline runs again once they work. */
+  unranked?: boolean;
   // Des étapes payantes ont été refusées par le plafond quotidien de dépense OpenAI : « auto »,
   // le pipeline d'un scénario neuf reprend seul le lendemain ; « manual », on le relance.
   waiting_budget?: "auto" | "manual" | null;
