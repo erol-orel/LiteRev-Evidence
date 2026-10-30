@@ -290,6 +290,43 @@ required for the app to run - they're guardrails.
   is not kept and reads its vectors again at each retraining, which the background
   worker starts at most once every 30 s per scenario (`RETRAIN_MIN_INTERVAL_S`). Each
   retraining logs `learned ranking <scenario>: ... in N s`.
+- **Where the memory goes (WP-19).** The end of every search and of every pipeline step
+  that ends writes one line with the process's size:
+  ```bash
+  journalctl -u literev-api --since "-24h" | grep "rss_mb="
+  # rss_mb=612.4 peak_mb=1210.9 after pipeline step clustering (done) (usr-...)
+  ```
+  A growth that stays after a step is dated and placed there. To name the lines that hold
+  it, trace the allocations with the **admin** key (`ADMIN_API_KEY`, header
+  `X-Admin-Key`, section 10a; the write key does not open it, and the route answers 404
+  where no admin key is set):
+  ```bash
+  # start tracing (it costs memory and time on every allocation: stop it when done)
+  curl -s -X POST -H "X-Admin-Key: $ADMIN_KEY" "http://127.0.0.1:8000/admin/memory/tracemalloc"
+  # ... use the application for a while, then read what grew since the start
+  curl -s -H "X-Admin-Key: $ADMIN_KEY" "http://127.0.0.1:8000/admin/memory/tracemalloc?limit=25" | python3 -m json.tool
+  # (?group_by=traceback shows who called the line; ?group_by=filename sums per file)
+  curl -s -X DELETE -H "X-Admin-Key: $ADMIN_KEY" "http://127.0.0.1:8000/admin/memory/tracemalloc"
+  ```
+  `growth` lists the lines whose live allocations grew most since the POST, `top` those
+  holding the most now, `job_records` how many records each in-memory job registry
+  holds. A finished job record is forgotten an hour after it ended (`JOB_RECORD_TTL_S`);
+  a status route then answers `not_started`, as after a restart.
+- **UMAP runs in a process of its own**, started for each clustering and killed at
+  `UMAP_TIMEOUT_S` (60 s); above `UMAP_MAX_DOCS` (8,000) articles it is not started. The
+  map is then a PCA projection with K-Means groups, and its title and caption say so.
+  Measured on 4 cores and 1,536-dimension vectors: about 12 s to start (imports and
+  numba's compilation, paid at each clustering since the API no longer keeps UMAP warm),
+  then 5.5 s per thousand articles (30 s for `CLUSTER_MAX_DOCS`, 3,000), and up to
+  450 MB at 3,000 articles in the child, given back when it ends. A slower server that
+  times out at 3,000: raise `UMAP_TIMEOUT_S` in the canonical env file, or lower
+  `CLUSTER_MAX_DOCS`.
+- **Capped files say so.** The model's export carries at most 50,000 rows of its dataset
+  (`rows_truncated`, `X-Dataset-Rows` and `X-Dataset-Rows-Total`, the workbook's
+  "Dataset (first N rows)" sheet and Export notes; the dashboard says it after the
+  download); the brief's PDF lists the 50 most relevant articles under the counts of the
+  whole relevant subset, and says where the complete list is (the export of the relevant
+  articles). The article exports have no cap: they stream.
 - `scripts/audit_scenario.py` cross-checks every number the interface shows for
   one scenario (card count, header total, PRISMA arithmetic and screened count,
   embedding status, clustering sizes and language, threshold, cached artefacts)
@@ -450,8 +487,9 @@ Then:
   in the language of the toggle at that moment; a tab opened under the other toggle
   regenerates its text on the spot (LLM, 10-40 s). Switch the toggle first, then run the
   searches or the preflight with `--lang`;
-- **after a restart** the API compiles the UMAP/HDBSCAN kernels by itself in the
-  background (about 30 s, `WARM_ON_STARTUP=1`) and relaunches the searches and
+- **after a restart** the API warms HDBSCAN by itself in the background
+  (`WARM_ON_STARTUP=1`; UMAP runs in a process of its own and compiles there, about 12 s
+  at each clustering, section 7a′) and relaunches the searches and
   pipelines the restart interrupted (`RESUME_ON_STARTUP=1`) of NEW scenarios only:
   never through a full pipeline (`pipeline_done_at` empty) and created less than
   `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago, within `PIPELINE_RESTART_BUDGET` (3)
@@ -583,7 +621,9 @@ and that address gets 429 for the rest of the window.
    (`localStorage`, its own entry, apart from the write key); "Forget the monitor key" in the
    panel removes it. Without a stored key nothing of the monitor renders, for anyone.
 
-Every method and every sub-path of `/admin/monitor` and `/admin/limits` meets the key's gate
+The same key opens `/admin/memory/tracemalloc`, the allocation tracing of section 7a′.
+
+Every method and every sub-path of `/admin/monitor`, `/admin/limits` and `/admin/memory` meets the key's gate
 before the router: without the key, a wrong method or a trailing slash answers 404 (no key on
 the server) or 401, never 405 or a redirect that would show the routes exist.
 

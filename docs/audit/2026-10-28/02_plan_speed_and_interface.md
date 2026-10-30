@@ -162,6 +162,42 @@ Same conventions as part 1.
   `rss_mb` stays flat over a week of normal use.
 - Pin: the generator-based export tests in `tests/test_exports.py`; the SQL-versus-Python
   agreement matrix for `_needs_extraction`; a unit test that a finished job record expires.
+- As built: the count and the rows of an export are read in one REPEATABLE READ snapshot
+  (`exports.SnapshotRows`), so the header, the JSON `meta` and the Markdown heading
+  cannot disagree with the rows, and every subset export (cluster, concepts, selection,
+  subset) streams too, its bibliographic fields in the same statement. The old workbook
+  writer was quadratic as well as whole (`ws[ws.max_row]` after each row: 35 s for 8,000
+  rows). `extraction_status` does not reuse the digest's head query: it reports more
+  (waiting for a full text, the re-reads on offer, the given up split three ways, the
+  observations and dropped rows) and the digest counts some of them by other rules (its
+  given up are the unread only, its `truncated` matches the string "true"), so it has its
+  own statement over SQL twins of `_needs_extraction`, `_waiting_for_fulltext`, `_given_up`
+  and `_upgradable`, held to the Python by an agreement matrix of 1,980 row states under
+  three text limits (`tests/test_extraction_status_is_counted_in_sql.py`), the extraction
+  detoasted once per row. `_relevant_rows` also stays for the variable gap and the quote
+  check, which read the extractions themselves. The panel refetches its list only when the
+  run's progress moved, still at most every third tick; its port to `pollJob` is WP-23's.
+  An upload checks every size first, so a file over the limit still answers 413 before
+  anything is added; its synchronous worst case is unchanged (no time budget across
+  files). No screen links the server's brief PDF (the interface builds its own in the
+  browser): the URL helper passes the language, and the PDF says its cap itself, in a note
+  and in X-Brief-Articles headers. The model export's cap is said in the JSON, the headers,
+  the workbook and the dashboard, and the file is read once. The knowledge graph and the
+  PICO list stayed in their format: rebuilt at production's size, 4.14 MB and 1.23 MB raw
+  travel as 0.37 MB and about 0.38 MB gzip (`tests/test_the_large_payloads_travel_under_a_megabyte.py`).
+  UMAP got both remedies: a process of its own killed at `UMAP_TIMEOUT_S`, and not started
+  above `UMAP_MAX_DOCS` (8,000), measured locally at 12 s plus 5.5 s per thousand articles;
+  the API no longer warms UMAP, which held 220 MB from startup (445 MB resident after the
+  warm-up, 224 MB without). Articles without a vector are left out and counted when most
+  articles have one; when fewer than half do, the map is drawn from TF-IDF for all, rather
+  than from a minority. The quantile forest's ceiling is twofold: chunks of at most 500,000
+  weights inside `predict`, and 10,000 rows per prediction request. Sixteen job registries
+  expire their finished records (`core.register_job_registry`), swept from the request path;
+  the tracemalloc route is `/admin/memory/tracemalloc`, behind the admin key. Measured
+  locally: a whole-corpus XLSX of 41,000 synthetic articles left the process 27 MB above
+  its start (33 MB peak; the CSV +7 MB, the JSON +6 MB, against +518 and +500 MB peak
+  before); `extraction_status` on 1,000 extracted articles of 16 KB, 29 ms median (153 ms
+  before). The week-long `rss_mb` reading needs production.
 - Effort: L (two to three days).
 
 ### WP-20. The learned ranking retrain
