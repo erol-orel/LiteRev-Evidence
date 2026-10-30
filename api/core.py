@@ -1030,6 +1030,31 @@ def _pause_claude_roles(seconds: int, reason: str) -> None:
             _pause_openai_role(claude_role, seconds, reason)
 
 
+def _pause_openai_account(seconds: int = _CREDIT_PAUSE_S, reason: str | None = None) -> None:
+    """The pause a refusal of the OpenAI account sets (its quota or credit spent, its key
+    refused): the common pause while OpenAI answers every chat role, as before. Once the owner
+    has switched them to Claude, only the roles OpenAI still answers: the embedding role, and a
+    chat role an `LLM_CLAUDE_MODEL_*` keeps on an OpenAI model. On 30 October 2026, the OpenAI
+    credit spent, each refused embedding set the common pause, which every role reads first
+    (`_openai_pause_reason`): the PICO, the extraction and the briefs Claude answers stopped
+    with the embeddings, five minutes at a time, again and again. The mirror of
+    `_pause_claude_roles`. Without `reason`, the quota's, written as the common pause reads it,
+    so the monitor and a switch of provider (`_is_provider_refusal_reason`) read both alike."""
+    from llm_usage import CLAUDE_ROLES, is_claude_model, model_for
+    on_openai = []
+    for role in CLAUDE_ROLES:
+        try:
+            on_claude = is_claude_model(model_for(role))
+        except Exception:                                     # noqa: BLE001 - jamais bloquant
+            on_claude = False
+        if not on_claude:
+            on_openai.append(role)
+    if len(on_openai) == len(CLAUDE_ROLES):
+        _trip_openai_cooldown(seconds, reason)
+    else:
+        _pause_openai_roles(("embedding", *on_openai), seconds, reason or "the quota circuit breaker is open")
+
+
 def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
     """La pause qu'un appel refusé pose sur les appels OpenAI d'arrière-plan de ce processus ;
     `role` est celui du modèle appelé (`llm_usage.model_for`).
@@ -1086,7 +1111,7 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
         _pause_claude_roles(OPENAI_SHORT_COOLDOWN_S,
                             f"calls refused by the provider (configuration): {str(exc)[:200]}")
     elif _is_openai_quota_error(exc):
-        _trip_openai_cooldown()
+        _pause_openai_account()
     elif isinstance(exc, LLMCallBlocked):
         _resumes_at = getattr(exc, "resumes_at", None)
         _seconds = OPENAI_SHORT_COOLDOWN_S
@@ -1105,7 +1130,7 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
         else:
             _trip_openai_cooldown(_seconds, reason=_reason)
     elif is_key_llm_error(exc):
-        _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S,
+        _pause_openai_account(OPENAI_SHORT_COOLDOWN_S,
                               reason=f"calls refused by the provider (configuration): {str(exc)[:200]}")
     elif is_configuration_llm_error(exc):
         _pause_openai_role(role, OPENAI_SHORT_COOLDOWN_S,
