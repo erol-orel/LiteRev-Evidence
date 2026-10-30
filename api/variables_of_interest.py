@@ -48,7 +48,7 @@ from .geography import geography
 from .pico_map import FINDING_DIRECTIONS
 from .pooling import display_names, display_path
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
-                             relevant_gate_sql, screening_status_sql)
+                             has_fulltext_chunk_sql, relevant_gate_sql, screening_status_sql)
 from .study_design import design_label, level_label
 from .subsets import _cluster_membership, _design_membership
 from .variables import epi_has_value_sql
@@ -179,7 +179,9 @@ def _head_counts(conn, scenario_id: str, thr: float) -> dict[str, int]:
                COUNT(*) FILTER (WHERE COALESCE(TRIM(d.publication_type), '') <> '') AS publication_type,
                COUNT(*) FILTER (WHERE COALESCE(TRIM(d.source), '') <> '') AS source_db,
                COUNT(*) FILTER (WHERE d.open_access IS NOT NULL) AS open_access,
-               COUNT(*) FILTER (WHERE d.has_fulltext IS TRUE) AS has_fulltext,
+               -- A full text HELD (a stored chunk, `has_fulltext_chunk`), never the
+               -- `has_fulltext` link flag the enrichment sets on an open-access link alone.
+               COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('d')}) AS has_fulltext,
                COUNT(*) FILTER (WHERE d.citation_count IS NOT NULL) AS citations,
                COUNT(*) FILTER (WHERE COALESCE(TRIM(d.doi), '') <> '') AS has_doi,
                COUNT(*) FILTER (WHERE {screened} IN ('included', 'excluded')) AS screening,
@@ -237,7 +239,7 @@ _VALUE_SOURCES: tuple[tuple[str, str], ...] = (
     ("finding_direction", "COALESCE(NULLIF(TRIM(d.pico_json->>'finding_direction'), ''), '')"),
     ("read_from", "COALESCE(NULLIF(TRIM(d.extraction_json->>'source'), ''), '')"),
     ("open_access", "CASE WHEN d.open_access IS TRUE THEN 'yes' WHEN d.open_access IS FALSE THEN 'no' ELSE '' END"),
-    ("has_fulltext", "CASE WHEN d.has_fulltext IS TRUE THEN 'yes' ELSE 'no' END"),
+    ("has_fulltext", f"CASE WHEN {has_fulltext_chunk_sql('d')} THEN 'yes' ELSE 'no' END"),
     ("math_model", "COALESCE(NULLIF(TRIM(d.extraction_json->'ref'->>'math_model'), ''), '')"),
     ("year", "COALESCE(d.year::text, '')"),
 )

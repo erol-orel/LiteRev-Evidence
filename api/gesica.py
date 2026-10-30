@@ -15,7 +15,8 @@ from gesica_i18n import localize_gesica as _localize_gesica
 from .core import _msg, app, engine, logger
 from .documents import _extract_gesica_evidence
 from .corpus import _canonical_source
-from .scenario_store import CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, cross_encoder_enabled, screening_status_sql
+from .scenario_store import (CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, cross_encoder_enabled, has_fulltext_chunk_sql,
+                             screening_status_sql)
 
 # GESICA_ENRICHED et GESICA_SCENARIO_METADATA sont désormais stockés en base de données (user_scenarios is_system=TRUE)
 # Les imports statiques ci-dessous sont conservés pour compatibilité ascendante uniquement
@@ -702,13 +703,11 @@ def get_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dic
     """
     with engine.connect() as conn:
         meta = _localize_gesica(_get_db_gesica_scenario_or_404(scenario_id, conn), lang)
-        stats = conn.execute(text("""
+        # A full text held: the stored flag (`has_fulltext_chunk`), never a probe per row.
+        stats = conn.execute(text(f"""
             SELECT
                 COUNT(*) AS total,
-                SUM(CASE WHEN EXISTS (
-                    SELECT 1 FROM document_chunk c
-                    WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-                ) THEN 1 ELSE 0 END) AS with_fulltext,
+                SUM(CASE WHEN {has_fulltext_chunk_sql('d')} THEN 1 ELSE 0 END) AS with_fulltext,
                 COUNT(DISTINCT d.year) AS years_covered,
                 COUNT(DISTINCT d.journal) AS journals_count,
                 MIN(d.year) FILTER (WHERE d.year BETWEEN 1800 AND EXTRACT(YEAR FROM CURRENT_DATE)::int) AS year_min,
@@ -810,13 +809,10 @@ def get_corpus_stats_by_year_named() -> dict[str, Any]:
         """)).mappings().all()
 
         # Articles par scénario ET par source (heatmap) + nombre en texte intégral.
-        rows_heatmap = conn.execute(text("""
+        rows_heatmap = conn.execute(text(f"""
             SELECT ars.scenario_id, d.source,
                    COUNT(*) AS count,
-                   COUNT(*) FILTER (WHERE EXISTS (
-                       SELECT 1 FROM document_chunk c
-                       WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-                   )) AS fulltext
+                   COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('d')}) AS fulltext
             FROM literature_document d
             JOIN article_scenarios ars ON ars.document_id = d.id
             WHERE d.is_duplicate IS NOT TRUE

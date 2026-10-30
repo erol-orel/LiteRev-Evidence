@@ -6,6 +6,7 @@ tools and tests.
 from __future__ import annotations
 
 import datetime as _dt
+import os
 from typing import Any, Optional
 
 from fastapi import HTTPException
@@ -208,24 +209,82 @@ def has_fulltext_chunk_sql(doc: str = "d") -> str:
     lien, sans un mot de texte derrière. La question s'écrivait de trois façons (le
     drapeau, un seul type de morceau, les deux types), dans le digest, le panneau de
     complétude, l'enrichissement, les compteurs, le portrait et l'extraction, et leurs
-    chiffres ne s'accordaient pas (audit A5-11). VRAI ou FAUX, jamais NULL. Pur."""
-    return (f"EXISTS (SELECT 1 FROM document_chunk _ftc WHERE _ftc.document_id = {doc}.id"
-            f" AND _ftc.chunk_type IN ({_fulltext_types_sql()}))")
+    chiffres ne s'accordaient pas (audit A5-11). VRAI ou FAUX, jamais NULL. Pur.
 
-
-def held_fulltext_ids_sql() -> str:
-    """Les documents dont on DÉTIENT le texte intégral, en UN ensemble : la règle même de
-    `has_fulltext_chunk_sql`, écrite pour un `id IN (...)` dans un WHERE, que PostgreSQL
-    lit une fois (une semi-jointure, servie par `ix_doc_chunk_type`). Le prédicat corrélé
-    posé dans un `COUNT(*) FILTER` est sondé ligne à ligne : sur le million de lignes de la
-    bibliothèque, deux sondes par ligne pour le seul statut global de l'enrichissement.
-    Pur."""
-    return (f"SELECT _fth.document_id FROM document_chunk _fth"
-            f" WHERE _fth.chunk_type IN ({_fulltext_types_sql()})")
+    Elle se lit sur la COLONNE `literature_document.has_fulltext_chunk`, que la base tient
+    juste par ses triggers sur `document_chunk` (`schema_boot._ensure_fulltext_chunk_flag`),
+    et non plus par un EXISTS corrélé sur les morceaux : sondé ligne à ligne dans les
+    prédicats du worker et des panneaux, il empêchait les plans parallèles (la requête du
+    worker passait de 2 à 10 s, le statut global de 1,3 à 5,2 s). La règle ne change pas :
+    un morceau de type `FULLTEXT_CHUNK_TYPES` rangé, et rien d'autre."""
+    return f"({doc}.has_fulltext_chunk IS TRUE)"
 
 
 def _fulltext_types_sql() -> str:
     return ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
+
+
+#: Les erreurs du téléchargement (un service sans réponse, le serveur en panne) après
+#: lesquelles l'issue du texte intégral est tenue pour DÉFINITIVE : l'article est lu, une
+#: fois, depuis son résumé. Une seule erreur ne suffit pas, elle se lève souvent au passage
+#: suivant (un budget OpenAlex épuisé jusqu'à minuit UTC, un 429 de Semantic Scholar) ; et
+#: une erreur ne compte qu'ESPACÉE de la précédente de `pipeline.FULLTEXT_ERROR_RETRY_S`
+#: (`pipeline._stamp_fulltext_check`) : redemandée aussitôt, c'est la même panne.
+FULLTEXT_SETTLE_ERRORS = max(1, int(os.getenv("FULLTEXT_SETTLE_ERRORS", "2") or 2))
+#: Le seul contexte dont l'étape du texte intégral cherche les textes (le lot, la relance de
+#: fond des erreurs, le bouton de l'extraction : `ld.project_context = 'literev'`).
+FULLTEXT_PROJECT_CONTEXT = "literev"
+
+
+def fulltext_settled_sql(doc: str = "d") -> str:
+    """« L'issue du texte intégral de `doc` est DÉFINITIVE » : un texte est rangé, ou l'étape
+    du texte intégral a essayé et tranché qu'aucun ne viendra.
+
+    VRAI quand un morceau de texte intégral est rangé (`has_fulltext_chunk_sql`) ; quand la
+    dernière tentative n'a trouvé aucun texte lisible en accès ouvert (`not_found`) ou a
+    refusé une page qui n'était pas l'article (`refused`, api/fulltext_check.py) ; quand les
+    tentatives ont échoué en erreur FULLTEXT_SETTLE_ERRORS fois d'affilée, chaque erreur
+    comptée espacée de la précédente (`pipeline._stamp_fulltext_check`) ; et pour une
+    tentative datée avant que l'issue soit écrite (`fulltext_checked_at` sans
+    `fulltext_outcome`, WP-10). Un lien connu dont le texte ne se lit pas est `not_found` :
+    `oa_url_found_at` n'y ajoute rien. Et pour un article hors du contexte `literev`
+    (FULLTEXT_PROJECT_CONTEXT) : aucune étape ne cherche son texte (le lot, la relance de fond
+    et le bouton ne prennent que ce contexte, `pipeline.rows_waiting_for_fulltext`), et il
+    attendait, pertinent, une issue qui ne viendrait jamais, sans être jamais lu.
+
+    C'est la porte du « lire une fois » : l'extraction n'appelle le modèle pour un article
+    qu'une fois cette issue connue, pour ne pas le lire dans son résumé puis de nouveau quand
+    son texte arrive (les 2,6 appels par article pertinent de la facture du 28 octobre). Le
+    panneau de complétude lit la même règle pour sa ligne « textes intégraux ». VRAI ou
+    FAUX, jamais NULL. Pur."""
+    return (f"COALESCE({has_fulltext_chunk_sql(doc)}"
+            f" OR {doc}.project_context IS DISTINCT FROM '{FULLTEXT_PROJECT_CONTEXT}'"
+            f" OR {doc}.fulltext_outcome IN ('not_found', 'refused')"
+            f" OR ({doc}.fulltext_outcome = 'error'"
+            f" AND COALESCE({doc}.fulltext_errors, 0) >= {int(FULLTEXT_SETTLE_ERRORS)})"
+            f" OR ({doc}.fulltext_outcome IS NULL AND {doc}.fulltext_checked_at IS NOT NULL), FALSE)")
+
+
+def scores_stale_sql(sid: str = ":sid", rerank: bool = False) -> str:
+    """« Les scores de ce scénario répondent à une AUTRE question que la sienne » : la
+    question de scoring a été changée sur un corpus déjà scoré (`scores_question_sha`,
+    posée par `relevance.mark_scoring_question`), et aucun balayage complet n'a encore été
+    enregistré pour elle (`scenario_score_pass`, le score sémantique, et le cross-encoder
+    quand `rerank`, c'est-à-dire quand il est allumé).
+
+    Enregistrer la question ne rescore rien : jusqu'au prochain balayage complet, le
+    sous-ensemble pertinent est celui de l'ANCIENNE question, et `corpus_moved_at` ne bouge
+    pas. L'extraction le lit avant chaque appel payant (dans l'instruction qui prend
+    l'article) et ne paie rien tant que c'est vrai : 55 à 65 % des appels des 36 heures de la
+    facture du 28 octobre sont allés à des articles qu'aucun scénario ne comptait plus,
+    la question ayant été régénérée deux heures avant chaque rafale. FAUX sans ligne de
+    réglages ou sans marque. VRAI ou FAUX, jamais NULL. Pur."""
+    kinds = ("semantic", "rerank") if rerank else ("semantic",)
+    missing = " OR ".join(
+        f"NOT EXISTS (SELECT 1 FROM scenario_score_pass _sp WHERE _sp.scenario_id = _ssq.scenario_id"
+        f" AND _sp.kind = '{k}' AND _sp.query_sha = _ssq.scores_question_sha)" for k in kinds)
+    return (f"COALESCE((SELECT _ssq.scores_question_sha IS NOT NULL AND ({missing})"
+            f" FROM scenario_settings _ssq WHERE _ssq.scenario_id = {sid}), FALSE)")
 
 
 def screening_status_sql(doc: str = "d", link: str = "ars") -> str:

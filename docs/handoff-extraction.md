@@ -157,11 +157,26 @@ Add `?max_articles=5` for a trial. A full run costs model credits. In the browse
 badge to store the write key; without it the app is read-only, and the five write actions each show an
 explanatory line rather than a dead button.
 
-Note: the run endpoint has no `force` parameter and skips any row already at the current extraction
-version, so a re-run will not revisit extracted papers unless the version changes. `?retry_given_up=true`
-gives back their attempts to the relevant articles given up after three failures, once their cause
-is fixed. A paper whose answer overflows the 8 000-token ceiling is asked once more for a condensed
-answer (at most 50 rows) and is marked `condensed`.
+Note: a paper is read ONCE (docs/ops-runbook.md, section 19). It is extracted when the outcome of its
+full text is definitive (a text stored, or the full-text step settled that none will come); until then
+it waits, and the run started by the button first fetches the texts it waits for. A source that did not
+answer settles nothing until it fails again six hours later (the same outage, asked again at once, is
+not counted): the background worker asks it again then, and reads it. A re-run skips any
+row already extracted at the current version, unless its text was cut under a smaller limit; a paper
+read from its abstract is NOT read again by itself when its full text arrives later: that re-read is
+`?reread_fulltext=true`, priced beforehand (`n_upgradable`, `upgrade_estimate_usd` in the status).
+`?retry_given_up=true` gives back their attempts to the relevant articles given up after three
+failures, once their cause is fixed. An answer cut at the 24 000-token ceiling keeps its complete rows
+(`salvaged`); only one cut before its coverage, or looping, is asked once more for a condensed answer
+(at most 50 rows, marked `condensed`). Each paid call first claims the article and checks it is still
+relevant and still needed, so two runs never pay for the same paper and a rescore during a run never
+pays for an article it dropped. A scoring question saved on a scored corpus rescores nothing: until a
+full score pass answers it, the subset is the old question's, so no call is paid (a run in flight
+stops, `stopped: scores_stale`; a new one answers `status: scores_stale`). A screening decision or a
+threshold change during a run stops nothing: the run lists the subset once more when its list is read,
+and a start asked while it runs is queued on it. A job calls an article at most once, and two read
+timeouts in a row (a billed answer that did not come in time) give it up (`n_given_up_timeout`); a
+connect timeout or a gateway's 504 costs the article nothing.
 
 ## Not done yet
 

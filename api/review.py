@@ -14,8 +14,8 @@ from sqlalchemy import text
 
 from .core import app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
-                             _get_user_scenario_or_404, has_abstract_sql, relevant_gate_sql,
-                             relevant_gate_tail_sql, screening_status_sql)
+                             _get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
+                             relevant_gate_sql, relevant_gate_tail_sql, screening_status_sql)
 from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
 from .double_blind import _write_ars_screening
 from .enrichment import pico_confidence_sql, pico_done_sql, weak_pico_sql
@@ -208,10 +208,9 @@ def get_user_scenario_prisma(
                 -- full text - RESTREINT à l'ensemble de preuves (≥ seuil OU inclus
                 -- manuellement, hors exclus), pas au corpus entier : sinon le "X of Y"
                 -- du PRISMA pouvait dépasser Y (le fameux "5 of 4").
-                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND EXISTS (
-                    SELECT 1 FROM document_chunk c
-                    WHERE c.document_id = d.id AND c.chunk_type = 'fulltext_section'
-                ) AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                           AND {has_fulltext_chunk_sql('d')}
+                           AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
                   THEN 1 ELSE 0 END) AS with_fulltext,
                 -- embeddings : MÊME sous-ensemble non dupliqué que les étapes
                 -- post-identification ci-dessus. Sans le filtre, la carte PRISMA pouvait

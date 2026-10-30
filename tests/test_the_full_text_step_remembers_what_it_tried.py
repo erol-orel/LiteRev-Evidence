@@ -126,7 +126,7 @@ def _later(conn, secs: int) -> None:
 def test_a_second_download_over_the_same_failing_rows_fetches_nothing(seeded, monkeypatch):
     asked: list = []
 
-    def _nothing(row):
+    def _nothing(row, accept=None):
         asked.append(row["id"])
         return None, None, ["unpaywall:not_oa(is_oa=False)"]
     monkeypatch.setattr(P, "_fulltext_of", _nothing)
@@ -150,7 +150,7 @@ def test_a_second_download_over_the_same_failing_rows_fetches_nothing(seeded, mo
 
 # ── A5-26: a service failure is an error, a missing open-access text is not ─────
 def test_a_service_failure_is_an_error_and_a_missing_text_is_not(seeded, monkeypatch):
-    def _fail(row):
+    def _fail(row, accept=None):
         if row["id"] == 9861:
             raise RuntimeError("unpaywall: connection reset")
         return None, None, ["pmcid:not_resolved"]
@@ -333,7 +333,8 @@ def test_a_known_copy_whose_host_does_not_answer_is_an_error_and_comes_back(seed
     pdfs.clear()
     monkeypatch.setattr(requests, "get", lambda url, **kw: pdfs.append(url) or _Host(200, b"%PDF-1.7\n" + b"x" * 2000))
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(
-        returncode=0, stdout="Avian influenza persists in the environment of poultry farms. " * 40))
+        returncode=0, stdout=("Avian influenza persists in the environment of poultry farms. " * 40
+                              + "Methods. Litter was sampled. Results. 12 of 40 positive. References. 1. Smith J. 2020.")))
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["fetched"], rep["errors"], rep["not_available"], rep["total"]) == (2, 0, 0, 2)
     assert sorted(pdfs) == ["https://oa.example.org/one.pdf", "https://oa.example.org/two.pdf"]
@@ -395,7 +396,7 @@ def test_the_panel_counts_to_do_what_the_batch_takes(seeded, monkeypatch):
     taken = [r["id"] for r in P.rows_without_fulltext(SID, "all")]
     assert taken == [9862, 9863] and status["fulltext"]["todo"] == len(taken)
     assert P.fulltext_todo_sql() in main._scope_counts_sql()
-    monkeypatch.setattr(P, "_fulltext_of", lambda row: (None, None, ["unpaywall:http_404"]))
+    monkeypatch.setattr(P, "_fulltext_of", lambda row, accept=None: (None, None, ["unpaywall:http_404"]))
     rep = main.fetch_fulltext_batch(scenario_id=SID, limit=None, scope="all", progress=None)
     assert (rep["total"], rep["not_available"]) == (2, 2)
     assert main.get_enrichment_status(scenario_id=SID, scope="all")["fulltext"]["todo"] == 0
@@ -449,8 +450,13 @@ def test_the_pipeline_row_is_written_on_transitions_and_every_fifteen_seconds():
     assert P.PIPELINE_STEP_WRITE_EVERY_S == 15.0
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     assert "if not step_write_due(_step_write_state, step, status, _hb.time()):" in src
-    # The in-memory job, which the interface reads, is updated before the gate.
-    assert src.index('job["steps"][step] = _step_record(') < src.index("step_write_due(")
+    # The in-memory job, which the interface reads, is updated before the gate. Since the
+    # admin monitor (#421) the step's state is built by `_step_record` (its status and fields,
+    # plus `held_at` for a refusal of the ceiling or the brake), no longer written inline.
+    assert src.index('job["steps"][step] = _step_record(job["steps"].get(step), status, kwargs, '
+                     'job["heartbeat"])') < src.index("step_write_due(")
+    assert P._step_record(None, "running", {"done": 3, "total": 9}, 100.0) == \
+        {"status": "running", "done": 3, "total": 9}, "the status and every field, as before"
 
 
 # ── A1-26: Retry-After honoured up to the cap ─────────────────────────────────────

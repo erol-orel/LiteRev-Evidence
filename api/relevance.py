@@ -449,11 +449,20 @@ def needs_full_score_pass(scenario_id: str, query: str, kind: str) -> bool:
     return got != score_query_sha(query)
 
 
-def note_full_score_pass(scenario_id: str, query: str, kind: str) -> None:
+def note_full_score_pass(scenario_id: str, query: str, kind: str, scored_sha: str | None = None) -> None:
     """Retenir que le corpus a été balayé en entier pour cette question. Elle est résolue
-    comme dans `needs_full_score_pass` : les deux empreintes portent sur le même texte."""
+    comme dans `needs_full_score_pass` : les deux empreintes portent sur le même texte.
+
+    `scored_sha` : l'empreinte du texte que le balayage a RÉELLEMENT comparé aux articles,
+    résolu à son DÉBUT (`scored_query_sha` du rapport de `_run_semantic_rerank_inline` et de
+    `_run_cross_encoder_rerank`). Résolue ici, à la FIN, la question pouvait être celle qu'un
+    relecteur venait d'enregistrer pendant le balayage : la marque `scores_stale` tombait,
+    l'extraction payait le sous-ensemble pertinent de l'ancienne question, et le scénario
+    n'était jamais rescoré sur la nouvelle (`needs_full_score_pass` la disait faite). Tout
+    appelant qui tient le rapport la passe ; sans elle, la question est résolue ici."""
     _ensure_score_pass_table()
     query = scoring_query_text(scenario_id, query)
+    sha = scored_sha or score_query_sha(query)
     try:
         with engine.begin() as _c:
             _c.execute(text("""
@@ -461,9 +470,59 @@ def note_full_score_pass(scenario_id: str, query: str, kind: str) -> None:
                 VALUES (:sid, :kind, :sha, NOW())
                 ON CONFLICT (scenario_id, kind)
                 DO UPDATE SET query_sha = EXCLUDED.query_sha, updated_at = NOW()
-            """), {"sid": scenario_id, "kind": kind, "sha": score_query_sha(query)})
+            """), {"sid": scenario_id, "kind": kind, "sha": sha})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"note_full_score_pass {scenario_id}/{kind}: {_e}")
+
+
+def mark_scoring_question(scenario_id: str, query: str) -> bool:
+    """Après qu'une question de scoring est enregistrée : dire si les scores en base
+    répondent à une AUTRE, et le retenir pour l'extraction (`scores_question_sha`,
+    `scores_stale_since` ; `scenario_store.scores_stale_sql`).
+
+    Enregistrer la question ne rescore rien et ne date aucun mouvement du corpus : sans
+    cette marque, une extraction lancée pendant ou juste après payait tout le sous-ensemble
+    pertinent de l'ancienne question, que la nouvelle allait défaire. La marque porte
+    l'empreinte de la nouvelle question, celle que tout balayage complet enregistrera
+    (`note_full_score_pass` résout la question comme ici) ; dès qu'il l'a fait, l'extraction
+    reprend.
+
+    Marquée seulement quand le scénario porte des scores, qu'une question NON VIDE est posée
+    et qu'aucun balayage complet ne l'a enregistrée (le score sémantique, et le
+    cross-encoder quand il est allumé). Sinon la marque est effacée : une question vide fait
+    lire la stratégie, dont l'empreinte dépend du texte que chaque passage reçoit, et une
+    marque qu'aucun balayage ne pourrait lever bloquerait l'extraction pour toujours.
+    Rend True quand la marque est posée. Jamais bloquant."""
+    from .scenario_store import cross_encoder_enabled
+    try:
+        question = scenario_scoring_question(scenario_id)
+        with engine.connect() as _c:
+            scored = bool(_c.execute(text(
+                "SELECT EXISTS (SELECT 1 FROM article_scenarios WHERE scenario_id = :sid "
+                "AND (similarity_score IS NOT NULL OR rerank_score IS NOT NULL))"),
+                {"sid": scenario_id}).scalar())
+        kinds = ("semantic", "rerank") if cross_encoder_enabled() else ("semantic",)
+        stale = bool(question) and scored and any(needs_full_score_pass(scenario_id, query, k) for k in kinds)
+        with engine.begin() as _c:
+            if stale:
+                _c.execute(text("""
+                    INSERT INTO scenario_settings (scenario_id, scores_question_sha, scores_stale_since, updated_at)
+                    VALUES (:sid, :sha, NOW(), NOW())
+                    ON CONFLICT (scenario_id) DO UPDATE SET
+                        scores_stale_since = CASE WHEN scenario_settings.scores_question_sha
+                                                       IS DISTINCT FROM EXCLUDED.scores_question_sha
+                                                  THEN NOW()
+                                                  ELSE COALESCE(scenario_settings.scores_stale_since, NOW()) END,
+                        scores_question_sha = EXCLUDED.scores_question_sha
+                """), {"sid": scenario_id, "sha": score_query_sha(question)})
+            else:
+                _c.execute(text("UPDATE scenario_settings SET scores_question_sha = NULL, scores_stale_since = NULL "
+                                "WHERE scenario_id = :sid AND scores_question_sha IS NOT NULL"),
+                           {"sid": scenario_id})
+        return stale
+    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
+        logger.warning(f"mark_scoring_question {scenario_id}: {_e}")
+        return False
 
 
 def forget_score_passes(scenario_id: str) -> None:
@@ -629,7 +688,7 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     un délai dépassé ne posait aucune pause et n'était écrit nulle part, si bien qu'un
     passage qui finissait sans aucun score se disait arrêté par une panne inconnue)."""
     rep = report if report is not None else {}
-    rep.update({"fast": 0, "fallback": 0, "newly_scored": 0, "changed": 0,
+    rep.update({"scored_query_sha": None, "fast": 0, "fallback": 0, "newly_scored": 0, "changed": 0,
                 "crossed_threshold": 0, "crossed_gate": 0, "reordered": 0, "cleared": 0,
                 "fallback_failed": 0,
                 "fallback_batches_failed": 0, "fallback_batches": 0, "embedded_back": 0,
@@ -651,6 +710,10 @@ def _run_semantic_rerank_inline(scenario_id: str, query: str, report: dict | Non
     # `scoring_query_text`), sinon sa requête. Résolu ICI, au bord de la fonction, et non
     # chez les six appelants, pour qu'aucun chemin de score ne puisse y échapper.
     query = scoring_query_text(scenario_id, query)
+    # Son empreinte, prise ICI, au début : c'est elle que le balayage complet enregistre
+    # (`note_full_score_pass(..., scored_sha=)`), et non la question en place à sa fin, qu'un
+    # relecteur a pu changer entre-temps.
+    rep["scored_query_sha"] = score_query_sha(query)
     try:
         from llm_usage import MeteredOpenAI as _OAI
         _client = _OAI(timeout=90.0, purpose="semantic_scoring")
@@ -1350,7 +1413,7 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
     `progress`, s'il est fourni, reçoit ces compteurs après chaque lot : c'est ce que lit
     l'écran pendant le balayage, qui affichait « Lancement du scoring... » pendant des
     heures sans rien dire."""
-    out: dict[str, Any] = {"scored": 0, "crossed_gate": 0, "reordered": 0, "batches_ok": 0,
+    out: dict[str, Any] = {"scored_query_sha": None, "scored": 0, "crossed_gate": 0, "reordered": 0, "batches_ok": 0,
                            "batches_failed": 0, "candidates": 0, "skipped_no_key": 0,
                            "skipped_disabled": 0,
                            "last_error": None, "stopped": None}
@@ -1364,6 +1427,8 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
     # Même résolution que pour le cosinus, au même endroit : les deux scores d'un scénario
     # répondent toujours à la même question, sinon son ordre et sa porte divergeraient.
     query = scoring_query_text(scenario_id, query)
+    # L'empreinte du texte comparé, prise au début (cf. `_run_semantic_rerank_inline`).
+    out["scored_query_sha"] = score_query_sha(query)
 
     def _report() -> None:
         if progress is not None:
@@ -1643,6 +1708,14 @@ def _ensure_scenario_settings_table():
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_started_at TIMESTAMP"))
         conn.execute(text(
             "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_finished_at TIMESTAMP"))
+        # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
+        # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
+        # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et
+        # l'extraction ne paie rien (`scenario_store.scores_stale_sql`, `mark_scoring_question`).
+        conn.execute(text(
+            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_question_sha VARCHAR(40)"))
+        conn.execute(text(
+            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_stale_since TIMESTAMP"))
     logger.info("Table scenario_settings vérifiée/créée.")
 
 try:
@@ -1871,7 +1944,7 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                 # Le vecteur de la question est gardé (cf. `forget_score_passes`).
                 forget_score_passes(scenario_id)
                 n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, progress=_beat)
-                note_full_score_pass(scenario_id, query, "semantic")
+                note_full_score_pass(scenario_id, query, "semantic", scored_sha=_cos.get("scored_query_sha"))
             # Recalcul COMPLET : après le cosinus, relancer AUSSI le cross-encoder Cohere
             # sur le sous-ensemble pertinent - sinon « Recalculer scores » ne rafraîchissait
             # que le cosinus et les rerank_score restaient figés/partiels.
@@ -1894,7 +1967,7 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                             rerank_batches_failed=p.get("batches_failed", 0),
                             rerank_last_error=p.get("last_error")))
                     if not missing_only and not _ce.get("stopped") and not _ce.get("skipped_no_key"):
-                        note_full_score_pass(scenario_id, query, "rerank")
+                        note_full_score_pass(scenario_id, query, "rerank", scored_sha=_ce.get("scored_query_sha"))
                     logger.info(f"Rerank manuel {scenario_id}: {n} cosinus + {_ce['scored']} cross-encoder.")
                 except Exception as _ece:
                     logger.warning(f"cross-encoder (recalcul manuel) {scenario_id}: {_ece}")

@@ -118,26 +118,30 @@ def test_the_prompt_forbids_the_em_dash_and_asks_for_quotes():
 def test_an_article_is_extracted_once_then_again_only_for_a_reason():
     abstract = "x" * 200
     cur = {"v": extraction.EXTRACTION_VERSION, "source": "abstract"}
-    assert extraction._needs_extraction({"abstract": abstract}) is True
-    assert extraction._needs_extraction({"abstract": abstract, "extraction_json": cur}) is False
-    # The full text arrived after an abstract-only pass: read it again. "Arrived" is a
-    # stored CHUNK, not the has_fulltext flag, which the enrichment pass sets as soon as
-    # Unpaywall returns an open access LINK. An article flagged that way with no chunk was
-    # re-read, re-written with source "abstract" and attempts reset to zero, then picked
-    # again on the same grounds: a paid loop with no end.
-    assert extraction._needs_extraction({"abstract": abstract, "has_fulltext_chunk": True,
-                                         "extraction_json": cur}) is True
-    assert extraction._needs_extraction({"abstract": abstract, "has_fulltext_chunk": True,
-                                         "extraction_json": {**cur, "source": "fulltext"}}) is False
+    # Read once (Cost PR C): an article whose full text has not been settled waits for it,
+    # instead of being read from its abstract now and again when its text arrives.
+    assert extraction._needs_extraction({"abstract": abstract}) is False
+    assert extraction._waiting_for_fulltext({"abstract": abstract})
+    settled = {"abstract": abstract, "fulltext_settled": True}
+    assert extraction._needs_extraction(settled) is True
+    assert extraction._needs_extraction({**settled, "extraction_json": cur}) is False
+    # The full text arrived after an abstract-only pass: NOT read again by itself, which was
+    # the second paid call per paper; it can be read again on demand, at a stated price.
+    # "Arrived" is a stored CHUNK, not the has_fulltext flag, which the enrichment pass sets
+    # as soon as Unpaywall returns an open access LINK.
+    later = {"abstract": abstract, "has_fulltext_chunk": True, "extraction_json": cur}
+    assert extraction._needs_extraction(later) is False and extraction._upgradable(later)
+    from_text = {**later, "extraction_json": {**cur, "source": "fulltext"}}
+    assert extraction._needs_extraction(from_text) is False and not extraction._upgradable(from_text)
     # The flag alone changes nothing: a link is not a text.
-    assert extraction._needs_extraction({"abstract": abstract, "has_fulltext": True,
-                                         "extraction_json": cur}) is False
-    # A newer extraction version makes everything eligible again.
-    assert extraction._needs_extraction({"abstract": abstract,
+    flagged = {"abstract": abstract, "has_fulltext": True, "extraction_json": cur, "fulltext_settled": True}
+    assert extraction._needs_extraction(flagged) is False and not extraction._upgradable(flagged)
+    # A newer extraction version makes everything eligible again, once its text is settled.
+    assert extraction._needs_extraction({**settled,
                                          "extraction_json": {**cur, "v": extraction.EXTRACTION_VERSION - 1}}) is True
     # Nothing to read, or too many failures: left alone.
-    assert extraction._needs_extraction({"abstract": "short"}) is False
-    assert extraction._needs_extraction({"abstract": abstract, "extraction_attempts": 3}) is False
+    assert extraction._needs_extraction({"abstract": "short", "fulltext_settled": True}) is False
+    assert extraction._needs_extraction({**settled, "extraction_attempts": 3}) is False
 
 
 # ── One LLM call ────────────────────────────────────────────────────────────
@@ -171,10 +175,17 @@ def test_one_article_goes_through_one_call_and_comes_back_stamped():
     assert out["observations"][0]["quote_verified"] is True
 
 
+def _cut_raw() -> str:
+    """An answer cut at its ceiling before its coverage: nothing of it can be kept."""
+    full = json.dumps(_raw())
+    return full[:full.index('"coverage"') + 10]
+
+
 def test_a_truncated_or_failed_call_raises_instead_of_caching_an_empty_answer():
     seen: list = []
     with pytest.raises(Exception):
-        extraction.extract_article(_fake_client(_raw(), finish="length", seen=seen), {"id": 1}, PAPER, "abstract", False)
+        extraction.extract_article(_seq_client(["length", "length"], seen, content=_cut_raw()),
+                                   {"id": 1}, PAPER, "abstract", False)
     assert len(seen) == 2, "a cut answer gets one condensed retry, and no more"
     with pytest.raises(RuntimeError):
         extraction.extract_article(_fake_client(boom=RuntimeError("down")), {"id": 1}, PAPER, "abstract", False)
@@ -185,19 +196,24 @@ def test_a_truncated_or_failed_call_raises_instead_of_caching_an_empty_answer():
 # every attempt, given up after three. On HPAI_last the 8 articles that failed that way were
 # among the richest for the review, and no extracted article held more than 72 rows.
 
-def _seq_client(finishes, seen):
-    """A client whose successive answers end with the given finish reasons."""
+def _seq_client(finishes, seen, content=None):
+    """A client whose successive answers end with the given finish reasons. A cut answer
+    (`length`) carries `content` when given, the text up to the cut."""
     def create(**kw):
         seen.append(kw)
         finish = finishes[min(len(seen), len(finishes)) - 1]
-        msg = types.SimpleNamespace(content=json.dumps(_raw()))
+        body = content if (content is not None and finish == "length") else json.dumps(_raw())
+        msg = types.SimpleNamespace(content=body)
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason=finish)])
     return types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
 
 
 def test_a_cut_answer_is_asked_again_condensed_and_says_so():
+    """When nothing of the cut answer can be kept (cut before its coverage); one whose
+    complete rows can be kept is not asked again (tests/test_fewer_calls_per_paper.py)."""
     seen: list = []
-    out = extraction.extract_article(_seq_client(["length", "stop"], seen), {"id": 1}, PAPER, "fulltext", False)
+    out = extraction.extract_article(_seq_client(["length", "stop"], seen, content=_cut_raw()),
+                                     {"id": 1}, PAPER, "fulltext", False)
     assert len(seen) == 2
     first, second = seen[0]["messages"][0]["content"], seen[1]["messages"][0]["content"]
     assert second == first + extraction._CONDENSED_RULE
@@ -240,7 +256,7 @@ def test_the_workbook_has_the_templates_sheets_columns_and_the_review_columns_on
     # The template's columns to the letter, then what was read of each paper on the right.
     assert ref[:len(extraction.REF_COLUMNS)] == [t for t, _ in extraction.REF_COLUMNS]
     assert ref[len(extraction.REF_COLUMNS):] == ["Extracted from", "Characters read", "Text cut at the size limit (Y/N)",
-                                                 "Condensed answer (Y/N)"]
+                                                 "Condensed answer (Y/N)", "Answer cut, complete rows kept (Y/N)"]
     row = {h: c.value for h, c in zip(ref, wb["REF"][2])}
     assert row["ID"] == "AB77" and row["first author name"] == "Dressler"
     assert row["reference"] == "https://doi.org/10.2807/x" and row["Mathematical model (Y/N)"] == "Y"
@@ -337,6 +353,10 @@ def seeded(db_conn):
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) VALUES "
                     "(9702, 1, %s, 'fulltext_section'), (9702, 0, %s, 'fulltext_section')",
                     ("Table 4. Veterinary authority staff, 7, none vaccinated. " + "z" * 600, "Methods. " + PAPER))
+        # Read once (Cost PR C): the full-text step has looked for the others and found no
+        # open-access text, so they are read from their abstract, once.
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found' "
+                    "WHERE id = ANY(%s) AND id <> 9702", (list(IDS),))
     yield db_conn
     with db_conn.cursor() as cur:
         for sid in (SID, OTHER):
@@ -398,7 +418,9 @@ def test_every_relevant_article_is_extracted_once_and_never_the_excluded(seeded,
     assert extraction.extraction_status(SID)["n_given_up"] == 1
 
 
-def test_a_full_text_that_arrives_later_replaces_the_abstract_pass(seeded, monkeypatch):
+def test_a_full_text_that_arrives_later_is_read_again_only_when_asked(seeded, monkeypatch):
+    """Read once (Cost PR C): the run that re-read every abstract-read article whose text
+    had arrived since was the second paid call per paper. It is a choice now, priced."""
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     patch_app(monkeypatch, "_llm_client", lambda: _fake_client())
     _run(None)
@@ -407,8 +429,15 @@ def test_a_full_text_that_arrives_later_replaces_the_abstract_pass(seeded, monke
         cur.execute("UPDATE literature_document SET has_fulltext = TRUE WHERE id = 9703")
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
                     "VALUES (9703, 0, %s, 'fulltext_section')", ("Methods. " + PAPER + " " + "y" * 600,))
-    assert _run(None)["total"] >= 1
+    assert _run(None)["total"] == 0, "no automatic re-read"
+    assert _stored(seeded, 9703)[0]["source"] == "abstract"
+    st = extraction.extraction_status(SID)
+    assert st["n_upgradable"] == 1 and st["upgrade_estimate_usd"] > 0 and st["n_pending"] == 0
+    extraction._jobs[SID] = {"running": True, "total": 0, "done": 0, "failed": 0}
+    assert extraction._extract_scenario(SID, "Avian influenza", reread_fulltext=True) == \
+        {"total": 1, "done": 1, "failed": 0}
     assert _stored(seeded, 9703)[0]["source"] == "fulltext"
+    assert extraction.extraction_status(SID)["n_upgradable"] == 0
 
 
 def test_the_article_text_is_capped_per_prompt_and_says_so(seeded, monkeypatch):

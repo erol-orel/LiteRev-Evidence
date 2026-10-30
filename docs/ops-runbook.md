@@ -1102,3 +1102,226 @@ belongs in the startup DDL, never in a worker.
 (the panel's `done` contains each worker's own predicate, and no bare literal), that the
 panel counts as done what no pass will produce, and that dropping those three columns
 reproduces the `unknown` rows while the startup DDL brings them back.
+
+## 19. What an extraction pays: once per paper
+
+The OpenAI bill of 28 October 2026: the structured extraction made about 2.6 calls per relevant
+article over 36 hours, 3.2 over a week. One run costs about one call per article; the rest came
+from reading a paper from its abstract and again when its full text arrived, from runs reading
+stale lists (two scenarios sharing an article, a run that kept its list across a rescore), from
+the condensed retry of a cut answer, and from the SDK's own retries. The owner decided (29 October):
+no confirmation gate before an extraction, each paper read once, after its full text, a ceiling of
+10 dollars a day (section 4), and fewer calls per paper. What that means on the server:
+
+**Read once.** A paper is extracted when the outcome of its full text is definitive
+(`scenario_store.fulltext_settled_sql`): a full-text chunk is stored, or the full-text step tried
+and settled that none will come. The outcome of each attempt is on the article:
+
+| `fulltext_outcome` | meaning | settled |
+|---|---|---|
+| `stored` | a full text is stored (a download or a reviewer's upload) | yes |
+| `not_found` | no readable open-access text | yes |
+| `refused` | the text found was not the paper (`fulltext_refused_reason`, below) | yes |
+| `error` | a service or the server failed (`fulltext_errors`, counted only `FULLTEXT_ERROR_RETRY_S` after the previous one) | after `FULLTEXT_SETTLE_ERRORS` (2) |
+| none, `fulltext_checked_at` set | an attempt from before the outcome was recorded (classified once at boot, below) | yes |
+| none, never tried | | no: the paper waits |
+
+Until then the paper WAITS, and the extraction panel says how many ("waiting for their full
+text"), and of them how many wait on a source that did not answer (`n_waiting_fulltext_error`,
+"asked again by itself after 6 hours"). Every pass that fetches full texts ends by asking again
+what it left in error (`pipeline.settle_waiting_fulltexts`, network only, error delay or not): a
+paper never looked for gets its outcome, and a passing failure (a 503 of a moment) has its second
+chance at once, for free. But an error repeated at once settles nothing: it is the same outage
+(the OpenAlex budget spent until midnight UTC, a source's 429), and counting it settled the paper
+in the same pipeline step, read it from its abstract, and left its text, found the next day, to a
+priced re-read. An error counts toward `FULLTEXT_SETTLE_ERRORS` only `FULLTEXT_ERROR_RETRY_S`
+(6 h) after the last error that counted (`_stamp_fulltext_check`); a retry in between that
+errs again is neither counted nor dated, so the delay runs from the first error of the series. Nothing waits on nobody: the background
+worker (`pipeline.follow_up_fulltext_errors`, every `FULLTEXT_FOLLOW_UP_EVERY_S`, 900 s) asks again
+the relevant papers whose error delay has passed, in scenarios that have run an extraction (or
+whose pipeline's extraction step found every paper waiting: it dates that pass), which
+settles each (a text, none, a refused page, or a second spaced error), then starts the scenario's
+extraction (or queues it on the one running) for the papers it settled ALONE (`only_ids`), which
+reads them once: nobody clicked that run, so nothing else the scenario has pending (a version
+move, a larger text limit) is paid by it. The panel's button fetches
+exactly the papers it counts as waiting, then reads (phase `fulltext` in `job`); a scenario's
+full-text batch (`POST /fulltext/fetch`, the readiness panel's action) asks its relevant errors
+again too (`retried_errors`). The attempts WP-10 dated before the outcome was recorded get one
+at the first boot (`fulltext_legacy_outcome_v1` in `schema_migration`,
+`classify_legacy_fulltext_outcomes`): WP-10 backdated an error by 6 days 18 hours, so an attempt
+dated more than half that before the boot is an `error` (waiting, one counted), the others
+`not_found`; an error is never taken for `not_found`. A paper read once from a
+definitive outcome is NOT read again by itself when a text appears later: that automatic re-read
+was the largest second call. The panel offers it instead, with its price: `n_upgradable` papers
+read from their abstract with a full text stored since, about `upgrade_estimate_usd` (the average
+cost of a full-text-sized `extraction:chat` call of the bulk model in force metered over 30 days,
+its cache reads at the cache rate; when fewer than 50 were, the measured call of 10k prompt and
+3.1k output tokens at that model's price: $0.0057 on gpt-5.6-luna, about $0.0024 on Haiku 5.5). `POST /user-scenarios/{id}/extraction/run?reread_fulltext=true` reads exactly those; its
+answer gives `n_reread` and `estimate_usd`. Only a stored text the extraction would READ is
+offered: more than 500 characters in all its chunks (`FULLTEXT_READ_MIN_CHARS`, the rule of
+`_article_text_info` and of `fulltext_readable_sql`); a shorter one (an old stored scrap, a short
+upload) is read as the abstract, and offering it paid for the same abstract at every click. A newer
+`EXTRACTION_VERSION` or a text cut under a smaller `EXTRACTION_MAX_CHARS` still re-reads, as
+before: those are deliberate operator changes.
+
+**One article, one call at a time.** Right before each paid call, one statement claims the
+article (`extraction_claimed_at`, `extraction_claimed_by` = host:pid:run) only if no live run
+holds it, it is STILL in the scenario's relevant subset at the threshold in force, it STILL
+needs the read, and the scenario's scores answer its current scoring question (below); otherwise
+no call and no charge, counted `stale` (left the subset, or written by another run) or `busy`
+(another run holds it) in `job`. A job calls an article at most once, whatever came of the call:
+a later generation never lists it again, nor one another run held. A claim older than
+`EXTRACTION_CLAIM_STALE_S` (1,800 s: twice the 600 s timeout, plus margin) is taken over. At
+startup the claims of an earlier process of this host are released (`release_claims_of_this_host`,
+in the background): this assumes ONE uvicorn worker, as production runs; with several, only the
+stale window frees them.
+
+**A subset that moves during a run.** `corpus_moved_at` changes for a rescore crossing the gate
+and a threshold change, but also for every screening decision that crosses the gate, a manual
+addition, a living-review link: ordinary review work during a long run. A move stops nothing: the
+claim already refuses, uncharged, an article that left the subset. When its list is read, the run
+lists the subset once more and reads what it has not seen (an article that entered it, one whose
+full text settled meanwhile) in a next generation of the same job: `running` never drops, so the
+pipeline's wait and its end hooks see one run. A listing that claims nothing counts toward 20,
+one that reads something never does; past 20, the job ends with `stopped = corpus_kept_moving`,
+the panel says so, and the rest is left to the next run. Before, each move stopped the run and
+waited for 20 s of quiet: 20 exclusions by a reviewer screening during a pipeline's extraction
+ended the job with most of the scenario unread, and saved nothing on the bill. A start asked while
+a run goes (the pipeline's extraction step after its full-text step settled a newcomer, a click)
+is queued on it (`status = running`, `queued`) and run by the same job once the current pass ends:
+the article that became readable after the last listing is not left to nobody.
+
+**A scoring question changed.** `PUT /user-scenarios/{id}/scoring-question` rescores nothing and
+dates no move: until a full score pass answers the new question, the relevant subset is still the
+old question's, and a run paid for all of it (the bill's articles that no scenario counted as
+relevant afterwards came largely from such windows: the question was regenerated about 2 h before
+each rescan burst). Saving a non-empty question on a scored corpus now records its fingerprint
+(`scenario_settings.scores_question_sha`, `scores_stale_since`; `relevance.mark_scoring_question`,
+the answer's `extraction_waits_for_rescore`). While no full pass of the semantic score (and of the
+cross-encoder when it is on) is recorded for it in `scenario_score_pass`
+(`scenario_store.scores_stale_sql`), the claim pays nothing: a run in flight stops after its calls
+in flight (`stopped = scores_stale`), a new one is refused (`status = scores_stale`, `since`), the
+pipeline's extraction step is skipped with that reason, and the panel says why. The pipeline's
+own scoring step, or "Recompute scores", lifts it. A full pass records the fingerprint of the text
+it actually compared, taken when it STARTS (`scored_query_sha` in its report,
+`note_full_score_pass(..., scored_sha=)`): a question saved while a long pass runs stays to
+rescore, and the extraction that follows pays nothing on the old question's subset (it used to
+record the question in force when the pass ENDED, which lifted the mark).
+
+**No hidden retries, on either provider.** The extraction client is built with `max_retries=0`
+(the openai SDK's default is 2: with a 600 s timeout, one metered call could hide three billed
+generations). A call routed to Claude goes through the same client: llm_usage passes the client's
+`max_retries` to `claude_provider.create` (`_client_max_retries`), which builds the Anthropic
+client with it (`with_options`), so the Anthropic SDK does not retry an extraction call either.
+`claude_provider.MAX_RETRIES` (2) applies only to a caller that says nothing. On Claude, an answer
+above 16,000 tokens (the extraction's 24,000, 36,000 with the tokenizer margin) is streamed, and
+the SDK never retries a stream once it has opened; an unstreamed one (`EXTRACTION_MAX_TOKENS` at
+10,666 or under) would otherwise be retried after a read timeout, its answer written and billed.
+A timeout or a 5xx is counted once by the run's ProviderWatch, no attempt charged. A READ timeout
+is billed all the same (the request was sent and the answer was being written: the SDK's
+`APITimeoutError` caused by `httpx.ReadTimeout`, Claude's timeout caused by the same, or any
+timeout after a call that ran 90% of its 600 s): it is counted on the article
+(`extraction_timeouts`), and the second in a row spends its attempts at once, so it is never asked
+again by itself (`n_given_up_timeout` on the panel, `?retry_given_up=true` gives it back). So is a
+Claude call that failed after it was billed (`_billed_failure`: a stream cut by an overload or a
+dropped connection carries the usage the API had counted, `usage` or `streamed_chars` on the
+error); read as a plain outage, it was paid again at every run. A connect, pool
+or write timeout (the SDK raises `APITimeoutError` for those too), a 408, or a gateway's 504 page
+that says "timeout" reached no model: a plain transient failure, charged to nobody. A DNS or proxy
+outage during two runs used to give up the head of the queue. A rate-limit 429 that is not a
+quota is refused before any generation: it is asked again, at most twice, after its `Retry-After`
+(at most 30 s). A quota 429 pauses the run. Before the condensed second call of a cut answer, the
+run dates its claim on the article again (`_renew_claim`): two long calls outlived the claim's 30
+minutes, and another run could take the article and pay for it too; a claim taken over by then
+pays no second call (`busy`).
+
+**A cut answer is one call.** An answer cut at the 24,000-token ceiling keeps its complete rows
+(`salvaged`, `cut_answer` on the extraction, `n_salvaged` on the panel and in the workbook's REF
+sheet). The condensed retry remains for an answer cut before its coverage, or looping (over 30% of
+its rows repeated). `EXTRACTION_CONDENSED_FIRST_CHARS` (default 0, off) asks the condensed form at
+once for a text at least that long: measured on production exports, the cut answers did not come
+from the longest texts, and the rule would save 1 to 8 calls for 122 to 887 rows lost.
+
+**One codebook block.** The system prompt carries the codebook once (`codebook.codebook_prompt`):
+the vocabulary and the asked variables were two blocks naming the same groups (about 900
+characters of the 6,067 of the one_health system prompt, on every call). Past its 3,500 characters
+of full lines, a large custom codebook still names EVERY other group with up to eight value keys,
+with no cap, as the vocabulary did: nothing either block said is lost.
+
+**Reading calls per article after a deploy.** `job.calls` in
+`GET /user-scenarios/{id}/extraction/status` counts the answers a run paid; divided by `job.done`
+it is the calls per article (target 1.0 to 1.01). Over the whole server, hour by hour, with the
+answers that reached their ceiling: 24,000 tokens on OpenAI, 36,000 on Claude (the extraction's
+24,000 times the tokenizer margin, `claude_provider.TOKENIZER_MARGIN`; a Claude model that thinks
+adds its thinking room, `THINKING_HEADROOM`, and Haiku's thinking is off):
+
+```sql
+SELECT date_trunc('hour', ts) AS h, model, COUNT(*) AS calls,
+       COUNT(*) FILTER (WHERE completion_tokens >= CASE
+           WHEN model LIKE 'claude%' OR model LIKE 'anthropic/%' THEN 35500 ELSE 23500 END) AS at_ceiling
+FROM llm_usage WHERE purpose = 'extraction:chat' AND ts > now() - interval '2 days'
+GROUP BY 1, 2 ORDER BY 1, 2;
+-- beside the writes of the same hours:
+SELECT date_trunc('hour', extraction_at) AS h, COUNT(*) FROM literature_document
+WHERE extraction_at > now() - interval '2 days' GROUP BY 1 ORDER BY 1;
+```
+
+**Landing pages stored as full texts.** A downloaded text is checked before it is stored
+(`api/fulltext_check.py`): too short, the abstract alone, a landing or login page, no article
+sections in a short text, or another paper's text are refused. Each source's text is checked as it
+comes, and a refused one sends the cascade on to the next source (`<source>:refused:<reason>`
+among the reasons logged): a landing page from Unpaywall never costs the paper the copy Semantic
+Scholar or CORE holds. A text that reads as a paper (its section headings, its references, at
+least 12,000 characters) is never refused as another paper because neither its title nor its
+abstract is in it: the open-access copy is often the same paper in another language than the
+record (a Portuguese record and its English PDF, a PubMed record that carries the English
+translation of a Spanish paper) or in another version (the preprint of a published record whose
+title and abstract were revised), and a refusal is definitive. It is kept and logged
+`unconfirmed`, and the cleanup's dry run counts those (`unconfirmed`, `unconfirmed_samples`) for a
+reviewer to look at; it never relabels them. Only a text that does not read as a paper is refused
+as `not_the_paper`. Only when no source gave an accepted text and one was refused is the
+outcome `refused` (the first reason in `fulltext_refused_reason`), and the paper is read once from
+its abstract; a source that did not answer makes it an error instead, asked again. The evidence
+that the text IS the paper comes first: a bare "sign in" is clinical prose, not a login marker; the
+headings of the corpus's languages count (Metodos, Resultados, Ergebnisse, Literatur...); a text
+that holds the abstract and much more is never refused for its headings; and one with its abstract,
+title, sections and references only for markers that are dense. A PMC or Europe PMC XML copy is
+only refused as the abstract alone; a reviewer's upload never. The texts stored before this check
+are flagged once, by hand, after reading the dry run:
+
+```bash
+cd /opt/literev-api && set -a; . /etc/literev-api.env; set +a
+.venv/bin/python3 scripts/flag_landing_page_fulltexts.py           # dry run: counts by source and reason, samples
+.venv/bin/python3 scripts/flag_landing_page_fulltexts.py --apply   # relabels the chunks, deletes nothing
+```
+
+The admin route `POST /admin/fulltext/flag-refused?dry_run=true` (write key) does one page per
+call (`after_id`, `next_after_id`). Apply relabels the chunks `fulltext_refused` (their former type
+and the reason in `metadata_json`, the embedding cleared since the assistant's retrieval does not
+filter by type), records the outcome `refused`, and the trigger clears `has_fulltext_chunk`. To
+restore one article: `UPDATE document_chunk SET chunk_type = metadata_json->>'chunk_type_before'
+WHERE document_id = <id> AND chunk_type = 'fulltext_refused';` then Force index for its embeddings.
+
+**"We hold the full text" is a stored flag.** `literature_document.has_fulltext_chunk` is kept
+true or false by statement-level triggers on `document_chunk` (`trg_fulltext_flag_ins`, `_del`,
+`_upd`, `_trunc`) and reconciled at startup in batches of 5,000 (the full pass the first time,
+recorded as `fulltext_chunk_flag_v1` in `schema_migration`). Every predicate that asks "does this
+article have a stored full text" reads it: a per-row EXISTS on `document_chunk` killed the parallel
+plans (the PICO worker's query went from 2 s to 10 s, the library status from 1.3 s to 5.2 s). So
+do the counters: the variable register's full-text coverage and modality (which read the
+Unpaywall link flag `has_fulltext`), the assistant's "with full text", the corpus tab's filter and
+column, the PRISMA card, the GESICA counters and `/corpus/fulltext-stats`, which counted
+`fulltext_section` chunks only and called an article holding legacy `full_text` chunks
+abstract-only while the extraction read its text.
+Check it if a count looks wrong:
+
+```sql
+SELECT COUNT(*) FILTER (WHERE d.has_fulltext_chunk) AS flagged,
+       COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id
+                                      AND c.chunk_type IN ('fulltext_section', 'full_text'))) AS held
+FROM literature_document d;
+```
+
+Not changed by this: the PICO pass keeps its own one-time full-text re-read (a separate, cheaper
+pass); calls killed by a restart are billed and never metered; the survivor of a deduplication
+may be read again when the extraction was on the other copy.

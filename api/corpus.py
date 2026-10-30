@@ -12,8 +12,10 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text, bindparam
 
-from .core import _openai_pause_reason, _pause_after_llm_error, app, engine, require_api_key
+from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, redact_keys,
+                   require_api_key)
 from .documents import EmbeddingStopped, _embed_chunks_resilient
+from .scenario_store import has_fulltext_chunk_sql
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -167,8 +169,9 @@ def get_corpus_stats_by_year() -> dict[str, Any]:
 def get_fulltext_stats() -> dict[str, Any]:
     """
     Statistiques de couverture textuelle du corpus.
-    Distingue les articles avec full-text (chunks 'fulltext_section')
-    des articles avec seulement titre+abstract ('title_abstract').
+    Distingue les articles dont un texte intégral est rangé (`has_fulltext_chunk`, la colonne
+    que la base tient juste par ses triggers sur document_chunk) des articles avec seulement
+    titre+abstract ('title_abstract').
     Expose aussi le statut du mode hybrid search.
     """
     with engine.connect() as conn:
@@ -176,11 +179,12 @@ def get_fulltext_stats() -> dict[str, Any]:
             text("SELECT COUNT(*) FROM literature_document")
         ).scalar() or 0
 
-        docs_with_fulltext = conn.execute(text("""
-            SELECT COUNT(DISTINCT document_id)
-            FROM document_chunk
-            WHERE chunk_type = 'fulltext_section'
-        """)).scalar() or 0
+        # A full text held: the stored flag the database keeps (`has_fulltext_chunk`), the
+        # same answer as the readiness panel and the extraction (legacy `full_text` chunks
+        # included, a refused page relabelled `fulltext_refused` not).
+        docs_with_fulltext = conn.execute(text(
+            f"SELECT COUNT(*) FROM literature_document d WHERE {has_fulltext_chunk_sql('d')}"
+        )).scalar() or 0
 
         # Doublons RÉELS calculés à la lecture (même clé d'identité que la dédup) :
         # le badge reflète la vérité même si aucun script n'a jamais posé is_duplicate.
@@ -215,23 +219,21 @@ def get_fulltext_stats() -> dict[str, Any]:
             "SELECT chunk_type, COUNT(*) AS n FROM document_chunk GROUP BY chunk_type"
         )).mappings().all()
 
-        source_coverage = conn.execute(text("""
+        source_coverage = conn.execute(text(f"""
             SELECT
                 d.source,
-                COUNT(DISTINCT d.id) AS total,
-                COUNT(DISTINCT CASE WHEN c.chunk_type = 'fulltext_section' THEN d.id END) AS with_fulltext
+                COUNT(*) AS total,
+                COUNT(*) FILTER (WHERE {has_fulltext_chunk_sql('d')}) AS with_fulltext
             FROM literature_document d
-            LEFT JOIN document_chunk c ON c.document_id = d.id
             GROUP BY d.source
             ORDER BY total DESC
         """)).mappings().all()
 
-        sample_fulltext = conn.execute(text("""
-            SELECT DISTINCT d.id, d.title, d.source, d.year, d.url,
+        sample_fulltext = conn.execute(text(f"""
+            SELECT d.id, d.title, d.source, d.year, d.url,
                    d.authors, d.doi
             FROM literature_document d
-            JOIN document_chunk c ON c.document_id = d.id
-            WHERE c.chunk_type = 'fulltext_section'
+            WHERE {has_fulltext_chunk_sql('d')}
             ORDER BY d.year DESC NULLS LAST
             LIMIT 100000
         """)).mappings().all()
@@ -305,6 +307,15 @@ def get_fulltext_stats() -> dict[str, Any]:
 
 
 # ─── Endpoint : maintenance du corpus (purge doublons + normalisation chunks) ─
+#: Les chunks « Autres » que la maintenance supprime ou reclasse : ni un résumé, ni un
+#: texte intégral, ni un texte refusé. `fulltext_refused` n'en est pas : un « texte intégral »
+#: qui n'était pas l'article, relabellisé par api/fulltext_check.py et gardé pour être
+#: restauré. Compté parmi les « Autres », il serait reclassé en `fulltext_section` (et relu
+#: à prix plein) ou supprimé.
+NONSTD_CHUNKS_SQL = ("(chunk_type IS NULL OR chunk_type NOT IN ('title_abstract','fulltext_section',"
+                     "'fulltext_refused'))")
+
+
 class CorpusMaintenanceIn(BaseModel):
     dry_run: bool = True
 
@@ -354,7 +365,7 @@ def corpus_maintenance(
     # ou NULL) ne sont JAMAIS embeddés par le worker (qui ne traite que les deux types
     # standard) → ils restent « en attente » indéfiniment. On les partitionne en trois
     # ensembles DISJOINTS, tous sûrs (aucune perte de contenu, sauvegardés avant action) :
-    NONSTD = "(chunk_type IS NULL OR chunk_type NOT IN ('title_abstract','fulltext_section'))"
+    NONSTD = NONSTD_CHUNKS_SQL
     # 1) junk : vide / inexploitable (< 20 car., jamais embeddable) → suppression.
     JUNK = f"{NONSTD} AND (content IS NULL OR length(btrim(content)) < 20)"
     # 2) redundant : fragment substantiel dont le TEXTE est déjà contenu dans le chunk
@@ -480,12 +491,18 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     """Force l'indexation (embedding) des chunks « en attente » - à la demande, avec
     EXACTEMENT le sélecteur du worker d'arrière-plan. Vide immédiatement le petit
     reliquat sans attendre le cycle de 30 s. Traite au plus `limit` chunks (synchrone) ;
-    renvoie le nombre embeddé et le reliquat restant."""
+    renvoie le nombre embeddé et le reliquat restant.
+
+    En pause, la réponse dit LAQUELLE (`reason`) : le panneau annonçait « quota OpenAI »
+    pour toute pause, y compris celle d'un EMBEDDING_MODEL que le fournisseur refuse (404),
+    et l'opérateur attendait un quota qui n'était pas en cause. Un arrêt en cours de route
+    garde sa cause dans `error`."""
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
-    if _openai_pause_reason("embedding"):
-        return {"embedded": 0, "remaining": None, "cooldown": True}
+    reason = _openai_pause_reason("embedding")
+    if reason:
+        return {"embedded": 0, "remaining": None, "cooldown": True, "reason": redact_keys(reason)}
 
     # Sélecteur IDENTIQUE au worker (schema_boot) et au compteur « en attente » :
     # types standard, contenu embeddable (> 20 car.), quarantaine après 3 échecs.
@@ -514,7 +531,7 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
         embedded, failed = _embed_chunks_resilient(client, list(rows))
     except EmbeddingStopped as stop:              # quota, panne, configuration : rien n'est compté
         _pause_after_llm_error(stop.cause, role="embedding")
-        embedded, failed, error = stop.embedded, stop.failed, str(stop.cause)
+        embedded, failed, error = stop.embedded, stop.failed, redact_keys(stop.cause)
     if failed:
         with engine.begin() as cu:
             cu.execute(

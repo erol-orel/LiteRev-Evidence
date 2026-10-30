@@ -143,7 +143,7 @@ def test_the_meter_records_the_refusal_and_the_answer_each_on_its_model(monkeypa
             return model != "claude-haiku-5-5"
 
         @staticmethod
-        def create(kwargs, timeout=None):
+        def create(kwargs, timeout=None, max_retries=None):
             sent.append(kwargs["model"])
             if kwargs["model"] == "claude-haiku-5-5":
                 raise _declined()

@@ -3417,10 +3417,16 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
     # NOUVELLE phrase à l'empreinte du dernier balayage complet.
     stale = bool(scored) and any(needs_full_score_pass(scenario_id, general, k)
                                  for k in ("semantic", "rerank"))
+    # Tant que le corpus n'est pas rescoré sur la nouvelle question, son sous-ensemble
+    # pertinent est celui de l'ANCIENNE : l'extraction ne paie rien jusque-là, passage en
+    # cours compris (Cost PR C ; `relevance.mark_scoring_question`).
+    from .relevance import mark_scoring_question
+    extraction_waits = mark_scoring_question(scenario_id, general)
     return {"scenario_id": scenario_id, "question": scenario_scoring_question(scenario_id) or None,
             "scoring_question_by": by, "chars": len(stored),
             "strategy_chars": len(general or ""), "saved": True,
-            "scored_articles": scored, "scores_stale": stale}
+            "scored_articles": scored, "scores_stale": stale,
+            "extraction_waits_for_rescore": extraction_waits}
 
 
 class FacetPreviewIn(BaseModel):

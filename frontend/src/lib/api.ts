@@ -529,6 +529,9 @@ export interface EmbedPendingResult {
   embedded: number;
   remaining: number | null;
   cooldown?: boolean;
+  // Quelle pause : un quota, une clé refusée, un modèle d'embedding refusé (404)...
+  reason?: string;
+  // La cause d'un arrêt en cours de route (rien n'est compté aux chunks).
   error?: string;
 }
 export async function embedPending(limit = 200): Promise<EmbedPendingResult> {
@@ -1872,17 +1875,42 @@ export interface ExtractionStatus {
   n_given_up_reread?: number;
   /** Read through the condensed retry: the answer was cut off, so fewer rows were kept. */
   n_condensed?: number;
+  /** Answer cut at the model's ceiling, its complete rows kept from that one call. */
+  n_salvaged?: number;
   /** Read from a text cut at `max_chars` characters: the end of the paper was not read. */
   n_truncated?: number;
   max_chars?: number;
-  /** Of `n_pending`, the extracted ones the next run reads again (cut under a smaller limit, or full text arrived). */
+  /** Of `n_pending`, the extracted ones the next run reads again (cut under a smaller limit, or a new extraction version). */
   n_to_reread?: number;
+  /** Read once: relevant articles whose full text is not settled yet, waiting for it instead of being read twice. */
+  n_waiting_fulltext?: number;
+  /** Of the waiting, those whose last full-text attempt ended in an error (a source that did not
+   *  answer): asked again by the background worker after `fulltext_retry_hours`, then read once. */
+  n_waiting_fulltext_error?: number;
+  fulltext_retry_hours?: number;
+  /** Read from their abstract, a full text stored since: read again only on demand, at about `upgrade_estimate_usd`. */
+  n_upgradable?: number;
+  upgrade_estimate_usd?: number;
+  /** Given up because their calls timed out twice in a row (a timed-out answer is paid). */
+  n_given_up_timeout?: number;
+  /** The scoring question changed at this time and the corpus is not scored on it yet: nothing is paid. */
+  scores_stale_since?: string | null;
   /** Rows of the answers that named no sheet of the template, or no covariate. */
   n_rows_dropped?: number;
   running: boolean;
   /** `transient`: failures that cost no attempt (an outage); `skipped`: not tried once the run paused;
    *  `paused`: why the run stopped early (the provider looked down), or null. */
-  job: { total: number; done: number; failed: number; transient?: number; skipped?: number; paused?: string | null } | null;
+  job: {
+    total: number; done: number; failed: number; transient?: number; skipped?: number; paused?: string | null;
+    /** Answers paid: divided by `done`, the calls per article. */
+    calls?: number;
+    /** No call paid: left the relevant subset or no longer needed a read (`stale`), read by another run (`busy`). */
+    stale?: number; busy?: number;
+    /** The relevant subset moved during the run: each move starts a generation over the new one. */
+    generation?: number; stopped?: string | null;
+    /** `fulltext` while a run started by hand fetches the full texts it waits for. */
+    phase?: string | null; fulltext_done?: number; fulltext_total?: number;
+  } | null;
   /** A run whose start is recorded and whose end never was, with no job in memory: an API
    *  restart cut it. */
   interrupted?: boolean;
@@ -2027,11 +2055,14 @@ export async function fetchArticleExtraction(scenarioId: string, articleId: numb
   return r.json();
 }
 
-/** Starts the background extraction (needs the admin key). `status` is started, running, no_llm, or
- *  paused (no call can be made: the master switch, the budget, the quota breaker; `reason` says which).
+/** Starts the background extraction (needs the admin key). `status` is started, running, no_llm,
+ *  paused (no call can be made: the master switch, the budget, the quota breaker; `reason` says which),
+ *  or scores_stale (the scoring question changed and the corpus is not scored on it yet; `since`).
  *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures. */
-export async function startExtraction(scenarioId: string, retryGivenUp = false): Promise<{ status: string; n_reset?: number; reason?: string }> {
-  const q = retryGivenUp ? "?retry_given_up=true" : "";
+export async function startExtraction(scenarioId: string, retryGivenUp = false, rereadFulltext = false): Promise<{
+  status: string; n_reset?: number; reason?: string; n_reread?: number; estimate_usd?: number; since?: string;
+}> {
+  const q = rereadFulltext ? "?reread_fulltext=true" : retryGivenUp ? "?retry_given_up=true" : "";
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/run${q}`, {
     method: "POST", headers: authHeaders(),
   });

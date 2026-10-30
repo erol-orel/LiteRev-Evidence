@@ -687,7 +687,15 @@ class LLMTruncated(RuntimeError):
     do `json.loads(response.choices[0].message.content)`, and a JSON document cut off at
     the ceiling raises `JSONDecodeError: Unterminated string starting at char 18273` -
     which reads exactly like a bug in the prompt or the parser, and sends whoever is
-    holding it looking for one. The API already said what happened, in `finish_reason`."""
+    holding it looking for one. The API already said what happened, in `finish_reason`.
+
+    `partial` is the text that was paid for, up to the cut (None when not known): a caller
+    that can use the complete part of a cut answer (the extraction keeps the rows written
+    before the cut) does not have to pay a second call for it."""
+
+    def __init__(self, message: str = "", partial: str | None = None):
+        super().__init__(message)
+        self.partial = partial
 
 
 def json_content(response, label: str = "") -> str:
@@ -706,7 +714,7 @@ def json_content(response, label: str = "") -> str:
             f"the answer hit its token ceiling after {len(content)} characters"
             f"{f' [{label}]' if label else ''} and is incomplete. Raise the call's "
             "max_tokens, or lower LLM_REASONING_EFFORT: reasoning tokens come out of the "
-            "same ceiling as the answer.")
+            "same ceiling as the answer.", partial=content)
     return content
 
 
@@ -2060,6 +2068,15 @@ def _call_timeout(kwargs: dict, client_timeout: float) -> float:
     return float(read) if isinstance(read, (int, float)) and read > 0 else client_timeout
 
 
+def _client_max_retries(client) -> int | None:
+    """The retries the call site gave its OpenAI client (`max_retries`: the SDK's default, 2,
+    when it gave none; the extraction's 0), for the Claude request a call through it becomes,
+    so that a client built without SDK retries is not retried by the Anthropic SDK either.
+    None when the client does not say (a test double): `claude_provider.MAX_RETRIES` applies."""
+    n = getattr(client, "max_retries", None)
+    return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
+
+
 def _routes_to_claude(kind: str, kwargs: dict) -> bool:
     """A chat request naming a Claude model goes to `claude_provider`. Decided by the model the
     call site asked for (`model_for` at its call time), never by a second reading of the
@@ -2105,7 +2122,8 @@ def claude_retry_after_refusal(kwargs: dict, exc: BaseException) -> dict | None:
     return {**kwargs, "model": retry}
 
 
-def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT_S):
+def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT_S,
+          max_retries: int | None = None):
     # The work this client was created for: a pass creates its client, then hands it to a pool
     # of workers whose threads have no scope of their own.
     scope = current_ceiling_scope()
@@ -2120,7 +2138,8 @@ def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT
             # the repairs that follow are OpenAI's and do not apply. A call that failed after
             # Claude began to answer is metered too, then re-raised.
             try:
-                resp = _claude().create(kwargs, timeout=_call_timeout(kwargs, timeout))
+                resp = _claude().create(kwargs, timeout=_call_timeout(kwargs, timeout),
+                                        max_retries=max_retries)
             except Exception as exc:
                 _end_of_failed_call(f"{purpose}:{kind}", kwargs.get("model") or "unknown", exc)
                 again = claude_retry_after_refusal(kwargs, exc)
@@ -2130,7 +2149,8 @@ def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT
                                f"asked again on {again['model']}")
                 _check_for(purpose, scope, embedding)
                 try:
-                    resp = _claude().create(again, timeout=_call_timeout(again, timeout))
+                    resp = _claude().create(again, timeout=_call_timeout(again, timeout),
+                                            max_retries=max_retries)
                 except Exception as exc2:
                     _end_of_failed_call(f"{purpose}:{kind}", again["model"], exc2)
                     raise
@@ -2173,12 +2193,14 @@ def _warn_if_truncated(resp, purpose: str, model: str, kwargs: dict) -> None:
 
 def instrument(client, purpose: str):
     """Wrap a live OpenAI client's two spending surfaces in place, then return it. A chat call
-    naming a Claude model is answered by `claude_provider`, within the client's timeout."""
+    naming a Claude model is answered by `claude_provider`, within the client's timeout and
+    with the client's SDK retries (`_client_max_retries`)."""
     timeout = _client_timeout(client)
+    retries = _client_max_retries(client)
     for attr, kind in (("chat", "chat"), ("embeddings", "embeddings")):
         try:
             target = client.chat.completions if attr == "chat" else client.embeddings
-            target.create = _wrap(target.create, purpose, kind, timeout)
+            target.create = _wrap(target.create, purpose, kind, timeout, retries)
         except Exception as e:                       # SDK shape changed - never fatal
             logger.warning(f"llm_usage could not instrument {attr}: {e}")
     return client
@@ -2216,13 +2238,15 @@ def instrument_async(client, purpose: str):
     handed back as a metered async iterator (see `_MeteredAsyncStream`)."""
     scope = current_ceiling_scope()
     timeout = _client_timeout(client)
+    retries = _client_max_retries(client)
 
     def _wrap_async(create, kind: str):
         async def metered(*a, **kw):
             _check_for(purpose, scope, kind == "embeddings")
             if _routes_to_claude(kind, kw):
                 try:
-                    resp = await _claude().acreate(kw, timeout=_call_timeout(kw, timeout))
+                    resp = await _claude().acreate(kw, timeout=_call_timeout(kw, timeout),
+                                                   max_retries=retries)
                 except Exception as exc:
                     _end_of_failed_call(f"{purpose}:{kind}", kw.get("model") or "unknown", exc)
                     again = claude_retry_after_refusal(kw, exc)
@@ -2232,7 +2256,8 @@ def instrument_async(client, purpose: str):
                                    f"asked again on {again['model']}")
                     _check_for(purpose, scope, kind == "embeddings")
                     try:
-                        resp = await _claude().acreate(again, timeout=_call_timeout(again, timeout))
+                        resp = await _claude().acreate(again, timeout=_call_timeout(again, timeout),
+                                                       max_retries=retries)
                     except Exception as exc2:
                         _end_of_failed_call(f"{purpose}:{kind}", again["model"], exc2)
                         raise

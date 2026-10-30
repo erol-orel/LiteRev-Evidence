@@ -114,7 +114,7 @@ erDiagram
     document_chunk {
         bigint id PK
         bigint document_id FK
-        text chunk_type "title_abstract | fulltext_section"
+        text chunk_type "title_abstract | fulltext_section | fulltext_refused"
         text content
         vector embedding "1536-dim (pgvector)"
         tsvector search_vector "full-text index"
@@ -154,6 +154,37 @@ erDiagram
   pgvector column - 1536 is the dimension of OpenAI's `text-embedding-3-small`)
   and a `search_vector` (Postgres full-text index, auto-maintained by a trigger).
   This dual storage is what powers **hybrid search** (keyword + semantic).
+  **"We hold the full text"** is one question with one answer: a stored chunk of
+  type `fulltext_section` or `full_text` (`scenario_store.FULLTEXT_CHUNK_TYPES`),
+  never the `has_fulltext` flag a found link sets. The answer is stored on the
+  article (`literature_document.has_fulltext_chunk`), kept true or false by
+  statement-level triggers on `document_chunk` (insert, delete, update, truncate;
+  `schema_boot._ensure_fulltext_chunk_flag`) and reconciled in batches at startup;
+  every predicate and counter reads it through `has_fulltext_chunk_sql` (a per-row
+  EXISTS killed the parallel plans of the worker and the panels), the variable
+  register, the assistant, the corpus tab, PRISMA and GESICA included. A downloaded
+  text that is not the paper (a landing page, a login wall, the abstract alone) is
+  never stored (`api/fulltext_check.py`); one that reads as a paper (sections,
+  references, a paper's length) is kept even when neither its title nor its abstract
+  is in it (another language or version of the record), logged `unconfirmed`; one
+  stored before is relabelled `fulltext_refused`, kept, read by nothing.
+- **Read once, one call at a time.** Each full-text attempt writes its outcome
+  (`fulltext_outcome`: stored, not_found, error, refused); the extraction reads a
+  paper once that outcome is definitive (`fulltext_settled_sql`), never from its
+  abstract and again when its text arrives. `extraction.needs_extraction_sql` is the
+  SQL twin of `_needs_extraction`: right before each paid call, one statement claims
+  the article (`extraction_claimed_at`, `extraction_claimed_by`) only if no live run
+  holds it, it is still relevant at the threshold in force, still needs the read, and
+  the scenario's scores answer its current scoring question (`scores_stale_sql`, lifted
+  only by a full score pass of the text it compared, `scored_query_sha`). A move of the
+  subset stops nothing (the claim is the guard): when its list is read, the run lists
+  the subset once more and reads what it had not seen in a next generation of the same
+  job, and a start asked meanwhile is queued on it (docs/ops-runbook.md, section 19).
+  An error of the full-text step counts only spaced from the previous one
+  (`FULLTEXT_ERROR_RETRY_S`): the same outage asked again at once settles nothing, and
+  the background worker asks it again past its delay, then reads it, and only what it
+  settled (`pipeline.follow_up_fulltext_errors`, `only_ids`), so no relevant paper waits
+  on nobody and nothing nobody asked for is paid.
 - **`article_scenarios`** - the heart of the model: the **many-to-many** join that
   says "this document belongs to this scenario, with this relevance score." One
   document can be scored into many scenarios. Composite primary key

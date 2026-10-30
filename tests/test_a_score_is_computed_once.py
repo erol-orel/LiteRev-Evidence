@@ -146,8 +146,9 @@ def test_a_rescore_asked_for_by_hand_still_redoes_everything():
     import inspect
     src = inspect.getsource(R.trigger_rerank)
     assert "forget_score_passes(scenario_id)" in src
-    assert 'note_full_score_pass(scenario_id, query, "semantic")' in src
-    assert 'note_full_score_pass(scenario_id, query, "rerank")' in src
+    # With the fingerprint of the text each pass compared, taken when it started.
+    assert 'note_full_score_pass(scenario_id, query, "semantic", scored_sha=' in src
+    assert 'note_full_score_pass(scenario_id, query, "rerank", scored_sha=' in src
 
 
 def test_an_interrupted_pass_is_not_recorded_as_complete():

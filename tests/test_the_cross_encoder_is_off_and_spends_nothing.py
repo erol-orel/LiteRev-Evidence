@@ -199,7 +199,8 @@ def rescoring(monkeypatch):
     monkeypatch.setattr(R, "_get_user_scenario_or_404", lambda sid: {"id": sid, "query": "a question"})
     monkeypatch.setattr(R, "_backfill_title_abstract_chunks", lambda sid=None: 0)
     monkeypatch.setattr(R, "forget_score_passes", lambda sid: calls.append("forget"))
-    monkeypatch.setattr(R, "note_full_score_pass", lambda sid, q, kind: calls.append(("note", kind)))
+    monkeypatch.setattr(R, "note_full_score_pass",
+                        lambda sid, q, kind, scored_sha=None: calls.append(("note", kind)))
     monkeypatch.setattr(R, "_run_semantic_rerank_inline",
                         lambda sid, q, report=None, missing_only=False, progress=None:
                         calls.append(("cosine", missing_only)) or 3)

@@ -285,7 +285,7 @@ def test_the_score_pass_table_is_created_at_startup_with_the_same_ddl():
 
 def test_the_populate_records_its_full_pass():
     src = inspect.getsource(P._run_user_scenario_populate)
-    assert 'note_full_score_pass(scenario_id, query, "semantic")' in src
+    assert 'note_full_score_pass(scenario_id, query, "semantic", scored_sha=_cos_rep.get("scored_query_sha"))' in src
     assert "_populate_heartbeat(scenario_id, _pipeline_callback, p)" in src
 
 
@@ -1198,7 +1198,10 @@ def _light_pipeline(monkeypatch, *, during_evidence=None):
         return len(IDS)
     monkeypatch.setattr(P, "_ingest_under_the_search_slot", _hosted_search)
     monkeypatch.setattr(P, "rows_without_fulltext", lambda sid, scope: [])
-    monkeypatch.setattr(P, "download_fulltext", lambda rows, progress=None: {"fetched": 0, "total": 0, "failed": 0})
+    monkeypatch.setattr(P, "download_fulltext", lambda rows, progress=None, retry_recent=False:
+                        {"fetched": 0, "total": 0, "failed": 0})
+    monkeypatch.setattr(P, "settle_waiting_fulltexts", lambda sid, ids=None, errors_only=False, progress=None:
+                        {"total": 0, "fetched": 0, "failed": 0, "errors": 0, "passes": 0})
     monkeypatch.setattr(EX, "extraction_status", lambda sid: {})
     monkeypatch.setattr(P, "_clustering_docs", lambda sid, thr: ([], 0))
     monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: None)
