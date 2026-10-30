@@ -450,7 +450,7 @@ def test_the_pipeline_row_is_written_on_transitions_and_every_fifteen_seconds():
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
     assert "if not step_write_due(_step_write_state, step, status, _hb.time()):" in src
     # The in-memory job, which the interface reads, is updated before the gate.
-    assert src.index('job["steps"][step] = {"status": status, **kwargs}') < src.index("step_write_due(")
+    assert src.index('job["steps"][step] = _step_record(') < src.index("step_write_due(")
 
 
 # ── A1-26: Retry-After honoured up to the cap ─────────────────────────────────────
