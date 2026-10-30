@@ -179,6 +179,32 @@ def test_an_article_waits_until_the_outcome_of_its_full_text_is_definitive(seede
         assert cur.fetchone() == ("error", 2)
 
 
+def test_an_article_no_full_text_step_fetches_does_not_wait_for_one(seeded, monkeypatch):
+    """The full-text step, its follow-up and the button fetch the `literev` context alone
+    (`rows_waiting_for_fulltext`). A relevant article of another context, or of none, waited
+    for an outcome no step would ever give it: never read, and the button promised to fetch a
+    text it never asked for (third review of Cost PR C). It is read once, from its abstract."""
+    calls: list = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_llm_client", lambda: _fake_client(calls))
+    other, none_, fetched = IDS[:3]
+    with seeded.cursor() as cur:
+        cur.execute("UPDATE literature_document SET project_context = 'eva' WHERE id = %s", (other,))
+        cur.execute("UPDATE literature_document SET project_context = NULL WHERE id = %s", (none_,))
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
+                    "WHERE id = ANY(%s)", (IDS[3:],))
+    assert [r["id"] for r in P.rows_waiting_for_fulltext(SID)] == [fetched], "the step fetches this one alone"
+    rows = {r["id"]: r for r in X._relevant_rows(SID)}
+    for doc in (other, none_):
+        assert not X._waiting_for_fulltext(rows[doc]) and X._needs_extraction(rows[doc]), doc
+        assert rows[doc]["fulltext_settled"], "settled in SQL too: the claim agrees"
+    assert X._waiting_for_fulltext(rows[fetched]) and not X._needs_extraction(rows[fetched])
+    st = X.extraction_status(SID)
+    assert st["n_waiting_fulltext"] == 1 and st["n_pending"] == len(IDS) - 1
+    assert _run()["done"] == len(IDS) - 1
+    assert sorted(calls) == sorted((i, "abstract") for i in IDS if i != fetched)
+
+
 def test_an_article_read_once_from_a_settled_abstract_is_not_read_again_by_itself(seeded, monkeypatch):
     calls: list = []
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")

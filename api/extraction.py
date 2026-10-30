@@ -55,7 +55,8 @@ from .core import (_env_int, _is_openai_quota_error, _openai_pause_reason, _paus
 from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
 from .digest import _rows
-from .scenario_store import (FULLTEXT_CHUNK_TYPES, _get_scenario_threshold, _get_user_scenario_or_404,
+from .scenario_store import (FULLTEXT_CHUNK_TYPES, FULLTEXT_PROJECT_CONTEXT, _get_scenario_threshold,
+                             _get_user_scenario_or_404,
                              corpus_moved_at, cross_encoder_enabled, fulltext_settled_sql,
                              has_fulltext_chunk_sql, relevant_gate_sql, scenario_scope_sql,
                              scores_stale_sql, screening_status_sql)
@@ -1046,13 +1047,20 @@ def _would_need_extraction(row: dict) -> bool:
     has_text = has_chunk or len((row.get("abstract") or "").strip()) >= _MIN_ABSTRACT_CHARS
     if not has_text:
         return False
-    settled = has_chunk or bool(row.get("fulltext_settled"))
+    settled = has_chunk or bool(row.get("fulltext_settled")) or not _fulltext_fetched_here(row)
     ex = row.get("extraction_json")
     if not isinstance(ex, dict):
         return settled
     if int(ex.get("v") or 0) < EXTRACTION_VERSION:
         return settled
     return has_chunk and _cut_under_smaller_limit(ex)
+
+
+def _fulltext_fetched_here(row: dict) -> bool:
+    """Does the full-text step look for this article's text: its context is
+    FULLTEXT_PROJECT_CONTEXT (`rows_waiting_for_fulltext` takes no other). A row that does not
+    carry the column is taken as fetched. Pure."""
+    return row.get("project_context", FULLTEXT_PROJECT_CONTEXT) == FULLTEXT_PROJECT_CONTEXT
 
 
 def _waiting_for_fulltext(row: dict) -> bool:
@@ -1066,6 +1074,11 @@ def _waiting_for_fulltext(row: dict) -> bool:
     if int(row.get("extraction_attempts") or 0) >= _MAX_ATTEMPTS:
         return False
     if row.get("has_fulltext_chunk") or row.get("fulltext_settled"):
+        return False
+    if not _fulltext_fetched_here(row):
+        # Outside the context the full-text step fetches (`rows_waiting_for_fulltext`): no
+        # step would ever settle it, so it does not wait; it is read once, from its abstract
+        # (`fulltext_settled_sql` says the same in SQL).
         return False
     if len((row.get("abstract") or "").strip()) < _MIN_ABSTRACT_CHARS:
         return False
@@ -1126,7 +1139,7 @@ def needs_extraction_sql(doc: str = "d") -> str:
 
 _ARTICLE_ROWS_SQL = f"""
     SELECT d.id, d.title, d.abstract, d.doi, d.year, d.authors, d.has_fulltext, d.country,
-           d.fulltext_outcome,
+           d.fulltext_outcome, d.project_context,
            d.extraction_json, COALESCE(d.extraction_attempts, 0) AS extraction_attempts,
            COALESCE(d.extraction_timeouts, 0) AS extraction_timeouts,
            -- « On DÉTIENT le texte », qui n'est pas « un lien existe » : c'est la
