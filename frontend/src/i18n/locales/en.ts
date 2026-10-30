@@ -528,6 +528,8 @@ export const en: Translations = {
     pipelineInProgress: "in progress",
     pipelineCountsProvisional: "article count provisional until the pipeline finishes",
     pipelineWaitingThreshold: "Waiting for the relevance threshold: set it, then run the pipeline again. Full texts, PICO and metadata cover the relevant articles.",
+    pipelineWaitingThresholdLarge: "Waiting for the relevance threshold: the default one keeps {n} articles, more than the {max} that run alone. Set it, then run the pipeline again.",
+    pipelineUnranked: "Not ranked yet: no article could be scored, the embeddings were refused. Nothing is relevant until they work; a new scenario's pipeline then runs again by itself.",
     pipelineInterrupted: "Interrupted by a server restart and not relaunched: “Rebuild everything” on this card runs it again.",
     pipelineWaitingBudgetAuto: "Paused: the daily LLM budget is spent. The pipeline resumes on its own after midnight, Geneva time.",
     pipelineWaitingBudgetManual: "Paused: the daily LLM budget is spent. After midnight, Geneva time, “Rebuild everything” on this card resumes it.",

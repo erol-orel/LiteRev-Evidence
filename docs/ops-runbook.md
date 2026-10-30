@@ -75,6 +75,16 @@ shipping a build-time key in #119, so nothing else needs changing.)
    ```
 3. Back in the dashboard, **revoke the old key**.
 
+Without SSH: put the new key in the GitHub environment **production** as the secret
+`LITEREV_OPENAI_API_KEY` (a name of its own, so that a forgotten repository secret
+`OPENAI_API_KEY` can never replace the key in service), then deploy. The deploy writes it
+into `/etc/literev-api.env` and its log names the secret it read, never the value; with
+the secret unset, the server's line is left as it is.
+
+A key refused with `credit_balance_exhausted` after a top-up: the credit went to another
+organization than the one that owns the key's project. Check the organization selector of
+the dashboard, or create the key in the organization that holds the credit.
+
 ---
 
 ## 4. OpenAI budget cap (stop any future unbounded bleed)
@@ -957,6 +967,16 @@ measurement and use `POST /scenarios/{id}/relevance-probe` with `cross_encoder: 
 which writes nothing. That probe is how this was decided, and it is how it would be undone.
 
 ## 17. Choosing a similarity threshold, and what the threshold is for
+
+**When the paid steps wait for it.** A pipeline's paid steps (full text, PICO, metadata,
+extraction, concepts, brief, variables, actions) run on the relevant subset. Since
+30 October 2026 (the owner's decision) they run on the default threshold, nobody having
+chosen one, when it keeps at most `PIPELINE_AUTO_ENRICH_MAX_ARTICLES` articles (1,500); above
+that they wait for a chosen threshold and the card says how many the default would keep. A
+scenario with not one score (the embeddings refused: OpenAI's credit spent) is "not ranked
+yet": no threshold can help, the card says so, and the background worker relaunches a new
+scenario's pipeline once the embeddings work again (`relaunch_unranked_pipelines`, the first
+time after 30 minutes, then twice as long each time, up to six hours).
 
 The threshold does **one** job: it decides membership of the relevant subset, the set that
 every extraction, the brief, the PRISMA counts and the completeness panel read. It is not

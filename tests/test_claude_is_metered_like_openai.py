@@ -190,7 +190,8 @@ def test_a_stream_that_failed_before_any_answer_records_nothing(claude):
     assert claude["recorded"] == [] and llm_usage.spend_today_usd() == 0
 
 
-def test_a_declined_json_call_is_metered_and_named(claude):
+def test_a_declined_json_call_is_metered_and_named(claude, monkeypatch):
+    monkeypatch.setenv("LLM_CLAUDE_REFUSAL_RETRY_MODEL", "off")
     claude["sync"].reply = message("", stop="refusal", category="bio", input_tokens=700, output_tokens=0)
     with pytest.raises(llm_usage.LLMProviderDeclined) as refused:
         _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
@@ -198,6 +199,18 @@ def test_a_declined_json_call_is_metered_and_named(claude):
     purpose, model, usage = claude["recorded"][0]
     assert (purpose, model, usage.prompt_tokens) == ("pico:chat", HAIKU, 700)
     assert llm_usage.spend_today_usd() == pytest.approx(700 * 0.10 / 1e6)
+
+
+def test_a_declined_bulk_call_is_asked_again_on_sonnet_and_both_are_metered(claude, monkeypatch):
+    """Haiku 5.5 has no server-side refusal fallback: its refusal is asked once more on Sonnet
+    5.5 (`llm_usage.claude_retry_after_refusal`). Declined there too, the second refusal is the
+    one raised, and both are metered."""
+    monkeypatch.delenv("LLM_CLAUDE_REFUSAL_RETRY_MODEL", raising=False)
+    claude["sync"].reply = message("", stop="refusal", category="bio", input_tokens=700, output_tokens=0)
+    with pytest.raises(llm_usage.LLMProviderDeclined):
+        _ask(llm_usage.instrument(FakeOpenAI(), "pico"))
+    assert [r[0] for r in claude["recorded"]] == ["pico:chat", "pico:chat"]
+    assert [r[2].prompt_tokens for r in claude["recorded"]] == [700, 700]
 
 
 def test_the_async_stream_cut_by_an_error_is_metered_too(claude):
