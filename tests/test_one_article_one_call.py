@@ -700,6 +700,49 @@ def test_only_a_read_timeout_is_charged_to_the_article(seeded, monkeypatch):
     assert calls.count(victim) == 2 and st["n_pending"] == 1 and st["n_given_up"] == 0
 
 
+def test_a_claude_call_cut_after_it_was_billed_is_counted_like_a_billed_timeout(seeded, monkeypatch):
+    """A Claude stream cut by an overload or a dropped connection is transient, so it costs no
+    attempt, but it was billed: claude_provider raises it with what the API had counted (`usage`,
+    `streamed_chars`). Only a read timeout was counted, so the same article was paid at every
+    run, without bound (third review of Cost PR C). The same failure refused at the door, with
+    nothing billed, stays a plain outage charged to nobody."""
+    from llm_usage import LLMProviderError
+    billed, free = IDS[0], IDS[1]
+    calls: list = []
+
+    def create(**kw):
+        i = _paper(kw)
+        calls.append(i)
+        if i == billed:
+            raise LLMProviderError("Claude (claude-haiku-5-5): server: overloaded_error: Overloaded",
+                                   category="server", streamed_chars=5000, usage=types.SimpleNamespace(
+                                       prompt_tokens=10000, completion_tokens=0, total_tokens=10000))
+        if i == free:
+            raise LLMProviderError("Claude (claude-haiku-5-5): server: overloaded_error: Overloaded",
+                                   category="server", status_code=529)
+        return _client([]).chat.completions.create(**kw)
+    patch_app(monkeypatch, "_llm_client", lambda: types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))
+    monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)
+    monkeypatch.setattr(X, "_pause_after_llm_error", lambda *a, **k: None)
+
+    def state(doc):
+        with seeded.cursor() as cur:
+            cur.execute("SELECT extraction_attempts, extraction_timeouts FROM literature_document WHERE id = %s",
+                        (doc,))
+            return cur.fetchone()
+    _run(S1)
+    assert state(billed) == (0, 1) and state(free) == (0, 0)
+    _run(S1)
+    _run(S1)
+    assert calls.count(billed) == 2 and state(billed) == (X._MAX_ATTEMPTS, 2), "paid twice, never a third time"
+    assert calls.count(free) == 3 and state(free) == (0, 0), "nothing billed: asked again, charged to nobody"
+    assert X._billed_failure(LLMProviderError("x", category="connection", streamed_chars=1))
+    assert not X._billed_failure(LLMProviderError("x", category="timeout"))
+    assert not X._billed_failure(type("E", (Exception,), {"usage": object(), "streamed_chars": 9})("openai"))
+    assert set(_claims(seeded).values()) == {None}
+
+
 def _cut_unsalvageable():
     """An answer cut before its coverage: its rows cannot be kept, so it is asked condensed."""
     msg = types.SimpleNamespace(content='{"ref": {"description": "d"')

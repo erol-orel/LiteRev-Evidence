@@ -61,7 +61,7 @@ from .scenario_store import (FULLTEXT_CHUNK_TYPES, _get_scenario_threshold, _get
                              scores_stale_sql, screening_status_sql)
 from .schema_boot import _exec_ddl_isolated
 import runtime_settings
-from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
+from llm_usage import LLMProviderError, LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
 
@@ -1419,6 +1419,23 @@ def _is_timeout(exc: BaseException, elapsed_s: float | None = None) -> bool:
         and float(elapsed_s) >= _BILLED_TIMEOUT_SHARE * _LLM_TIMEOUT_S
 
 
+def _billed_failure(exc: BaseException) -> bool:
+    """A call that failed AFTER the provider billed it: a provider error (Claude's,
+    `LLMProviderError`) that carries what the API had counted when it failed (`usage`) or the
+    output received before it did (`streamed_chars`): a stream cut by an overload or a dropped
+    connection, which claude_provider raises with what it cost. Transient, so never an attempt;
+    but billed, so counted like a billed timeout (`_charge_timeout`): read as a plain outage, the
+    same article was paid again at every run, without bound. An OpenAI extraction call is never
+    streamed, so its only billed failure is the read timeout (`_is_timeout`). Pure."""
+    if not isinstance(exc, LLMProviderError):
+        return False
+    try:
+        chars = int(getattr(exc, "streamed_chars", 0) or 0)
+    except (TypeError, ValueError):
+        chars = 0
+    return getattr(exc, "usage", None) is not None or chars > 0
+
+
 def _charge_timeout(article_id: int, me: str) -> bool:
     """One more timeout for this article (`extraction_timeouts`), and its attempts spent at
     once from the _MAX_TIMEOUTS-th in a row; the claim given back in the same statement.
@@ -1601,12 +1618,13 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
                 if is_transient_llm_error(e):
                     watch.failure(e)
                     _pause_after_llm_error(e)
-                    if _is_timeout(e, time.monotonic() - t0):
-                        # A read timeout: the answer was being written, and it is billed. No
-                        # attempt charged: counted apart, and _MAX_TIMEOUTS in a row spend the
-                        # attempts at once (the panel's "given up").
+                    if _is_timeout(e, time.monotonic() - t0) or _billed_failure(e):
+                        # A read timeout: the answer was being written, and it is billed; or a
+                        # Claude call cut after it was billed (`_billed_failure`). No attempt
+                        # charged: counted apart, and _MAX_TIMEOUTS in a row spend the attempts
+                        # at once (the panel's "given up").
                         held = not _charge_timeout(row["id"], me)
-                        logger.warning(f"extraction article {row.get('id')}: {e} (billed timeout counted, "
+                        logger.warning(f"extraction article {row.get('id')}: {e} (billed failure counted, "
                                        f"no attempt charged)")
                         return "transient"
                     logger.warning(f"extraction article {row.get('id')}: {e} (transient: no attempt charged)")

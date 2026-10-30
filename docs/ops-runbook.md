@@ -1184,7 +1184,10 @@ is billed all the same (the request was sent and the answer was being written: t
 `APITimeoutError` caused by `httpx.ReadTimeout`, Claude's timeout caused by the same, or any
 timeout after a call that ran 90% of its 600 s): it is counted on the article
 (`extraction_timeouts`), and the second in a row spends its attempts at once, so it is never asked
-again by itself (`n_given_up_timeout` on the panel, `?retry_given_up=true` gives it back). A connect, pool
+again by itself (`n_given_up_timeout` on the panel, `?retry_given_up=true` gives it back). So is a
+Claude call that failed after it was billed (`_billed_failure`: a stream cut by an overload or a
+dropped connection carries the usage the API had counted, `usage` or `streamed_chars` on the
+error); read as a plain outage, it was paid again at every run. A connect, pool
 or write timeout (the SDK raises `APITimeoutError` for those too), a 408, or a gateway's 504 page
 that says "timeout" reached no model: a plain transient failure, charged to nobody. A DNS or proxy
 outage during two runs used to give up the head of the queue. A rate-limit 429 that is not a
