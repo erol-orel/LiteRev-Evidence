@@ -654,6 +654,16 @@ model. The panel shows this table under the switch.
 3. Switch in the panel. Without the key, or without the package, the switch is refused in
    place (422) and nothing changes.
 
+Production since 30 October 2026: the owner moved the chat calls to Claude, the Anthropic
+account holding the budget. `LLM_PROVIDER=anthropic` sits in `/etc/literev-api.env` (written by
+the manual server command, run 260, before this change was deployed, which the code before it
+ignored), in force from the restart of this change's deploy. The file is read at a restart
+only, and it is not checked like the panel: with `LLM_PROVIDER=anthropic` there and no
+`ANTHROPIC_API_KEY`, every chat call fails as a configuration refusal. So read the deploy log
+after the first deploy (`ANTHROPIC_API_KEY: read from ...`), and `/health`. To go back to
+OpenAI: the panel's Limits (an override wins over the file, from the next call, no restart),
+or the file's line set to `openai` and a restart.
+
 Before switching the bulk role over a large corpus, check the Anthropic organisation's rate
 limits in the Console, and run one scenario (and `scripts/gold_standard.py`) on Claude: its
 safety classifiers can decline dual-use virology. A declined answer raises a named error
