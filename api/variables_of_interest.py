@@ -254,20 +254,29 @@ _MEMBERSHIP_ONLY: tuple[tuple[str, str], ...] = (
 
 def _value_counts(conn, scenario_id: str, thr: float) -> dict[str, list[dict[str, Any]]]:
     """The values of each column-backed categorical variable, with the number of papers, over
-    the relevant subset. One query with one branch per variable: Postgres scans the subset
-    once per branch, which is cheap on a few thousand rows, and the caller gets everything in
-    one round trip instead of thirteen."""
+    the relevant subset, in ONE scan of it.
+
+    It was one UNION ALL branch per variable, each with its own join and its own gate: thirteen
+    scans of the relevant subset for one panel (audit A6-23), 0.33 s of the register's 0.69 s on
+    a synthetic corpus of 41,000 articles and the bulk of its 7.7 s on COVID in production. The
+    subset is now read once into a CTE that carries the thirteen values of each paper, which
+    a lateral VALUES turns into (variable, value) pairs for one GROUP BY: the same counts, the
+    same order."""
     gate = relevant_gate_sql("d", "ars", ":thr")
-    branches = []
-    for key, expr in _VALUE_SOURCES:
-        branches.append(f"""
-            SELECT '{key}' AS var, {expr} AS value, COUNT(*) AS n
+    cols = ",\n                   ".join(f"{expr} AS v{i}" for i, (_, expr) in enumerate(_VALUE_SOURCES))
+    pairs = ", ".join(f"('{key}', rel.v{i})" for i, (key, _) in enumerate(_VALUE_SOURCES))
+    sql = f"""
+        WITH rel AS MATERIALIZED (
+            SELECT {cols}
             FROM literature_document d
             JOIN article_scenarios ars ON ars.document_id = d.id
             WHERE ars.scenario_id = :sid AND {gate}
-            GROUP BY 2
-        """)
-    sql = " UNION ALL ".join(branches) + " ORDER BY 1, 3 DESC, 2"
+        )
+        SELECT u.var, u.value, COUNT(*) AS n
+        FROM rel CROSS JOIN LATERAL (VALUES {pairs}) AS u(var, value)
+        GROUP BY 1, 2
+        ORDER BY 1, 3 DESC, 2
+    """
     out: dict[str, list[dict[str, Any]]] = {}
     for r in _rows(conn, sql, scenario_id, thr):
         # Une valeur vide n'est pas une valeur : elle dit « cet article ne la porte pas ».

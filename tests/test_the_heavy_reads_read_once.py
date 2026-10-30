@@ -348,3 +348,68 @@ def test_the_candidates_route_is_served_from_its_cache_until_the_corpus_moves(co
         assert _got() == _expected()
         assert len(scans) == before + 1, "the corpus moved: the scan runs again"
     assert any(rx.match(f"/scenarios/{SID}/epidemic-parameters/candidates") for rx in _EXPENSIVE_PATTERNS)
+
+
+# ── A6-23: the register reads the relevant subset once for its thirteen variables ──
+def _old_value_counts(conn, scenario_id: str, thr: float) -> dict:
+    """`_value_counts` before WP-18: one UNION ALL branch, one join and one gate per variable."""
+    from api.scenario_store import relevant_gate_sql
+    from api.variables_of_interest import _VALUE_SOURCES, _rows
+    gate = relevant_gate_sql("d", "ars", ":thr")
+    branches = [f"""
+        SELECT '{key}' AS var, {expr} AS value, COUNT(*) AS n
+        FROM literature_document d
+        JOIN article_scenarios ars ON ars.document_id = d.id
+        WHERE ars.scenario_id = :sid AND {gate}
+        GROUP BY 2
+    """ for key, expr in _VALUE_SOURCES]
+    out: dict = {}
+    for r in _rows(conn, " UNION ALL ".join(branches) + " ORDER BY 1, 3 DESC, 2", scenario_id, thr):
+        if (r["value"] or "").strip():
+            out.setdefault(r["var"], []).append({"value": r["value"], "n": int(r["n"])})
+    return out
+
+
+def test_the_register_counts_its_values_in_one_scan_and_the_same_counts(corpus):
+    from api import variables_of_interest as VOI
+    for thr in (0.45, 0.1):
+        with main.engine.connect() as conn:
+            ref = _old_value_counts(conn, SID, thr)
+            with _statements() as seen:
+                got = VOI._value_counts(conn, SID, thr)
+        assert got == ref
+        assert ref.get("language") and ref.get("journal") and ref.get("screening")
+        assert len(seen) == 1 and seen[0].count("JOIN article_scenarios") == 1, seen
+
+
+# ── A6-24: who reads 25 rows asks for 25, who asks "is there one?" asks EXISTS ──
+def test_a_limit_reads_the_first_rows_and_exists_answers_like_the_list(corpus):
+    from api import relevance as R
+    every = R._get_above_threshold_articles(SID, full_rows=3)
+    assert len(every) > 5
+    assert R._get_above_threshold_articles(SID, full_rows=3, limit=5) == every[:5]
+    assert R._get_above_threshold_articles(SID, full_rows=3, limit=0) == []
+    with _statements() as seen:
+        assert R._has_above_threshold_articles(SID) is True
+    assert len(seen) == 2 and "EXISTS" in seen[-1]                 # the threshold, then EXISTS
+    # Above every score, the hand-included articles are still relevant; a scenario with no
+    # article has none.
+    assert R._has_above_threshold_articles(SID, 2.0) is bool(R._get_above_threshold_articles(SID, 2.0)) is True
+    assert R._has_above_threshold_articles("usr-wp18-nothing", 0.1) is False
+    assert R._get_above_threshold_articles("usr-wp18-nothing", 0.1) == []
+
+
+def test_the_variables_route_tests_existence_without_loading_the_subset(corpus, monkeypatch):
+    """No stored variables and nothing relevant: the route says `empty`, from an EXISTS, and
+    never loads the relevant rows."""
+    from api import variables as V
+
+    def _never(*a, **k):
+        raise AssertionError("the whole relevant subset was loaded to test whether it is empty")
+    monkeypatch.setattr(V, "_get_above_threshold_articles", _never)
+    with corpus.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET similarity_threshold = 0.999, variables_json = NULL "
+                    "WHERE scenario_id = %s", (SID,))
+        cur.execute("UPDATE article_scenarios SET screening_status = NULL WHERE scenario_id = %s "
+                    "AND screening_status = 'included'", (SID,))
+    assert V.get_scenario_variables(SID, lang="en")["status"] == "empty"

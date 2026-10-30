@@ -1808,7 +1808,8 @@ def _get_above_threshold_articles(scenario_id: str, threshold: float | None = No
                                   fulltext_char_cap: int = 2500,
                                   fulltext_chunks_per_doc: int = 5,
                                   full_rows: int | None = None,
-                                  require_pico: bool = False) -> list[dict]:
+                                  require_pico: bool = False,
+                                  limit: int | None = None) -> list[dict]:
     """
     Retourne les articles au-dessus du seuil de similarité OU validés humainement.
     Priorité : included > similarity_score >= threshold > autres.
@@ -1827,6 +1828,11 @@ def _get_above_threshold_articles(scenario_id: str, threshold: float | None = No
     que 20 à 30 articles : charger 25 000 résumés + PICO (120 Mo) pour en lire 30 était
     inutile, et ces générateurs tournent en parallèle. `require_pico=True` restreint
     aux articles disposant d'un PICO extrait.
+
+    `limit=N` : les N PREMIERS articles pertinents seulement, dans le même ordre. Un appelant
+    qui n'en lit que 25 recevait toutes les lignes du sous-ensemble pour les couper ensuite
+    (audit A6-24) ; la question « y en a-t-il un ? » a son propre EXISTS
+    (`_has_above_threshold_articles`).
     """
     if threshold is None:
         threshold = _get_scenario_threshold(scenario_id)
@@ -1872,7 +1878,10 @@ def _get_above_threshold_articles(scenario_id: str, threshold: float | None = No
                   {"AND ld.pico_json IS NOT NULL" if require_pico else ""}
             ) ranked
             ORDER BY rn
-        """), {"sid": scenario_id, "threshold": threshold, "fr": _fr}).mappings().fetchall()
+            LIMIT :lim
+        """), {"sid": scenario_id, "threshold": threshold, "fr": _fr,
+               # NULL en LIMIT = pas de limite : le défaut rend tout le sous-ensemble.
+               "lim": max(0, int(limit)) if limit is not None else None}).mappings().fetchall()
     articles = [dict(r) for r in rows]
     if include_fulltext and articles:
         _top_ids = [a["id"] for a in articles[:fulltext_top_docs]]
@@ -1881,6 +1890,23 @@ def _get_above_threshold_articles(scenario_id: str, threshold: float | None = No
         for a in articles:
             a["fulltext"] = _ft.get(a["id"], "")
     return articles
+
+
+def _has_above_threshold_articles(scenario_id: str, threshold: float | None = None) -> bool:
+    """Le sous-ensemble pertinent a-t-il au moins un article ? Un EXISTS sur la porte
+    partagée, là où l'on chargeait toutes ses lignes pour tester si la liste était vide
+    (audit A6-24). La même porte que `_get_above_threshold_articles`, donc la même réponse
+    que `bool(_get_above_threshold_articles(...))`."""
+    if threshold is None:
+        threshold = _get_scenario_threshold(scenario_id)
+    with engine.connect() as conn:
+        return bool(conn.execute(text(f"""
+            SELECT EXISTS (
+                SELECT 1
+                FROM literature_document ld
+                JOIN article_scenarios asn ON asn.document_id = ld.id AND asn.scenario_id = :sid
+                WHERE {relevant_gate_sql('ld', 'asn', ':threshold')})
+        """), {"sid": scenario_id, "threshold": threshold}).scalar())
 
 
 def _evidence_fingerprint(doc_ids: list, threshold: float | None, lang: str | None, ctx: str) -> str:

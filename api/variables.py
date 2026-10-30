@@ -21,7 +21,7 @@ from .gesica import _get_scenario_name
 from .param_terms import (_PARAM_PHRASES, _PARAM_TOKENS, PARAM_RX, _param_regex,  # noqa: F401 - re-exported
                           param_terms_join_sql, reports_param_ta_sql)
 from .pico_map import CutAnswer, json_completion
-from .relevance import _evidence_fingerprint, _get_above_threshold_articles
+from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _has_above_threshold_articles
 from llm_usage import LLMTruncated, json_content
 from llm_usage import model_for as _model
 
@@ -2021,7 +2021,7 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
 
     # Pool de provenance : les articles du contexte UNION ceux qui ont fourni une mesure.
     thr = _get_scenario_threshold(scenario_id)
-    pool = _get_above_threshold_articles(scenario_id, thr, full_rows=25)[:25]
+    pool = _get_above_threshold_articles(scenario_id, thr, full_rows=25, limit=25)
     seen = {a.get("id") for a in pool}
     for a in (targeted.get("articles") or []):
         if a.get("id") not in seen:
@@ -2191,8 +2191,7 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
 
     # Vérifier qu'il y a des articles avant de déclencher la génération
     threshold = _get_scenario_threshold(scenario_id)
-    articles = _get_above_threshold_articles(scenario_id, threshold, full_rows=0)   # existence seulement
-    if not articles:
+    if not _has_above_threshold_articles(scenario_id, threshold):                   # existence seulement
         return {"status": "empty", "message": _msg(lang,
                 "Aucun article au-dessus du seuil. Ajoutez des articles ou abaissez le seuil de similarité.",
                 "No article above the threshold. Add articles or lower the similarity threshold.")}

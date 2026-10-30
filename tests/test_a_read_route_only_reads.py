@@ -78,7 +78,9 @@ def scenario(db_conn):
 # ── Variables: a GET says where the generation stands, it never starts it ─────
 
 def test_reading_the_variables_starts_no_generation(scenario, monkeypatch):
-    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0: [{"id": 1}])
+    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0, **k: [{"id": 1}])
+    # The route asks "is there one?" with its own EXISTS now (WP-18, A6-24).
+    patch_app(monkeypatch, "_has_above_threshold_articles", lambda sid, thr=None: True)
     patch_app(monkeypatch, "scenario_can", lambda sid, cap, conn=None: True)
 
     def _never(*a, **k):
