@@ -343,6 +343,17 @@ sequenceDiagram
     API-->>B: ranked corpus (above-threshold first)
 ```
 
+The scenario page's live panel is a **preview**, never a populate (WP-09, audit A2-05 and
+A8-06). `POST /user-scenarios/{id}/search/live` (write key) sends each source the query the
+search would send it (`live_source_queries`: PubMed with the year bounds and the preprint
+exclusion, OpenAlex within its URL and operator caps, Crossref, Europe PMC), returns per
+source the query sent (`query_sent`, `query_how`), what came back and an error for a refusal
+(a 429 or a 5xx is never "no results"), stops waiting at `LIVE_FEDERATION_CUTOFF_S`, and
+marks the records the library does not hold. It launches nothing and adds nothing. The new
+records enter the corpus only by the panel's explicit action, `POST
+/user-scenarios/{id}/search/live/ingest`, which adds the previewed records it is given, and
+those only (`ingest_live_records`), then starts the scoring of the new links.
+
 ### 4b. Building a scenario corpus + screening
 
 Once a corpus exists, you screen papers in/out. The write is **per-scenario**:

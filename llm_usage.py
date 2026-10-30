@@ -527,9 +527,10 @@ def request_policy() -> dict:
 
     Reported by /health: a deployment repairing every call is a deployment whose model
     configuration is wrong, and that is otherwise visible only in the logs. When Claude answers
-    a chat role, `reasoning_effort` and `sampling_params` are given per role (a Claude role's
-    effort is its own, its temperature dropped), `claude_thinking` says whether each Claude
-    role thinks, and `openai_reasoning_effort` is the panel's setting, which only OpenAI reads."""
+    a chat role, `reasoning_effort` and `sampling_params` are given per role (the effort a
+    Claude role is sent: the panel's from low to max, its own at none; its temperature
+    dropped), `claude_thinking` says whether each Claude role thinks, and
+    `openai_reasoning_effort` is the panel's setting as OpenAI reads it."""
     effort = reasoning_effort()
     with _REPAIRS_LOCK:
         learned = {model: {p: (r or "dropped") for p, r in params.items()}
@@ -547,8 +548,8 @@ def request_policy() -> dict:
         "learned_repairs": learned,
     }
     if any(is_claude_model(model) for model in chat_models.values()):
-        # A role Claude answers never reads the panel's effort (OpenAI's setting): it thinks at
-        # its role's effort (`claude_provider.request_settings`), and no temperature reaches it.
+        # A role Claude answers is sent the panel's effort from low to max, its own at none,
+        # the bulk role held at high (`claude_provider._effort`), and no temperature reaches it.
         # So the effort and the sampling are said role by role, and the OpenAI setting apart.
         import claude_provider
         efforts: dict[str, str] = {}
@@ -2091,6 +2092,36 @@ def _claude():
     return claude_provider
 
 
+#: The model a Claude call is asked again on, once, when a model WITHOUT the server-side
+#: refusal fallback declined it (Haiku 5.5, the bulk role: "safeguard refusals with no
+#: server-side fallback"). Sonnet 5.5 carries the fallback, routed by the category of the
+#: refusal. On 30 October 2026 Haiku declined an article of the extraction ("bio") at every
+#: attempt: in a corpus of epidemic diseases the classifier meets pathogens all day.
+#: `LLM_CLAUDE_REFUSAL_RETRY_MODEL` names another Claude model, or `off`.
+CLAUDE_REFUSAL_RETRY_MODEL = "claude-sonnet-5-5"
+
+
+def claude_retry_after_refusal(kwargs: dict, exc: BaseException) -> dict | None:
+    """The request to send again after `exc`, or None: a refusal (`LLMProviderDeclined`) of an
+    unstreamed call, by a model without the server-side fallback, asked again on
+    `CLAUDE_REFUSAL_RETRY_MODEL` (a Claude model, never another provider: the owner's switch
+    decides that). Each attempt is metered on its own model, the refusal included (its input
+    is billed)."""
+    if not isinstance(exc, LLMProviderDeclined) or kwargs.get("stream"):
+        return None
+    retry = (os.getenv("LLM_CLAUDE_REFUSAL_RETRY_MODEL") or CLAUDE_REFUSAL_RETRY_MODEL).strip()
+    model = str(kwargs.get("model") or "")
+    if (retry.lower() in ("", "0", "off", "none", "false") or not is_claude_model(retry)
+            or _model_family(retry) == _model_family(model)):
+        return None
+    try:
+        if _claude().has_server_fallback(model):
+            return None
+    except Exception:                                        # noqa: BLE001 - no retry in doubt
+        return None
+    return {**kwargs, "model": retry}
+
+
 def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT_S,
           max_retries: int | None = None):
     # The work this client was created for: a pass creates its client, then hands it to a pool
@@ -2111,7 +2142,19 @@ def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT
                                         max_retries=max_retries)
             except Exception as exc:
                 _end_of_failed_call(f"{purpose}:{kind}", kwargs.get("model") or "unknown", exc)
-                raise
+                again = claude_retry_after_refusal(kwargs, exc)
+                if again is None:
+                    raise
+                logger.warning(f"{purpose}:{kind}: {kwargs.get('model')} declined the request, "
+                               f"asked again on {again['model']}")
+                _check_for(purpose, scope, embedding)
+                try:
+                    resp = _claude().create(again, timeout=_call_timeout(again, timeout),
+                                            max_retries=max_retries)
+                except Exception as exc2:
+                    _end_of_failed_call(f"{purpose}:{kind}", again["model"], exc2)
+                    raise
+                kwargs = again
         else:
             kwargs = _ask_for_stream_usage(kwargs)
             resp = (_create_with_repair(create, args, kwargs) if kind == "chat"
@@ -2206,7 +2249,19 @@ def instrument_async(client, purpose: str):
                                                    max_retries=retries)
                 except Exception as exc:
                     _end_of_failed_call(f"{purpose}:{kind}", kw.get("model") or "unknown", exc)
-                    raise
+                    again = claude_retry_after_refusal(kw, exc)
+                    if again is None:
+                        raise
+                    logger.warning(f"{purpose}:{kind}: {kw.get('model')} declined the request, "
+                                   f"asked again on {again['model']}")
+                    _check_for(purpose, scope, kind == "embeddings")
+                    try:
+                        resp = await _claude().acreate(again, timeout=_call_timeout(again, timeout),
+                                                       max_retries=retries)
+                    except Exception as exc2:
+                        _end_of_failed_call(f"{purpose}:{kind}", again["model"], exc2)
+                        raise
+                    kw = again
             else:
                 kw = _ask_for_stream_usage(kw)
                 resp = (await _acreate_with_repair(create, a, kw) if kind == "chat"
