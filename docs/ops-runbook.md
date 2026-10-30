@@ -326,7 +326,9 @@ required for the app to run - they're guardrails.
   "Dataset (first N rows)" sheet and Export notes; the dashboard says it after the
   download); the brief's PDF lists the 50 most relevant articles under the counts of the
   whole relevant subset, and says where the complete list is (the export of the relevant
-  articles). The article exports have no cap: they stream.
+  articles). The article exports have no cap: they stream, from one snapshot that the
+  database ends after 10 minutes idle between two reads of its rows (a download nobody
+  reads any more), so it never holds a lock that a deploy's schema change waits behind.
 - `scripts/audit_scenario.py` cross-checks every number the interface shows for
   one scenario (card count, header total, PRISMA arithmetic and screened count,
   embedding status, clustering sizes and language, threshold, cached artefacts)

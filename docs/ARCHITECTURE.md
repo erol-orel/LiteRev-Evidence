@@ -253,7 +253,8 @@ erDiagram
 - **Nothing whole in memory (WP-19).** The exports read their rows over a server-side
   cursor, counted first in the same REPEATABLE READ snapshot (`exports.SnapshotRows`: the
   count goes in `X-Article-Count`, the JSON `meta`, the Markdown heading and the file
-  name), and the five text formats leave row by row; the workbook is written in openpyxl's
+  name; the server ends a snapshot left idle in its transaction for 10 minutes,
+  `EXPORT_IDLE_IN_TRANSACTION_S`), and the five text formats leave row by row; the workbook is written in openpyxl's
   write-only mode to a spooled file (memory up to 8 MB, then disk), then sent with its
   length. `extraction_status` is counted in SQL (`extraction.extraction_counts`, SQL
   twins of `_needs_extraction`, `_waiting_for_fulltext`, `_given_up`, `_upgradable`, held

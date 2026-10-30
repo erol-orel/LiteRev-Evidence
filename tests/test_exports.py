@@ -765,3 +765,31 @@ def test_the_count_and_the_rows_are_read_in_one_snapshot(db_conn):
             cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID_SNAPSHOT,))
             cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9230 AND 9239")
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID_SNAPSHOT,))
+
+
+def test_a_snapshot_left_unread_is_ended_by_the_server(db_conn, monkeypatch):
+    """A response never read to its end (a client gone, an object an error keeps alive) held its
+    connection idle in its transaction, and its lock on the documents: a schema change waited
+    behind it for as long as the object lived. The server now ends such a transaction after
+    EXPORT_IDLE_IN_TRANSACTION_S, and its lock with it."""
+    import time
+
+    from conftest import ensure_document_columns
+
+    from api import exports
+    ensure_document_columns(db_conn.cursor())
+    monkeypatch.setattr(exports, "EXPORT_IDLE_IN_TRANSACTION_S", 1)
+    held = exports.open_relevant_rows("usr-export-nobody", 0.5)      # counted, never read
+    assert held.count == 0
+
+    def _idle_snapshots():
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() "
+                        "AND state = 'idle in transaction' AND query LIKE 'SELECT COUNT(*) AS n%'")
+            return cur.fetchone()[0]
+    assert _idle_snapshots() >= 1
+    deadline = time.time() + 10
+    while _idle_snapshots() and time.time() < deadline:
+        time.sleep(0.2)
+    assert _idle_snapshots() == 0, "the server ended the abandoned snapshot"
+    held.close()                                     # on a connection the server closed: no error

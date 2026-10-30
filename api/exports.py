@@ -51,6 +51,11 @@ EXPORT_CHUNK_CHARS = 64 * 1024
 XLSX_SPOOL_BYTES = 8 * 1024 * 1024
 #: Bytes of a workbook read from its file per chunk sent.
 XLSX_SEND_BYTES = 256 * 1024
+#: Seconds an export's snapshot may wait, idle in its transaction, between two reads of its
+#: rows before the server ends it. A response never read to its end (a client gone, an
+#: object kept alive by an error) otherwise held its connection and its locks until the
+#: garbage collector came, and a schema change on the table waited behind it.
+EXPORT_IDLE_IN_TRANSACTION_S = 600
 
 # One row per article, the same columns in every tabular format. `rerank_score` sits next
 # to the cosine because a file that carries a score the screen shows can be checked
@@ -702,6 +707,8 @@ class SnapshotRows:
         self._params = params
         self._conn = engine.connect().execution_options(isolation_level="REPEATABLE READ")
         try:
+            self._conn.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = "
+                                    f"'{int(EXPORT_IDLE_IN_TRANSACTION_S)}s'"))
             got = self._conn.execute(text(f"SELECT {counts} {_EXPORT_FROM} WHERE {where}"),
                                      params).mappings().first() or {}
             self.counts = {k: int(v or 0) for k, v in dict(got).items()}
