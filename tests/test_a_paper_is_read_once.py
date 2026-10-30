@@ -392,8 +392,9 @@ def test_an_outage_in_the_pipeline_step_settles_nothing_and_the_worker_comes_bac
     got = P.follow_up_fulltext_errors(force=True)
     _wait_for_the_run()
     assert got["settled"] == 1 and calls[-1] == (b, "fulltext") and len(calls) == len(IDS) + 1
-    # The worker asks for it, at most once per FULLTEXT_FOLLOW_UP_EVERY_S.
-    worker = inspect.getsource(main.startup_event)
+    # The worker asks for it, at most once per FULLTEXT_FOLLOW_UP_EVERY_S (its cycle lives in
+    # `_enrichment_cycle` since WP-17).
+    worker = inspect.getsource(main._enrichment_cycle)
     assert "follow_up_fulltext_errors()" in worker
     assert P.follow_up_fulltext_errors()["scenarios"] == 0, "throttled"
 
