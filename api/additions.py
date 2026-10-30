@@ -69,7 +69,7 @@ CSV_MAX_FIELD_BYTES = 8 * 1024 * 1024
 csv.field_size_limit(CSV_MAX_FIELD_BYTES)
 #: pdftotext on one file.
 PDF_TIMEOUT_S = 90
-#: Pages read to guess a PDF's metadata (the whole file is read for the full text).
+#: Pages read to guess a PDF's metadata: the first ones of the one pass over the whole file.
 PDF_METADATA_PAGES = 2
 #: Crossref, when a PDF carries a DOI: one short call, never a reason to fail the upload.
 CROSSREF_TIMEOUT_S = 8
@@ -511,26 +511,44 @@ class PdfReaderMissing(RuntimeError):
 def pdf_text(data: bytes, first_pages: int | None = None) -> str:
     """The text of a PDF: pdftotext (poppler), else pypdf when installed. Raises
     PdfReaderMissing when neither can run, ValueError when the file cannot be read."""
+    pages = pdf_pages(data)
+    return sanitize_db_text("\n\n".join(pages[:first_pages] if first_pages else pages)) or ""
+
+
+def pdf_text_and_head(data: bytes, head_pages: int = PDF_METADATA_PAGES) -> tuple[str, str]:
+    """The whole text of a PDF and that of its first `head_pages` pages, from ONE pass of
+    the reader: a large PDF was read twice, whole then its first pages (audit A4-35)."""
+    pages = pdf_pages(data)
+    return (sanitize_db_text("\n\n".join(pages)) or "",
+            sanitize_db_text("\n\n".join(pages[:head_pages])) or "")
+
+
+def pdf_pages(data: bytes) -> list[str]:
+    """The text of each page of a PDF: pdftotext (poppler), which ends each page with a form
+    feed, else pypdf when installed. Raises PdfReaderMissing when neither can run,
+    ValueError when the file cannot be read. Unsanitized: the form feeds are control
+    characters `sanitize_db_text` would take, so the pages are split first."""
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
         f.write(data)
         path = f.name
     try:
-        cmd = ["pdftotext"] + (["-l", str(first_pages)] if first_pages else []) + [path, "-"]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=PDF_TIMEOUT_S)
+            res = subprocess.run(["pdftotext", path, "-"], capture_output=True, text=True,
+                                 timeout=PDF_TIMEOUT_S)
         except FileNotFoundError:
             res = None
         if res is not None:
             if res.returncode != 0:
                 raise ValueError((res.stderr or "pdftotext failed").strip()[:200])
-            return sanitize_db_text(res.stdout) or ""
+            pages = (res.stdout or "").split("\f")
+            if pages and not pages[-1].strip():
+                pages.pop()                                  # after the last page's form feed
+            return pages
         try:
             from pypdf import PdfReader
         except ImportError as e:
             raise PdfReaderMissing("pdftotext (poppler-utils) and pypdf are both missing") from e
-        reader = PdfReader(io.BytesIO(data))
-        pages = reader.pages[:first_pages] if first_pages else reader.pages
-        return sanitize_db_text("\n\n".join((p.extract_text() or "") for p in pages)) or ""
+        return [(p.extract_text() or "") for p in PdfReader(io.BytesIO(data)).pages]
     except subprocess.TimeoutExpired as e:
         raise ValueError(f"pdftotext took more than {PDF_TIMEOUT_S} s") from e
     finally:
@@ -584,9 +602,8 @@ def crossref_by_doi(doi: str, strict_429: bool = False) -> dict[str, Any] | None
 def records_from_pdf(data: bytes) -> list[dict]:
     """The one record of a PDF: its metadata guessed from the first pages, completed from
     Crossref when a DOI was found, and its whole text as full text."""
-    full = pdf_text(data)
-    head = pdf_text(data, first_pages=PDF_METADATA_PAGES) if len(full) > 20000 else full
-    guess = guess_pdf_metadata(head)
+    full, head = pdf_text_and_head(data)
+    guess = guess_pdf_metadata(head if len(full) > 20000 else full)
     meta = dict(guess)
     meta["crossref"] = False
     if guess.get("doi"):
@@ -723,39 +740,49 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
 
 
 def _process_upload(scenario_id: str, files: list[tuple[str, bytes]], include: bool) -> dict[str, Any]:
+    """The whole upload from files already in memory, for a caller that holds them; the route
+    reads and processes its files one at a time (`_process_one_file`, `_upload_summary`)."""
     reports, articles = [], []
     for name, data in files:
-        kind = detect_kind(name, data[:4096])
-        rep: dict[str, Any] = {"name": name, "kind": kind, "records": 0, "added": 0, "already_in_corpus": 0,
-                               "skipped": 0, "error": None}
-        if kind is None:
-            rep["error"] = "format not recognised (PDF, RIS, BibTeX, nbib, CSV, Excel .xlsx)"
-            reports.append(rep)
-            continue
-        try:
-            records = records_from_file(kind, data)
-        except PdfReaderMissing as e:
-            raise HTTPException(status_code=503, detail=f"PDF reading is not available on this server: {e}") from e
-        except Exception as e:                               # noqa: BLE001 - one file, said
-            rep["error"] = f"could not be read: {str(e)[:200]}"
-            reports.append(rep)
-            continue
-        if len(records) > MAX_RECORDS_PER_FILE:
-            rep["error"] = f"{len(records)} records: at most {MAX_RECORDS_PER_FILE} per file"
-            reports.append(rep)
-            continue
-        rep["records"] = len(records)
-        if not records:
-            rep["skipped"] = 1 if kind == "pdf" else 0
-            rep["error"] = "no record with a title found" if kind != "pdf" else "no title could be read from the text"
-            reports.append(rep)
-            continue
-        done = add_records(scenario_id, records, name, include)
-        rep["added"] = sum(1 for d in done if d["status"] == "added")
-        rep["already_in_corpus"] = sum(1 for d in done if d["status"] == "already_in_corpus")
-        rep["skipped"] = sum(1 for d in done if d["status"] == "failed")
-        articles.extend(done)
+        rep, done = _process_one_file(scenario_id, name, data, include)
         reports.append(rep)
+        articles.extend(done)
+    return _upload_summary(scenario_id, include, reports, articles)
+
+
+def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool) -> tuple[dict, list[dict]]:
+    """One uploaded file read and its records added: its report and the reports of its
+    records."""
+    kind = detect_kind(name, data[:4096])
+    rep: dict[str, Any] = {"name": name, "kind": kind, "records": 0, "added": 0, "already_in_corpus": 0,
+                           "skipped": 0, "error": None}
+    if kind is None:
+        rep["error"] = "format not recognised (PDF, RIS, BibTeX, nbib, CSV, Excel .xlsx)"
+        return rep, []
+    try:
+        records = records_from_file(kind, data)
+    except PdfReaderMissing as e:
+        raise HTTPException(status_code=503, detail=f"PDF reading is not available on this server: {e}") from e
+    except Exception as e:                                   # noqa: BLE001 - one file, said
+        rep["error"] = f"could not be read: {str(e)[:200]}"
+        return rep, []
+    if len(records) > MAX_RECORDS_PER_FILE:
+        rep["error"] = f"{len(records)} records: at most {MAX_RECORDS_PER_FILE} per file"
+        return rep, []
+    rep["records"] = len(records)
+    if not records:
+        rep["skipped"] = 1 if kind == "pdf" else 0
+        rep["error"] = "no record with a title found" if kind != "pdf" else "no title could be read from the text"
+        return rep, []
+    done = add_records(scenario_id, records, name, include)
+    rep["added"] = sum(1 for d in done if d["status"] == "added")
+    rep["already_in_corpus"] = sum(1 for d in done if d["status"] == "already_in_corpus")
+    rep["skipped"] = sum(1 for d in done if d["status"] == "failed")
+    return rep, done
+
+
+def _upload_summary(scenario_id: str, include: bool, reports: list[dict], articles: list[dict]) -> dict[str, Any]:
+    """The totals of an upload, the scoring of its new links started, the queue taught."""
     totals = {
         "records": sum(r["records"] for r in reports),
         "added": sum(r["added"] for r in reports),
@@ -798,14 +825,39 @@ async def upload_scenario_articles(
         raise HTTPException(status_code=422, detail="No file")
     if len(files) > MAX_FILES:
         raise HTTPException(status_code=422, detail=f"At most {MAX_FILES} files per upload")
-    loaded: list[tuple[str, bytes]] = []
+    # Every size is checked before anything is read or added: the multipart parser has
+    # already spooled each file (to disk past a megabyte), and its size is known there.
     for f in files:
-        data = await f.read(MAX_FILE_BYTES + 1)
-        if len(data) > MAX_FILE_BYTES:
+        if _upload_size(f) > MAX_FILE_BYTES:
             raise HTTPException(status_code=413,
                                 detail=f"{f.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
-        loaded.append((os.path.basename(f.filename or "upload"), data))
-    return await run_in_threadpool(_process_upload, scenario_id, loaded, include)
+    # Then ONE file in memory at a time: read, processed, released. All fifty were read
+    # first, up to 1.5 GB held by one request (audit A4-35).
+    reports: list[dict] = []
+    articles: list[dict] = []
+    for f in files:
+        data = await f.read(MAX_FILE_BYTES + 1)
+        name = os.path.basename(f.filename or "upload")
+        rep, done = await run_in_threadpool(_process_one_file, scenario_id, name, data, include)
+        del data
+        await f.close()
+        reports.append(rep)
+        articles.extend(done)
+    return await run_in_threadpool(_upload_summary, scenario_id, include, reports, articles)
+
+
+def _upload_size(f: UploadFile) -> int:
+    """The size of an uploaded file, without reading it into memory."""
+    if getattr(f, "size", None) is not None:
+        return int(f.size)
+    try:
+        pos = f.file.tell()
+        f.file.seek(0, os.SEEK_END)
+        size = f.file.tell()
+        f.file.seek(pos)
+        return int(size)
+    except Exception:                                        # noqa: BLE001 - an unseekable stream
+        return 0
 
 
 @app.get("/user-scenarios/{scenario_id}/articles/added")
