@@ -44,9 +44,11 @@ module translates the one into a Claude request and the other back:
 Per role (`llm_usage.claude_role_of`): bulk on Claude Haiku 5.5 with thinking off (its answer is
 the only output billed) at effort medium; write on Claude Opus 5.5 (thinking cannot be turned
 off) at effort medium; chat on Claude Sonnet 5.5 at effort low. Opus 5.5 and Sonnet 5.5 are
-sent with the server-side refusal fallback (`fallbacks: "default"`); Haiku 5.5 has none. The
-effort is the role's, never the admin panel's reasoning effort (LLM_REASONING_EFFORT), which is
-OpenAI's setting: the panel and /health say so (`request_settings`).
+sent with the server-side refusal fallback (`fallbacks: "default"`); Haiku 5.5 has none. Those
+efforts are the roles' own: since 30 October 2026 the admin panel's reasoning effort
+(LLM_REASONING_EFFORT) drives Claude too, from low to max, `none` keeping them, and the bulk
+role held at high so its thinking stays off (`_effort`). The panel and /health say what each
+role is sent (`request_settings`).
 """
 from __future__ import annotations
 
@@ -255,9 +257,26 @@ def has_server_fallback(model: str) -> bool:
     return bool(_profile(model).get("fallback"))
 
 
-def _effort(kwargs: dict, role: str) -> str:
+def _effort(kwargs: dict, role: str, profile: dict[str, Any] | None = None) -> str:
+    """The effort sent: the call site's own when it names one; else the admin panel's reasoning
+    effort (LLM_REASONING_EFFORT), the owner's decision of 30 October 2026, one setting for both
+    providers; else, the panel at `none` or at the API's default, the role's
+    (`CLAUDE_ROLE_EFFORT`: bulk medium, write medium, chat low). From the panel, a model sent
+    with its thinking off (Haiku 5.5, the bulk role) is held at `high`: above it the thinking
+    could not stay off, and the passes over thousands of articles would start paying for it."""
     asked = str(kwargs.get("reasoning_effort") or "").strip().lower()
-    return asked if asked in _EFFORTS else llm_usage.CLAUDE_ROLE_EFFORT.get(role, "medium")
+    if asked in _EFFORTS:
+        return asked
+    try:
+        panel = str(llm_usage.reasoning_effort() or "").strip().lower()
+    except Exception:                                        # noqa: BLE001 - the role's, in doubt
+        panel = ""
+    if panel not in _EFFORTS:
+        return llm_usage.CLAUDE_ROLE_EFFORT.get(role, "medium")
+    thinking = (profile or {}).get("thinking") or {}
+    if thinking.get("type") == "disabled" and panel in ("xhigh", "max"):
+        return "high"
+    return panel
 
 
 def _thinking_of(profile: dict[str, Any], effort: str) -> dict[str, str] | None:
@@ -292,7 +311,7 @@ def request_settings(model: str) -> dict[str, Any]:
     """What a request of the call sites (none sends an effort) to this Claude model is sent
     besides its own text, read off the request `build_request` makes (`sent_settings`). For the
     admin panel, /health and the records that name an extractor (scripts/gold_standard.py),
-    which say that the panel's reasoning effort, OpenAI's setting, does not reach Claude."""
+    which say the effort each Claude role is sent, the panel's own when it sets one."""
     request, _, _ = build_request({"model": model, "messages": [{"role": "user", "content": "."}]})
     return sent_settings(request)
 
@@ -326,7 +345,7 @@ def build_request(kwargs: dict) -> tuple[dict, bool, bool]:
     except (TypeError, ValueError):
         ceiling = DEFAULT_MAX_TOKENS
     ceiling = math.ceil(ceiling * TOKENIZER_MARGIN)
-    effort = _effort(kwargs, role)
+    effort = _effort(kwargs, role, profile)
     thinking = _thinking_of(profile, effort)
     if _thinks(thinking):
         ceiling += THINKING_HEADROOM.get(role, 0)
