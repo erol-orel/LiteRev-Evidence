@@ -1951,7 +1951,51 @@ PRISMA_MAX_ROUNDS = 20
 #: les tranches d'années, les replis mots-clés) : ce qu'il faut pour SOMMER et pour dater.
 _PRISMA_ROUND_KEYS = ("computed_at", "records_by_source", "records_identified_databases",
                       "records_identified_library", "duplicates_removed",
-                      "source_query_hash", "search_mode")
+                      "source_query_hash", "search_mode", "replayed_sources")
+
+
+def replayed_record_keys(source_outcomes: dict | None) -> list[str]:
+    """Les clés de `records_by_source` des sources qu'un tour a REJOUÉES depuis le cache des
+    sources (issue `cached`) : la même réponse qu'une recherche précédente, sans appel. PUR.
+
+    La clé d'une source y est son NOM (`_source_label`), pas la clé brute sous laquelle son
+    fetcher écrit : `_prisma_identification_figures` replie celle-ci sous le nom
+    (« preprint » sous « preprints »). Rendre la clé brute laissait un préprint rejoué
+    compté à chaque relance, la comparaison ne trouvant jamais « preprint » parmi les clés
+    du tour."""
+    return sorted({_source_label(str(name)) for name, outcome in (source_outcomes or {}).items()
+                   if str(outcome) == "cached"})
+
+
+def _sum_prisma_rounds(rounds: list[dict]) -> dict[str, Any]:
+    """La somme par source de tous les tours, une source rejouée depuis le cache n'y étant
+    comptée qu'une fois par requête (cf. `_prisma_with_rounds`). Rend `by_source`, le total
+    écarté (`replayed_not_counted`) et, tour par tour, ce qui en a été écarté et pour quelle
+    source (`replayed_not_counted_by_round`, {source: enregistrements}), pour que la carte
+    dise d'où vient l'écart entre la somme et ses tours. PUR."""
+    by_source: dict[str, int] = {}
+    counted: set[tuple[str, str]] = set()           # (requête, source) déjà comptées
+    per_round: list[dict[str, int]] = []
+    for r in rounds:
+        qh = str(r.get("source_query_hash") or "")
+        replayed = {str(k) for k in (r.get("replayed_sources") or [])}
+        skipped: dict[str, int] = {}
+        for k, v in (r.get("records_by_source") or {}).items():
+            try:
+                n = int(v or 0)
+            except (TypeError, ValueError):
+                continue
+            k = str(k)
+            if qh and k in replayed and (qh, k) in counted:
+                skipped[k] = skipped.get(k, 0) + n
+                continue
+            by_source[k] = by_source.get(k, 0) + n
+            if qh:
+                counted.add((qh, k))
+        per_round.append(skipped)
+    return {"by_source": by_source,
+            "replayed_not_counted": sum(sum(s.values()) for s in per_round),
+            "replayed_not_counted_by_round": per_round}
 
 
 def _prisma_with_rounds(previous: dict | None, figures: dict) -> dict:
@@ -1971,24 +2015,32 @@ def _prisma_with_rounds(previous: dict | None, figures: dict) -> dict:
     cherché avant cette comptabilité n'a pas d'historique, et sa somme ne peut pas être
     reconstituée : ce qui reste de ses tours passés est le nombre d'enregistrements gardés
     d'avant, qui en est un PLANCHER, servi comme tel (`records_identified_floor`), jamais
-    comme un total. PUR : ne lit ni base ni horloge."""
+    comme un total.
+
+    Une source REJOUÉE depuis le cache des sources (`replayed_sources` du tour) rend la
+    réponse d'une recherche précédente, sans appel : quand un tour plus ancien de ce
+    scénario, de la même requête (`source_query_hash`), l'a déjà comptée, elle n'est pas
+    recomptée. La somme comptait chaque relance faite dans les douze heures du cache comme
+    une identification de plus (audit A4-28). Rejouée sans tour plus ancien qui l'ait
+    comptée (un cache écrit par un autre scénario de la même requête), elle compte : c'est
+    la seule identification de ces notices pour cette revue. Ce que la somme écarte ainsi
+    est gardé à part (`records_replayed_not_counted`), et la route PRISMA le sert, au total
+    et tour par tour (`_sum_prisma_rounds`) : la carte affiche chaque tour entier à côté de
+    la somme, et doit dire d'où vient l'écart. PUR : ne lit ni base ni horloge."""
     out = dict(figures or {})
     prev = previous if isinstance(previous, dict) else {}
     rounds = [r for r in (prev.get("rounds") or []) if isinstance(r, dict)]
     if str(out.get("method") or "") == "populate":
+        out["replayed_sources"] = replayed_record_keys(out.get("source_outcomes"))
         rounds = rounds + [{k: out[k] for k in _PRISMA_ROUND_KEYS if out.get(k) is not None}]
         rounds = rounds[-PRISMA_MAX_ROUNDS:]
     out["rounds"] = rounds
     out["rounds_count"] = len(rounds)
-    by_source: dict[str, int] = {}
-    for r in rounds:
-        for k, v in (r.get("records_by_source") or {}).items():
-            try:
-                by_source[str(k)] = by_source.get(str(k), 0) + int(v or 0)
-            except (TypeError, ValueError):
-                continue
+    summed = _sum_prisma_rounds(rounds)
+    by_source = summed["by_source"]
     out["records_by_source_all"] = by_source
     out["records_identified_databases_all"] = sum(by_source.values())
+    out["records_replayed_not_counted"] = summed["replayed_not_counted"]
     out["records_identified_library_all"] = sum(int(r.get("records_identified_library") or 0)
                                                 for r in rounds)
     # Le plancher d'un scénario sans historique : ce tour, plus ce qu'il a gardé des tours

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from typing import Any
 
@@ -26,7 +27,9 @@ from .scenario_store import (
     capabilities_for,
     corpus_search_ids_sql,
     corpus_search_terms,
+    delete_scenario_children,
     has_abstract_sql,
+    mark_scenario_deleted,
     normalise_kind,
     relevance_order_sql,
     relevant_gate_sql,
@@ -34,6 +37,7 @@ from .scenario_store import (
     scenario_threshold_info,
     screening_status_sql,
     set_scenario_exclude_preprints,
+    unmark_scenario_deleted,
 )
 from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_decision_sql,
                           budget_resume_sql, relaunch_new_scenario_hours)
@@ -437,14 +441,23 @@ def _truncate_display_name(v: Any, limit: int = 255) -> Any:
     return v
 
 
+#: Les bornes des champs, celles des colonnes qui les reçoivent : au-delà, la base levait
+#: et l'API répondait 500 au lieu de dire quel champ était refusé (audit A4-26).
+_MODE_MAX = 20                  # user_scenarios.mode VARCHAR(20)
+_FOLDER_ID_MAX = 40             # user_scenario_folders.id VARCHAR(40)
+_COLOR_MAX = 20                 # user_scenario_folders.color VARCHAR(20)
+_INT4_MAX = 2_147_483_647       # INTEGER
+_SORT_ORDER_BOUND = 1_000_000
+
+
 class UserScenarioIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     query: str = Field(..., min_length=1)
-    mode: str = Field(default="hybrid")
+    mode: str = Field(default="hybrid", max_length=_MODE_MAX)
     filters: dict[str, Any] = Field(default_factory=dict)
-    result_count: int = Field(default=0, ge=0)
+    result_count: int = Field(default=0, ge=0, le=_INT4_MAX)
     pinned: bool = Field(default=False)
-    folder_id: str | None = None
+    folder_id: str | None = Field(default=None, max_length=_FOLDER_ID_MAX)
     # Stratégie booléenne (générée par LLM) déjà calculée côté recherche. Si
     # fournie, on la persiste telle quelle pour que le corpus utilise EXACTEMENT
     # la même requête booléenne que celle affichée/comptée à la recherche.
@@ -453,7 +466,7 @@ class UserScenarioIn(BaseModel):
     # combinée par `combinator` ("union"=OU par défaut, "intersection"=ET explicite).
     # < 2 entrées valides → None (on retombe sur la recherche mono-requête query/mode).
     sub_queries: list[dict[str, Any]] | None = None
-    combinator: str = Field(default="union")
+    combinator: str = Field(default="union", max_length=_MODE_MAX)
     # Propriétaire (email) : relie le scénario à un utilisateur pour la living review
     # et les alertes email. Optionnel (les scénarios restent utilisables sans compte).
     owner_email: str | None = None
@@ -484,13 +497,14 @@ class UserScenarioIn(BaseModel):
 class UserScenarioPatch(BaseModel):
     name: str | None = None
     pinned: bool | None = None
-    mode: str | None = None
+    mode: str | None = Field(default=None, max_length=_MODE_MAX)
     # La nature de la question : « review » ou « predictive ». Modifiable à tout
     # moment et dans les deux sens ; rien n'est supprimé en passant de l'une à
     # l'autre, une spec déjà produite attend simplement qu'on rouvre l'onglet.
-    kind: str | None = None
+    kind: str | None = Field(default=None, max_length=_MODE_MAX)
     filters: dict[str, Any] | None = None
-    folder_id: str | None = None  # Assigner à un dossier (None = hors dossier)
+    # Assigner à un dossier (None = hors dossier, "" = retirer du dossier)
+    folder_id: str | None = Field(default=None, max_length=_FOLDER_ID_MAX)
 
     @field_validator("name", mode="before")
     @classmethod
@@ -500,8 +514,19 @@ class UserScenarioPatch(BaseModel):
 
 class FolderIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
-    color: str = Field(default='#6366f1')
-    sort_order: int = Field(default=0)
+    color: str = Field(default='#6366f1', max_length=_COLOR_MAX)
+    sort_order: int = Field(default=0, ge=-_SORT_ORDER_BOUND, le=_SORT_ORDER_BOUND)
+
+
+def _check_folder(conn, folder_id: str | None) -> None:
+    """Un dossier nommé par un scénario doit exister : sa clé étrangère levait, et l'API
+    répondait 500 à un identifiant de dossier inconnu (audit A4-26). None et "" ne nomment
+    aucun dossier."""
+    if not folder_id:
+        return
+    if conn.execute(text("SELECT 1 FROM user_scenario_folders WHERE id = :id"),
+                    {"id": folder_id}).first() is None:
+        raise HTTPException(status_code=422, detail=f"Dossier inconnu : {folder_id!r}")
 
 
 def _user_scenario_to_gesica_format(
@@ -638,7 +663,98 @@ def _iso_or_none(value: Any) -> str | None:
 
 # ── CRUD ──────────────────────────────────────────────────────────────────────
 
-def _purge_duplicate_searches(conn) -> int:
+#: Un identifiant de scénario qui peut nommer un dossier sur le disque.
+_SAFE_SCENARIO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+
+
+def _scenario_files(conn, scenario_id: str) -> list[str]:
+    """Les fichiers qu'un scénario a laissés sur le disque : ses jeux de données téléversés
+    et les artefacts de ses modèles. Lus AVANT que leurs lignes soient supprimées."""
+    paths: list[str] = []
+    for sql in ("SELECT stored_path FROM scenario_model_dataset WHERE scenario_id = :sid",
+                "SELECT artifact_path FROM scenario_model_run WHERE scenario_id = :sid"):
+        try:
+            with conn.begin_nested():
+                paths += [str(p) for p in conn.execute(text(sql), {"sid": scenario_id}).scalars().all() if p]
+        except Exception as e:                               # noqa: BLE001 - table absente selon la version
+            logger.debug(f"_scenario_files {scenario_id}: {e}")
+    return paths
+
+
+def _remove_scenario_files(scenario_id: str, paths: list[str]) -> int:
+    """Efface les fichiers d'un scénario supprimé, puis son dossier `MODEL_DATA_DIR/<id>`.
+    Rien qui ne soit SOUS ce dossier : un chemin enregistré ailleurs (un jeu de données de
+    démonstration lu dans le dépôt, par exemple) n'est jamais touché, et un identifiant qui
+    ne peut pas nommer un dossier n'en efface aucun. Appelé APRÈS la validation de la
+    transaction qui a supprimé les lignes. Renvoie le nombre de fichiers effacés."""
+    import shutil
+    from pathlib import Path
+    try:
+        from .model_data import MODEL_DATA_DIR               # lazy: model_data se charge après
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"_remove_scenario_files {scenario_id}: {e}")
+        return 0
+    sid = str(scenario_id or "")
+    if not _SAFE_SCENARIO_ID.match(sid) or ".." in sid:
+        return 0
+    root = Path(MODEL_DATA_DIR).resolve()
+    base = (root / sid).resolve()
+    if base.parent != root:
+        return 0
+    removed = 0
+    for p in paths or []:
+        try:
+            rp = Path(p).resolve()
+            if base in rp.parents and rp.is_file():
+                rp.unlink()
+                removed += 1
+        except OSError as e:
+            logger.warning(f"_remove_scenario_files {sid}: {e}")
+    if base.is_dir():
+        removed += sum(1 for f in base.rglob("*") if f.is_file())
+        shutil.rmtree(base, ignore_errors=True)
+    return removed
+
+
+def _scenario_job_active(scenario_id: str) -> bool:
+    """Une recherche ou un pipeline tourne pour ce scénario dans ce processus."""
+    from .core import _job_is_active
+    with _populate_jobs_lock:
+        if _job_is_active(_user_scenario_populate_jobs.get(scenario_id), stale_after=POPULATE_STALE_S):
+            return True
+    with _pipeline_jobs_lock:
+        return _pipeline_job_active(_user_scenario_pipeline_jobs.get(scenario_id))
+
+
+def _cancel_scenario_jobs(scenario_id: str) -> list[str]:
+    """La recherche et le pipeline en cours de ce scénario, marqués annulés. Leurs fils
+    lisent `scenario_deleted` à l'étape suivante et s'arrêtent ; l'interface lit ici
+    qu'ils l'ont été. Appelée une fois la suppression validée : un fil qui a lu le drapeau
+    pendant la transaction s'est déjà arrêté et l'a dit (`cancelled`), il compte aussi.
+    Renvoie ce qui a été annulé."""
+    cancelled: list[str] = []
+    with _pipeline_jobs_lock:
+        job = _user_scenario_pipeline_jobs.get(scenario_id)
+        if job is not None and job.get("overall_status") in ("running", "starting"):
+            job["cancelled"] = True
+            job["message"] = "Scénario supprimé : le pipeline s'arrête à son étape suivante."
+            job["overall_status"] = "cancelled"
+            cancelled.append("pipeline")
+        elif job is not None and job.get("cancelled"):
+            cancelled.append("pipeline")
+    with _populate_jobs_lock:
+        job = _user_scenario_populate_jobs.get(scenario_id)
+        if job is not None and job.get("status") == "running":
+            job["cancelled"] = True
+            job["message"] = "Scénario supprimé : la recherche s'arrête."
+            job["status"] = "cancelled"
+            cancelled.append("search")
+        elif job is not None and job.get("cancelled"):
+            cancelled.append("search")
+    return cancelled
+
+
+def _purge_duplicate_searches(conn) -> list[tuple[str, list[str]]]:
     """Supprime les recherches récentes qui doublonnent une autre, AVEC leurs enfants.
 
     Cette purge vivait dans le GET qui liste les scénarios. Une lecture, sans clé d'API,
@@ -651,8 +767,11 @@ def _purge_duplicate_searches(conn) -> int:
     plus ancienne de sa recherche la perdait au rechargement suivant.
 
     Elle est désormais appelée depuis la CRÉATION d'un scénario, là où la clé est déjà
-    exigée et où l'on sait quelle recherche vient d'arriver, et elle nettoie les mêmes
-    tables que la route DELETE."""
+    exigée et où l'on sait quelle recherche vient d'arriver, et elle nettoie les tables de
+    `SCENARIO_CHILD_TABLES`, les mêmes que la route DELETE (audit A4-19). Une recherche
+    dont la recherche ou le pipeline tourne encore n'est pas purgée : elle le sera à la
+    création suivante. Renvoie [(id, fichiers sur le disque)] : l'appelant efface les
+    fichiers et note les suppressions APRÈS la validation de la transaction."""
     doomed = [r[0] for r in conn.execute(text("""
         SELECT id FROM user_scenarios
         WHERE pinned = false AND folder_id IS NULL
@@ -672,17 +791,14 @@ def _purge_duplicate_searches(conn) -> int:
               AND COALESCE(p.combinator, '') = COALESCE(u.combinator, '')
           )
     """))]
+    doomed = [d for d in doomed if not _scenario_job_active(d)]
     if not doomed:
-        return 0
-    for _t in ("article_scenarios", "scenario_settings", "scenario_question",
-               "scenario_model_dataset", "scenario_model_run"):
-        try:
-            conn.execute(text(f"DELETE FROM {_t} WHERE scenario_id = ANY(:ids)"), {"ids": doomed})
-        except Exception as _e:                      # table absente selon la version
-            logger.debug(f"purge {_t}: {_e}")
+        return []
+    files = {d: _scenario_files(conn, d) for d in doomed}
+    delete_scenario_children(conn, doomed)
     conn.execute(text("DELETE FROM user_scenarios WHERE id = ANY(:ids)"), {"ids": doomed})
     logger.info(f"Purge des recherches en double : {len(doomed)} supprimées avec leurs enfants.")
-    return len(doomed)
+    return [(d, files[d]) for d in doomed]
 
 
 @app.get("/user-scenarios")
@@ -747,9 +863,17 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     # vient d'arriver, donc c'est le moment exact où un doublon peut apparaître.
     try:
         with engine.begin() as _pc:
-            _purge_duplicate_searches(_pc)
+            _purged = _purge_duplicate_searches(_pc)
+        # Après la validation : une transaction annulée ne doit effacer aucun fichier.
+        for _sid_p, _files_p in _purged:
+            mark_scenario_deleted(_sid_p)
+            _remove_scenario_files(_sid_p, _files_p)
     except Exception as _e_purge:                    # la purge ne doit jamais bloquer
         logger.warning(f"purge des doublons à la création : {_e_purge}")
+    # Un dossier nommé doit exister : sa clé étrangère levait, d'où un 500 (audit A4-26).
+    if payload.folder_id:
+        with engine.connect() as _fc:
+            _check_folder(_fc, payload.folder_id)
     # For unpinned auto-saved searches: upsert by query+mode to avoid duplicates.
     # Skip the upsert for multi-sub-query searches: they share the synthesized
     # display `query` yet are distinct searches, so query+mode dedup would wrongly
@@ -960,21 +1084,36 @@ def list_user_scenarios_by_owner(email: str, _: None = Depends(require_api_key))
 
 @app.delete("/user-scenarios/{scenario_id}", status_code=200)
 def delete_user_scenario(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Supprime un scénario (utilisateur OU GESICA) et ses associations."""
+    """Supprime un scénario (utilisateur OU GESICA), toutes ses lignes et ses fichiers, et
+    arrête ce qui tourne pour lui.
+
+    Les scénarios GESICA (is_system) sont des scénarios ordinaires : supprimables comme les
+    autres. La route ne nettoyait que quatre tables, laissait les jeux de données et les
+    modèles sur le disque, et un pipeline en cours continuait d'écrire liens, réglages et
+    scores pour un scénario qui n'existait plus (audit A4-19). Les tables sont celles de
+    `SCENARIO_CHILD_TABLES` ; la recherche et le pipeline en cours sont marqués annulés,
+    s'arrêtent à leur étape suivante et effacent ce qu'ils auraient réécrit entre-temps.
+
+    Le drapeau est levé AVANT la transaction, pour que ce qui tourne cesse d'écrire pendant
+    qu'elle efface, et baissé si elle échoue : le scénario existe alors toujours, et le
+    drapeau resté levé arrêtait chacun de ses pipelines et de ses recherches jusqu'au
+    redémarrage. Les jobs ne sont marqués annulés qu'une fois la suppression validée : un
+    job marqué annulé ne compte plus comme en cours, et une recherche aurait pu être
+    relancée à côté de celle qui continuait."""
     _get_user_scenario_or_404(scenario_id)
-    # Les scénarios GESICA (is_system) sont désormais des scénarios ordinaires :
-    # supprimables comme les autres (généralisation). On nettoie aussi les tables
-    # liées (datasets/runs de modèle) pour ne pas laisser d'orphelins.
-    with engine.begin() as conn:
-        conn.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :sid"), {"sid": scenario_id})
-        conn.execute(text("DELETE FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id})
-        for _t in ("scenario_model_dataset", "scenario_model_run"):
-            try:
-                conn.execute(text(f"DELETE FROM {_t} WHERE scenario_id = :sid"), {"sid": scenario_id})
-            except Exception:
-                pass
-        conn.execute(text("DELETE FROM user_scenarios WHERE id = :id"), {"id": scenario_id})
-    return {"deleted": True, "id": scenario_id}
+    mark_scenario_deleted(scenario_id)
+    try:
+        with engine.begin() as conn:
+            files = _scenario_files(conn, scenario_id)
+            removed = delete_scenario_children(conn, [scenario_id])
+            conn.execute(text("DELETE FROM user_scenarios WHERE id = :id"), {"id": scenario_id})
+    except Exception:
+        unmark_scenario_deleted(scenario_id)
+        raise
+    cancelled = _cancel_scenario_jobs(scenario_id)
+    n_files = _remove_scenario_files(scenario_id, files)
+    return {"deleted": True, "id": scenario_id, "jobs_cancelled": cancelled,
+            "rows_removed": {k: v for k, v in removed.items() if v}, "files_removed": n_files}
 
 
 @app.patch("/user-scenarios/{scenario_id}")
@@ -1012,6 +1151,8 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
         return _user_scenario_to_gesica_format(row)
     updates.append("updated_at = NOW()")
     with engine.begin() as conn:
+        # Un dossier inconnu est un 422 qui le nomme, et non le 500 de la clé étrangère.
+        _check_folder(conn, params.get("folder_id"))
         conn.execute(text(f"""
             UPDATE user_scenarios SET {', '.join(updates)} WHERE id = :id
         """), params)
@@ -1365,7 +1506,9 @@ def get_user_scenario_corpus(
                 d.study_design, d.sample_size, d.country, d.citation_count,
                 d.open_access, d.pmid, d.publication_type, d.quality_score,
                 {screening_status_sql('d', 'ars')} AS screening_status,
-                COALESCE(ars.reviewer_1_status, d.reviewer_1_status) AS reviewer_1_status,
+                -- Le vote de CETTE revue, et lui seul : le repli sur la colonne globale du
+                -- document montrait le vote d'une autre revue (audit A4-27).
+                ars.reviewer_1_status AS reviewer_1_status,
                 -- NULL quand l'article n'est pas encore scoré : l'afficher 0.00 le
                 -- confondait avec un vrai zéro. La porte le compte 0, l'écran dit « non scoré ».
                 ars.similarity_score AS similarity_score,
@@ -1494,6 +1637,35 @@ _user_scenario_pipeline_jobs: dict[str, dict] = {}
 #: (`_pipeline_awaits_its_extraction`), sous `_pipeline_jobs_lock`. À côté du job et non
 #: dedans : la route de statut sert le job tel quel.
 _pipelines_awaiting_extraction: dict[str, dict] = {}
+
+
+def _job_snapshot(jobs: dict, lock, key: str) -> dict | None:
+    """Une COPIE profonde du job, prise sous son verrou. La réponse se sérialise hors de
+    tout verrou pendant que le fil du travail écrit encore dans le dict vivant et dans ses
+    sous-dicts (`steps`, `sources`) : itérer le dict vivant pouvait lever « dictionary
+    changed size during iteration », et la route de statut répondait 500 (audit A3-14).
+    Un écrivain qui ne prend pas le verrou peut encore changer la taille d'un dict pendant
+    la copie : elle est alors refaite."""
+    import copy
+    with lock:
+        job = jobs.get(key)
+        if job is None:
+            return None
+        for _ in range(8):
+            try:
+                return copy.deepcopy(job)
+            except RuntimeError:
+                continue
+        # Toujours en mouvement : chaque champ copié seul, à partir d'une liste prise d'un
+        # coup (`list(dict.items())` ne lève pas), et un champ qui bouge encore est omis.
+        out: dict = {}
+        for k, v in list(job.items()):
+            try:
+                out[k] = copy.deepcopy(v)
+            except RuntimeError:
+                continue
+        return out
+
 
 #: Silence au-delà duquel une entrée « en cours » est tenue pour morte : un fil tué ou
 #: pendu sur une socket répondait « already_running » jusqu'au redémarrage suivant (audit
@@ -1834,7 +2006,7 @@ def rerun_user_scenario_source(
 def get_user_scenario_populate_status(scenario_id: str) -> dict[str, Any]:
     """Retourne l'état de l'ingéstion multi-sources en cours pour un scénario utilisateur."""
     _get_user_scenario_or_404(scenario_id)
-    job = _user_scenario_populate_jobs.get(scenario_id)
+    job = _job_snapshot(_user_scenario_populate_jobs, _populate_jobs_lock, scenario_id)
     if not job:
         return {
             "scenario_id": scenario_id,
@@ -2071,7 +2243,7 @@ def start_user_scenario_pipeline(
 def get_user_scenario_pipeline_status(scenario_id: str) -> dict[str, Any]:
     """Retourne l'état détaillé du pipeline d'enrichissement pour un scénario utilisateur."""
     _get_user_scenario_or_404(scenario_id)
-    job = _user_scenario_pipeline_jobs.get(scenario_id)
+    job = _job_snapshot(_user_scenario_pipeline_jobs, _pipeline_jobs_lock, scenario_id)
     if not job:
         return {
             "scenario_id": scenario_id,

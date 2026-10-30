@@ -54,6 +54,36 @@ def pico_extractable_sql(doc: str = "d") -> str:
             f" AND COALESCE({doc}.pico_attempts, 0) < {PICO_MAX_ATTEMPTS}, FALSE)")
 
 
+#: Une extraction PICO dont la confiance est sous ce seuil est reprise par le lot. Le 0.5
+#: était recopié dans six requêtes (audit A4-29) : il vit ici, et les trois prédicats
+#: ci-dessous sont les seuls à le lire.
+PICO_WEAK_CONFIDENCE = 0.5
+
+
+def pico_confidence_sql(doc: str = "ld") -> str:
+    """La confiance du PICO de `doc`, en nombre, ou NULL quand elle manque ou n'est pas un
+    nombre. Le cast direct (`(pico_json->>'pico_confidence')::float`) levait sur une valeur
+    comme "high", et la route qui comptait répondait 500. Pur."""
+    return (f"(CASE WHEN jsonb_typeof({doc}.pico_json->'pico_confidence') = 'number'"
+            f" THEN ({doc}.pico_json->>'pico_confidence')::float END)")
+
+
+def weak_pico_sql(doc: str = "ld") -> str:
+    """VRAI quand le PICO de `doc` a une confiance chiffrée sous PICO_WEAK_CONFIDENCE ;
+    FAUX sinon, jamais NULL. Un PICO sans confiance lisible n'est pas faible : le rédacteur
+    en écrit toujours une (pico_map), une ligne qui n'en a pas date d'avant cette règle, et
+    la repayer n'est pas une décision qu'un prédicat de comptage peut prendre. NULL faisait
+    disparaître l'article des « faits » ET des « à faire » (audit A4-29). Pur."""
+    return f"COALESCE({pico_confidence_sql(doc)} < {PICO_WEAK_CONFIDENCE}, FALSE)"
+
+
+def pico_done_sql(doc: str = "ld") -> str:
+    """Un PICO fait : présent, et pas faible. VRAI ou FAUX, jamais NULL. Pur. Le panneau en
+    retire ce que la passe reprendra encore (`pico_todo_sql` : un PICO lu dans le résumé
+    dont le texte intégral est arrivé depuis), pour que fait et à faire ne se recouvrent pas."""
+    return f"({doc}.pico_json IS NOT NULL AND NOT {weak_pico_sql(doc)})"
+
+
 def pico_todo_sql(doc: str = "ld") -> str:
     """Les articles qu'une passe PICO PREND, et encore extractibles (`pico_extractable_sql`) :
     sans PICO ; d'un PICO de faible confiance ; ou d'un PICO lu dans le résumé alors que le
@@ -66,7 +96,7 @@ def pico_todo_sql(doc: str = "ld") -> str:
     prenait pas (audit A5-10), et le worker en avait une autre encore, qui reprenait le
     texte intégral arrivé mais jamais un PICO faible (A1-08). VRAI ou FAUX, jamais NULL."""
     return (f"COALESCE(({doc}.pico_json IS NULL"
-            f" OR ({doc}.pico_json->>'pico_confidence')::float < 0.5"
+            f" OR {weak_pico_sql(doc)}"
             f" OR ({doc}.has_fulltext IS TRUE"
             f" AND ({doc}.pico_json->>'pico_source') IS DISTINCT FROM 'fulltext'"
             f" AND {doc}.pico_fulltext_attempted IS NOT TRUE))"
@@ -574,8 +604,7 @@ def _scope_counts_sql() -> str:
     # Un PICO lu dans le résumé, que la passe relira dans le texte intégral arrivé depuis,
     # est donc à faire, et pas encore fait.
     todo_pico = pico_todo_sql("ld")
-    _weak_pico = "(ld.pico_json->>'pico_confidence')::float < 0.5"
-    done_pico = f"ld.pico_json IS NOT NULL AND NOT ({_weak_pico}) AND NOT {todo_pico}"
+    done_pico = f"{pico_done_sql('ld')} AND NOT {todo_pico}"
     done_meta = "ld.metadata_json IS NOT NULL AND ld.metadata_json != '{}'::jsonb"
     todo_meta = metadata_todo_sql("ld")
     # « Fait » pour le texte intégral veut dire qu'on DÉTIENT le texte : un morceau de
@@ -647,9 +676,7 @@ def get_enrichment_status(scenario_id: Optional[str] = None, scope: Optional[str
             row = conn.execute(text(f"""
                 SELECT
                     COUNT(*) as total,
-                    COUNT(*) FILTER (WHERE ld.pico_json IS NOT NULL
-                        AND NOT ((ld.pico_json->>'pico_confidence')::float < 0.5)
-                        AND NOT {pico_todo_sql('ld')}) as with_pico,
+                    COUNT(*) FILTER (WHERE {pico_done_sql('ld')} AND NOT {pico_todo_sql('ld')}) as with_pico,
                     COUNT(*) FILTER (WHERE {pico_todo_sql('ld')}) as todo_pico,
                     COUNT(CASE WHEN ld.metadata_json IS NOT NULL AND ld.metadata_json != '{{}}'::jsonb THEN 1 END) as with_metadata,
                     COUNT(*) FILTER (WHERE {metadata_todo_sql('ld')}) as todo_metadata,

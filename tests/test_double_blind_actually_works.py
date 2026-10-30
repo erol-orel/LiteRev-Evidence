@@ -74,6 +74,7 @@ def seeded(db_conn):
         if cur.fetchone()[0]:
             main._ensure_scenario_settings_table()
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Double blind', 'avian influenza', 'boolean', '{}')", (SID,))
@@ -89,6 +90,7 @@ def seeded(db_conn):
     yield db_conn
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         db_conn.commit()
 
@@ -336,8 +338,11 @@ def test_a_decision_can_be_changed_and_says_what_it_undoes(seeded):
                     " WHERE scenario_id = %s AND document_id = 700", (SID,))
         status, reason, resolved, final = cur.fetchone()
     assert (status, reason) == ("excluded", "wrong outcome")
-    assert resolved is False and final is None, (
-        "l'accord et l'arbitrage portaient sur l'ancien vote : ils ne tiennent plus")
+    # L'accord portait sur l'ancien vote : il ne tient plus, et la paire est réglée de
+    # nouveau aussitôt, « exclu » contre « inclus », un conflit à arbitrer (audit A3-21).
+    assert resolved is False and final == "conflict", (
+        "l'accord portait sur l'ancien vote : la paire doit être réglée de nouveau")
+    assert body["final_status"] == "conflict" and body["screening_status"] == "pending"
     assert _history(c, R1)["decisions"][0]["changes"] == 1
 
 
@@ -354,3 +359,70 @@ def test_undoing_a_decision_puts_the_article_back_in_the_queue(seeded):
 
 def test_changing_a_decision_nobody_made_is_refused(seeded):
     assert _change(_client(), 701, "excluded", R1).status_code == 409
+
+
+# ── 6. Un vote changé règle la paire de nouveau (audit A3-21) ────────────────
+# Le vote réglait la paire, le changement de vote non : après « inclus, inclus », un
+# relecteur qui passait à « exclu » laissait la revue sur « inclus », sans conflit à
+# arbitrer, et le modèle de la file n'apprenait pas le nouveau vote.
+
+def _pair(conn, doc_id: int):
+    with conn.cursor() as cur:
+        cur.execute("SELECT screening_status, kappa_resolved, kappa_final_status FROM article_scenarios"
+                    " WHERE scenario_id = %s AND document_id = %s", (SID, doc_id))
+        return cur.fetchone()
+
+
+def test_include_include_then_one_change_gives_pending_and_one_conflict(seeded, monkeypatch):
+    from conftest import patch_app
+    retrained: list[str] = []
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: retrained.append(sid) or True)
+    c = _client()
+    _vote(c, 701, "included", R1)
+    _vote(c, 701, "included", R2)
+    assert _pair(seeded, 701) == ("included", True, "included")
+    retrained.clear()
+    r = _change(c, 701, "excluded", R2, reason="wrong outcome")
+    assert r.status_code == 200, r.text
+    assert (r.json()["agreement"], r.json()["final_status"]) == (False, "conflict")
+    assert _pair(seeded, 701) == ("pending", False, "conflict"), (
+        "la revue restait sur « inclus » après un désaccord")
+    conflicts = c.get(f"/user-scenarios/{SID}/double-blind/conflicts").json()
+    assert [x["id"] for x in conflicts] == [701], "exactement un conflit, à arbitrer"
+    assert retrained == [SID], "un vote changé enseigne la file comme un vote nouveau"
+
+
+def test_a_change_that_restores_agreement_settles_the_pair_again(seeded, monkeypatch):
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _vote(c, 702, "included", R1)
+    _vote(c, 702, "excluded", R2)
+    assert _pair(seeded, 702) == ("pending", False, "conflict")
+    body = _change(c, 702, "excluded", R1).json()
+    assert (body["agreement"], body["final_status"], body["screening_status"]) == (True, "excluded", "excluded")
+    assert _pair(seeded, 702) == ("excluded", True, "excluded")
+    assert c.get(f"/user-scenarios/{SID}/double-blind/conflicts").json() == []
+
+
+def test_withdrawing_one_vote_of_a_settled_pair_unsettles_the_review(seeded, monkeypatch):
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _vote(c, 703, "excluded", R1)
+    _vote(c, 703, "excluded", R2)
+    assert _pair(seeded, 703) == ("excluded", True, "excluded")
+    body = _change(c, 703, "undecided", R1).json()
+    assert (body["agreement"], body["final_status"]) == (None, None)
+    assert _pair(seeded, 703) == ("pending", False, None), (
+        "une seule voix ne décide rien : l'exclusion de la paire ne tient plus")
+
+
+def test_a_change_of_a_lone_vote_decides_nothing(seeded, monkeypatch):
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _vote(c, 700, "included", R1)
+    assert _pair(seeded, 700) == (None, False, None)
+    assert _change(c, 700, "excluded", R1).status_code == 200
+    assert _pair(seeded, 700) == (None, False, None), "un vote seul ne touche pas la revue"

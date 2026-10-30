@@ -104,3 +104,87 @@ def test_the_figures_of_the_round_are_untouched():
     out = S._prisma_with_rounds(S._prisma_with_rounds(None, _round(60_000)), figures)
     for k, v in figures.items():
         assert out[k] == v, k
+
+
+# ── 6. Une source rejouée du cache n'est pas une identification de plus (A4-28) ─
+# Une relance dans les douze heures du cache des sources rend la réponse d'une recherche
+# précédente, sans appel. La somme de tous les tours la comptait une fois de plus à chaque
+# relance.
+
+def _replay_round(n_openalex: int, n_pubmed: int, at: str, qh: str = "q-1",
+                  outcomes: dict | None = None) -> dict:
+    r = _round(n_openalex, n_pubmed, at=at)
+    r["source_query_hash"] = qh
+    r["source_outcomes"] = outcomes if outcomes is not None else {"openalex": "ok", "pubmed": "ok"}
+    return r
+
+
+def test_the_replayed_keys_are_those_of_the_cached_sources():
+    assert S.replayed_record_keys({"openalex": "cached", "pubmed": "ok", "crossref": "error"}) \
+        == ["openalex"]
+    assert S.replayed_record_keys(None) == [] and S.replayed_record_keys({}) == []
+    # The key a round's `records_by_source` carries is the source's NAME, the raw key its
+    # fetcher writes under ("preprint") folded into it: the replayed key is that name.
+    assert S.replayed_record_keys({"_fetch_preprints": "cached", "_fetch_pubmed": "ok"}) == ["preprints"]
+
+
+def _figures_round(n_preprints: int, n_pubmed: int, preprints: str) -> dict:
+    """A round as `_prisma_identification_figures` writes it: preprints are written under
+    the raw key "preprint" and folded under the source's name."""
+    return S._prisma_identification_figures(
+        {"preprint": n_preprints, "pubmed": n_pubmed}, n_preprints + n_pubmed, 0, n_preprints + n_pubmed,
+        source_outcomes={"_fetch_preprints": preprints, "_fetch_pubmed": "ok"}, source_query_hash="q-1")
+
+
+def test_a_preprint_source_replayed_from_the_cache_is_not_counted_twice():
+    first = S._prisma_with_rounds(None, _figures_round(249, 50, "ok"))
+    again = S._prisma_with_rounds(first, _figures_round(249, 52, "cached"))
+    assert again["records_by_source"] == {"preprints": 249, "pubmed": 52}
+    assert again["rounds"][-1]["replayed_sources"] == ["preprints"]
+    assert again["records_by_source_all"] == {"preprints": 249, "pubmed": 102}, (
+        "the preprints, replayed from the cache, were summed a second time")
+    assert again["records_replayed_not_counted"] == 249
+
+
+def test_each_round_says_what_the_sum_left_out_of_it():
+    first = S._prisma_with_rounds(None, _replay_round(100, 50, "2026-10-01T08:00:00+00:00"))
+    again = S._prisma_with_rounds(first, _replay_round(
+        100, 52, "2026-10-01T09:00:00+00:00", outcomes={"openalex": "cached", "pubmed": "ok"}))
+    summed = S._sum_prisma_rounds(again["rounds"])
+    assert summed["replayed_not_counted_by_round"] == [{}, {"openalex": 100}]
+    assert summed["replayed_not_counted"] == again["records_replayed_not_counted"] == 100
+    assert summed["by_source"] == again["records_by_source_all"]
+    # The rounds, each whole, add up to the sum plus what it left out.
+    whole = sum(r["records_identified_databases"] for r in again["rounds"])
+    assert whole == again["records_identified_databases_all"] + summed["replayed_not_counted"]
+
+
+def test_a_source_replayed_from_the_cache_is_not_counted_twice():
+    first = S._prisma_with_rounds(None, _replay_round(100, 50, "2026-10-01T08:00:00+00:00"))
+    again = S._prisma_with_rounds(first, _replay_round(
+        100, 52, "2026-10-01T09:00:00+00:00", outcomes={"openalex": "cached", "pubmed": "ok"}))
+    assert again["rounds_count"] == 2
+    assert again["records_by_source_all"] == {"openalex": 100, "pubmed": 102}, (
+        "openalex, replayed from the cache, was summed a second time")
+    assert again["records_replayed_not_counted"] == 100
+    assert again["records_identified_databases_all"] == 202
+    # The round's own figures still say what this search served.
+    assert again["records_by_source"] == {"openalex": 100, "pubmed": 52}
+
+
+def test_a_replay_of_another_query_or_with_no_earlier_round_counts():
+    lone = S._prisma_with_rounds(None, _replay_round(
+        70, 0, "2026-10-01T08:00:00+00:00", outcomes={"openalex": "cached", "pubmed": "ok"}))
+    assert lone["records_by_source_all"]["openalex"] == 70, (
+        "the cache was written by another scenario: this is this review's only identification")
+    other = S._prisma_with_rounds(lone, _replay_round(
+        30, 0, "2026-10-02T08:00:00+00:00", qh="q-2", outcomes={"openalex": "cached"}))
+    assert other["records_by_source_all"]["openalex"] == 100
+    assert other["records_replayed_not_counted"] == 0
+
+
+def test_a_new_fetch_of_the_same_query_still_counts():
+    first = S._prisma_with_rounds(None, _replay_round(100, 50, "2026-10-01T08:00:00+00:00"))
+    later = S._prisma_with_rounds(first, _replay_round(110, 55, "2026-10-20T08:00:00+00:00"))
+    assert later["records_by_source_all"] == {"openalex": 210, "pubmed": 105}
+    assert later["rounds"][-1]["replayed_sources"] == []

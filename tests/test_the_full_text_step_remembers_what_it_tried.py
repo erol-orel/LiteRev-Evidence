@@ -488,8 +488,12 @@ def test_source_union_links_are_written_in_batches_under_the_lock():
     # Flushed at the end of each source, after the cache replay, and before the freeze.
     run_fetcher = src[src.index("def _run_fetcher("):src.index("_pending_links: list[int] = []")]
     assert "_flush_links()" in run_fetcher
-    freeze_at = src.index("_corpus_frozen[0] = True")
+    # The assembly's freeze, the last one: the stop of a deleted scenario freezes too, and
+    # drops what waits instead of flushing it (WP-11, A4-19).
+    freeze_at = src.rindex("_corpus_frozen[0] = True")
     assert "_flush_links_unlocked()" in src[freeze_at - 300:freeze_at]
+    stop = src[src.index("def _stop_for_deleted_scenario("):src.index("def _link_to_scenario_unlocked(")]
+    assert "_pending_links.clear()" in stop and "_flush_links" not in stop
     replay = src[src.index("for _fname, _entry in _cached.items():"):src.index("_to_run = [fn for fn in source_funcs")]
     assert "_flush_links()" in replay
     assert P.LINK_FLUSH_EVERY >= 50 and 0 < P.LINK_FLUSH_INTERVAL_S <= 5

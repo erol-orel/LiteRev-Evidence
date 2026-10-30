@@ -16,8 +16,9 @@ from .core import app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, has_abstract_sql, relevant_gate_sql,
                              relevant_gate_tail_sql, screening_status_sql)
-from .search import _load_prisma_identification, _reconcile_prisma_identification
+from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
 from .double_blind import _write_ars_screening
+from .enrichment import pico_confidence_sql, pico_done_sql, weak_pico_sql
 from llm_usage import model_for as _model
 
 # Taille maximale d'UNE page de /pico-bulk (borne mémoire, pas une troncature cachée :
@@ -83,9 +84,12 @@ def get_user_scenario_pico_stats(scenario_id: str) -> dict[str, Any]:
     #   - son dénominateur était le corpus entier (640 articles) et non le sous-ensemble
     #     pertinent (201), qui est ce que le brief lit réellement.
     # Le chiffre de tête porte désormais sur le sous-ensemble pertinent, avec le même
-    # prédicat que l'enrichissement, et celui du corpus est à côté, nommé.
-    _weak = "(d.pico_json->>'pico_confidence')::float < 0.5"
-    _done = f"d.pico_json IS NOT NULL AND NOT ({_weak})"
+    # prédicat que l'enrichissement, et celui du corpus est à côté, nommé. Les prédicats
+    # sont ceux de l'enrichissement, à deux valeurs : un PICO à confiance absente ou non
+    # chiffrée disparaissait des deux comptes, et une valeur comme "high" faisait un 500
+    # (audit A4-29).
+    _weak = weak_pico_sql("d")
+    _done = pico_done_sql("d")
     _gate = relevant_gate_sql("d", "ars", ":thr")
     _thr = _get_scenario_threshold(scenario_id)
     with engine.connect() as conn:
@@ -98,7 +102,7 @@ def get_user_scenario_pico_stats(scenario_id: str) -> dict[str, Any]:
                 COUNT(*) FILTER (WHERE {_gate} AND NOT ({_done})) AS without_pico,
                 COUNT(*) FILTER (WHERE {_gate} AND d.pico_json IS NOT NULL AND {_weak})
                     AS weak_pico,
-                ROUND(AVG((d.pico_json->>'pico_confidence')::float)
+                ROUND(AVG({pico_confidence_sql('d')})
                     FILTER (WHERE {_gate} AND d.pico_json IS NOT NULL)::numeric, 2)
                     AS avg_confidence
             FROM article_scenarios ars
@@ -324,6 +328,12 @@ def get_user_scenario_prisma(
     _figures = _load_prisma_identification(scenario_id)
     if _figures:
         _rec = _reconcile_prisma_identification(_figures, unique)
+        # Les tours, et ce que la somme de tous les tours a écarté de chacun : une source
+        # rejouée du cache qu'un tour plus ancien de la même requête avait déjà comptée
+        # (audit A4-28). Chaque tour s'affiche entier à côté de la somme : sans ce détail,
+        # la carte montrait des tours dont le total dépassait la somme, sans dire pourquoi.
+        _rounds = [r for r in (_figures.get("rounds") or []) if isinstance(r, dict)]
+        _summed = _sum_prisma_rounds(_rounds)
         _identification = {
             "total_records": int(_rec.get("records_identified") or 0),
             "by_source": {str(k): int(v or 0) for k, v in (_figures.get("records_by_source") or {}).items()},
@@ -383,15 +393,20 @@ def get_user_scenario_prisma(
                         "records_identified_databases": int(r.get("records_identified_databases") or 0),
                         "records_identified_library": int(r.get("records_identified_library") or 0),
                         "by_source": {str(k): int(v or 0)
-                                      for k, v in (r.get("records_by_source") or {}).items()}}
-                       for r in (_figures.get("rounds") or []) if isinstance(r, dict)],
+                                      for k, v in (r.get("records_by_source") or {}).items()},
+                        # Les sources que ce tour a rejouées depuis le cache, et, parmi
+                        # elles, ce que la somme n'a pas recompté ({source: enregistrements}).
+                        "replayed_sources": [str(s) for s in (r.get("replayed_sources") or [])],
+                        "replayed_not_counted": _skipped}
+                       for r, _skipped in zip(_rounds, _summed["replayed_not_counted_by_round"])],
             "rounds_count": int(_figures.get("rounds_count") or 0),
             **({"by_source_all": {str(k): int(v or 0) for k, v
                                   in (_figures.get("records_by_source_all") or {}).items()},
                 "records_identified_databases_all":
                     int(_figures.get("records_identified_databases_all") or 0),
                 "records_identified_library_all":
-                    int(_figures.get("records_identified_library_all") or 0)}
+                    int(_figures.get("records_identified_library_all") or 0),
+                "records_replayed_not_counted": int(_summed["replayed_not_counted"])}
                if int(_figures.get("rounds_count") or 0) > 1 else {}),
             "records_identified_floor": _figures.get("records_identified_floor"),
             "federation_incomplete": bool(_figures.get("federation_incomplete")),
@@ -651,7 +666,8 @@ def get_user_scenario_pico_bulk(scenario_id: str, limit: int = 100000, offset: i
         """), _params).mappings().fetchone()
     articles = []
     for r in rows:
-        pico = r["pico_json"] if r["pico_json"] else None
+        # Un objet, ou rien : une valeur JSON d'une autre forme n'est pas un PICO lisible.
+        pico = r["pico_json"] if isinstance(r["pico_json"], dict) and r["pico_json"] else None
         articles.append({
             "id": r["id"],
             "title": r["title"],
@@ -661,7 +677,8 @@ def get_user_scenario_pico_bulk(scenario_id: str, limit: int = 100000, offset: i
             "doi": r["doi"],
             "journal": r["journal"],
             "study_design": pico.get("study_design") if pico else r["study_design"],
-            "pico_confidence": float(pico.get("pico_confidence", 0)) if pico else None,
+            # Absente : 0, comme avant ; illisible ("high") : None, et non un 500 (A4-29).
+            "pico_confidence": _confidence_of(pico) if pico else None,
             "P": pico.get("P") if pico else None,
             "I": pico.get("I") if pico else None,
             "C": pico.get("C") if pico else None,
@@ -691,6 +708,18 @@ def get_user_scenario_pico_bulk(scenario_id: str, limit: int = 100000, offset: i
         "page_max": PICO_BULK_MAX_PAGE,
         "articles": articles,
     }
+
+
+def _confidence_of(pico: dict) -> float | None:
+    """La confiance d'un PICO pour l'affichage : 0 quand elle manque, None quand elle n'est
+    pas un nombre. Le `float()` direct levait sur "high" (audit A4-29)."""
+    value = pico.get("pico_confidence", 0)
+    if isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 @app.post("/user-scenarios/{scenario_id}/articles/{article_id}/screen")

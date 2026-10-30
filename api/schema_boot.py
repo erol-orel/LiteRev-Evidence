@@ -1398,7 +1398,77 @@ except Exception as _e:
     logger.warning(f"_ensure_prior_screening_columns: {_e}")
 
 
-def _backfill_ars_screening_from_document() -> None:
+#: Les migrations de données à passer UNE fois par base, et la date où elles l'ont été.
+SCHEMA_MIGRATION_DDL = """CREATE TABLE IF NOT EXISTS schema_migration (
+    name       TEXT PRIMARY KEY,
+    applied_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    detail     TEXT
+)"""
+
+#: Le nom sous lequel la recopie des décisions globales est inscrite une fois passée.
+ARS_SCREENING_MIGRATION = "ars_screening_from_document"
+
+#: Ce que le registre inscrit, à sa naissance, pour une migration que l'ancien code passait
+#: déjà à chaque démarrage : elle n'y a pas tourné, la base l'avait reçue avant lui.
+LEDGER_SEEDED_DETAIL = "déjà passée à chaque démarrage, avant le registre"
+
+
+def _ensure_migration_ledger() -> bool:
+    """Crée le registre `schema_migration` s'il manque. Renvoie s'il vient de naître.
+
+    À sa naissance, il inscrit comme passées, SANS les passer, les migrations que l'ancien
+    code passait à CHAQUE démarrage, sur une base qui les a donc déjà reçues. La recopie des
+    décisions globales sur les liens (ARS_SCREENING_MIGRATION) a tourné à chaque démarrage
+    de toute base qui a des liens : la repasser au premier démarrage du registre la
+    recopiait une dernière fois sur les liens créés depuis le démarrage précédent, qui ne
+    l'avaient jamais vue, c'est-à-dire le défaut même qu'elle devait clore (audit A4-02).
+    Elle ne passe donc que sur une base où `article_scenarios` est vide, où elle ne trouve
+    rien à recopier. Création et inscription dans une seule transaction, sous un verrou
+    consultatif : deux processus ne créent pas le registre ensemble, et un échec ne laisse
+    pas un registre vide, qui passerait la recopie au démarrage suivant."""
+    import zlib
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(:k)"),
+                         {"k": zlib.crc32(b"schema_migration")})
+            if conn.execute(text("SELECT to_regclass('public.schema_migration')")).scalar():
+                return False
+            conn.execute(text(SCHEMA_MIGRATION_DDL))
+            has_links = bool(
+                conn.execute(text("SELECT to_regclass('public.article_scenarios')")).scalar()
+                and conn.execute(text("SELECT EXISTS (SELECT 1 FROM article_scenarios)")).scalar())
+            if has_links:
+                conn.execute(text("INSERT INTO schema_migration (name, detail) VALUES (:n, :d)"),
+                             {"n": ARS_SCREENING_MIGRATION, "d": LEDGER_SEEDED_DETAIL})
+                logger.info("Registre des migrations créé : la recopie des décisions globales y est "
+                            "inscrite sans repasser (elle tournait à chaque démarrage).")
+    except Exception:
+        # Comme une DDL de `_exec_ddl_isolated` : `schema.ok` le dit, au déploiement.
+        _SCHEMA_DDL_FAILURES.append("run_once: registre schema_migration non créé")
+        raise
+    return True
+
+
+def run_once(name: str, fn) -> bool:
+    """Passe `fn(conn)` UNE fois par base, puis l'inscrit dans `schema_migration`, dans la
+    même transaction : une migration qui échoue n'est pas inscrite et repasse au démarrage
+    suivant. Un verrou consultatif empêche deux processus de la passer ensemble. Renvoie si
+    elle vient de passer. Le registre naît au premier appel (`_ensure_migration_ledger`), qui
+    y inscrit d'emblée ce que l'ancien code passait à chaque démarrage."""
+    import zlib
+    _ensure_migration_ledger()
+    with engine.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"),
+                     {"k": zlib.crc32(f"schema_migration:{name}".encode())})
+        if conn.execute(text("SELECT 1 FROM schema_migration WHERE name = :n"), {"n": name}).first():
+            return False
+        detail = fn(conn)
+        conn.execute(text("INSERT INTO schema_migration (name, detail) VALUES (:n, :d)"),
+                     {"n": name, "d": None if detail is None else str(detail)[:500]})
+    return True
+
+
+def _backfill_ars_screening_from_document(conn=None) -> int:
     """Recopie UNE FOIS, sur les liens, les décisions qui ne vivaient que globalement.
 
     Le statut de screening se lisait `COALESCE(ars.screening_status,
@@ -1414,19 +1484,28 @@ def _backfill_ars_screening_from_document() -> None:
     affiché aujourd'hui, et on arrête là : un scénario créé après ce démarrage part de
     liens vierges, donc d'une revue qui n'hérite de rien.
 
-    Idempotent (ne touche que les liens sans statut) et sans effet sur une base neuve."""
-    with engine.begin() as conn:
-        if not conn.execute(text("SELECT to_regclass('public.article_scenarios')")).scalar():
-            return
-        n = conn.execute(text("""
-            UPDATE article_scenarios ars
-            SET screening_status = d.screening_status,
-                screening_reason = COALESCE(ars.screening_reason, d.screening_reason)
-            FROM literature_document d
-            WHERE d.id = ars.document_id
-              AND ars.screening_status IS NULL
-              AND d.screening_status IN ('included', 'excluded')
-        """)).rowcount or 0
+    « On arrête là » n'était pas tenu : la recopie passait à CHAQUE démarrage, et recopiait
+    donc les décisions globales, figées depuis, sur les liens des scénarios créés entre deux
+    démarrages, qui ne les avaient jamais vues (audit A4-02). Elle passe désormais une fois
+    par base, par `run_once` (ARS_SCREENING_MIGRATION), et pas même une fois de plus sur
+    une base qui avait déjà des liens à la naissance du registre : elle y est inscrite sans
+    passer (`_ensure_migration_ledger`). Sans effet sur une base neuve.
+    `conn` : la transaction de `run_once` ; sans elle, une transaction à soi. Renvoie le
+    nombre de liens recopiés."""
+    if conn is None:
+        with engine.begin() as _own:
+            return _backfill_ars_screening_from_document(_own)
+    if not conn.execute(text("SELECT to_regclass('public.article_scenarios')")).scalar():
+        return 0
+    n = conn.execute(text("""
+        UPDATE article_scenarios ars
+        SET screening_status = d.screening_status,
+            screening_reason = COALESCE(ars.screening_reason, d.screening_reason)
+        FROM literature_document d
+        WHERE d.id = ars.document_id
+          AND ars.screening_status IS NULL
+          AND d.screening_status IN ('included', 'excluded')
+    """)).rowcount or 0
     if n:
         logger.warning(
             f"Screening par revue : {n} décision(s) recopiée(s) depuis la ligne globale "
@@ -1434,6 +1513,7 @@ def _backfill_ars_screening_from_document() -> None:
             f"donc une décision prise dans une revue ne déplace plus le corpus d'une autre.")
     else:
         logger.info("Screening par revue : aucune décision globale à recopier.")
+    return int(n)
 
 
 # L'APPEL est plus bas, après `_ensure_bibliographic_columns`, qui est la fonction qui
@@ -1571,7 +1651,8 @@ except Exception as _e:
 
 # Après la création de `literature_document.screening_status` : la recopie des décisions
 # qui ne vivaient que sur la ligne globale (cf. sa docstring) a besoin de cette colonne.
+# UNE fois par base (audit A4-02) : elle passait à chaque démarrage.
 try:
-    _backfill_ars_screening_from_document()
+    run_once(ARS_SCREENING_MIGRATION, _backfill_ars_screening_from_document)
 except Exception as _e:
     logger.warning(f"_backfill_ars_screening_from_document: {_e}")

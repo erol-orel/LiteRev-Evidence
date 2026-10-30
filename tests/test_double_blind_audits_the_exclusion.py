@@ -58,7 +58,8 @@ def seeded(db_conn):
         if cur.fetchone()[0]:
             main._ensure_scenario_settings_table()
         for t, col in (("user_scenarios", "id"), ("scenario_settings", "scenario_id"),
-                       ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id")):
+                       ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id"),
+                       ("double_blind_suggested", "scenario_id")):
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Audit', 'avian influenza', 'boolean', '{}')", (SID,))
@@ -81,7 +82,8 @@ def seeded(db_conn):
     yield db_conn
     with db_conn.cursor() as cur:
         for t, col in (("user_scenarios", "id"), ("scenario_settings", "scenario_id"),
-                       ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id")):
+                       ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id"),
+                       ("double_blind_suggested", "scenario_id")):
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (SID,))
 
 
@@ -183,3 +185,102 @@ def test_the_option_is_validated(seeded):
         assert r.status_code == 422, (bad, r.text)
     _sample(c, 100)
     assert c.get(f"/scenarios/{SID}/settings").json()["double_blind_below_sample"] == 100
+
+
+# ── A3-24: the audit stratum is the random draw, and only it ─────────────────
+# Any first vote below the gate used to put its article into the audit table, a model
+# suggestion included, so the "random" stratum mixed what the model chose to show. The
+# membership is now recorded when the queue SERVES an article as an audit article.
+
+def _audit_rows(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT document_id FROM double_blind_audit WHERE scenario_id = %s"
+                    " ORDER BY document_id", (SID,))
+        return [r[0] for r in cur.fetchall()]
+
+
+def _suggest(conn, docs, score=0.9):
+    with conn.cursor() as cur:
+        cur.execute("UPDATE article_scenarios SET learned_score = %s"
+                    " WHERE scenario_id = %s AND document_id = ANY(%s)", (score, SID, list(docs)))
+
+
+def test_a_vote_on_a_suggested_article_leaves_the_audit_table_unchanged(seeded, monkeypatch):
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _suggest(seeded, [816])
+    q = _queue(c, R1)
+    suggested = [a["id"] for a in q["articles"] if a["below_threshold"]]
+    assert suggested == [816] and q["remaining_audit"] == 0
+    _vote(c, 816, "included", R1)
+    _vote(c, 816, "included", R2)
+    assert _audit_rows(seeded) == [], "a model suggestion joined the audit sample"
+    k = c.get(f"/user-scenarios/{SID}/double-blind/kappa").json()
+    assert k["strata"]["audit_sample"]["n_evaluated"] == 0
+
+
+def _suggested_rows(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT document_id FROM double_blind_suggested WHERE scenario_id = %s"
+                    " ORDER BY document_id", (SID,))
+        return [r[0] for r in cur.fetchall()]
+
+
+def test_a_suggestion_judged_by_both_reviewers_has_its_own_stratum(seeded, monkeypatch):
+    """Out of the audit table, a suggestion's pair used to land in the relevant set, whose
+    label says "above the threshold or included by hand". The queue records what it
+    served as a suggestion, and the kappa gives those pairs a stratum of their own."""
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _suggest(seeded, [816])
+    assert [a["id"] for a in _queue(c, R1)["articles"] if a["below_threshold"]] == [816]
+    assert _suggested_rows(seeded) == [816], "the queue records the suggestion it served"
+    for doc, status in ((816, "excluded"), (800, "included")):
+        _vote(c, doc, status, R1)
+        _vote(c, doc, status, R2)
+    k = c.get(f"/user-scenarios/{SID}/double-blind/kappa").json()
+    sug, rel = k["strata"]["suggested"], k["strata"]["relevant"]
+    assert rel["n_evaluated"] == 1, "a suggestion's pair was counted with the relevant set"
+    assert sug["n_evaluated"] == 1 and sug["kappa"] == 1.0
+    assert k["strata"]["audit_sample"]["n_evaluated"] == 0 and k["n_evaluated"] == 1
+    assert "sous le seuil" in sug["covers"].lower() and "suggér" in sug["covers"]
+    # The stratum is how the queue served the pair, not the article's later score.
+    _suggest(seeded, [816], score=0.0)
+    k = c.get(f"/user-scenarios/{SID}/double-blind/kappa").json()
+    assert k["strata"]["suggested"]["n_evaluated"] == 1 and k["strata"]["relevant"]["n_evaluated"] == 1
+
+
+def test_with_the_sample_on_a_suggestion_still_stays_out_of_it(seeded, monkeypatch):
+    from conftest import patch_app
+    patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
+    c = _client()
+    _sample(c, 3)
+    _suggest(seeded, BELOW)
+    q = _queue(c, R1)
+    audit = sorted(a["id"] for a in q["articles"] if a["audit_sample"])
+    suggested = [a["id"] for a in q["articles"] if a["below_threshold"]]
+    assert len(audit) == 3 and len(suggested) == 4 and not set(audit) & set(suggested)
+    assert _audit_rows(seeded) == audit, "the queue records what it served as the audit sample"
+    for doc in suggested:
+        _vote(c, doc, "excluded", R1)
+    assert _audit_rows(seeded) == audit, "votes on suggestions changed the audit table"
+
+
+def test_a_served_audit_article_stays_in_the_sample_whatever_its_votes(seeded):
+    c = _client()
+    _sample(c, 2)
+    served = sorted(a["id"] for a in _queue(c, R1)["articles"] if a["audit_sample"])
+    assert _audit_rows(seeded) == served
+    # Reading the queue again records nothing new.
+    _queue(c, R2)
+    assert _audit_rows(seeded) == served
+
+
+def test_an_unknown_reviewer_code_records_nothing(seeded):
+    c = _client()
+    _sample(c, 3)
+    r = c.get(f"/user-scenarios/{SID}/double-blind/queue?reviewer_code=R-9999")
+    assert r.status_code == 404
+    assert _audit_rows(seeded) == []
