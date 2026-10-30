@@ -1804,10 +1804,25 @@ def reconcile_fulltext_chunk_flag(full: bool = True, batch: int = FULLTEXT_FLAG_
                 f" WHERE d.id = ANY(CAST(:ids AS bigint[])) AND NOT d.has_fulltext_chunk AND {held}"),
                 {"ids": ids[i:i + batch]}).rowcount or 0)
     if full:
-        with engine.begin() as c:
-            out["set_false"] = int(c.execute(text(
-                f"UPDATE literature_document d SET has_fulltext_chunk = FALSE"
-                f" WHERE d.has_fulltext_chunk AND NOT {held}")).rowcount or 0)
+        # Les candidats d'abord ; puis, par lots, les verrous dans l'ordre des id, et le compte
+        # dans une NOUVELLE instruction, comme `literev_fulltext_flag_refresh`. Une seule
+        # instruction UPDATE ... AND NOT EXISTS revérifiait, après avoir attendu le verrou d'une
+        # insertion concurrente, son sous-select dans son instantané d'avant : le morceau que
+        # cette insertion venait de valider n'y était pas, et le drapeau tombait à FAUX derrière
+        # un texte rangé.
+        with engine.connect() as c:
+            stale = [int(r[0]) for r in c.execute(text(
+                f"SELECT d.id FROM literature_document d WHERE d.has_fulltext_chunk AND NOT {held}"
+                f" ORDER BY d.id"))]
+        for i in range(0, len(stale), max(1, int(batch))):
+            part = stale[i:i + max(1, int(batch))]
+            with engine.begin() as c:
+                c.execute(text("SELECT 1 FROM literature_document WHERE id = ANY(CAST(:ids AS bigint[]))"
+                               " ORDER BY id FOR NO KEY UPDATE"), {"ids": part})
+                out["set_false"] += int(c.execute(text(
+                    f"UPDATE literature_document d SET has_fulltext_chunk = FALSE"
+                    f" WHERE d.id = ANY(CAST(:ids AS bigint[])) AND d.has_fulltext_chunk AND NOT {held}"),
+                    {"ids": part}).rowcount or 0)
     return out
 
 
