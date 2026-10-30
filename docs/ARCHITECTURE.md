@@ -182,8 +182,9 @@ erDiagram
   job, and a start asked meanwhile is queued on it (docs/ops-runbook.md, section 19).
   An error of the full-text step counts only spaced from the previous one
   (`FULLTEXT_ERROR_RETRY_S`): the same outage asked again at once settles nothing, and
-  the background worker asks it again past its delay, then reads it
-  (`pipeline.follow_up_fulltext_errors`), so no relevant paper waits on nobody.
+  the background worker asks it again past its delay, then reads it, and only what it
+  settled (`pipeline.follow_up_fulltext_errors`, `only_ids`), so no relevant paper waits
+  on nobody and nothing nobody asked for is paid.
 - **`article_scenarios`** - the heart of the model: the **many-to-many** join that
   says "this document belongs to this scenario, with this relevance score." One
   document can be scored into many scenarios. Composite primary key
@@ -294,13 +295,18 @@ erDiagram
   are not translated per toggle.
 
 > **Schema note (real, worth knowing):** the DDL is split across `schema.sql`
-> (only `literature_document`, `document_chunk`, `alembic_version`), the
-> `_ensure_*()` boot functions in the `api` modules (which create `user_scenarios`,
-> `user_scenario_folders`, `scenario_settings` and add columns), and Alembic. The
-> **`article_scenarios` table has no `CREATE TABLE` anywhere in the repo** - it
-> was hand-applied on the production DB and is only ever `ALTER`ed/queried in code
-> (documented in `archive/AUDIT_REPORT.md`). So a fresh DB built purely from the repo
-> would be missing it. Treat the *live* DB as the source of truth.
+> (`literature_document`, `document_chunk`, `article_scenarios`, `llm_usage`,
+> `document_search`, `alembic_version`), the startup DDL of `api/schema_boot.py`
+> (`STARTUP_SCHEMA`, run when the module is imported: `article_scenarios` again for a
+> database built without `schema.sql`, `scenario_settings`, the tables of the source
+> cache, the resume cursor, the alerts, the questions, the NUTS regions, ReliefWeb and
+> the predictive half, and the columns of the other modules), a few modules that still
+> create their own tables at import (`user_scenarios` and its folders in `scenarios`,
+> `learning`, `additions`, `review_import`, `extraction_review`, the double-blind
+> registry), and Alembic. Every one of them runs before the first request: no route
+> writes DDL (WP-17). `article_scenarios` was long created by no file of the repo (it was
+> hand-applied on the production DB, see `archive/AUDIT_REPORT.md`): treat the *live*
+> DB as the source of truth for the columns it carries.
 
 ---
 
@@ -416,7 +422,7 @@ for the scripts, tools and tests.
 | `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), `require_api_key`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active` |
 | `documents` | `DocumentIn`/`ChunkIn`, resilient embeddings, `sanitize_db_text`, quality score, document detail and evidence summary, quality recompute |
 | `scenario_store` | `_get_user_scenario_or_404`, `_get_scenario_threshold` (the lookups every domain needs) |
-| `schema_boot` | the `_ensure_*` DDL helpers and `startup_event` |
+| `schema_boot` | the startup DDL (`STARTUP_SCHEMA`, every table and column a request reads), the performance indexes, `startup_event` (run by the app's lifespan) and the background enrichment worker |
 | `system` | `/health`, `/llm-usage` |
 | `search` | Boolean parsing and SQL, lexical matching, multi-facet corpus membership, PRISMA identification figures, duplicate SQL, search strategy and facet preview |
 | `sources` | live fetchers and parsers of the literature sources, federated search, `_ingest_doc_direct`, `/sources/health` |
@@ -428,7 +434,7 @@ for the scripts, tools and tests.
 | `clustering` | clustering jobs, UMAP/HDBSCAN core, visualisation cache, per-language summaries, endpoints |
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
 | `double_blind` | double-blind decisions, conflicts, Cohen's kappa; the queue follows `learned_score` once a model is trained |
-| `learning` | the queue learns from the decisions: after each one, a logistic regression on the scenario's decided articles (stored embeddings, else TF-IDF) scores every article (`article_scenarios.learned_score`), `scenario_learning` keeps its state, `/learned-ranking` reports what it still expects and the below-threshold articles it would include |
+| `learning` | the queue learns from the decisions: after them, a logistic regression on the scenario's decided articles (stored embeddings, read in binary, else TF-IDF) scores every article (`article_scenarios.learned_score`), `scenario_learning` keeps its state, `/learned-ranking` reports what it still expects and the below-threshold articles it would include. In the background a scenario retrains at most once per 30 s, not at all when nothing it reads changed, and its matrix is kept in memory between two retrainings |
 | `review_import` | the decisions of a review screened elsewhere: a screening export read BY COLUMN NAME (a model is asked only which column is which, and its proposal is confirmed by a person before anything is applied), matched to the corpus by DOI, PMID then normalised title, applied with their reasons, never overwriting a decision made here unless asked, and undoable (`scenario_decision_import` keeps what each row was before) |
 | `additions` | papers added by hand from uploaded files (PDF read with pdftotext and completed from Crossref; RIS, BibTeX, nbib, CSV, Excel parsed here): the same ingestion as a search result, a link to the scenario remembered in `scenario_additions` (a later search keeps it, `_set_scenario_corpus`; the PRISMA card counts it, `kept_added_links`), optional inclusion by hand, the cosine scoring started at once |
 | `alerts` | alert subscriptions, digests, SMTP |
@@ -466,7 +472,7 @@ graph LR
         S1[/search hybrid/]
         S2[/user-scenarios CRUD + folders/]
         S3[/populate + /pipeline live ingest & scoring/]
-        S4[/corpus/stats, by-year, fulltext-stats/]
+        S4[/corpus/stats, fulltext-stats, by-year/named/]
     end
     subgraph RAG[RAG assistant]
         R1[/ask, /ask/stream, /ask/stream/filtered/]
@@ -475,11 +481,11 @@ graph LR
     subgraph Review[Systematic review]
         V1[/prisma 4-stage funnel/]
         V2[/articles/aid/screen + double-blind, kappa/]
-        V3[/pico, /pico/extract, pico-bulk/]
+        V3[/pico/extract, pico-bulk/]
         V4[/evidence-brief generate/status/llm/pdf/]
     end
     subgraph Analyze[Analysis & modeling]
-        A1[/clustering + /status/]
+        A1[/clustering, poll=true while it runs/]
         A2[/knowledge-graph/]
         A3[/variables generate/validate/]
         A4[/model spec/data/train/run/predict/monitor/]
@@ -491,18 +497,23 @@ graph LR
     GES[/gesica/* forwarders/] -.delegates to.-> S2 & R2 & V1 & A1
 ```
 
-**Startup (`api.schema_boot.startup_event`).** Runs `SELECT 1`, then in a
-background thread builds performance indexes - including the pgvector **HNSW**
-approximate-nearest-neighbor index on `document_chunk.embedding` (so semantic
-search stays fast). It also **recovers orphaned jobs**: any scenario left
-`running`/`starting` from a previous process (threads die on restart) is reset or
-auto-relaunched, and a permanent enrichment worker embeds chunks / extracts PICO /
-backfills abstracts on a loop. Its PICO batch (`background_pico_sql`) takes only the
-articles relevant to at least one scenario (the shared gate, with each scenario's own
-threshold): a whole corpus is summarized only by an explicit `POST /pico/extract`
-with `scope=all`. Schema is created/extended by idempotent
-`_ensure_*()` DDL functions run at import time (e.g. `_ensure_user_scenarios_table`,
-`_ensure_scenario_settings_table`, `_ensure_double_blind_columns`).
+**Startup (`api.schema_boot.startup_event`, run by the app's `lifespan` in
+`api/core.py`).** Runs `SELECT 1`, then in a background thread builds performance
+indexes - including the pgvector **HNSW** approximate-nearest-neighbor index on
+`document_chunk.embedding` (so semantic search stays fast), and the partial indexes
+whose predicates are the background worker's own selections (`worker_indexes`), all
+`CONCURRENTLY IF NOT EXISTS`, so no write waits for a build. It also **recovers orphaned
+jobs**: any scenario left `running`/`starting` from a previous process (threads die on
+restart) is reset or auto-relaunched, and a permanent enrichment worker runs one
+`_enrichment_cycle` every 30 s: the Europe PMC abstract backfill (free, with or without an
+OpenAI key), then, with the key, the embedding of pending chunks and the PICO batch. Its
+PICO batch (`background_pico_sql`) takes only the articles relevant to at least one
+scenario (the shared gate, with each scenario's own threshold): a whole corpus is
+summarized only by an explicit `POST /pico/extract` with `scope=all`. The schema is
+created and extended by idempotent DDL run at import time, before the server serves:
+`schema_boot.ensure_startup_schema()` (one statement per transaction, a failure recorded
+in `/health` `schema.ok`), then the few modules that still create their own tables at
+import (e.g. `_ensure_user_scenarios_table`). No route creates a table or a column.
 
 **The GESICA forwarders.** Every `/gesica/scenarios/{id}/*` endpoint is a thin
 delegator: e.g. `POST /gesica/.../rag` is literally

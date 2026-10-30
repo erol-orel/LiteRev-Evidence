@@ -293,7 +293,7 @@ def test_the_extraction_marks_its_start_and_its_end(scenario, monkeypatch):
 
 def test_a_training_opens_its_run_at_running_and_a_restart_marks_it_interrupted(scenario):
     from api import model_training as MT
-    MT._ensure_model_run_table()
+    SB._ensure_model_run_table()            # created at startup (api/schema_boot.py)
     run_id = MT._open_model_run(SID, None)
     with scenario.cursor() as cur:
         cur.execute("SELECT status, is_active FROM scenario_model_run WHERE id = %s", (run_id,))

@@ -19,7 +19,6 @@ from .core import (
     _msg,
     _openai_pause_reason,
     _pause_after_llm_error,
-    app,
     ceiling_lifted_at,
     engine,
     install_log_redaction,
@@ -229,6 +228,177 @@ PAGE_OPEN_INDEXES = (
 )
 
 
+# ── The indexes of the background workers and of two reads (WP-17) ────────────────────
+# Every 30 s the background worker selects three batches: the notices whose abstract it asks
+# Europe PMC for, the chunks it embeds, the relevant articles whose PICO it extracts. None
+# had an index in steady state, so each cycle scanned the library and its chunks three times
+# to find a handful of rows, or none (audit A4-04). Each selection now has a PARTIAL index
+# whose predicate is the selection's own text: the planner uses a partial index only when
+# the query's WHERE implies its predicate, and the same text implies itself. An index whose
+# predicate is built from a rule (`abstract_backfill_todo_sql`, `enrichment.pico_todo_sql`)
+# carries the digest of that text in its name: a rule that changes builds a new index at the
+# next start, and the superseded one is dropped, where `IF NOT EXISTS` would have kept the
+# old predicate, which the new query no longer implies, and the scan would have come back
+# without a word.
+
+def abstract_backfill_todo_sql() -> str:
+    """The notices the abstract backfill takes: `literev`, with a DOI or a PMID to ask for,
+    without a usable abstract, never answered. One text for the worker's selection
+    (`_backfill_abstracts_once`) and for the partial index that serves it. Pure."""
+    return ("project_context = 'literev'"
+            " AND (NULLIF(btrim(doi), '') IS NOT NULL OR NULLIF(btrim(pmid::text), '') IS NOT NULL)"
+            " AND (abstract IS NULL OR length(trim(abstract)) < 30)"
+            " AND abstract_backfill_attempted IS NOT TRUE")
+
+
+def abstract_backfill_sql() -> str:
+    """The batch of the abstract backfill (`_backfill_abstracts_once`): its rule is the
+    predicate of its partial index (`worker_indexes`), read in the index's order, instead of
+    a scan of the library every 30 s (audit A4-04). Pure."""
+    return f"""
+        SELECT id, doi, pmid::text AS pmid FROM literature_document
+        WHERE {abstract_backfill_todo_sql()}
+        ORDER BY id LIMIT :lim
+    """
+
+
+def background_embedding_sql() -> str:
+    """The chunks the background worker embeds in one cycle: the pending rule of the
+    pipeline's embedding step and of the embedding status (`pipeline._EMB_TODO_SQL`), the
+    summaries first (`chunk_type` descending puts `title_abstract` before
+    `fulltext_section`), then by id. The order is the key of `ix_doc_chunk_unembedded`, so
+    the planner reads the first 500 from the index without sorting. Pure."""
+    from .pipeline import _EMB_TODO_SQL  # lazy: pipeline is loaded after this module
+    return f"""
+        SELECT c.id, c.content
+        FROM document_chunk c
+        WHERE {_EMB_TODO_SQL}
+        ORDER BY c.chunk_type DESC, c.id
+        LIMIT :lim
+    """
+
+
+def _predicate_index(prefix: str, table: str, key: str, predicate: str) -> tuple[str, str]:
+    """(name, DDL) of a partial index whose name carries the digest of its predicate. Pure."""
+    import hashlib
+    digest = hashlib.sha1(" ".join(predicate.split()).encode("utf-8")).hexdigest()[:8]
+    name = f"{prefix}_{digest}"
+    return name, (f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} ({key}) "
+                  f"WHERE {predicate}")
+
+
+#: The embedding selection's index: the predicate `embedding IS NULL` is fixed, so its name
+#: is too. In steady state it holds the few chunks still waiting, and those given up.
+EMBEDDING_PENDING_INDEX = (
+    "ix_doc_chunk_unembedded",
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_doc_chunk_unembedded "
+    "ON document_chunk (chunk_type DESC, id) WHERE embedding IS NULL")
+#: The name prefixes of the two indexes whose predicate is a rule (see above).
+ABSTRACT_TODO_INDEX_PREFIX = "ix_litdoc_abstract_todo"
+PICO_TODO_INDEX_PREFIX = "ix_litdoc_pico_todo"
+
+
+def worker_indexes() -> list[tuple[str, str, str | None]]:
+    """The three indexes of the worker's selections, as (name, DDL, prefix of the versions
+    it supersedes or None). Built at startup, when every module is loaded: the PICO rule
+    lives in `api.enrichment`, read lazily. The PICO index's key is the selection's order
+    (`background_pico_sql`), the never-extracted first."""
+    from .enrichment import pico_todo_sql  # lazy: enrichment is loaded after this module
+    abstract = _predicate_index(ABSTRACT_TODO_INDEX_PREFIX, "literature_document", "id",
+                                abstract_backfill_todo_sql())
+    pico = _predicate_index(PICO_TODO_INDEX_PREFIX, "literature_document", "(pico_json IS NULL) DESC, id",
+                            f"project_context = 'literev' AND {pico_todo_sql('literature_document')}")
+    return [(*EMBEDDING_PENDING_INDEX, None), (*abstract, ABSTRACT_TODO_INDEX_PREFIX),
+            (*pico, PICO_TODO_INDEX_PREFIX)]
+
+
+#: Two reads that scanned the library:
+#:  - `ix_litdoc_scenario_type`: the alert digests find the articles of a scenario by the
+#:    legacy `scenario_type` as well as by link (`alerts._ARRIVALS_CTE`), four times per
+#:    subscription; only the legacy rows carry it, hence the partial index (audit A7-29);
+#:  - `ix_litdoc_external_id_lower`: the live panel asks whether its results are already in
+#:    the library by their external id folded to lower case, as the panel compares them
+#:    (`sources._federated_live_search`); with `ix_litdoc_doi_lower` both halves of the
+#:    check read an index (the index part of audit A2-06).
+LIBRARY_INDEXES = (
+    ("ix_litdoc_scenario_type",
+     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_litdoc_scenario_type "
+     "ON literature_document (scenario_type) WHERE scenario_type IS NOT NULL"),
+    ("ix_litdoc_external_id_lower",
+     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_litdoc_external_id_lower "
+     "ON literature_document (LOWER(external_id))"),
+)
+
+#: Indexes dropped at startup (audit A4-06): `ix_article_scenarios_scenario` repeats the head
+#: of the primary key (scenario_id, document_id) and of `ix_article_scenarios_scen_sim`, so
+#: it only cost every link written; `ix_litdoc_is_duplicate` indexed a boolean that is false
+#: on nearly every row of the most written table, every insert and update paid for it, and
+#: the only reads that could use it (`is_duplicate IS TRUE`) are the rare maintenance passes
+#: of the deduplication.
+STALE_INDEXES = ("ix_article_scenarios_scenario", "ix_litdoc_is_duplicate")
+
+
+def _drop_index_concurrently(name: str) -> bool:
+    """DROP INDEX CONCURRENTLY IF EXISTS, out of any transaction: it waits for the readers
+    of the table instead of blocking its writers. Never raises; True when it ran."""
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {name}"))
+        return True
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"DROP INDEX {name} : {e}")
+        return False
+
+
+def _drop_superseded_indexes(prefix: str, keep: str) -> list[str]:
+    """The indexes named `<prefix>_<digest>` other than `keep`: the versions of a rule that
+    changed since they were built. Dropped, and returned."""
+    try:
+        with engine.connect() as conn:
+            names = [r[0] for r in conn.execute(text(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
+                "AND starts_with(indexname, :p) AND indexname <> :keep"),
+                {"p": f"{prefix}_", "keep": keep})]
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"superseded indexes {prefix} : {e}")
+        return []
+    return [n for n in names if _drop_index_concurrently(n)]
+
+
+#: The rows whose `title_norm` the boot backfill fills: a title, no key. The ingest writes
+#: the key with the row, so in steady state there is none, or the few rows whose title folds
+#: to nothing in Python (a title in another script). The partial index holds exactly them,
+#: so the check before the backfill reads an empty index instead of the library.
+TITLE_NORM_MISSING_SQL = "title_norm IS NULL AND title IS NOT NULL"
+TITLE_NORM_MISSING_INDEX = (
+    "ix_litdoc_title_norm_missing",
+    "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_litdoc_title_norm_missing "
+    f"ON literature_document (id) WHERE {TITLE_NORM_MISSING_SQL}")
+
+
+def _backfill_title_norm() -> int:
+    """Fill `title_norm` on the rows that lack it, with the normalisation of
+    `sources._normalize_title`, ONLY when there is one (audit A4-06). The UPDATE ran on every
+    boot and scanned the library to find, most of the time, nothing. Returns the rows
+    filled; never raises."""
+    try:
+        with engine.connect() as conn:
+            if not conn.execute(text(
+                    f"SELECT EXISTS (SELECT 1 FROM literature_document WHERE {TITLE_NORM_MISSING_SQL})")).scalar():
+                return 0
+        with engine.begin() as conn:
+            n = conn.execute(text(
+                "UPDATE literature_document "
+                "SET title_norm = btrim(regexp_replace(lower(title), '[^a-z0-9]+', ' ', 'g')) "
+                f"WHERE {TITLE_NORM_MISSING_SQL}")).rowcount or 0
+        if n:
+            logger.info(f"title_norm : {n} titre(s) normalisé(s) au démarrage.")
+        return int(n)
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"_backfill_title_norm : {e}")
+        return 0
+
+
 def _ensure_concurrent_index(name: str, ddl: str) -> str:
     """Un index bâti CONCURRENTLY, donc hors de toute transaction (AUTOCOMMIT), sans
     bloquer les écritures, comme les index trigramme. Une construction interrompue (un
@@ -272,11 +442,11 @@ def _ensure_performance_indexes() -> None:
         # d'assister les LIKE '%terme%' du match booléen. Tolérant : si le rôle DB ne
         # peut pas créer l'extension, les index GIN échouent et on reste en scan.
         "CREATE EXTENSION IF NOT EXISTS pg_trgm",
-        "CREATE INDEX IF NOT EXISTS ix_article_scenarios_scenario ON article_scenarios (scenario_id)",
+        # `ix_article_scenarios_scenario` et `ix_litdoc_is_duplicate` ne sont plus ici : cf.
+        # STALE_INDEXES, retirés au démarrage.
         "CREATE INDEX IF NOT EXISTS ix_article_scenarios_document ON article_scenarios (document_id)",
         "CREATE INDEX IF NOT EXISTS ix_article_scenarios_scen_sim ON article_scenarios (scenario_id, similarity_score)",
         "CREATE INDEX IF NOT EXISTS ix_litdoc_screening_status ON literature_document (screening_status)",
-        "CREATE INDEX IF NOT EXISTS ix_litdoc_is_duplicate ON literature_document (is_duplicate)",
         "CREATE INDEX IF NOT EXISTS ix_litdoc_source ON literature_document (source)",
         # PMID et external_id : les DEUX clés par lesquelles le populate PubMed demande
         # « ces 1 000 identifiants sont-ils déjà en base ? ». Sans index, chaque lot
@@ -300,10 +470,8 @@ def _ensure_performance_indexes() -> None:
         "CREATE INDEX IF NOT EXISTS ix_litdoc_project_context ON literature_document (project_context)",
         "CREATE INDEX IF NOT EXISTS ix_doc_chunk_document ON document_chunk (document_id)",
         "CREATE INDEX IF NOT EXISTS ix_doc_chunk_type ON document_chunk (chunk_type)",
-        # Dédup par titre : backfill title_norm des lignes existantes (idempotent -
-        # WHERE title_norm IS NULL) puis index. Même normalisation que _normalize_title.
-        "UPDATE literature_document SET title_norm = btrim(regexp_replace(lower(title), '[^a-z0-9]+', ' ', 'g')) "
-        "WHERE title_norm IS NULL AND title IS NOT NULL",
+        # Dédup par titre : l'index. Le rattrapage des lignes sans `title_norm` n'est plus
+        # ici : cf. _backfill_title_norm, qui ne passe que s'il y a une ligne à remplir.
         "CREATE INDEX IF NOT EXISTS ix_litdoc_title_norm ON literature_document (project_context, title_norm)",
         # Index UNIQUES rendant l'INSERT de _ingest_doc_direct atomique (ON CONFLICT
         # DO NOTHING) - ferment la course entre fetchers parallèles. best-effort : le
@@ -325,6 +493,23 @@ def _ensure_performance_indexes() -> None:
     _ensure_concurrent_index(DOI_LOWER_INDEX, _DOI_LOWER_INDEX_SQL)
     for _name, _ddl in PAGE_OPEN_INDEXES:
         _ensure_concurrent_index(_name, _ddl)
+    # WP-17 : les index des sélections du worker et de deux lectures, les versions périmées
+    # d'un index de règle, les deux index inutiles, puis le rattrapage de `title_norm`
+    # seulement s'il a une ligne à remplir (audit A4-04, A4-06, A7-29, A2-06).
+    try:
+        _worker = worker_indexes()
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"worker_indexes : {e}")
+        _worker = []
+    for _name, _ddl, _prefix in _worker:
+        if _ensure_concurrent_index(_name, _ddl) == "ok" and _prefix:
+            _drop_superseded_indexes(_prefix, _name)
+    for _name, _ddl in LIBRARY_INDEXES:
+        _ensure_concurrent_index(_name, _ddl)
+    for _name in STALE_INDEXES:
+        _drop_index_concurrently(_name)
+    _ensure_concurrent_index(*TITLE_NORM_MISSING_INDEX)
+    _backfill_title_norm()
 
     # 2) Index ANN pgvector (HNSW, cosinus). CONCURRENTLY → hors transaction, ne
     # bloque pas les écritures. Accélère « ORDER BY embedding <=> q LIMIT k » qui
@@ -505,14 +690,7 @@ def _backfill_abstracts_once(limit: int = 50, http_get=None) -> dict[str, int]:
     from .sources import _refresh_title_abstract_chunks  # lazy: sources is loaded after this module
     stats = {"candidates": 0, "filled": 0, "marked": 0, "failed_requests": 0}
     with engine.connect() as conn:
-        rows = conn.execute(text("""
-            SELECT id, doi, pmid::text AS pmid FROM literature_document
-            WHERE project_context = 'literev'
-              AND (NULLIF(btrim(doi), '') IS NOT NULL OR NULLIF(btrim(pmid::text), '') IS NOT NULL)
-              AND (abstract IS NULL OR length(trim(abstract)) < 30)
-              AND abstract_backfill_attempted IS NOT TRUE
-            ORDER BY id LIMIT :lim
-        """), {"lim": int(limit)}).mappings().fetchall()
+        rows = conn.execute(text(abstract_backfill_sql()), {"lim": int(limit)}).mappings().fetchall()
     stats["candidates"] = len(rows)
     if not rows:
         return stats
@@ -1061,8 +1239,206 @@ def background_worker_state() -> dict:
         return out
 
 
-@app.on_event("startup")
+# ── Le worker d'enrichissement automatique (résumés, embedding, PICO) ─────────────────
+#: Un cycle toutes les _CYCLE_SLEEP secondes ; ce que chaque étape prend par cycle.
+_CYCLE_SLEEP = 30      # secondes entre deux cycles
+_PICO_WORKERS = 5      # threads parallèles pour extraction PICO
+_PICO_BATCH = 50       # articles PICO par cycle
+_EMBED_BATCH = 500     # chunks lus par cycle pour l'embedding
+_ABS_BATCH = 50        # notices sans résumé traitées par cycle (backfill)
+
+
+def _extract_pico_one(row, client):
+    """LE rédacteur partagé (api/enrichment.pico_one), le même que l'étape du pipeline et le
+    lot : il lit la pause AVANT chaque appel (le worker la lisait une fois pour cinquante
+    articles), compte la tentative d'une réponse inutilisable, et pose une pause courte sur un
+    refus qui n'est pas un quota au lieu de le réessayer toutes les trente secondes (audit
+    A4-03, A1-08)."""
+    from .enrichment import pico_one
+    try:
+        return row["id"] if pico_one(row, client, label="BG PICO") == "done" else None
+    except Exception as _pe:                        # noqa: BLE001 - un article n'arrête pas le cycle
+        logger.warning(f"BG PICO doc {row['id']}: {_pe}")
+        return None
+
+
+def _new_cycle_record() -> dict:
+    """Ce qu'un cycle du worker a fait, pour le moniteur d'administration (GET /admin/monitor) :
+    rempli par `_enrichment_cycle` étape par étape, puis noté à la fin du cycle
+    (`_worker_note(last_cycle=...)`), une erreur comprise."""
+    return {"relaunched": 0, "abstracts_filled": 0, "embedded": 0, "embed_failed": 0,
+            "pico_done": 0, "pico": None, "error": None}
+
+
+def _enrichment_cycle(_did: dict | None = None) -> dict:
+    """UN cycle du worker d'enrichissement :
+      0. le backfill des résumés (Europe PMC, gratuit), AVEC ou SANS clé OpenAI ;
+      puis, seulement avec la clé :
+      1. relance, le lendemain, le pipeline d'un scénario neuf arrêté par le plafond
+         quotidien de dépense (relaunch_budget_paused_pipelines), puis redemande les textes
+         intégraux en attente sur une erreur (follow_up_fulltext_errors) ;
+      2. embède les chunks title_abstract/fulltext_section sans embedding
+         (background_embedding_sql) ;
+      3. extrait le PICO des articles PERTINENTS d'un scénario (background_pico_sql).
+    Plafond atteint : le premier appel de chat refusé pose la pause des rôles de chat jusqu'à
+    minuit à Genève (`_pause_after_llm_error`), l'étape 3 attend sans rien demander, et le
+    worker la reprend seul le lendemain. L'étape 2 continue : le plafond ne compte ni ne
+    refuse les embeddings (décision du 29 octobre 2026), elle ne lit que la pause du rôle
+    « embedding ».
+
+    Chaque étape dit sa phase au moniteur d'administration (`_worker_note`) et compte ce
+    qu'elle a fait dans `_did` (`_new_cycle_record`), rendu à la fin : le worker le note
+    comme le dernier cycle, y compris quand une étape a levé.
+
+    Le backfill attendait la clé OpenAI comme le reste : une installation sans clé ne
+    récupérait aucun résumé, alors qu'Europe PMC ne demande rien et que le résumé sert aussi
+    à la recherche plein texte et à l'affichage. Il passe désormais en tête, sans elle.
+
+    Les colonnes que ce worker lit (abstract_backfill_attempted, pico_fulltext_attempted,
+    pico_attempts, embedding_attempts) sont créées au DÉMARRAGE (_ensure_bibliographic_columns,
+    api/scenarios.py), avant que l'application serve : elles naissaient dans ce fil, et toute
+    requête qui les lisait courait contre lui."""
+    _did = _new_cycle_record() if _did is None else _did
+    # ── 0. BACKFILL DES RÉSUMÉS (notices sans abstract, via DOI ou PMID) ──────
+    # Beaucoup de notices Crossref/OpenAlex arrivent sans résumé. On tente de le récupérer
+    # via EuropePMC (par DOI, sinon par PMID) pour les rendre exploitables (puis embedding
+    # + PICO par les étapes suivantes). Cf. _backfill_abstracts_once : seules les notices
+    # répondues sont marquées tentées, et le chunk titre+résumé est reconstruit.
+    _worker_note(phase="abstract_backfill")
+    try:
+        _did["abstracts_filled"] = int((_backfill_abstracts_once(_ABS_BATCH) or {}).get("filled") or 0)
+    except Exception as _abe:
+        logger.warning(f"BG abstract backfill error: {_abe}")
+
+    openai_key = os.getenv("OPENAI_API_KEY")
+    if not openai_key:
+        _did["pico"] = "no_openai_key"
+        _worker_note(phase="no_openai_key")
+        return _did
+    from llm_usage import MeteredOpenAI as _OAI_bg
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    _client = _OAI_bg(api_key=openai_key, timeout=90.0)
+
+    # ── 1. PIPELINES ARRÊTÉS PAR LE PLAFOND (scénarios neufs) ─────────────────
+    # Une fois la journée de Genève passée et les appels de nouveau permis ; tant qu'ils
+    # sont refusés, aucune lecture de la base.
+    _worker_note(phase="relaunch")
+    try:
+        _did["relaunched"] = len(relaunch_budget_paused_pipelines() or [])
+    except Exception as _bpe:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG relance des pipelines arrêtés par le plafond: {_bpe}")
+
+    # ── 1 bis. LES TEXTES INTÉGRAUX EN ATTENTE SUR UNE ERREUR ─────────────────
+    # Une erreur ne compte qu'espacée de la précédente : après une panne, l'article
+    # pertinent attend son texte. Son délai passé, il est redemandé ici (réseau seulement),
+    # puis lu une fois par l'extraction du scénario (au plus une fois par
+    # FULLTEXT_FOLLOW_UP_EVERY_S).
+    try:
+        from .pipeline import follow_up_fulltext_errors  # lazy: pipeline is loaded after this module
+        follow_up_fulltext_errors()
+    except Exception as _fue:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG relance des textes intégraux en erreur: {_fue}")
+
+    # ── 2. EMBEDDING ──────────────────────────────────────────────────────────
+    # On embède TOUS les chunks standard sans embedding - y compris le title_abstract des
+    # docs à texte intégral : le résumé sert de vecteur représentatif CONSTANT au
+    # clustering (même base pour chaque document) pour un coût négligeable. Lus par
+    # l'index partiel `ix_doc_chunk_unembedded`, dans son ordre.
+    _worker_note(phase="embedding")
+    with engine.connect() as _conn:
+        _chunks = _conn.execute(text(background_embedding_sql()),
+                                {"lim": _EMBED_BATCH}).mappings().fetchall()
+
+    # La pause lue est celle de l'embedding : un modèle de chat refusé (403, 404) ne
+    # l'arrête pas, et un modèle d'embedding refusé n'arrête pas le PICO.
+    if _chunks and _openai_pause_reason("embedding") is None:
+        try:
+            _emb_done, _failed = _embed_chunks_resilient(_client, list(_chunks))
+        except EmbeddingStopped as _stop:
+            # Quota, panne, configuration : rien n'est compté aux morceaux ; la pause est
+            # celle de la règle commune, et le cycle suivant réessaie.
+            _pause_after_llm_error(_stop.cause, role="embedding")
+            _emb_done, _failed = _stop.embedded, _stop.failed
+        if _failed:
+            # Chunks refusés par l'API (hors quota) : incrémenter le compteur pour les
+            # sortir de la file après 3 essais (sinon « en attente » éternel + lot
+            # ré-échoué à chaque cycle).
+            with engine.begin() as _cu:
+                _cu.execute(
+                    text("UPDATE document_chunk SET embedding_attempts = "
+                         "COALESCE(embedding_attempts,0)+1 WHERE id IN :ids")
+                    .bindparams(bindparam("ids", expanding=True)),
+                    {"ids": _failed},
+                )
+        _did["embedded"], _did["embed_failed"] = int(_emb_done or 0), len(_failed or [])
+        if _emb_done:
+            logger.info(f"BG worker: {_emb_done} chunks embedded.")
+
+    # ── 3. PICO ───────────────────────────────────────────────────────────────
+    _worker_note(phase="pico")
+    with engine.connect() as _conn:
+        _pico_rows = _conn.execute(text(background_pico_sql()), {
+            "lim": _PICO_BATCH,
+        }).mappings().fetchall()
+
+    # Coupe-circuit : PICO_AUTOEXTRACT_ENABLED=0 dans /etc/literev-api.env, ou l'interrupteur
+    # du panneau d'administration (runtime_settings, lu à chaque cycle, sans redémarrage), met
+    # en pause l'extraction PICO automatique sans toucher au code - utile pour stopper net la
+    # dépense OpenAI.
+    _pico_enabled = bool(_runtime_settings.value("PICO_AUTOEXTRACT_ENABLED"))
+    _did["pico"] = ("disabled" if not _pico_enabled else "paused" if _openai_pause_reason("bulk") is not None
+                    else "nothing_to_do" if not _pico_rows else "ran")
+    if _pico_rows and _pico_enabled and _openai_pause_reason("bulk") is None:
+        # Réservés le temps du cycle : l'étape PICO d'un pipeline qui tourne en même
+        # temps laisse ces articles au worker, et réciproquement.
+        from .enrichment import claim_pico_rows, release_pico_rows
+        _mine = claim_pico_rows(_pico_rows)
+        _pico_done = 0
+        try:
+            with _TPE(max_workers=_PICO_WORKERS) as _pool:
+                _futs = {_pool.submit(_extract_pico_one, r, _client): r["id"] for r in _mine}
+                for _f in _futs:
+                    if _f.result() is not None:
+                        _pico_done += 1
+        finally:
+            release_pico_rows(_mine)
+        _did["pico_done"] = _pico_done
+        if _pico_done:
+            logger.info(f"BG worker: {_pico_done} PICO extracted.")
+    return _did
+
+
+def _background_enrichment_worker() -> None:
+    """Le worker d'enrichissement : un `_enrichment_cycle` toutes les _CYCLE_SLEEP secondes,
+    pour toujours. Une erreur d'un cycle est journalisée, le suivant repart. Il tient son
+    état à jour pour le moniteur d'administration (`_worker_note`) : le début du cycle, puis
+    à sa fin ce qu'il a fait (`last_cycle`) et la pause de l'un des rôles qu'il appelle."""
+    import time as _time
+    logger.info("Background enrichment worker started (abstract backfill + embedding + PICO).")
+    _worker_note(running=True, phase="starting")
+    while True:
+        _did = _new_cycle_record()
+        _worker_note(phase="cycle", cycle_started_at=_time.time())
+        try:
+            _enrichment_cycle(_did)
+        except Exception as _we:
+            logger.error(f"BG enrichment worker error: {_we}")
+            _did["error"] = redact_keys(_we)[:200]
+        # Sans clé OpenAI, le cycle s'est arrêté après le backfill gratuit : la phase le dit
+        # jusqu'au cycle suivant.
+        _worker_note(phase="sleeping" if _did.get("pico") != "no_openai_key" else "no_openai_key",
+                     cycle_ended_at=_time.time(), last_cycle=_did, pause=openai_pause_summary(_WORKER_ROLES))
+        _time.sleep(_CYCLE_SLEEP)
+
+
 def startup_event() -> None:
+    """Le démarrage de l'API, lancé par le `lifespan` de l'application (api/core.py) avant
+    la première requête. Il était branché sur `@app.on_event("startup")`, que FastAPI
+    déprécie (audit A4-08). Les tables, colonnes et index que lit une requête ne sont PAS
+    créés ici : ils le sont à l'import des modules (`ensure_startup_schema`, en bas de ce
+    fichier), avant même que le serveur écoute. Ici : le caviardage des clés, la vérification
+    de la base, les index de performance et les workers en arrière-plan, la relance de ce
+    qu'un redémarrage a coupé."""
     from .model_training import _seed_demo_scenarios  # lazy: model_training is loaded after this module
     # Les handlers du serveur (uvicorn) sont tous posés à cet instant : le caviardage des
     # clés les couvre, traces comprises, et non plus le seul logger de l'API.
@@ -1158,195 +1534,79 @@ def startup_event() -> None:
     except Exception as _ce:                                  # noqa: BLE001
         logger.warning(f"Startup: claims d'extraction: {_ce}")
 
-    import threading
-    # ── Worker d'enrichissement automatique (embedding + PICO) ──────────────
-    # Tourne en permanence en arrière-plan. Chaque cycle :
-    #   0. Relance, le lendemain, le pipeline d'un scénario neuf arrêté par le plafond
-    #      quotidien de dépense (relaunch_budget_paused_pipelines)
-    #   1. Embède tous les chunks title_abstract/fulltext_section sans embedding
-    #   2. Extrait le PICO des articles PERTINENTS d'un scénario (background_pico_sql)
-    # Plafond atteint : le premier appel de chat refusé pose la pause des rôles de chat jusqu'à
-    # minuit à Genève (`_pause_after_llm_error`), l'étape 2 attend sans rien demander, et le
-    # worker la reprend seul le lendemain. L'étape 1 continue : le plafond ne compte ni ne
-    # refuse les embeddings (décision du 29 octobre 2026), elle ne lit que la pause du rôle
-    # « embedding ».
-    def _background_enrichment_worker():
-        import time as _time
-        from llm_usage import MeteredOpenAI as _OAI_bg
-        from concurrent.futures import ThreadPoolExecutor as _TPE
+    # ── Worker d'enrichissement automatique (résumés + embedding + PICO) ────
+    # Tourne en permanence en arrière-plan, un cycle toutes les 30 s : cf. _enrichment_cycle.
+    # ENRICHMENT_WORKER_ON_STARTUP=0 le laisse éteint (tests, smoke test, vidéo de démo) : le
+    # backfill des résumés, qui n'attend plus de clé OpenAI, interrogerait Europe PMC et
+    # réécrirait des résumés derrière leurs assertions.
+    if _startup_flag("ENRICHMENT_WORKER_ON_STARTUP"):
+        import threading
+        threading.Thread(target=_background_enrichment_worker, daemon=True, name="bg-enrichment").start()
+        logger.info("Background enrichment worker launched.")
 
-        _EMBED_BATCH   = 100   # chunks par appel OpenAI embeddings
-        _PICO_WORKERS  = 5     # threads parallèles pour extraction PICO
-        _CYCLE_SLEEP   = 30    # secondes entre deux cycles
-        _PICO_BATCH    = 50    # articles PICO par cycle
-        _ABS_BATCH     = 50    # notices sans résumé traitées par cycle (backfill)
 
-        def _extract_pico_one(row, client):
-            # LE rédacteur partagé (api/enrichment.pico_one), le même que l'étape du
-            # pipeline et le lot : il lit la pause AVANT chaque appel (le worker la lisait
-            # une fois pour cinquante articles), compte la tentative d'une réponse
-            # inutilisable, et pose une pause courte sur un refus qui n'est pas un quota au
-            # lieu de le réessayer toutes les trente secondes (audit A4-03, A1-08).
-            from .enrichment import pico_one
-            try:
-                return row["id"] if pico_one(row, client, label="BG PICO") == "done" else None
-            except Exception as _pe:                        # noqa: BLE001 - un article n'arrête pas le cycle
-                logger.warning(f"BG PICO doc {row['id']}: {_pe}")
-                return None
+# ─── LE LIEN DOCUMENT ↔ SCÉNARIO ─────────────────────────────────────────────
+# Schéma de `article_scenarios` - le lien N-N document ↔ scénario.
+#
+# Cette table est interrogée PARTOUT (≈100 références) mais AUCUN fichier du dépôt ne la
+# créait : ni schema.sql (qui la porte désormais), ni les migrations Alembic (qui se
+# contentent de lui AJOUTER des colonnes et se sautent elles-mêmes si la table est absente),
+# ni le DDL de démarrage (qui l'ALTER directement). Elle n'existait qu'en production, posée
+# historiquement par un script ad hoc. Conséquence : sur une base neuve, l'ALTER échouait et
+# faisait annuler la création de `user_scenarios` (cf. _exec_ddl_isolated).
+#
+# Créée ICI, en tête du DDL de démarrage, avant les colonnes que les blocs suivants lui
+# ajoutent (double aveugle, état antérieur, essais de score). Elle l'était par
+# api/scenarios.py, qui vient après ce module : sur une base sans schema.sql, ces blocs la
+# trouvaient absente, se sautaient en silence, et la table naissait sans leurs colonnes.
+#
+# Les colonnes sont reconstruites à partir de l'usage RÉEL :
+#   • scenario_id / document_id / similarity_score : clé et score de rattachement
+#     (confirmés par les deux fixtures de tests d'intégration, qui déclarent explicitement
+#     refléter la production, et par les INSERT/UPDATE de l'application) ;
+#   • cluster_id / cluster_label / rerank_score : ajoutées par le DDL de démarrage ;
+#   • screening_* : migration c8d4e2f1a9b3 ; reviewer_*/kappa_* : migration e2f6a8b3c5d7.
+# Les types reprennent ceux de ces migrations, à l'identique.
+ARTICLE_SCENARIOS_DDL = """
+    CREATE TABLE IF NOT EXISTS article_scenarios (
+        scenario_id        TEXT   NOT NULL,
+        document_id        BIGINT NOT NULL,
+        similarity_score   DOUBLE PRECISION,
+        rerank_score       FLOAT,
+        cluster_id         INTEGER,
+        cluster_label      TEXT,
+        screening_status   TEXT,
+        screening_reason   TEXT,
+        screening_notes    TEXT,
+        screened_at        TIMESTAMP,
+        reviewer_1_status  VARCHAR(20),
+        reviewer_1_reason  TEXT,
+        reviewer_2_status  VARCHAR(20),
+        reviewer_2_reason  TEXT,
+        kappa_resolved     BOOLEAN DEFAULT FALSE,
+        kappa_final_status VARCHAR(20),
+        assigned_at        TIMESTAMP,
+        PRIMARY KEY (scenario_id, document_id)
+    )
+"""
 
-        # Les trois colonnes que ce bloc créait (abstract_backfill_attempted,
-        # pico_fulltext_attempted, pico_attempts) sont désormais créées au DÉMARRAGE, avec
-        # les autres colonnes que des requêtes lisent (_ensure_bibliographic_columns).
-        # Elles naissaient ici, dans le fil du worker, APRÈS que l'application se mette à
-        # servir : toute requête qui les lit courait contre ce fil, et sur une base neuve
-        # elle perdait. Le panneau de complétude lit `pico_attempts` depuis qu'un article
-        # illisible n'y est plus une lacune, et il échouait donc entièrement au premier
-        # appel ; un environnement sans ce worker ne les aurait jamais eues.
 
-        logger.info("Background enrichment worker started (abstract backfill + embedding + PICO).")
-        _worker_note(running=True, phase="starting")
-        while True:
-            # Ce que ce cycle a fait, pour le moniteur d'administration (GET /admin/monitor).
-            _did: dict = {"relaunched": 0, "abstracts_filled": 0, "embedded": 0, "embed_failed": 0,
-                          "pico_done": 0, "pico": None, "error": None}
-            _worker_note(phase="cycle", cycle_started_at=_time.time())
-            try:
-                openai_key = os.getenv("OPENAI_API_KEY")
-                if not openai_key:
-                    _worker_note(phase="no_openai_key", cycle_ended_at=_time.time(),
-                                 last_cycle={**_did, "pico": "no_openai_key"}, pause=openai_pause_summary(_WORKER_ROLES))
-                    _time.sleep(_CYCLE_SLEEP)
-                    continue
-
-                _client = _OAI_bg(api_key=openai_key, timeout=90.0)
-
-                # ── 0 bis. PIPELINES ARRÊTÉS PAR LE PLAFOND (scénarios neufs) ─────
-                # Une fois la journée de Genève passée et les appels de nouveau permis ;
-                # tant qu'ils sont refusés, aucune lecture de la base.
-                _worker_note(phase="relaunch")
-                try:
-                    _did["relaunched"] = len(relaunch_budget_paused_pipelines() or [])
-                except Exception as _bpe:                     # noqa: BLE001 - jamais bloquant
-                    logger.warning(f"BG relance des pipelines arrêtés par le plafond: {_bpe}")
-
-                # ── 0 ter. LES TEXTES INTÉGRAUX EN ATTENTE SUR UNE ERREUR ─────────
-                # Une erreur ne compte qu'espacée de la précédente : après une panne,
-                # l'article pertinent attend son texte. Son délai passé, il est redemandé
-                # ici (réseau seulement), puis lu une fois par l'extraction du scénario
-                # (au plus une fois par FULLTEXT_FOLLOW_UP_EVERY_S).
-                try:
-                    from .pipeline import follow_up_fulltext_errors  # lazy: pipeline is loaded after this module
-                    follow_up_fulltext_errors()
-                except Exception as _fue:                     # noqa: BLE001 - jamais bloquant
-                    logger.warning(f"BG relance des textes intégraux en erreur: {_fue}")
-
-                # ── 0. BACKFILL DES RÉSUMÉS (notices sans abstract, via DOI ou PMID) ──
-                # Beaucoup de notices Crossref/OpenAlex arrivent sans résumé. On
-                # tente de le récupérer via EuropePMC (par DOI, sinon par PMID) pour les
-                # rendre exploitables (puis embedding + PICO par les étapes suivantes).
-                # Cf. _backfill_abstracts_once : seules les notices répondues sont
-                # marquées tentées, et le chunk titre+résumé est reconstruit.
-                _worker_note(phase="abstract_backfill")
-                try:
-                    _did["abstracts_filled"] = int((_backfill_abstracts_once(_ABS_BATCH) or {}).get("filled") or 0)
-                except Exception as _abe:
-                    logger.warning(f"BG abstract backfill error: {_abe}")
-
-                # ── 1. EMBEDDING ──────────────────────────────────────────────
-                # On embède TOUS les chunks standard sans embedding - y compris le
-                # title_abstract des docs à texte intégral : le résumé sert de vecteur
-                # représentatif CONSTANT au clustering (même base pour chaque document)
-                # pour un coût négligeable. (Avant, on le sautait pour les docs full-text
-                # → incohérence : la plupart embeddés, ~153 non, et clustering par 1re
-                # section au lieu du résumé.)
-                _worker_note(phase="embedding")
-                with engine.connect() as _conn:
-                    _chunks = _conn.execute(text("""
-                        SELECT c.id, c.content
-                        FROM document_chunk c
-                        WHERE c.embedding IS NULL
-                          AND c.chunk_type IN ('title_abstract', 'fulltext_section')
-                          AND LENGTH(c.content) > 20
-                          AND COALESCE(c.embedding_attempts, 0) < 3
-                        ORDER BY c.chunk_type DESC, c.id
-                        LIMIT 500
-                    """)).mappings().fetchall()
-
-                # La pause lue est celle de l'embedding : un modèle de chat refusé (403, 404)
-                # ne l'arrête pas, et un modèle d'embedding refusé n'arrête pas le PICO.
-                if _chunks and _openai_pause_reason("embedding") is None:
-                    try:
-                        _emb_done, _failed = _embed_chunks_resilient(_client, list(_chunks))
-                    except EmbeddingStopped as _stop:
-                        # Quota, panne, configuration : rien n'est compté aux morceaux ; la
-                        # pause est celle de la règle commune, et le cycle suivant réessaie.
-                        _pause_after_llm_error(_stop.cause, role="embedding")
-                        _emb_done, _failed = _stop.embedded, _stop.failed
-                    if _failed:
-                        # Chunks refusés par l'API (hors quota) : incrémenter le compteur
-                        # pour les sortir de la file après 3 essais (sinon « en attente »
-                        # éternel + lot ré-échoué à chaque cycle).
-                        with engine.begin() as _cu:
-                            _cu.execute(
-                                text("UPDATE document_chunk SET embedding_attempts = "
-                                     "COALESCE(embedding_attempts,0)+1 WHERE id IN :ids")
-                                .bindparams(bindparam("ids", expanding=True)),
-                                {"ids": _failed},
-                            )
-                    _did["embedded"], _did["embed_failed"] = int(_emb_done or 0), len(_failed or [])
-                    if _emb_done:
-                        logger.info(f"BG worker: {_emb_done} chunks embedded.")
-
-                # ── 2. PICO ───────────────────────────────────────────────────
-                _worker_note(phase="pico")
-                with engine.connect() as _conn:
-                    _pico_rows = _conn.execute(text(background_pico_sql()), {
-                        "lim": _PICO_BATCH,
-                    }).mappings().fetchall()
-
-                # Coupe-circuit : PICO_AUTOEXTRACT_ENABLED=0 dans /etc/literev-api.env, ou
-                # l'interrupteur du panneau d'administration (runtime_settings, lu à chaque
-                # cycle, sans redémarrage), met en pause l'extraction PICO automatique sans
-                # toucher au code - utile pour stopper net la dépense OpenAI.
-                _pico_enabled = bool(_runtime_settings.value("PICO_AUTOEXTRACT_ENABLED"))
-                _did["pico"] = ("disabled" if not _pico_enabled else "paused" if _openai_pause_reason("bulk") is not None
-                                else "nothing_to_do" if not _pico_rows else "ran")
-                if _pico_rows and _pico_enabled and _openai_pause_reason("bulk") is None:
-                    # Réservés le temps du cycle : l'étape PICO d'un pipeline qui tourne en
-                    # même temps laisse ces articles au worker, et réciproquement.
-                    from .enrichment import claim_pico_rows, release_pico_rows
-                    _mine = claim_pico_rows(_pico_rows)
-                    _pico_done = 0
-                    try:
-                        with _TPE(max_workers=_PICO_WORKERS) as _pool:
-                            _futs = {_pool.submit(_extract_pico_one, r, _client): r["id"] for r in _mine}
-                            for _f in _futs:
-                                if _f.result() is not None:
-                                    _pico_done += 1
-                    finally:
-                        release_pico_rows(_mine)
-                    _did["pico_done"] = _pico_done
-                    if _pico_done:
-                        logger.info(f"BG worker: {_pico_done} PICO extracted.")
-
-            except Exception as _we:
-                logger.error(f"BG enrichment worker error: {_we}")
-                _did["error"] = redact_keys(_we)[:200]
-
-            _worker_note(phase="sleeping", cycle_ended_at=_time.time(), last_cycle=_did,
-                         pause=openai_pause_summary(_WORKER_ROLES))
-            _time.sleep(_CYCLE_SLEEP)
-
-    threading.Thread(target=_background_enrichment_worker, daemon=True, name="bg-enrichment").start()
-    logger.info("Background enrichment worker launched.")
+def _ensure_article_scenarios_table() -> None:
+    _exec_ddl_isolated([ARTICLE_SCENARIOS_DDL], "_ensure_article_scenarios_table")
 
 
 # ─── DOUBLE-AVEUGLE SCREENING + KAPPA DE COHEN ───────────────────────────────
 
 def _ensure_double_blind_columns():
-    """Crée les colonnes reviewer_1_status/reviewer_2_status si elles n'existent pas."""
-    with engine.begin() as conn:
-        conn.execute(text("""
+    """Les colonnes du double aveugle : sur la ligne globale (literature_document) et par
+    SCÉNARIO (article_scenarios).
+
+    Une instruction par table, CHACUNE dans sa transaction (`_exec_ddl_isolated`) : les deux
+    ALTER partageaient un `engine.begin()`, si bien que l'échec du second annulait le premier,
+    et ni l'un ni l'autre n'était inscrit dans `schema.ok`, le seul signal qu'un déploiement
+    lise. Un échec est désormais isolé ET inscrit."""
+    _exec_ddl_isolated([
+        """
             ALTER TABLE literature_document
             ADD COLUMN IF NOT EXISTS reviewer_1_status  VARCHAR(20) DEFAULT NULL,
             ADD COLUMN IF NOT EXISTS reviewer_1_reason  TEXT        DEFAULT NULL,
@@ -1354,35 +1614,31 @@ def _ensure_double_blind_columns():
             ADD COLUMN IF NOT EXISTS reviewer_2_reason  TEXT        DEFAULT NULL,
             ADD COLUMN IF NOT EXISTS kappa_resolved     BOOLEAN     DEFAULT FALSE,
             ADD COLUMN IF NOT EXISTS kappa_final_status VARCHAR(20) DEFAULT NULL
-        """))
-        # Par SCÉNARIO (article_scenarios) : mêmes colonnes, car un document
-        # appartenant à plusieurs scénarios doit porter une décision double-aveugle
-        # DISTINCTE par scénario (sinon les kappa se contaminent entre scénarios).
-        # Miroir de la migration Alembic e2f6a8b3c5d7 (belt-and-suspenders au boot).
-        if conn.execute(text("SELECT to_regclass('public.article_scenarios')")).scalar():
-            conn.execute(text("""
-                ALTER TABLE article_scenarios
-                ADD COLUMN IF NOT EXISTS reviewer_1_status  VARCHAR(20),
-                ADD COLUMN IF NOT EXISTS reviewer_1_reason  TEXT,
-                ADD COLUMN IF NOT EXISTS reviewer_2_status  VARCHAR(20),
-                ADD COLUMN IF NOT EXISTS reviewer_2_reason  TEXT,
-                ADD COLUMN IF NOT EXISTS kappa_resolved     BOOLEAN DEFAULT FALSE,
-                ADD COLUMN IF NOT EXISTS kappa_final_status VARCHAR(20),
-                -- Quand chaque relecteur a voté, et combien de fois il est revenu
-                -- dessus : un screening se relit, et une décision se corrige. Sans
-                -- l'horodatage, l'historique d'un relecteur n'a pas d'ordre.
-                ADD COLUMN IF NOT EXISTS reviewer_1_decided_at TIMESTAMP,
-                ADD COLUMN IF NOT EXISTS reviewer_2_decided_at TIMESTAMP,
-                ADD COLUMN IF NOT EXISTS reviewer_1_changes INTEGER DEFAULT 0,
-                ADD COLUMN IF NOT EXISTS reviewer_2_changes INTEGER DEFAULT 0
-            """))
+        """,
+        # Par SCÉNARIO (article_scenarios) : mêmes colonnes, car un document appartenant à
+        # plusieurs scénarios doit porter une décision double-aveugle DISTINCTE par scénario
+        # (sinon les kappa se contaminent entre scénarios). Miroir de la migration Alembic
+        # e2f6a8b3c5d7 (belt-and-suspenders au boot).
+        """
+            ALTER TABLE article_scenarios
+            ADD COLUMN IF NOT EXISTS reviewer_1_status  VARCHAR(20),
+            ADD COLUMN IF NOT EXISTS reviewer_1_reason  TEXT,
+            ADD COLUMN IF NOT EXISTS reviewer_2_status  VARCHAR(20),
+            ADD COLUMN IF NOT EXISTS reviewer_2_reason  TEXT,
+            ADD COLUMN IF NOT EXISTS kappa_resolved     BOOLEAN DEFAULT FALSE,
+            ADD COLUMN IF NOT EXISTS kappa_final_status VARCHAR(20),
+            -- Quand chaque relecteur a voté, et combien de fois il est revenu
+            -- dessus : un screening se relit, et une décision se corrige. Sans
+            -- l'horodatage, l'historique d'un relecteur n'a pas d'ordre. Lues par le
+            -- vote, la correction et l'historique (api/double_blind.py), qui ne les
+            -- vérifient plus à chaque appel : elles naissent ici.
+            ADD COLUMN IF NOT EXISTS reviewer_1_decided_at TIMESTAMP,
+            ADD COLUMN IF NOT EXISTS reviewer_2_decided_at TIMESTAMP,
+            ADD COLUMN IF NOT EXISTS reviewer_1_changes INTEGER DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS reviewer_2_changes INTEGER DEFAULT 0
+        """,
+    ], "_ensure_double_blind_columns")
     logger.info("Colonnes double-aveugle (global + par scénario) vérifiées/créées.")
-
-# Appel au démarrage
-try:
-    _ensure_double_blind_columns()
-except Exception as _e:
-    logger.warning(f"_ensure_double_blind_columns: {_e}")
 
 
 def _ensure_prior_screening_columns() -> None:
@@ -1391,22 +1647,17 @@ def _ensure_prior_screening_columns() -> None:
     `undo` réécrivait littéralement 'pending' et NULL. Un article qu'un relecteur avait
     rescapé à la main, puis que le découpage avait exclu, revenait donc « en attente,
     sans motif » : sous le seuil et sans inclusion, il disparaissait du corpus pertinent,
-    et le travail du relecteur avec lui. L'état antérieur est maintenant conservé."""
-    with engine.begin() as conn:
-        if not conn.execute(text("SELECT to_regclass('public.article_scenarios')")).scalar():
-            return
-        conn.execute(text("""
-            ALTER TABLE article_scenarios
-            ADD COLUMN IF NOT EXISTS prior_screening_status VARCHAR(20),
-            ADD COLUMN IF NOT EXISTS prior_screening_reason TEXT
-        """))
+    et le travail du relecteur avec lui. L'état antérieur est maintenant conservé.
+
+    Par `_exec_ddl_isolated` : un échec est inscrit dans `schema.ok` au lieu d'un simple
+    avertissement, et la table, créée juste avant (`_ensure_article_scenarios_table`), n'a
+    plus à être sondée."""
+    _exec_ddl_isolated(["""
+        ALTER TABLE article_scenarios
+        ADD COLUMN IF NOT EXISTS prior_screening_status VARCHAR(20),
+        ADD COLUMN IF NOT EXISTS prior_screening_reason TEXT
+    """], "_ensure_prior_screening_columns")
     logger.info("Colonnes d'état antérieur du screening (découpage) vérifiées/créées.")
-
-
-try:
-    _ensure_prior_screening_columns()
-except Exception as _e:
-    logger.warning(f"_ensure_prior_screening_columns: {_e}")
 
 
 #: Les migrations de données à passer UNE fois par base, et la date où elles l'ont été.
@@ -1576,29 +1827,24 @@ def _ensure_dedup_columns():
     """Colonne title_norm (titre normalisé) pour la déduplication inter-sources par
     TITRE - en complément du DOI, afin de capter les doublons SANS DOI (préprints,
     essais) ou dont le DOI diffère d'une source à l'autre. L'ALTER est instantané ; le
-    backfill des lignes existantes + l'index se font en arrière-plan
-    (_ensure_performance_indexes)."""
-    with engine.begin() as conn:
-        conn.execute(text(
-            "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS title_norm TEXT"))
+    rattrapage des lignes existantes (s'il y en a) et l'index se font en arrière-plan
+    (_ensure_performance_indexes).
+
+    Une instruction par transaction (`_exec_ddl_isolated`) : les quatre partageaient un
+    `engine.begin()`, l'échec de l'une annulait les autres, et rien n'était inscrit dans
+    `schema.ok`."""
+    _exec_ddl_isolated([
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS title_norm TEXT",
         # Colonnes de déduplication historiquement posées par des scripts ad-hoc
         # (scripts/archive/*.sql) - garanties ici pour que TOUTE base (prod comme base
         # reconstruite/CI) porte : `pmid` (renseignée à l'ingest → dédup PMID), et
         # `is_duplicate`/`canonical_id` (marquage + statut de dédup, filtrés par ~20
         # requêtes existantes). ADD COLUMN IF NOT EXISTS : no-op si déjà présentes.
-        conn.execute(text(
-            "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pmid TEXT"))
-        conn.execute(text(
-            "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE"))
-        conn.execute(text(
-            "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS canonical_id BIGINT"))
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pmid TEXT",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS canonical_id BIGINT",
+    ], "_ensure_dedup_columns")
     logger.info("Colonnes de déduplication (title_norm, pmid, is_duplicate, canonical_id) vérifiées/créées.")
-
-
-try:
-    _ensure_dedup_columns()
-except Exception as _e:
-    logger.warning(f"_ensure_dedup_columns: {_e}")
 
 
 def _ensure_bibliographic_columns():
@@ -1678,12 +1924,6 @@ def _ensure_bibliographic_columns():
     # les précédentes (cf. _exec_ddl_isolated).
     _exec_ddl_isolated(stmts, "_ensure_bibliographic_columns")
     logger.info("Colonnes bibliographiques, de screening et de qualité vérifiées/créées.")
-
-
-try:
-    _ensure_bibliographic_columns()
-except Exception as _e:
-    logger.warning(f"_ensure_bibliographic_columns: {_e}")
 
 
 # ── « On détient le texte intégral » : une colonne que la base tient juste ────
@@ -1850,10 +2090,25 @@ def reconcile_fulltext_chunk_flag(full: bool = True, batch: int = FULLTEXT_FLAG_
                 f" WHERE d.id = ANY(CAST(:ids AS bigint[])) AND NOT d.has_fulltext_chunk AND {held}"),
                 {"ids": ids[i:i + batch]}).rowcount or 0)
     if full:
-        with engine.begin() as c:
-            out["set_false"] = int(c.execute(text(
-                f"UPDATE literature_document d SET has_fulltext_chunk = FALSE"
-                f" WHERE d.has_fulltext_chunk AND NOT {held}")).rowcount or 0)
+        # Les candidats d'abord ; puis, par lots, les verrous dans l'ordre des id, et le compte
+        # dans une NOUVELLE instruction, comme `literev_fulltext_flag_refresh`. Une seule
+        # instruction UPDATE ... AND NOT EXISTS revérifiait, après avoir attendu le verrou d'une
+        # insertion concurrente, son sous-select dans son instantané d'avant : le morceau que
+        # cette insertion venait de valider n'y était pas, et le drapeau tombait à FAUX derrière
+        # un texte rangé.
+        with engine.connect() as c:
+            stale = [int(r[0]) for r in c.execute(text(
+                f"SELECT d.id FROM literature_document d WHERE d.has_fulltext_chunk AND NOT {held}"
+                f" ORDER BY d.id"))]
+        for i in range(0, len(stale), max(1, int(batch))):
+            part = stale[i:i + max(1, int(batch))]
+            with engine.begin() as c:
+                c.execute(text("SELECT 1 FROM literature_document WHERE id = ANY(CAST(:ids AS bigint[]))"
+                               " ORDER BY id FOR NO KEY UPDATE"), {"ids": part})
+                out["set_false"] += int(c.execute(text(
+                    f"UPDATE literature_document d SET has_fulltext_chunk = FALSE"
+                    f" WHERE d.id = ANY(CAST(:ids AS bigint[])) AND d.has_fulltext_chunk AND NOT {held}"),
+                    {"ids": part}).rowcount or 0)
     return out
 
 
@@ -1893,10 +2148,13 @@ def _ensure_fulltext_chunk_flag(full: bool | None = None) -> dict[str, int] | No
 
 
 def _ensure_scoring_tables():
-    """La table des balayages de score (`scenario_score_pass`) et le vecteur de la question
-    qu'elle garde (audit A3-11), créés AU DÉMARRAGE et non plus à la demande par
-    api/relevance.py, qui vient plus tard dans l'ordre d'import et garde la même DDL en
-    filet (`SCORE_PASS_DDL`, pinée identique par les tests)."""
+    """Ce que retiennent les deux scores : la table des balayages de score
+    (`scenario_score_pass`) et le vecteur de la question qu'elle garde (audit A3-11), puis
+    les deux colonnes d'essais du score sémantique sur le lien (`score_attempts`,
+    `score_failed_reason`). api/relevance.py les recréait à la demande : la table à chaque
+    lecture ou écriture d'un balayage, et les colonnes après une requête au catalogue à
+    chaque lot du repli, deux fois par lot, et dans le statut du rerank que l'interface
+    interroge (audit A3-08). Elles naissent ici, une fois, et nulle part ailleurs."""
     stmts = [
         """CREATE TABLE IF NOT EXISTS scenario_score_pass (
             scenario_id VARCHAR(64) NOT NULL,
@@ -1905,31 +2163,472 @@ def _ensure_scoring_tables():
             updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
             PRIMARY KEY (scenario_id, kind)
         )""",
+        # Le vecteur de la question, gardé avec l'empreinte du texte plongé (audit A3-11) :
+        # chaque passage complet replongeait la question, et un vecteur à peine différent
+        # marquait tous les scores « changés » et déplaçait le corpus.
         "ALTER TABLE scenario_score_pass ADD COLUMN IF NOT EXISTS query_vector TEXT",
+        # Même borne que `embedding_attempts`, mais pour le score sémantique d'un article
+        # DANS UN SCÉNARIO : un article que l'API d'embedding refuse ou omet n'était compté
+        # nulle part, donc il était re-sélectionné à chaque passage, et la carte des scores
+        # affichait « 5 en cours… » indéfiniment. Au-delà de SCORE_MAX_ATTEMPTS essais il
+        # sort de la sélection automatique, et l'écran dit qu'il n'a PAS pu être scoré.
+        "ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS score_attempts INTEGER DEFAULT 0",
+        "ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS score_failed_reason TEXT",
     ]
     _exec_ddl_isolated(stmts, "_ensure_scoring_tables")
 
 
-try:
-    _ensure_scoring_tables()
-except Exception as _e:
-    logger.warning(f"_ensure_scoring_tables: {_e}")
+# ─────────────────────────────────────────────────────────────────────────────
+# Tables et colonnes des autres modules, créées ICI au démarrage (WP-17)
+# ─────────────────────────────────────────────────────────────────────────────
+# Elles naissaient dans leur module : à l'import pour la plupart, chacune avec son propre
+# `try`, parfois toutes ses instructions dans une seule transaction ; à la première requête
+# pour d'autres (les abonnements aux alertes, à leur premier abonnement seulement), ou à
+# CHAQUE requête (l'historique des questions faisait un CREATE TABLE et un CREATE INDEX à
+# chaque lecture). Audit A7-47, A7-31, A7-32, A1-25, A6-29, A5-32, A3-08. Elles naissent
+# désormais toutes ici, une instruction par transaction (`_exec_ddl_isolated`), un échec
+# inscrit dans `schema.ok`, et aucune route n'écrit de DDL : `log_statement = ddl` ne montre
+# rien sur un GET.
+
+def _ensure_extraction_columns() -> None:
+    """Les colonnes de l'extraction par article, lues aussi par l'assistant, le registre
+    des variables et le panneau de complétude (audit A5-32) : elles naissaient à l'import
+    d'api/extraction.py, l'un des derniers modules."""
+    _exec_ddl_isolated([
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_json JSONB",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_at TIMESTAMP",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_attempts INTEGER DEFAULT 0",
+        # Paramètres épidémiologiques extraits PAR ARTICLE. La règle de la maison : le
+        # travail par article est mis en cache sur sa ligne (comme pico_json et
+        # concepts_json), et seule la réduction est refaite. Cette extraction ne cachait
+        # rien et renvoyait au modèle les mêmes résumés à chaque régénération.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS epi_params_json JSONB",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS epi_params_at TIMESTAMP",
+        # Le lien d'accès ouvert rendu par Unpaywall. Il était écrit dans `url` en
+        # posant `has_fulltext = true`, sans stocker une ligne de texte : le panneau
+        # annonçait « texte intégral récupéré » pour une adresse.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS oa_url TEXT",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS oa_url_found_at TIMESTAMP",
+        # Tentatives d'annotation des concepts. Sans ce compteur, un article qu'aucun
+        # passage ne sait annoter restait « manquant » et relançait un passage payant à
+        # chaque affichage de la carte des concepts, jusqu'à quarante fois par page.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS concepts_attempts INTEGER DEFAULT 0",
+        # L'article est EN COURS de lecture par un passage (Cost PR C) : un seul appel payé à
+        # la fois par article, quels que soient le passage et le scénario. Pris et rendu par
+        # `_claim_article` et `_release` (api/extraction.py), ignoré passé
+        # EXTRACTION_CLAIM_STALE_S. Sans index : la prise reste une mise à jour HOT, et seul le
+        # démarrage parcourt la colonne.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_claimed_at TIMESTAMP",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_claimed_by TEXT",
+        # Les appels de cet article qui ont dépassé leur délai, d'affilée. Un délai dépassé est
+        # facturé (la réponse a été écrite, en partie au moins) sans compter de tentative, et
+        # l'article revenait à chaque passage : au bout de _MAX_TIMEOUTS, ses tentatives sont
+        # épuisées d'un coup, et seul `retry_given_up` le rend.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_timeouts INTEGER DEFAULT 0",
+    ], "_ensure_extraction_columns")
 
 
-# Après la création de `literature_document.screening_status` : la recopie des décisions
-# qui ne vivaient que sur la ligne globale (cf. sa docstring) a besoin de cette colonne.
-# UNE fois par base (audit A4-02) : elle passait à chaque démarrage.
-try:
-    run_once(ARS_SCREENING_MIGRATION, _backfill_ars_screening_from_document)
-except Exception as _e:
-    logger.warning(f"_backfill_ars_screening_from_document: {_e}")
+def _ensure_scenario_settings_table():
+    """Table pour stocker les paramètres par scénario (seuil, etc.). Elle naissait à l'import
+    d'api/relevance.py ; elle naît ici, AVANT les colonnes que d'autres modules lui ajoutent
+    (`_ensure_spec_proposal_columns`, `_ensure_codebook_column`).
+
+    `similarity_threshold` n'a PLUS de valeur par défaut : la DDL écrivait 0.45 dans toute
+    ligne créée pour une autre raison (cache de visualisation, seuil de rerank, découpage),
+    si bien que « jamais choisi » se lisait « choisi 0.45 », et qu'un changement du seuil
+    de départ n'aurait jamais atteint ces scénarios. Rien n'est stocké tant qu'une personne
+    n'a pas réglé le seuil, et `similarity_threshold_set_at` date ce réglage (cf.
+    scenario_store.threshold_chosen_sql)."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS scenario_settings (
+                scenario_id     VARCHAR(80) PRIMARY KEY,
+                similarity_threshold FLOAT,
+                rerank_threshold     FLOAT DEFAULT 0,
+                evidence_brief_json  JSONB DEFAULT NULL,
+                brief_generated_at   TIMESTAMP DEFAULT NULL,
+                variables_json       JSONB DEFAULT NULL,
+                variables_validated  BOOLEAN DEFAULT FALSE,
+                variables_generated_at TIMESTAMP DEFAULT NULL,
+                updated_at           TIMESTAMP DEFAULT NOW()
+            )
+        """,
+        # Ajoutée après coup : la table existe déjà en production, donc le CREATE ci-dessus
+        # ne la crée pas et la colonne doit être posée séparément. NULL vaut 0, soit la
+        # porte d'avant, pour tous les scénarios déjà là.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS rerank_threshold FLOAT DEFAULT 0",
+        # Idempotent : sans défaut, DROP DEFAULT ne fait rien.
+        "ALTER TABLE scenario_settings ALTER COLUMN similarity_threshold DROP DEFAULT",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS similarity_threshold_set_at TIMESTAMP",
+        # La date du dernier mouvement du sous-ensemble pertinent. Aucune autre date ne
+        # bouge quand une passe de scoring écrit un score, si bien qu'un résultat payé
+        # (clustering, carte des concepts, actions) serait servi comme neuf après un
+        # mouvement que personne n'a vu passer. Cf. `mark_corpus_moved`.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS corpus_moved_at TIMESTAMP",
+        # La date du dernier constat que le spec actif est TOUJOURS celui de ce corpus (son
+        # évidence n'a pas bougé, cf. `variables._confirm_spec_is_current`). À part de
+        # `variables_generated_at`, qui reste la date d'écriture ou de validation du spec :
+        # l'onglet Variables l'affiche comme « validé par un relecteur humain le », et la
+        # réécrire à chaque réutilisation datait une validation que personne n'avait faite.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP",
+        # La taille de l'échantillon d'audit du double aveugle, pris sous le seuil (0 = éteint).
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS double_blind_below_sample INTEGER DEFAULT 0",
+        # Le dernier passage d'extraction : son départ et sa fin. Un départ sans fin, sans
+        # job en mémoire, dit qu'un redémarrage l'a coupé (cf. api/extraction.py).
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_started_at TIMESTAMP",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_finished_at TIMESTAMP",
+        # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
+        # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
+        # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et
+        # l'extraction ne paie rien (`scenario_store.scores_stale_sql`, `mark_scoring_question`).
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_question_sha VARCHAR(40)",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_stale_since TIMESTAMP",
+    ], "_ensure_scenario_settings_table")
+    logger.info("Table scenario_settings vérifiée/créée.")
 
 
-# Le drapeau du texte intégral détenu, ses triggers, puis sa mise d'accord par lots : après
-# le registre des migrations, où son premier passage complet est inscrit
-# (`fulltext_chunk_flag_v1`), et avant que l'application serve, pour que les prédicats qui
-# le lisent (le worker, l'extraction, les panneaux) ne lisent jamais une colonne vide.
-try:
-    _ensure_fulltext_chunk_flag()
-except Exception as _e:
-    logger.warning(f"_ensure_fulltext_chunk_flag: {_e}")
+def _ensure_spec_proposal_columns():
+    """Les colonnes de `scenario_settings` que posait api/model_spec.py à son import, toutes
+    dans UNE transaction (audit A6-29) : le spec en attente de validation, les actions, les
+    caches de visualisation, le portrait et le rapport narratif."""
+    _exec_ddl_isolated([
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_proposal_json JSONB",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS proposal_generated_at TIMESTAMP",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS recommended_actions_json JSONB",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS actions_generated_at TIMESTAMP",
+        # Langue des actions en cache : on régénère quand l'UI change de langue.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS recommended_actions_lang VARCHAR(8)",
+        # Localisation NON destructive des Variables/Modèle : langue de génération +
+        # cache des traductions d'affichage par langue (le spec fonctionnel est intact).
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_lang VARCHAR(8)",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_i18n JSONB",
+        # Caches de visualisation persistés en DB (durables, contrairement à /tmp).
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS clustering_json JSONB",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS clustering_generated_at TIMESTAMP",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS knowledge_graph_json JSONB",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS kg_generated_at TIMESTAMP",
+        # Carte des concepts (knowledge_graph.py) et projection SEIR par défaut (seir.py) :
+        # calculées par le pipeline, servies telles quelles à l'ouverture de l'onglet.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_graph_json JSONB",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_graph_generated_at TIMESTAMP",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_projection_json JSONB",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_projection_generated_at TIMESTAMP",
+        # Série OBSERVÉE (réelle) attachée au modèle SEIR pour superposition + calibration.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS seir_observed_json JSONB",
+        # Le portrait du corpus de l'onglet Preuves : six agrégats sur tout le corpus, dix
+        # secondes sur 52 765 articles et quatorze sur 86 716. Il ne change qu'avec le
+        # corpus, donc il se calcule une fois (le pipeline le fait) et se sert tel quel.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_json JSONB",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_at TIMESTAMP",
+        # Le brief NARRATIF (écrit par un modèle) a sa propre colonne, parce qu'il n'est
+        # pas le portrait ci-dessus. Les deux partageaient `evidence_brief_json`, chacun
+        # avec son propre cachet de fraîcheur (`_stamp` pour le portrait,
+        # `_corpus_fingerprint` pour le récit), et chaque lecteur jugeait la charge de
+        # l'autre invalide : ouvrir l'onglet Preuves recalculait le portrait et ÉCRASAIT
+        # le rapport narratif, dont la lecture refuse ensuite de dépenser. Le rapport
+        # disparaissait donc à l'ouverture de l'onglet qui devait le montrer.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_llm_json JSONB",
+    ], "_ensure_spec_proposal_columns")
+    # Les rapports déjà écrits sont déménagés une fois, AVANT que le premier portrait ne
+    # vienne écraser l'ancienne colonne. On les reconnaît à leur cachet
+    # (`_corpus_fingerprint`) : un portrait n'en a pas et ne bouge donc pas. Une donnée, pas
+    # un objet du schéma : son échec est journalisé sans compter dans `schema.ok`.
+    _exec_ddl_isolated(["""
+        UPDATE scenario_settings
+        SET evidence_brief_llm_json = evidence_brief_json
+        WHERE evidence_brief_llm_json IS NULL
+          AND jsonb_typeof(evidence_brief_json) = 'object'
+          AND evidence_brief_json ? '_corpus_fingerprint'
+    """], "_ensure_spec_proposal_columns", record=False)
+    logger.info("Colonnes de proposition de spec vérifiées/créées.")
+
+
+def _ensure_codebook_column() -> None:
+    """Le codebook d'un scénario (api/codebook.py)."""
+    _exec_ddl_isolated(
+        ["ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS codebook_json JSONB"],
+        "_ensure_codebook_column")
+
+
+# ── Cache des réponses des sources (par fetcher et par requête), api/pipeline.py ──────
+# Une recherche relancée quelques heures après la première redemandait à chaque source
+# tout son résultat, jusqu'au plafond par source, pour ne rien insérer (les documents
+# étaient déjà en base) : trois minutes de fédération pour rien. On mémorise, par fetcher
+# et par requête (requête, filtres, plafond), les documents qu'il a renvoyés quand sa
+# pagination est allée au bout sans erreur (cf. pipeline.SOURCE_CACHE_TTL_S). Les deux
+# tables naissaient à l'import d'api/pipeline.py, chacune enveloppée deux fois d'un `try`
+# (audit A1-25).
+def _ensure_source_query_cache() -> None:
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS source_query_cache (
+                fetcher     VARCHAR(40) NOT NULL,
+                query_hash  VARCHAR(40) NOT NULL,
+                query       TEXT,
+                links       JSONB NOT NULL,
+                n_records   INTEGER NOT NULL DEFAULT 0,
+                fetched_at  TIMESTAMP NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (fetcher, query_hash)
+            )
+        """,
+        # Le total que la source avait annoncé, rejoué avec ses liens : sans lui, une
+        # recherche servie depuis le cache ne savait plus qu'une source avait été
+        # plafonnée, et la carte PRISMA de HPAI_last n'en nommait aucune alors que
+        # quatre l'étaient (Europe PMC 1 996 sur 13 810).
+        "ALTER TABLE source_query_cache ADD COLUMN IF NOT EXISTS totals JSONB",
+        # Ce que la carte doit encore dire d'une réponse rejouée : les tranches d'années
+        # de PubMed au-delà de 10 000 notices. Sans elles, la même recherche relancée
+        # depuis le cache affichait plus de 10 000 notices PubMed sans dire comment.
+        "ALTER TABLE source_query_cache ADD COLUMN IF NOT EXISTS meta JSONB",
+    ], "_ensure_source_query_cache")
+
+
+# ── Où une source COUPÉE par le budget s'était arrêtée de lire ───────────────────────
+# Une recherche exhaustive demande à chaque base TOUT ce qu'elle apparie, ce qui ne tient
+# pas toujours dans le budget d'une fédération : la source est coupée en route. La position
+# de lecture est gardée, par scénario, par source et par requête, et la reprise continue là
+# où la précédente s'est arrêtée (cf. pipeline.cursor_action).
+def _ensure_source_fetch_cursor() -> None:
+    _exec_ddl_isolated(["""
+        CREATE TABLE IF NOT EXISTS source_fetch_cursor (
+            scenario_id VARCHAR(64) NOT NULL,
+            fetcher     VARCHAR(40) NOT NULL,
+            query_hash  VARCHAR(40) NOT NULL,
+            position    TEXT,
+            fetched     BIGINT NOT NULL DEFAULT 0,
+            rounds      INTEGER NOT NULL DEFAULT 0,
+            updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (scenario_id, fetcher, query_hash)
+        )
+    """], "_ensure_source_fetch_cursor")
+
+
+def _ensure_alert_subscriptions_table() -> None:
+    """Les abonnements aux alertes email (api/alerts.py). La table n'était créée que par la
+    route d'abonnement, à son premier appel : jusque-là la liste des abonnements répondait
+    une liste vide en avalant l'erreur, et l'envoi des digests échouait (audit A7-31)."""
+    _exec_ddl_isolated(["""
+        CREATE TABLE IF NOT EXISTS alert_subscriptions (
+            id SERIAL PRIMARY KEY,
+            email VARCHAR(255) NOT NULL,
+            scenario_id VARCHAR(100) NOT NULL,
+            frequency VARCHAR(20) DEFAULT 'weekly',
+            created_at TIMESTAMP DEFAULT NOW(),
+            last_notified_at TIMESTAMP DEFAULT NULL,
+            is_active BOOLEAN DEFAULT TRUE,
+            UNIQUE(email, scenario_id)
+        )
+    """], "_ensure_alert_subscriptions_table")
+
+
+#: L'historique des questions posées à l'assistant d'un scénario (api/questions.py). Ses
+#: quatre routes rejouaient ce CREATE TABLE et ce CREATE INDEX à CHAQUE requête, lecture
+#: comprise (audit A7-32).
+QUESTION_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS scenario_question (
+        id            BIGSERIAL PRIMARY KEY,
+        scenario_id   VARCHAR(100) NOT NULL,
+        question      TEXT NOT NULL,
+        answer        TEXT NOT NULL DEFAULT '',
+        lang          VARCHAR(8),
+        -- La PORTÉE : de quoi la réponse parle. Sans elle, deux réponses au même
+        -- libellé ne sont pas comparables, parce qu'elles peuvent porter sur deux
+        -- sous-ensembles différents du même scénario.
+        threshold     DOUBLE PRECISION,
+        scope_json    JSONB,
+        -- Les SOURCES réellement citées, et les compteurs affichés sous la réponse.
+        sources_json  JSONB,
+        papers_used   INTEGER,
+        papers_quoted INTEGER,
+        digest_complete BOOLEAN DEFAULT FALSE,
+        -- Les propositions tirées de la réponse, et leur sort.
+        proposals_json JSONB,
+        owner_email   VARCHAR(255),
+        created_at    TIMESTAMP DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS scenario_question_scenario_idx "
+    "ON scenario_question (scenario_id, created_at DESC)",
+)
+
+
+def _ensure_question_table() -> None:
+    _exec_ddl_isolated(QUESTION_DDL, "_ensure_question_table")
+
+
+#: Les régions NUTS d'Eurostat, que la géographie de l'extraction résout (api/geography.py).
+GEO_NUTS_DDL = ["""CREATE TABLE IF NOT EXISTS geo_nuts (
+            code TEXT PRIMARY KEY, level INTEGER NOT NULL, country TEXT NOT NULL, name TEXT NOT NULL,
+            alt_name TEXT, source TEXT NOT NULL DEFAULT 'eurostat'
+        )"""]
+
+
+def _ensure_geo_nuts() -> None:
+    _exec_ddl_isolated(GEO_NUTS_DDL, "_ensure_geo_nuts")
+
+
+# ReliefWeb - rapports de situation humanitaires, EN PARALLÈLE des articles
+# (api/situation_reports.py). Flux SÉPARÉ, volontairement : table `situation_report`
+# distincte, ingestion distincte, budget d'appels distinct. Voir reliefweb_source.py pour le
+# pourquoi détaillé.
+def _ensure_reliefweb_tables():
+    """DDL de démarrage, en doublure de la migration f3a9c1d4e8b2 (convention maison :
+    cf. _ensure_dedup_columns). Idempotent. Une instruction par transaction : elles
+    partageaient un `engine.begin()`."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS situation_report (
+                id SERIAL PRIMARY KEY, rw_id TEXT NOT NULL,
+                rw_kind TEXT NOT NULL DEFAULT 'report',
+                title TEXT NOT NULL, body TEXT, url TEXT,
+                published_at TIMESTAMPTZ, changed_at TIMESTAMPTZ,
+                fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                sources JSONB NOT NULL DEFAULT '[]'::jsonb, format TEXT,
+                primary_country TEXT, primary_iso3 TEXT,
+                countries JSONB NOT NULL DEFAULT '[]'::jsonb, glide TEXT,
+                disaster_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+                disaster_types JSONB NOT NULL DEFAULT '[]'::jsonb,
+                themes JSONB NOT NULL DEFAULT '[]'::jsonb,
+                language TEXT, status TEXT,
+                credibility DOUBLE PRECISION NOT NULL DEFAULT 0.2,
+                title_norm TEXT, series_key TEXT
+            )""",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_sitrep_rw ON situation_report (rw_kind, rw_id)",
+        "CREATE INDEX IF NOT EXISTS ix_sitrep_published ON situation_report (published_at DESC)",
+        "CREATE INDEX IF NOT EXISTS ix_sitrep_iso3 ON situation_report (primary_iso3)",
+        "CREATE INDEX IF NOT EXISTS ix_sitrep_glide ON situation_report (glide)",
+        "CREATE INDEX IF NOT EXISTS ix_sitrep_series ON situation_report (series_key)",
+        """
+            CREATE TABLE IF NOT EXISTS situation_report_scenarios (
+                id SERIAL PRIMARY KEY,
+                report_id INTEGER NOT NULL REFERENCES situation_report(id) ON DELETE CASCADE,
+                scenario_id TEXT NOT NULL, relevance DOUBLE PRECISION,
+                linked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_sitrep_scenario "
+        "ON situation_report_scenarios (report_id, scenario_id)",
+        "CREATE INDEX IF NOT EXISTS ix_sitrep_scenario_sid ON situation_report_scenarios (scenario_id)",
+        """
+            CREATE TABLE IF NOT EXISTS reliefweb_quota (
+                day DATE PRIMARY KEY, calls_used INTEGER NOT NULL DEFAULT 0
+            )""",
+    ], "_ensure_reliefweb_tables")
+    logger.info("Tables ReliefWeb (situation_report) vérifiées/créées.")
+
+
+def _ensure_model_dataset_table():
+    """Suivi des datasets uploadés par scénario pour l'entraînement du modèle
+    (api/model_data.py)."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS scenario_model_dataset (
+                id              BIGSERIAL PRIMARY KEY,
+                scenario_id     VARCHAR(80) NOT NULL,
+                filename        TEXT,
+                stored_path     TEXT,
+                n_rows          INTEGER,
+                n_cols          INTEGER,
+                columns_json    JSONB,
+                validation_json JSONB,
+                is_active       BOOLEAN DEFAULT TRUE,
+                created_at      TIMESTAMP DEFAULT NOW()
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_model_dataset_scenario_active "
+        "ON scenario_model_dataset (scenario_id, is_active)",
+        # Données SYNTHÉTIQUES de démo (badge « non réel » dans l'UI) vs données réelles.
+        "ALTER TABLE scenario_model_dataset ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN DEFAULT FALSE",
+    ], "_ensure_model_dataset_table")
+    logger.info("Table scenario_model_dataset vérifiée/créée.")
+
+
+def _ensure_model_run_table():
+    """Les entraînements de modèle d'un scénario (api/model_training.py)."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS scenario_model_run (
+                id               BIGSERIAL PRIMARY KEY,
+                scenario_id      VARCHAR(80) NOT NULL,
+                dataset_id       BIGINT,
+                status           VARCHAR(20) DEFAULT 'running',
+                family           TEXT,
+                task_type        TEXT,
+                metric           TEXT,
+                metrics_json     JSONB,
+                best_params_json JSONB,
+                feature_importance_json JSONB,
+                summary_json     JSONB,
+                artifact_path    TEXT,
+                error            TEXT,
+                is_active        BOOLEAN DEFAULT FALSE,
+                created_at       TIMESTAMP DEFAULT NOW()
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_model_run_scenario_active "
+        "ON scenario_model_run (scenario_id, is_active)",
+    ], "_ensure_model_run_table")
+    logger.info("Table scenario_model_run vérifiée/créée.")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Le DDL de démarrage, dans l'ordre
+# ─────────────────────────────────────────────────────────────────────────────
+#: Ce que le démarrage crée, dans l'ordre où il le crée : chaque table avant les colonnes
+#: qu'on lui ajoute (article_scenarios avant les blocs qui l'altèrent, scenario_settings
+#: avant les colonnes du spec et du codebook). Joué à l'import de ce module, donc avant que
+#: `main` ait fini de charger l'application et bien avant la première requête. Les autres
+#: modules qui créent encore leurs tables à leur import (api/scenarios.py, learning,
+#: additions, review_import, extraction_review, le registre du double aveugle) le font aussi
+#: avant toute requête. Le registre des migrations et la recopie unique des décisions
+#: globales viennent après, dans `ensure_startup_schema`.
+STARTUP_SCHEMA = (
+    _ensure_article_scenarios_table,
+    _ensure_double_blind_columns,
+    _ensure_prior_screening_columns,
+    _ensure_dedup_columns,
+    _ensure_bibliographic_columns,
+    _ensure_scoring_tables,
+    _ensure_extraction_columns,
+    _ensure_scenario_settings_table,
+    _ensure_spec_proposal_columns,
+    _ensure_codebook_column,
+    _ensure_source_query_cache,
+    _ensure_source_fetch_cursor,
+    _ensure_alert_subscriptions_table,
+    _ensure_question_table,
+    _ensure_geo_nuts,
+    _ensure_reliefweb_tables,
+    _ensure_model_dataset_table,
+    _ensure_model_run_table,
+)
+
+
+def ensure_startup_schema() -> None:
+    """Joue STARTUP_SCHEMA, puis la recopie unique des décisions globales. Chaque étape
+    isole ses instructions (`_exec_ddl_isolated`) ; une étape qui lève quand même (l'engine
+    injoignable) n'empêche pas les suivantes. Jamais bloquant : un serveur qui refuse de
+    démarrer est pire qu'un schéma dégradé, que `schema.ok` dit au déploiement."""
+    for step in STARTUP_SCHEMA:
+        try:
+            step()
+        except Exception as e:                               # noqa: BLE001 - jamais bloquant
+            logger.warning(f"{step.__name__}: {e}")
+    # Après la création de `literature_document.screening_status` : la recopie des décisions
+    # qui ne vivaient que sur la ligne globale (cf. sa docstring) a besoin de cette colonne.
+    # UNE fois par base (audit A4-02) : elle passait à chaque démarrage.
+    try:
+        run_once(ARS_SCREENING_MIGRATION, _backfill_ars_screening_from_document)
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"_backfill_ars_screening_from_document: {e}")
+    # Le drapeau du texte intégral détenu, ses triggers, puis sa mise d'accord par lots : après
+    # le registre des migrations, où son premier passage complet est inscrit
+    # (`fulltext_chunk_flag_v1`), et avant que l'application serve, pour que les prédicats qui
+    # le lisent (le worker, l'extraction, les panneaux) ne lisent jamais une colonne vide.
+    try:
+        _ensure_fulltext_chunk_flag()
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"_ensure_fulltext_chunk_flag: {e}")
+
+
+ensure_startup_schema()

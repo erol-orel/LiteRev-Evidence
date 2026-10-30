@@ -55,7 +55,7 @@ def test_the_worker_runs_this_statement_and_no_other():
     old spend running under the new name."""
     import inspect
     import api.schema_boot as sb
-    src = inspect.getsource(sb.startup_event)
+    src = inspect.getsource(sb._enrichment_cycle)
     assert "background_pico_sql()" in src
     assert "FROM literature_document\n                        WHERE project_context" not in src
 

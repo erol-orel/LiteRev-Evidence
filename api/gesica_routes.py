@@ -6,12 +6,14 @@ tools and tests.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import parse_qsl, urlencode
 
-from fastapi import Depends, Query
+from fastapi import Depends, Query, Request
 from fastapi import UploadFile, File
+from fastapi.responses import RedirectResponse
 
 from .core import app, require_api_key, require_api_key_if_forced, require_api_key_if_refresh
-from .gesica import _get_db_gesica_scenario_or_404, get_scenario_detail
+from .gesica import _get_db_gesica_scenario_or_404
 from .clustering import get_user_scenario_clustering, get_user_scenario_clustering_status
 from .knowledge_graph import (_KG_MAX_NODES, get_user_scenario_concept_graph_payload,
                               get_user_scenario_knowledge_graph)
@@ -35,19 +37,18 @@ from .model_data import upload_model_dataset
 # tests/test_an_alias_carries_the_guards_of_its_twin.py parcourt la table des routes pour
 # que le prochain alias ne dérive pas.
 
+
 @app.get("/gesica/scenarios/{scenario_id}/clustering")
 def get_scenario_clustering(scenario_id: str, force_refresh: bool = False, lang: str | None = Query(None),
+                            poll: bool = False,
                             # Le recalcul forcé recalcule UMAP/HDBSCAN et paie les résumés :
                             # la jumelle demande la clé, l'alias la demandait à personne.
                             _: None = Depends(require_api_key_if_forced)) -> dict[str, Any]:
-    """Delegue a l'implementation user-scenario unifiee (pipeline unique)."""
+    """Delegue a l'implementation user-scenario unifiee (pipeline unique). `poll=true` lit
+    l'etat d'un calcul sans jamais en lancer un, comme la jumelle."""
+    if poll:
+        return get_user_scenario_clustering_status(scenario_id, lang)
     return get_user_scenario_clustering(scenario_id, force_refresh, lang)
-
-
-@app.get("/gesica/scenarios/{scenario_id}/clustering/status")
-def get_clustering_status(scenario_id: str, lang: str | None = Query(None)) -> dict:
-    """Delegue a l'implementation user-scenario unifiee (pipeline unique)."""
-    return get_user_scenario_clustering_status(scenario_id, lang)
 
 
 @app.post("/gesica/scenarios/{scenario_id}/rag")
@@ -174,41 +175,45 @@ def get_evidence_brief_pdf(scenario_id: str):
     """Delegue a l'implementation user-scenario unifiee (pipeline unique)."""
     return get_user_scenario_evidence_brief_pdf(scenario_id)
 
-# ─── Alias GESICA : /gesica/scenarios/{id}/pico -> pico-bulk ─────────────────
-@app.get("/gesica/scenarios/{scenario_id}/pico")
-def get_gesica_scenario_pico_alias(
-    scenario_id: str,
-    limit: int = 100000,
-) -> dict[str, Any]:
-    """Alias vers pico-bulk pour compatibilité frontend."""
-    return get_scenario_pico_bulk(scenario_id, limit=limit)
+# ─── Les doublons d'une même réponse : 307 vers la route qui reste ───────────
+# `/pico` servait `/pico-bulk` à l'octet près, `/screening` `/screening-progress`, et
+# `/clustering/status` le résultat de `/clustering` une fois le calcul fini (audit A0-13).
+# Aucun écran ni script du dépôt ne les appelle plus. Pendant UNE version, chacune répond
+# 307 vers la route qui reste, avec la même requête, le temps qu'un onglet ouvert sur
+# l'ancienne interface se recharge ; la version suivante les supprime.
+#: Each path that answers 307: the reference it sends the client to, and the parameters it
+#: adds. RELATIVE to the request's own path, never absolute: nginx serves the API under
+#: `/api/`, which uvicorn never sees, so `Location: /user-scenarios/...` would land on the
+#: single-page app instead of the API.
+REDIRECTED_ALIASES: dict[str, tuple[str, dict[str, str]]] = {
+    "/gesica/scenarios/{scenario_id}/pico": ("pico-bulk", {}),
+    "/user-scenarios/{scenario_id}/pico": ("pico-bulk", {}),
+    "/gesica/scenarios/{scenario_id}/screening": ("screening-progress", {}),
+    "/user-scenarios/{scenario_id}/screening": ("screening-progress", {}),
+    "/gesica/scenarios/{scenario_id}/clustering/status": ("../clustering", {"poll": "true"}),
+    "/user-scenarios/{scenario_id}/clustering/status": ("../clustering", {"poll": "true"}),
+}
 
-# ─── Alias GESICA : /gesica/scenarios/{id}/screening -> screening-progress ───
-@app.get("/gesica/scenarios/{scenario_id}/screening")
-def get_gesica_scenario_screening_alias(scenario_id: str) -> dict[str, Any]:
-    """Alias vers screening-progress pour compatibilité frontend."""
-    return get_scenario_screening_progress(scenario_id)
 
-# ─── Alias user-scenarios : /user-scenarios/{id}/pico -> pico-bulk ───────────
-@app.get("/user-scenarios/{scenario_id}/pico")
-def get_user_scenario_pico_alias(
-    scenario_id: str,
-    limit: int = 100000,
-) -> dict[str, Any]:
-    """Alias vers pico-bulk pour compatibilité frontend."""
-    return get_user_scenario_pico_bulk(scenario_id, limit=limit)
+def _redirect_307(request: Request, target: str, extra: dict[str, str]) -> RedirectResponse:
+    """307 to `target`, relative to the request's own path, with the request's query
+    string (and `extra`, which replaces a parameter of the same name)."""
+    params = [(k, v) for k, v in parse_qsl(request.url.query, keep_blank_values=True) if k not in extra]
+    params += list(extra.items())
+    return RedirectResponse(f"{target}?{urlencode(params)}" if params else target, status_code=307)
 
-# ─── Alias user-scenarios : /user-scenarios/{id}/screening -> screening-progress
-@app.get("/user-scenarios/{scenario_id}/screening")
-def get_user_scenario_screening_alias(scenario_id: str) -> dict[str, Any]:
-    """Alias vers screening-progress pour compatibilité frontend."""
-    return get_user_scenario_screening_progress(scenario_id)
 
-# ─── Alias GESICA : /gesica/scenarios/{id} → /gesica/scenarios/{id}/detail ───
-@app.get("/gesica/scenarios/{scenario_id}")
-def get_gesica_scenario_root_alias(scenario_id: str, lang: str | None = Query(None)) -> dict[str, Any]:
-    """Alias vers /detail pour compatibilité frontend (évite les 404 sur la route racine).
+def _alias_redirect(target: str, extra: dict[str, str]):
+    def redirect_alias(scenario_id: str, request: Request) -> RedirectResponse:
+        """307 vers la route qui reste (une version, puis supprimée)."""
+        return _redirect_307(request, target, extra)
+    return redirect_alias
 
-    `lang` est passé explicitement : appelé sans lui, le handler recevait l'objet
-    `Query(None)` par défaut à la place de None."""
-    return get_scenario_detail(scenario_id, lang)
+
+for _alias_path, (_alias_target, _alias_extra) in REDIRECTED_ALIASES.items():
+    app.add_api_route(_alias_path, _alias_redirect(_alias_target, _alias_extra), methods=["GET"],
+                      response_class=RedirectResponse, include_in_schema=False)
+del _alias_path, _alias_target, _alias_extra
+
+# The root alias `GET /gesica/scenarios/{id}` (the detail under a second name) is gone:
+# no caller, the screen reads `/detail` (audit A7-24, WP-16).

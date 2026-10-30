@@ -60,15 +60,8 @@ from sqlalchemy import text
 from .core import app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
-from .schema_boot import _exec_ddl_isolated
 
-_GEO_DDL = ["""CREATE TABLE IF NOT EXISTS geo_nuts (
-            code TEXT PRIMARY KEY, level INTEGER NOT NULL, country TEXT NOT NULL, name TEXT NOT NULL,
-            alt_name TEXT, source TEXT NOT NULL DEFAULT 'eurostat')"""]
-try:
-    _exec_ddl_isolated(_GEO_DDL, "_ensure_geo_nuts")
-except Exception as _e:                                       # noqa: BLE001 - never blocks startup
-    logger.warning(f"_ensure_geo_nuts: {_e}")
+# `geo_nuts` is created at startup (schema_boot._ensure_geo_nuts).
 
 
 def fold(s: Any) -> str:

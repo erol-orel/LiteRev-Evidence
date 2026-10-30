@@ -129,6 +129,10 @@ def seeded(db_conn, monkeypatch):
             "screened_at timestamp, reviewer_1_status varchar(20), reviewer_1_reason text,"
             "reviewer_2_status varchar(20), reviewer_2_reason text,"
             "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
+            # When each reviewer voted and how often they changed it: created at startup
+            # (schema_boot._ensure_double_blind_columns), no longer added by the vote (WP-17).
+            "reviewer_1_decided_at timestamp, reviewer_2_decided_at timestamp,"
+            "reviewer_1_changes integer DEFAULT 0, reviewer_2_changes integer DEFAULT 0,"
             "cluster_id integer, cluster_label text,"
             "PRIMARY KEY (scenario_id, document_id))")
         # The embedding column is text here: CI's Postgres has no pgvector, and the
@@ -373,18 +377,20 @@ def test_the_retrain_endpoint_needs_the_key_and_returns_the_state(seeded):
 
 def test_one_training_runs_at_a_time_and_a_decision_during_it_runs_it_again(monkeypatch):
     """The scheduler, without a database: a second call while one runs makes the worker
-    loop once more at the end, never start a second thread."""
+    loop once more at the end, never start a second thread. (No interval between two
+    starts here: that one has its own test, in test_the_learned_ranking_retrains_fast.py.)"""
     import threading
     runs: list[str] = []
     gate = threading.Event()
 
-    def fake_retrain(sid):
+    def fake_retrain(sid, **_kw):
         runs.append(sid)
         if len(runs) == 1:
             gate.wait(5)
         return {}
 
     monkeypatch.setattr(learning, "retrain", fake_retrain)
+    monkeypatch.setattr(learning, "RETRAIN_MIN_INTERVAL_S", 0.0)
     assert learning.schedule_retrain("s") is True
     import time
     for _ in range(50):                               # until the first run is inside retrain

@@ -1356,7 +1356,13 @@ def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
     sont redemandés (réseau seulement) : un texte rangé, aucun, une page refusée ou une
     seconde erreur espacée les tranchent tous. Puis, quand l'extraction a de quoi lire, elle
     est lancée (ou mise à la suite de celle qui tourne) : chacun est lu UNE fois, depuis son
-    texte ou depuis son résumé. Jamais bloquant ; rend les comptes."""
+    texte ou depuis son résumé. Jamais bloquant ; rend les comptes.
+
+    Cette extraction ne lit QUE les articles que la relance vient de trancher (`only_ids`) :
+    personne ne l'a demandée, elle ne paie donc rien d'autre. Lancée sans restriction, elle
+    lisait tout ce que le scénario avait en attente (une nouvelle version de l'extraction,
+    une limite de texte relevée : tout le corpus relu), toutes les quinze minutes, dans chaque
+    scénario dont un article avait une erreur échue, sans un clic."""
     import time as _t
     out = {"scenarios": 0, "fetched": 0, "settled": 0, "extractions": 0}
     if not force and _t.time() - _follow_up_last[0] < FULLTEXT_FOLLOW_UP_EVERY_S:
@@ -1396,7 +1402,7 @@ def follow_up_fulltext_errors(force: bool = False) -> dict[str, int]:
                     name = (_get_user_scenario_or_404(sid) or {}).get("name")
                 except Exception:                            # noqa: BLE001
                     name = None
-                got = start_extraction(sid, name, 0)
+                got = start_extraction(sid, name, 0, only_ids=[int(r["id"]) for r in readable])
                 out["extractions"] += int(got.get("status") in ("started", "running"))
                 logger.info(f"follow_up_fulltext_errors {sid}: {len(rows)} redemandés, {len(readable)} à lire, "
                             f"extraction {got.get('status')}")
@@ -1427,8 +1433,11 @@ def classify_legacy_fulltext_outcomes(conn) -> str:
     has_table = conn.execute(text("SELECT to_regclass('literature_document') IS NOT NULL")).scalar()
     if not has_table or back <= 0:
         return "nothing to classify" if has_table else "no table"
-    cols = {r[0] for r in conn.execute(text(
-        "SELECT column_name FROM information_schema.columns WHERE table_name = 'literature_document'"))}
+    # The catalogue read of this one-off migration lives with the cleanup of the stored texts
+    # (api/fulltext_check.py): no module whose DDL moved to schema_boot probes the catalogue
+    # (WP-17).
+    from .fulltext_check import _columns  # lazy: keeps the import list short
+    cols = _columns(conn, "literature_document")
     if not {"fulltext_checked_at", "fulltext_outcome", "fulltext_errors", "has_fulltext_chunk"} <= cols:
         return "columns missing"
     got = conn.execute(text("""
@@ -1520,37 +1529,10 @@ def download_fulltext(rows: list[dict], progress=None, retry_recent: bool = Fals
 SOURCE_CACHE_TTL_S = int(os.getenv("SOURCE_CACHE_TTL_S", str(12 * 3600)) or 0)
 
 
-def _ensure_source_query_cache() -> None:
-    try:
-        with engine.begin() as _c:
-            _c.execute(text("""
-                CREATE TABLE IF NOT EXISTS source_query_cache (
-                    fetcher     VARCHAR(40) NOT NULL,
-                    query_hash  VARCHAR(40) NOT NULL,
-                    query       TEXT,
-                    links       JSONB NOT NULL,
-                    n_records   INTEGER NOT NULL DEFAULT 0,
-                    fetched_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (fetcher, query_hash)
-                )
-            """))
-            # Le total que la source avait annoncé, rejoué avec ses liens : sans lui, une
-            # recherche servie depuis le cache ne savait plus qu'une source avait été
-            # plafonnée, et la carte PRISMA de HPAI_last n'en nommait aucune alors que
-            # quatre l'étaient (Europe PMC 1 996 sur 13 810).
-            _c.execute(text("ALTER TABLE source_query_cache ADD COLUMN IF NOT EXISTS totals JSONB"))
-            # Ce que la carte doit encore dire d'une réponse rejouée : les tranches d'années
-            # de PubMed au-delà de 10 000 notices. Sans elles, la même recherche relancée
-            # depuis le cache affichait plus de 10 000 notices PubMed sans dire comment.
-            _c.execute(text("ALTER TABLE source_query_cache ADD COLUMN IF NOT EXISTS meta JSONB"))
-    except Exception as _e:                                  # noqa: BLE001 - never blocks boot
-        logger.warning(f"_ensure_source_query_cache: {_e}")
-
-
-try:
-    _ensure_source_query_cache()
-except Exception as _e:                                      # noqa: BLE001
-    logger.warning(f"_ensure_source_query_cache: {_e}")
+# Les deux tables de ce cache et de la reprise (`source_query_cache`,
+# `source_fetch_cursor`) naissent au démarrage, dans api/schema_boot.py
+# (`_ensure_source_query_cache`, `_ensure_source_fetch_cursor`), comme toute table
+# qu'une requête lit (WP-17, audit A1-25).
 
 
 # ── Où une source COUPÉE par le budget s'était arrêtée de lire ───────────────────────
@@ -1563,31 +1545,6 @@ except Exception as _e:                                      # noqa: BLE001
 # convergeait pas, et « exhaustif » ne pouvait pas se terminer au-delà d'une certaine
 # taille. La position de lecture est donc gardée, par scénario, par source et par requête,
 # et la reprise continue là où la précédente s'est arrêtée.
-def _ensure_source_fetch_cursor() -> None:
-    try:
-        with engine.begin() as _c:
-            _c.execute(text("""
-                CREATE TABLE IF NOT EXISTS source_fetch_cursor (
-                    scenario_id VARCHAR(64) NOT NULL,
-                    fetcher     VARCHAR(40) NOT NULL,
-                    query_hash  VARCHAR(40) NOT NULL,
-                    position    TEXT,
-                    fetched     BIGINT NOT NULL DEFAULT 0,
-                    rounds      INTEGER NOT NULL DEFAULT 0,
-                    updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-                    PRIMARY KEY (scenario_id, fetcher, query_hash)
-                )
-            """))
-    except Exception as _e:                                  # noqa: BLE001 - never blocks boot
-        logger.warning(f"_ensure_source_fetch_cursor: {_e}")
-
-
-try:
-    _ensure_source_fetch_cursor()
-except Exception as _e:                                      # noqa: BLE001
-    logger.warning(f"_ensure_source_fetch_cursor: {_e}")
-
-
 def cursor_action(outcome: str, has_position: bool, resumed: bool) -> str | None:
     """Que faire de la position de lecture d'une source, selon son issue.
 

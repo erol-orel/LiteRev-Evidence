@@ -223,11 +223,14 @@ def test_every_writer_goes_through_the_shared_map():
     # function, `pico_one`, which is the only one of them to call the map.
     for name, fn in (("batch", enrichment.extract_pico_batch),
                      ("pipeline", pipeline._run_user_scenario_full_pipeline),
-                     ("worker", schema_boot.startup_event)):
+                     ("worker", schema_boot._extract_pico_one)):
         src = inspect.getsource(fn)
         assert "run_pico_rows(" in src or "pico_one(" in src, f"the {name} writer has its own PICO call again"
         assert "extract_pico(" not in src, f"the {name} writer calls the map on its own again"
         assert "[:14000]" not in src, f"the {name} writer reads the head of the full text again"
+    # The worker's cycle hands each article to that writer and calls the map nowhere else.
+    cycle = inspect.getsource(schema_boot._enrichment_cycle)
+    assert "_extract_pico_one" in cycle and "extract_pico(" not in cycle and "[:14000]" not in cycle
     for name, fn in (("shared", enrichment.pico_one),
                      ("per-article", review.extract_user_scenario_article_pico)):
         src = inspect.getsource(fn)

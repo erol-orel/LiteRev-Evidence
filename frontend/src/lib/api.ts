@@ -381,13 +381,6 @@ export interface CorpusStats {
   byYear: Record<string, number>;
 }
 
-export interface GesicaStats {
-  totalDocuments: number;
-  evidenceStrengthDistribution: Record<string, number>;
-  uncertaintyMethods: Record<string, number>;
-  forecastHorizons: Record<string, number>;
-}
-
 export interface GesicaScenario {
   id: string;
   title: string;
@@ -460,15 +453,10 @@ export interface FulltextStats {
     abstract_only: number;
     fulltext_pct: number;
   }>;
-  sample_fulltext_docs: Array<{
-    id: number;
-    title: string;
-    source: string;
-    year: number | null;
-    url: string | null;
-    authors: string | null;
-    doi: string | null;
-  }>;
+  // No per-document list any more: the sample of up to 100,000 documents (29 MB, read by
+  // no screen) left the payload (WP-16). When the server computed it: it keeps it ten
+  // minutes.
+  computed_at?: string;
 }
 export async function fetchFulltextStats(): Promise<FulltextStats> {
   const response = await safeFetch(`${API_BASE_URL}/corpus/fulltext-stats`);
@@ -604,29 +592,6 @@ export interface CorpusStatsByYear {
   scenarioByYear: Record<string, Record<string, number>>;
   // Clé = scenario_id ; valeur = nom + par source {total, texte intégral}.
   heatmapScenarioSource: Record<string, HeatmapScenarioEntry>;
-}
-
-export async function fetchCorpusStatsByYear(): Promise<CorpusStatsByYear> {
-  const response = await safeFetch(`${API_BASE_URL}/corpus/stats/by-year`);
-  if (!response.ok) throw new Error(`Corpus stats by-year failed with status ${response.status}`);
-  const data = await response.json();
-  return {
-    byYear: data.by_year,
-    scenarioByYear: data.scenario_by_year,
-    heatmapScenarioSource: data.heatmap_scenario_source,
-  };
-}
-
-export async function fetchGesicaStats(): Promise<GesicaStats> {
-  const response = await safeFetch(`${API_BASE_URL}/gesica/stats`);
-  if (!response.ok) throw new Error(`LiteRev stats failed with status ${response.status}`);
-  const data = await response.json();
-  return {
-    totalDocuments: data.total_documents,
-    evidenceStrengthDistribution: data.evidence_strength_distribution,
-    uncertaintyMethods: data.uncertainty_methods,
-    forecastHorizons: data.forecast_horizons,
-  };
 }
 
 export async function fetchGesicaScenarios(): Promise<GesicaScenario[]> {
@@ -1487,10 +1452,12 @@ export async function fetchScenarioClustering(
   return response.json();
 }
 
-/** Poll a background clustering job; the result comes back in the current UI language. */
+/** Poll a background clustering job; the result comes back in the current UI language.
+ *  `poll=true` only reads: it never starts or restarts a computation. It was a second
+ *  route, the status one, which served the same bytes once done (audit A0-13). */
 export async function fetchScenarioClusteringStatus(scenarioId: string): Promise<ScenarioClustering & { error?: string }> {
   const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/clustering/status?lang=${currentLang()}`);
+  const response = await safeFetch(`${base}/${scenarioId}/clustering?poll=true&lang=${currentLang()}`);
   if (!response.ok) throw new Error(httpMessage(response.status));
   return response.json();
 }
@@ -5097,6 +5064,8 @@ export async function validateSpecProposal(
 }
 
 // ─── Heatmap avec vrais noms ──────────────────────────────────────────────────
+// The one route of the Stats tab's year series and matrices: the plain by-year route,
+// which it absorbed, is gone (WP-16).
 
 export async function fetchCorpusStatsByYearNamed(): Promise<CorpusStatsByYear> {
   const r = await safeFetch(`${API_BASE_URL}/corpus/stats/by-year/named`);

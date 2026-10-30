@@ -4,7 +4,7 @@ The clustering cache used to be served regardless of the requested language, so
 summaries generated in French came back under the English toggle. Now a cached
 payload is served only when every dense cluster carries a summary in that language;
 otherwise the structure is kept and only the summaries are regenerated (LLM-only
-background job), and the page polls /clustering/status in the same language.
+background job), and the page polls /clustering?poll=true in the same language.
 """
 import pytest
 

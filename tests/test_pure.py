@@ -789,3 +789,80 @@ def test_health_exposes_a_degraded_schema():
         assert degraded["status"] == "ok"
     finally:
         main._SCHEMA_DDL_FAILURES[:] = saved
+
+
+# ── The three column blocks of the startup DDL, one statement per transaction (WP-17) ──
+class _OneFailingStatement:
+    """An engine whose `begin()` hands out a connection that raises on the statements
+    holding `fail_on`, and counts the transactions and the statements it saw."""
+
+    def __init__(self, fail_on: str):
+        self.fail_on, self.transactions, self.statements = fail_on, 0, []
+
+    def begin(self):
+        from contextlib import contextmanager
+        engine = self
+
+        class _Conn:
+            def execute(self, statement, *a, **k):
+                sql = " ".join(str(statement).split())
+                engine.statements.append(sql)
+                if engine.fail_on in sql:
+                    raise RuntimeError("must be owner of table literature_document")
+
+        @contextmanager
+        def _tx():
+            engine.transactions += 1
+            yield _Conn()
+        return _tx()
+
+
+def test_a_failing_statement_of_a_column_block_is_isolated_and_recorded(monkeypatch):
+    """The dedup, double-blind and prior-screening blocks ran their ALTERs in ONE
+    `engine.begin()`: the first failure rolled back the statements before it, and the only
+    trace was a warning, while `schema.ok`, which the deploy reads, said all was well. Each
+    statement now has its own transaction, the others pass, and the failure is recorded."""
+    from api import schema_boot as SB
+    saved = list(SB._SCHEMA_DDL_FAILURES)
+    try:
+        SB._SCHEMA_DDL_FAILURES.clear()
+        fake = _OneFailingStatement("ADD COLUMN IF NOT EXISTS pmid TEXT")
+        monkeypatch.setattr(SB, "engine", fake)
+        SB._ensure_dedup_columns()                           # never raises
+        assert fake.transactions == len(fake.statements) == 4
+        assert [s.split("ADD COLUMN IF NOT EXISTS ")[1].split()[0] for s in fake.statements] == [
+            "title_norm", "pmid", "is_duplicate", "canonical_id"], "the statements after the failure ran"
+        assert SB._SCHEMA_DDL_FAILURES == [
+            "_ensure_dedup_columns: ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS pmid TEXT"]
+
+        # The double-blind block: the link table's ALTER fails, the document's has passed,
+        # and nothing probes the catalogue first (the link table is created just before).
+        SB._SCHEMA_DDL_FAILURES.clear()
+        fake = _OneFailingStatement("ALTER TABLE article_scenarios")
+        monkeypatch.setattr(SB, "engine", fake)
+        SB._ensure_double_blind_columns()
+        assert fake.transactions == len(fake.statements) == 2
+        assert fake.statements[0].startswith("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS reviewer_1_status")
+        assert "reviewer_2_changes" in fake.statements[1] and "to_regclass" not in " ".join(fake.statements)
+        assert SB._SCHEMA_DDL_FAILURES == ["_ensure_double_blind_columns: ALTER TABLE article_scenarios"]
+
+        SB._SCHEMA_DDL_FAILURES.clear()
+        SB._ensure_prior_screening_columns()
+        assert SB._SCHEMA_DDL_FAILURES == ["_ensure_prior_screening_columns: ALTER TABLE article_scenarios"]
+        assert "prior_screening_reason" in fake.statements[-1]
+    finally:
+        SB._SCHEMA_DDL_FAILURES[:] = saved
+
+
+def test_a_failing_step_of_the_startup_does_not_stop_the_next(monkeypatch):
+    """One step that raises (the engine itself out of reach) leaves the others to run."""
+    from api import schema_boot as SB
+    ran = []
+
+    def _boom():
+        raise RuntimeError("database unreachable")
+    _boom.__name__ = "_ensure_boom"
+    monkeypatch.setattr(SB, "STARTUP_SCHEMA", (_boom, lambda: ran.append("next")))
+    monkeypatch.setattr(SB, "run_once", lambda name, fn: ran.append(name))
+    SB.ensure_startup_schema()
+    assert ran == ["next", SB.ARS_SCREENING_MIGRATION]
