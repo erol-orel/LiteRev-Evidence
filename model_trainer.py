@@ -99,33 +99,122 @@ class QuantileRandomForestRegressor(_RegressorMixin, _BaseEstimator):
         self.rf_.fit(X, y)
         self.y_train_ = y
         self.train_leaves_ = self.rf_.apply(X)            # (n_train, n_trees)
+        self._leaf_weights_ = None                        # built at the first prediction
         return self
 
+    #: Non-zero weights (a test row times the training rows sharing one of its leaves) held
+    #: at once while predicting: the test rows are scored in chunks under this bound, so the
+    #: memory of a prediction does not grow with the rows asked (about 60 bytes each).
+    PREDICT_CHUNK_NNZ = 500_000
+
     def predict(self, X):
+        """The leaf-weighted `quantile` of the training targets for each row of `X`.
+
+        Vectorised (audit A6-28): it looped in Python over the rows, then the trees, and
+        added a boolean mask over EVERY training row for each pair, O(n_test x n_trees x
+        n_train) Python-level work, 25 s for 5,000 rows against 5,000. Here the weights are
+        one sparse product (the test rows' leaves, against the training rows' leaves each
+        weighted 1/size), and the quantile of each row is read on its non-zero weights only,
+        the way `_weighted_quantile` reads it, for all the rows of a chunk at once. The test
+        rows go in chunks of at most PREDICT_CHUNK_NNZ weights. The same values as the loop,
+        to rounding (tests/test_extremal_rf.py)."""
         import numpy as np
         X = np.asarray(X, dtype=float)
         test_leaves = self.rf_.apply(X)                    # (n_test, n_trees)
-        n_trees = self.train_leaves_.shape[1]
-        # Per tree, map leaf id → boolean membership of training rows (built once).
-        tree_leaf_members = []
-        for t in range(n_trees):
-            col = self.train_leaves_[:, t]
-            members: dict = {}
-            for leaf in np.unique(col):
-                members[leaf] = (col == leaf)
-            tree_leaf_members.append(members)
-        out = np.empty(X.shape[0], dtype=float)
-        for r in range(X.shape[0]):
-            w = np.zeros(self.y_train_.shape[0], dtype=float)
-            for t in range(n_trees):
-                same = tree_leaf_members[t].get(test_leaves[r, t])
-                if same is None:
-                    continue
-                c = same.sum()
-                if c:
-                    w[same] += 1.0 / c
-            out[r] = _weighted_quantile(self.y_train_, w, self.quantile)
+        n_test = test_leaves.shape[0]
+        out = np.empty(n_test, dtype=float)
+        if n_test == 0:
+            return out
+        train_w, offsets, n_cols, per_row = self._leaf_weights()
+        order = np.argsort(self.y_train_, kind="mergesort")
+        rank = np.empty_like(order)
+        rank[order] = np.arange(order.size)
+        y_sorted = self.y_train_[order]
+        chunk = max(1, int(self.PREDICT_CHUNK_NNZ) // max(1, per_row))
+        for start in range(0, n_test, chunk):
+            leaves = test_leaves[start:start + chunk]
+            out[start:start + len(leaves)] = self._chunk_quantiles(
+                leaves, train_w, offsets, n_cols, rank, y_sorted)
         return out
+
+    def _leaf_weights(self):
+        """The training side of the weights, built once per fitted forest: a sparse
+        (n_train x all leaves) matrix holding 1/size of each training row's leaf in each
+        tree, the offset of each tree's leaves, and a bound on the non-zero weights of one
+        test row (the sum over trees of the largest leaf, at most n_train)."""
+        cached = getattr(self, "_leaf_weights_", None)
+        if cached is not None:
+            return cached
+        import numpy as np
+        from scipy import sparse
+        leaves = self.train_leaves_
+        n_train, n_trees = leaves.shape
+        sizes = [np.bincount(leaves[:, t]) for t in range(n_trees)]
+        offsets = np.concatenate([[0], np.cumsum([len(z) for z in sizes])[:-1]]).astype(np.int64)
+        cols = (leaves + offsets[None, :]).ravel()
+        vals = np.concatenate([1.0 / sizes[t][leaves[:, t]] for t in range(n_trees)]).reshape(n_trees, n_train).T.ravel()
+        rows = np.repeat(np.arange(n_train), n_trees)
+        n_cols = int(offsets[-1] + len(sizes[-1])) if n_trees else 0
+        train_w = sparse.csr_matrix((vals, (rows, cols)), shape=(n_train, n_cols))
+        per_row = int(min(n_train, sum(int(z.max()) for z in sizes if len(z))))
+        self._leaf_weights_ = (train_w.T.tocsr(), offsets, n_cols, per_row)
+        return self._leaf_weights_
+
+    def _chunk_quantiles(self, leaves, train_w_t, offsets, n_cols, rank, y_sorted):
+        """The quantiles of a chunk of test rows: `_weighted_quantile` over each row's
+        non-zero weights, sorted by target, every row of the chunk at once. Each row's
+        weights are laid left-aligned in a (rows x most weights) matrix, so that its running
+        sum is the one `_weighted_quantile` takes, in the same order."""
+        import numpy as np
+        from scipy import sparse
+        q = float(self.quantile)
+        n, n_trees = leaves.shape
+        member = sparse.csr_matrix(
+            (np.ones(n * n_trees), (np.repeat(np.arange(n), n_trees), (leaves + offsets[None, :]).ravel())),
+            shape=(n, n_cols))
+        w = (member @ train_w_t).tocsr()                    # (n, n_train): row r's weight of each training row
+        w.eliminate_zeros()
+        counts = np.diff(w.indptr)
+        res = np.full(n, np.nan)
+        m = int(counts.max()) if n else 0
+        if m == 0:
+            return res
+        row_of = np.repeat(np.arange(n), counts)
+        r = rank[w.indices]
+        perm = np.lexsort((r, row_of))                      # by row, then by target value
+        col = np.arange(len(perm)) - np.repeat(w.indptr[:-1], counts)
+        wt = np.zeros((n, m))
+        vals = np.zeros((n, m))
+        wt[row_of, col] = w.data[perm]
+        vals[row_of, col] = y_sorted[r[perm]]
+        cum = np.cumsum(wt, axis=1)
+        has = counts > 0
+        total = np.where(has, cum[np.arange(n), np.maximum(counts - 1, 0)], 1.0)
+        cdf = (cum - 0.5 * wt) / total[:, None]
+        valid = np.arange(m)[None, :] < counts[:, None]
+        le = valid & (cdf <= q)
+        idx = np.arange(m)
+        lo = np.where(le, idx, -1).max(axis=1)
+        hi = np.where(valid & ~le, idx, m).min(axis=1)
+        rows = np.arange(n)
+        below = has & (lo < 0)                              # q under the first point: its value
+        above = has & ~below & (hi >= m)                    # q at or past the last: its value
+        mid = has & ~below & ~above
+        res[below] = vals[rows[below], 0]
+        res[above] = vals[rows[above], counts[above] - 1]
+        if mid.any():
+            i, j, k = rows[mid], lo[mid], hi[mid]
+            slope = (vals[i, k] - vals[i, j]) / (cdf[i, k] - cdf[i, j])
+            res[mid] = slope * (q - cdf[i, j]) + vals[i, j]
+        return res
+
+    def __getstate__(self):
+        """Pickled without the weights' cache, rebuilt at the first prediction: it is as large
+        as the forest's leaf table and would weigh on every saved model."""
+        state = super().__getstate__() if hasattr(super(), "__getstate__") else dict(self.__dict__)
+        state = dict(state)
+        state.pop("_leaf_weights_", None)
+        return state
 
 
 def _norm(s: Any) -> str:

@@ -70,6 +70,8 @@ import {
   generateSyntheticData,
   getModelTrainStatus,
   getModelMonitor,
+  datasetCut,
+  type DatasetRows,
   exportModelBundle,
   exportModelXlsx,
   listOutcomeTemplates,
@@ -1526,7 +1528,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
     setExportingSeir(true);
     setLoadError("");
     try {
-      const blob = await exportModelXlsx(scenarioId);
+      const { blob } = await exportModelXlsx(scenarioId);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url; a.download = `model_${scenarioId}.xlsx`; a.style.display = "none";
@@ -9867,6 +9869,8 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
   // manque côté serveur…) : l'utilisateur cliquait, rien ne se passait, rien ne
   // l'expliquait. L'export ne doit pas casser la page - mais il doit se plaindre.
   const [exportError, setExportError] = useState("");
+  // The dataset cut at the export's cap (50,000 rows): the file says so, and so does the screen.
+  const [exportCut, setExportCut] = useState<DatasetRows | null>(null);
   const _download = (blob: Blob, name: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -9882,17 +9886,22 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
   const doExport = async () => {
     setExporting(true);
     setExportError("");
+    setExportCut(null);
     try {
-      const bundle = await exportModelBundle(scenarioId);
+      const { bundle, rows } = await exportModelBundle(scenarioId, true, lang);
       _download(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }), `model_${scenarioId}.json`);
+      setExportCut(datasetCut(rows));
     } catch (e) { _exportErr(e); }
     finally { setExporting(false); }
   };
   const doExportXlsx = async () => {
     setExportingXlsx(true);
     setExportError("");
+    setExportCut(null);
     try {
-      _download(await exportModelXlsx(scenarioId), `model_${scenarioId}.xlsx`);
+      const { blob, rows } = await exportModelXlsx(scenarioId, lang);
+      _download(blob, `model_${scenarioId}.xlsx`);
+      setExportCut(datasetCut(rows));
     } catch (e) { _exportErr(e); }
     finally { setExportingXlsx(false); }
   };
@@ -9954,6 +9963,13 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
             {t("scenarioDetail.model.dashboard.exportFailed")} {exportError}
           </p>
         </div>
+      )}
+      {exportCut && (
+        <p role="status" className="rounded-xl border border-amber-400/25 bg-amber-400/5 px-3 py-2 text-[11px] text-amber-100/85 leading-relaxed">
+          {t("scenarioDetail.model.dashboard.exportCut")
+            .replace("{rows}", exportCut.rows.toLocaleString(locale))
+            .replace("{total}", exportCut.total.toLocaleString(locale))}
+        </p>
       )}
 
       {/* Prédiction actuelle (héros) */}

@@ -431,6 +431,10 @@ def get_model_run(scenario_id: str, _: None = Depends(require_api_key)) -> dict[
     }
 
 
+#: Rows one prediction request may ask to score.
+MODEL_PREDICT_MAX_ROWS = 10_000
+
+
 @app.post("/scenarios/{scenario_id}/model/predict")
 def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
                            _: None = Depends(require_api_key)) -> dict[str, Any]:
@@ -443,6 +447,11 @@ def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
     rows = payload.get("rows")
     if not isinstance(rows, list) or not rows:
         raise HTTPException(status_code=400, detail="Body attendu: {\"rows\": [ {feature: value, ...} ]}")
+    # Rien ne bornait les lignes à scorer (audit A6-28) : la forêt quantile les score par
+    # paquets bornés, mais une requête synchrone garde une borne à elle.
+    if len(rows) > MODEL_PREDICT_MAX_ROWS:
+        raise HTTPException(status_code=413,
+                            detail=f"Au plus {MODEL_PREDICT_MAX_ROWS} lignes par requête ({len(rows)} reçues).")
 
     with engine.connect() as conn:
         run = conn.execute(text("""
@@ -534,14 +543,20 @@ def _alert_labels(lang) -> dict[str, str]:
     return _DEFAULT_ALERT_LABELS_EN if _msg(lang, "fr", "en") == "en" else _DEFAULT_ALERT_LABELS
 
 
-@app.get("/scenarios/{scenario_id}/model/export")
-def export_model_bundle(scenario_id: str, include_data: bool = True,
-                        _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Bundle de REPRODUCTIBILITÉ d'un modèle (« pas une boîte noire ») : le model_spec
-    (cible, variables, algorithme, data_template, provenance vers les articles), TOUS les
-    runs entraînés avec leurs HYPERPARAMÈTRES / métriques / importances, le JEU DE DONNÉES
-    (schéma + lignes) et la PRÉDICTION courante. Tout ce qu'il faut pour ré-entraîner et
-    reproduire la prédiction. Authentifié (expose le schéma/les données du scénario)."""
+#: Rows of a model's dataset an export carries. A larger file is cut there and the export
+#: says so (`rows_truncated`, `n_rows_exported`, `n_rows_total`), in the JSON, in the
+#: workbook (the Dataset sheet's name and an Export notes sheet), in the X-Dataset-Rows
+#: headers and in the interface. A dataset holds up to 500,000 rows (the upload's limit):
+#: whole, it was a single synchronous answer of hundreds of megabytes (audit A6-15). The
+#: whole file is the one uploaded; the model is trained and monitored on all of it.
+MODEL_EXPORT_MAX_ROWS = 50_000
+
+
+def _model_bundle(scenario_id: str, include_data: bool = True, lang: str | None = None):
+    """The reproducibility bundle of a scenario's model, without its rows, and the rows
+    apart: a DataFrame cut at MODEL_EXPORT_MAX_ROWS, or None. The dataset is read ONCE and
+    handed to the monitor for the prediction, where the bundle read the file, then the
+    monitor read it again with the model (audit A6-15)."""
     from datetime import datetime, timezone
     with engine.connect() as conn:
         srow = conn.execute(text(
@@ -574,6 +589,7 @@ def export_model_bundle(scenario_id: str, include_data: bool = True,
     } for r in runs]
 
     dataset_out = None
+    frame = None
     if ds:
         dataset_out = {
             "dataset_id": ds["id"], "filename": ds["filename"], "n_rows": ds["n_rows"],
@@ -584,18 +600,25 @@ def export_model_bundle(scenario_id: str, include_data: bool = True,
         if include_data and ds["stored_path"]:
             try:
                 import pandas as pd
-                _df = pd.read_csv(ds["stored_path"])
-                dataset_out["rows"] = json.loads(_df.to_json(orient="records"))
+                frame = pd.read_csv(ds["stored_path"])
             except Exception as _e:
                 dataset_out["rows_error"] = str(_e)
+        if frame is not None:
+            n_total = int(len(frame))
+            dataset_out.update({
+                "n_rows_total": n_total,
+                "n_rows_exported": min(n_total, MODEL_EXPORT_MAX_ROWS),
+                "rows_cap": MODEL_EXPORT_MAX_ROWS,
+                "rows_truncated": n_total > MODEL_EXPORT_MAX_ROWS,
+            })
 
     prediction = None
     try:
-        prediction = monitor_scenario_model(scenario_id)
+        prediction = _monitor_model(scenario_id, 7, lang, frame=frame)
     except Exception as _e:
         prediction = {"status": "error", "error": str(_e)}
 
-    return {
+    bundle = {
         "schema": "literev_model_export/1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "scenario": {
@@ -614,29 +637,68 @@ def export_model_bundle(scenario_id: str, include_data: bool = True,
             "ses métriques et ses importances. Le model_spec (cible, variables, provenance vers "
             "les articles) + le jeu de données (schéma + lignes) permettent de ré-entraîner le "
             "modèle et de reproduire la prédiction - rien n'est une boîte noire."
+            + (f" Le jeu de données exporté s'arrête à ses {MODEL_EXPORT_MAX_ROWS} premières lignes "
+               f"sur {dataset_out['n_rows_total']} : le fichier entier est celui qui a été chargé."
+               if dataset_out and dataset_out.get("rows_truncated") else "")
         ),
     }
+    return bundle, (frame.head(MODEL_EXPORT_MAX_ROWS) if frame is not None else None)
+
+
+def _dataset_headers(bundle: dict) -> dict[str, str]:
+    """How many rows of the dataset the file carries, and of how many."""
+    ds = bundle.get("dataset") or {}
+    if "n_rows_total" not in ds:
+        return {}
+    return {"X-Dataset-Rows": str(ds["n_rows_exported"]), "X-Dataset-Rows-Total": str(ds["n_rows_total"])}
+
+
+@app.get("/scenarios/{scenario_id}/model/export")
+def export_model_bundle(scenario_id: str, include_data: bool = True, lang: str | None = Query(None),
+                        _: None = Depends(require_api_key)):
+    """Bundle de REPRODUCTIBILITÉ d'un modèle (« pas une boîte noire ») : le model_spec
+    (cible, variables, algorithme, data_template, provenance vers les articles), TOUS les
+    runs entraînés avec leurs HYPERPARAMÈTRES / métriques / importances, le JEU DE DONNÉES
+    (schéma + lignes, au plus MODEL_EXPORT_MAX_ROWS, `rows_truncated` le dit) et la
+    PRÉDICTION courante. Tout ce qu'il faut pour ré-entraîner et reproduire la prédiction.
+    Authentifié (expose le schéma/les données du scénario).
+
+    Les lignes sont écrites par pandas en une chaîne JSON et placées telles quelles dans la
+    réponse : les relire en objets Python pour les réencoder doublait la mémoire."""
+    import uuid
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import Response
+    bundle, rows = _model_bundle(scenario_id, include_data, lang)
+    mark = None
+    if rows is not None and bundle.get("dataset") is not None:
+        mark = f"__rows_{uuid.uuid4().hex}__"
+        bundle["dataset"]["rows"] = mark
+    body = json.dumps(jsonable_encoder(bundle), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if mark is not None:
+        body = body.replace(f'"{mark}"', rows.to_json(orient="records", force_ascii=False), 1)
+    return Response(content=body.encode("utf-8"), media_type="application/json",
+                    headers=_dataset_headers(bundle))
 
 
 @app.get("/scenarios/{scenario_id}/model/export.xlsx")
-def export_model_xlsx(scenario_id: str, _: None = Depends(require_api_key)):
+def export_model_xlsx(scenario_id: str, lang: str | None = Query(None), _: None = Depends(require_api_key)):
     """Même contenu que /model/export, mais en CLASSEUR EXCEL (.xlsx) : une feuille
-    Variables (cible + chaque variable, avec provenance), une feuille Dataset (toutes
-    les VALEURS des variables + l'issue, une ligne par observation) et une feuille
-    Model runs (métriques + hyperparamètres). Bouton « Excel » du tableau de bord.
+    Variables (cible + chaque variable, avec provenance), une feuille Dataset (les VALEURS
+    des variables + l'issue, une ligne par observation, au plus MODEL_EXPORT_MAX_ROWS) et
+    une feuille Model runs (métriques + hyperparamètres). Bouton « Excel » du tableau de bord.
     Authentifié (expose le schéma/les données du scénario)."""
-    from fastapi.responses import StreamingResponse
-    import io
+    from fastapi.responses import Response
     import model_export
-    bundle = export_model_bundle(scenario_id, include_data=True, _=None)
+    bundle, rows = _model_bundle(scenario_id, True, lang)
     try:
-        data = model_export.build_model_xlsx(bundle)
+        data = model_export.build_model_xlsx(bundle, rows=rows)
     except ModuleNotFoundError:
         raise HTTPException(status_code=501, detail="Export Excel indisponible (openpyxl absent).")
-    return StreamingResponse(
-        io.BytesIO(data),
+    return Response(
+        content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="model_{scenario_id}.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="model_{scenario_id}.xlsx"',
+                 **_dataset_headers(bundle)},
     )
 
 
@@ -650,6 +712,13 @@ def monitor_scenario_model(scenario_id: str, window: int = 7, lang: str | None =
     Authentifié, comme /model/data : la valeur courante est calculée sur les dernières
     lignes des données chargées, qui ne sont pas publiques.
     """
+    return _monitor_model(scenario_id, window, lang)
+
+
+def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
+                   frame=None) -> dict[str, Any]:
+    """The monitor's answer. `frame`: the active dataset already read by the caller (the
+    export), so that the file is not read a second time."""
     from datetime import datetime, timezone
 
     with engine.connect() as conn:
@@ -730,7 +799,7 @@ def monitor_scenario_model(scenario_id: str, window: int = 7, lang: str | None =
     try:
         import joblib
         pipeline = joblib.load(run["artifact_path"])
-        df = pd.read_csv(ds["stored_path"])
+        df = frame if frame is not None else pd.read_csv(ds["stored_path"])
     except Exception as e:
         logger.error(f"Monitor load {scenario_id}: {e}", exc_info=True)
         return {"status": "error", "status_color": "unavailable",
