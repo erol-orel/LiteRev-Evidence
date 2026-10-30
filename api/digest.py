@@ -473,10 +473,15 @@ def corpus_state(scenario_id: str) -> tuple:
     """What dates the relevant subset of a scenario and its extraction: one row of its
     settings, plus the cross-encoder switch the gate reads. The key of the digest cache."""
     from .scenario_store import cross_encoder_enabled
-    with engine.connect() as conn:
-        row = conn.execute(text(
-            "SELECT corpus_moved_at, extraction_started_at, extraction_finished_at "
-            "FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id}).first()
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT corpus_moved_at, extraction_started_at, extraction_finished_at "
+                "FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id}).first()
+    except Exception as e:                                   # noqa: BLE001 - never blocks an answer
+        # Unreadable: a key no later call shares, so nothing is served from the cache.
+        logger.warning(f"corpus_state {scenario_id}: {e}")
+        return ("unreadable", time.time())
     stamps = tuple(t.isoformat() if t else None for t in (row or (None, None, None)))
     return (*stamps, bool(cross_encoder_enabled()))
 

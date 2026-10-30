@@ -101,6 +101,11 @@ def corpus(db_conn):
             cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
         for col in ("similarity_score", "rerank_score"):
             cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} DOUBLE PRECISION")
+        # What the register reads of a link, whatever shape an earlier test left the table in.
+        for col, typ in (("screening_status", "TEXT"), ("screening_reason", "TEXT"),
+                         ("kappa_final_status", "VARCHAR(20)"), ("reviewer_1_status", "VARCHAR(20)"),
+                         ("reviewer_2_status", "VARCHAR(20)")):
+            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         # The side table and its triggers, now that the documents table exists (a fresh CI
         # database has none when `main` is imported).
         main._ensure_param_terms()
