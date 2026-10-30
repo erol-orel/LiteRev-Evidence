@@ -74,6 +74,7 @@ class _FlakySources:
         self.doaj_fail_left = 1
         self.efetch_fail_left = 1
         self.openalex_status = 503
+        self.esearch_429_left = 0
 
     def get(self, url, params=None, **kw):
         url, params = str(url), dict(params or {})
@@ -93,6 +94,9 @@ class _FlakySources:
             return _Resp(self.openalex_status, body="Service Unavailable")
         if "eutils" in url and "esearch" in url:
             self.calls["esearch"] += 1
+            if self.esearch_429_left:
+                self.esearch_429_left -= 1
+                return _Resp(429, body="Too Many Requests")
             return _Resp(200, {"esearchresult": {"count": "3",
                                                  "idlist": [f"9{self.tag}{i}" for i in range(3)]}})
         if "crossref" in url:
@@ -222,6 +226,24 @@ def test_a_pubmed_batch_failing_once_is_retried_not_skipped(federation):
     # MedlineDate (« 1998 Spring ») lu, et TOUS les auteurs gardés, pas les six premiers.
     assert all(r["year"] == 1998 for r in rows)
     assert all(r["authors"].count(";") == len(_AUTHORS) - 1 and "Li Mei" in r["authors"] for r in rows)
+
+
+def test_a_pubmed_quota_that_outlasts_the_ncbi_helper_is_retried_by_the_populate(federation, monkeypatch):
+    """The REAL `_ncbi_get` under the populate's `_with_retries`. NCBI refuses four times in
+    a row, one more than the helper's own three attempts: the helper says the refusal (a
+    `requests` error that carries it) and the populate's outer retry tries again, which
+    gets the answer. The helper raised a RuntimeError, which `_with_retries` does not catch:
+    the esearch lost its outer retries and PubMed, the main source, ended in error."""
+    from api import pipeline as P
+    from api import sources as SRC
+    run, fake, _tag = federation
+    fake.esearch_429_left = 4
+    monkeypatch.setattr(P, "_ncbi_get", SRC._ncbi_get)
+    monkeypatch.setattr(SRC, "_NCBI_MIN_INTERVAL", 0.0)
+    monkeypatch.delenv("NCBI_API_KEY", raising=False)
+    job = run()
+    assert fake.calls["esearch"] >= 5, dict(fake.calls)
+    assert (job.get("source_outcomes") or {}).get("pubmed") != "error", job.get("source_outcomes")
 
 
 def test_no_retry_waits_past_the_federation_budget(federation, monkeypatch):

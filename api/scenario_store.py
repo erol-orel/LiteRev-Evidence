@@ -234,7 +234,8 @@ def reviewer_decision_sql(link: str = "ars") -> str:
 
 def added_by_hand_sql(link: str = "ars") -> str:
     """The predicate "this link was added by hand" (a file uploaded by a reviewer,
-    api/additions.py), read on `link` (article_scenarios) through `scenario_additions`.
+    api/additions.py, or a record added from the live search panel, `ingest_live_records`
+    in api/sources.py), read on `link` (article_scenarios) through `scenario_additions`.
     Like a reviewer's decision, an addition is human work: no search deletes such a link,
     and the PRISMA card counts it on its own line. Never NULL. Pure."""
     return (f"EXISTS (SELECT 1 FROM scenario_additions sa"

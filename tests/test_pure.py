@@ -586,11 +586,12 @@ def test_generate_search_strategy_returns_cached_copy():
     # A cached (valid) translation is returned WITHOUT touching the LLM/network, and as
     # a COPY - mutating the caller's dict must not corrupt the cache.
     main._STRATEGY_CACHE.clear()
-    main._STRATEGY_CACHE["flu forecasting"] = {"general": "CACHED", "degraded": False}
+    key = main._strategy_cache_key("flu forecasting", False)       # versioned, normalised
+    main._STRATEGY_CACHE[key] = {"general": "CACHED", "degraded": False}
     res = main._generate_search_strategy("  flu forecasting  ")   # trimmed → same key
     assert res["general"] == "CACHED"
     res["general"] = "MUTATED"
-    assert main._STRATEGY_CACHE["flu forecasting"]["general"] == "CACHED"
+    assert main._STRATEGY_CACHE[key]["general"] == "CACHED"
     main._STRATEGY_CACHE.clear()
 
 

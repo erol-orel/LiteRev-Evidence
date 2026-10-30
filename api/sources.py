@@ -11,6 +11,7 @@ import threading as _threading_ncbi
 from typing import Any
 
 from fastapi import Depends, Query
+from requests import HTTPError as _HTTPError
 from sqlalchemy import text
 
 from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, app,
@@ -19,7 +20,7 @@ from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sa
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_abstract_sql, relevant_gate_tail_sql)
 from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, RANKED_PASS_MAX,
-                     _plain_keywords, _strip_field_tags)
+                     _federated_queries, _plain_keywords, _strip_field_tags)
 from llm_usage import model_for as _model
 
 
@@ -195,16 +196,24 @@ def _ncbi_get(url: str, params: dict, timeout: int = 12, use_key: bool = True):
         except Exception as _e:  # timeout / ConnectionError : transitoire → retry (cf. docstring)
             last_exc = _e
             r = None
-        if r is None:
-            _time.sleep(0.6 * (attempt + 1))
-            continue
-        if r.status_code == 429:
-            _time.sleep(0.6 * (attempt + 1))
+        # Un 429 (quota) et un 5xx (panne) sont transitoires : nouvel essai, espacé. Pas
+        # d'attente après le dernier essai : plus rien ne la suit.
+        if r is None or r.status_code == 429 or r.status_code >= 500:
+            if attempt < 2:
+                _time.sleep(0.6 * (attempt + 1))
             continue
         return r
     if r is None:
         raise last_exc if last_exc else RuntimeError("NCBI request a échoué (3 tentatives)")
-    return r
+    # La dernière réponse est encore un refus : elle était RENDUE telle quelle, et un
+    # lecteur qui en tirait `esearchresult.idlist` lisait une liste vide, donc « aucun
+    # résultat », pour un quota dépassé (audit A2-01). Le refus est dit comme tel, par une
+    # erreur de `requests` qui PORTE la réponse : `_with_retries` (api/pipeline.py) ne
+    # rattrape que celles-là, et l'esearch du populate garde ainsi ses nouveaux essais
+    # espacés (2 s, 4 s, Retry-After lu sur la réponse). Une RuntimeError les court-
+    # circuitait : trois essais en deux secondes, puis PubMed en échec. Le message ne
+    # reprend pas l'URL, qui porte la clé NCBI.
+    raise _HTTPError(f"NCBI HTTP {r.status_code} after 3 attempts", response=r)
 
 
 # ── PubMed au-delà de 10 000 notices : la même requête, par tranches d'années ─────
@@ -442,6 +451,17 @@ def pubmed_esearch_by_years(esearch, render, *, total: int, cap: int,
     return out
 
 
+#: Les notices que chaque source du panneau en direct rend au plus, quel que soit
+#: `max_per_source` : le panneau compare des nombres par source, ils comptent la même chose.
+LIVE_PREVIEW_MAX_PER_SOURCE = 50
+#: Les sources du panneau en direct (`live_source_queries`) : PubMed, OpenAlex, Crossref,
+#: Europe PMC et sa facette des préprints.
+LIVE_PREVIEW_SOURCES = 5
+#: Les notices qu'un ajout depuis l'aperçu accepte en un appel : tout ce qu'un aperçu peut
+#: montrer, cinq sources de cinquante. Le bouton envoie toutes les nouvelles d'un coup.
+LIVE_INGEST_MAX_RECORDS = LIVE_PREVIEW_MAX_PER_SOURCE * LIVE_PREVIEW_SOURCES
+
+
 def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
     """Fetch from PubMed eSearch+eSummary.
 
@@ -456,9 +476,10 @@ def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
     try:
         base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
         r = _ncbi_get(f"{base}/esearch.fcgi", {
-            # Le même plafond que les quatre autres sources du panneau (`min(max_results,
-            # 50)`) : il compare des nombres par source, ils doivent compter la même chose.
-            "db": "pubmed", "term": query, "retmax": min(max_results, 50),
+            # Le même plafond que les quatre autres sources du panneau
+            # (`LIVE_PREVIEW_MAX_PER_SOURCE`) : il compare des nombres par source, ils
+            # doivent compter la même chose.
+            "db": "pubmed", "term": query, "retmax": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
             # Le même ordre que le populate : le panneau montrait les plus récents pendant
             # que le corpus gardait les plus pertinents, deux listes pour une requête.
             "sort": "relevance",
@@ -491,7 +512,11 @@ def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
     except Exception as _e:
         logger.warning(f"_live_fetch_pubmed error: {_e}")
         # Un échec APRÈS l'esearch laisse un vrai total et aucune notice : c'est un
-        # fetch partiel, à dire comme tel. Avant l'esearch, il n'y a rien du tout.
+        # fetch partiel, à dire comme tel. Avant l'esearch, il n'y a rien du tout : un
+        # quota dépassé ou une panne est un ÉCHEC de la source, pas une réponse partielle
+        # à zéro, qui se lisait « aucun résultat » (audit A2-01).
+        if not results and not total:
+            raise SourceFetchError(redact_keys(_e)[:200]) from _e
         raise PartialSourceFetch(results, total, redact_keys(_e)[:200]) from _e
     # L'esummary peut RÉUSSIR et rendre moins de notices qu'on lui a demandé d'identifiants
     # (sous charge, eutils renvoie `{"result": {"uids": []}}`). Rien ne lève alors, et une
@@ -527,14 +552,25 @@ def openalex_params(params: dict | None = None) -> dict:
     return out
 
 
-def _live_fetch_openalex(query: str, max_results: int) -> list[dict]:
+def _live_fetch_openalex(query: str, max_results: int, param: str | None = None) -> list[dict]:
+    """`param` says how `query` travels, as in the populate (`openalex_source_query`):
+    `title_and_abstract`, the `title_and_abstract.search` filter, which takes the boolean;
+    `search`, the default search (title, abstract and full text), `query` sent as given.
+    Absent, `query` is free text and its keyword bag goes to `search`. The panel sent eight
+    keywords where the search sends the clean boolean, and previewed another question
+    (audit A2-04)."""
     import requests as _req
     results = []
     try:
-        # OpenAlex `search` n'accepte pas la syntaxe booléenne (renvoie HTTP 400)
-        # → on lui passe des mots-clés simples.
+        if param == "title_and_abstract":
+            # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
+            _q_params = {"filter": "title_and_abstract.search:" + query.replace(",", " ")}
+        elif param == "search":
+            _q_params = {"search": query}
+        else:
+            _q_params = {"search": _plain_keywords(query) or query}
         r = _req.get("https://api.openalex.org/works", params=openalex_params({
-            "search": _plain_keywords(query), "per-page": min(max_results, 50),
+            **_q_params, "per-page": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
             "select": "id,title,abstract_inverted_index,doi,publication_year,authorships,primary_location,open_access"
         }), headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
         r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
@@ -569,7 +605,7 @@ def _live_fetch_crossref(query: str, max_results: int) -> list[dict]:
     results = []
     try:
         r = _req.get("https://api.crossref.org/works", params={
-            "query": query, "rows": min(max_results, 50),
+            "query": query, "rows": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
             "select": "DOI,title,abstract,published,author,container-title"
         }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
         r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
@@ -602,7 +638,8 @@ def _live_fetch_europepmc(query: str, max_results: int) -> list[dict]:
         # par pertinence par défaut.
         r = epmc_send(_req, {
             # Sans les tags de champ de PubMed, qu'Europe PMC apparie comme du texte.
-            "query": epmc_query(query), "resultType": "lite", "pageSize": min(max_results, 50),
+            "query": epmc_query(query), "resultType": "lite",
+            "pageSize": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
             "format": "json"
         }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
         r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
@@ -634,7 +671,7 @@ def _live_fetch_preprints(query: str, max_results: int) -> list[dict]:
     try:
         r = epmc_send(_req, {
             "query": f"({epmc_query(query)}) AND (SRC:PPR)", "resultType": "lite",
-            "pageSize": min(max_results, 50), "format": "json",
+            "pageSize": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), "format": "json",
         }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
         r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
         for item in r.json().get("resultList", {}).get("result", []):
@@ -703,42 +740,52 @@ def _live_dedup_key(result: dict) -> str | None:
     return ("ttl:" + title) if len(title) >= 20 else None
 
 
+#: Le temps laissé aux sources du panneau en direct, en secondes : au-delà, celles qui
+#: n'ont pas répondu sont dites « timeout » et la réponse part SANS les attendre.
+LIVE_FEDERATION_CUTOFF_S = 30.0
+
+
 def _federated_live_search(
     query: str,
     max_per_source: int = 50,
     pubmed_query: str | None = None,
     general_query: str | None = None,
+    filters: dict | None = None,
+    cutoff_s: float = LIVE_FEDERATION_CUTOFF_S,
 ) -> tuple[list[dict], list[str], dict[str, int], dict[str, dict]]:
     """Interroge les sources externes en parallèle, déduplique (par DOI puis
     titre normalisé), marque in_local_db, et score chaque résultat
     (sémantique cosinus + lexical + hybride). Réutilisé par /search (fédéré)
     et par la recherche live des scénarios.
 
+    Les requêtes par source sont celles de la recherche (`live_source_queries`,
+    api/search.py : bornes d'années et exclusion des préprints pour PubMed, booléen propre
+    pour OpenAlex, mots-clés pour Crossref, facette préprints sautée quand les filtres
+    l'excluent), et chaque statut dit `query_sent` (audit A2-04). Les sources qui n'ont pas
+    répondu sous `cutoff_s` sont dites « timeout » et la réponse part sans les attendre :
+    la sortie du `with ThreadPoolExecutor` attendait TOUTES les sources après la coupure,
+    puis jetait leurs réponses (audit A2-03).
+
     Retourne (results triés par hybrid_score desc, sources_queried,
-    raw_counts par source avant déduplication)."""
+    raw_counts par source avant déduplication, statut par source)."""
     import concurrent.futures
+    from .search import live_source_queries  # lazy: circular at module level
     pubmed_query = pubmed_query or query
     general_query = general_query or query
-    # PubMed RECALL : la requête MeSH générée (pubmed_query) est souvent BEAUCOUP plus
-    # étroite que le booléen portable (general_query) - p.ex. 35 vs 306 pour le même
-    # booléen collé sur le site PubMed. On interroge PubMed avec l'UNION des deux (même
-    # correctif que le populate) pour retrouver le rappel du site, quelle que soit sa
-    # longueur : `_ncbi_get` l'envoie en POST au-delà de la limite d'URL. Repli : booléen seul.
-    if pubmed_query and general_query and pubmed_query != general_query:
-        _pubmed_q = f"({pubmed_query}) OR ({general_query})"
-    else:
-        _pubmed_q = general_query or pubmed_query
+    _queries = live_source_queries(general_query, pubmed_query, filters)
 
-    source_fns = [
-        ("PubMed", _live_fetch_pubmed, _pubmed_q),
-        ("OpenAlex", _live_fetch_openalex, general_query),
-        ("Crossref", _live_fetch_crossref, general_query),
-        ("EuropePMC", _live_fetch_europepmc, general_query),
+    _fetchers = {
+        "PubMed": _live_fetch_pubmed,
+        "OpenAlex": _live_fetch_openalex,
+        "Crossref": _live_fetch_crossref,
+        "EuropePMC": _live_fetch_europepmc,
         # Préprints (bioRxiv/medRxiv/…) via Europe PMC (SRC:PPR) : recherche par
         # mots-clés réelle. Remplace les scanners medRxiv/bioRxiv (dates seules) et
         # les proxys PubMed PROSPERO/Cochrane (trompeurs et redondants avec PubMed).
-        ("Preprints", _live_fetch_preprints, general_query),
-    ]
+        "Preprints": _live_fetch_preprints,
+    }
+    source_fns = [(name, fn, _queries.get(name) or {"query": general_query, "how": "whole"})
+                  for name, fn in _fetchers.items()]
 
     import time as _t_fed
     _t0_fed = _t_fed.time()
@@ -746,15 +793,29 @@ def _federated_live_search(
     sources_queried: list[str] = []
     raw_counts: dict[str, int] = {name: 0 for name, _, _ in source_fns}
     # Statut par source pour le diagnostic ("not working / slow") : ok / empty /
-    # error / timeout, + latence. Les sources non complétées dans le délai
-    # restent "timeout" (auparavant silencieusement absentes de la réponse).
+    # error / timeout / skipped, + latence et la requête envoyée. Les sources non
+    # complétées dans le délai restent "timeout" (auparavant silencieusement absentes de
+    # la réponse).
     source_status: dict[str, dict[str, Any]] = {
-        name: {"status": "timeout", "count": 0, "latency_ms": None} for name, _, _ in source_fns
+        name: {"status": "timeout", "count": 0, "latency_ms": None,
+               "query_sent": spec.get("query") or "", "query_how": spec.get("how"),
+               # Ce que l'aperçu envoie quand la recherche envoie autre chose (OpenAlex en
+               # morceaux) : dit, pas tu.
+               **({"query_note": spec["note"]} if spec.get("note") else {})}
+        for name, _, spec in source_fns
     }
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-        futures = {executor.submit(fn, q, max_per_source): name for name, fn, q in source_fns}
+    for name, _, spec in source_fns:
+        if spec.get("how") == "skipped":
+            source_status[name].update(status="skipped", error=spec.get("note"))
+    # L'exécuteur est tenu à la main, comme dans le populate : la sortie d'un `with`
+    # appelle shutdown(wait=True), qui attend toutes les sources, coupure comprise.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    try:
+        futures = {executor.submit(fn, spec["query"], max_per_source, **({"param": spec.get("param")}
+                                                                          if name == "OpenAlex" else {})): name
+                   for name, fn, spec in source_fns if spec.get("how") != "skipped"}
         try:
-            for future in concurrent.futures.as_completed(futures, timeout=30):
+            for future in concurrent.futures.as_completed(futures, timeout=cutoff_s):
                 name = futures[future]
                 _ms = round((_t_fed.time() - _t0_fed) * 1000)
                 try:
@@ -769,10 +830,10 @@ def _federated_live_search(
                     _found = _found if (_found is not None and _found >= len(items)) else len(items)
                     raw_counts[name] = _found
                     all_results.extend(items)
-                    source_status[name] = {
+                    source_status[name].update({
                         "status": "ok" if items else "empty",
                         "count": _found, "fetched": len(items), "latency_ms": _ms,
-                    }
+                    })
                     sources_queried.append(name)      # a répondu, et sa réponse est là
                 except PartialSourceFetch as _pe:
                     # La moitié d'une réponse : ce qui est revenu est gardé, et le
@@ -780,59 +841,63 @@ def _federated_live_search(
                     logger.warning(f"federated source {name} partial: {_pe.reason}")
                     raw_counts[name] = _pe.total or len(_pe.items)
                     all_results.extend(_pe.items)
-                    source_status[name] = {
+                    source_status[name].update({
                         "status": "partial", "count": raw_counts[name],
                         "fetched": len(_pe.items), "latency_ms": _ms,
                         "error": redact_keys(_pe.reason)[:200],
-                    }
+                    })
                     sources_queried.append(name)
                 except Exception as _fe:
                     # PAS dans sources_queried : une source en échec n'est pas une
                     # source interrogée, et le panneau la listait parmi celles qu'il
                     # annonçait avoir fouillées.
                     logger.warning(f"federated source {name} error: {_fe}")
-                    source_status[name] = {
+                    source_status[name].update({
                         "status": "error", "count": 0, "latency_ms": _ms,
                         "error": redact_keys(_fe)[:200],
-                    }
+                    })
         except concurrent.futures.TimeoutError:
-            logger.warning("federated search: certaines sources ont dépassé le délai")
+            _late = [n for f, n in futures.items() if not f.done()]
+            logger.warning(f"federated search: {len(_late)} source(s) au-delà de {cutoff_s:.0f} s "
+                           f"({', '.join(_late)}) ; réponse rendue sans elles.")
+    finally:
+        # Sans attendre les retardataires : leurs fils finissent seuls et leur réponse
+        # n'est plus lue par personne. cancel_futures : celles qui n'ont pas démarré.
+        executor.shutdown(wait=False, cancel_futures=True)
 
-    # Marquage in_local_db - literature_document n'a pas de colonne doi dédiée et
-    # external_id est hétérogène selon la source (DOI brut pour Crossref/EuropePMC,
-    # "pmid:<id>" pour PubMed/PROSPERO/Cochrane, URL pour OpenAlex). On compare donc
-    # l'external_id stocké à la fois aux DOIs ET aux external_id des résultats
-    # (auparavant : DOI seul → PubMed/PROSPERO/Cochrane/OpenAlex jamais reconnus).
-    keys: set[str] = set()
+    # Marquage in_local_db. external_id est hétérogène selon la source (DOI brut pour
+    # Crossref/EuropePMC, "pmid:<id>" pour PubMed, URL pour OpenAlex) : on compare donc
+    # l'external_id stocké aux external_id des résultats, ET le DOI stocké aux DOI des
+    # résultats. Deux recherches INDEXÉES (audit A2-06) : `external_id` tel quel (son index
+    # partiel), `LOWER(doi)` (l'index d'expression `ix_litdoc_doi_lower`). Comparer
+    # l'identifiant externe replié en minuscules balayait la table entière à chaque aperçu.
+    dois: set[str] = set()
+    ext_ids: set[str] = set()
     for r in all_results:
         if r.get("doi"):
-            keys.add(r["doi"].lower())
+            dois.add(str(r["doi"]).strip().lower())
         if r.get("external_id"):
-            keys.add(str(r["external_id"]).lower())
+            ext_ids.add(str(r["external_id"]).strip())
     in_db_keys: set[str] = set()
-    if keys:
+    if dois or ext_ids:
         try:
             with engine.connect() as conn:
-                # Compare les clés (DOI + external_id des résultats) à la fois à la
-                # colonne external_id ET à la colonne doi stockées : un article déjà
-                # ingéré depuis PubMed (external_id='pmid:…', doi renseigné) doit être
-                # reconnu par le DOI d'un résultat Crossref/OpenAlex (sinon new_count
-                # surestimé → ré-ingestion redondante).
                 rows_db = conn.execute(text(
-                    "SELECT LOWER(external_id), LOWER(doi) FROM literature_document "
-                    "WHERE (LOWER(external_id) = ANY(:keys) OR LOWER(doi) = ANY(:keys)) "
-                    "AND project_context = 'literev'"
-                ), {"keys": list(keys)}).fetchall()
+                    "SELECT external_id, LOWER(doi) FROM literature_document "
+                    "WHERE project_context = 'literev' AND ("
+                    "  external_id = ANY(CAST(:eids AS text[]))"
+                    "  OR LOWER(doi) = ANY(CAST(:dois AS text[])))"
+                ), {"eids": sorted(ext_ids), "dois": sorted(dois)}).fetchall()
                 for _r in rows_db:
                     if _r[0]:
-                        in_db_keys.add(_r[0])
+                        in_db_keys.add(str(_r[0]).strip().lower())
                     if _r[1]:
                         in_db_keys.add(_r[1])
         except Exception as _dbe:
             logger.warning(f"federated DB check error: {_dbe}")
     for r in all_results:
-        _doi = (r.get("doi") or "").lower()
-        _eid = str(r.get("external_id") or "").lower()
+        _doi = (r.get("doi") or "").strip().lower()
+        _eid = str(r.get("external_id") or "").strip().lower()
         r["in_local_db"] = bool((_doi and _doi in in_db_keys) or (_eid and _eid in in_db_keys))
 
     # Déduplication par DOI (sinon titre normalisé), suivi des sources
@@ -957,20 +1022,33 @@ def search_live(
 ) -> dict[str, Any]:
     """Live federated search across the external sources in parallel.
 
-    `lang` : langue de l'interface qui lance la recherche. Cinquième point d'entrée qui
-    construit un corpus, il l'ignorait : la suite (résumés de clusters, brief, variables,
-    actions) était donc écrite en français quel que soit le toggle, et un redémarrage
-    reprenait le scénario en français puisque `pipeline_lang` avait été fixé à 'fr'."""
-    from .scenarios import _launch_populate_job  # lazy: scenarios is loaded after this module
+    Un APERÇU, et rien d'autre : la réponse dit ce que chaque base reçoit et rend, et
+    marque les notices que la bibliothèque n'a pas. Elle lançait, dès qu'une notice était
+    nouvelle, la recherche exhaustive entière et le pipeline payant qui la suit, sous un
+    bouton qui disait « aperçu » (audit A2-05, A8-06). Les notices nouvelles entrent au
+    corpus par une action explicite, `POST .../search/live/ingest`, et elles seules.
+
+    `lang` est accepté pour les clients qui l'envoient encore ; l'aperçu ne produit rien
+    dans une langue."""
     row = _get_user_scenario_or_404(scenario_id)
     query = row["query"]
-    strategy = row.get("search_strategy") or {}
-    pubmed_query = strategy.get("pubmed", query) if isinstance(strategy, dict) else query
-    general_query = strategy.get("general", query) if isinstance(strategy, dict) else query
+    # Le booléen que la recherche fédère (sa stratégie, sinon la requête quand elle est
+    # absente ou dégradée) et la variante PubMed, choisis par la même règle que le plan :
+    # une variante PubMed vide faisait interroger PubMed sur la question tapée. Élargis aux
+    # facettes OU du scénario comme le populate les élargit (`_federated_queries`, sans
+    # appel au modèle) : l'aperçu interrogeait la seule requête principale, plus étroite
+    # que la recherche qu'il montre.
+    fed = _federated_queries(row)
 
     all_results, sources_queried, raw_counts, source_status = _federated_live_search(
-        query, max_per_source, pubmed_query=pubmed_query, general_query=general_query
+        query, max_per_source, pubmed_query=fed["pubmed"], general_query=fed["general"],
+        filters=row.get("filters") or {},
     )
+    # Une facette OU que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.
+    if fed["note"]:
+        for _st in source_status.values():
+            if _st.get("status") != "skipped":
+                _st["query_note"] = "; ".join(n for n in (_st.get("query_note"), fed["note"]) if n)
     new_count = sum(1 for r in all_results if not r["in_local_db"])
 
     # Compteur RÉEL du corpus du scénario (identique à l'onglet Corpus) pour que
@@ -994,22 +1072,6 @@ def search_live(
     except Exception as _ce:
         logger.warning(f"search_live corpus count {scenario_id}: {_ce}")
 
-    # Background ingest of new papers - via le lanceur verrouillé pour ne jamais
-    # démarrer un populate concurrent (sinon les nettoyages post-ingestion se
-    # marchent dessus : compteurs corrompus, liens supprimés par l'autre job).
-    ingesting_background = False
-    if new_count > 0:
-        try:
-            # LE plafond par source, celui du reste de l'application. Un 200 écrit à la
-            # main ici construisait, pour le même scénario et la même requête, un corpus
-            # d'une autre taille que /populate (LIVE_MAX_PER_SOURCE) et que le pipeline
-            # complet : trois chemins, trois corpus, aucun moyen de savoir lequel on lit.
-            status = _launch_populate_job(scenario_id, query, row.get("filters") or {},
-                                          LIVE_MAX_PER_SOURCE, lang=lang)
-            ingesting_background = (status == "started")
-        except Exception as _be:
-            logger.warning(f"search_live background ingest error: {_be}")
-
     return {
         "results": all_results,
         "total": len(all_results),
@@ -1020,8 +1082,145 @@ def search_live(
         "sources_queried": sources_queried,
         "source_raw_counts": raw_counts,
         "source_status": source_status,
-        "ingesting_background": ingesting_background,
+        # Les facettes OU : combien élargissent la requête, et celles qui n'y sont pas.
+        "facets_federated": fed["or_facets"],
+        "facets_not_shown": fed["untranslated"],
+        "facets_skipped": fed["skipped"],
+        # Plus jamais vrai : l'aperçu ne lance rien. Gardé pour les clients qui le lisent.
+        "ingesting_background": False,
+        # Ce que l'action d'ingestion prendrait : les notices que la bibliothèque n'a pas.
+        "ingest": {"route": f"/user-scenarios/{scenario_id}/search/live/ingest", "new_count": new_count},
     }
+
+
+#: Les champs d'une notice de l'aperçu que l'ingestion accepte du client, et rien d'autre.
+_LIVE_RECORD_FIELDS = ("title", "abstract", "doi", "year", "authors", "journal", "url",
+                       "external_id", "source_name")
+
+
+#: Le nom d'une base dans l'aperçu, et la `source` que la recherche écrit pour elle. La
+#: facette des préprints s'appelle « Preprints » dans le panneau et `preprint` en base :
+#: écrite `preprints`, la notice échappait à `preprint_sql` (qui lit `source IN
+#: ('preprint', ...)`) et au compte PRISMA des préprints.
+_LIVE_RECORD_SOURCES = {"pubmed": "pubmed", "openalex": "openalex", "crossref": "crossref",
+                        "europepmc": "europepmc", "preprints": "preprint"}
+
+#: Le nom sous lequel une notice ajoutée depuis l'aperçu est mémorisée dans
+#: `scenario_additions`, à la place du fichier d'un ajout par téléversement.
+LIVE_PANEL_ADDITION = "live search panel"
+
+
+def _live_record_source(source_name: str | None) -> str:
+    """La `source` sous laquelle une notice de l'aperçu entre en bibliothèque : celle que la
+    recherche écrit pour la même base (`pubmed`, `openalex`, `crossref`, `europepmc`,
+    `preprint`)."""
+    s = (source_name or "").strip().lower().replace(" ", "")
+    return _LIVE_RECORD_SOURCES.get(s, "live")
+
+
+def ingest_live_records(scenario_id: str, records: list[dict], include: bool = False) -> dict[str, Any]:
+    """Les notices d'un aperçu que la personne a choisi d'ajouter, et elles seules : en
+    bibliothèque (`_ingest_doc_direct`, la même écriture que la recherche), liées au
+    scénario sans score (le scoring automatique les note), incluses à la main si demandé.
+    Jamais un populate. Rend un rapport par notice et les comptes.
+
+    Chaque notice est un AJOUT À LA MAIN, mémorisé dans `scenario_additions` dans la même
+    transaction que son lien, comme un fichier téléversé (`additions.add_records`) : la
+    recherche suivante supprime les liens qu'elle n'apparie pas, sauf les décisions d'un
+    relecteur et les ajouts à la main. Sans cette mémoire, une notice ajoutée par le bouton
+    (un résultat Crossref par mots-clés, une notice sans résumé) quittait le corpus à la
+    première relance, en silence, et la carte PRISMA ne la comptait nulle part."""
+    from .double_blind import _write_ars_screening          # lazy: double_blind is loaded after this module
+    out: list[dict] = []
+    added = already = failed = 0
+    for i, rec in enumerate(records or []):
+        if not isinstance(rec, dict):
+            continue
+        rec = {k: rec.get(k) for k in _LIVE_RECORD_FIELDS}
+        title = sanitize_db_text(str(rec.get("title") or "").strip())
+        if not title:
+            failed += 1
+            out.append({"status": "failed", "error": "no title"})
+            continue
+        doi = _normalize_doi(rec.get("doi")) if rec.get("doi") else None
+        ext_id = str(rec.get("external_id") or "").strip() or doi or None
+        authors = rec.get("authors")
+        if isinstance(authors, list):
+            authors = ", ".join(str(a) for a in authors if a)
+        try:
+            year = int(rec["year"]) if rec.get("year") not in (None, "") else None
+        except (TypeError, ValueError):
+            year = None
+        try:
+            _src = _live_record_source(rec.get("source_name"))
+            doc_id, is_new = _ingest_doc_direct(
+                source=_src, title=title,
+                abstract=sanitize_db_text(rec.get("abstract")) if rec.get("abstract") else None,
+                year=year, url=rec.get("url"), external_id=ext_id, doi=doi,
+                authors=authors or None, journal=rec.get("journal") or None,
+                # Le type que la recherche écrit pour la facette des préprints.
+                source_type="preprint" if _src == "preprint" else "article")
+        except Exception as e:                               # noqa: BLE001 - une notice, dite
+            logger.warning(f"ingest_live_records {scenario_id}: {e}")
+            failed += 1
+            out.append({"title": title, "status": "failed", "error": redact_keys(e)[:200]})
+            continue
+        if doc_id is None:
+            failed += 1
+            out.append({"title": title, "status": "failed", "error": "not ingested"})
+            continue
+        with engine.begin() as c:
+            linked = c.execute(text("""
+                INSERT INTO article_scenarios (document_id, scenario_id, similarity_score)
+                VALUES (:d, :s, NULL)
+                ON CONFLICT (document_id, scenario_id) DO NOTHING
+                RETURNING document_id
+            """), {"d": doc_id, "s": scenario_id}).scalar()
+            # L'ajout à la main, mémorisé avec le lien. Un ajout déjà mémorisé (un fichier
+            # téléversé) garde sa provenance.
+            c.execute(text("""
+                INSERT INTO scenario_additions (scenario_id, document_id, filename)
+                VALUES (:s, :d, :f)
+                ON CONFLICT (scenario_id, document_id) DO NOTHING
+            """), {"s": scenario_id, "d": doc_id, "f": LIVE_PANEL_ADDITION})
+            if include and linked is not None:
+                _write_ars_screening(c, scenario_id, doc_id, "included", None,
+                                     "Added by hand from the live search panel")
+        if linked is not None:
+            added += 1
+        else:
+            already += 1
+        out.append({"id": int(doc_id), "title": title, "doi": doi, "status": "added" if linked is not None
+                    else "already_in_corpus", "new_document": bool(is_new)})
+    # Les liens nouveaux attendent un score : le scoring automatique les note sans délai.
+    scored = False
+    if added:
+        try:
+            from .relevance import score_new_links           # lazy: relevance is loaded after this module
+            scored = bool(score_new_links(scenario_id))
+        except Exception as e:                               # noqa: BLE001 - jamais bloquant
+            logger.warning(f"ingest_live_records {scenario_id} scoring: {e}")
+    return {"scenario_id": scenario_id, "received": len(records or []), "added": added,
+            "already_in_corpus": already, "failed": failed, "scoring_started": scored, "records": out}
+
+
+@app.post("/user-scenarios/{scenario_id}/search/live/ingest")
+def ingest_live_search_records(scenario_id: str, payload: dict,
+                               _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Ajoute au corpus les notices de l'aperçu données dans `records` (celles de la réponse
+    de `POST .../search/live`, telles quelles), et elles seules. `include: true` les inclut
+    à la main. Au plus `LIVE_INGEST_MAX_RECORDS` notices par appel : tout ce qu'un aperçu
+    peut montrer. La borne de 200 refusait d'un bloc un aperçu de 214 nouvelles notices,
+    que le bouton envoie en un seul appel."""
+    from fastapi import HTTPException
+    _get_user_scenario_or_404(scenario_id)
+    records = (payload or {}).get("records")
+    if not isinstance(records, list) or not records:
+        raise HTTPException(status_code=422, detail="records: a non-empty list of preview records is expected")
+    if len(records) > LIVE_INGEST_MAX_RECORDS:
+        raise HTTPException(status_code=422,
+                            detail=f"records: at most {LIVE_INGEST_MAX_RECORDS} records per call")
+    return ingest_live_records(scenario_id, records, include=bool((payload or {}).get("include")))
 
 
 @app.get("/search/limits")
@@ -1162,7 +1361,10 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
                     "error": None if r.status_code == 200 else
                     f"HTTP {r.status_code}" + (f" {reason}" if reason else "") + " from the provider"}
         except Exception as e:
-            return {"source": name, "ok": False, "http": None,
+            # Un refus que `_ncbi_get` lève après ses essais porte sa réponse : son statut
+            # (429 : quota) reste dit, comme quand la réponse était rendue.
+            return {"source": name, "ok": False,
+                    "http": getattr(getattr(e, "response", None), "status_code", None),
                     "latency_ms": round((_t.time() - t0) * 1000), "count": None,
                     "error": redact_keys(f"{type(e).__name__}: {e}")[:200]}
 

@@ -1191,7 +1191,7 @@ export interface ScenarioPrisma {
      *  Counted in records_screened. */
     kept_reviewed_links?: number;
     /** Records the search did not match, kept because a reviewer added them by hand (an
-     *  uploaded file). Counted in records_screened. */
+     *  uploaded file, or the live search panel's add button). Counted in records_screened. */
     kept_added_links?: number;
     removed_not_matching?: number;
     removed_other_reasons?: number;
@@ -5131,9 +5131,19 @@ export interface LiveSearchResponse {
     fetched?: number;
     latency_ms?: number | null;
     error?: string;
+    /** The exact query this source received, and how the search derives that source's
+     *  query (whole, parts, reduced, keywords, skipped): the panel searches the question
+     *  the search sends. `query_note` says what the preview sends when the search sends
+     *  something a single query cannot (OpenAlex in parts). */
+    query_sent?: string;
+    query_how?: string;
+    query_note?: string;
   }>;
   source_raw_counts?: Record<string, number>;
+  /** Always false now: a preview launches nothing. The new records enter the corpus
+   *  through `ingestLiveRecords`, on request. */
   ingesting_background: boolean;
+  ingest?: { route: string; new_count: number };
 }
 
 export async function searchLive(
@@ -5141,10 +5151,36 @@ export async function searchLive(
   maxPerSource = 50,
 ): Promise<LiveSearchResponse> {
   const r = await safeFetch(
-    // `lang`: this starts a corpus build and the pipeline that follows it, so it carries
-    // the interface language like the other four entry points.
-    `${API_BASE_URL}/user-scenarios/${scenarioId}/search/live?max_per_source=${maxPerSource}&lang=${currentLang()}`,
+    // A preview: it builds nothing and starts nothing, so it carries no language.
+    `${API_BASE_URL}/user-scenarios/${scenarioId}/search/live?max_per_source=${maxPerSource}`,
     { method: 'POST', headers: authHeaders() },
+  );
+  if (!r.ok) throw new Error(httpMessage(r.status));
+  return r.json();
+}
+
+export interface LiveIngestReport {
+  scenario_id: string;
+  received: number;
+  added: number;
+  already_in_corpus: number;
+  failed: number;
+  scoring_started: boolean;
+  records: { id?: number; title?: string; status: string; error?: string }[];
+}
+
+/** Add the previewed records the reviewer chose to the corpus, and those only: never a
+ *  search, never a pipeline. The preview used to start the whole exhaustive search and
+ *  the paid pipeline as soon as one record was new (audit A2-05, A8-06). */
+export async function ingestLiveRecords(
+  scenarioId: string,
+  records: LiveSearchResult[],
+  include = false,
+): Promise<LiveIngestReport> {
+  const r = await safeFetch(
+    `${API_BASE_URL}/user-scenarios/${scenarioId}/search/live/ingest`,
+    { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ records, include }) },
   );
   if (!r.ok) throw new Error(httpMessage(r.status));
   return r.json();
