@@ -190,7 +190,7 @@ export const fr = {
         hours: "heures",
       },
       confirmResetSame: "Retour à la valeur du serveur ({value}) : rien ne change maintenant, le panneau cesse seulement de la remplacer.",
-      confirmProvider: "Dès le prochain appel, les appels par article, de rédaction et de l'assistant sont servis par {provider}. Les embeddings restent chez OpenAI, et le plafond quotidien et le frein comptent et retiennent les appels des deux.",
+      confirmProvider: "Dès le prochain appel, les appels par article, de rédaction et de l'assistant sont servis par {provider}. Les embeddings restent chez OpenAI, jamais plafonnés ; le plafond quotidien compte les appels de chat des deux fournisseurs, et le frein retient tous les appels.",
       confirmProviderPrices: "Prix par million de jetons, entrée / sortie : {changes}. Chaque fournisseur facture ses appels à son propre compte (ceux de Claude au crédit Anthropic), et la réflexion des modèles Claude de rédaction et de l'assistant est facturée en sortie.",
       confirmProviderPrice: "{role} de {old} à {new}",
       confirmEffortOpenAiOnly: "Claude sert les appels de chat en ce moment : ce réglage n'atteint que les modèles d'OpenAI, il ne change donc rien tant que le fournisseur n'y est pas ramené.",
