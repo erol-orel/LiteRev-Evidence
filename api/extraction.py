@@ -1086,18 +1086,58 @@ def needs_extraction_sql(doc: str = "d") -> str:
     `_cut_under_smaller_limit` reads it): with the module's EXTRACTION_MAX_CHARS here, a limit
     raised in the panel listed the cut papers for a re-read that every claim then refused as
     no longer needed, run after run, and the panel said so."""
+    return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
+            f" AND {extraction_text_sql(doc)}"
+            f" AND {_would_read_sql(doc, fulltext_settled_sql(doc))}, FALSE)")
+
+
+def _would_read_sql(doc: str, settled: str) -> str:
+    """The extraction-state half of `_would_need_extraction` in SQL, with `settled` the SQL
+    of "the full text's outcome is definitive" (the column's rule, or TRUE for a paper whose
+    attempts were spent reading it, `_given_up`). Pure but for the text limit in force."""
     held = has_fulltext_chunk_sql(doc)
-    settled = fulltext_settled_sql(doc)
     ex = f"{doc}.extraction_json"
     version = _json_int_sql(ex, "v", 0)
     cut_at = _json_int_sql(ex, "max_chars", _LEGACY_MAX_CHARS)
     limit = int(extraction_max_chars())
-    return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
-            f" AND {extraction_text_sql(doc)}"
-            f" AND (CASE WHEN jsonb_typeof({ex}) IS DISTINCT FROM 'object' THEN {settled}"
+    return (f"(CASE WHEN jsonb_typeof({ex}) IS DISTINCT FROM 'object' THEN {settled}"
             f" WHEN {version} < {EXTRACTION_VERSION} THEN {settled}"
-            f" ELSE {held} AND {ex}->'truncated' = 'true'::jsonb AND {cut_at} < {limit} END),"
-            f" FALSE)")
+            f" ELSE {held} AND {ex}->'truncated' = 'true'::jsonb AND {cut_at} < {limit} END)")
+
+
+def given_up_sql(doc: str = "d") -> str:
+    """`_given_up` in SQL: the run would read this article and has stopped trying,
+    `_MAX_ATTEMPTS` failures, its full text taken as settled. TRUE or FALSE, never NULL.
+    Held to the Python by the agreement matrix of
+    tests/test_extraction_status_is_counted_in_sql.py."""
+    return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) >= {_MAX_ATTEMPTS}"
+            f" AND {extraction_text_sql(doc)}"
+            f" AND {_would_read_sql(doc, 'TRUE')}, FALSE)")
+
+
+def waiting_for_fulltext_sql(doc: str = "d") -> str:
+    """`_waiting_for_fulltext` in SQL: attempts left, the full text's outcome not settled
+    (which also says the full-text step fetches it: another context is settled), an
+    abstract to read, and no extraction of the current version. TRUE or FALSE, never NULL."""
+    ex = f"{doc}.extraction_json"
+    return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
+            f" AND NOT {fulltext_settled_sql(doc)}"
+            f" AND LENGTH(TRIM(COALESCE({doc}.abstract, ''))) >= {_MIN_ABSTRACT_CHARS}"
+            f" AND (jsonb_typeof({ex}) IS DISTINCT FROM 'object'"
+            f" OR {_json_int_sql(ex, 'v', 0)} < {EXTRACTION_VERSION}), FALSE)")
+
+
+def upgradable_sql(doc: str = "d") -> str:
+    """`_upgradable` in SQL: read from its abstract, attempts left, not due anyway, and a
+    stored full text the extraction would READ (`fulltext_readable_sql`). The probe of the
+    chunks sits last, behind a CASE, so that it runs for the few rows that pass the rest;
+    asked in a statement of its own, never in the counts' scan. TRUE or FALSE, never NULL."""
+    ex = f"{doc}.extraction_json"
+    return (f"(CASE WHEN COALESCE(jsonb_typeof({ex}) = 'object' AND {ex}->>'source' = 'abstract'"
+            f" AND COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
+            f" AND {has_fulltext_chunk_sql(doc)}"
+            f" AND NOT {needs_extraction_sql(doc)}, FALSE)"
+            f" THEN {fulltext_readable_sql(doc)} ELSE FALSE END)")
 
 
 _ARTICLE_ROWS_SQL = f"""
@@ -1937,61 +1977,154 @@ def _fulltext_retry_hours() -> float:
         return 6.0
 
 
+#: The counts of `extraction_status`, each a FILTER over the per-row flags of
+#: `_status_flags_sql`, in the order the panel reads them.
+_STATUS_COUNTS = {
+    "n_relevant": "TRUE",
+    "n_extracted": "done",
+    "n_from_fulltext": "done AND source = 'fulltext'",
+    "n_from_abstract": "done AND source = 'abstract'",
+    # Of the relevant, those the next run reads; of them, those already extracted that it
+    # reads again: a newer extraction version, or a text cut under a smaller limit than
+    # today's.
+    "n_pending": "needs",
+    "n_to_reread": "needs AND done",
+    # Read once: an article whose full text is not settled yet waits for it, instead of
+    # being read from its abstract now and again when its text arrives. Of them, those whose
+    # last attempt ended in an error (a source that did not answer): asked again by itself
+    # once FULLTEXT_ERROR_RETRY_S has passed, then read once.
+    "n_waiting_fulltext": "waiting",
+    "n_waiting_fulltext_error": "waiting AND outcome = 'error'",
+    # Left alone after `_MAX_ATTEMPTS` failures, split between the never read and those
+    # holding an earlier extraction (kept) whose re-read failed: from the full text that
+    # arrived since, under a newer extraction version, or from a text cut under a smaller
+    # limit than today's (audit A5-07). Of them, those whose calls timed out _MAX_TIMEOUTS
+    # times in a row: a timed-out answer is billed, so they are not asked again by themselves.
+    "n_given_up": "given_up",
+    "n_given_up_unread": "given_up AND NOT done",
+    "n_given_up_reread": "given_up AND done",
+    "n_given_up_timeout": f"given_up AND timeouts >= {_MAX_TIMEOUTS}",
+    # Read through the condensed retry: at most _CONDENSED_MAX_OBSERVATIONS rows kept. Answers
+    # cut at their ceiling whose complete rows were kept, from that one call. Read from a
+    # text cut at the size limit: the end of the paper was not read.
+    "n_condensed": "done AND condensed",
+    "n_salvaged": "done AND salvaged",
+    "n_truncated": "done AND truncated",
+}
+
+
+def _status_flags_sql() -> str:
+    """One row per relevant article, the flags `extraction_status` counts: the SQL twins of
+    `_needs_extraction`, `_waiting_for_fulltext` and `_given_up`, and the few scalars of the
+    extraction it reads. Nothing of the extraction itself leaves the database. Built at the
+    call: the twins read the text limit in force."""
+    ex = "d.extraction_json"
+
+    def _is_true(key: str) -> str:
+        # `ex.get(key) is True`: the JSON true, not the string "true".
+        return f"COALESCE({ex}->'{key}' = 'true'::jsonb, FALSE)"
+
+    # The columns the twins read, the extraction detoasted ONCE per row: `|| '{}'` hands
+    # back the value read whole (or an array for a non-object, which no twin reads as one),
+    # and OFFSET 0 keeps the subquery from being folded into the outer one, where each of
+    # the twenty-odd reads of `extraction_json` would decompress it again (100 ms for a
+    # thousand 16 KB extractions, against about 20 ms read once).
+    return f"""
+        SELECT COALESCE(jsonb_typeof({ex}) = 'object', FALSE) AS done,
+               {ex}->>'source' AS source,
+               {needs_extraction_sql('d')} AS needs,
+               {waiting_for_fulltext_sql('d')} AS waiting,
+               {given_up_sql('d')} AS given_up,
+               d.fulltext_outcome AS outcome,
+               COALESCE(d.extraction_timeouts, 0) AS timeouts,
+               {_is_true('condensed')} AS condensed,
+               {_is_true('salvaged')} AS salvaged,
+               {_is_true('truncated')} AS truncated,
+               CASE WHEN jsonb_typeof({ex}->'observations') = 'array'
+                    THEN jsonb_array_length({ex}->'observations') ELSE 0 END AS n_obs,
+               {_json_int_sql(ex, 'n_rows_dropped', 0)} AS rows_dropped
+        FROM (
+            SELECT d.id, d.abstract, d.extraction_attempts, d.extraction_timeouts,
+                   d.has_fulltext_chunk, d.project_context, d.fulltext_outcome,
+                   d.fulltext_errors, d.fulltext_checked_at,
+                   d.extraction_json || '{{}}'::jsonb AS extraction_json
+            FROM literature_document d
+            JOIN article_scenarios ars ON ars.document_id = d.id
+            WHERE ars.scenario_id = :sid AND {relevant_gate_sql('d', 'ars', ':thr')}
+            OFFSET 0
+        ) d
+    """
+
+
+def extraction_counts(scenario_id: str, threshold: float | None = None) -> dict[str, int]:
+    """The counts of `extraction_status`, over EVERY relevant article, in SQL: two
+    statements, one scan of the subset for the flags and one for the re-reads on offer.
+
+    It loaded every relevant article's whole extraction (`_relevant_rows`) to count it, and
+    two pollers asked for it every 3 to 4 seconds for the whole of a run (audit A5-03): the
+    observations, quotes and coverage of a thousand papers crossed the connection and were
+    parsed into Python a thousand times an hour, to give twenty integers. The Python
+    predicates stay the job's (`_run_rows`); their twins here are held to them by an
+    agreement matrix (tests/test_extraction_status_is_counted_in_sql.py)."""
+    thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
+    counts = ",\n".join(f"COUNT(*) FILTER (WHERE {pred}) AS {name}" for name, pred in _STATUS_COUNTS.items())
+    with engine.connect() as conn:
+        head = conn.execute(text(f"""
+            SELECT {counts},
+                   COALESCE(SUM(n_obs) FILTER (WHERE done), 0) AS n_observations,
+                   COALESCE(SUM(rows_dropped) FILTER (WHERE done), 0) AS n_rows_dropped
+            FROM ({_status_flags_sql()}) f
+        """), {"sid": scenario_id, "thr": thr}).mappings().first() or {}
+        # Les relectures depuis le texte intégral offertes : leur sonde des morceaux reste
+        # hors du balayage des comptes, qu'elle priverait de ses plans parallèles.
+        n_upgradable = conn.execute(text(f"""
+            SELECT COUNT(*)
+            FROM literature_document d
+            JOIN article_scenarios ars ON ars.document_id = d.id
+            WHERE ars.scenario_id = :sid AND {relevant_gate_sql('d', 'ars', ':thr')}
+              AND d.extraction_json->>'source' = 'abstract' AND {has_fulltext_chunk_sql('d')}
+              AND {upgradable_sql('d')}
+        """), {"sid": scenario_id, "thr": thr}).scalar()
+    out = {k: int(v or 0) for k, v in dict(head).items()}
+    out["n_upgradable"] = int(n_upgradable or 0)
+    return out
+
+
 def extraction_status(scenario_id: str) -> dict[str, Any]:
-    """Where the scenario stands, counted over ALL its relevant articles."""
-    rows = _relevant_rows(scenario_id)
-    done = [r for r in rows if isinstance(r.get("extraction_json"), dict)]
-    pending = [r for r in rows if _needs_extraction(r)]
-    n_upgradable = sum(1 for r in rows if _upgradable(r))
+    """Where the scenario stands, counted over ALL its relevant articles, in SQL
+    (`extraction_counts`)."""
+    c = extraction_counts(scenario_id)
+    n_upgradable = c["n_upgradable"]
     with _jobs_lock:
         job = dict(_jobs.get(scenario_id) or {})
     _started, _finished = _extraction_marks(scenario_id)
     _stale = scores_stale_since(scenario_id)
     return {
         "scenario_id": scenario_id,
-        "n_relevant": len(rows),
-        "n_extracted": len(done),
-        "n_from_fulltext": sum(1 for r in done if r["extraction_json"].get("source") == "fulltext"),
-        "n_from_abstract": sum(1 for r in done if r["extraction_json"].get("source") == "abstract"),
-        "n_pending": len(pending),
-        # Of the pending, those already extracted that the next run reads again: a newer
-        # extraction version, or a text cut under a smaller limit than today's.
-        "n_to_reread": sum(1 for r in pending if isinstance(r.get("extraction_json"), dict)),
-        # Read once: an article whose full text is not settled yet waits for it, instead of
-        # being read from its abstract now and again when its text arrives.
-        "n_waiting_fulltext": sum(1 for r in rows if _waiting_for_fulltext(r)),
-        # Of them, those whose last attempt ended in an error (a source that did not answer):
-        # asked again by itself once FULLTEXT_ERROR_RETRY_S has passed, then read once.
-        "n_waiting_fulltext_error": sum(1 for r in rows if _waiting_for_fulltext(r)
-                                        and r.get("fulltext_outcome") == "error"),
+        "n_relevant": c["n_relevant"],
+        "n_extracted": c["n_extracted"],
+        "n_from_fulltext": c["n_from_fulltext"],
+        "n_from_abstract": c["n_from_abstract"],
+        "n_pending": c["n_pending"],
+        "n_to_reread": c["n_to_reread"],
+        "n_waiting_fulltext": c["n_waiting_fulltext"],
+        "n_waiting_fulltext_error": c["n_waiting_fulltext_error"],
         "fulltext_retry_hours": _fulltext_retry_hours(),
         # Read from the abstract, and a full text is stored now: read again ONLY when asked
         # (`reread_fulltext`), at about this price.
         "n_upgradable": n_upgradable,
         "upgrade_estimate_usd": (round(n_upgradable * fulltext_call_cost_usd(), 2) if n_upgradable else 0.0),
-        "n_observations": sum(len(r["extraction_json"].get("observations") or []) for r in done),
-        # Left alone after `_MAX_ATTEMPTS` failures, split between the never read and those
-        # holding an earlier extraction (kept) whose re-read failed: from the full text that
-        # arrived since, under a newer extraction version, or from a text cut under a smaller
-        # limit than today's (audit A5-07).
-        "n_given_up": sum(1 for r in rows if _given_up(r)),
-        "n_given_up_unread": sum(1 for r in rows if _given_up(r)
-                                 and not isinstance(r.get("extraction_json"), dict)),
-        "n_given_up_reread": sum(1 for r in rows if _given_up(r)
-                                 and isinstance(r.get("extraction_json"), dict)),
-        # Of the given up, those whose calls timed out _MAX_TIMEOUTS times in a row: a timed-out
-        # answer is billed, so they are not asked again by themselves.
-        "n_given_up_timeout": sum(1 for r in rows if _given_up(r)
-                                  and int(r.get("extraction_timeouts") or 0) >= _MAX_TIMEOUTS),
-        # Read through the condensed retry: at most _CONDENSED_MAX_OBSERVATIONS rows kept.
-        "n_condensed": sum(1 for r in done if r["extraction_json"].get("condensed") is True),
-        # Answers cut at their ceiling whose complete rows were kept, from that one call.
-        "n_salvaged": sum(1 for r in done if r["extraction_json"].get("salvaged") is True),
-        # Read from a text cut at the size limit: the end of the paper was not read.
-        "n_truncated": sum(1 for r in done if r["extraction_json"].get("truncated") is True),
+        "n_observations": c["n_observations"],
+        "n_given_up": c["n_given_up"],
+        "n_given_up_unread": c["n_given_up_unread"],
+        "n_given_up_reread": c["n_given_up_reread"],
+        "n_given_up_timeout": c["n_given_up_timeout"],
+        "n_condensed": c["n_condensed"],
+        "n_salvaged": c["n_salvaged"],
+        "n_truncated": c["n_truncated"],
         "max_chars": extraction_max_chars(),
         # Rows of the answers that named no sheet the template has, or no covariate.
-        "n_rows_dropped": sum(int(r["extraction_json"].get("n_rows_dropped") or 0) for r in done),
+        "n_rows_dropped": c["n_rows_dropped"],
         "running": bool(job.get("running")),
         "job": ({**{k: job.get(k, 0) for k in _JOB_COUNTS}, "paused": job.get("paused"),
                  "paused_at": job.get("paused_at"),

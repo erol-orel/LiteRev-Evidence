@@ -31,7 +31,7 @@ from fastapi.responses import Response
 from .codebook import get_codebook, unmapped_labels
 from .core import app
 from .diseases import NOT_STATED, fold_disease, spellings_text
-from .extraction import extraction_digest, extraction_status
+from .extraction import extraction_digest
 from .extraction_review import review_summary
 from .geography import geography
 from .pooling import pooled_estimates
@@ -208,7 +208,8 @@ def build_extraction_report(scenario_id: str, lang: str = "en") -> dict[str, Any
     S = _S["fr" if str(lang).lower().startswith("fr") else "en"]
     scenario = _get_user_scenario_or_404(scenario_id)
     thr = _get_scenario_threshold(scenario_id)
-    status = extraction_status(scenario_id)
+    # The extraction's status was read here and never used (audit A5-23): the digest says
+    # everything the report states.
     digest = extraction_digest(scenario_id, thr)
     if not digest.get("complete") or not digest.get("n_extracted"):
         raise HTTPException(status_code=409, detail="Nothing is extracted yet: there is nothing to report.")
