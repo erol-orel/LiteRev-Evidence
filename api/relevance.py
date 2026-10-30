@@ -992,8 +992,9 @@ EMPTY_SCORING_CAUSES = ("nothing_to_embed", "no_openai_key", "brake", "openai_pa
 #: Les pauses que l'interface dit dans sa langue (`pause_kind`), reconnues à la raison que
 #: `core._openai_pause_reason` rend : une phrase ANGLAISE, écrite par qui pose la pause, que
 #: la page française recopiait telle quelle au milieu de sa phrase. Dans l'ordre :
-#:   quota         le disjoncteur du quota (core._trip_openai_cooldown, sans raison propre :
-#:                 OpenAI a dit le crédit du compte épuisé) ;
+#:   quota         le disjoncteur du quota (core._pause_openai_account, sans raison propre :
+#:                 OpenAI a dit le crédit du compte épuisé ; commun, ou du seul rôle embedding
+#:                 quand Claude sert le chat, #434) ;
 #:   disabled      l'interrupteur OPENAI_ENABLED=0 (llm_usage._refusal) ;
 #:   refused       la clé ou le modèle refusé par le fournisseur (core._pause_after_llm_error).
 #: Une pause qu'aucune ne reconnaît est `other`, dite avec sa raison brute en détail
