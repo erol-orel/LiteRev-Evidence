@@ -2149,7 +2149,8 @@ def _wrap(create, purpose: str, kind: str, timeout: float = DEFAULT_CALL_TIMEOUT
                                f"asked again on {again['model']}")
                 _check_for(purpose, scope, embedding)
                 try:
-                    resp = _claude().create(again, timeout=_call_timeout(again, timeout))
+                    resp = _claude().create(again, timeout=_call_timeout(again, timeout),
+                                            max_retries=max_retries)
                 except Exception as exc2:
                     _end_of_failed_call(f"{purpose}:{kind}", again["model"], exc2)
                     raise
@@ -2255,7 +2256,8 @@ def instrument_async(client, purpose: str):
                                    f"asked again on {again['model']}")
                     _check_for(purpose, scope, kind == "embeddings")
                     try:
-                        resp = await _claude().acreate(again, timeout=_call_timeout(again, timeout))
+                        resp = await _claude().acreate(again, timeout=_call_timeout(again, timeout),
+                                                       max_retries=retries)
                     except Exception as exc2:
                         _end_of_failed_call(f"{purpose}:{kind}", again["model"], exc2)
                         raise
