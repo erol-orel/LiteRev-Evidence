@@ -4997,8 +4997,15 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # 30 octobre 2026), et elles passent ; aucun article scoré (les embeddings refusés),
         # et rien n'est pertinent : la carte le dit, au lieu de « réglez le seuil »
         # (`pipeline_enrich_gate`).
+        # La notation a-t-elle échoué ? L'étape d'embedding arrêtée par une pause, l'étape de
+        # score en erreur, ou les embeddings en pause à cet instant (un corpus sans score dont
+        # la notation n'a pas échoué attend le seuil, comme avant).
+        _steps_now = (_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps") or {}
+        _scoring_failed = (bool((_steps_now.get("embed") or {}).get("stopped"))
+                           or (_steps_now.get("semantic_scoring") or {}).get("status") == "error"
+                           or _openai_pause_reason("embedding") is not None)
         try:
-            _gate = pipeline_enrich_gate(scenario_id, _enrich_scope)
+            _gate = pipeline_enrich_gate(scenario_id, _enrich_scope, scoring_failed=_scoring_failed)
         except Exception as _e_gate:                          # noqa: BLE001 - l'ancienne règle
             logger.warning(f"Pipeline {scenario_id}: porte de l'enrichissement illisible ({_e_gate})")
             _gate = enrich_gate(_enrich_scope, bool(scenario_threshold_info(scenario_id)["chosen"]),

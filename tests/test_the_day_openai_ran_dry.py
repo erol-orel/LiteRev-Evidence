@@ -32,9 +32,14 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def test_nothing_scored_is_unranked_whatever_the_threshold():
     for chosen in (False, True):
-        gate = ST.enrich_gate("relevant", chosen, total=2377, scored=0, relevant=0, auto_max=1500)
+        gate = ST.enrich_gate("relevant", chosen, total=2377, scored=0, relevant=0, auto_max=1500,
+                              scoring_failed=True)
         assert gate["waits"] and gate["unranked"] and gate["reason"] == ST.ENRICH_UNRANKED_REASON
         assert not gate["auto"]
+    # Nothing scored without a failed scoring (a corpus not scored yet) is not "unranked": the
+    # default keeps nothing, so it waits for a chosen threshold, as before.
+    gate = ST.enrich_gate("relevant", False, total=10, scored=0, relevant=0, auto_max=1500)
+    assert gate["waits"] and not gate["unranked"] and gate["reason"] == ST.ENRICH_WAIT_REASON
 
 
 def test_a_small_relevant_set_runs_alone_and_a_large_one_waits():
@@ -48,6 +53,8 @@ def test_a_small_relevant_set_runs_alone_and_a_large_one_waits():
     assert not chosen["waits"] and not chosen["auto"], "a chosen threshold is not an automatic run"
     never = ST.enrich_gate("relevant", False, total=10, scored=10, relevant=3, auto_max=0)
     assert never["waits"], "0 waits always, as before the decision"
+    none_kept = ST.enrich_gate("relevant", False, total=10, scored=10, relevant=0, auto_max=1500)
+    assert none_kept["waits"] and not none_kept["auto"], "the default keeps nothing: a threshold to choose"
     everything = ST.enrich_gate("all", False, total=10, scored=0, relevant=0, auto_max=1500)
     assert not everything["waits"] and not everything["unranked"], "the `all` scope never waited"
 
@@ -65,7 +72,8 @@ def test_the_bound_reads_the_environment(monkeypatch):
 
 def test_the_pipeline_reads_the_gate_and_says_unranked():
     src = (ROOT / "api" / "pipeline.py").read_text(encoding="utf-8")
-    assert "pipeline_enrich_gate(scenario_id, _enrich_scope)" in src
+    assert "pipeline_enrich_gate(scenario_id, _enrich_scope, scoring_failed=_scoring_failed)" in src
+    assert '(_steps_now.get("embed") or {}).get("stopped")' in src
     assert '["unranked"] = True' in src and '["waiting_threshold_articles"]' in src
     assert "_mark_ranked(scenario_id)" in src
     assert 'scenario_threshold_info(scenario_id)["chosen"]\n' not in src.split("pipeline_enrich_gate(scenario_id")[1][:200]
