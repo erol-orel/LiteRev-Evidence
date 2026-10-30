@@ -105,12 +105,48 @@ def _env_reasoning_effort() -> str:
     return llm_usage._env_reasoning_effort() or "default"
 
 
+#: The providers that can answer the chat roles (llm_usage.PROVIDERS is this tuple).
+PROVIDER_CHOICES = ("openai", "anthropic")
+_warned_env: set[str] = set()
+
+
+def _env_choice(name: str, choices: tuple[str, ...], default: str) -> str:
+    """A choice read from the environment; a value outside `choices` means `default`, with one
+    warning per process."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in choices:
+        return raw
+    if name not in _warned_env:
+        _warned_env.add(name)
+        logger.warning(f"{name}={raw!r} is not one of {', '.join(choices)}; using {default!r}")
+    return default
+
+
+def _provider_ready(value: Any) -> str | None:
+    """Why the chat roles cannot be switched to `value` now, or None. Anthropic needs its key
+    (checked by presence, never read) and its SDK on the server: a switch without either would
+    refuse every chat call. Checked when the panel sets the value, not when a stored one is
+    read: a key removed later fails loudly, as a key error, never as a silent switch back."""
+    if value != "anthropic":
+        return None
+    if not (os.getenv("ANTHROPIC_API_KEY") or "").strip():
+        return "ANTHROPIC_API_KEY is not set on the server"
+    import importlib.util
+    if importlib.util.find_spec("anthropic") is None:
+        return "the anthropic package is not installed on the server"
+    return None
+
+
 # ── The allowlist ────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class Setting:
     """One setting the admin panel may change. `kind` is usd (dollars, two decimals), int,
     bool or choice. `env` reads the server's value (its environment, else the code default),
-    exactly as the code read it before this layer. `applies` says when a change takes effect."""
+    exactly as the code read it before this layer. `applies` says when a change takes effect.
+    `requires`, when set, is asked about a valid value the panel sets: the reason the server
+    cannot take it now (refused, 422), or None."""
     name: str
     kind: str
     default: Any
@@ -121,6 +157,7 @@ class Setting:
     maximum: float | None = None
     choices: tuple[str, ...] = field(default_factory=tuple)
     unit: str = ""
+    requires: Callable[[Any], str | None] | None = None
 
     def validate(self, raw: Any) -> Any:
         """The value, typed, or ValueError saying why not. Strict: a boolean is not a number,
@@ -189,14 +226,18 @@ REASONING_CHOICES = ("none", "low", "medium", "high", "xhigh", "max", "default")
 
 SETTINGS: dict[str, Setting] = {s.name: s for s in (
     Setting("LLM_DAILY_COST_BUDGET_USD", "usd", 10.0, _env_budget,
-            "Every chat call (the chat models: per-article, writing, assistant) is refused once "
-            "the Geneva day's chat spend reaches this many dollars; the embeddings are neither "
-            "counted nor refused. 0 means no ceiling.",
+            "Every chat call (the chat models, OpenAI or Claude: per-article, writing, "
+            "assistant) is refused once the Geneva day's chat spend reaches this many dollars; "
+            "the embeddings are neither counted nor refused. 0 means no ceiling.",
             "immediate", minimum=0, maximum=500, unit="USD"),
     Setting("OPENAI_PAUSED", "bool", False, lambda: _env_flag("OPENAI_PAUSED", False),
-            "Emergency brake: while on, every paid OpenAI call (chat and embeddings) is refused "
-            "and every pass stops at its next call.",
+            "Emergency brake: while on, every paid LLM call (OpenAI or Claude, chat and embeddings) "
+            "is refused and every pass stops at its next call.",
             "immediate"),
+    Setting("LLM_PROVIDER", "choice", "openai",
+            lambda: _env_choice("LLM_PROVIDER", PROVIDER_CHOICES, "openai"),
+            "Which provider answers the chat calls (bulk, write, chat); embeddings stay on OpenAI.",
+            "next_call", choices=PROVIDER_CHOICES, requires=_provider_ready),
     Setting("PICO_AUTOEXTRACT_ENABLED", "bool", True, lambda: _env_flag("PICO_AUTOEXTRACT_ENABLED", True),
             "The background worker's automatic PICO extraction of the relevant articles; "
             "checked at each cycle (every 30 seconds).",
@@ -417,6 +458,11 @@ def validate(changes: Any) -> dict[str, Any]:
             clean[name] = setting.validate(raw)
         except ValueError as e:
             errors[name] = str(e)
+            continue
+        if setting.requires is not None:
+            why = setting.requires(clean[name])
+            if why:
+                errors[name] = why
     if errors:
         raise SettingsRejected(errors)
     return clean

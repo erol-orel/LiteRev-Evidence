@@ -125,6 +125,7 @@ export function assistantErrorMessage(code: string): string {
     case "budget_exhausted": return tStandalone("errors.assistantBudget");
     case "llm_disabled": return tStandalone("errors.assistantOff");
     case "model_unavailable": return tStandalone("errors.assistantModel");
+    case "declined": return tStandalone("errors.assistantDeclined");
     default: return code;
   }
 }
@@ -5071,7 +5072,11 @@ export function askScenarioRagStreamFiltered(
               } else if (parsed.cut === true) {
                 callbacks.onCut?.();
               } else if (parsed.error) {
+                // An error ends the answer: the server sends no `done` after it, and the end of
+                // the stream must not call `onDone` either, which archives the text received so
+                // far as a finished answer (a declined or failed partial).
                 callbacks.onError(assistantErrorMessage(String(parsed.error)));
+                return;
               }
             } catch {}
           }

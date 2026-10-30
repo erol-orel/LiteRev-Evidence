@@ -1523,10 +1523,13 @@ def _detect_variables_lang(variables: dict) -> str:
     return "en" if en > fr else "fr"
 
 
-def _translate_batch(client, texts: list, lang_name: str, may_split: bool = True) -> list:
+def _translate_batch(client, texts: list, lang_name: str, may_split: bool = True,
+                     model: str | None = None) -> list:
     """Un appel de traduction. Coupé au plafond, le lot est scindé en deux moitiés, chacune
     demandée une fois : une traduction coupée n'est pas une traduction plus courte. LÈVE
-    sur toute autre panne et sur une réponse de mauvaise forme."""
+    sur toute autre panne et sur une réponse de mauvaise forme. `model` : celui que
+    l'appelant a lu une fois (les deux moitiés vont au même), le modèle d'écriture sinon."""
+    model = model or _model("write")
     import json as _json
     sys = (f"You are a professional medical translator. Translate each string in the input "
            f"array to {lang_name}. Preserve medical/technical terms, units (e.g. /100k, mg, %), "
@@ -1537,7 +1540,7 @@ def _translate_batch(client, texts: list, lang_name: str, may_split: bool = True
     usr = _json.dumps({"items": list(texts)}, ensure_ascii=False)
     try:
         resp = client.chat.completions.create(
-            model=_model("write"),
+            model=model,
             messages=[{"role": "system", "content": sys}, {"role": "user", "content": usr}],
             temperature=0, seed=42, max_tokens=4000,
             response_format={"type": "json_object"},
@@ -1547,8 +1550,8 @@ def _translate_batch(client, texts: list, lang_name: str, may_split: bool = True
         if not may_split or len(texts) < 2:
             raise
         half = (len(texts) + 1) // 2
-        return (_translate_batch(client, texts[:half], lang_name, may_split=False)
-                + _translate_batch(client, texts[half:], lang_name, may_split=False))
+        return (_translate_batch(client, texts[:half], lang_name, may_split=False, model=model)
+                + _translate_batch(client, texts[half:], lang_name, may_split=False, model=model))
     items = out.get("items") if isinstance(out, dict) else None
     if isinstance(items, list) and len(items) == len(texts) and all(isinstance(x, str) for x in items):
         return items
@@ -1558,13 +1561,34 @@ def _translate_batch(client, texts: list, lang_name: str, may_split: bool = True
 
 #: La version du prompt de traduction. Une traduction que le modèle n'a pas su rendre (forme
 #: fausse, réponse coupée deux fois) est retenue avec elle dans `variables_i18n` : la
-#: redemander donnerait la même réponse (température 0), et elle l'était à chaque affichage
-#: (audit A2-20). Un prompt nouveau redemande une fois.
+#: redemander donnerait la même réponse (température 0 et graine, qu'un modèle OpenAI reçoit),
+#: et elle l'était à chaque affichage (audit A2-20). Un prompt nouveau redemande une fois.
 _TRANSLATE_PROMPT_VERSION = 1
-#: Ce que le dernier appel de traduction de CE fil a laissé : `final` vrai quand l'échec est
-#: déterministe. Posé par `_llm_translate_strings`, lu par `_translate_variables` juste après,
-#: dans le même fil ; un remplaçant de test qui ne le pose pas vaut « transitoire ».
+#: Les réponses inutilisables d'affilée qu'il faut, quand elles ne sont pas reproductibles
+#: (Claude, qui ne reçoit ni température ni graine, ou un modèle OpenAI qui raisonne :
+#: `llm_usage.answers_reproducible`), pour retenir la marque. Une seule, et un tirage malchanceux
+#: servait l'original pour de bon ; aucune, et un spec que le modèle ne sait pas traduire
+#: repayait un appel `write` (Claude Opus 5.5, avec sa réflexion) à chaque affichage.
+_TRANSLATE_STRIKES_UNREPRODUCIBLE = 2
+#: Ce que le dernier appel de traduction de CE fil a laissé : `final` vrai quand l'échec n'est
+#: pas une panne, `reproducible` quand la même demande redonnerait la même réponse. Posés par
+#: `_llm_translate_strings`, lus par `_translate_variables` juste après, dans le même fil ; un
+#: remplaçant de test qui ne les pose pas vaut « transitoire ».
 _translate_outcome = threading.local()
+
+
+def _translation_marker_holds(marker: object) -> bool:
+    """La marque d'une traduction impossible sert l'original sans appel : écrite pour ce prompt,
+    et sur une réponse reproductible ou après assez de réponses inutilisables d'affilée. Une
+    marque d'avant ce champ (`reproducible` absent) venait d'OpenAI à température 0."""
+    if not (isinstance(marker, dict) and marker.get("v") == _TRANSLATE_PROMPT_VERSION):
+        return False
+    if marker.get("reproducible", True):
+        return True
+    try:
+        return int(marker.get("strikes") or 0) >= _TRANSLATE_STRIKES_UNREPRODUCIBLE
+    except (TypeError, ValueError):
+        return False
 
 
 def _translation_marker_key(lang: str) -> str:
@@ -1578,13 +1602,18 @@ def _llm_translate_strings(texts: list, target_lang: str) -> list | None:
     mettait en cache COMME la traduction, si bien qu'une panne passagère figeait l'anglais
     dans l'affichage français jusqu'à la prochaine régénération du spec. `_translate_outcome.final`
     dit si l'échec se répétera (réponse de mauvaise forme, coupée deux fois) ou non (panne)."""
-    from llm_usage import MeteredOpenAI as _OAI, is_transient_llm_error
+    from llm_usage import MeteredOpenAI as _OAI, answers_reproducible, is_transient_llm_error
     _translate_outcome.final = False
+    # Read once: the model whose answers are judged reproducible is the one the batch is sent
+    # to, even if the provider is switched while it runs.
+    write_model = _model("write")
+    _translate_outcome.reproducible = answers_reproducible(write_model)
     if not texts:
         return texts
     lang_name = "English" if target_lang == "en" else "French"
     try:
-        return _translate_batch(_OAI(timeout=90.0, purpose="translate_strings"), list(texts), lang_name)
+        return _translate_batch(_OAI(timeout=90.0, purpose="translate_strings"), list(texts), lang_name,
+                                model=write_model)
     except Exception as e:
         _translate_outcome.final = not is_transient_llm_error(e)
         logger.warning(f"translate_strings failed ({'final' if _translate_outcome.final else 'transient'}): {e}")
@@ -1649,6 +1678,7 @@ def _translate_variables(variables: dict, target_lang: str) -> tuple[dict, bool]
     if not texts:
         return v, True
     _translate_outcome.final = False
+    _translate_outcome.reproducible = True
     translated = _llm_translate_strings(texts, target_lang)
     if not isinstance(translated, list) or len(translated) != len(texts):
         return v, False   # sécurité : ne jamais corrompre, et ne rien mettre en cache
@@ -1695,7 +1725,7 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
     if isinstance(cache.get(req), dict):
         return cache[req]
     _marker = cache.get(_translation_marker_key(req))
-    if isinstance(_marker, dict) and _marker.get("v") == _TRANSLATE_PROMPT_VERSION:
+    if _translation_marker_holds(_marker):
         # Le modèle n'a pas su traduire ce spec avec ce prompt : la même demande redonnerait
         # la même réponse. L'original est servi, sans appel, jusqu'à un prompt nouveau ou
         # une régénération (qui remet variables_i18n à NULL).
@@ -1704,8 +1734,17 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
     if not ok:
         # Un échec n'est pas une traduction : servi tel quel, NON mis en cache, pour que le
         # prochain affichage réessaie au lieu de resservir l'original pour toujours. Un
-        # échec DÉTERMINISTE, lui, est retenu avec la version du prompt (audit A2-20).
+        # échec qui n'est pas une panne, lui, est retenu avec la version du prompt (audit
+        # A2-20) : la marque sert l'original sans appel quand la réponse était reproductible,
+        # ou à la deuxième réponse inutilisable d'affilée quand elle ne l'était pas.
         if getattr(_translate_outcome, "final", False):
+            _reproducible = bool(getattr(_translate_outcome, "reproducible", True))
+            _before = (_marker if isinstance(_marker, dict) and _marker.get("v") == _TRANSLATE_PROMPT_VERSION
+                       else {})
+            try:
+                _strikes = int(_before.get("strikes") or 0) + 1
+            except (TypeError, ValueError):
+                _strikes = 1
             try:
                 with engine.begin() as conn:
                     conn.execute(text(
@@ -1714,7 +1753,8 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
                         "WHERE scenario_id = :sid"
                     ), {"sid": scenario_id, "path": "{" + _translation_marker_key(req) + "}",
                         "val": _json.dumps({"v": _TRANSLATE_PROMPT_VERSION,
-                                            "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})})
+                                            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                            "reproducible": _reproducible, "strikes": _strikes})})
             except Exception as e:
                 logger.warning(f"translation marker {scenario_id}/{req}: {e}")
         return translated

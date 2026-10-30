@@ -21,6 +21,7 @@ import {
   hasAdminKey,
   isRateLimited,
   limitErrors,
+  providerCost,
   putAdminLimits,
   resetAdminLimit,
   ripeLookupUrl,
@@ -422,6 +423,14 @@ export function AdminMonitor() {
                   {spend.embedding_cost_today_usd != null && (
                     <p data-testid="spend-embedding" className="mt-1 text-[10px] text-white/50">
                       {A("spend.embeddingNotCapped").replace("{usd}", formatUsd(spend.embedding_cost_today_usd))}
+                    </p>
+                  )}
+                  {/* Today's spend of each provider, the embeddings included: what each account pays. */}
+                  {spend.by_provider && spend.by_provider.length > 0 && (
+                    <p data-testid="spend-by-provider" className="mt-1 text-[10px] tabular-nums text-white/55">
+                      {A("spend.byProvider")
+                        .replace("{openai}", unknown(formatUsd(providerCost(spend, "openai"))))
+                        .replace("{anthropic}", unknown(formatUsd(providerCost(spend, "anthropic"))))}
                     </p>
                   )}
                 </div>

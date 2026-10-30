@@ -47,6 +47,7 @@ from .core import (
     app,
     engine,
     lift_openai_pause,
+    lift_provider_pauses,
     logger,
     note_ceiling_lifted,
     redact_keys,
@@ -107,16 +108,22 @@ def project_ceiling(spent: float, budget: float, rate_per_hour: float, now: date
     return at if at < resets_at else None
 
 
+#: The long-prompt flag every spend query groups by (`llm_usage.usage_sums_sql`), so that a sum
+#: of calls is priced on the card each of them was billed on.
+_LONG = f"(prompt_tokens > {int(_llm_usage.LONG_PROMPT_TOKENS)})"
+
+
 def _spend() -> dict[str, Any]:
     """Today's spend against the ceiling, the last 15 minutes and the last hour, the rate, the
-    projection, the calls of the last 5 minutes and today's cost by purpose. Every figure is
-    priced by llm_usage's price table (`cost_usd`), like the ceiling itself.
+    projection, the calls of the last 5 minutes, today's cost by purpose, and by provider. Every
+    figure is priced by llm_usage's price table (`cost_usd`), like the ceiling itself: one
+    ceiling for the chat calls of both providers.
 
     The ceiling counts the chat models only (llm_usage, the owner's decision of 29 October
     2026): `cost_today_usd` and the bar's `share_used` are the chat spend, `hourly_rate_usd` the
     chat calls' last hour, and the projection follows that rate. `embedding_cost_today_usd` is
-    the day's embeddings, shown beside it as not capped. The last 15 minutes and the last hour
-    are every call's, the embeddings included: what the account spends."""
+    the day's embeddings, shown beside it as not capped. The last 15 minutes, the last hour and
+    the spend by provider are every call's, the embeddings included: what the accounts spend."""
     now = datetime.now(timezone.utc)
     budget = _llm_usage.daily_cost_budget_usd()
     resets = _llm_usage.budget_resets_at(now)
@@ -128,6 +135,8 @@ def _spend() -> dict[str, Any]:
         "budget_timezone": budget_zone_in_use(),
         "cost_last_15m_usd": 0.0, "cost_last_hour_usd": 0.0, "hourly_rate_usd": 0.0,
         "ceiling_reached_at": None, "calls_last_5m": 0, "by_purpose": [],
+        "provider": _provider_in_force(),
+        "by_provider": [{"provider": p, "cost_today_usd": 0.0, "calls": 0} for p in _llm_usage.PROVIDERS],
     }
     try:
         spent = float(_llm_usage.spend_today_usd(force=True))
@@ -140,47 +149,79 @@ def _spend() -> dict[str, Any]:
         logger.debug(f"admin monitor embedding spend: {e}")
     out["cost_today_usd"] = round(spent, 4)
     out["share_used"] = round(spent / budget, 4) if budget > 0 else None
+
+    def _in(window: str, column: str) -> str:
+        return f"COALESCE(SUM({column}) FILTER (WHERE ts >= now() - make_interval(mins => {window})), 0)"
+
+    sums = ("prompt_tokens", "completion_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens")
     try:
         with engine.connect() as c:
             recent = c.execute(text(f"""
                 SELECT model, {_llm_usage.embedding_row_sql()} AS emb,
-                       COALESCE(SUM(prompt_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
-                       COALESCE(SUM(completion_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
-                       COALESCE(SUM(total_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
-                       COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
-                       COALESCE(SUM(total_tokens), 0),
-                       COUNT(*) FILTER (WHERE ts >= now() - make_interval(mins => 5))
+                       {", ".join(_in("15", s) for s in sums)},
+                       {", ".join(f"COALESCE(SUM({s}), 0)" for s in sums)},
+                       COUNT(*) FILTER (WHERE ts >= now() - make_interval(mins => 5)), {_LONG}
                 FROM llm_usage
                 WHERE ts >= now() - make_interval(mins => 60)
-                GROUP BY 1, 2
+                GROUP BY 1, 2, {_LONG}
             """), dict(_llm_usage.EMBEDDING_ROW_PARAMS)).all()
-            today = c.execute(text("""
-                SELECT purpose, model, COUNT(*), COALESCE(SUM(prompt_tokens), 0),
-                       COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), MAX(ts)
+            today = c.execute(text(f"""
+                SELECT purpose, model, COUNT(*), {", ".join(f"COALESCE(SUM({s}), 0)" for s in sums)},
+                       MAX(ts), {_LONG}
                 FROM llm_usage WHERE ts >= :since
-                GROUP BY purpose, model
+                GROUP BY purpose, model, {_LONG}
             """), {"since": day_start.astimezone(timezone.utc)}).all()
     except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a figure
         out["error"] = redact_keys(f"{type(e).__name__}: {e}")[:200]
         return out
-    cost_15 = sum(_llm_usage.cost_usd(r[0], int(r[2]), int(r[3]), int(r[4])) for r in recent)
-    cost_60 = sum(_llm_usage.cost_usd(r[0], int(r[5]), int(r[6]), int(r[7])) for r in recent)
-    chat_60 = sum(_llm_usage.cost_usd(r[0], int(r[5]), int(r[6]), int(r[7])) for r in recent if not r[1])
+
+    def _cost(model: str, figures, long_prompt) -> float:
+        p, cpl, tot, read, write = (int(x or 0) for x in figures)
+        return _llm_usage.cost_usd(model, p, cpl, tot, read, write, bool(long_prompt))
+
+    cost_15 = sum(_cost(r[0], r[2:7], r[13]) for r in recent)
+    cost_60 = sum(_cost(r[0], r[7:12], r[13]) for r in recent)
+    chat_60 = sum(_cost(r[0], r[7:12], r[13]) for r in recent if not r[1])
     out["cost_last_15m_usd"] = round(cost_15, 4)
     out["cost_last_hour_usd"] = round(cost_60, 4)
     # The rate is the last hour's spend of the CHAT calls, per hour, the one the ceiling counts:
     # a quarter of an hour alone swings with every burst of the assistant, and the embeddings
     # never bring the ceiling nearer.
     out["hourly_rate_usd"] = round(chat_60, 4)
-    out["calls_last_5m"] = int(sum(int(r[8]) for r in recent))
+    out["calls_last_5m"] = int(sum(int(r[12]) for r in recent))
     reached = project_ceiling(spent, budget, chat_60, now, resets)
     out["ceiling_reached_at"] = reached.isoformat() if reached else None
-    rows = [{"purpose": r[0], "model": r[1], "calls": int(r[2]),
-             "estimated_usd": round(_llm_usage.cost_usd(r[1], int(r[3]), int(r[4]), int(r[5])), 4),
-             "last_call": _as_iso(r[6])} for r in today]
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in today:
+        row = merged.setdefault((r[0], r[1]), {"purpose": r[0], "model": r[1],
+                                               "provider": _llm_usage.provider_of(r[1]),
+                                               "calls": 0, "estimated_usd": 0.0, "last": None})
+        row["calls"] += int(r[2])
+        row["estimated_usd"] += _cost(r[1], r[3:8], r[9])
+        if r[8] is not None and (row["last"] is None or r[8] > row["last"]):
+            row["last"] = r[8]
+    providers = {p["provider"]: p for p in out["by_provider"]}
+    for row in merged.values():
+        mine = providers.setdefault(row["provider"], {"provider": row["provider"], "cost_today_usd": 0.0,
+                                                      "calls": 0})
+        mine["cost_today_usd"] += row["estimated_usd"]
+        mine["calls"] += row["calls"]
+    for p in providers.values():
+        p["cost_today_usd"] = round(p["cost_today_usd"], 4)
+    out["by_provider"] = list(providers.values())
+    rows = [{"purpose": r["purpose"], "model": r["model"], "provider": r["provider"], "calls": r["calls"],
+             "estimated_usd": round(r["estimated_usd"], 4), "last_call": _as_iso(r["last"])}
+            for r in merged.values()]
     rows.sort(key=lambda x: (-x["estimated_usd"], -x["calls"], x["purpose"]))
     out["by_purpose"] = rows[:BY_PURPOSE_TOP]
     return out
+
+
+def _provider_in_force() -> str:
+    try:
+        return str(_llm_usage.llm_provider())
+    except Exception:                                        # noqa: BLE001 - a monitor never fails on a figure
+        return "openai"
 
 
 def ceiling_refusing() -> bool:
@@ -592,7 +633,44 @@ def _limits_context() -> dict[str, Any]:
             "ceiling_refusing": ceiling_refusing(),
             "brake_on": bool(_llm_usage.openai_paused()),
             "relaunchable": relaunchable_count(),
-            "extraction_cut": _extraction_cut()}
+            "extraction_cut": _extraction_cut(),
+            "provider": _provider_context()}
+
+
+def _provider_context() -> dict[str, Any]:
+    """What the provider row of the panel shows: the provider in force, whether the server could
+    switch to Claude (its key, by presence only, never read; its SDK), and each role's model
+    under each provider (embeddings: OpenAI's only), with its price per million tokens, so the
+    confirmation of a switch says what it costs."""
+    import importlib.util
+    try:
+        sdk = importlib.util.find_spec("anthropic") is not None
+    except Exception:                                        # noqa: BLE001
+        sdk = False
+    try:
+        prices = _llm_usage.prices_by_provider()
+    except Exception as e:                                   # noqa: BLE001 - a panel never fails on a figure
+        logger.debug(f"admin provider prices: {e}")
+        prices = None
+    models = _llm_usage.models_by_provider()
+    return {"current": _provider_in_force(),
+            "anthropic_key": bool((os.getenv("ANTHROPIC_API_KEY") or "").strip()),
+            "anthropic_sdk": sdk,
+            "models": models,
+            "prices": prices,
+            "claude_settings": _claude_settings(models)}
+
+
+def _claude_settings(models: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    """Each Claude model's effort and thinking, role by role (`claude_provider.request_settings`):
+    the panel's reasoning effort is OpenAI's setting, and a Claude role thinks at its own."""
+    try:
+        import claude_provider                               # never imports the SDK
+        return {role: claude_provider.request_settings(m["anthropic"])
+                for role, m in models.items() if _llm_usage.is_claude_model(m.get("anthropic"))}
+    except Exception as e:                                   # noqa: BLE001 - a panel never fails on a figure
+        logger.debug(f"admin claude settings: {e}")
+        return None
 
 
 def _limits_payload() -> dict[str, Any]:
@@ -695,6 +773,22 @@ def _after(changes: list[dict[str, Any]]) -> dict[str, Any]:
         effects["brake"] = _after_brake_change()
     if "LLM_DAILY_COST_BUDGET_USD" in names:
         effects["budget"] = _after_budget_change()
+    if "LLM_PROVIDER" in names:
+        # The next chat call names the new provider's model (`llm_usage.model_for`). A pause a
+        # refusal of the other provider set (a credit spent, a key refused) no longer holds it;
+        # the ceiling's and the brake's still do.
+        now_in_force = _provider_in_force()
+        effects["provider"] = {"provider": now_in_force, "pause_lifted": lift_provider_pauses(now_in_force),
+                               "relaunched": []}
+        # The owner's wish of 30 October 2026: the work that waits starts again once the chat
+        # calls are switched, by the rule of a ceiling raise (`_relaunch_today`: a scenario new
+        # at its refusal, once, its paid steps on the provider now in force). Only when calls
+        # are allowed now: under a ceiling still reached, or the brake, a relaunch would be
+        # refused at its first paid step, and they go on as they would have (midnight, or the
+        # brake's release). A change that leaves the provider as it was relaunches nothing.
+        if any(ch["name"] == "LLM_PROVIDER" and ch["old"] != ch["new"] for ch in changes) \
+                and _calls_allowed_now():
+            effects["provider"]["relaunched"] = _relaunch_today("provider switched")
     bust_monitor_cache()
     return effects
 

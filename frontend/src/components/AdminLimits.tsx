@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
+import { ProviderModels } from "./AdminProviderModels";
 import {
   CONFIRM_BUTTON,
+  choiceLabel,
   confirmationText,
   formatClock,
   formatDay,
@@ -117,7 +119,7 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
         ) : s.kind === "choice" ? (
           <select id={id} value={draft} disabled={busy} onChange={(e) => setDraft(e.target.value)}
             className="rounded-lg border border-white/15 bg-[rgb(var(--surface))] px-2 py-1 text-xs text-white">
-            {s.choices.map((c) => <option key={c} value={c}>{c}</option>)}
+            {s.choices.map((c) => <option key={c} value={c}>{choiceLabel(s.name, c, t)}</option>)}
           </select>
         ) : (
           <span className="flex items-center gap-1.5">
@@ -140,7 +142,7 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
           <button type="button" disabled={busy} onClick={() => setPending({ kind: "reset" })}
             className="flex items-center gap-1 rounded-lg border border-white/10 px-2 py-1 text-[11px] text-white/60 transition hover:bg-white/10 hover:text-white disabled:opacity-40">
             <RotateCcw size={11} />
-            {T("backToServer").replace("{value}", formatSettingValue(s, s.fallback.value, onOff))}
+            {T("backToServer").replace("{value}", formatSettingValue(s, s.fallback.value, onOff, t))}
           </button>
         )}
       </div>
@@ -187,7 +189,7 @@ function ChangeLine({ change, settings, timeZone }: { change: LimitChange; setti
   const { t, lang } = useI18n();
   const s = settings.find((x) => x.name === change.name);
   const onOff = { on: t("admin.limits.on"), off: t("admin.limits.off") };
-  const fmt = (v: SettingValue | null) => (s ? formatSettingValue(s, v, onOff) : String(v));
+  const fmt = (v: SettingValue | null) => (s ? formatSettingValue(s, v, onOff, t) : String(v));
   const label = s ? t(`admin.limits.settings.${change.name}.label`) : change.name;
   const text = change.action === "reset"
     ? t("admin.limits.historyReset").replace("{name}", label).replace("{new}", fmt(change.new))
@@ -225,8 +227,11 @@ export function LimitsSection({ data, context, busyName, errors, generalError, o
       <p className="text-[11px] leading-4 text-white/50">{t("admin.limits.intro")}</p>
       {generalError && <p className="text-[11px] text-rose-300">{generalError}</p>}
       {rows.map((s) => (
-        <SettingRow key={s.name} setting={s} context={context} busy={busyName === s.name}
-          error={errors[s.name] ?? null} onSave={onSave} onReset={onReset} />
+        <Fragment key={s.name}>
+          <SettingRow setting={s} context={context} busy={busyName === s.name}
+            error={errors[s.name] ?? null} onSave={onSave} onReset={onReset} />
+          {s.name === "LLM_PROVIDER" && <ProviderModels provider={context?.provider ?? data.context?.provider} />}
+        </Fragment>
       ))}
       <details className="rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2">
         <summary className="cursor-pointer text-[11px] font-medium text-white/70">{t("admin.limits.history")}</summary>

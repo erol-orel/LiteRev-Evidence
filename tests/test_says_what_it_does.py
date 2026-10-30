@@ -249,9 +249,10 @@ def test_no_module_hardcodes_a_model_name():
     # `"model": "gpt-4.1"` in the evidence brief's provenance walked straight past it and
     # went on stamping every brief with the name of a model that had not written it for
     # four days. A dict value is a hardcoded model name like any other.
-    patterns = (r'model\s*=\s*"(?:gpt-|text-embedding-|o[0-9]-)',
-                r'"model"\s*:\s*"(?:gpt-|text-embedding-|o[0-9]-)',
-                r"'model'\s*:\s*'(?:gpt-|text-embedding-|o[0-9]-)")
+    # And Claude's, since the chat roles can be switched to it (llm_usage._CLAUDE_MODEL_ROLES).
+    patterns = (r'model\s*=\s*"(?:gpt-|text-embedding-|o[0-9]-|claude-)',
+                r'"model"\s*:\s*"(?:gpt-|text-embedding-|o[0-9]-|claude-)',
+                r"'model'\s*:\s*'(?:gpt-|text-embedding-|o[0-9]-|claude-)")
     bad: list[str] = []
     for path in sorted(api.glob("*.py")):
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):

@@ -2854,9 +2854,20 @@ def _scoring_question_cache_key(query: str) -> str:
     return key
 
 
-def _remember_unusable_question(cache_key: str) -> None:
+def _remember_unusable_question(cache_key: str, model: str) -> None:
     """La marque négative d'une stratégie dont le modèle n'a pas su faire une question : en
-    mémoire, et en base sous la clé versionnée du prompt. Jamais bloquant."""
+    mémoire, et en base sous la clé versionnée du prompt. Jamais bloquant.
+
+    Seulement quand la réponse était reproductible (`llm_usage.answers_reproducible` : un
+    modèle OpenAI qui reçoit la température 0 et la graine) : Claude, qui ne les reçoit pas
+    (la version de l'API que le SDK envoie les refuse), ou un modèle OpenAI qui raisonne,
+    répondraient sans doute autrement la fois suivante. Rien n'est alors retenu, et le
+    prochain passage redemande, pour le prix d'un appel `bulk`."""
+    from llm_usage import answers_reproducible
+    if not answers_reproducible(model):
+        logger.info(f"_generate_scoring_question: réponse inutilisable de {model}, non retenue "
+                    "(réponse non reproductible) : le prochain passage redemandera.")
+        return
     _SCORING_QUESTION_CACHE[cache_key] = ""
     try:
         with engine.begin() as _qw:
@@ -2871,8 +2882,11 @@ def _remember_unusable_question(cache_key: str) -> None:
 def _generate_scoring_question(query: str) -> str:
     """La question d'une stratégie booléenne, en une phrase, par le modèle `bulk`.
 
-    Déterministe (temperature 0, seed 42) et mise en cache, mémoire puis base, comme la
-    stratégie : elle est écrite une fois par scénario et relue à chaque passage de score.
+    Demandée à température 0 avec une graine (42), que seul OpenAI reçoit, et mise en cache,
+    mémoire puis base, comme la stratégie : elle est écrite une fois par scénario et relue à
+    chaque passage de score. Une réponse utilisable est retenue quel que soit le fournisseur ;
+    une réponse inutilisable seulement quand elle était reproductible
+    (`_remember_unusable_question`).
 
     Renvoie "" quand le modèle manque, refuse, ou ne répond rien d'utilisable : l'appelant
     garde alors la requête du scénario, l'ancien comportement, et réessaiera. Jamais de
@@ -2893,9 +2907,10 @@ def _generate_scoring_question(query: str) -> str:
                 return _stored
             if _qrow["strategy"].get("unusable"):
                 # Le modèle a déjà répondu, et sa réponse ne faisait pas une question : la
-                # même stratégie lui redonnerait la même réponse (température 0). La
-                # marque porte la version du prompt (dans la clé) : un prompt nouveau
-                # redemande une fois (audit A2-20).
+                # même stratégie lui redonnerait la même réponse (température 0 et graine,
+                # qu'un modèle OpenAI reçoit : la marque n'est écrite que pour une réponse
+                # reproductible). La marque porte la version du prompt (dans la clé) : un
+                # prompt nouveau redemande une fois (audit A2-20).
                 _SCORING_QUESTION_CACHE[_cache_key] = ""
                 return ""
     except Exception as _ce:                                 # noqa: BLE001 - jamais bloquant
@@ -2903,11 +2918,14 @@ def _generate_scoring_question(query: str) -> str:
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         return ""
+    # Read once: the model asked is the one whose answer is judged reproducible below, even
+    # if the provider is switched while the call runs.
+    _bulk = _model("bulk")
     try:
         from llm_usage import MeteredOpenAI as _OAI_sq, json_content as _json_content
         _client = _OAI_sq(api_key=openai_key)
         _response = _client.chat.completions.create(
-            model=_model("bulk"),
+            model=_bulk,
             messages=[{"role": "system", "content": _SCORING_QUESTION_SYSTEM_PROMPT},
                       {"role": "user", "content": f"Search strategy: {query}"}],
             temperature=0,
@@ -2925,20 +2943,20 @@ def _generate_scoring_question(query: str) -> str:
             # Panne, quota, appel refusé : rien n'est retenu, le prochain passage redemande.
             logger.warning(f"_generate_scoring_question failed (transient): {_e}")
             return ""
-        # Réponse coupée ou illisible : déterministe, retenue comme inutilisable.
+        # Réponse coupée ou illisible : retenue comme inutilisable si elle était reproductible.
         logger.warning(f"_generate_scoring_question: réponse inutilisable ({_e}), la requête est gardée.")
-        _remember_unusable_question(_cache_key)
+        _remember_unusable_question(_cache_key, _bulk)
         return ""
     # Ce que le modèle rend n'est une question que s'il a suivi la consigne : une stratégie
     # recopiée (opérateurs, tags de champ) serait exactement le texte qu'on cherche à
     # quitter, et une phrase vide ou tronquée n'ordonne rien. Dans ces cas : pas de
-    # question, la requête reste, et la réponse est retenue comme inutilisable pour que
-    # chaque populate ne la repaie pas (audit A2-20).
+    # question, la requête reste, et la réponse, si elle était reproductible, est retenue
+    # comme inutilisable pour que chaque populate ne la repaie pas (audit A2-20).
     if not _question or len(_question) < 40 or _is_boolean_strategy(_question):
         if _question:
             logger.warning(f"_generate_scoring_question: réponse inutilisable "
                            f"({len(_question)} caractères), la requête est gardée.")
-        _remember_unusable_question(_cache_key)
+        _remember_unusable_question(_cache_key, _bulk)
         return ""
     _question = _question[:SCORING_QUESTION_MAX_CHARS]
     try:
