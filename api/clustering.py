@@ -849,6 +849,44 @@ def get_user_scenario_clustering_status(scenario_id: str, lang: str | None = Que
     return {**_localize_clusters_payload(job["result"], want), "status": "done"}
 
 
+def _load_cluster_names(scenario_id: str) -> dict | None:
+    """The clusters of the cached clustering, by name, size and summary only, with when it
+    was built and whether the corpus has moved since: {"clusters", "built_at", "stale",
+    "corpus_moved_at"}, or None when nothing fresh is cached. Never raises.
+
+    `_load_viz_cache` hands over the whole cache, every point of every cluster (megabytes on
+    a large corpus), for a prompt that reads four fields of each cluster: the database now
+    builds those four and nothing else (audit A7-05). Same freshness rule."""
+    _jc, _at = _VIZ_COLS["clustering"]
+    try:
+        with engine.connect() as _c:
+            row = _c.execute(text(f"""
+                SELECT CASE WHEN jsonb_typeof({_jc}->'clusters') = 'array' THEN (
+                           SELECT jsonb_agg(jsonb_build_object(
+                                      'cluster_id', c->'cluster_id', 'cluster_name', c->'cluster_name',
+                                      'n_docs', c->'n_docs', 'summary', c->'summary') ORDER BY k)
+                           FROM jsonb_array_elements({_jc}->'clusters') WITH ORDINALITY AS t(c, k))
+                       END AS clusters,
+                       {_at} AS at, corpus_moved_at AS moved
+                FROM scenario_settings WHERE scenario_id = :sid AND {_jc} IS NOT NULL
+            """), {"sid": scenario_id}).mappings().first()
+    except Exception as _e:                                  # noqa: BLE001 - never blocks an answer
+        logger.warning(f"_load_cluster_names {scenario_id}: {_e}")
+        return None
+    if not row:
+        return None
+    if row["at"]:
+        from datetime import datetime as _dt, timezone as _tz
+        _ts = row["at"] if row["at"].tzinfo else row["at"].replace(tzinfo=_tz.utc)
+        if (_dt.now(_tz.utc) - _ts).total_seconds() >= VIZ_CACHE_TTL_S:
+            return None
+    from .scenario_store import is_stale
+    return {"clusters": [c for c in (row["clusters"] or []) if isinstance(c, dict)],
+            "built_at": row["at"].isoformat() if row["at"] else None,
+            "stale": is_stale(row["at"], row["moved"]),
+            "corpus_moved_at": row["moved"].isoformat() if row["moved"] else None}
+
+
 def clusters_to_prompt(scenario_id: str, max_chars: int = 2000) -> str:
     """The scenario's clusters as a block for a prompt, or "" when none is computed.
 
@@ -859,8 +897,11 @@ def clusters_to_prompt(scenario_id: str, max_chars: int = 2000) -> str:
     naming them here costs a cache read and no model call.
 
     Only what identifies a cluster is sent: its name, its size and the first lines of its
-    summary. The points are not, being coordinates no answer needs."""
-    cached = _load_viz_cache(scenario_id, "clustering")
+    summary, and only that is read (`_load_cluster_names`). A clustering computed before the
+    last move of the corpus describes the corpus of before: it is refused for narrowing
+    (`subsets._cluster_membership`), and here it is labelled as such in the block, with both
+    dates, so the answer can say so (audit A7-17)."""
+    cached = _load_cluster_names(scenario_id)
     clusters = (cached or {}).get("clusters") or []
     if not clusters:
         return ""
@@ -869,9 +910,15 @@ def clusters_to_prompt(scenario_id: str, max_chars: int = 2000) -> str:
         name = str(c.get("cluster_name") or f"Cluster {c.get('cluster_id')}")
         summary = " ".join(str(c.get("summary") or "").split())[:240]
         lines.append(f"- {name} ({c.get('n_docs')} articles) : {summary}")
+    stale = ""
+    if cached.get("stale"):
+        stale = (f"ATTENTION : ce clustering a ete calcule le {str(cached.get('built_at'))[:10]}, AVANT le "
+                 f"dernier mouvement du corpus ({str(cached.get('corpus_moved_at'))[:10]}) : ses groupes et "
+                 "leurs tailles decrivent le corpus d'avant, pas le sous-ensemble pertinent actuel. Le "
+                 "dire dans toute reponse qui s'appuie sur eux.\n")
     block = ("GROUPES THEMATIQUES (clustering de la projection, calcule sur le sous-ensemble "
              f"pertinent ; {len(clusters)} groupes). Un groupe nomme \"Unclassified\" ou "
              "\"Background noise\" rassemble les articles que l'algorithme n'a pas groupes, ce "
              "n'est pas un theme. Les groupes sont numerotes par l'algorithme et affiches par "
-             "taille : citer le NOM, jamais une position dans une liste.\n" + "\n".join(lines))
+             "taille : citer le NOM, jamais une position dans une liste.\n" + stale + "\n".join(lines))
     return block[:max_chars]

@@ -23,11 +23,14 @@ Everything here is deterministic: the same corpus gives the same digest.
 """
 from __future__ import annotations
 
-from typing import Any
+import copy
+import threading
+import time
+from typing import Any, Callable
 
 from sqlalchemy import text
 
-from .core import engine, logger
+from .core import _env_int, engine, logger
 from .pico_map import FINDING_DIRECTIONS
 from .study_design import design_case, raw_design_sql
 
@@ -448,6 +451,52 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
         out["complete"] = False
         out["error"] = str(e)[:300]
     return out
+
+
+# ── The digests the assistant reads, kept per state of the corpus (audit A7-05) ──
+# Every question to the assistant recomputed the corpus digest (nine aggregates over the
+# relevant subset) and the extraction digest (three more) before the first token. They
+# depend on the relevant subset, which moves only when `corpus_moved_at` moves (a threshold,
+# a rescore, a decision, a search: `scenario_store.mark_corpus_moved`), and on the facts the
+# map step caches per article, which the background workers keep adding without moving it.
+# So a digest is kept per (kind, scenario, threshold, corpus_moved_at, cross-encoder switch,
+# extraction run dates) and for at most DIGEST_CACHE_TTL_S seconds: a conversation's
+# questions share one computation, and what a worker has extracted since reaches the next
+# conversation within the TTL. Only a complete digest is kept; a failed one is recomputed.
+DIGEST_CACHE_TTL_S = _env_int("DIGEST_CACHE_TTL_S", 300, 0)
+_DIGEST_CACHE_MAX = 128
+_DIGEST_CACHE: dict[tuple, tuple[float, dict]] = {}
+_digest_cache_lock = threading.Lock()
+
+
+def corpus_state(scenario_id: str) -> tuple:
+    """What dates the relevant subset of a scenario and its extraction: one row of its
+    settings, plus the cross-encoder switch the gate reads. The key of the digest cache."""
+    from .scenario_store import cross_encoder_enabled
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT corpus_moved_at, extraction_started_at, extraction_finished_at "
+            "FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id}).first()
+    stamps = tuple(t.isoformat() if t else None for t in (row or (None, None, None)))
+    return (*stamps, bool(cross_encoder_enabled()))
+
+
+def memo_digest(kind: str, scenario_id: str, threshold: float, state: tuple,
+                compute: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """`compute()`, or the copy kept for the same scenario, threshold and `corpus_state`."""
+    key = (kind, scenario_id, float(threshold), state)
+    now = time.time()
+    with _digest_cache_lock:
+        hit = _DIGEST_CACHE.get(key)
+    if hit and now - hit[0] < DIGEST_CACHE_TTL_S:
+        return copy.deepcopy(hit[1])
+    value = compute()
+    if value.get("complete"):
+        with _digest_cache_lock:
+            _DIGEST_CACHE[key] = (now, copy.deepcopy(value))
+            while len(_DIGEST_CACHE) > _DIGEST_CACHE_MAX:
+                _DIGEST_CACHE.pop(min(_DIGEST_CACHE, key=lambda k: _DIGEST_CACHE[k][0]))
+    return value
 
 
 def _quality_and_citation_lines(d: dict) -> list[str]:

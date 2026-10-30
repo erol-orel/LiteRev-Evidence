@@ -61,10 +61,11 @@ def test_a_digest_without_the_crossing_says_nothing_about_place():
 
 
 def test_the_groups_block_names_each_cluster_with_its_size(monkeypatch):
-    monkeypatch.setattr(C, "_load_viz_cache", lambda sid, col, **kw: {"clusters": [
+    # What the cache read hands over (WP-18): the four fields of each cluster, never the
+    # points, which `_load_cluster_names` no longer reads.
+    monkeypatch.setattr(C, "_load_cluster_names", lambda sid: {"stale": False, "clusters": [
         {"cluster_id": 8, "cluster_name": "Cluster 9", "n_docs": 31,
-         "summary": "Human exposure to H5N1 in poultry-keeping communities across Asia.",
-         "points": [{"x": 1, "y": 2, "id": 1}]},
+         "summary": "Human exposure to H5N1 in poultry-keeping communities across Asia."},
         {"cluster_id": -1, "cluster_name": "Unclassified", "n_docs": 344,
          "summary": "Background noise (articles not grouped)."},
     ]})
@@ -76,7 +77,7 @@ def test_the_groups_block_names_each_cluster_with_its_size(monkeypatch):
 
 
 def test_no_clustering_computed_says_nothing(monkeypatch):
-    monkeypatch.setattr(C, "_load_viz_cache", lambda sid, col, **kw: None)
+    monkeypatch.setattr(C, "_load_cluster_names", lambda sid: None)
     assert C.clusters_to_prompt("usr-x") == ""
-    monkeypatch.setattr(C, "_load_viz_cache", lambda sid, col, **kw: {"clusters": []})
+    monkeypatch.setattr(C, "_load_cluster_names", lambda sid: {"clusters": [], "stale": False})
     assert C.clusters_to_prompt("usr-x") == ""

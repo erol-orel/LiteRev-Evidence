@@ -34,6 +34,76 @@ from llm_usage import model_for as _model
 _ANSWER_MAX_TOKENS = 3000
 
 
+def _nearest_per_paper_sql(*, select: str, join: str, where: str, included_first: bool,
+                           screen: str = "NULL") -> str:
+    """The `top_k` papers nearest to a question, ONE passage each (the closest), as one
+    statement. `select` names the columns to return from `c` (the passage) and `d` (the
+    paper); the statement adds `screening_status`, `similarity` and `distance`.
+
+    The scan was `DISTINCT ON (d.id)` over every passage of every relevant paper carrying its
+    text, so the sort that keeps one passage per paper moved the content of every passage
+    (audit A7-05). The passages are now ranked on their id and distance alone, a paper whose
+    closest passage is below the floor of `RAG_MIN_SIMILARITY` (the floor `/ask/stream`
+    already applied) is left out, and the text is read for the `top_k` winners only. Same
+    passage per paper, same papers, same order."""
+    order = ("CASE WHEN {t}screening_status = 'included' THEN 0 ELSE 1 END, {t}distance"
+             if included_first else "{t}distance")
+    return f"""
+        WITH best AS (
+            SELECT DISTINCT ON (d.id)
+                   c.id AS chunk_id, d.id AS doc_id, {screen} AS screening_status,
+                   (c.embedding <=> CAST(:emb AS vector)) AS distance
+            FROM document_chunk c
+            JOIN literature_document d ON d.id = c.document_id
+            {join}
+            WHERE c.embedding IS NOT NULL
+              {where}
+            ORDER BY d.id, c.embedding <=> CAST(:emb AS vector)
+        ), top AS (
+            -- The floor applies to each paper's closest passage: a paper whose closest one
+            -- is below it has no passage above it. Written here and not in the scan, where
+            -- the planner would compute the distance of every passage of the library before
+            -- the join that keeps the relevant ones.
+            SELECT * FROM best WHERE distance <= :max_dist ORDER BY {order.format(t='')} LIMIT :top_k
+        )
+        SELECT {select}, top.screening_status,
+               1 - top.distance AS similarity, top.distance
+        FROM top
+        JOIN document_chunk c ON c.id = top.chunk_id
+        JOIN literature_document d ON d.id = top.doc_id
+        ORDER BY {order.format(t='top.')}
+    """
+
+
+def _scenario_digest_blocks(scenario_id: str, threshold: float) -> tuple[dict, str]:
+    """The corpus digest of a scenario and the block the assistant's prompt carries: the
+    digest, the structured extraction, the thematic groups.
+
+    The two digests are kept per state of the corpus (`digest.memo_digest`): every question
+    recomputed a dozen aggregates over the whole relevant subset before its first token
+    (audit A7-05). Returns (corpus digest, block)."""
+    from .clustering import clusters_to_prompt
+    from .digest import corpus_digest, corpus_state, digest_to_prompt, memo_digest
+    from .extraction import extraction_digest, extraction_to_prompt
+    state = corpus_state(scenario_id)
+    digest = memo_digest("corpus", scenario_id, threshold, state,
+                         lambda: corpus_digest(scenario_id, threshold))
+    block = digest_to_prompt(digest)
+    # Ce que l'extraction structuree a trouve (sexe, age, CAP, EPI...), compte sur TOUS
+    # les articles pertinents deja extraits, avec son denominateur.
+    extraction = extraction_to_prompt(memo_digest("extraction", scenario_id, threshold, state,
+                                                  lambda: extraction_digest(scenario_id, threshold)))
+    if extraction:
+        block = f"{block}\n\n{extraction}" if block else extraction
+    # Les groupes thematiques, par leur nom et leur taille : sans eux une question sur un
+    # groupe n'avait rien sur quoi s'appuyer et etait declinee, ce qui se lit comme un refus
+    # alors que c'est un contexte absent.
+    clusters = clusters_to_prompt(scenario_id)
+    if clusters:
+        block = f"{block}\n\n{clusters}" if block else clusters
+    return digest, block
+
+
 def _cut_event(max_tokens: int) -> str:
     """L'événement SSE qui précède `done` quand la réponse a atteint son plafond : distinct
     d'une erreur (la réponse est là, elle est incomplète) et de `done` (qui la dit finie)."""
@@ -537,23 +607,13 @@ def user_scenario_rag_assistant(scenario_id: str, payload: AskIn) -> dict[str, A
         if query_embedding:
             # UN extrait par article, et 24 articles plutôt que 8 : le contexte servait
             # à découper quelques articles en profondeur au lieu d'en couvrir beaucoup.
-            rows = conn.execute(text(f"""
-                SELECT * FROM (
-                    SELECT DISTINCT ON (d.id)
-                           d.id AS document_id, d.title, d.year, d.url, d.source,
-                           d.authors, d.journal, d.doi,
-                           c.content, c.metadata_json,
-                           (1 - (c.embedding <=> CAST(:emb AS vector))) AS score,
-                           (c.embedding <=> CAST(:emb AS vector)) AS distance
-                    FROM document_chunk c
-                    JOIN literature_document d ON d.id = c.document_id
-                    JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
-                    WHERE c.embedding IS NOT NULL AND {gate}
-                    ORDER BY d.id, c.embedding <=> CAST(:emb AS vector)
-                ) best
-                ORDER BY best.distance
-                LIMIT 24
-            """), {"emb": str(query_embedding), "sid": scenario_id, "thr": eff_thr}).mappings().all()
+            rows = conn.execute(text(_nearest_per_paper_sql(
+                select=("d.id AS document_id, d.title, d.year, d.url, d.source, d.authors, d.journal, "
+                        "d.doi, c.content, c.metadata_json, (1 - top.distance) AS score"),
+                join="JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid",
+                where=f"AND {gate}", included_first=False)),
+                {"emb": str(query_embedding), "sid": scenario_id, "thr": eff_thr, "top_k": 24,
+                 "max_dist": 1.0 - RAG_MIN_SIMILARITY}).mappings().all()
         else:
             terms = [t.strip() for t in re.split(r"\s+", payload.question.lower()) if t.strip()]
             if not terms:
@@ -642,23 +702,11 @@ def user_scenario_rag_assistant(scenario_id: str, payload: AskIn) -> dict[str, A
         ) + _llm_lang_directive(payload.lang)
         # Même forme que le brief : le digest (tout le corpus pertinent, en SQL) porte
         # les chiffres, les sources reproduites portent les citations.
-        from .digest import (VERBATIM_BY_QUESTION, corpus_digest, digest_coverage_note,
-                             digest_to_prompt)
-        _digest = corpus_digest(scenario_id, eff_thr)
-        _digest_block = digest_to_prompt(_digest)
-        # Ce que l'extraction structuree a trouve (sexe, age, CAP, EPI...), compte sur TOUS
-        # les articles pertinents deja extraits, avec son denominateur.
-        from .extraction import extraction_digest, extraction_to_prompt
-        _extraction_block = extraction_to_prompt(extraction_digest(scenario_id, eff_thr))
-        if _extraction_block:
-            _digest_block = f"{_digest_block}\n\n{_extraction_block}" if _digest_block else _extraction_block
-        # The thematic groups of the projection, by name and size. Without them a question
-        # about a cluster had nothing to stand on and was declined, which read as a refusal
-        # rather than as the missing context it was.
-        from .clustering import clusters_to_prompt
-        _clusters_block = clusters_to_prompt(scenario_id)
-        if _clusters_block:
-            _digest_block = f"{_digest_block}\n\n{_clusters_block}" if _digest_block else _clusters_block
+        from .digest import VERBATIM_BY_QUESTION, digest_coverage_note
+        # The digest, the extraction and the thematic groups (by name and size: without them
+        # a question about a cluster had nothing to stand on and was declined, which read as
+        # a refusal rather than as the missing context it was). Kept per state of the corpus.
+        _digest, _digest_block = _scenario_digest_blocks(scenario_id, eff_thr)
         _coverage = digest_coverage_note(_digest, len(sources), chosen_by=VERBATIM_BY_QUESTION)
         response = client.chat.completions.create(
             model=_model("chat"),
@@ -823,24 +871,12 @@ async def ask_stream_filtered(payload: StreamAskIn):
             # articles très découpés, et la réponse reposait sur trois papiers tout en
             # s'affichant sous « 2 170 articles pertinents ». Le budget de contexte sert
             # maintenant à ÉLARGIR le nombre d'articles cités, pas à en approfondir trois.
-            rows = conn.execute(text(f"""
-                SELECT * FROM (
-                    SELECT DISTINCT ON (d.id)
-                           c.content, d.title, d.year, d.doi, d.authors, d.id AS doc_id,
-                           {screen_expr} AS screening_status,
-                           1 - (c.embedding <=> CAST(:emb AS vector)) AS similarity,
-                           (c.embedding <=> CAST(:emb AS vector)) AS distance
-                    FROM document_chunk c
-                    JOIN literature_document d ON d.id = c.document_id
-                    {join_extra}
-                    WHERE c.embedding IS NOT NULL {where_extra}
-                    ORDER BY d.id, c.embedding <=> CAST(:emb AS vector)
-                ) best
-                ORDER BY
-                    CASE WHEN best.screening_status = 'included' THEN 0 ELSE 1 END,
-                    best.distance
-                LIMIT :top_k
-            """), params_extra).mappings().all()
+            # Un passage de pertinence sous RAG_MIN_SIMILARITY n'entre pas dans le tri, comme
+            # sur /ask/stream : il ne pouvait qu'occuper une place de contexte (audit A7-05).
+            rows = conn.execute(text(_nearest_per_paper_sql(
+                select="c.content, d.title, d.year, d.doi, d.authors, d.id AS doc_id",
+                join=join_extra, where=where_extra, included_first=True, screen=screen_expr)),
+                {**params_extra, "max_dist": 1.0 - RAG_MIN_SIMILARITY}).mappings().all()
 
         for i, r in enumerate(rows):
             # Inclure titre + année DANS le contexte (le prompt demande de citer
@@ -872,25 +908,12 @@ async def ask_stream_filtered(payload: StreamAskIn):
     # répondait « la plupart des études montrent… » sur la foi de douze morceaux.
     digest_block = coverage_note = ""
     if scenario_id:
-        from .digest import (VERBATIM_BY_QUESTION, corpus_digest, digest_coverage_note,
-                             digest_to_prompt)
-        _digest = corpus_digest(scenario_id, threshold)
-        digest_block = digest_to_prompt(_digest)
+        from .digest import VERBATIM_BY_QUESTION, digest_coverage_note
+        # Le digest, l'extraction structuree et les groupes thematiques, comme pour le RAG
+        # non diffuse, gardes par etat du corpus : chaque question les recalculait tous.
+        _digest, digest_block = _scenario_digest_blocks(scenario_id, threshold)
         coverage_note = digest_coverage_note(_digest, len(context_chunks),
                                              chosen_by=VERBATIM_BY_QUESTION)
-        # Ce que l'extraction structuree a trouve (sexe, age, CAP, EPI...), compte sur TOUS
-        # les articles pertinents deja extraits, avec son denominateur.
-        from .extraction import extraction_digest, extraction_to_prompt
-        _extraction_block = extraction_to_prompt(extraction_digest(scenario_id, threshold))
-        if _extraction_block:
-            digest_block = f"{digest_block}\n\n{_extraction_block}" if digest_block else _extraction_block
-        # Les groupes thématiques, comme pour le RAG non diffusé : sans eux une question
-        # sur un groupe n'avait rien sur quoi s'appuyer et était déclinée, ce qui se lit
-        # comme un refus alors que c'est un contexte absent.
-        from .clustering import clusters_to_prompt
-        _clusters_block = clusters_to_prompt(scenario_id)
-        if _clusters_block:
-            digest_block = f"{digest_block}\n\n{_clusters_block}" if digest_block else _clusters_block
 
     system_prompt = """Tu es un assistant expert en sciences de la santé et en revue systématique de la littérature scientifique.
 Tu réponds de manière précise, factuelle et structurée.

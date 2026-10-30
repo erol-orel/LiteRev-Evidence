@@ -515,3 +515,194 @@ def test_the_brief_get_loads_the_relevant_subset_once(corpus, monkeypatch):
     assert len(loads) == 1
     assert got["references"] and got["references"] == evidence.with_resolved_references(
         evidence.stored_llm_brief(SID), SID)["references"]
+
+
+# ── A7-05: the assistant keeps its digests per state of the corpus ───────────
+def test_the_assistant_digests_are_kept_until_the_corpus_moves(corpus, monkeypatch):
+    """A second question reads one row of settings and the cluster names, and recomputes no
+    digest; a move of the corpus, another threshold or the end of the TTL recompute them.
+    The block is the one the uncached digests give."""
+    from api import assistant, digest, extraction
+    from api.digest import _DIGEST_CACHE, digest_to_prompt
+    from api.extraction import extraction_to_prompt
+    from api.scenario_store import mark_corpus_moved
+    _DIGEST_CACHE.clear()
+    calls = {"corpus": 0, "extraction": 0}
+    real_c, real_e = digest.corpus_digest, extraction.extraction_digest
+
+    def _c(*a, **k):
+        calls["corpus"] += 1
+        return real_c(*a, **k)
+
+    def _e(*a, **k):
+        calls["extraction"] += 1
+        return real_e(*a, **k)
+    monkeypatch.setattr(digest, "corpus_digest", _c)
+    monkeypatch.setattr(extraction, "extraction_digest", _e)
+
+    d1, block1 = assistant._scenario_digest_blocks(SID, 0.45)
+    assert calls == {"corpus": 1, "extraction": 1} and d1["complete"] and d1["n_articles"] > 0
+    expected = digest_to_prompt(real_c(SID, 0.45))
+    extra = extraction_to_prompt(real_e(SID, 0.45))
+    assert block1 == (f"{expected}\n\n{extra}" if extra else expected)
+    with _statements() as seen:
+        d2, block2 = assistant._scenario_digest_blocks(SID, 0.45)
+    assert calls == {"corpus": 1, "extraction": 1}, "a second question recomputed a digest"
+    assert (d2, block2) == (d1, block1) and len(seen) == 2, seen      # settings row, cluster names
+    assistant._scenario_digest_blocks(SID, 0.3)
+    assert calls == {"corpus": 2, "extraction": 2}, "another threshold is another digest"
+    with main.engine.begin() as c:
+        mark_corpus_moved(c, SID)
+    assistant._scenario_digest_blocks(SID, 0.45)
+    assert calls == {"corpus": 3, "extraction": 3}, "a move of the corpus is a new digest"
+    monkeypatch.setattr(digest, "DIGEST_CACHE_TTL_S", 0)
+    assistant._scenario_digest_blocks(SID, 0.45)
+    assert calls == {"corpus": 4, "extraction": 4}, "past the TTL the digest is recomputed"
+
+
+def test_the_vector_scan_ranks_passages_without_their_text():
+    """One passage per paper is chosen on the passage id and its distance; the text is read
+    for the winners only, and the floor applies after the choice (in the scan, the planner
+    computed the distance of every passage of the library before the join)."""
+    from api.assistant import _nearest_per_paper_sql
+    sql = _nearest_per_paper_sql(select="c.content, d.title", join="", where="AND d.id > 0",
+                                 included_first=True, screen="d.screening_status")
+    best = sql[sql.index("WITH best AS"):sql.index("), top AS")]
+    assert "content" not in best and "DISTINCT ON (d.id)" in best and ":max_dist" not in best
+    top = sql[sql.index("), top AS"):]
+    assert "distance <= :max_dist" in top and "LIMIT :top_k" in top
+
+
+def _vector_available(cur) -> bool:
+    cur.execute("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')")
+    return bool(cur.fetchone()[0])
+
+
+def test_the_vector_scan_returns_what_the_wide_scan_returned(db_conn):
+    """Against the scan it replaces, on passages with vectors: the same paper, passage and
+    distance per row, in the same order, with the floor off; with the floor on, the papers
+    whose closest passage is above it. On temporary tables of one transaction, which shadow
+    the shared ones (the test database keeps `embedding` as text), all rolled back; needs
+    pgvector on the server, and is skipped without it."""
+    from api.assistant import _nearest_per_paper_sql
+    from api.scenario_store import relevant_gate_sql, screening_status_sql
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    with db_conn.cursor() as cur:
+        if not _vector_available(cur):
+            pytest.skip("pgvector is not installed on this server")
+    rng = random.Random(3)
+    with main.engine.connect() as c:
+        # In this transaction only, rolled back at the end: the shared test database keeps
+        # no extension it did not have (other tests read its presence).
+        c.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        c.execute(text("CREATE TEMP TABLE literature_document (id BIGINT PRIMARY KEY, title TEXT, abstract TEXT, "
+                       "year INT, doi TEXT, authors TEXT, is_duplicate BOOLEAN, project_context TEXT)"))
+        c.execute(text("CREATE TEMP TABLE article_scenarios (scenario_id TEXT, document_id BIGINT, "
+                       "similarity_score FLOAT8, rerank_score FLOAT8, screening_status TEXT)"))
+        c.execute(text("CREATE TEMP TABLE document_chunk (id BIGSERIAL PRIMARY KEY, document_id BIGINT, "
+                       "content TEXT, chunk_type TEXT, embedding vector(3))"))
+        for i in range(1, 41):
+            c.execute(text("INSERT INTO literature_document VALUES (:i, :t, :a, 2020, NULL, NULL, :dup, 'literev')"),
+                      {"i": i, "t": f"Paper {i}", "a": "an abstract long enough to be read " * 2, "dup": i % 13 == 0})
+            c.execute(text("INSERT INTO article_scenarios VALUES (:sid, :i, :s, NULL, :st)"),
+                      {"sid": SID, "i": i, "s": rng.random(),
+                       "st": "excluded" if i % 7 == 0 else "included" if i % 9 == 0 else None})
+            for k in range(3):
+                vec = "[" + ",".join(f"{rng.uniform(-1, 1):.5f}" for _ in range(3)) + "]"
+                c.execute(text("INSERT INTO document_chunk (document_id, content, chunk_type, embedding) "
+                               "VALUES (:i, :c, 'fulltext_section', CAST(:v AS vector))"),
+                          {"i": i, "c": f"passage {k} of {i}", "v": vec})
+        screen = screening_status_sql("d", "asn")
+        join = " JOIN article_scenarios asn ON asn.document_id = d.id AND asn.scenario_id = :scenario_id "
+        where = " AND " + relevant_gate_sql(doc="d", link="asn", thr=":threshold")
+        old = f"""
+            SELECT * FROM (
+                SELECT DISTINCT ON (d.id)
+                       c.content, d.title, d.year, d.doi, d.authors, d.id AS doc_id,
+                       {screen} AS screening_status,
+                       1 - (c.embedding <=> CAST(:emb AS vector)) AS similarity,
+                       (c.embedding <=> CAST(:emb AS vector)) AS distance
+                FROM document_chunk c
+                JOIN literature_document d ON d.id = c.document_id
+                {join}
+                WHERE c.embedding IS NOT NULL {where}
+                ORDER BY d.id, c.embedding <=> CAST(:emb AS vector)
+            ) best
+            ORDER BY CASE WHEN best.screening_status = 'included' THEN 0 ELSE 1 END, best.distance
+            LIMIT :top_k"""
+        new = _nearest_per_paper_sql(select="c.content, d.title, d.year, d.doi, d.authors, d.id AS doc_id",
+                                     join=join, where=where, included_first=True, screen=screen)
+        params = {"emb": "[0.5,0.2,-0.3]", "scenario_id": SID, "threshold": 0.3, "top_k": 12}
+
+        def _key(rows):
+            return [(r["doc_id"], r["content"], round(float(r["distance"]), 9)) for r in rows]
+        raw = c.execute(text(old), params).mappings().all()
+        ref = _key(raw)
+        assert len(ref) == 12
+        assert _key(c.execute(text(new), {**params, "max_dist": 2.0}).mappings().all()) == ref
+        floor = sorted(float(r["distance"]) for r in raw)[len(raw) // 2]
+        floored = _key(c.execute(text(new), {**params, "max_dist": floor}).mappings().all())
+        assert floored and all(d <= floor + 1e-9 for _, _, d in floored)
+        assert set(floored) >= {k for k, r in zip(ref, raw) if float(r["distance"]) <= floor}
+        c.rollback()
+
+
+# ── A7-05, A7-17: the clusters reach the prompt by name, and say when they are old ──
+def _store_clustering(cur, built_hours_ago: int, moved_hours_ago: int | None) -> None:
+    import json
+    clusters = [{"cluster_id": k, "cluster_name": f"Theme {k}", "n_docs": 3, "summary": f"About {k}.",
+                 "top_words": ["a"], "points": [{"id": i, "x": 0.1, "y": 0.2} for i in list(DOCS)[k::4]]}
+                for k in range(4)]
+    cur.execute("UPDATE scenario_settings SET clustering_json = %s, "
+                "clustering_generated_at = NOW() - make_interval(hours => %s), "
+                "corpus_moved_at = CASE WHEN %s::int IS NULL THEN NULL ELSE NOW() - make_interval(hours => %s) END "
+                "WHERE scenario_id = %s",
+                (json.dumps({"clusters": clusters, "n_docs": 50, "n_docs_total": 50}),
+                 built_hours_ago, moved_hours_ago, moved_hours_ago or 0, SID))
+
+
+def _old_clusters_block(scenario_id: str) -> str:
+    """`clusters_to_prompt` before WP-18: the whole cache, points included, read in Python."""
+    from api.clustering import _load_viz_cache
+    clusters = (_load_viz_cache(scenario_id, "clustering") or {}).get("clusters") or []
+    if not clusters:
+        return ""
+    lines = [f"- {c.get('cluster_name')} ({c.get('n_docs')} articles) : "
+             f"{' '.join(str(c.get('summary') or '').split())[:240]}" for c in clusters]
+    return ("GROUPES THEMATIQUES (clustering de la projection, calcule sur le sous-ensemble "
+            f"pertinent ; {len(clusters)} groupes). Un groupe nomme \"Unclassified\" ou "
+            "\"Background noise\" rassemble les articles que l'algorithme n'a pas groupes, ce "
+            "n'est pas un theme. Les groupes sont numerotes par l'algorithme et affiches par "
+            "taille : citer le NOM, jamais une position dans une liste.\n" + "\n".join(lines))[:2000]
+
+
+def test_the_cluster_block_reads_names_and_summaries_only(corpus):
+    from api.clustering import clusters_to_prompt
+    with corpus.cursor() as cur:
+        _store_clustering(cur, built_hours_ago=1, moved_hours_ago=5)
+    with _statements() as seen:
+        block = clusters_to_prompt(SID)
+    assert block == _old_clusters_block(SID) and "Theme 3 (3 articles) : About 3." in block
+    assert len(seen) == 1 and "jsonb_build_object" in seen[0] and "points" not in seen[0]
+
+
+def test_a_stale_clustering_is_labelled_in_the_prompt_and_the_export(corpus):
+    """A clustering built before the last move of the corpus is refused for narrowing; the
+    assistant and the export still serve it, and now say it describes the corpus of before."""
+    import json
+    from api.clustering import clusters_to_prompt
+    with corpus.cursor() as cur:
+        _store_clustering(cur, built_hours_ago=5, moved_hours_ago=1)
+    block = clusters_to_prompt(SID)
+    assert "ATTENTION" in block and "corpus d'avant" in block and "Theme 0" in block
+    body = main.export_scenario_cluster(SID, 0, format="json", lang=None, include_abstract=False).body
+    text_ = body.decode("utf-8")
+    assert "ATTENTION" in text_ and "corpus d'avant" in text_
+    meta = json.loads(text_).get("meta") or {}
+    assert meta.get("clustering_stale") is True
+    with corpus.cursor() as cur:
+        _store_clustering(cur, built_hours_ago=1, moved_hours_ago=5)
+    assert "ATTENTION" not in clusters_to_prompt(SID)
+    fresh = main.export_scenario_cluster(SID, 0, format="json", lang=None, include_abstract=False).body.decode()
+    assert "ATTENTION" not in fresh and json.loads(fresh)["meta"]["clustering_stale"] is False
