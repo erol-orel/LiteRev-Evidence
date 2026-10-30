@@ -172,7 +172,7 @@ export const en: Translations = {
         next_restart: "Applies at the next restart and to the pipelines the ceiling or the brake stops from now on; a pipeline waiting already keeps what its card says, and nothing is relaunched now.",
       },
       confirmGeneric: "{name}: {old} → {new}. {applies}",
-      confirmBudget: "Today's chat spend {spent}. Ceiling of the chat models (OpenAI or Claude) {old} → {new} (the embeddings are never capped). {outcome}",
+      confirmBudget: "Today's chat spend {spent}. Ceiling of the chat models {old} → {new} (the embeddings are never capped). {outcome}",
       budgetResumes: "The ceiling is refusing chat calls right now: they resume at once.",
       budgetRefuses: "The new ceiling is below today's chat spend: the next chat call will be refused, until midnight in Geneva.",
       budgetAllows: "Chat calls go on; the new ceiling applies from the next one.",

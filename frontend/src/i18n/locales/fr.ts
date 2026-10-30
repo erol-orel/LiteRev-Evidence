@@ -170,7 +170,7 @@ export const fr = {
         next_restart: "S'applique au prochain redémarrage et aux pipelines que le plafond ou le frein arrêteront désormais ; un pipeline qui attend déjà garde ce que dit sa carte, rien n'est relancé maintenant.",
       },
       confirmGeneric: "{name} : {old} → {new}. {applies}",
-      confirmBudget: "Dépense de chat du jour {spent}. Plafond des modèles de chat (OpenAI ou Claude) {old} → {new} (les embeddings ne sont jamais plafonnés). {outcome}",
+      confirmBudget: "Dépense de chat du jour {spent}. Plafond des modèles de chat {old} → {new} (les embeddings ne sont jamais plafonnés). {outcome}",
       budgetResumes: "Le plafond refuse les appels de chat en ce moment : ils reprennent immédiatement.",
       budgetRefuses: "Le nouveau plafond est sous la dépense de chat du jour : le prochain appel de chat sera refusé, jusqu'à minuit à Genève.",
       budgetAllows: "Les appels de chat continuent ; le nouveau plafond s'applique dès le prochain.",
