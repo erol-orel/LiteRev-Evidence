@@ -166,6 +166,14 @@ Same conventions as part 1.
   timeout on the largest review.
 - Pin: a recording connection asserting no embedding query when TF-IDF is chosen; a parser
   equality test against `parse_vector` within 1e-6; a debounce test.
+- As built: the vectors are read in binary on the driver's cursor (four bytes a value; a
+  text column, as in CI, hands its literal to `np.fromstring`), and the matrix is kept by
+  the (document, chunk, `xmin`) of its rows rather than by `corpus_moved_at`, which since
+  WP-13 moves when an article crosses the gate (most exclusions) and not when one arrives
+  below it or a vector is rewritten in place; a changed row is read alone. The TF-IDF
+  matrix is kept the same way, by its texts. The skip compares everything the model reads
+  and the scores in place, not only the labelled count. Pins in
+  `tests/test_the_learned_ranking_retrains_fast.py`.
 - Effort: M (half a day to a day).
 
 ## Phase 3: week 4, the interface
