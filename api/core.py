@@ -780,10 +780,12 @@ _OPENAI_QUOTA_COOLDOWN_UNTIL = [0.0]
 #: la raison None pour le quota épuisé, le cas historique. Une échéance écrite sans elle
 #: (un test, une passe qui pose la sienne) se lit comme le quota.
 _OPENAI_COOLDOWN_REASON: list = [(0.0, None)]
-#: La pause courte d'UN rôle de modèle (`llm_usage.model_for`) : rôle → (échéance, raison).
+#: La pause d'UN rôle de modèle (`llm_usage.model_for`) : rôle → (échéance, raison).
 #: Un 403 ou un 404 tient souvent à un seul modèle (un EMBEDDING_MODEL mal écrit, un projet
 #: sans accès à ce modèle) : il ne pause que les appels de ce rôle, et un embedding refusé
-#: n'arrête plus le PICO, la métadonnée ni l'extraction, dont le modèle répond.
+#: n'arrête plus le PICO, la métadonnée ni l'extraction, dont le modèle répond. Un plafond
+#: quotidien (le coût, les tokens) pause les seuls rôles de chat (`llm_usage.CHAT_ROLES`),
+#: jusqu'à sa remise à zéro : l'embedding n'y est jamais soumis.
 _OPENAI_ROLE_PAUSE: dict = {}
 
 
@@ -825,7 +827,8 @@ def _openai_pause_reason(role: str = "bulk") -> str | None:
     """Pourquoi les appels OpenAI d'arrière-plan du rôle `role` sont en pause, ou None s'ils ne
     le sont pas : la pause commune d'abord, puis celle du rôle. La sonde des `ProviderWatch`
     (les passes de chat sont du rôle « bulk », d'où le défaut) : un job arrêté par la pause
-    dit laquelle, et une clé refusée ne se lit plus « quota épuisé »."""
+    dit laquelle, et une clé refusée ne se lit plus « quota épuisé ». La pause d'un plafond
+    quotidien est celle des rôles de chat : lue pour « embedding », elle n'arrête rien."""
     common = _openai_common_pause()
     if common is not None:
         return common[1]
@@ -846,7 +849,8 @@ def _openai_common_pause() -> tuple[float, str] | None:
 def _openai_role_pauses() -> dict[str, tuple[float, str]]:
     """The pauses of one model's role in force now (`_pause_openai_role`), role -> (deadline,
     reason). For the admin monitor, which showed only the common pause: a mistyped
-    EMBEDDING_MODEL held every embedding step while the panel said "no pause"."""
+    EMBEDDING_MODEL held every embedding step while the panel said "no pause". The pause after
+    a refusal by a daily ceiling is one of them, on each chat role (`llm_usage.CHAT_ROLES`)."""
     now = time.time()
     return {role: (until, why) for role, (until, why) in list(_OPENAI_ROLE_PAUSE.items())
             if why and now < until}
@@ -887,11 +891,22 @@ def ceiling_lifted_at() -> float:
 def _pause_openai_role(role: str, seconds: int, reason: str) -> None:
     """Suspend les appels d'arrière-plan d'un seul rôle de modèle ; comme la pause commune, une
     pause en cours ne se raccourcit jamais."""
+    _pause_openai_roles((role,), seconds, reason)
+
+
+def _pause_openai_roles(roles, seconds: int, reason: str) -> None:
+    """Suspend les appels d'arrière-plan de chacun des rôles `roles`, une ligne au journal pour
+    tous ; pour chacun, une pause en cours ne se raccourcit jamais."""
     until = time.time() + seconds
-    if until <= _OPENAI_ROLE_PAUSE.get(role, (0.0, None))[0]:
-        return
-    _OPENAI_ROLE_PAUSE[role] = (until, reason)
-    logger.warning(f"OpenAI : {reason} → pause des appels « {role} » d'arrière-plan pendant {seconds}s.")
+    paused = []
+    for role in roles:
+        if until <= _OPENAI_ROLE_PAUSE.get(role, (0.0, None))[0]:
+            continue
+        _OPENAI_ROLE_PAUSE[role] = (until, reason)
+        paused.append(role)
+    if paused:
+        logger.warning(f"OpenAI : {reason} → pause des appels « {', '.join(paused)} » d'arrière-plan "
+                       f"pendant {seconds}s.")
 
 
 def _openai_pause_until() -> float | None:
@@ -900,20 +915,30 @@ def _openai_pause_until() -> float | None:
 
 
 def lift_openai_pause(matches) -> bool:
-    """End the pause in force at once when its reason satisfies `matches` (a predicate on the
-    reason text); True when one was lifted. For the admin panel: a ceiling raised above today's
-    spend lifts the pause its refusal set (until midnight otherwise), and a brake released lifts
-    its own. Any other pause (a quota, a refused key) is left to run its course, and so is a
-    pause of one model's role (`_OPENAI_ROLE_PAUSE`), which neither of them sets."""
-    if not _openai_in_cooldown():
-        return False
-    reason = _openai_pause_reason()
-    if reason is None or not matches(reason):
-        return False
-    _OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
-    _OPENAI_COOLDOWN_REASON[0] = (0.0, None)
-    logger.warning(f"OpenAI : pause levée depuis le panneau d'administration ({reason[:160]}).")
-    return True
+    """End at once every pause in force whose reason satisfies `matches` (a predicate on the
+    reason text): the common one, and each model role's; True when one was lifted. For the
+    admin panel: a ceiling raised above today's spend lifts the pause its refusal set on the
+    chat roles (until midnight otherwise), and a brake released lifts its own, the common one.
+    Any other pause (a quota, a refused key, a model refused on one role) is left to run its
+    course."""
+    lifted: list[str] = []
+    common = _openai_common_pause()
+    if common is not None and matches(common[1]):
+        _OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+        _OPENAI_COOLDOWN_REASON[0] = (0.0, None)
+        lifted.append(common[1])
+    now = time.time()
+    for role, entry in list(_OPENAI_ROLE_PAUSE.items()):
+        until, why = entry
+        if why and now < until and matches(why):
+            # Only the entry read here: a pause set meanwhile, for another reason, stays.
+            if _OPENAI_ROLE_PAUSE.get(role) == entry:
+                _OPENAI_ROLE_PAUSE.pop(role, None)
+                lifted.append(f"{role}: {why}")
+    if lifted:
+        logger.warning(f"OpenAI : pause levée depuis le panneau d'administration ({lifted[0][:160]}"
+                       f"{f', et {len(lifted) - 1} autre(s)' if len(lifted) > 1 else ''}).")
+    return bool(lifted)
 
 
 def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
@@ -922,25 +947,31 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
 
     Longue et commune pour un quota épuisé ; courte (`OPENAI_SHORT_COOLDOWN_S`) pour un refus
     que l'appel suivant essuierait de même. Commune quand ce refus vaut pour TOUS les modèles :
-    la clé refusée (401) ou un appel refusé ici (l'interrupteur, le budget du jour). Du seul
-    rôle `role` pour un 403 ou un 404, qui tient souvent à un modèle (un nom mal écrit, un
-    projet sans accès) : un EMBEDDING_MODEL faux, rencontré à chaque cycle du worker, tenait
-    la pause commune les deux tiers du temps, et chaque passe payante du processus s'arrêtait
-    pour de bon sur un refus qui n'était pas celui de son modèle. Aucune pause pour un appel
-    resté sans réponse (délai, connexion, 5xx, 429 de débit) : un seul délai dépassé arrêtait
-    toutes les passes. Ces échecs-là, c'est le `ProviderWatch` de chaque job qui les compte, et
-    qui s'arrête après plusieurs d'affilée.
+    la clé refusée (401) ou un appel refusé ici par l'interrupteur ou le frein d'urgence. Des
+    seuls rôles de chat (`llm_usage.CHAT_ROLES` : bulk, write, chat) pour un plafond quotidien
+    (le budget de tokens, le plafond de dépense : `chat_only`), qui ne refuse jamais un
+    embedding. Du seul rôle `role` pour un 403 ou un 404, qui tient souvent à un modèle (un
+    nom mal écrit, un projet sans accès) : un EMBEDDING_MODEL faux, rencontré à chaque cycle du
+    worker, tenait la pause commune les deux tiers du temps, et chaque passe payante du
+    processus s'arrêtait pour de bon sur un refus qui n'était pas celui de son modèle. Aucune
+    pause pour un appel resté sans réponse (délai, connexion, 5xx, 429 de débit) : un seul
+    délai dépassé arrêtait toutes les passes. Ces échecs-là, c'est le `ProviderWatch` de chaque
+    job qui les compte, et qui s'arrête après plusieurs d'affilée.
 
     La raison est écrite comme celle du `ProviderWatch`, puisque c'est elle que liront les
     autres jobs arrêtés par la pause.
 
     Le plafond quotidien de dépense (`LLMCostCeilingReached`) pose la pause jusqu'à sa
-    remise à zéro, minuit à Genève, et non une minute : chaque appel serait refusé jusque-là.
-    Elle est COMMUNE, quel que soit `role` : le plafond compte les appels de tous les modèles,
-    et chacun serait refusé de même. Avec une pause d'une minute, le worker de fond retentait
-    un appel (refusé avant tout envoi, donc gratuit) et l'écrivait au journal chaque minute
-    pendant des heures ; il s'arrête maintenant une fois, avec la raison, et reprend seul à
-    minuit.
+    remise à zéro, minuit à Genève, et non une minute : chaque appel de chat serait refusé
+    jusque-là. Elle tient les rôles de CHAT, quel que soit `role`, et jamais l'embedding : le
+    plafond ne compte et ne refuse que les modèles de chat, décision du propriétaire du 29
+    octobre 2026. Elle était commune : le plafond atteint au matin par l'extraction de la nuit,
+    elle arrêtait aussi l'étape d'embedding du pipeline, le scoring, la phase d'embedding du
+    worker et l'embedding du texte intégral, et une nouvelle recherche ne pouvait plus être
+    scorée de la journée, pour des embeddings d'environ 1,50 dollar par jour. Avec une pause
+    d'une minute, le worker de fond retentait un appel (refusé avant tout envoi, donc gratuit)
+    et l'écrivait au journal chaque minute pendant des heures ; il s'arrête maintenant une
+    fois, avec la raison, et reprend seul à minuit.
 
     Jamais au-delà du PROCHAIN minuit vu d'ici : une pause qui dépassait la remise à zéro
     tenait le worker de fond, chaque étape gardée par un `ProviderWatch` et la relance du
@@ -963,7 +994,12 @@ def _pause_after_llm_error(exc: BaseException, role: str = "bulk") -> None:
                 pass
             # Bornée : jamais moins que la pause courte, jamais plus d'un jour et quelques heures.
             _seconds = math.ceil(min(max(_resumes_at - _now, OPENAI_SHORT_COOLDOWN_S), 26 * 3600))
-        _trip_openai_cooldown(_seconds, reason=f"calls refused: {str(exc)[:200]}")
+        _reason = f"calls refused: {str(exc)[:200]}"
+        if getattr(exc, "chat_only", False):
+            # Un plafond quotidien : les rôles de chat seuls, l'embedding reste libre.
+            _pause_openai_roles(_lu.CHAT_ROLES, _seconds, reason=_reason)
+        else:
+            _trip_openai_cooldown(_seconds, reason=_reason)
     elif is_key_llm_error(exc):
         _trip_openai_cooldown(OPENAI_SHORT_COOLDOWN_S,
                               reason=f"calls refused by the provider (configuration): {str(exc)[:200]}")

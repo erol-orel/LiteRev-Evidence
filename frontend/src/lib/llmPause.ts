@@ -2,7 +2,8 @@
  *  one the interface knows.
  *
  *  The daily OpenAI cost ceiling (llm_usage.LLM_DAILY_COST_BUDGET_USD, 10 dollars a day by
- *  default) refuses every call once the day in Geneva has cost that much, until midnight there.
+ *  default) refuses every chat call once the day's chat calls in Geneva have cost that much,
+ *  until midnight there; it never refuses an embedding (the owner's decision of 29 October 2026).
  *  The server words its refusal in English, always the same way (llm_usage.COST_CEILING_MARKER):
  *
  *    daily OpenAI budget reached ($10.02 of $10.00 today); calls resume at midnight Geneva time

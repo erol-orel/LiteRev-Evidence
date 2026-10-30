@@ -85,35 +85,80 @@ In platform.openai.com:
   spending past the cap.
 - Recommended: create a dedicated **Project** for LiteRev with its own key + budget, so a bug
   can never exceed that project's cap.
-- In code, a **daily ceiling of 10 US dollars** on every OpenAI call (chat, embeddings,
-  streams, the assistant), decided by the owner on 29 October 2026 after a day that cost
-  five times the weekly average. The day is the Geneva day (midnight Europe/Zurich,
+- In code, a **daily ceiling of 10 US dollars** on every OpenAI CHAT call (the models of the
+  roles bulk, write and chat: PICO, concepts, extraction, briefs, streams, the assistant),
+  decided by the owner on 29 October 2026 after a day that cost five times the weekly
+  average. **The embeddings are never capped** (the owner's second decision of that day, "no
+  limits/ceiling for the embeddings, only for the other usages of LLMs"): that morning the
+  overnight extraction had spent the ten dollars, the ceiling refused every call from then on,
+  embeddings included, and a new search could not be scored all day (the semantic score needs
+  the vectors), for embeddings that cost about 1.50 dollars a day in all. An embedding call
+  (the `embeddings` surface, whatever model) is never refused by the ceiling nor counted
+  toward it; it is metered all the same, apart (`embedding_cost_today_usd`). The same rule
+  holds for the token budget (`LLM_DAILY_TOKEN_BUDGET`). The emergency brake (`OPENAI_PAUSED`)
+  is not a ceiling: it still stops every paid call, embeddings included, and so does
+  `OPENAI_ENABLED=0`. The day is the Geneva day (midnight Europe/Zurich,
   `LLM_BUDGET_TIMEZONE`); the cost is the `llm_usage` rows of that day priced by model
   (`llm_usage.DEFAULT_PRICES_USD_PER_MTOK`, overridable with `LLM_PRICES_JSON`; an unpriced
-  model is charged the dearest chat price, with one warning). A stream cut before its last
+  model is charged the dearest chat price, with one warning), a row of the chat surface
+  (`purpose` ending in `:chat`) counting toward the ceiling, a row of the embeddings surface
+  (`:embeddings`, or an embedding model) apart. A stream cut before its last
   chunk (a tab closed mid-answer) brings no usage: its row says what was seen, and the
   ceiling counts an estimate of it, in the API process (the request at the input price, the
-  text seen at the output price, three characters a token). Once reached, every call is
+  text seen at the output price, three characters a token). Once reached, every chat call is
   refused before it is sent with "daily OpenAI budget reached ($X.XX of $10.00 today); calls
   resume at midnight Geneva time", which the paused jobs report and the interface says in
-  its language. The background worker pauses until the next midnight, never later, and
-  resumes by itself. A pipeline whose OWN paid steps were refused (a refusal of another
+  its language. The application then pauses its chat roles (bulk, write, chat) until the next
+  midnight, never later, and leaves the embedding role free: the pipeline's embed step, the
+  scoring pass, the background worker's embedding phase and the full-text embedding go on.
+  The background worker's PICO resumes by itself at midnight. A pipeline whose OWN paid steps were refused (a refusal of another
   caller's call while it ran does not count) ends with `pipeline_budget_paused_at`: if the
   scenario was new at that refusal, it is relaunched once the next day by the background
   worker; otherwise its card says it waits for the budget and "Rebuild everything" resumes
   it. An extraction the pipeline left running in the background (past
   `PIPELINE_EXTRACTION_WAIT_S`) settles the run when it ends: stopped by the ceiling, the
   run waits for the budget by the same rule; otherwise the pipeline counts as finished
-  (`pipeline_done_at`). A scoring pass refused by the ceiling stops at the first refused
-  batch, charges no attempt to any article, and re-arms after midnight.
+  (`pipeline_done_at`). The ceiling no longer stops a scoring pass, which only embeds; a
+  scoring pass refused for another reason every next batch would meet (the brake, a refused
+  key, a quota) stops at the first refused batch, charges no attempt to any article, and
+  re-arms after the pause. A pipeline whose chat steps the ceiling refused still waits for
+  the budget exactly as before; its embed and scoring steps complete.
   `LLM_DAILY_COST_BUDGET_USD=0` removes the ceiling; a value that cannot be read keeps 10.
-  Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`,
+  Read the day so far, and when it resets, on `/llm-usage` (`cost_today_usd`, the chat spend
+  the ceiling compares, also `chat_cost_today_usd`; `embedding_cost_today_usd`, never capped;
   `daily_cost_budget_usd`, `budget_resets_at`, and `estimated_usd` per row):
 
   ```bash
   curl -sS -H "x-api-key: $WRITE_API_KEY" 'localhost:8000/llm-usage?hours=24' \
-    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["cost_today_usd"], d["daily_cost_budget_usd"], d["budget_resets_at"])'
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["cost_today_usd"], d["embedding_cost_today_usd"], d["daily_cost_budget_usd"], d["budget_resets_at"])'
   ```
+- **What the embeddings can cost, with no ceiling.** Nothing automatic stops them any more:
+  only the brake (`OPENAI_PAUSED`, section 10a) or `OPENAI_ENABLED=0` does, and the day's
+  figure is limited only by the throughput of the embedding writers (the pipeline, the scoring
+  pass, the full-text download, the background worker). They embed what has no vector yet
+  (`embedding IS NULL`), so the spend follows what is ingested and downloaded. The scoring
+  pass embeds the title and abstract of EVERY article a search linked to the scenario (each
+  one that is not a duplicate and has a text to score), not only the relevant ones, so the
+  size of a search, not of its relevant subset, sets its cost. Production's figures, for
+  `text-embedding-3-small` at 0.02 dollar per million tokens:
+  - a day the ceiling did not hold back: 101.7 million tokens, about 2.03 dollars, over the
+    24 hours to 06:40 UTC on 29 October 2026 (the scoring pass 38.3M, the full pipeline 36.1M,
+    the full-text download 15.8M, the background worker 11.5M). A window that runs into hours
+    the ceiling spent refusing embeddings understates it: the 24 hours to 16:33 UTC that day
+    gave 74.4 million tokens, about 1.49 dollars, with no embedding after 09:15 UTC;
+  - the worst day of the three weeks to 29 October: 287.8 million tokens, about 5.76 dollars,
+    over the 24 hours to 06:39 UTC on 25 October, 254.2M of them from the full-text download;
+  - a search the size of the largest scenario (about 450,750 linked articles on 29 October;
+    six others were above 100,000): an abstract is about 234 to 273 tokens (the scoring pass
+    averaged about 270 a text that week, 260.3M over 9,620 batches of up to 100), so one full
+    scoring pass over its abstracts is about 105 to 123 million tokens, about 2.10 to 2.50
+    dollars, and each new search of that size adds as much;
+  - the full texts of its relevant subset: about 13,400 tokens a paper (the week's 277.3M over
+    20,656 download calls, one a paper; a 4,000-character section is about 1,000 tokens), so
+    its 3,078 relevant articles are at most about 41 million tokens, about 0.82 dollar.
+
+  Watch `embedding_cost_today_usd` (on `/llm-usage`, and beside the bar in the monitor), and
+  pull the brake if it runs away.
 - Belt-and-suspenders already in code: set `PICO_AUTOEXTRACT_ENABLED=0` in
   `/etc/literev-api.env` (+ restart) to hard-stop the background PICO worker instantly.
 - Faster, from the app: the owner's admin monitor (section 10a) shows the spend live and has
@@ -419,12 +464,13 @@ Then:
 - **the ceiling for the whole process on the expensive paths**
   (`RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN`, 120/min by default, not counted for a request
   carrying the write key) and the daily token budget (`LLM_DAILY_TOKEN_BUDGET`, 0 = none;
-  the assistant's streamed answers now count in it) are the brakes on what a day of
-  anonymous use can cost: raise the first for an event, and set the second from
+  the assistant's streamed answers now count in it, the embeddings do not) are the brakes on
+  what a day of anonymous use can cost: raise the first for an event, and set the second from
   `/llm-usage?hours=24` (about three times a normal day is a starting point);
 - **the daily cost ceiling** (`LLM_DAILY_COST_BUDGET_USD`, 10 dollars by default, see
-  section 4) refuses every OpenAI call once the Geneva day has cost that much, assistant
-  included: on the day of a presentation, read `cost_today_usd` on `/llm-usage` in the
+  section 4) refuses every OpenAI chat call once the Geneva day's chat calls have cost that
+  much, assistant included (searches are still scored: the embeddings are never capped): on
+  the day of a presentation, read `cost_today_usd` on `/llm-usage` in the
   morning, and raise the ceiling in `/etc/literev-api.env` (then restart) before the
   session rather than during it;
 - hard-reload the browser once before presenting when a deploy happened since the
@@ -487,9 +533,11 @@ its body (NCBI repeats the key in the body of a 429).
 
 ### 10a. The admin key and the live monitor
 
-`ADMIN_API_KEY` opens the owner's live monitor: today's OpenAI spend against the ceiling, the
-last quarter of an hour and hour, the rate and when it would reach the ceiling, the cost by
-purpose, the OpenAI pause in force, every process running in the API (pipelines, searches,
+`ADMIN_API_KEY` opens the owner's live monitor: today's OpenAI chat spend against the ceiling
+(the bar), with the day's embeddings on a small line beside it, "not capped"; the last quarter
+of an hour and hour (every call's, embeddings included), the chat rate and when it would reach
+the ceiling, the cost by purpose, the OpenAI pauses in force (a ceiling's refusal shows as one
+pause of the chat roles, the embedding role free), every process running in the API (pipelines, searches,
 extractions, passes, the background worker), the pipelines waiting for the budget and the
 scenarios a restart interrupted, and the process memory. It is a different key from
 `WRITE_API_KEY`, which does not open it (and it must not equal it). Without it, or shorter
@@ -526,8 +574,10 @@ each scenario's detail and every card served it without any key; no answer witho
 key carries it now (`tests/test_the_creator_address_is_seen_only_through_the_admin_key.py`).
 
 **Limits.** The panel's third section changes, at run time, a fixed list of settings and
-nothing else: `LLM_DAILY_COST_BUDGET_USD` (0 to 500 dollars, immediate), `OPENAI_PAUSED` (the
-emergency brake: every paid call refused until it is released), `PICO_AUTOEXTRACT_ENABLED`
+nothing else: `LLM_DAILY_COST_BUDGET_USD` (0 to 500 dollars, immediate, on the chat models
+only: its description and its confirmation say so, and the embeddings are never capped),
+`OPENAI_PAUSED` (the emergency brake: every paid call refused until it is released, embeddings
+included), `PICO_AUTOEXTRACT_ENABLED`
 (next worker cycle), `AUTO_PIPELINE_AFTER_SEARCH` (next search), `EXTRACTION_WORKERS` (1 to
 16, next extraction run), `EXTRACTION_MAX_CHARS` (4,000 to 1,000,000, next call),
 `LLM_REASONING_EFFORT` (next call) and `RELAUNCH_NEW_SCENARIO_HOURS` (0 to 720, next restart
@@ -544,7 +594,8 @@ Its mark is dated by the refusal, not by its end: a refusal heard only by a step
 extraction runs in its own thread) is dated when that extraction was stopped.
 The release of the brake relaunches every waiting pipeline of a new scenario at once, each with
 its paid steps: its confirmation says how many. Released while the ceiling is reached, it lets
-no call through: the confirmation says the calls stay refused until midnight or a raise.
+the embeddings through and no chat call: the confirmation says the chat calls stay refused
+until midnight or a raise.
 
 A pipeline whose paid steps the brake refused does not end "done": it waits, like one the
 ceiling stopped (`pipeline_budget_paused_at`, with `pipeline_budget_paused_by = 'brake'`). A
@@ -555,8 +606,11 @@ cut at a smaller limit due again, and paid for, at the next extraction run of th
 the confirmation says how many.
 
 The brake and a ceiling changed here reach every process that meters its OpenAI calls, not
-only the API: `llm_usage.configure(engine)` gives the overrides its engine, so the nightly
-`embed_corpus.py` and a hand-run `scripts/extract_pico_batch.py` obey them too. A database that
+only the API: `llm_usage.configure(engine)` gives the overrides its engine. The brake stops
+every paid call of those processes, the nightly `embed_corpus.py` included. A ceiling applies
+only to their chat calls (a hand-run `scripts/extract_pico_batch.py` obeys it), never to
+`embed_corpus.py`, which makes nothing but embeddings, never capped: lowering the ceiling does
+not hold the nightly re-embed, only the brake or `OPENAI_ENABLED=0` does. A database that
 cannot be read keeps the overrides last read (the file's values only in a process that never
 read them), so a timed-out read does not release the brake.
 

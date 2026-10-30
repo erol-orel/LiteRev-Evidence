@@ -345,6 +345,71 @@ describe("the admin monitor", () => {
     expect(screen.getByTestId("admin-role-pause")).toHaveTextContent(en.admin.pauses.until.replace("{time}", "11:01"));
   });
 
+  it("shows the embeddings beside the bar as not capped, the chat rate, and the ceiling's pause of the chat roles on one line", async () => {
+    // The owner's decision of 29 October 2026: the ceiling counts the chat models only. The bar
+    // is the chat spend; the embeddings of the day are said beside it; the ceiling's refusal
+    // pauses the three chat roles at once, one line naming them, and the embeddings go through.
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const ceiling = "calls refused: daily OpenAI budget reached ($10.02 of $10.00 today); calls resume at midnight Geneva time";
+    const until = "2026-10-29T23:00:00+00:00";
+    const payload = { ...BASE,
+      spend: { ...BASE.spend, cost_today_usd: 10.02, share_used: 1.002, embedding_cost_today_usd: 1.5 },
+      pauses: { ...BASE.pauses, ceiling_refusing: true, calls_allowed: false, embeddings_allowed: true,
+        refusal: "daily OpenAI budget reached ($10.02 of $10.00 today); calls resume at midnight Geneva time",
+        role_pauses: [{ role: "bulk", reason: ceiling, until }, { role: "chat", reason: ceiling, until },
+                      { role: "write", reason: ceiling, until }] } };
+    vi.stubGlobal("fetch", serve(payload));
+    withLang(<AdminMonitor />);
+    const line = await screen.findByTestId("spend-embedding");
+    expect(line).toHaveTextContent(en.admin.spend.embeddingNotCapped.replace("{usd}", "$1.50"));
+    expect(screen.getByText(en.admin.spend.rateChat)).toBeInTheDocument();
+    const [held] = screen.getAllByTestId("admin-role-pause");
+    expect(screen.getAllByTestId("admin-role-pause")).toHaveLength(1);
+    const R = en.admin.pauses.roles;
+    expect(held).toHaveTextContent(`${R.bulk} · ${R.chat} · ${R.write}`);
+    expect(held).not.toHaveTextContent(R.embedding);
+    expect(screen.getByTestId("admin-refusal")).toHaveTextContent(en.admin.pauses.refusingChat.split("{reason}")[0].trim());
+    expect(screen.getByTestId("admin-refusal")).toHaveTextContent("The embeddings go through.");
+  });
+
+  it("never says the embeddings go through while a pause of the embedding role holds them", async () => {
+    // The ceiling refuses chat and a 404 pauses the embedding role: the server sends
+    // `embeddings_allowed: false`, and the refusal reads in the general words, beside the pause.
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const payload = { ...BASE,
+      spend: { ...BASE.spend, cost_today_usd: 10.5, share_used: 1.05 },
+      pauses: { ...BASE.pauses, ceiling_refusing: true, calls_allowed: false, embeddings_allowed: false,
+        refusal: "daily OpenAI budget reached ($10.50 of $10.00 today); calls resume at midnight Geneva time",
+        role_pauses: [{ role: "embedding", reason: "calls refused by the provider (configuration): 404 model",
+                        until: "2026-10-29T10:01:00+00:00" }] } };
+    vi.stubGlobal("fetch", serve(payload));
+    withLang(<AdminMonitor />);
+    const refusal = await screen.findByTestId("admin-refusal");
+    expect(refusal).toHaveTextContent(en.admin.pauses.refusing.split("{reason}")[0].trim());
+    expect(refusal).not.toHaveTextContent("The embeddings go through.");
+    expect(screen.getByTestId("admin-role-pause")).toHaveTextContent(en.admin.pauses.roles.embedding);
+  });
+
+  it("says there was no chat spend, never nothing spent, when the last hour was embeddings alone", async () => {
+    // $50 of embeddings in the last minutes and no chat call: the last 15 minutes and the last
+    // hour count every call ($50.00), the rate and the projection the chat models only ($0.00).
+    // The projection's hint must not say nothing was spent beside a last hour of $50.00.
+    setAdminKey("a".repeat(64));
+    window.location.hash = "#admin";
+    const payload = { ...BASE,
+      spend: { ...BASE.spend, cost_today_usd: 0, share_used: 0, embedding_cost_today_usd: 50,
+               cost_last_15m_usd: 50, cost_last_hour_usd: 50, hourly_rate_usd: 0, ceiling_reached_at: null } };
+    vi.stubGlobal("fetch", serve(payload));
+    withLang(<AdminMonitor />);
+    const reached = (await screen.findByText(en.admin.spend.reachedAt)).parentElement as HTMLElement;
+    expect(reached).toHaveTextContent(en.admin.spend.noChatLastHour);
+    expect(screen.queryByText(en.admin.spend.nothingLastHour)).toBeNull();
+    const lastHour = screen.getByText(en.admin.spend.lastHour).parentElement as HTMLElement;
+    expect(lastHour).toHaveTextContent("$50.00");
+  });
+
   it("shows a scoring sweep's last error muted, not as a pause, and names the epidemiological extraction", async () => {
     setAdminKey("a".repeat(64));
     window.location.hash = "#admin";

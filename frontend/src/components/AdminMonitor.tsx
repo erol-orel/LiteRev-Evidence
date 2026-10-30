@@ -17,6 +17,7 @@ import {
   formatAge,
   formatClock,
   formatUsd,
+  groupRolePauses,
   hasAdminKey,
   isRateLimited,
   limitErrors,
@@ -351,11 +352,15 @@ export function AdminMonitor() {
   // midnight in Geneva from New York.
   const budgetTz = spend?.budget_timezone || undefined;
   const unknown = (v: string) => (spendFailed ? "-" : v);
-  const rolePauses = pauses?.role_pauses ?? [];
+  const rolePauses = groupRolePauses(pauses?.role_pauses);
   const roleLabel = (role: string) => {
     const said = t(`admin.pauses.roles.${role}`);
     return said.startsWith("admin.") ? role : said;
   };
+  // A daily ceiling refuses the chat calls only: when the embeddings still go through (no
+  // brake, no common pause, no pause of the embedding role: the server reads all three), the
+  // refusal says so (an older server sends no `embeddings_allowed`: the general words).
+  const refusingKey = pauses?.embeddings_allowed ? "pauses.refusingChat" : "pauses.refusing";
   const panel = open && (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setOpen(false)}>
       <aside role="dialog" aria-modal="true" aria-label={A("title")} onClick={(e) => e.stopPropagation()}
@@ -413,6 +418,12 @@ export function AdminMonitor() {
                   <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-white/10">
                     <div className={`h-full rounded-full ${TONE_BAR[tone]}`} style={{ width: `${barPercent(spend.share_used)}%` }} />
                   </div>
+                  {/* The bar is the chat models' spend; the embeddings are outside the ceiling. */}
+                  {spend.embedding_cost_today_usd != null && (
+                    <p data-testid="spend-embedding" className="mt-1 text-[10px] text-white/50">
+                      {A("spend.embeddingNotCapped").replace("{usd}", formatUsd(spend.embedding_cost_today_usd))}
+                    </p>
+                  )}
                 </div>
                 {spendFailed && (
                   <p role="status" data-testid="spend-unavailable" className="text-[11px] text-rose-300">
@@ -423,7 +434,8 @@ export function AdminMonitor() {
                   <Figure label={A("spend.last15")} value={unknown(formatUsd(spend.cost_last_15m_usd))} />
                   <Figure label={A("spend.lastHour")} value={unknown(formatUsd(spend.cost_last_hour_usd))} />
                   <Figure label={A("spend.rate")}
-                    value={unknown(A("spend.perHour").replace("{usd}", formatUsd(spend.hourly_rate_usd)))} />
+                    value={unknown(A("spend.perHour").replace("{usd}", formatUsd(spend.hourly_rate_usd)))}
+                    hint={A("spend.rateChat")} />
                   <Figure label={A("spend.reachedAt")}
                     value={!spendFailed && spend.ceiling_reached_at ? formatClock(spend.ceiling_reached_at, lang, budgetTz) : "-"}
                     hint={reachedHint ? A(reachedHint) : (!spendFailed && spend.ceiling_reached_at ? spend.budget_timezone : undefined)} />
@@ -445,13 +457,16 @@ export function AdminMonitor() {
                     </p>
                   )}
                   {rolePauses.map((rp) => (
-                    <p key={rp.role} className="text-amber-300" data-testid="admin-role-pause">
-                      {A("pauses.role").replace("{role}", roleLabel(rp.role)).replace("{reason}", pauseReasonText(rp.reason, t))}
+                    <p key={rp.roles.join("|")} className="text-amber-300" data-testid="admin-role-pause">
+                      {A("pauses.role").replace("{role}", rp.roles.map(roleLabel).join(" · "))
+                        .replace("{reason}", pauseReasonText(rp.reason, t))}
                       {rp.until && ` (${A("pauses.until").replace("{time}", formatClock(rp.until, lang, budgetTz))})`}
                     </p>
                   ))}
                   {pauses?.refusal && !pauses.brake_on && (
-                    <p className="text-rose-300">{A("pauses.refusing").replace("{reason}", pauseReasonText(pauses.refusal, t))}</p>
+                    <p className="text-rose-300" data-testid="admin-refusal">
+                      {A(refusingKey).replace("{reason}", pauseReasonText(pauses.refusal, t))}
+                    </p>
                   )}
                 </div>
                 <div>

@@ -40,6 +40,7 @@ import runtime_settings as _runtime_settings
 
 from .core import (
     _openai_common_pause,
+    _openai_pause_reason,
     _openai_role_pauses,
     _pause_after_llm_error,
     _process_stats,
@@ -109,13 +110,19 @@ def project_ceiling(spent: float, budget: float, rate_per_hour: float, now: date
 def _spend() -> dict[str, Any]:
     """Today's spend against the ceiling, the last 15 minutes and the last hour, the rate, the
     projection, the calls of the last 5 minutes and today's cost by purpose. Every figure is
-    priced by llm_usage's price table (`cost_usd`), like the ceiling itself."""
+    priced by llm_usage's price table (`cost_usd`), like the ceiling itself.
+
+    The ceiling counts the chat models only (llm_usage, the owner's decision of 29 October
+    2026): `cost_today_usd` and the bar's `share_used` are the chat spend, `hourly_rate_usd` the
+    chat calls' last hour, and the projection follows that rate. `embedding_cost_today_usd` is
+    the day's embeddings, shown beside it as not capped. The last 15 minutes and the last hour
+    are every call's, the embeddings included: what the account spends."""
     now = datetime.now(timezone.utc)
     budget = _llm_usage.daily_cost_budget_usd()
     resets = _llm_usage.budget_resets_at(now)
     day_start = _llm_usage.budget_day_start(now)
     out: dict[str, Any] = {
-        "cost_today_usd": 0.0, "daily_cost_budget_usd": budget,
+        "cost_today_usd": 0.0, "embedding_cost_today_usd": 0.0, "daily_cost_budget_usd": budget,
         "budget_source": _runtime_settings.source("LLM_DAILY_COST_BUDGET_USD"),
         "share_used": None, "budget_resets_at": resets.isoformat(),
         "budget_timezone": budget_zone_in_use(),
@@ -127,12 +134,16 @@ def _spend() -> dict[str, Any]:
     except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a figure
         logger.debug(f"admin monitor spend: {e}")
         spent = 0.0
+    try:
+        out["embedding_cost_today_usd"] = round(float(_llm_usage.embedding_spend_today_usd()), 4)
+    except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a figure
+        logger.debug(f"admin monitor embedding spend: {e}")
     out["cost_today_usd"] = round(spent, 4)
     out["share_used"] = round(spent / budget, 4) if budget > 0 else None
     try:
         with engine.connect() as c:
-            recent = c.execute(text("""
-                SELECT model,
+            recent = c.execute(text(f"""
+                SELECT model, {_llm_usage.embedding_row_sql()} AS emb,
                        COALESCE(SUM(prompt_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
                        COALESCE(SUM(completion_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
                        COALESCE(SUM(total_tokens) FILTER (WHERE ts >= now() - make_interval(mins => 15)), 0),
@@ -141,8 +152,8 @@ def _spend() -> dict[str, Any]:
                        COUNT(*) FILTER (WHERE ts >= now() - make_interval(mins => 5))
                 FROM llm_usage
                 WHERE ts >= now() - make_interval(mins => 60)
-                GROUP BY model
-            """)).all()
+                GROUP BY 1, 2
+            """), dict(_llm_usage.EMBEDDING_ROW_PARAMS)).all()
             today = c.execute(text("""
                 SELECT purpose, model, COUNT(*), COALESCE(SUM(prompt_tokens), 0),
                        COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), MAX(ts)
@@ -152,15 +163,17 @@ def _spend() -> dict[str, Any]:
     except Exception as e:                                   # noqa: BLE001 - a monitor never fails on a figure
         out["error"] = redact_keys(f"{type(e).__name__}: {e}")[:200]
         return out
-    cost_15 = sum(_llm_usage.cost_usd(r[0], int(r[1]), int(r[2]), int(r[3])) for r in recent)
-    cost_60 = sum(_llm_usage.cost_usd(r[0], int(r[4]), int(r[5]), int(r[6])) for r in recent)
+    cost_15 = sum(_llm_usage.cost_usd(r[0], int(r[2]), int(r[3]), int(r[4])) for r in recent)
+    cost_60 = sum(_llm_usage.cost_usd(r[0], int(r[5]), int(r[6]), int(r[7])) for r in recent)
+    chat_60 = sum(_llm_usage.cost_usd(r[0], int(r[5]), int(r[6]), int(r[7])) for r in recent if not r[1])
     out["cost_last_15m_usd"] = round(cost_15, 4)
     out["cost_last_hour_usd"] = round(cost_60, 4)
-    # The rate is the last hour's spend, per hour: a quarter of an hour alone swings with
-    # every burst of the assistant.
-    out["hourly_rate_usd"] = round(cost_60, 4)
-    out["calls_last_5m"] = int(sum(int(r[7]) for r in recent))
-    reached = project_ceiling(spent, budget, cost_60, now, resets)
+    # The rate is the last hour's spend of the CHAT calls, per hour, the one the ceiling counts:
+    # a quarter of an hour alone swings with every burst of the assistant, and the embeddings
+    # never bring the ceiling nearer.
+    out["hourly_rate_usd"] = round(chat_60, 4)
+    out["calls_last_5m"] = int(sum(int(r[8]) for r in recent))
+    reached = project_ceiling(spent, budget, chat_60, now, resets)
     out["ceiling_reached_at"] = reached.isoformat() if reached else None
     rows = [{"purpose": r[0], "model": r[1], "calls": int(r[2]),
              "estimated_usd": round(_llm_usage.cost_usd(r[1], int(r[3]), int(r[4]), int(r[5])), 4),
@@ -171,10 +184,11 @@ def _spend() -> dict[str, Any]:
 
 
 def ceiling_refusing() -> bool:
-    """Whether the daily cost ceiling refuses calls now, whatever the brake says: today's spend
-    at or above a ceiling that is set. Not read from `llm_usage._refusal()`, which answers the
-    brake first and never reaches the ceiling while the brake is on: raising the ceiling then
-    must still be told it lifts the ceiling's refusal."""
+    """Whether the daily cost ceiling refuses chat calls now, whatever the brake says: today's
+    chat spend at or above a ceiling that is set (it never refuses an embedding). Not read from
+    `llm_usage._refusal()`, which answers the brake first and never reaches the ceiling while
+    the brake is on: raising the ceiling then must still be told it lifts the ceiling's
+    refusal."""
     try:
         budget = float(_llm_usage.daily_cost_budget_usd())
         return budget > 0 and float(_llm_usage.spend_today_usd()) >= budget
@@ -186,12 +200,20 @@ def ceiling_refusing() -> bool:
 def _pauses() -> dict[str, Any]:
     """The OpenAI pauses in force (the application's, after a refusal): the common one, which
     every call reads, and each model role's own (a 403 or a 404 on one model pauses only its
-    role), each with its deadline; then whether a call would be refused right now, and by
-    what."""
+    role; a daily ceiling's refusal pauses the chat roles, never the embedding), each with its
+    deadline; then whether a chat call would be refused right now, and by what
+    (`calls_allowed`, `refusal`), and whether an embedding would go through
+    (`embeddings_allowed`). The daily ceilings never refuse one, but a pause holds it all the
+    same: the common one (a quota exhausted, a refused key) and the embedding role's own (a 403
+    or a 404 on EMBEDDING_MODEL). Read from the switch and the brake alone, the panel said "the
+    embeddings go through" beside the pause that held every embedding writer."""
     common = _openai_common_pause()
     refusal = None
+    embeddings_allowed = False
     try:
         refusal = _llm_usage._refusal()
+        embeddings_allowed = (_llm_usage._refusal(embedding=True) is None
+                              and _openai_pause_reason("embedding") is None)
     except Exception as e:                                   # noqa: BLE001
         logger.debug(f"admin monitor refusal probe: {e}")
     return {
@@ -202,6 +224,7 @@ def _pauses() -> dict[str, Any]:
         "ceiling_refusing": ceiling_refusing(),
         "brake_on": bool(_llm_usage.openai_paused()),
         "calls_allowed": refusal is None,
+        "embeddings_allowed": embeddings_allowed,
         "refusal": redact_keys(refusal)[:300] if refusal else None,
     }
 
@@ -521,10 +544,11 @@ def monitor_payload() -> dict[str, Any]:
 
 @app.get("/admin/monitor", dependencies=[Depends(require_admin_key)], include_in_schema=False)
 def get_admin_monitor() -> dict[str, Any]:
-    """The owner's live monitor: today's OpenAI spend against the ceiling, the last quarter of
-    an hour and the last hour, the rate and when it reaches the ceiling, today's cost by
-    purpose; the OpenAI pause in force; everything running in this process; the process
-    itself. Admin key only (X-Admin-Key); 404 where the deployment has none."""
+    """The owner's live monitor: today's OpenAI chat spend against the ceiling, with the day's
+    embeddings beside it (never capped), the last quarter of an hour and the last hour, the
+    chat rate and when it reaches the ceiling, today's cost by purpose; the OpenAI pauses in
+    force; everything running in this process; the process itself. Admin key only
+    (X-Admin-Key); 404 where the deployment has none."""
     return monitor_payload()
 
 

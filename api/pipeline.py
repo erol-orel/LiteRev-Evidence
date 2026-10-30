@@ -4422,8 +4422,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 _emb_client = _OAI_emb(api_key=openai_key, timeout=90.0, purpose="pipeline_embed")
                 # La pause lue avant chaque page est celle de l'embedding : la commune, ou celle
                 # qu'un modèle d'embedding refusé pose sur son seul rôle. Une étape qui ne peut
-                # faire aucun appel (interrupteur, budget) n'en tente aucun.
-                _emb_watch = _EmbWatch(cooldown=lambda: _openai_pause_reason("embedding"))
+                # faire aucun appel (interrupteur, frein) n'en tente aucun. Le plafond quotidien
+                # ne l'arrête pas (`embedding=True`) : il ne compte que les modèles de chat.
+                _emb_watch = _EmbWatch(cooldown=lambda: _openai_pause_reason("embedding"), embedding=True)
                 _emb_watch.preflight("pipeline_embed")
                 _emb = _embed_scenario_chunks(
                     scenario_id, _emb_client, _emb_watch,

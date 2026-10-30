@@ -224,25 +224,27 @@ def _charged(conn) -> dict:
         return dict(cur.fetchall())
 
 
-def _ceiling_refusal():
+def _brake_refusal():
+    """The admin brake's refusal, which every next batch would meet. The daily ceiling's used to
+    stand here: since 29 October 2026 it never refuses an embedding (see the test after next)."""
     import llm_usage
-    return llm_usage.LLMCostCeilingReached(llm_usage.cost_ceiling_message(10.02, 10.0),
-                                           resumes_at=llm_usage.budget_resets_at().timestamp(),
-                                           spent=10.02, ceiling=10.0)
+    return llm_usage.LLMAdminPaused(f"{llm_usage.ADMIN_PAUSE_MARKER} [semantic_scoring]; "
+                                    "calls resume when the brake is released")
 
 
-def test_a_refusal_by_the_daily_ceiling_charges_no_article_and_ends_the_pass(corpus, monkeypatch):
-    """The ten-dollar ceiling refuses every call until midnight in Geneva. A refused batch says
-    nothing about its articles, yet each of them was charged an attempt, and so was every next
-    batch, refused the same way, up to _FALLBACK_MAX_STALLED: after SCORE_MAX_ATTEMPTS such
-    evenings, three hundred articles a pass left the automatic selection with no score. The
-    pass now stops at the first refusal, partial, charges nobody, and re-arms after midnight."""
+def test_a_refusal_every_next_batch_would_meet_charges_no_article_and_ends_the_pass(corpus, monkeypatch):
+    """A refusal here that every next batch would meet (it was the ten-dollar ceiling's; it is
+    now the admin brake's) says nothing about its articles, yet each of them was charged an
+    attempt, and so was every next batch, refused the same way, up to _FALLBACK_MAX_STALLED:
+    after SCORE_MAX_ATTEMPTS such evenings, three hundred articles a pass left the automatic
+    selection with no score. The pass stops at the first refusal, partial, charges nobody, and
+    re-arms at the end of the pause (the next midnight at most)."""
     import llm_usage
     make, scheduled = corpus
     conn = make(40)
     calls: list = []
     monkeypatch.setattr(llm_usage, "MeteredOpenAI",
-                        _fake_openai(calls, fail_on=(2, 3, 4), error=_ceiling_refusal()))
+                        _fake_openai(calls, fail_on=(2, 3, 4), error=_brake_refusal()))
     monkeypatch.setattr(R, "_FALLBACK_BATCH", 10)
     rep: dict = {}
     R._run_semantic_rerank_inline(SID, "avian influenza", report=rep)
@@ -250,12 +252,42 @@ def test_a_refusal_by_the_daily_ceiling_charges_no_article_and_ends_the_pass(cor
     assert rep["fallback"] == 10 and rep["fallback_failed"] == 10
     assert rep["partial"] is True and rep["partial_reason"] == "cooldown"
     assert _charged(conn) == {}, "a refused call was charged to the articles"
-    assert llm_usage.COST_CEILING_MARKER in (main.core._openai_pause_reason() or ""), "the pause says why"
+    assert llm_usage.ADMIN_PAUSE_MARKER in (main.core._openai_pause_reason("embedding") or ""), "the pause says why"
     until_midnight = max(main.core.OPENAI_SHORT_COOLDOWN_S,
                          llm_usage.budget_resets_at().timestamp() - time.time())
-    assert abs(rep["retry_after_s"] - until_midnight) <= 5, "the retry waits for midnight in Geneva"
+    assert abs(rep["retry_after_s"] - until_midnight) <= 5, "the retry waits for the end of the pause"
     assert scheduled and scheduled[-1][1] >= rep["retry_after_s"]
     assert rep["unscored"] == 30 and rep["retryable"] == 30
+
+
+def test_the_scoring_pass_completes_while_the_ceiling_refuses_the_chat_calls(corpus, monkeypatch):
+    """The owner's decision of 29 October 2026: no ceiling for the embeddings. Reached in the
+    morning by the overnight extraction, the ceiling refused the scoring's embeddings all day,
+    and its pause, common to every role, stopped the pass at its first batch: a new search was
+    not scored until midnight. The pass now goes through the real metered layer to its end,
+    while the chat calls stay refused."""
+    import llm_usage
+    make, scheduled = corpus
+    conn = make(40)
+    calls: list = []
+    monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "10")
+    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
+    with pytest.raises(llm_usage.LLMCostCeilingReached) as refused:
+        llm_usage.check_allowed("pico")
+    main.core._pause_after_llm_error(refused.value)          # as a chat pass does after it
+    fake = _fake_openai(calls)
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI",
+                        lambda *a, purpose=None, **k: llm_usage.instrument(fake(), purpose or "semantic_scoring"))
+    monkeypatch.setattr(R, "_FALLBACK_BATCH", 10)
+    rep: dict = {}
+    n = R._run_semantic_rerank_inline(SID, "avian influenza", report=rep)
+    assert len(calls) == 4 and n == 40 and rep["fallback"] == 40
+    assert rep["partial_reason"] != "cooldown" and rep["retry_after_s"] is None
+    assert _unscored(conn) == 0 and _charged(conn) == {}
+    assert rep["unscored"] == 0
+    # The chat roles are still held, until midnight.
+    assert llm_usage.COST_CEILING_MARKER in (main.core._openai_pause_reason("bulk") or "")
+    assert main.core._openai_pause_reason("embedding") is None
 
 
 def test_a_refused_embedding_model_pauses_the_scoring_and_not_the_chat_passes(corpus, monkeypatch):
@@ -282,14 +314,15 @@ def test_a_refused_embedding_model_pauses_the_scoring_and_not_the_chat_passes(co
     assert _charged(conn) == {}
 
 
-def test_a_refused_query_embedding_waits_for_midnight_too(corpus, monkeypatch):
+def test_a_refused_query_embedding_waits_for_the_end_of_the_pause_too(corpus, monkeypatch):
     """Refused at the query, the pass scored nothing and said so; it was re-armed after its
-    usual interval, refused again each time, and stopped re-arming before midnight."""
+    usual interval, refused again each time, and stopped re-arming before the end of the pause.
+    (The daily ceiling refused the query this way until 29 October 2026; the brake still does.)"""
     import llm_usage
     make, scheduled = corpus
     conn = make(5)
     calls: list = []
-    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _fake_openai(calls, query_error=_ceiling_refusal()))
+    monkeypatch.setattr(llm_usage, "MeteredOpenAI", _fake_openai(calls, query_error=_brake_refusal()))
     rep: dict = {}
     assert R._run_semantic_rerank_inline(SID, "avian influenza", report=rep) == 0
     assert calls == [] and rep["partial_reason"] == "query_embedding"

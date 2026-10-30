@@ -189,8 +189,9 @@ REASONING_CHOICES = ("none", "low", "medium", "high", "xhigh", "max", "default")
 
 SETTINGS: dict[str, Setting] = {s.name: s for s in (
     Setting("LLM_DAILY_COST_BUDGET_USD", "usd", 10.0, _env_budget,
-            "Every OpenAI call is refused once the Geneva day's spend reaches this many dollars; "
-            "0 means no ceiling.",
+            "Every chat call (the chat models: per-article, writing, assistant) is refused once "
+            "the Geneva day's chat spend reaches this many dollars; the embeddings are neither "
+            "counted nor refused. 0 means no ceiling.",
             "immediate", minimum=0, maximum=500, unit="USD"),
     Setting("OPENAI_PAUSED", "bool", False, lambda: _env_flag("OPENAI_PAUSED", False),
             "Emergency brake: while on, every paid OpenAI call (chat and embeddings) is refused "

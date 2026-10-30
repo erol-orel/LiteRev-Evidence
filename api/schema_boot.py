@@ -1052,9 +1052,11 @@ def startup_event() -> None:
     #      quotidien de dépense (relaunch_budget_paused_pipelines)
     #   1. Embède tous les chunks title_abstract/fulltext_section sans embedding
     #   2. Extrait le PICO des articles PERTINENTS d'un scénario (background_pico_sql)
-    # Plafond atteint : le premier appel refusé pose la pause jusqu'à minuit à Genève
-    # (`_pause_after_llm_error`), les étapes 1 et 2 attendent sans rien demander, et le
-    # worker reprend seul le lendemain.
+    # Plafond atteint : le premier appel de chat refusé pose la pause des rôles de chat jusqu'à
+    # minuit à Genève (`_pause_after_llm_error`), l'étape 2 attend sans rien demander, et le
+    # worker la reprend seul le lendemain. L'étape 1 continue : le plafond ne compte ni ne
+    # refuse les embeddings (décision du 29 octobre 2026), elle ne lit que la pause du rôle
+    # « embedding ».
     def _background_enrichment_worker():
         import time as _time
         from llm_usage import MeteredOpenAI as _OAI_bg

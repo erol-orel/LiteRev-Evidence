@@ -104,14 +104,19 @@ export interface PurposeRow {
 }
 
 export interface MonitorSpend {
+  /** Today's spend of the CHAT models: the figure the ceiling compares (the bar). */
   cost_today_usd: number;
+  /** Today's spend of the embeddings, metered and never capped; absent from an older server. */
+  embedding_cost_today_usd?: number;
   daily_cost_budget_usd: number;
   budget_source: "override" | "env" | "default";
   share_used: number | null;
   budget_resets_at: string;
   budget_timezone: string;
+  /** Every call's, the embeddings included. */
   cost_last_15m_usd: number;
   cost_last_hour_usd: number;
+  /** The chat models' last hour, per hour: the rate the projection follows. */
   hourly_rate_usd: number;
   ceiling_reached_at: string | null;
   calls_last_5m: number;
@@ -119,15 +124,36 @@ export interface MonitorSpend {
   error?: string;
 }
 
+export interface RolePause { role: string; reason: string; until: string | null }
+
 export interface MonitorPauses {
   /** The common pause, which every call reads. */
   openai_pause: { reason: string; until: string | null } | null;
-  /** The pause of one model's role (a 403 or a 404 on one model): bulk, write, chat, embedding. */
-  role_pauses?: Array<{ role: string; reason: string; until: string | null }>;
+  /** The pause of one model's role: a 403 or a 404 on one model (bulk, write, chat, embedding),
+   *  or a daily ceiling's refusal, which pauses the chat roles (bulk, write, chat) only. */
+  role_pauses?: RolePause[];
   ceiling_refusing: boolean;
   brake_on: boolean;
+  /** Whether a chat call would go through now; `refusal` says why not. */
   calls_allowed: boolean;
+  /** Whether an embedding would go through now: the daily ceilings never refuse one, but the
+   *  brake, the common pause (a quota, a refused key) and the embedding role's own pause do. */
+  embeddings_allowed?: boolean;
   refusal: string | null;
+}
+
+/** The role pauses with the same reason and deadline, together: a daily ceiling's refusal
+ *  pauses the three chat roles at once, and reads as one line naming the three. In the order
+ *  the server gave. */
+export function groupRolePauses(pauses: RolePause[] | null | undefined):
+  Array<{ roles: string[]; reason: string; until: string | null }> {
+  const groups: Array<{ roles: string[]; reason: string; until: string | null }> = [];
+  for (const p of pauses ?? []) {
+    const same = groups.find((g) => g.reason === p.reason && g.until === p.until);
+    if (same) same.roles.push(p.role);
+    else groups.push({ roles: [p.role], reason: p.reason, until: p.until });
+  }
+  return groups;
 }
 
 export interface MonitorProcess {
@@ -336,17 +362,23 @@ export function formatAge(seconds: number | null | undefined, lang: "fr" | "en" 
   return `${d} ${lang === "fr" ? "j" : "d"} ${h % 24} h`;
 }
 
-/** Why the "ceiling reached around" tile has no time: no ceiling, already reached, nothing
- *  spent in the last hour, or a rate that does not reach it before the reset. Null when the
- *  server gave a time. The key is under `admin.` */
-export type CeilingHint = "noCeiling" | "spend.alreadyReached" | "spend.nothingLastHour" | "spend.notBeforeReset";
+/** Why the "ceiling reached around" tile has no time: no ceiling, already reached, no chat spend
+ *  in the last hour (nothing at all, or the embeddings alone), or a rate that does not reach it
+ *  before the reset. Null when the server gave a time. The key is under `admin.` */
+export type CeilingHint = "noCeiling" | "spend.alreadyReached" | "spend.nothingLastHour"
+  | "spend.noChatLastHour" | "spend.notBeforeReset";
 
 export function ceilingHint(spend: Pick<MonitorSpend, "ceiling_reached_at" | "daily_cost_budget_usd"
-  | "cost_today_usd" | "hourly_rate_usd">): CeilingHint | null {
+  | "cost_today_usd" | "hourly_rate_usd" | "cost_last_hour_usd">): CeilingHint | null {
   if (spend.ceiling_reached_at) return null;
   if (!(spend.daily_cost_budget_usd > 0)) return "noCeiling";
   if (spend.cost_today_usd >= spend.daily_cost_budget_usd) return "spend.alreadyReached";
-  if (!(spend.hourly_rate_usd > 0)) return "spend.nothingLastHour";
+  // The rate is the chat models' last hour, the only spend the ceiling counts, while the tiles
+  // beside it count every call: an hour of embeddings alone leaves the rate at zero, and
+  // "nothing spent" would contradict the last hour's figure next to it.
+  if (!(spend.hourly_rate_usd > 0)) {
+    return spend.cost_last_hour_usd > 0 ? "spend.noChatLastHour" : "spend.nothingLastHour";
+  }
   return "spend.notBeforeReset";
 }
 
