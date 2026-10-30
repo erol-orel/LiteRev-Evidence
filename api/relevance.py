@@ -2867,12 +2867,13 @@ def _threshold_curve_inputs(scenario_id: str, score: str = "similarity") -> dict
     que sur les articles qui passent déjà le seuil de similarité, et réciproquement. Sans
     cela, le panneau comptait le corpus entier et promettait des coupes que la base
     n'aurait jamais faites."""
-    from .variables import _param_regex                     # lazy: variables charge après
+    from .param_terms import PARAM_RX, param_terms_join_sql, reports_param_ta_sql   # lazy: chargé après
     if score not in CURVE_SCORES:
         raise HTTPException(status_code=422,
                             detail=f"score inconnu : '{score}' (attendu : {', '.join(CURVE_SCORES)})")
     rerank = score == "rerank"
     col = "ars.rerank_score" if rerank else "COALESCE(ars.similarity_score, 0)"
+    raw = "ars.rerank_score" if rerank else "ars.similarity_score"
     # ── L'AUTRE moitié de la porte est déjà appliquée ────────────────────────
     # Le lot candidat était « ni doublon, ni exclu, ni inclus à la main », et rien de
     # plus : le seuil de l'autre score était ignoré. Le panneau annonçait donc, pour le
@@ -2887,70 +2888,70 @@ def _threshold_curve_inputs(scenario_id: str, score: str = "similarity") -> dict
                   if rerank else
                   f" AND (ars.rerank_score IS NULL"
                   f" OR ars.rerank_score >= {scenario_rerank_threshold_sql(':sid')})")
-    sql_where = f"""
-        FROM literature_document d
-        JOIN article_scenarios ars ON ars.document_id = d.id
-        WHERE ars.scenario_id = :sid
-          AND d.is_duplicate IS NOT TRUE
-          AND {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'excluded'
-          {other_half}
-    """
-    # Le non scoré sort de la courbe pour le rerank : il passe d'office, donc il n'a pas
-    # de place sur un axe de seuils. Une notice sans résumé n'en a pas non plus : aucun
-    # seuil ne la fait entrer (relevant_gate_sql), seule une inclusion à la main, et
-    # celle-là est comptée avec les inclus.
-    only_scored = " AND ars.rerank_score IS NOT NULL" if rerank else ""
+    status = screening_status_sql('d', 'ars')
+    # ── UNE lecture, trois ensembles ─────────────────────────────────────────
+    # Les points de la courbe, les compteurs et les décisions des relecteurs étaient trois
+    # requêtes sur le même lot (audit A3-28) : trois balayages, et l'expression régulière
+    # des termes de mesure passée sur le titre et le résumé de CHAQUE candidat à chaque
+    # appel (4,5 s des 4,9 s d'une courbe sur 41 000 articles, mesure locale). Une seule
+    # lecture rend, par article du lot, son score, son statut, s'il a un résumé exploitable
+    # et s'il rapporte un paramètre, et les trois ensembles se partagent ici, en Python,
+    # par les mêmes règles qu'en SQL. Le « rapporte un paramètre » est le drapeau rangé par
+    # article (api/param_terms.py), l'expression régulière seulement pour un article que le
+    # drapeau n'a pas encore atteint : la même réponse, sans la relire à chaque fois.
+    #
+    # Ce que chaque ensemble garde, et qui ne change pas :
+    #   - `rows` (un point par CANDIDAT) : ni inclus ni exclu, un résumé exploitable (une
+    #     notice sans résumé n'entre par aucun seuil, cf. relevant_gate_sql), et pour le
+    #     rerank un score (le non scoré passe d'office, il n'a pas de place sur l'axe) ;
+    #   - les compteurs : les inclus à la main (ils passent quel que soit le seuil), et les
+    #     non scorés parmi les candidats avec résumé ;
+    #   - `decided` (ce que la coupe aurait TROUVÉ) : les articles qu'un relecteur a jugés,
+    #     exclus compris, avec un résumé exploitable et, pour le rerank, un score. Ils
+    #     passent la porte par leur STATUT quel que soit le seuil : cette colonne MESURE la
+    #     coupe en répondant « aurait-elle trouvé ce que la revue a choisi ? », sur le MÊME
+    #     lot que `rows` (l'autre moitié de la porte s'applique), sans quoi « gardés 1 019 »
+    #     et « retenus trouvés 11 sur 73 » porteraient sur deux ensembles différents.
     with engine.connect() as conn:
-        rows = [(float(r["s"]), bool(r["p"])) for r in conn.execute(text(f"""
-            SELECT {col} AS s,
-                   ((COALESCE(d.title, '') || ' ' || COALESCE(d.abstract, '')) ~* :rx) AS p
-            {sql_where}
-              AND {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'included'
-              AND {has_abstract_sql('d')}
-              {only_scored}
-            ORDER BY s DESC
-        """), {"sid": scenario_id, "rx": _param_regex(boundary=r"\y")}).mappings()]
-        head = conn.execute(text(f"""
-            SELECT COUNT(*) FILTER (
-                     WHERE {screening_status_sql('d', 'ars')} = 'included') AS included,
-                   COUNT(*) FILTER (
-                     WHERE {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'included'
-                       AND {has_abstract_sql('d')}
-                       AND {'ars.rerank_score' if rerank else 'ars.similarity_score'} IS NULL) AS unscored
-            {sql_where}
-        """), {"sid": scenario_id}).mappings().first() or {}
-        # ── CE QUE LA COUPE AURAIT TROUVÉ ────────────────────────────────────
-        # La courbe disait combien d'articles un seuil garde, jamais combien de PAPIERS
-        # PERTINENTS il perd, si bien qu'aucun seuil ne pouvait se choisir autrement qu'à
-        # l'habitude. Les décisions des relecteurs sont la seule vérité terrain d'une
-        # revue : pour chaque coupe, combien des articles qu'ils ont RETENUS passeraient
-        # sur le seul score, et combien de ceux qu'ils ont ÉCARTÉS.
-        #
-        # Ces articles-là passent la porte par leur STATUT, quel que soit le seuil : cette
-        # colonne ne dit donc pas ce que la coupe retire aujourd'hui, elle MESURE la coupe,
-        # en répondant « aurait-elle trouvé ce que la revue a choisi ? ». Ils sont exclus de
-        # `rows` pour cette raison, et lus ici à part.
-        #
-        # Le MÊME lot que `rows` : l'autre moitié de la porte s'applique (`other_half`), et
-        # une notice sans résumé exploitable est écartée, parce que son score ne lit que son
-        # titre et qu'on ne juge pas une coupe là-dessus. Sans cette symétrie, « gardés
-        # 1 019 » et « retenus trouvés 11 sur 73 » porteraient sur deux ensembles
-        # différents, et la comparaison que l'écran invite à faire serait fausse.
-        decided = [(float(r["s"]), bool(r["inc"])) for r in conn.execute(text(f"""
-            SELECT {col} AS s,
-                   ({screening_status_sql('d', 'ars')} = 'included') AS inc
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id
-            WHERE ars.scenario_id = :sid
-              AND d.is_duplicate IS NOT TRUE
-              AND {screening_status_sql('d', 'ars')} IN ('included', 'excluded')
-              AND {has_abstract_sql('d')}
-              {other_half}
-              {only_scored}
-            ORDER BY s DESC
-        """), {"sid": scenario_id}).mappings()]
-    return {"rows": rows, "included": int(head.get("included") or 0),
-            "unscored": int(head.get("unscored") or 0), "decided": decided,
+        # Le résumé exploitable (`has_abstract_sql`, un TRIM puis une longueur) se lit UNE
+        # fois par article : c'est l'expression la plus chère de la ligne après l'expression
+        # régulière (200 ms sur 41 000 articles), et la sous-requête la garde en une colonne
+        # (OFFSET 0 : sans lui, PostgreSQL remonte la sous-requête et la recalcule partout
+        # où `ab` est lu). Le « rapporte un paramètre » n'est lu que pour les candidats : le
+        # drapeau, ou l'expression régulière d'un article qu'il n'a pas encore atteint.
+        lot = conn.execute(text(f"""
+            SELECT x.s, x.unscored, x.st, x.ab,
+                   CASE WHEN x.st IS DISTINCT FROM 'included' AND x.st IS DISTINCT FROM 'excluded'
+                             AND x.ab
+                        THEN {reports_param_ta_sql('x', 'x', ':rx')} END AS p
+            FROM (
+                SELECT {col} AS s, ({raw} IS NULL) AS unscored, {status} AS st,
+                       {has_abstract_sql('d')} AS ab, d.title, d.abstract,
+                       pt.rx_version, pt.ta_hash, pt.in_title_abstract
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id
+                {param_terms_join_sql('d', 'pt')}
+                WHERE ars.scenario_id = :sid
+                  AND d.is_duplicate IS NOT TRUE
+                  {other_half}
+                OFFSET 0
+            ) x
+            ORDER BY x.s DESC NULLS LAST
+        """), {"sid": scenario_id, "rx": PARAM_RX}).all()
+    rows: list[tuple[float, bool]] = []
+    decided: list[tuple[float, bool]] = []
+    included = unscored = 0
+    for s_, unscored_, st, ab, p in lot:
+        if st == "included":
+            included += 1
+        elif st != "excluded" and ab:
+            if unscored_:
+                unscored += 1
+            if s_ is not None:
+                rows.append((float(s_), bool(p)))
+        if (st == "included" or st == "excluded") and ab and s_ is not None:
+            decided.append((float(s_), st == "included"))
+    return {"rows": rows, "included": included, "unscored": unscored, "decided": decided,
             "score": score, "unscored_are_kept": rerank}
 
 

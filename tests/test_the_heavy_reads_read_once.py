@@ -1,0 +1,243 @@
+"""The heavy per-scenario reads ask the database once, and answer the same (WP-18).
+
+Each section pins one finding of the audit: how many statements a read sends (the statement
+listener of tests/test_the_three_calls_of_a_page_open.py), and, where a read was rewritten,
+that the new read and the old one agree on a seeded corpus. A faster read that changed a
+figure would be a regression, not an improvement, so the old reads are kept here, verbatim,
+as the reference."""
+from __future__ import annotations
+
+import random
+from contextlib import contextmanager
+
+import pytest
+
+pytest.importorskip("fastapi")
+
+import main  # noqa: E402
+from conftest import ensure_document_columns  # noqa: E402
+from sqlalchemy import text  # noqa: E402
+
+SID = "usr-wp18-heavy-reads"
+DOCS = range(9610, 9660)
+
+
+def _engine_ok() -> bool:
+    try:
+        with main.engine.connect():
+            return True
+    except Exception:
+        return False
+
+
+@contextmanager
+def _statements():
+    """Every SQL statement `main.engine` sends while the block runs."""
+    from sqlalchemy import event
+    seen: list[str] = []
+
+    def _on(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement)
+    event.listen(main.engine, "before_cursor_execute", _on)
+    try:
+        yield seen
+    finally:
+        event.remove(main.engine, "before_cursor_execute", _on)
+
+
+_PARAM_TEXTS = ("the basic reproduction number was 2.4", "an incubation period of five days",
+                "the case fatality ratio reached 3%", "R0 estimated from the outbreak")
+_PLAIN_TEXTS = ("a descriptive surveillance report of the season", "breeding sites in urban settings",
+                "questionnaire on household practices and knowledge", "hospital records of the cohort")
+
+
+def _seed(cur) -> None:
+    """Fifty articles with every case the gates distinguish: duplicates, excluded, included,
+    pending, unscored, scored by the cross-encoder or not, abstracts long, short or absent,
+    and a term of measure in the title, in the abstract, or nowhere."""
+    rng = random.Random(18)
+    cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+    cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(DOCS),))
+    cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
+    cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+    cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "
+                "VALUES (%s, 'Heavy reads', 'dengue', 'boolean', '{}', TRUE)", (SID,))
+    for i in DOCS:
+        k = i - DOCS[0]
+        title = ("Serial interval of dengue" if k % 11 == 0 else f"Article {i}")
+        abstract = (None if k % 13 == 0 else "too short" if k % 17 == 0
+                    else rng.choice(_PARAM_TEXTS if k % 3 == 0 else _PLAIN_TEXTS) + " " + "x" * 40)
+        cur.execute("INSERT INTO literature_document (id, title, abstract, source, is_duplicate, project_context, "
+                    "year, journal, language, quality_score, citation_count, doi) "
+                    "VALUES (%s, %s, %s, 'pubmed', %s, 'literev', %s, %s, %s, %s, %s, %s)",
+                    (i, title, abstract, k % 19 == 0, 2000 + k % 25, rng.choice(["Lancet", "BMJ", "  "]),
+                     rng.choice(["en", "fr", None]), rng.choice([0.4, 0.8, None]), rng.choice([3, None]),
+                     f"10.1/{i}" if k % 2 else None))
+        status = ("excluded" if k % 7 == 0 else "included" if k % 9 == 0
+                  else "pending" if k % 23 == 0 else None)
+        sim = None if k % 29 == 0 else round(rng.random(), 3)
+        rer = None if k % 4 == 0 else round(rng.random(), 3)
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score, rerank_score, "
+                    "screening_status) VALUES (%s, %s, %s, %s, %s)", (SID, i, sim, rer, status))
+    cur.execute("INSERT INTO scenario_settings (scenario_id, similarity_threshold, rerank_threshold, "
+                "similarity_threshold_set_at) VALUES (%s, 0.45, 0.3, NOW()) "
+                "ON CONFLICT (scenario_id) DO UPDATE SET similarity_threshold = 0.45, rerank_threshold = 0.3, "
+                "similarity_threshold_set_at = NOW()", (SID,))
+
+
+@pytest.fixture()
+def corpus(db_conn):
+    if not _engine_ok():
+        pytest.skip("main.engine cannot reach the database")
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
+        if cur.fetchone()[0]:
+            main._ensure_user_scenarios_table()
+        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
+        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
+                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
+        created_chunk_table = ensure_document_columns(cur)
+        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
+            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
+        for col in ("similarity_score", "rerank_score"):
+            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} DOUBLE PRECISION")
+        # The side table and its triggers, now that the documents table exists (a fresh CI
+        # database has none when `main` is imported).
+        main._ensure_param_terms()
+        _seed(cur)
+    yield db_conn
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(DOCS),))
+        cur.execute("DELETE FROM document_param_terms WHERE document_id = ANY(%s)", (list(DOCS),))
+        cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+        if created_chunk_table:
+            cur.execute("DROP TABLE document_chunk")
+
+
+# ── A3-28: the threshold curve, one read instead of three ────────────────────
+def _old_curve_inputs(scenario_id: str, score: str) -> dict:
+    """`_threshold_curve_inputs` as it was before WP-18: three statements, and the regex over
+    the title and the abstract of every candidate. The reference the new read must match."""
+    from api.param_terms import PARAM_RX
+    from api.scenario_store import (has_abstract_sql, scenario_rerank_threshold_sql,
+                                    scenario_threshold_sql, screening_status_sql)
+    rerank = score == "rerank"
+    col = "ars.rerank_score" if rerank else "COALESCE(ars.similarity_score, 0)"
+    other_half = (f" AND COALESCE(ars.similarity_score, 0) >= {scenario_threshold_sql(':sid')}"
+                  if rerank else
+                  f" AND (ars.rerank_score IS NULL"
+                  f" OR ars.rerank_score >= {scenario_rerank_threshold_sql(':sid')})")
+    sql_where = f"""
+        FROM literature_document d
+        JOIN article_scenarios ars ON ars.document_id = d.id
+        WHERE ars.scenario_id = :sid
+          AND d.is_duplicate IS NOT TRUE
+          AND {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'excluded'
+          {other_half}
+    """
+    only_scored = " AND ars.rerank_score IS NOT NULL" if rerank else ""
+    with main.engine.connect() as conn:
+        rows = [(float(r["s"]), bool(r["p"])) for r in conn.execute(text(f"""
+            SELECT {col} AS s,
+                   ((COALESCE(d.title, '') || ' ' || COALESCE(d.abstract, '')) ~* :rx) AS p
+            {sql_where}
+              AND {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'included'
+              AND {has_abstract_sql('d')}
+              {only_scored}
+            ORDER BY s DESC
+        """), {"sid": scenario_id, "rx": PARAM_RX}).mappings()]
+        head = conn.execute(text(f"""
+            SELECT COUNT(*) FILTER (
+                     WHERE {screening_status_sql('d', 'ars')} = 'included') AS included,
+                   COUNT(*) FILTER (
+                     WHERE {screening_status_sql('d', 'ars')} IS DISTINCT FROM 'included'
+                       AND {has_abstract_sql('d')}
+                       AND {'ars.rerank_score' if rerank else 'ars.similarity_score'} IS NULL) AS unscored
+            {sql_where}
+        """), {"sid": scenario_id}).mappings().first() or {}
+        decided = [(float(r["s"]), bool(r["inc"])) for r in conn.execute(text(f"""
+            SELECT {col} AS s,
+                   ({screening_status_sql('d', 'ars')} = 'included') AS inc
+            FROM literature_document d
+            JOIN article_scenarios ars ON ars.document_id = d.id
+            WHERE ars.scenario_id = :sid
+              AND d.is_duplicate IS NOT TRUE
+              AND {screening_status_sql('d', 'ars')} IN ('included', 'excluded')
+              AND {has_abstract_sql('d')}
+              {other_half}
+              {only_scored}
+            ORDER BY s DESC
+        """), {"sid": scenario_id}).mappings()]
+    return {"rows": rows, "included": int(head.get("included") or 0),
+            "unscored": int(head.get("unscored") or 0), "decided": decided}
+
+
+def _comparable(d: dict) -> tuple:
+    return (sorted(d["rows"], reverse=True), d["included"], d["unscored"], sorted(d["decided"], reverse=True))
+
+
+@pytest.mark.parametrize("score", ["similarity", "rerank"])
+def test_the_threshold_curve_reads_once_and_agrees_with_the_three_reads(corpus, score, monkeypatch):
+    """One statement, and the same points, counters and decisions as the three statements
+    it replaces, whatever state the stored flags are in: fresh, computed from an older text,
+    computed with an older regex, or absent. The rerank half of the gate is on, so both
+    scores read the other half."""
+    from api import relevance
+    from api.param_terms import PARAM_RX_VERSION, backfill_param_terms
+    monkeypatch.setattr("api.scenario_store.cross_encoder_enabled", lambda: True)
+    ref = _comparable(_old_curve_inputs(SID, score))
+    assert ref[0], "the seeded corpus has candidates"
+    assert any(p for _, p in ref[0]) and not all(p for _, p in ref[0])
+
+    def _check():
+        with _statements() as seen:
+            got = relevance._threshold_curve_inputs(SID, score)
+        assert len(seen) == 1, seen
+        assert _comparable(got) == ref
+
+    with main.engine.begin() as c:                          # no flag at all: the regex answers
+        c.execute(text("DELETE FROM document_param_terms WHERE document_id = ANY(:ids)"), {"ids": list(DOCS)})
+    _check()
+    backfill_param_terms()                                    # every flag current
+    _check()
+    with main.engine.begin() as c:
+        # Flags that LIE, which a reader must not trust: inverted, from another text or
+        # with another regex. The answer stays the regex's.
+        c.execute(text("UPDATE document_param_terms SET in_title_abstract = NOT in_title_abstract, "
+                       "ta_hash = ta_hash + 1 WHERE document_id = ANY(:ids) AND document_id % 2 = 0"),
+                  {"ids": list(DOCS)})
+        c.execute(text("UPDATE document_param_terms SET in_title_abstract = NOT in_title_abstract, "
+                       "rx_version = :v WHERE document_id = ANY(:ids) AND document_id % 2 = 1"),
+                  {"ids": list(DOCS), "v": PARAM_RX_VERSION + 1})
+    _check()
+
+
+def test_the_flag_is_written_at_ingest_and_follows_the_text(corpus):
+    """The trigger writes the flag when an article is inserted, rewrites it when its title
+    or abstract changes, and removes it with the article; the backfill then has nothing
+    left to write."""
+    from api.param_terms import PARAM_RX_VERSION, backfill_param_terms
+
+    def _flag(i):
+        with main.engine.connect() as c:
+            return c.execute(text("SELECT in_title_abstract, rx_version FROM document_param_terms "
+                                  "WHERE document_id = :i"), {"i": i}).first()
+
+    doc = DOCS[-1] + 1
+    with main.engine.begin() as c:
+        c.execute(text("DELETE FROM literature_document WHERE id = :i"), {"i": doc})
+        c.execute(text("INSERT INTO literature_document (id, title, abstract, source) "
+                       "VALUES (:i, 'Mpox', 'the serial interval was 9 days', 'pubmed')"), {"i": doc})
+    try:
+        assert tuple(_flag(doc)) == (True, PARAM_RX_VERSION)
+        with main.engine.begin() as c:
+            c.execute(text("UPDATE literature_document SET abstract = 'a case series' WHERE id = :i"), {"i": doc})
+        assert tuple(_flag(doc)) == (False, PARAM_RX_VERSION)
+        backfill_param_terms()
+        assert backfill_param_terms()["written"] == 0
+    finally:
+        with main.engine.begin() as c:
+            c.execute(text("DELETE FROM literature_document WHERE id = :i"), {"i": doc})
+    assert _flag(doc) is None

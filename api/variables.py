@@ -18,6 +18,8 @@ from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, 
 from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
 from .gesica import _get_scenario_name
+from .param_terms import (_PARAM_PHRASES, _PARAM_TOKENS, PARAM_RX, _param_regex,  # noqa: F401 - re-exported
+                          param_terms_join_sql, reports_param_ta_sql)
 from .pico_map import CutAnswer, json_completion
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles
 from llm_usage import LLMTruncated, json_content
@@ -42,28 +44,10 @@ _VARIABLES_GENERATION_JOBS: dict[str, dict] = {}
 # (seir_model.pool_weighted, déjà en place) fait le reste : la valeur servie au modèle
 # reste une moyenne d'études réelles, chacune cliquable.
 
-# Termes de MESURE par paramètre (EN + FR). Une même source pour le pré-filtre SQL et
-# le filtre Python : pas de divergence possible entre les deux.
-_PARAM_PHRASES: dict[str, tuple[str, ...]] = {
-    "r0": ("basic reproduction number", "reproduction number", "reproductive number",
-           "reproduction ratio", "nombre de reproduction", "taux de reproduction"),
-    "serial_interval_days": ("serial interval", "generation interval", "generation time",
-                             "intervalle sériel", "intervalle de génération"),
-    "incubation_period_days": ("incubation period", "période d'incubation", "periode d'incubation",
-                               "latent period", "période de latence"),
-    "infectious_period_days": ("infectious period", "infectiousness duration", "duration of infectiousness",
-                               "shedding duration", "duration of viremia", "période infectieuse",
-                               "durée d'infectiosité"),
-    "cfr": ("case fatality", "case-fatality", "fatality rate", "fatality ratio",
-            "létalité", "letalite", "taux de décès", "death rate among cases"),
-    "immunity_duration_days": ("duration of immunity", "immunity duration", "waning immunity",
-                               "duration of protection", "durée de l'immunité", "durée de protection",
-                               "seroprotection duration"),
-}
-# Sigles courts : exigent des frontières de mot, sinon « R0 » matche « macro0 ».
-_PARAM_TOKENS: dict[str, tuple[str, ...]] = {
-    "r0": ("R0", "R-0", "R_0", "Rzero"),
-}
+# Les termes de MESURE par paramètre (EN + FR) et leur regex vivent dans api/param_terms.py,
+# avec le drapeau rangé par article qui en dit la présence dans le titre ou le résumé : une
+# même source pour le pré-filtre SQL, le filtre Python et ce drapeau.
+
 # Paramètres qui PILOTENT la dynamique : un seul d'entre eux, mesuré dans le corpus,
 # suffit à démontrer que le scénario est transmissible (cf. _merge_epidemic_observations).
 _TRANSMISSION_PARAMS = ("r0", "serial_interval_days", "incubation_period_days")
@@ -80,17 +64,6 @@ _EPI_PARAM_WORKERS = 4
 _EPI_WINDOW_BEFORE = 300
 _EPI_WINDOW_AFTER = 600
 _EPI_PASSAGES_CHARS = 3000
-
-
-def _param_regex(params=None, boundary: str = r"\b") -> str:
-    """Alternation regex des termes de mesure (paramètres demandés, ou tous). `boundary`
-    vaut r'\\b' pour Python et r'\\y' pour Postgres. Pur."""
-    names = tuple(params or _PARAM_PHRASES)
-    parts: list[str] = []
-    for name in names:
-        parts.extend(re.escape(p) for p in _PARAM_PHRASES.get(name, ()))
-        parts.extend(f"{boundary}{re.escape(t)}{boundary}" for t in _PARAM_TOKENS.get(name, ()))
-    return "|".join(parts)
 
 
 _PARAM_SCAN_RE = re.compile(_param_regex(), re.IGNORECASE)
