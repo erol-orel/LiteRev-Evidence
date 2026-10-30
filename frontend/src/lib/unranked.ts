@@ -1,7 +1,8 @@
 import type { UnrankedScoring } from "./api";
 
 /** The pauses the interface says entirely in its own language (`pause_kind`, from
- *  api/relevance.OPENAI_PAUSE_KINDS). A pause's reason (`detail`) is an English sentence
+ *  api/relevance.OPENAI_PAUSE_KINDS; `token_budget` only on a reason recorded before #422, since
+ *  the daily token budget no longer refuses an embedding). A pause's reason (`detail`) is an English sentence
  *  written by whoever set the pause, and the French page used to copy it in the middle of
  *  its own. A refused key or model, and a pause of no known kind, keep it, framed as a
  *  technical detail: only it says which key, which model, which pause. */
@@ -36,6 +37,10 @@ export function unrankedCause(scoring: UnrankedScoring | null | undefined, t: (k
       return k("nothingToEmbed");
     case "no_openai_key":
       return k("noOpenaiKey");
+    case "brake":
+      return k("brake");
+    // A reason recorded before #422, when the daily ceiling still refused the embeddings: the
+    // server no longer gives it, a search unranked then still carries it.
     case "cost_ceiling": {
       const spent = scoring.spent, ceiling = scoring.ceiling;
       if (typeof spent === "number" && typeof ceiling === "number"

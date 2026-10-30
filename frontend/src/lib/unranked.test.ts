@@ -23,7 +23,13 @@ const scoring = (over: Partial<UnrankedScoring>): UnrankedScoring =>
 const ENGLISH_PAUSE = /circuit breaker is open|calls are disabled|daily LLM budget reached|calls refused:/;
 
 describe("the cause of an unranked corpus", () => {
-  it("names the daily cost ceiling with its figures, written as its language writes them", () => {
+  it("names the emergency brake, which holds the embeddings too", () => {
+    expect(unrankedCause(scoring({ reason_code: "brake" }), tEn, "en")).toBe(C.brake);
+    expect(unrankedCause(scoring({ reason_code: "brake" }), tFr, "fr")).toBe(CF.brake);
+    expect(CF.brake).toMatch(/frein d'urgence/);
+  });
+
+  it("still says a daily ceiling recorded before #422, with its figures", () => {
     const s = scoring({ reason_code: "cost_ceiling", spent: 10.02, ceiling: 10, resumes_at: "2026-10-30T00:00:00+01:00" });
     expect(unrankedCause(s, tEn, "en")).toBe(C.costCeiling.replace("{spent}", "10.02").replace("{budget}", "10.00"));
     expect(unrankedCause(s, tEn, "en")).toMatch(/midnight, Geneva time/);
@@ -88,7 +94,7 @@ describe("the cause of an unranked corpus", () => {
       expect(w).not.toMatch(/aucun score, car le service d'embedding n'a rendu aucun score/);
     }
     for (const [t, lang] of BOTH) {
-      for (const code of ["cost_ceiling", "openai_paused", "no_openai_key", "nothing_to_embed", "no_scores"]) {
+      for (const code of ["brake", "cost_ceiling", "openai_paused", "no_openai_key", "nothing_to_embed", "no_scores"]) {
         const w = unrankedWarning(scoring({ reason_code: code, detail: "x", spent: 1, ceiling: 1 }), t, lang);
         expect(w).not.toMatch(/\?\)|indisponible \?|unavailable\?/);
         expect(w).not.toContain("{cause}");

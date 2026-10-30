@@ -573,6 +573,7 @@ export const fr = {
     unrankedCause: {
       nothingToEmbed: "aucun article de ce corpus n'a de résumé, et seul un article qui en a un entre dans le sous-ensemble pertinent par son score de similarité : chacun se juge sur son titre",
       noOpenaiKey: "aucune clé OpenAI n'est configurée sur le serveur (OPENAI_API_KEY) : relancez la recherche une fois qu'un administrateur l'a posée",
+      brake: "le frein d'urgence du panneau d'administration refuse tout appel payant, embeddings compris : relancez la recherche une fois qu'il est desserré",
       costCeiling: "le budget OpenAI du jour est épuisé ({spent} $ sur {budget} $ aujourd'hui) et le plafond de dépense a refusé les embeddings ; les appels reprennent à minuit, heure de Genève : relancez alors la recherche",
       costCeilingNoFigures: "le budget OpenAI du jour est épuisé et le plafond de dépense a refusé les embeddings ; les appels reprennent à minuit, heure de Genève : relancez alors la recherche",
       openaiPaused: "les appels d'embedding OpenAI sont en pause (détail technique : {detail}) : relancez la recherche une fois la pause finie",

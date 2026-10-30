@@ -6,24 +6,26 @@ scoring sémantique n'a produit aucun score (clé OpenAI indisponible ?)". On 28
 and the page sent people to check a key instead of saying that calls resume at midnight in
 Geneva.
 
+Since #422 the daily ceilings (the dollars, the tokens) never count nor refuse an embedding,
+and the scoring only embeds: the ceiling is never the cause, and the reason never names it.
+
 `api.relevance.empty_scoring_reason` names the cause from the pass's report, the number of
 articles that have an abstract (the only ones a score lets into the relevant subset), the
 key, and the pause in force on the embedding calls, in this order:
 
     nothing_to_embed   no article has an abstract, and the pass met no error
     no_openai_key      OPENAI_API_KEY is not set
-    cost_ceiling       the daily ceiling refused the calls: its figures, and `resumes_at`,
-                       the next midnight in Geneva
+    brake              the admin panel's emergency brake, which refuses every paid call,
+                       the embeddings included, until it is released
     openai_paused      another pause, with its kind (`pause_kind`: the quota breaker, the
-                       master switch, the daily token budget, a refused key or model, or
-                       `other`) and its raw reason (`core._openai_pause_reason`)
+                       master switch, a refused key or model, or `other`) and its raw reason
+                       (`core._openai_pause_reason`)
     no_scores          no known fact names it: the pass's error when it has one, or the last
                        error of its batches (`last_error`), which a timeout leaves with no pause
 
-There is no admin brake on this base: the ceiling and the pauses are the refusals there are.
 The interface translates each code and each kind of pause (frontend/src/lib/unranked.ts): the
 raw reason of a pause is an English sentence, which the French page used to copy in the middle
-of its own. Amounts are written the way the sentence's language writes them ("10,02 $").
+of its own.
 """
 import inspect
 import time
@@ -96,37 +98,40 @@ def test_no_key_says_no_key(no_pause, monkeypatch):
     assert "OPENAI_API_KEY" in out["reason"] and "Aucune clé" in out["reason"]
 
 
-def test_the_daily_ceiling_is_named_with_its_figures_and_its_midnight_in_geneva(no_pause):
-    """The pause the ceiling's refusal sets (core._pause_after_llm_error) is what the pass
-    meets on its next batch: the reason is read there."""
+def test_the_daily_ceiling_is_never_the_cause(no_pause):
+    """A ceiling's refusal pauses the chat roles only (core._pause_after_llm_error): the pass
+    meets no pause on its embeddings, and a ceiling in an error is a chat call's, said as the
+    pass's error, never as the cause."""
     refusal = llm_usage.LLMCostCeilingReached(
         CEILING, resumes_at=llm_usage.budget_resets_at().timestamp(), spent=10.02, ceiling=10.0)
     core._pause_after_llm_error(refusal, role="embedding")
+    assert core._openai_pause_reason("embedding") is None
     out = R.empty_scoring_reason({"partial": True, "partial_reason": "cooldown"}, 40, "fr")
-    assert out["reason_code"] == "cost_ceiling"
-    assert (out["spent"], out["ceiling"]) == (10.02, 10.0)
-    assert out["resumes_at"] == llm_usage.budget_resets_at().isoformat()
-    assert "minuit, heure de Genève" in out["reason"] and "10,02 $ sur 10,00 $" in out["reason"]
-    assert "clé" not in out["reason"]
-    en = R.empty_scoring_reason({}, 40, "en")
-    assert "midnight, Geneva time" in en["reason"] and "$10.02 of $10.00" in en["reason"]
+    assert out["reason_code"] == "no_scores"
+    said = R.empty_scoring_reason({"error": f"LLMCostCeilingReached: {CEILING}"}, 7, "en")
+    assert said["reason_code"] == "no_scores" and "LLMCostCeilingReached" in said["detail"]
+    assert "cost_ceiling" not in R.EMPTY_SCORING_CAUSES
+    for code in ("midnight, Geneva time", "minuit, heure de Genève"):
+        assert code not in out["reason"] and code not in said["reason"]
 
 
-def test_an_amount_is_written_the_way_its_language_writes_it():
-    assert R._usd(10.02, "fr") == "10,02" and R._usd(10.02, "en") == "10.02"
-    assert R._usd(1234.5, "fr") == "1\u202f234,50" and R._usd(1234.5, "en") == "1,234.50"
-    assert R._usd(10, None) == "10,00", "French is the default language of a server sentence"
-
-
-def test_the_ceiling_is_read_on_the_error_when_the_pause_is_over(no_pause, monkeypatch):
-    """The question's own embedding refused, and the pause already lifted: the error says it."""
-    out = R.empty_scoring_reason({"error": f"LLMCostCeilingReached: {CEILING.replace('10.02', '10.50')}"}, 7)
-    assert out["reason_code"] == "cost_ceiling" and out["spent"] == 10.5
-    # A refusal whose figures cannot be read takes the day's own.
-    monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 11.0)
-    monkeypatch.setattr(llm_usage, "daily_cost_budget_usd", lambda: 10.0)
-    out = R.empty_scoring_reason({"error": "LLMCostCeilingReached: daily OpenAI budget reached"}, 7)
-    assert out["reason_code"] == "cost_ceiling" and (out["spent"], out["ceiling"]) == (11.0, 10.0)
+def test_the_emergency_brake_is_named(no_pause, monkeypatch):
+    """The brake refuses the embeddings too (llm_usage._refusal): its common pause is the
+    cause, said in each language, and it resumes when the brake is released, not at midnight."""
+    monkeypatch.setattr(llm_usage, "openai_enabled", lambda: True)
+    monkeypatch.setattr(llm_usage, "openai_paused", lambda: True)
+    refusal = llm_usage._refusal("embedding", embedding=True)
+    assert isinstance(refusal, llm_usage.LLMAdminPaused)
+    core._pause_after_llm_error(refusal, role="embedding")
+    out = R.empty_scoring_reason({}, 9, "fr")
+    assert out["reason_code"] == "brake"
+    assert "frein d'urgence" in out["reason"] and "desserré" in out["reason"]
+    assert not _english_reason_leaks_into(out["reason"])
+    assert "emergency brake" in R.empty_scoring_reason({}, 9, "en")["reason"]
+    # Read on the error once the pause is over, as for any refusal.
+    core._OPENAI_QUOTA_COOLDOWN_UNTIL[0] = 0.0
+    late = R.empty_scoring_reason({"last_error": f"LLMAdminPaused: {refusal}"}, 9, "en")
+    assert late["reason_code"] == "brake"
 
 
 class _ProviderRefusal(Exception):
@@ -190,17 +195,13 @@ def test_the_master_switch_is_a_pause_said_in_its_language(no_pause, monkeypatch
     assert "switched off on this server" in _paused("en")["reason"]
 
 
-def test_the_daily_token_budget_is_a_pause_said_in_its_language(no_pause, monkeypatch):
+def test_the_daily_token_budget_never_holds_an_embedding(no_pause, monkeypatch):
     monkeypatch.setattr(llm_usage, "openai_enabled", lambda: True)
+    monkeypatch.setattr(llm_usage, "openai_paused", lambda: False)
     monkeypatch.setattr(llm_usage, "daily_token_budget", lambda: 1_000)
     monkeypatch.setattr(llm_usage, "spend_today", lambda force=False: 2_000)
-    refusal = llm_usage._refusal("embedding")
-    assert refusal is not None and llm_usage.COST_CEILING_MARKER not in str(refusal)
-    core._pause_after_llm_error(refusal, role="embedding")
-    out = _paused()
-    assert out["reason_code"] == "openai_paused" and out["pause_kind"] == "token_budget"
-    assert "budget quotidien de jetons" in out["reason"] and "LLM_DAILY_TOKEN_BUDGET" in out["reason"]
-    assert not _english_reason_leaks_into(out["reason"])
+    assert llm_usage._refusal("embedding", embedding=True) is None
+    assert "token_budget" not in dict(R.OPENAI_PAUSE_KINDS)
 
 
 def test_a_pause_of_no_known_kind_keeps_its_reason_as_a_detail(no_pause, monkeypatch):
@@ -233,9 +234,6 @@ def test_the_last_error_of_a_batch_is_the_detail_when_the_pass_had_none(no_pause
     # What stopped the pass outright comes first.
     both = R.empty_scoring_reason({"error": "OpenAIError: boom", "last_error": "APITimeoutError: x"}, 9)
     assert both["detail"] == "OpenAIError: boom"
-    # A batch refused by the ceiling, once its pause is over, is still read as the ceiling.
-    ceiling = R.empty_scoring_reason({"last_error": f"LLMCostCeilingReached: {CEILING}"}, 9, "en")
-    assert ceiling["reason_code"] == "cost_ceiling" and ceiling["spent"] == 10.02
     # And a key in a batch's error is never repeated.
     leaked = R.empty_scoring_reason({"last_error": f"AuthenticationError: bad key {KEY}"}, 9)
     assert KEY not in leaked["detail"] and KEY not in leaked["reason"]

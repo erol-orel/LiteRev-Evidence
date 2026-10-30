@@ -3943,7 +3943,7 @@ def _run_user_scenario_populate(
                     # c'est son CLASSEMENT qui manque. L'interface l'affiche donc avec un
                     # avertissement, au lieu de jeter des articles qui sont bien là, et
                     # dit pourquoi : `reason_code` ("nothing_to_embed", "no_openai_key",
-                    # "cost_ceiling", "openai_paused", sinon "no_scores"), qu'elle traduit.
+                    # "brake", "openai_paused", sinon "no_scores"), qu'elle traduit.
                     "scoring": _unranked_scoring,
                 }),
                 # Sources rejouées depuis le cache : l'état final remplace le dict du job,

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import threading
 from typing import Any, Callable
 
@@ -988,10 +987,9 @@ def _close_scoring_report(scenario_id: str, rep: dict) -> None:
 #: Les causes d'un passage de scoring sémantique qui n'a écrit AUCUN score, dans l'ordre où
 #: elles sont cherchées. Chacune est un `reason_code` que l'interface traduit
 #: (frontend/src/lib/unranked.ts) ; `no_scores` est celle qu'aucun fait connu ne nomme.
-EMPTY_SCORING_CAUSES = ("nothing_to_embed", "no_openai_key", "cost_ceiling", "openai_paused", "no_scores")
-
-#: Les chiffres du refus du plafond, tels que `llm_usage.cost_ceiling_message` les écrit.
-_CEILING_FIGURES_RE = re.compile(r"\(\$(\d+(?:\.\d+)?) of \$(\d+(?:\.\d+)?) today\)")
+#: Jamais le plafond quotidien : depuis #422 il ne compte ni ne refuse un embedding, et le
+#: scoring ne fait que plonger.
+EMPTY_SCORING_CAUSES = ("nothing_to_embed", "no_openai_key", "brake", "openai_paused", "no_scores")
 
 #: Les pauses que l'interface dit dans sa langue (`pause_kind`), reconnues à la raison que
 #: `core._openai_pause_reason` rend : une phrase ANGLAISE, écrite par qui pose la pause, que
@@ -999,14 +997,13 @@ _CEILING_FIGURES_RE = re.compile(r"\(\$(\d+(?:\.\d+)?) of \$(\d+(?:\.\d+)?) toda
 #:   quota         le disjoncteur du quota (core._trip_openai_cooldown, sans raison propre :
 #:                 OpenAI a dit le crédit du compte épuisé) ;
 #:   disabled      l'interrupteur OPENAI_ENABLED=0 (llm_usage._refusal) ;
-#:   token_budget  le budget de jetons du jour, LLM_DAILY_TOKEN_BUDGET (llm_usage._refusal) ;
 #:   refused       la clé ou le modèle refusé par le fournisseur (core._pause_after_llm_error).
 #: Une pause qu'aucune ne reconnaît est `other`, dite avec sa raison brute en détail
-#: technique. Le plafond de dépense n'en est pas : il a sa propre cause, `cost_ceiling`.
+#: technique. Le frein d'urgence n'en est pas : il a sa propre cause, `brake`. Ni les budgets
+#: quotidiens (les jetons, les dollars) : ils ne refusent jamais un embedding (#422).
 OPENAI_PAUSE_KINDS: tuple[tuple[str, str], ...] = (
     ("quota", "quota circuit breaker"),
     ("disabled", "OPENAI_ENABLED=0"),
-    ("token_budget", "daily LLM budget reached"),
     ("refused", "refused by the provider"),
 )
 
@@ -1015,15 +1012,6 @@ def openai_pause_kind(reason: str | None) -> str:
     """Le genre d'une pause des appels OpenAI, d'après sa raison (`OPENAI_PAUSE_KINDS`)."""
     text = reason or ""
     return next((kind for kind, marker in OPENAI_PAUSE_KINDS if marker in text), "other")
-
-
-def _usd(amount: float, lang: str | None) -> str:
-    """Un montant en dollars dans la langue de la phrase : « 10,02 » en français, comme le
-    reste de l'interface française (« AUC 0,585 »), « 10.02 » en anglais."""
-    en = f"{amount:,.2f}"
-    if isinstance(lang, str) and lang.strip().lower().startswith("en"):
-        return en
-    return en.replace(",", "\u202f").replace(".", ",")
 
 
 def empty_scoring_reason(report: dict | None, scorable: int | None,
@@ -1037,16 +1025,15 @@ def empty_scoring_reason(report: dict | None, scorable: int | None,
 
     La raison disait « clé OpenAI indisponible ? » quoi qu'il fût arrivé. Le 28 octobre
     2026, c'était le plafond quotidien de dépense (#419) qui refusait les embeddings : la
-    page envoyait vérifier une clé qui fonctionnait, et ne disait pas qu'il suffisait
-    d'attendre minuit à Genève.
+    page envoyait vérifier une clé qui fonctionnait. Depuis #422, le plafond ne compte ni ne
+    refuse un embedding : il n'est jamais la cause, et la raison ne le nomme pas.
 
     Dans l'ordre : aucun résumé, quand le passage n'a rencontré aucune erreur, aucune clé
-    configurée, le plafond quotidien (avec sa remise à zéro, `resumes_at`, et ses
-    chiffres), une autre pause en vigueur (avec son genre, `pause_kind`, que l'interface dit
-    dans sa langue, et sa raison brute, `detail`), et sinon `no_scores`, avec l'erreur du
-    passage quand il en a une. Les montants s'écrivent dans la langue de la phrase
-    (« 10,02 $ » en français). Ce qu'un fournisseur a répondu passe par `redact_keys` : il
-    peut citer une URL, donc une clé.
+    configurée, le frein d'urgence du panneau d'administration (qui refuse tout appel payant,
+    embeddings compris, jusqu'à ce qu'il soit desserré), une autre pause en vigueur (avec son
+    genre, `pause_kind`, que l'interface dit dans sa langue, et sa raison brute, `detail`), et
+    sinon `no_scores`, avec l'erreur du passage quand il en a une. Ce qu'un fournisseur a
+    répondu passe par `redact_keys` : il peut citer une URL, donc une clé.
 
     « Aucun résumé » ne se dit jamais d'un passage qui a échoué : le pipeline ne déclare pas
     non classé un corpus sans résumé (`_scorable == 0` y vaut `done`), si bien qu'il ne
@@ -1084,34 +1071,16 @@ def empty_scoring_reason(report: dict | None, scorable: int | None,
             "No OpenAI key is configured on the server (OPENAI_API_KEY): the semantic "
             "scoring cannot embed anything. Corpus built but not ranked.")
         return out
-    ceiling_text = next((t for t in (pause_text, error) if _lu.COST_CEILING_MARKER in t), None)
-    if ceiling_text is not None:
-        spent = ceiling = None
-        hit = _CEILING_FIGURES_RE.search(ceiling_text)
-        if hit:
-            spent, ceiling = float(hit.group(1)), float(hit.group(2))
-        else:
-            try:
-                spent, ceiling = float(_lu.spend_today_usd()), float(_lu.daily_cost_budget_usd())
-            except Exception as _e:                          # noqa: BLE001 - un compte rendu
-                logger.warning(f"empty_scoring_reason: chiffres du plafond illisibles ({_e}).")
-        resets = _lu.budget_resets_at()
-        out.update({
-            "reason_code": "cost_ceiling",
-            "resumes_at": resets.isoformat(),
-            "spent": spent, "ceiling": ceiling,
-        })
-        _fig_fr = (f" ({_usd(spent, 'fr')} $ sur {_usd(ceiling, 'fr')} $ aujourd'hui)"
-                   if spent is not None else "")
-        _fig_en = f" (${_usd(spent, 'en')} of ${_usd(ceiling, 'en')} today)" if spent is not None else ""
+    if _lu.is_admin_pause_reason(pause_text) or _lu.is_admin_pause_reason(error):
+        out["reason_code"] = "brake"
         out["reason"] = _msg(
             lang,
-            f"Le budget OpenAI du jour est épuisé{_fig_fr} : le plafond quotidien de dépense a "
-            f"refusé les embeddings, et les appels reprennent à minuit, heure de Genève "
-            f"({resets.strftime('%Y-%m-%d %H:%M %Z')}). Corpus construit mais non classé.",
-            f"The daily OpenAI budget is spent{_fig_en}: the daily cost ceiling refused the "
-            f"embeddings, and calls resume at midnight, Geneva time "
-            f"({resets.strftime('%Y-%m-%d %H:%M %Z')}). Corpus built but not ranked.")
+            "Le frein d'urgence du panneau d'administration refuse tout appel payant, "
+            "embeddings compris : le scoring sémantique n'a rien pu plonger, et reprendra quand "
+            "le frein sera desserré. Corpus construit mais non classé.",
+            "The admin panel's emergency brake refuses every paid call, embeddings included: "
+            "the semantic scoring could not embed anything, and resumes once the brake is "
+            "released. Corpus built but not ranked.")
         return out
     if pause_text:
         retry = rep.get("retry_after_s")
@@ -1130,10 +1099,6 @@ def empty_scoring_reason(report: dict | None, scorable: int | None,
                       "is open)"),
             "disabled": ("les appels OpenAI sont coupés sur ce serveur (OPENAI_ENABLED=0)",
                          "OpenAI calls are switched off on this server (OPENAI_ENABLED=0)"),
-            "token_budget": ("le budget quotidien de jetons du serveur est épuisé "
-                             "(LLM_DAILY_TOKEN_BUDGET), jusqu'au changement de jour UTC",
-                             "the server's daily token budget is spent (LLM_DAILY_TOKEN_BUDGET), "
-                             "until the UTC day rolls over"),
             "refused": ("OpenAI a refusé la clé ou le modèle d'embedding configuré "
                         f"(détail technique : {pause_text})",
                         "OpenAI refused the configured key or embedding model "

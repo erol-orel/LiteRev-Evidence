@@ -3429,14 +3429,15 @@ export async function populateUserScenario(
 }
 
 /** Why a search's semantic scoring produced no score (api/relevance.empty_scoring_reason).
- *  `reason_code`: `nothing_to_embed` (no article has an abstract), `no_openai_key`,
- *  `cost_ceiling` (the daily OpenAI cost ceiling refused the embeddings, with its figures and
- *  `resumes_at`, midnight in Geneva), `openai_paused` (another pause: `pause_kind` names it,
+ *  `reason_code`: `nothing_to_embed` (no article has an abstract), `no_openai_key`, `brake` (the
+ *  admin panel's emergency brake, which refuses the embeddings too), `cost_ceiling` (only on a
+ *  reason recorded before #422, when the daily ceiling still refused the embeddings, with its
+ *  figures and `resumes_at`), `openai_paused` (another pause: `pause_kind` names it,
  *  `detail` is its raw English reason), or `no_scores` (no known fact names it, `detail`
  *  carries the pass's error when there is one). */
 export interface UnrankedScoring {
   ok: boolean;
-  reason_code: 'nothing_to_embed' | 'no_openai_key' | 'cost_ceiling' | 'openai_paused' | 'no_scores' | string;
+  reason_code: 'nothing_to_embed' | 'no_openai_key' | 'brake' | 'cost_ceiling' | 'openai_paused' | 'no_scores' | string;
   reason: string;
   /** With `openai_paused` (api/relevance.OPENAI_PAUSE_KINDS): `quota` (the quota breaker),
    *  `disabled` (OPENAI_ENABLED=0), `token_budget` (LLM_DAILY_TOKEN_BUDGET), `refused` (a key or
