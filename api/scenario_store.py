@@ -253,17 +253,6 @@ def title_abstract_cuttable_sql(doc: str = "d") -> str:
             f" AND length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30)")
 
 
-def held_fulltext_ids_sql() -> str:
-    """Les documents dont on DÉTIENT le texte intégral, en UN ensemble : la règle même de
-    `has_fulltext_chunk_sql`, écrite pour un `id IN (...)` dans un WHERE, que PostgreSQL
-    lit une fois (une semi-jointure, servie par `ix_doc_chunk_type`). Le prédicat corrélé
-    posé dans un `COUNT(*) FILTER` est sondé ligne à ligne : sur le million de lignes de la
-    bibliothèque, deux sondes par ligne pour le seul statut global de l'enrichissement.
-    Pur."""
-    return (f"SELECT _fth.document_id FROM document_chunk _fth"
-            f" WHERE _fth.chunk_type IN ({_fulltext_types_sql()})")
-
-
 def _fulltext_types_sql() -> str:
     return ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
 
