@@ -179,3 +179,66 @@ def test_nothing_to_fetch_is_an_explicit_error(client_and_scenario):
         "start_date": "2024-01-01", "end_date": "2024-01-28", "mappings": []})
     assert r.status_code == 422
     assert "Rien à récupérer" in r.text
+
+
+def test_an_unknown_frequency_is_refused_by_name(client_and_scenario, monkeypatch):
+    """A6-25: a frequency the resampler does not know made every series fail in silence,
+    and the answer said "no data" with empty `fetch_errors`. It is refused up front."""
+    import data_connectors
+
+    cl, sid, main = client_and_scenario
+    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    monkeypatch.setattr(data_connectors, "fetch_series",
+                        lambda cid, params: pytest.fail("fetched with a frequency it cannot use"))
+    r = cl.post(f"/scenarios/{sid}/model/data/auto-fetch", headers=key, json={
+        "start_date": "2024-01-01", "end_date": "2024-01-28", "frequency": "fortnightly",
+        "mappings": [{"template_column": "temp_mean", "connector_id": "open-meteo-weather",
+                      "connector_variable": "temp_mean"}]})
+    assert r.status_code == 422 and "frequency" in r.text
+    for ok in main.AUTO_FETCH_FREQUENCIES:
+        assert ok in ("D", "W", "MS")
+
+
+def test_the_outcome_is_kept_when_the_template_has_no_date_column(client_and_scenario, monkeypatch):
+    """A6-25: without a datetime column in the template, the merge was skipped and the
+    user's outcome replaced by the covariates alone. The connectors' `date` is the key."""
+    import data_connectors
+    from sqlalchemy import text
+
+    cl, sid, main = client_and_scenario
+    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    spec = _spec()
+    spec["data_template"]["datetime_column"] = None
+    spec["data_template"]["columns"] = [c for c in spec["data_template"]["columns"] if c["name"] != "date"]
+    with main.engine.begin() as c:
+        c.execute(text("UPDATE scenario_settings SET variables_json = CAST(:v AS JSONB) "
+                       "WHERE scenario_id = :s"), {"s": sid, "v": json.dumps({"model_spec": spec})})
+    csv = "Date,ed_visits\n" + "\n".join(f"2024-01-{d:02d},{100 + d}" for d in range(1, 29))
+    up = cl.post(f"/scenarios/{sid}/model/data", headers=key, files={"file": ("mine.csv", csv, "text/csv")})
+    assert up.status_code == 200, up.text
+    monkeypatch.setattr(data_connectors, "fetch_series", lambda cid, params: [
+        {"date": f"2024-01-{d:02d}", "temp_mean": 5.0 + d * 0.1} for d in range(1, 29)])
+    r = cl.post(f"/scenarios/{sid}/model/data/auto-fetch", headers=key, json={
+        "start_date": "2024-01-01", "end_date": "2024-01-28", "frequency": "D",
+        "mappings": [{"template_column": "temp_mean", "connector_id": "open-meteo-weather",
+                      "connector_variable": "temp_mean"}]})
+    assert r.status_code == 200, r.text
+    cols = _active_columns(main, sid)
+    assert "ed_visits" in cols and "temp_mean" in cols, cols
+    assert "ed_visits" in r.json()["preserved_columns"]
+
+
+def test_an_upload_refusal_speaks_the_interface_language(client_and_scenario):
+    """A6-26: the upload's refusals were French whatever the interface; the screen shows
+    them as they come."""
+    cl, sid, main = client_and_scenario
+    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    r = cl.post(f"/scenarios/{sid}/model/data?lang=en", headers=key,
+                files={"file": ("notes.txt", "x", "text/plain")})
+    assert r.status_code == 400 and r.json()["detail"].startswith("Only CSV and Excel")
+    r = cl.post(f"/scenarios/{sid}/model/data", headers=key,
+                files={"file": ("notes.txt", "x", "text/plain")})
+    assert r.status_code == 400 and r.json()["detail"].startswith("Seuls les fichiers")
+    r = cl.post("/scenarios/usr-wp12-no-spec/model/data?lang=en", headers=key,
+                files={"file": ("a.csv", "a\n1\n", "text/csv")})
+    assert r.status_code == 400 and r.json()["detail"].startswith("No model specification")

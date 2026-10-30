@@ -508,12 +508,13 @@ def _task_target_sanity(scenario_id: str, outcome: dict) -> tuple[str, dict] | N
 
 
 @app.get("/model/outcome-templates")
-def list_outcome_templates() -> dict[str, Any]:
+def list_outcome_templates(lang: str | None = Query(None)) -> dict[str, Any]:
     """Catalogue des OUTCOMES prêts à l'emploi (GESICA) : surcharge des urgences, taux
     d'occupation des lits, volume d'appels, pic d'appels (forêt extrémale). Le frontend
-    en applique un pour définir proprement la cible, puis on téléverse l'extract hospitalier."""
+    en applique un pour définir proprement la cible, puis on téléverse l'extract hospitalier.
+    Noms et descriptions dans la langue demandée (audit A6-18)."""
     import outcome_templates
-    return {"templates": outcome_templates.as_list()}
+    return {"templates": outcome_templates.as_list(lang)}
 
 
 @app.post("/scenarios/{scenario_id}/model/outcome-template")
@@ -530,6 +531,12 @@ def apply_outcome_template(scenario_id: str, payload: dict[str, Any],
     tpl = outcome_templates.get(payload.get("template_id"))
     if not tpl:
         raise HTTPException(status_code=404, detail="Modèle d'outcome inconnu.")
+    # Une revue de littérature n'a pas de modèle : le modèle d'outcome lui écrivait pourtant
+    # un spec entier, outcome, variables et algorithme (audit A6-18). La même réponse que
+    # les autres routes du modèle.
+    from .scenario_store import CAP_MODEL, capability_refusal, scenario_can
+    if not scenario_can(scenario_id, CAP_MODEL):
+        return {"status": "not_applicable", **capability_refusal(scenario_id, CAP_MODEL)}
 
     with engine.connect() as conn:
         row = conn.execute(text(

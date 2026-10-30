@@ -328,6 +328,29 @@ def test_a_ledger_born_where_links_exist_records_the_copy_without_running_it(no_
     assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is False
 
 
+def test_a_tombstone_written_before_the_ledger_lets_the_ledger_be_born_whole(no_ledger):
+    """WP-12 writes the deletion of the seeded demo in the same register
+    (`record_tombstone`). Written on a database without the register, its bare DDL made the
+    register be born empty: the next boot then ran the copy of the global decisions on a
+    database with links, the defect the ledger's birth avoids. The tombstone now lets the
+    register be born by `_ensure_migration_ledger`."""
+    with no_ledger.cursor() as cur:
+        cur.execute("DELETE FROM literature_document WHERE id = %s", (LEDGER_DOC,))
+        cur.execute("INSERT INTO literature_document (id, title, source, project_context, screening_status)"
+                    " VALUES (%s, 'Excluded in an older review', 'pubmed', 'literev', 'excluded')",
+                    (LEDGER_DOC,))
+        cur.execute("INSERT INTO article_scenarios (scenario_id, document_id) VALUES (%s, %s)",
+                    (LEDGER_SID, LEDGER_DOC))
+    with main.engine.begin() as c:
+        main.record_tombstone(c, "demo-wp12-tombstone")
+    assert _ledger(no_ledger) == {main.ARS_SCREENING_MIGRATION: main.LEDGER_SEEDED_DETAIL,
+                                  main.TOMBSTONE_PREFIX + "demo-wp12-tombstone": "deleted"}
+    assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is False
+    with no_ledger.cursor() as cur:
+        cur.execute("SELECT screening_status FROM article_scenarios WHERE scenario_id = %s", (LEDGER_SID,))
+        assert cur.fetchone() == (None,)
+
+
 def test_a_ledger_born_on_a_database_without_links_runs_the_copy(no_ledger):
     with no_ledger.cursor() as cur:
         cur.execute("ALTER TABLE article_scenarios RENAME TO article_scenarios_wp11_aside")
