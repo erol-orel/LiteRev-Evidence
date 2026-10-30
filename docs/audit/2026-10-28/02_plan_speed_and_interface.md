@@ -83,8 +83,9 @@ Same conventions as part 1.
 - As done: the three payloads are kept in memory ten minutes (`DashboardCache`,
   `api/corpus.py`); an expired one is served ten minutes more while one background read
   replaces it, and the corpus maintenance and the forced indexing drop them. The heatmap and
-  the scenario-by-year matrix are read in one pass, the held full-text ids joined once (the
-  rule of `has_fulltext_chunk_sql`, the legacy `full_text` chunks included). The status
+  the scenario-by-year matrix are read in one pass, the full text held read on the stored
+  flag of each article (`has_fulltext_chunk_sql`, the column Cost PR C keeps by triggers,
+  the legacy `full_text` chunks included), with no join to the chunks. The status
   route became `GET .../clustering?poll=true`, a read that never starts a computation, and
   `/pico`, `/screening` (the same bytes as `/screening-progress`, under the same A0-13) and
   `/clustering/status` answer 307 with a relative `Location` for this release. The release
