@@ -182,8 +182,9 @@ erDiagram
   job, and a start asked meanwhile is queued on it (docs/ops-runbook.md, section 19).
   An error of the full-text step counts only spaced from the previous one
   (`FULLTEXT_ERROR_RETRY_S`): the same outage asked again at once settles nothing, and
-  the background worker asks it again past its delay, then reads it
-  (`pipeline.follow_up_fulltext_errors`), so no relevant paper waits on nobody.
+  the background worker asks it again past its delay, then reads it, and only what it
+  settled (`pipeline.follow_up_fulltext_errors`, `only_ids`), so no relevant paper waits
+  on nobody and nothing nobody asked for is paid.
 - **`article_scenarios`** - the heart of the model: the **many-to-many** join that
   says "this document belongs to this scenario, with this relevance score." One
   document can be scored into many scenarios. Composite primary key

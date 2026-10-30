@@ -1106,7 +1106,9 @@ worker (`pipeline.follow_up_fulltext_errors`, every `FULLTEXT_FOLLOW_UP_EVERY_S`
 the relevant papers whose error delay has passed, in scenarios that have run an extraction (or
 whose pipeline's extraction step found every paper waiting: it dates that pass), which
 settles each (a text, none, a refused page, or a second spaced error), then starts the scenario's
-extraction (or queues it on the one running), which reads them once. The panel's button fetches
+extraction (or queues it on the one running) for the papers it settled ALONE (`only_ids`), which
+reads them once: nobody clicked that run, so nothing else the scenario has pending (a version
+move, a larger text limit) is paid by it. The panel's button fetches
 exactly the papers it counts as waiting, then reads (phase `fulltext` in `job`); a scenario's
 full-text batch (`POST /fulltext/fetch`, the readiness panel's action) asks its relevant errors
 again too (`retried_errors`). The attempts WP-10 dated before the outcome was recorded get one
@@ -1117,8 +1119,9 @@ dated more than half that before the boot is an `error` (waiting, one counted), 
 definitive outcome is NOT read again by itself when a text appears later: that automatic re-read
 was the largest second call. The panel offers it instead, with its price: `n_upgradable` papers
 read from their abstract with a full text stored since, about `upgrade_estimate_usd` (the average
-cost of a full-text-sized `extraction:chat` call metered over 30 days, $0.0057 when fewer than 50
-were). `POST /user-scenarios/{id}/extraction/run?reread_fulltext=true` reads exactly those; its
+cost of a full-text-sized `extraction:chat` call of the bulk model in force metered over 30 days,
+its cache reads at the cache rate; when fewer than 50 were, the measured call of 10k prompt and
+3.1k output tokens at that model's price: $0.0057 on gpt-5.6-luna, about $0.0024 on Haiku 5.5). `POST /user-scenarios/{id}/extraction/run?reread_fulltext=true` reads exactly those; its
 answer gives `n_reread` and `estimate_usd`. Only a stored text the extraction would READ is
 offered: more than 500 characters in all its chunks (`FULLTEXT_READ_MIN_CHARS`, the rule of
 `_article_text_info` and of `fulltext_readable_sql`); a shorter one (an old stored scrap, a short
