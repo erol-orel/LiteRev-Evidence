@@ -398,6 +398,41 @@ def test_an_outage_in_the_pipeline_step_settles_nothing_and_the_worker_comes_bac
     assert P.follow_up_fulltext_errors()["scenarios"] == 0, "throttled"
 
 
+def test_the_follow_up_reads_only_what_its_own_fetch_settled(seeded, monkeypatch):
+    """The follow-up starts a run nobody clicked. It started a FULL run: every article the
+    scenario had pending was paid for (a version move or a larger text limit re-reads the
+    whole corpus), every fifteen minutes, in every scenario with a due error (third review of
+    Cost PR C). It reads the articles its own fetch settled, and nothing else."""
+    asked: list = []
+    monkeypatch.setattr(P, "_fulltext_of", _unanswered(asked))
+    _no_embedding_client(monkeypatch)
+    a = IDS[0]
+    with seeded.cursor() as cur:
+        # The others are pending for another reason: settled, never read (left to a click).
+        cur.execute("UPDATE literature_document SET fulltext_outcome = 'not_found', fulltext_checked_at = now() "
+                    "WHERE id = ANY(%s)", (IDS[1:],))
+    X.note_extraction_step(SID)                              # an extraction was asked here once
+    P._stamp_fulltext_check(a, error=True)
+    _after_the_delay(seeded, a)
+    st = X.extraction_status(SID)
+    assert st["n_pending"] == len(IDS) - 1 and st["n_waiting_fulltext_error"] == 1
+    calls: list = []
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_llm_client", lambda: _fake_client(calls))
+    got = P.follow_up_fulltext_errors(force=True)
+    _wait_for_the_run()
+    assert asked == [a] and got["settled"] == 1 and got["extractions"] == 1
+    assert calls == [(a, "abstract")], "A alone: the others wait for a pipeline or a click"
+    st = X.extraction_status(SID)
+    assert st["n_pending"] == len(IDS) - 1 and st["n_waiting_fulltext"] == 0
+    # Restricted to what it was given, whatever the ids say: no article outside the
+    # relevant set, none that no longer needs the read.
+    rows = X._relevant_rows(SID)
+    assert X._run_rows(rows, [], only_ids=[a]) == [], "A is read now"
+    assert [r["id"] for r in X._run_rows(rows, [], only_ids=[IDS[1], 10 ** 9])] == [IDS[1]]
+    assert len(X._run_rows(rows, [])) == len(IDS) - 1, "no restriction without ids"
+
+
 def test_the_button_fetches_an_error_inside_its_delay_and_reads_it_once_it_is_settled(seeded, monkeypatch):
     """The button said "Fetch the 1 waiting full texts, then extract" and fetched nothing for
     six hours: its fetch applied the error's delay. It fetches exactly what it counts, errors

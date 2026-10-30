@@ -1322,14 +1322,22 @@ def _corpus_moved(scenario_id: str):
 
 
 def _run_rows(rows: list[dict], asked_now: list[str], new_variables: bool = False,
-              reread_fulltext: bool = False) -> list[dict]:
+              reread_fulltext: bool = False, only_ids=None) -> list[dict]:
     """The rows a run reads, among the relevant ones. PURE.
 
     `_needs_extraction` everywhere, which a waiting article does not pass. `new_variables`
     and `reread_fulltext` are FALSE everywhere but on the endpoint that asks for them: the
     pipeline must not start re-reading a corpus because a variable was added or because full
     texts arrived. A re-read is a spend, and a spend is clicked, at a stated price.
-    `reread_fulltext` reads exactly the upgradable articles (`_upgradable`), nothing else."""
+    `reread_fulltext` reads exactly the upgradable articles (`_upgradable`), nothing else.
+
+    `only_ids` (None: no restriction): a run started for these articles alone, by the
+    background follow-up of the full-text errors (`pipeline.follow_up_fulltext_errors`),
+    which reads what its own fetch settled and nothing else. Nobody clicked, so nothing else
+    is spent: a version move or a larger text limit still waits for a pipeline or a click."""
+    if only_ids is not None:
+        keep = {int(i) for i in only_ids}
+        rows = [r for r in rows if int(r["id"]) in keep]
     if reread_fulltext:
         return [r for r in rows if _upgradable(r)]
     return [r for r in rows
@@ -1398,8 +1406,10 @@ def _charge_timeout(article_id: int, me: str) -> bool:
 
 
 def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: int = 0,
-                      new_variables: bool = False, reread_fulltext: bool = False) -> dict[str, int]:
-    """Read every relevant article that needs it, once, with at most one paid call in
+                      new_variables: bool = False, reread_fulltext: bool = False,
+                      only_ids=None) -> dict[str, int]:
+    """Read every relevant article that needs it (or, with `only_ids`, those of them alone:
+    `_run_rows`), once, with at most one paid call in
     flight per article across runs and scenarios (`_claim_article`), and no call for an article
     that stopped being relevant or needing it: the claim re-checks, right before each call,
     that the article is still in the relevant subset at the threshold in force and still
@@ -1467,7 +1477,8 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
             stale_scores.set()
             break
         moved_now = _corpus_moved(scenario_id)
-        rows = [r for r in _run_rows(_relevant_rows(scenario_id), asked_now, new_variables, reread_fulltext)
+        rows = [r for r in _run_rows(_relevant_rows(scenario_id), asked_now, new_variables, reread_fulltext,
+                                     only_ids)
                 if _listable(r, moved_now)]
         if cap > 0:
             rows = rows[:max(0, cap - claimed[0])]
@@ -1675,10 +1686,15 @@ def _fetch_waiting_fulltexts(scenario_id: str) -> dict[str, int]:
 
 def start_extraction(scenario_id: str, disease_hint: str | None = None, max_articles: int = 0,
                      new_variables: bool = False, reread_fulltext: bool = False,
-                     fetch_first: bool = False) -> dict[str, Any]:
+                     fetch_first: bool = False, only_ids=None) -> dict[str, Any]:
     """Start the extraction in the background, one run per scenario at a time. Nothing is
     started while no call could be made (the master switch, the day's budget, the quota
     circuit breaker): `paused`, with the reason.
+
+    `only_ids`: read these articles and no other (`_run_rows`). The background follow-up of
+    the full-text errors passes the ones its fetch settled: it starts a run nobody clicked, so
+    it must not pay for anything else the scenario has pending (a version move, a larger text
+    limit), which waits for a pipeline or a click as before.
 
     `fetch_first` (the button): the run first downloads the full texts it waits for
     (`_fetch_waiting_fulltexts`, phase `fulltext`), then reads. The pipeline passes False:
@@ -1705,7 +1721,8 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
         return {"status": "scores_stale", "since": _since.isoformat() if hasattr(_since, "isoformat") else str(_since)}
     request = {"disease_hint": disease_hint, "max_articles": int(max_articles or 0),
                "new_variables": bool(new_variables), "reread_fulltext": bool(reread_fulltext),
-               "fetch_first": bool(fetch_first)}
+               "fetch_first": bool(fetch_first),
+               "only_ids": sorted({int(i) for i in only_ids}) if only_ids is not None else None}
     with _jobs_lock:
         if _jobs.get(scenario_id, {}).get("running"):
             queue = _jobs[scenario_id].setdefault("rerun", [])
@@ -1724,7 +1741,7 @@ def start_extraction(scenario_id: str, disease_hint: str | None = None, max_arti
         with _jobs_lock:
             _jobs[scenario_id]["phase"] = "extraction"
         _extract_scenario(scenario_id, req["disease_hint"], req["max_articles"], req["new_variables"],
-                          req["reread_fulltext"])
+                          req["reread_fulltext"], req.get("only_ids"))
 
     def _run():
         _mark_extraction(scenario_id, "start")
