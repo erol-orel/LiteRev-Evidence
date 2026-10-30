@@ -1079,18 +1079,23 @@ def needs_extraction_sql(doc: str = "d") -> str:
     """`_needs_extraction` in SQL, over the columns of `doc` (literature_document): the
     check a run makes right before each paid call, in the statement that claims the article,
     so that an article another run wrote meanwhile, or that settled into needing nothing,
-    gets no call. A parity test holds the two together over a matrix of row states. TRUE or
-    FALSE, never NULL. Pure."""
+    gets no call. A parity test holds the two together over a matrix of row states, with and
+    without the admin panel's text limit. TRUE or FALSE, never NULL. Pure but for the limit in
+    force, read when the statement is built (`extraction_max_chars`, as
+    `_cut_under_smaller_limit` reads it): with the module's EXTRACTION_MAX_CHARS here, a limit
+    raised in the panel listed the cut papers for a re-read that every claim then refused as
+    no longer needed, run after run, and the panel said so."""
     held = has_fulltext_chunk_sql(doc)
     settled = fulltext_settled_sql(doc)
     ex = f"{doc}.extraction_json"
     version = _json_int_sql(ex, "v", 0)
     cut_at = _json_int_sql(ex, "max_chars", _LEGACY_MAX_CHARS)
+    limit = int(extraction_max_chars())
     return (f"COALESCE(COALESCE({doc}.extraction_attempts, 0) < {_MAX_ATTEMPTS}"
             f" AND {extraction_text_sql(doc)}"
             f" AND (CASE WHEN jsonb_typeof({ex}) IS DISTINCT FROM 'object' THEN {settled}"
             f" WHEN {version} < {EXTRACTION_VERSION} THEN {settled}"
-            f" ELSE {held} AND {ex}->'truncated' = 'true'::jsonb AND {cut_at} < {EXTRACTION_MAX_CHARS} END),"
+            f" ELSE {held} AND {ex}->'truncated' = 'true'::jsonb AND {cut_at} < {limit} END),"
             f" FALSE)")
 
 

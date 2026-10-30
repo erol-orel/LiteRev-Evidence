@@ -550,7 +550,12 @@ def test_the_pipeline_step_starts_no_run_while_every_article_waits(seeded):
 
 # ── The SQL twin, checked right before each paid call ────────────────────────
 
-def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded):
+def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded, monkeypatch):
+    """For every row state, and for the text limit of the server, of the admin panel raised
+    above it, and of the panel lowered under it (`extraction_max_chars`): the SQL twin read the
+    module's EXTRACTION_MAX_CHARS, so a limit raised in the panel listed the cut papers for a
+    re-read that every claim refused (third review of Cost PR C)."""
+    import runtime_settings
     from sqlalchemy import text
     v = X.EXTRACTION_VERSION
     extractions = [None, {"v": v, "source": "abstract"}, {"v": v, "source": "fulltext"},
@@ -574,17 +579,27 @@ def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded):
             if chunk:
                 cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
                             "VALUES (%s, 0, 'Methods.', 'fulltext_section')", (i,))
-    with main.engine.connect() as conn:
-        rows = conn.execute(text(f"""
-            SELECT d.id, d.abstract, d.extraction_json, COALESCE(d.extraction_attempts, 0) AS extraction_attempts,
-                   d.has_fulltext_chunk, {X.fulltext_settled_sql('d')} AS fulltext_settled,
-                   {X.needs_extraction_sql('d')} AS needs
-            FROM literature_document d WHERE d.id >= :lo ORDER BY d.id
-        """), {"lo": MATRIX_FROM}).mappings().all()
-    assert len(rows) == len(states)
-    for r in rows:
-        assert r["needs"] is X._needs_extraction(dict(r)), dict(r)
-    assert sum(r["needs"] for r in rows) > 0 and sum(not r["needs"] for r in rows) > 0
+    real_overrides = runtime_settings.overrides
+    needs_by_limit: dict = {}
+    for panel in (None, 2 * X.EXTRACTION_MAX_CHARS, 50000):
+        monkeypatch.setattr(runtime_settings, "overrides", (lambda: {}) if panel is None else
+                            (lambda p=panel: {**real_overrides(), "EXTRACTION_MAX_CHARS": {"value": p}}))
+        assert X.extraction_max_chars() == (panel or X.EXTRACTION_MAX_CHARS)
+        with main.engine.connect() as conn:
+            rows = conn.execute(text(f"""
+                SELECT d.id, d.abstract, d.extraction_json, COALESCE(d.extraction_attempts, 0) AS extraction_attempts,
+                       d.has_fulltext_chunk, {X.fulltext_settled_sql('d')} AS fulltext_settled,
+                       {X.needs_extraction_sql('d')} AS needs
+                FROM literature_document d WHERE d.id >= :lo ORDER BY d.id
+            """), {"lo": MATRIX_FROM}).mappings().all()
+        assert len(rows) == len(states)
+        for r in rows:
+            assert r["needs"] is X._needs_extraction(dict(r)), (panel, dict(r))
+        assert sum(r["needs"] for r in rows) > 0 and sum(not r["needs"] for r in rows) > 0
+        needs_by_limit[panel] = sum(r["needs"] for r in rows)
+    # The limit moves the answer: raised, a text cut at today's server limit is read again;
+    # lowered under 60,000, a legacy cut is not.
+    assert needs_by_limit[2 * X.EXTRACTION_MAX_CHARS] > needs_by_limit[None] > needs_by_limit[50000]
 
 
 # ── The panel says why an article waits ──────────────────────────────────────
