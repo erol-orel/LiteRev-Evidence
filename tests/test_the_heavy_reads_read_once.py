@@ -706,3 +706,277 @@ def test_a_stale_clustering_is_labelled_in_the_prompt_and_the_export(corpus):
     assert "ATTENTION" not in clusters_to_prompt(SID)
     fresh = main.export_scenario_cluster(SID, 0, format="json", lang=None, include_abstract=False).body.decode()
     assert "ATTENTION" not in fresh and json.loads(fresh)["meta"]["clustering_stale"] is False
+
+
+# ── A5-19: the knowledge graph picks one passage per paper, then reads its vector ──
+def _old_kg_rows(scenario_id: str) -> list:
+    """The node query before WP-18: every passage of every relevant paper joined, and every
+    vector cast to text before DISTINCT ON picked one per paper."""
+    from api.scenario_store import (_get_scenario_threshold, relevance_order_sql, relevant_gate_tail_sql,
+                                    screening_status_sql)
+    sql = f"""
+    SELECT * FROM (
+        SELECT DISTINCT ON (d.id)
+            d.id, d.title, d.year, d.journal, d.study_design, d.quality_score,
+            d.citation_count,
+            c.embedding::text AS emb_str,
+            {screening_status_sql('d', 'ars')} AS screening_status,
+            ars.rerank_score, ars.similarity_score,
+            COALESCE((d.pico_json->>'study_design'), d.study_design, 'unknown') AS design
+        FROM literature_document d
+        JOIN article_scenarios ars ON ars.document_id = d.id JOIN document_chunk c ON c.document_id = d.id
+        WHERE ars.scenario_id = :sid AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+          AND d.is_duplicate IS NOT TRUE
+          AND c.embedding IS NOT NULL
+          AND d.abstract IS NOT NULL
+        ORDER BY d.id, (c.chunk_type = 'title_abstract') DESC, c.id
+    ) sub
+    ORDER BY {relevance_order_sql('sub', 'sub')}
+    LIMIT :max_nodes
+    """
+    with main.engine.connect() as conn:
+        return [(r["id"], r["emb_str"]) for r in conn.execute(text(sql), {
+            "sid": scenario_id, "thr": _get_scenario_threshold(scenario_id), "max_nodes": 12}).mappings()]
+
+
+def test_the_knowledge_graph_reads_one_vector_per_node_and_the_same_nodes(corpus):
+    """The same papers, in the same order, each with the same passage's vector: its summary
+    first, another passage when the summary has no vector, a passage of no type before both
+    (NULL sorts first, as it did). Only the winners' vectors are cast."""
+    from api.knowledge_graph import _kg_node_sql
+    from api.scenario_store import _get_scenario_threshold
+    with corpus.cursor() as cur:
+        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
+        cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(DOCS),))
+        rng = random.Random(9)
+        for i in DOCS:
+            kinds = [("title_abstract", i % 6 != 1), ("fulltext_section", True), ("fulltext_section", True)]
+            if i % 10 == 3:
+                kinds.append((None, True))
+            for k, (kind, has_vec) in enumerate(kinds):
+                vec = "[" + ",".join(f"{rng.uniform(-1, 1):.6g}" for _ in range(4)) + "]" if has_vec else None
+                cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, embedding) "
+                            "VALUES (%s, %s, %s, %s, %s)", (i, k, f"passage {k}", kind, vec))
+    ref = _old_kg_rows(SID)
+    assert len(ref) == 12
+    sql = _kg_node_sql().format(join="JOIN article_scenarios ars ON ars.document_id = d.id",
+                                where="ars.scenario_id = :sid AND " + __import__(
+                                    "api.scenario_store", fromlist=["x"]).relevant_gate_tail_sql('d', 'ars', ':thr'))
+    with main.engine.connect() as conn:
+        got = [(r["id"], r["emb_str"]) for r in conn.execute(text(sql), {
+            "sid": SID, "thr": _get_scenario_threshold(SID), "max_nodes": 12}).mappings()]
+    assert got == ref
+    assert sql.count("embedding::text") == 1 and "LIMIT 1" in sql
+    with _statements() as seen:
+        kg = main._compute_user_kg(SID, max_nodes=12, min_similarity=0.1)
+    assert kg["n_nodes"] == 12 and len(seen) == 3
+
+
+def test_the_vector_literal_is_read_into_the_same_float32():
+    """numpy parses the pgvector literal into the float32 the regex and float() gave."""
+    import re
+
+    import numpy as np
+    rng = np.random.default_rng(1)
+    vals = rng.standard_normal(20000).astype(np.float32) * np.float32(0.05)
+    lit = "[" + ",".join(repr(float(v)) if i % 2 else str(v) for i, v in enumerate(vals)) + "]"
+    old = np.array([float(x) for x in re.findall(r"[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?", lit)],
+                   dtype=np.float32)
+    new = np.fromstring(lit.strip().strip("[]"), sep=",", dtype=np.float32)
+    assert new.shape == old.shape and np.array_equal(new, old) and np.array_equal(new, vals)
+
+
+# ── A5-17: the concept to-do in SQL, the reset in one UPDATE ─────────────────
+def _concept_cases(cur) -> None:
+    """Every case `_concepts_annotatable` distinguishes: concepts present, empty or JSON
+    null; attempts below and at the ceiling; a PICO, a long abstract, a short one."""
+    import json
+    from api.knowledge_graph import CONCEPTS_MAX_ATTEMPTS
+    for i in DOCS:
+        k = i - DOCS[0]
+        concepts = (None if k % 4 == 0 else json.dumps({"v": 1, "concepts": [{"t": "outcome", "en": "x"}]})
+                    if k % 4 == 1 else "{}" if k % 4 == 2 else "null")
+        pico = json.dumps({"P": "adults"}) if k % 3 == 0 else None
+        cur.execute("UPDATE literature_document SET concepts_json = %s::jsonb, pico_json = %s::jsonb, "
+                    "concepts_attempts = %s, abstract = CASE WHEN %s THEN 'short abstract' ELSE abstract END "
+                    "WHERE id = %s",
+                    (concepts, pico, CONCEPTS_MAX_ATTEMPTS if k % 5 == 0 else k % 2, k % 7 == 0, i))
+
+
+def test_the_concept_to_do_is_the_rows_the_python_predicate_kept(corpus):
+    from api import knowledge_graph as K
+    with corpus.cursor() as cur:
+        _concept_cases(cur)
+    rows, _ = K._concept_rows(SID)
+    ref = [r for r in rows if K._concepts_annotatable(r)]
+    assert ref and len(ref) < len(rows)
+    with _statements() as seen:
+        todo = K._concepts_todo(SID)
+    assert [r["id"] for r in todo] == [r["id"] for r in ref] and todo == ref
+    assert len(seen) == 2                                          # the threshold, the to-do
+    assert [r["id"] for r in K._concepts_todo(SID, 2)] == [r["id"] for r in ref][:2]
+
+
+def test_the_given_up_concepts_are_reset_in_one_update(corpus):
+    from api import knowledge_graph as K
+    with corpus.cursor() as cur:
+        _concept_cases(cur)
+    rows, _ = K._concept_rows(SID)
+    expected = sorted(int(r["id"]) for r in rows if not r.get("concepts_json")
+                      and int(r.get("concepts_attempts") or 0) >= K.CONCEPTS_MAX_ATTEMPTS)
+    assert expected
+    with _statements() as seen:
+        assert K.reset_concepts_given_up(SID) == len(expected)
+    assert sum(s.lstrip().startswith("UPDATE") for s in seen) == 1 and len(seen) == 2
+    with corpus.cursor() as cur:
+        cur.execute("SELECT id FROM literature_document WHERE id = ANY(%s) AND concepts_attempts = 0 "
+                    "AND id = ANY(%s)", (list(DOCS), expected))
+        assert sorted(r[0] for r in cur.fetchall()) == expected
+    assert K.reset_concepts_given_up(SID) == 0
+
+
+# ── A5-20: a document's review overlay reads its own decisions only ──────────
+def test_the_overlay_reads_one_document_without_walking_the_others():
+    from api.extraction_review import Reviews, observation_keys, overlay
+    obs = [{"label": "male", "n_cases": 3, "pop_risk": 10}, {"label": "female", "n_cases": 2, "pop_risk": 9}]
+    keys = observation_keys(obs)
+    plain: dict = {}
+    for doc in range(1, 400):
+        plain[(doc, keys[0])] = [{"reviewer": "R-A", "status": "accepted", "edits": None, "note": None}]
+        plain[(doc, "gone")] = [{"reviewer": "R-B", "status": "rejected", "edits": None, "note": "old"}]
+    indexed = Reviews(plain)
+
+    class _NoWalk(Reviews):
+        def __iter__(self):
+            raise AssertionError("the overlay walked every review")
+        items = keys = __iter__
+    guarded = _NoWalk(plain)
+    for doc in (1, 250, 999):
+        ref = overlay(doc, obs, plain)
+        assert overlay(doc, obs, indexed) == ref == overlay(doc, obs, guarded)
+    assert overlay(250, obs, indexed)[1] == [{"obs_key": "gone", "reviewer": "R-B", "status": "rejected",
+                                              "edits": None, "note": "old"}]
+
+
+# ── A5-21: a batch of quality scores is written in one transaction ───────────
+def test_the_quality_recompute_writes_its_batch_in_one_statement(corpus):
+    """One executemany in one transaction, not one transaction per row (up to 50,000)."""
+    from sqlalchemy import event
+    batches = []
+
+    def _on(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith("UPDATE literature_document"):
+            batches.append((executemany, len(parameters) if executemany else 1))
+    event.listen(main.engine, "before_cursor_execute", _on)
+    try:
+        out = main.recompute_quality_scores(limit=5000, only_missing=False, scenario_id=SID)
+    finally:
+        event.remove(main.engine, "before_cursor_execute", _on)
+    assert out["updated"] > 1
+    assert batches == [(True, out["updated"])], batches
+
+
+# ── A3-23: the queue counts what is left from its own rows ───────────────────
+def test_the_queue_takes_its_counts_from_the_rows_query(corpus):
+    """The page and the three counts in one statement: the counts are those the second
+    statement computed, and the page is unchanged."""
+    from api.double_blind import get_user_scenario_double_blind_queue
+    with corpus.cursor() as cur:
+        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS learned_score DOUBLE PRECISION")
+        for t in ("scenario_reviewer", "double_blind_audit", "double_blind_suggested"):
+            cur.execute(f"DELETE FROM {t} WHERE scenario_id = %s", (SID,))
+        cur.execute("INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index) "
+                    "VALUES (%s, 'R-WP18', 1)", (SID,))
+        cur.execute("UPDATE article_scenarios SET learned_score = (document_id %% 10) / 10.0 "
+                    "WHERE scenario_id = %s", (SID,))
+    try:
+        with _statements() as seen:
+            out = get_user_scenario_double_blind_queue(SID, reviewer_code="R-WP18", limit=5)
+        assert sum("WITH audit AS" in s for s in seen) == 1, "the pending lot is computed once"
+        with main.engine.connect() as conn:
+            ref = conn.execute(text(f"""
+                SELECT COUNT(*) FILTER (WHERE NOT au AND NOT sg) AS relevant,
+                       COUNT(*) FILTER (WHERE au) AS audit, COUNT(*) FILTER (WHERE sg) AS suggested
+                FROM (SELECT (document_id IN (SELECT document_id FROM double_blind_audit WHERE scenario_id = :sid)) AS au,
+                             FALSE AS sg
+                      FROM article_scenarios ars JOIN literature_document d ON d.id = ars.document_id
+                      WHERE ars.scenario_id = :sid AND ars.reviewer_1_status IS NULL
+                        AND {__import__('api.scenario_store', fromlist=['x']).relevant_gate_sql('d', 'ars', ':thr')}) q
+            """), {"sid": SID, "thr": 0.45}).mappings().first()
+        assert out["remaining_relevant"] == ref["relevant"] > 5
+        assert out["returned"] == 5 and all("n_relevant_left" not in a for a in out["articles"])
+        assert out["remaining"] == out["remaining_relevant"] + out["remaining_audit"] + out["remaining_suggested"]
+    finally:
+        with corpus.cursor() as cur:
+            for t in ("scenario_reviewer", "double_blind_audit", "double_blind_suggested"):
+                cur.execute(f"DELETE FROM {t} WHERE scenario_id = %s", (SID,))
+
+
+# ── A7-35: the pooled estimates group their rows once ────────────────────────
+def test_the_pooled_estimates_group_the_rows_once(monkeypatch):
+    from api import pooling as P
+
+    def _row(aid, x, n, label, disease="HPAI"):
+        return {"article_id": aid, "title": f"Paper {aid}", "year": 2020, "first_author": f"A{aid}", "x": x, "n": n,
+                "review_status": "accepted", "obs": {"sheet": "human_susc", "group_key": "sex_gender",
+                                                     "covariate_key": label, "disease": disease,
+                                                     "label_path": f"sex_gender > {label}", "matched": True}}
+    rows = [_row(a, 2 + a % 3, 20 + a, lab) for a in range(1, 9) for lab in ("male", "female")]
+    rows += [_row(3, 5, 30, "male")]                                  # a duplicate row
+    index = type("I", (), {"nodes": [{"sheet": "human_susc", "l1": "sex_gender", "l2": "male"},
+                                     {"sheet": "human_susc", "l1": "sex_gender", "l2": "female"}]})()
+    monkeypatch.setattr(P, "collect_rows", lambda *a, **k: ([dict(r) for r in rows], {"rejected": 0}, index))
+    calls = []
+    real = P.build_groups
+
+    def _counted(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+    monkeypatch.setattr(P, "build_groups", _counted)
+    out = P.pooled_estimates("usr-x")
+    assert len(calls) == 1, "the rows were grouped more than once"
+    monkeypatch.setattr(P, "build_groups", real)
+    order = {("human_susc", "sex_gender", "male"): 0, ("human_susc", "sex_gender", "female"): 1}
+    assert [{k: v for k, v in g.items() if not k.endswith("_display")} for g in out["pooled"]] == P.pooled_groups(rows)
+    assert [{k: v for k, v in c.items() if not k.endswith("_display")} for c in out["comparisons"]] == \
+        P.pooled_comparisons(rows, order)
+
+
+# ── A2-14, A2-15: the full-text search trusts its worker and remembers stop words ──
+def test_readiness_trusts_the_worker_and_stop_words_are_asked_once(monkeypatch):
+    import time
+
+    import lexical_search as lex
+
+    class _Boom:
+        def connect(self):
+            raise AssertionError("the request path went to the database")
+    monkeypatch.setattr(lex, "_engine", _Boom())
+    monkeypatch.setattr(lex, "_worker_started", True)
+    monkeypatch.setattr(lex, "_STATE", {**lex._STATE, "ready": True, "missing_checked_at": time.time() - 240,
+                                        "checked_at": time.time() - 20})
+    assert lex.is_ready() is True                   # four minutes after the worker's count: its flag
+    monkeypatch.setattr(lex, "_STATE", {**lex._STATE, "checked_at": time.time() - lex._WORKER_TRUST_S - 1})
+    assert lex.is_ready() is False                  # a silent worker: the request measures (and fails safe)
+
+    sent = []
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, stmt, params):
+            # The database's answer for the terms it is sent: "the" is a stop word.
+            sent.append(str(stmt))
+            empty = [i for i, v in enumerate(params.values()) if v == "the"]
+            return type("R", (), {"scalars": lambda s: type("S", (), {"all": lambda s2: empty})()})()
+
+    monkeypatch.setattr(lex, "_engine", type("E", (), {"connect": lambda s: _Conn()})())
+    lex._STOPWORD_MEMO.clear()
+    assert lex.stopword_terms(["the", "ambulance"]) == ["the"] and len(sent) == 1
+    assert lex.stopword_terms(["ambulance", "the", "the"]) == ["the", "the"] and len(sent) == 1
+    assert lex.stopword_terms(["the", "influenza"]) == ["the"] and len(sent) == 2   # one new term asked
+    lex._STOPWORD_MEMO.clear()
