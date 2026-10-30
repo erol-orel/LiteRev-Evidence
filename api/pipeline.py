@@ -23,9 +23,10 @@ from .documents import (
     _truncate_to_tokens,
     sanitize_db_text,
 )
-from .scenario_store import (ScenarioDeleted, _get_scenario_threshold, _get_user_scenario_or_404,
-                             clean_after_deleted_scenario, date_left_undated, date_own_move,
-                             gate_rows_written, has_abstract_sql, has_fulltext_chunk_sql,
+from .scenario_store import (ENRICH_WAIT_REASON, ScenarioDeleted, _get_scenario_threshold,
+                             _get_user_scenario_or_404, clean_after_deleted_scenario,
+                             date_left_undated, date_own_move, enrich_gate, gate_rows_written,
+                             has_abstract_sql, has_fulltext_chunk_sql, pipeline_enrich_gate,
                              pipeline_enrich_scope, scenario_deleted, scenario_row_exists,
                              scenario_scope_sql, scenario_threshold_info)
 from .search import (
@@ -4236,6 +4237,18 @@ def _ingest_under_the_search_slot(scenario_id: str, query: str, filters: dict, m
                 job["heartbeat"] = _t.time()
 
 
+def _mark_ranked(scenario_id: str) -> None:
+    """A search left `unranked` (no score at its end: the embeddings refused) is ranked once a
+    pipeline finds scores: its status says so, and the background worker stops relaunching it
+    (`schema_boot.relaunch_unranked_pipelines`). Never blocking."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE user_scenarios SET populate_status = 'done' "
+                              "WHERE id = :sid AND populate_status = 'unranked'"), {"sid": scenario_id})
+    except Exception as e:                                    # noqa: BLE001 - jamais bloquant
+        logger.warning(f"Pipeline {scenario_id}: statut de recherche non mis à jour ({e})")
+
+
 def _pipeline_read_mark(scenario_id: str):
     """L'heure de la BASE, prise quand le passage commence à lire le sous-ensemble
     pertinent, ou None si elle ne se lit pas. Un mouvement du corpus postérieur
@@ -5072,11 +5085,38 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # de WP-08). `pipeline_done_at`, elle, reste la fin du passage.
         _read_from = _pipeline_read_mark(scenario_id)
         _enrich_scope = pipeline_enrich_scope()
-        _enrich_waits = _enrich_scope == "relevant" and not scenario_threshold_info(scenario_id)["chosen"]
-        _WAIT_REASON = ("Seuil de pertinence non choisi : réglez-le, puis relancez le pipeline "
-                        "ou les lots du panneau d'enrichissement")
-        if _enrich_waits:
+        # Les étapes payantes attendent-elles ? Un seuil choisi, ou un sous-ensemble pertinent
+        # au seuil par défaut qui tient sous PIPELINE_AUTO_ENRICH_MAX_ARTICLES (décision du
+        # 30 octobre 2026), et elles passent ; aucun article scoré (les embeddings refusés),
+        # et rien n'est pertinent : la carte le dit, au lieu de « réglez le seuil »
+        # (`pipeline_enrich_gate`).
+        # La notation a-t-elle échoué ? L'étape d'embedding arrêtée par une pause, l'étape de
+        # score en erreur, ou les embeddings en pause à cet instant (un corpus sans score dont
+        # la notation n'a pas échoué attend le seuil, comme avant).
+        _steps_now = (_user_scenario_pipeline_jobs.get(scenario_id) or {}).get("steps") or {}
+        _scoring_failed = (bool((_steps_now.get("embed") or {}).get("stopped"))
+                           or (_steps_now.get("semantic_scoring") or {}).get("status") == "error"
+                           or _openai_pause_reason("embedding") is not None)
+        try:
+            _gate = pipeline_enrich_gate(scenario_id, _enrich_scope, scoring_failed=_scoring_failed)
+        except Exception as _e_gate:                          # noqa: BLE001 - l'ancienne règle
+            logger.warning(f"Pipeline {scenario_id}: porte de l'enrichissement illisible ({_e_gate})")
+            _gate = enrich_gate(_enrich_scope, bool(scenario_threshold_info(scenario_id)["chosen"]),
+                                1, 1, 0, 0)
+        _enrich_waits = _gate["waits"]
+        _unranked = _gate["unranked"]
+        _WAIT_REASON = _gate["reason"] or ENRICH_WAIT_REASON
+        if _gate["scored"] > 0:
+            _mark_ranked(scenario_id)
+        if _unranked:
+            _user_scenario_pipeline_jobs[scenario_id]["unranked"] = True
+        elif _enrich_waits:
             _user_scenario_pipeline_jobs[scenario_id]["waiting_threshold"] = True
+            _user_scenario_pipeline_jobs[scenario_id]["waiting_threshold_articles"] = _gate["relevant"]
+            _user_scenario_pipeline_jobs[scenario_id]["auto_enrich_max"] = _gate["auto_max"]
+        elif _gate["auto"]:
+            _user_scenario_pipeline_jobs[scenario_id]["auto_threshold_articles"] = _gate["relevant"]
+        if _enrich_waits:
             update_step("fulltext", "skipped", reason=_WAIT_REASON)
         else:
             update_step("fulltext", "running")
@@ -5496,6 +5536,9 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             if _read_from is None:
                 logger.info(f"Pipeline {scenario_id}: heure de lecture inconnue : pas d'empreinte, "
                             f"l'épinglage relancera.")
+            elif _unranked:
+                logger.info(f"Pipeline {scenario_id}: aucun article scoré : pas d'empreinte, "
+                            f"l'épinglage relancera.")
             elif pipeline_produced_its_outputs(_user_scenario_pipeline_jobs[scenario_id].get("steps"),
                                                _enrich_waits, _chosen_now is not False):
                 # L'empreinte de la fin doit être celle du début (`_sha_at_start`) : une
@@ -5535,7 +5578,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             logger.warning(f"Pipeline {scenario_id}: vérification des compteurs impossible: {_e_cc}")
         _message = (f"{_final_count} articles dans le corpus." if _final_count is not None
                     else "Pipeline terminé.")
-        if _enrich_waits:
+        if _unranked:
+            _message += (" Aucun article n'a pu être scoré (les embeddings ont été refusés) : le "
+                         "texte intégral, le PICO, le brief et les visualisations attendent.")
+        elif _enrich_waits:
             _message += (" Le texte intégral, le PICO et les métadonnées attendent le seuil de "
                          "pertinence : réglez-le, puis relancez.")
         _budget_fields: dict[str, Any] = {}
