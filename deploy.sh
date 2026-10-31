@@ -356,6 +356,85 @@ install_api_unit_dropin() {
 install_api_unit_dropin "$API_UNIT_DROPIN" "$API_UNIT_DROPIN_TEXT" || true
 # <<< api_unit_forwarded
 
+# >>> api_unit_host : uvicorn n'écoute que sur la boucle locale, posé avant le redémarrage
+# Le 31 octobre 2026, le relevé du proxy (proxy_report, plus bas) a lu `--host 0.0.0.0` dans
+# l'unité, avec ufw inactif et le pare-feu en ACCEPT : l'API répondait sur le port 8000 de
+# l'adresse publique, en HTTP clair, sans nginx (ni TLS, ni ses en-têtes, ni sa limite
+# d'envoi), et le client y écrivait lui-même le dernier rang de X-Forwarded-For, celui que
+# client_ip lit pour la limite de débit. nginx atteint l'API par 127.0.0.1:8000 (chaque
+# proxy_pass du site), le déploiement et les scripts du serveur par localhost : rien n'a
+# besoin d'une autre adresse. L'option --host d'ExecStart l'emporte sur toute variable :
+# c'est elle qu'on change, et elle seule. Dans les fichiers de l'unité que systemd nomme (le
+# fichier principal et ses extraits), le mot `0.0.0.0` qui suit `--host` devient 127.0.0.1,
+# par `sed -i` avec une copie à côté (même dossier, mêmes droits : override.conf porte des
+# secrets, sa copie ne quitte pas le dossier). Rien n'est affiché de ces fichiers que leur
+# chemin. Puis `systemctl daemon-reload`, qui ne redémarre rien, et une relecture de
+# l'ExecStart en vigueur : s'il ne dit pas `--host 127.0.0.1`, les fichiers d'avant sont
+# remis. Étape non bloquante ; une autre adresse que 0.0.0.0 est laissée telle quelle, et dite.
+API_LISTEN_HOST="127.0.0.1"
+# api_unit_host : les seules options --host de l'ExecStart en vigueur (grep -o, comme
+# proxy_report), sur une ligne ; vide sans --host.
+api_unit_host() {
+  local host
+  host=$(systemctl show literev-api -p ExecStart --value 2>/dev/null \
+    | grep -o -- '--host[= ][^ ;]*' | tr '\n' ' ' || true)
+  echo "${host% }"
+}
+# bind_api_to_loopback : 0 quand l'unité n'écoute que sur la boucle locale, 1 sinon ; à
+# appeler avec `|| true`.
+bind_api_to_loopback() {
+  local f files="" host="" failed=0
+  local -a changed=()
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "  AVERTISSEMENT : unité : systemctl introuvable, adresse d'écoute non vérifiée."
+    return 1
+  fi
+  files=$(systemctl show literev-api -p FragmentPath -p DropInPaths --value 2>/dev/null || true)
+  for f in $files; do
+    { [ -f "$f" ] && grep -qE -- '--host[= ]0\.0\.0\.0([^0-9.]|$)' "$f" 2>/dev/null; } || continue
+    if sed -i.literev-host -E \
+         's/--host([= ])0\.0\.0\.0([^0-9.]|$)/--host\1'"$API_LISTEN_HOST"'\2/g' "$f" 2>/dev/null \
+       && [ -e "$f.literev-host" ]; then
+      changed+=("$f")
+    else
+      [ -e "$f.literev-host" ] && mv -f "$f.literev-host" "$f"
+      failed=1
+      break
+    fi
+  done
+  if [ "$failed" = 0 ] && [ ${#changed[@]} -eq 0 ]; then
+    host=$(api_unit_host)
+    case "$host" in
+      ""|"--host $API_LISTEN_HOST"|"--host=$API_LISTEN_HOST")
+        echo "  OK - unité : uvicorn n'écoute que sur $API_LISTEN_HOST (${host:-sans --host, sa valeur par défaut}), déjà en place"
+        return 0 ;;
+      "--host 0.0.0.0"|"--host=0.0.0.0")
+        echo "  ATTENTION - unité : $host en vigueur, mais aucun fichier de l'unité ne le porte tel"
+        echo "  quel : adresse d'écoute non changée (docs/INFRASTRUCTURE.md, « Le proxy que l'API croit »)"
+        return 1 ;;
+      *)
+        echo "  NOTE - unité : $host laissé tel quel : seul --host 0.0.0.0 est ramené à $API_LISTEN_HOST"
+        return 0 ;;
+    esac
+  fi
+  if [ "$failed" = 0 ] && systemctl daemon-reload >/dev/null 2>&1; then
+    host=$(api_unit_host)
+    if [ "$host" = "--host $API_LISTEN_HOST" ] || [ "$host" = "--host=$API_LISTEN_HOST" ]; then
+      for f in "${changed[@]}"; do rm -f "$f.literev-host"; done
+      echo "  OK - unité : --host 0.0.0.0 devenu --host $API_LISTEN_HOST (${changed[*]}), daemon-reload fait"
+      return 0
+    fi
+  fi
+  for f in ${changed[@]+"${changed[@]}"}; do mv -f "$f.literev-host" "$f"; done
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  echo "  AVERTISSEMENT : unité : adresse d'écoute non changée (écriture ou daemon-reload en échec,"
+  echo "  ou l'ExecStart en vigueur ne dit pas --host $API_LISTEN_HOST) : fichiers d'avant remis ;"
+  echo "  uvicorn garde son adresse d'avant."
+  return 1
+}
+bind_api_to_loopback || true
+# <<< api_unit_host
+
 systemctl restart literev-api
 # L'API met de dix à soixante secondes à répondre après un redémarrage (imports, DDL de
 # démarrage, contrôle du schéma). Six essais de deux secondes l'ont déclarée morte à 12 s

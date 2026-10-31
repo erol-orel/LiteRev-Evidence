@@ -120,8 +120,8 @@ le serveur :
 `TRUSTED_PROXY_HOPS`-ième rang en partant de la fin (1 par défaut : nginx seul devant). La
 limite de débit et la provenance d'un scénario en dépendent.
 
-**Ce que le code attend.** Pas encore relevé sur le serveur au 29 octobre 2026 : voir
-« Relevé » plus bas.
+**Ce que le code attend.** Relevé sur le serveur le 31 octobre 2026 : voir « Relevé » plus
+bas.
 
 - nginx, sur le `proxy_pass` vers le port 8000 :
   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` (ou `$remote_addr`) :
@@ -188,8 +188,26 @@ systemctl show literev-api -p ExecStart --value | grep -o -- '--host[= ][^ ;]*\|
 tr '\0' '\n' < /proc/$(systemctl show literev-api -p MainPID --value)/environ | grep -cx 'FORWARDED_ALLOW_IPS=127\.0\.0\.1'   # attendu : 1
 ```
 
+**L'adresse d'écoute, posée aussi à chaque déploiement.** Le relevé du 31 octobre 2026 a lu
+`--host 0.0.0.0` dans l'unité, avec ufw inactif et le pare-feu en `ACCEPT` : l'API
+répondait sur le port 8000 de l'adresse publique, en HTTP clair, sans TLS, sans les en-têtes
+de nginx ni sa limite d'envoi, et le client y écrivait lui-même le dernier rang de
+`X-Forwarded-For`. L'option `--host` d'`ExecStart` l'emporte sur toute variable : `deploy.sh`,
+à l'étape 8 juste après l'extrait et avant le redémarrage (bloc `api_unit_host`), change ce
+seul mot dans les fichiers de l'unité que systemd nomme (`FragmentPath`, `DropInPaths`) :
+`--host 0.0.0.0` (ou `--host=0.0.0.0`) devient `--host 127.0.0.1`, par `sed -i` avec une copie
+dans le même dossier, aux mêmes droits (l'`override.conf` porte des secrets : sa copie ne
+quitte pas le dossier). Rien de ces fichiers n'est affiché que leur chemin. Puis
+`systemctl daemon-reload` et une relecture de l'`ExecStart` en vigueur : s'il ne dit pas
+`--host 127.0.0.1`, les fichiers d'avant sont remis et le journal le dit par un
+`AVERTISSEMENT`. Une autre adresse est laissée telle quelle et nommée par une `NOTE` ; sans
+`--host`, uvicorn écoute déjà sur 127.0.0.1. nginx atteint l'API par `127.0.0.1:8000`, le
+déploiement et les scripts du serveur par `localhost:8000` : rien d'autre n'a besoin du port.
+Pour y revenir à la main (un outil qui l'appellerait de l'extérieur), il faudrait retirer ce
+bloc de `deploy.sh` : sinon le déploiement suivant le ramène à la boucle locale.
+
 Rien n'est plus à poser à la main dans l'unité : l'extrait de l'étape 8 tient lieu de
-`--forwarded-allow-ips 127.0.0.1`.
+`--forwarded-allow-ips 127.0.0.1`, et le bloc `api_unit_host` de `--host 127.0.0.1`.
 
 **Relevé : le seul point de WP-15 qui reste à faire sur le serveur.** Les directives ne se
 lisent que là, et ce document ne peut donc les porter qu'après le premier déploiement qui
@@ -199,7 +217,31 @@ les lignes `nginx :` et `uvicorn :` qui suivent `Proxy (lecture seule ...)`, ave
 le commit. Une ligne `ATTENTION` se règle avant tout le reste (le site pour
 `X-Forwarded-For`, l'unité pour l'adresse d'écoute), hors présentation.
 
-_Pas encore relevé._
+Relevé du 31 octobre 2026, déploiement de `2de08c8` (#431), à l'étape 8 :
+
+```text
+  OK - unité : FORWARDED_ALLOW_IPS=127.0.0.1 posé (/etc/systemd/system/literev-api.service.d/zz-literev-forwarded.conf), daemon-reload fait
+  Proxy (lecture seule ; docs/INFRASTRUCTURE.md, « Le proxy que l'API croit ») :
+    nginx : OK - /etc/nginx/sites-enabled/literev-frontend:31 location /api/ : proxy_pass http://127.0.0.1:8000/ ; X-Forwarded-For $proxy_add_x_forwarded_for (/etc/nginx/sites-enabled/literev-frontend:35) ; X-Forwarded-Proto $scheme (/etc/nginx/sites-enabled/literev-frontend:36)
+    nginx : OK - /etc/nginx/sites-enabled/literev-frontend:42 location = /search : proxy_pass http://127.0.0.1:8000/search ; X-Forwarded-For $proxy_add_x_forwarded_for (/etc/nginx/sites-enabled/literev-frontend:46) ; X-Forwarded-Proto $scheme (/etc/nginx/sites-enabled/literev-frontend:47)
+    nginx : OK - /etc/nginx/sites-enabled/literev-frontend:53 location = /documents : proxy_pass http://127.0.0.1:8000/documents ; X-Forwarded-For $proxy_add_x_forwarded_for (/etc/nginx/sites-enabled/literev-frontend:57) ; X-Forwarded-Proto $scheme (/etc/nginx/sites-enabled/literev-frontend:58)
+    nginx : OK - /etc/nginx/sites-enabled/literev-frontend:61 location = /chunks : proxy_pass http://127.0.0.1:8000/chunks ; X-Forwarded-For $proxy_add_x_forwarded_for (/etc/nginx/sites-enabled/literev-frontend:65) ; X-Forwarded-Proto $scheme (/etc/nginx/sites-enabled/literev-frontend:66)
+    nginx : ATTENTION - /etc/nginx/sites-enabled/literev-frontend:69 location = /health : proxy_pass http://127.0.0.1:8000/health ; X-Forwarded-For non posé : nginx relaie celui du client tel quel, une adresse qu'il choisit, ou aucun, et tous les visiteurs partagent alors une seule limite de débit ; X-Forwarded-Proto non posé
+    nginx : ATTENTION - /etc/nginx/sites-enabled/literev-frontend:72 location = /embed-info : proxy_pass http://127.0.0.1:8000/embed-info ; X-Forwarded-For non posé : nginx relaie celui du client tel quel, une adresse qu'il choisit, ou aucun, et tous les visiteurs partagent alors une seule limite de débit ; X-Forwarded-Proto non posé
+    uvicorn : ATTENTION - écoute sur 0.0.0.0:8000 : joignable sans nginx si le pare-feu laisse
+    passer le port 8000, et le client y écrit lui-même le dernier rang de X-Forwarded-For
+    uvicorn : options de l'unité : --host 0.0.0.0
+    uvicorn : OK - FORWARDED_ALLOW_IPS=127.0.0.1 : il ne croit X-Forwarded-* que de nginx
+```
+
+Le même jour, sur le serveur : ufw inactif, politique `INPUT` en `ACCEPT`, et `/health`
+répondait 200 sur le port 8000 de l'adresse publique. La ligne `uvicorn : ATTENTION` est
+réglée par le bloc `api_unit_host` (plus haut) dès le déploiement qui le porte ; le relevé
+suivant doit lire `uvicorn : OK - écoute sur 127.0.0.1:8000 seulement` et
+`options de l'unité : --host 127.0.0.1`. Les deux lignes `nginx : ATTENTION` restent : les
+blocs `location = /health` et `location = /embed-info` du site ne posent ni
+`X-Forwarded-For` ni `X-Forwarded-Proto`. Les régler dans le site, hors présentation, en
+ajoutant à chacun les deux `proxy_set_header` des autres blocs (ou `include proxy_params;`).
 
 ### CORS
 
