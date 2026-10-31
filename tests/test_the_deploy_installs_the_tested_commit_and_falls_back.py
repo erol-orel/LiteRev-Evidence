@@ -240,6 +240,29 @@ def test_an_api_silent_for_ten_minutes_brings_the_version_before_back(server):
     assert _git(server["server"], "rev-parse", "HEAD") == server["B"] and _served(server) == "old"
 
 
+# A clock that moves seven seconds per reading: an API that accepts the connection and does not
+# answer, each curl waiting its five seconds before the two of the pause.
+_SLOW_CLOCK = """#!/bin/bash
+if [ "$1" = "+%s" ]; then
+  n=$(( $(cat "$STUB_DIR/clock" 2>/dev/null || echo 1000000) + 7 )); echo "$n" > "$STUB_DIR/clock"; echo "$n"
+else
+  exec /bin/date "$@"
+fi
+"""
+
+
+def test_the_wait_follows_the_clock_when_each_try_is_slow(server):
+    (server["tmp"] / "bin" / "date").write_text(_SLOW_CLOCK, encoding="utf-8")
+    (server["tmp"] / "bin" / "date").chmod(0o755)
+    r, calls = _restart(server)
+    assert r.returncode == 1, r.stdout + r.stderr
+    waited = int(re.search(r"ne répond pas après (\d+) s", r.stdout).group(1))
+    assert 600 <= waited < 610, "ten minutes of the clock, not three hundred tries"
+    tries = int((server["stub"] / "curls").read_text())
+    assert tries <= 90, f"{tries} tries: counted two seconds each, the wait would have lasted 35 minutes"
+    assert _git(server["server"], "rev-parse", "HEAD") == server["B"], "and the version before comes back"
+
+
 def test_a_failure_before_the_restart_restores_the_files_and_restarts_nothing(server):
     script = (server["head"] + _block("deploy_rollback")
               + '\nFRONTEND_SWAPPED=1\nrestore_previous "échec avant le redémarrage"\n')

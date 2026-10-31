@@ -42,16 +42,26 @@ PREV_FILE="$REPO_DIR/.git/literev-deploy-prev"   # le commit que ce déploiement
 # puis, si on le lui demande, redémarre l'API et attend sa réponse. Le schéma reste : les
 # migrations et les DDL de démarrage ajoutent, et le code d'avant ignore ce qu'il ne lit pas.
 
-# Attend /health jusqu'à $1 s comptées depuis le redémarrage (HEALTH_WAITED), et rend la main
-# plus tôt quand le processus tombe ($2 : NRestarts lu juste après le redémarrage).
+# Le compte de l'attente suit l'horloge : deux secondes par essai, ou le temps réellement
+# passé quand il est plus long. Un curl attend jusqu'à 5 s une API qui accepte la connexion
+# sans répondre : compté deux secondes par essai, « 10 min » en duraient 35, plus 17 pour
+# attendre la version d'avant, et le délai du job (45 min) coupait le retour arrière en route.
+start_health_clock() { HEALTH_WAITED=0; HEALTH_T0=$(date +%s); HEALTH_NEXT_REPORT=10; }
+
+# Attend /health jusqu'à $1 s comptées depuis le redémarrage (start_health_clock), et rend la
+# main plus tôt quand le processus tombe ($2 : NRestarts lu juste après le redémarrage).
 wait_for_health() {
+  local real
   HEALTH=""
   while [ "${HEALTH_WAITED:-0}" -lt "$1" ]; do
     sleep 2
     HEALTH_WAITED=$(( ${HEALTH_WAITED:-0} + 2 ))
     HEALTH=$(curl -fsS --max-time 5 http://localhost:8000/health 2>/dev/null || true)
     [ -n "$HEALTH" ] && return 0
-    if [ $((HEALTH_WAITED % 10)) -eq 0 ]; then
+    real=$(( $(date +%s) - ${HEALTH_T0:-$(date +%s)} ))
+    if [ "$real" -gt "$HEALTH_WAITED" ]; then HEALTH_WAITED=$real; fi
+    if [ "$HEALTH_WAITED" -ge "${HEALTH_NEXT_REPORT:-10}" ]; then
+      HEALTH_NEXT_REPORT=$(( HEALTH_WAITED + 10 ))
       echo "  ... en attente de /health ($HEALTH_WAITED s, service $(systemctl is-active literev-api 2>/dev/null || true))"
       if [ -n "${2:-}" ] && api_fell "$2"; then return 1; fi
     fi
@@ -107,7 +117,7 @@ restore_previous() {   # $1 : la raison ; $2 = restart : redémarrer l'API et l'
   fi
   if [ "${2:-}" = restart ]; then
     systemctl restart literev-api
-    HEALTH_WAITED=0
+    start_health_clock
     if wait_for_health 300; then
       echo "  OK - la version d'avant répond : $(git -C "$REPO_DIR" log --oneline -1)"
     else
@@ -592,7 +602,7 @@ bind_api_to_loopback || true
 BEFORE_RESTART=0
 systemctl restart literev-api
 RESTARTS_AT_START=$(api_restarts)
-HEALTH_WAITED=0
+start_health_clock
 # L'API met de dix à soixante secondes à répondre après un redémarrage (imports, DDL de
 # démarrage, contrôle du schéma). Six essais de deux secondes l'ont déclarée morte à 12 s
 # pendant qu'elle démarrait (déploiement de 9950b81). Le 28 octobre 2026 (ffb6d26), le
