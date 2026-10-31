@@ -18,8 +18,10 @@ from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, 
 from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
 from .gesica import _get_scenario_name
+from .param_terms import (_PARAM_PHRASES, _PARAM_TOKENS, PARAM_RX, _param_regex,  # noqa: F401 - re-exported
+                          param_terms_join_sql, reports_param_ta_sql)
 from .pico_map import CutAnswer, json_completion
-from .relevance import _evidence_fingerprint, _get_above_threshold_articles
+from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _has_above_threshold_articles
 from llm_usage import LLMTruncated, json_content
 from llm_usage import model_for as _model
 
@@ -42,28 +44,10 @@ _VARIABLES_GENERATION_JOBS: dict[str, dict] = {}
 # (seir_model.pool_weighted, déjà en place) fait le reste : la valeur servie au modèle
 # reste une moyenne d'études réelles, chacune cliquable.
 
-# Termes de MESURE par paramètre (EN + FR). Une même source pour le pré-filtre SQL et
-# le filtre Python : pas de divergence possible entre les deux.
-_PARAM_PHRASES: dict[str, tuple[str, ...]] = {
-    "r0": ("basic reproduction number", "reproduction number", "reproductive number",
-           "reproduction ratio", "nombre de reproduction", "taux de reproduction"),
-    "serial_interval_days": ("serial interval", "generation interval", "generation time",
-                             "intervalle sériel", "intervalle de génération"),
-    "incubation_period_days": ("incubation period", "période d'incubation", "periode d'incubation",
-                               "latent period", "période de latence"),
-    "infectious_period_days": ("infectious period", "infectiousness duration", "duration of infectiousness",
-                               "shedding duration", "duration of viremia", "période infectieuse",
-                               "durée d'infectiosité"),
-    "cfr": ("case fatality", "case-fatality", "fatality rate", "fatality ratio",
-            "létalité", "letalite", "taux de décès", "death rate among cases"),
-    "immunity_duration_days": ("duration of immunity", "immunity duration", "waning immunity",
-                               "duration of protection", "durée de l'immunité", "durée de protection",
-                               "seroprotection duration"),
-}
-# Sigles courts : exigent des frontières de mot, sinon « R0 » matche « macro0 ».
-_PARAM_TOKENS: dict[str, tuple[str, ...]] = {
-    "r0": ("R0", "R-0", "R_0", "Rzero"),
-}
+# Les termes de MESURE par paramètre (EN + FR) et leur regex vivent dans api/param_terms.py,
+# avec le drapeau rangé par article qui en dit la présence dans le titre ou le résumé : une
+# même source pour le pré-filtre SQL, le filtre Python et ce drapeau.
+
 # Paramètres qui PILOTENT la dynamique : un seul d'entre eux, mesuré dans le corpus,
 # suffit à démontrer que le scénario est transmissible (cf. _merge_epidemic_observations).
 _TRANSMISSION_PARAMS = ("r0", "serial_interval_days", "incubation_period_days")
@@ -80,17 +64,6 @@ _EPI_PARAM_WORKERS = 4
 _EPI_WINDOW_BEFORE = 300
 _EPI_WINDOW_AFTER = 600
 _EPI_PASSAGES_CHARS = 3000
-
-
-def _param_regex(params=None, boundary: str = r"\b") -> str:
-    """Alternation regex des termes de mesure (paramètres demandés, ou tous). `boundary`
-    vaut r'\\b' pour Python et r'\\y' pour Postgres. Pur."""
-    names = tuple(params or _PARAM_PHRASES)
-    parts: list[str] = []
-    for name in names:
-        parts.extend(re.escape(p) for p in _PARAM_PHRASES.get(name, ()))
-        parts.extend(f"{boundary}{re.escape(t)}{boundary}" for t in _PARAM_TOKENS.get(name, ()))
-    return "|".join(parts)
 
 
 _PARAM_SCAN_RE = re.compile(_param_regex(), re.IGNORECASE)
@@ -135,6 +108,7 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
                ft.in_fulltext
         FROM literature_document d
         JOIN article_scenarios ars ON ars.document_id = d.id
+        {param_terms_join_sql('d', 'pt')}
         CROSS JOIN LATERAL (
             SELECT EXISTS (SELECT 1 FROM document_chunk c
                            WHERE c.document_id = d.id
@@ -144,7 +118,10 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
         WHERE ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE
           AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-          AND ((COALESCE(d.title, '') || ' ' || COALESCE(d.abstract, '')) ~* :rx OR ft.in_fulltext)
+          -- Le terme dans le titre ou le résumé : le drapeau rangé par article
+          -- (api/param_terms.py), l'expression régulière pour un article qu'il n'a pas
+          -- encore atteint. La même réponse, sans relire chaque résumé à chaque appel.
+          AND ({reports_param_ta_sql('d', 'pt', ':rx')} OR ft.in_fulltext)
         ORDER BY
           CASE WHEN COALESCE(d.study_design, '') ~* 'systematic|meta-analy|méta-analy' THEN 0 ELSE 1 END,
           d.quality_score DESC NULLS LAST,
@@ -155,7 +132,7 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
     """)
     # NULL en LIMIT = pas de limite en SQL : le défaut lit tout le corpus pertinent.
     _cap = int(limit) if int(limit or 0) > 0 else None
-    rx = _param_regex(boundary=r"\y")
+    rx = PARAM_RX
     with engine.connect() as conn:
         rows = [dict(r) for r in conn.execute(
             sql, {"sid": scenario_id, "thr": threshold, "rx": rx, "cap": _cap}).mappings().all()]
@@ -167,6 +144,78 @@ def _parameter_candidate_articles(scenario_id: str, threshold: float | None = No
         r["params_mentioned"] = params_mentioned(
             f"{r.get('title') or ''} {r.get('abstract') or ''} {r['fulltext_passages']}")
     return [r for r in rows if r["params_mentioned"]]
+
+
+# ── Le balayage des candidats, mis en cache par empreinte du corpus (audit A6-08) ──
+# Le panneau des paramètres et le compteur de l'onglet SEIR posent la même question à chaque
+# ouverture : quels articles pertinents rapportent un paramètre, et lesquels. La réponse est
+# décidée en Python, sur le titre, le résumé et les PASSAGES du texte intégral autour de
+# chaque terme de mesure (fenêtres fusionnées, 3 000 caractères au plus) : un trigger ne la
+# reproduit pas, et un drapeau écrit à l'ingestion changerait `by_parameter` aux marges (un
+# terme au-delà de la fenêtre, un terme coupé par un saut de ligne). Elle est donc gardée
+# telle que la fonction la rend, contre une EMPREINTE du corpus qui la décide : l'ensemble
+# pertinent (la porte, seuil et rerank compris), le texte et les colonnes que la liste
+# affiche ou trie de chacun de ses articles, les morceaux de texte intégral qu'ils portent
+# (leur nombre et la somme de leurs id : un texte ajouté, retiré ou remplacé la change), la
+# version de l'expression régulière. L'empreinte est UNE requête sans expression régulière ;
+# le balayage, lui, en lance une sur chaque morceau de texte intégral (5 s sur le scénario
+# COVID le 28 octobre). Un texte réécrit sur place sans changer de ligne ne la change pas :
+# la durée de vie le rattrape.
+PARAM_CANDIDATES_TTL_S = _env_int("PARAM_CANDIDATES_TTL_S", 3600, 0)
+_PARAM_CANDIDATES_MAX = 64
+_PARAM_CANDIDATES_CACHE: dict[str, tuple[str, float, list[dict]]] = {}
+_param_candidates_lock = threading.Lock()
+#: Ce que la liste des candidats garde de chaque article : ce que l'API sert, rien de plus.
+_CANDIDATE_FIELDS = ("id", "title", "year", "doi", "study_design", "quality_score", "params_mentioned")
+
+
+def _parameter_candidates_fingerprint(scenario_id: str, threshold: float) -> str:
+    """L'empreinte de ce qui décide la liste des candidats. Une requête, sans regex."""
+    with engine.connect() as conn:
+        row = conn.execute(text(f"""
+            WITH rel AS (
+                SELECT d.id,
+                       hashtext(concat_ws('|', d.id, d.title, d.abstract, d.year, d.doi, d.study_design,
+                                          d.quality_score, d.citation_count)) AS h
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id
+                WHERE ars.scenario_id = :sid
+                  AND d.is_duplicate IS NOT TRUE
+                  AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+            )
+            SELECT (SELECT COUNT(*) FROM rel) AS n,
+                   (SELECT COALESCE(SUM(h::bigint), 0) FROM rel) AS h,
+                   (SELECT COUNT(*) FROM document_chunk c
+                     WHERE c.document_id IN (SELECT id FROM rel)
+                       AND c.chunk_type IN ('fulltext_section', 'full_text')) AS n_chunks,
+                   (SELECT COALESCE(SUM(c.id), 0) FROM document_chunk c
+                     WHERE c.document_id IN (SELECT id FROM rel)
+                       AND c.chunk_type IN ('fulltext_section', 'full_text')) AS chunk_ids
+        """), {"sid": scenario_id, "thr": threshold}).mappings().first()
+    from .param_terms import PARAM_RX_VERSION
+    return f"{threshold}|{PARAM_RX_VERSION}|{row['n']}|{row['h']}|{row['n_chunks']}|{row['chunk_ids']}"
+
+
+def parameter_candidates(scenario_id: str) -> list[dict]:
+    """Les articles pertinents qui rapportent un paramètre, avec ceux qu'ils mesurent : la
+    sortie de `_parameter_candidate_articles` sur TOUT le corpus (jamais d'échantillon),
+    réduite aux champs que l'API sert, et servie depuis le cache tant que l'empreinte du
+    corpus n'a pas bougé. L'extraction payante, elle, relit tout (`_parameter_candidate_articles`)."""
+    import time as _time
+    threshold = _get_scenario_threshold(scenario_id)
+    fp = _parameter_candidates_fingerprint(scenario_id, threshold)
+    now = _time.time()
+    with _param_candidates_lock:
+        hit = _PARAM_CANDIDATES_CACHE.get(scenario_id)
+    if hit and hit[0] == fp and now - hit[1] < PARAM_CANDIDATES_TTL_S:
+        return [dict(a) for a in hit[2]]
+    arts = [{k: a.get(k) for k in _CANDIDATE_FIELDS}
+            for a in _parameter_candidate_articles(scenario_id, threshold, 0)]
+    with _param_candidates_lock:
+        _PARAM_CANDIDATES_CACHE[scenario_id] = (fp, now, arts)
+        while len(_PARAM_CANDIDATES_CACHE) > _PARAM_CANDIDATES_MAX:
+            _PARAM_CANDIDATES_CACHE.pop(min(_PARAM_CANDIDATES_CACHE, key=lambda k: _PARAM_CANDIDATES_CACHE[k][1]))
+    return [dict(a) for a in arts]
 
 
 def _fulltext_passages(conn, ids: list[int], rx: str) -> dict[int, str]:
@@ -1898,7 +1947,7 @@ def get_epidemic_parameter_candidates(scenario_id: str, limit: int = 0) -> dict[
     répondait « 40 » pour n'importe quel corpus au-delà de 40, donc un chiffre différent
     de celui annoncé par l'extraction pour le même scénario. `limit > 0` ne tronque que la
     LISTE renvoyée (`articles`), jamais les compteurs."""
-    arts = _parameter_candidate_articles(scenario_id, None, 0)      # jamais d'échantillon
+    arts = parameter_candidates(scenario_id)        # tout le corpus, jamais d'échantillon ; en cache
     by_param: dict[str, int] = {}
     for a in arts:
         for p in a["params_mentioned"]:
@@ -1972,7 +2021,7 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
 
     # Pool de provenance : les articles du contexte UNION ceux qui ont fourni une mesure.
     thr = _get_scenario_threshold(scenario_id)
-    pool = _get_above_threshold_articles(scenario_id, thr, full_rows=25)[:25]
+    pool = _get_above_threshold_articles(scenario_id, thr, full_rows=25, limit=25)
     seen = {a.get("id") for a in pool}
     for a in (targeted.get("articles") or []):
         if a.get("id") not in seen:
@@ -2142,8 +2191,7 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
 
     # Vérifier qu'il y a des articles avant de déclencher la génération
     threshold = _get_scenario_threshold(scenario_id)
-    articles = _get_above_threshold_articles(scenario_id, threshold, full_rows=0)   # existence seulement
-    if not articles:
+    if not _has_above_threshold_articles(scenario_id, threshold):                   # existence seulement
         return {"status": "empty", "message": _msg(lang,
                 "Aucun article au-dessus du seuil. Ajoutez des articles ou abaissez le seuil de similarité.",
                 "No article above the threshold. Add articles or lower the similarity threshold.")}

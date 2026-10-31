@@ -570,7 +570,8 @@ on restart - which is exactly why startup re-launches orphans.
 **Other cross-cutting facts:** in-memory **rate limiting** (600/min per IP in
 general; 30/min per IP on the expensive paths in `EXPENSIVE_PATHS`: `/ask*`, the two
 `/rag`, `/full-pipeline`, the SEIR projection, the strategy and scoring-question
-translations, the recommended actions and the three article exports; plus one ceiling
+translations, the recommended actions, the three article exports and the epidemiological
+parameter candidates (cached per corpus fingerprint, a cold scan costs seconds); plus one ceiling
 for the whole process on those same paths, `RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN`, 120/min
 by default, which a request carrying the write key is not counted in. `/search` is
 deliberately NOT one of them, since the search page fires several per keystroke);

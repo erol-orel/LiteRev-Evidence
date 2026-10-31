@@ -23,11 +23,14 @@ Everything here is deterministic: the same corpus gives the same digest.
 """
 from __future__ import annotations
 
-from typing import Any
+import copy
+import threading
+import time
+from typing import Any, Callable
 
 from sqlalchemy import text
 
-from .core import engine, logger
+from .core import _env_int, engine, logger
 from .pico_map import FINDING_DIRECTIONS
 from .study_design import design_case, raw_design_sql
 
@@ -91,23 +94,17 @@ def _rows(conn, sql: str, sid: str, thr: float, **extra) -> list[dict]:
 _MATRIX_MAX_LABELS = 10
 
 
-def concept_matrix(scenario_id: str, row_type: str, col_type: str,
-                   threshold: float | None = None,
-                   max_labels: int = _MATRIX_MAX_LABELS) -> dict[str, Any]:
-    """Articles pairing each `row_type` concept with each `col_type` concept.
+def concept_types(scenario_id: str, threshold: float | None = None) -> dict[str, Any]:
+    """What the gap matrix can be drawn from: how many relevant articles carry concepts
+    (`coverage`) and the concept types they carry, most common first (`available_types`).
 
-    Every relevant article is counted. An article is counted once per (row, col) pair it
-    carries, and `DISTINCT` guards the case of an article carrying the same label twice.
-
-    What an empty cell means, exactly, and what it does not: no article in this corpus
-    carries both labels. It is not evidence that the pairing is unstudied in the
-    literature, and it cannot be, because the corpus is one search over a few sources. It
-    also cannot see articles whose concepts were never extracted, which is why
-    `coverage` reports how many relevant articles the matrix could read at all. A gap
-    figure that hides its own denominator is the thing this is meant to replace."""
+    It was computed inside every `concept_matrix` call, and the default view of the gaps
+    and the evidence report each called the matrix twice, once with empty axes only to
+    learn the types: the coverage, the types and a pair query that could match nothing, all
+    run twice (audit A5-22, A7-36). The callers now ask for the types once and hand them to
+    the matrix (`types=`). Never raises: a failure comes back as `complete: False`."""
     thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
-    out: dict[str, Any] = {"scenario_id": scenario_id, "threshold": thr,
-                           "row_type": row_type, "col_type": col_type}
+    out: dict[str, Any] = {"threshold": thr}
     try:
         with engine.connect() as conn:
             cov = _rows(conn, f"""
@@ -135,21 +132,70 @@ def concept_matrix(scenario_id: str, row_type: str, col_type: str,
                   AND c->>'t' IS NOT NULL
                 GROUP BY 1 ORDER BY n DESC
             """, scenario_id, thr)
+        out["complete"] = True
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"concept_types {scenario_id}: {e}")
+        out.update({"complete": False, "error": str(e)[:300]})
+    return out
 
-            pairs = _rows(conn, f"""
-                SELECT r->>'en' AS row_label, c->>'en' AS col_label,
-                       COUNT(DISTINCT d.id) AS n
-                FROM literature_document d
-                JOIN article_scenarios ars ON ars.document_id = d.id
-                CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS r
-                CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS c
-                WHERE ars.scenario_id = :sid
-                  AND {relevant_gate_sql('d', 'ars', ':thr')}
-                  AND jsonb_typeof(d.concepts_json->'concepts') = 'array'
-                  AND r->>'t' = :row_type AND c->>'t' = :col_type
-                  AND r->>'en' IS NOT NULL AND c->>'en' IS NOT NULL
-                GROUP BY 1, 2
-            """, scenario_id, thr, row_type=row_type, col_type=col_type)
+
+def default_axes(types: dict[str, Any], rows: str | None = None, cols: str | None = None) -> tuple[str, str]:
+    """The axes the matrix is drawn on when the caller names none: the two most populated
+    concept types, the second one distinct from the first. Pure."""
+    names = [t["value"] for t in (types.get("available_types") or [])]
+    rows = rows or (names[0] if names else "")
+    cols = cols or next((t for t in names if t != rows), rows)
+    return rows, cols
+
+
+def concept_matrix(scenario_id: str, row_type: str, col_type: str,
+                   threshold: float | None = None,
+                   max_labels: int = _MATRIX_MAX_LABELS,
+                   types: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Articles pairing each `row_type` concept with each `col_type` concept.
+
+    Every relevant article is counted. An article is counted once per (row, col) pair it
+    carries, and `DISTINCT` guards the case of an article carrying the same label twice.
+
+    What an empty cell means, exactly, and what it does not: no article in this corpus
+    carries both labels. It is not evidence that the pairing is unstudied in the
+    literature, and it cannot be, because the corpus is one search over a few sources. It
+    also cannot see articles whose concepts were never extracted, which is why
+    `coverage` reports how many relevant articles the matrix could read at all. A gap
+    figure that hides its own denominator is the thing this is meant to replace.
+
+    `types`: what `concept_types` already returned for this scenario and threshold, so the
+    coverage and the types are not read a second time. Without an axis there is no pair to
+    count, and the pair query is not sent: its answer could only be empty."""
+    thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
+    out: dict[str, Any] = {"scenario_id": scenario_id, "threshold": thr,
+                           "row_type": row_type, "col_type": col_type}
+    if types is None or not types.get("complete") or float(types.get("threshold", thr)) != thr:
+        types = concept_types(scenario_id, thr)
+    if not types.get("complete"):
+        out.update({"complete": False, "error": types.get("error"), "rows": [], "cols": [],
+                    "cells": [], "gaps": []})
+        return out
+    out["coverage"] = types["coverage"]
+    out["available_types"] = types["available_types"]
+    try:
+        pairs: list[dict] = []
+        if row_type and col_type:
+            with engine.connect() as conn:
+                pairs = _rows(conn, f"""
+                    SELECT r->>'en' AS row_label, c->>'en' AS col_label,
+                           COUNT(DISTINCT d.id) AS n
+                    FROM literature_document d
+                    JOIN article_scenarios ars ON ars.document_id = d.id
+                    CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS r
+                    CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS c
+                    WHERE ars.scenario_id = :sid
+                      AND {relevant_gate_sql('d', 'ars', ':thr')}
+                      AND jsonb_typeof(d.concepts_json->'concepts') = 'array'
+                      AND r->>'t' = :row_type AND c->>'t' = :col_type
+                      AND r->>'en' IS NOT NULL AND c->>'en' IS NOT NULL
+                    GROUP BY 1, 2
+                """, scenario_id, thr, row_type=row_type, col_type=col_type)
         out.update(build_matrix(pairs, max_labels=max_labels))
         out["complete"] = True
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant
@@ -405,6 +451,57 @@ def corpus_digest(scenario_id: str, threshold: float | None = None) -> dict[str,
         out["complete"] = False
         out["error"] = str(e)[:300]
     return out
+
+
+# ── The digests the assistant reads, kept per state of the corpus (audit A7-05) ──
+# Every question to the assistant recomputed the corpus digest (nine aggregates over the
+# relevant subset) and the extraction digest (three more) before the first token. They
+# depend on the relevant subset, which moves only when `corpus_moved_at` moves (a threshold,
+# a rescore, a decision, a search: `scenario_store.mark_corpus_moved`), and on the facts the
+# map step caches per article, which the background workers keep adding without moving it.
+# So a digest is kept per (kind, scenario, threshold, corpus_moved_at, cross-encoder switch,
+# extraction run dates) and for at most DIGEST_CACHE_TTL_S seconds: a conversation's
+# questions share one computation, and what a worker has extracted since reaches the next
+# conversation within the TTL. Only a complete digest is kept; a failed one is recomputed.
+DIGEST_CACHE_TTL_S = _env_int("DIGEST_CACHE_TTL_S", 300, 0)
+_DIGEST_CACHE_MAX = 128
+_DIGEST_CACHE: dict[tuple, tuple[float, dict]] = {}
+_digest_cache_lock = threading.Lock()
+
+
+def corpus_state(scenario_id: str) -> tuple:
+    """What dates the relevant subset of a scenario and its extraction: one row of its
+    settings, plus the cross-encoder switch the gate reads. The key of the digest cache."""
+    from .scenario_store import cross_encoder_enabled
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT corpus_moved_at, extraction_started_at, extraction_finished_at "
+                "FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id}).first()
+    except Exception as e:                                   # noqa: BLE001 - never blocks an answer
+        # Unreadable: a key no later call shares, so nothing is served from the cache.
+        logger.warning(f"corpus_state {scenario_id}: {e}")
+        return ("unreadable", time.time())
+    stamps = tuple(t.isoformat() if t else None for t in (row or (None, None, None)))
+    return (*stamps, bool(cross_encoder_enabled()))
+
+
+def memo_digest(kind: str, scenario_id: str, threshold: float, state: tuple,
+                compute: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """`compute()`, or the copy kept for the same scenario, threshold and `corpus_state`."""
+    key = (kind, scenario_id, float(threshold), state)
+    now = time.time()
+    with _digest_cache_lock:
+        hit = _DIGEST_CACHE.get(key)
+    if hit and now - hit[0] < DIGEST_CACHE_TTL_S:
+        return copy.deepcopy(hit[1])
+    value = compute()
+    if value.get("complete"):
+        with _digest_cache_lock:
+            _DIGEST_CACHE[key] = (now, copy.deepcopy(value))
+            while len(_DIGEST_CACHE) > _DIGEST_CACHE_MAX:
+                _DIGEST_CACHE.pop(min(_DIGEST_CACHE, key=lambda k: _DIGEST_CACHE[k][0]))
+    return value
 
 
 def _quality_and_citation_lines(d: dict) -> list[str]:

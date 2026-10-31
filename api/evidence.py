@@ -250,20 +250,24 @@ def get_user_scenario_evidence_gaps(
     against outcome is usually the one worth reading: it answers which intervention
     nobody has measured against which outcome."""
     _get_user_scenario_or_404(scenario_id)
-    from .digest import concept_matrix
+    from .digest import concept_matrix, concept_types, default_axes
 
+    thr = _get_scenario_threshold(scenario_id)
+    types = None
     if not rows or not cols:
-        probe = concept_matrix(scenario_id, rows or "", cols or "", max_labels=max_labels)
-        types = [t["value"] for t in (probe.get("available_types") or [])]
-        rows = rows or (types[0] if types else "")
-        cols = cols or next((t for t in types if t != rows), rows)
+        # Les types disponibles UNE fois, puis la matrice sur eux : la vue par défaut
+        # calculait la matrice deux fois, la première avec des axes vides pour apprendre
+        # les types (audit A5-22).
+        types = concept_types(scenario_id, thr)
+        rows, cols = default_axes(types, rows, cols)
         if not rows:
             # Rien d'extrait : on le dit, au lieu de renvoyer une grille vide qui se lit
             # comme « aucune lacune ».
+            probe = concept_matrix(scenario_id, "", "", thr, max_labels=max_labels, types=types)
             probe["note"] = ("aucun concept extrait sur ce corpus : la matrice ne peut "
                              "rien affirmer, ni présence ni lacune")
             return probe
-    return concept_matrix(scenario_id, rows, cols, max_labels=max_labels)
+    return concept_matrix(scenario_id, rows, cols, thr, max_labels=max_labels, types=types)
 
 
 def evidence_brief_stamp(scenario_id: str) -> str:
@@ -1219,7 +1223,8 @@ def get_brief_generation_status(scenario_id: str) -> dict[str, Any]:
     return _BRIEF_GENERATION_JOBS.get(scenario_id, {"status": "idle"})
 
 
-def with_resolved_references(brief: dict, scenario_id: str) -> dict:
+def with_resolved_references(brief: dict, scenario_id: str,
+                             relevant: list[dict] | None = None) -> dict:
     """The brief with its citations renumbered and a reference list attached.
 
     The model is asked to cite by article id, which is the only handle it has. Left
@@ -1229,14 +1234,18 @@ def with_resolved_references(brief: dict, scenario_id: str) -> dict:
 
     The same three helpers the citable report uses, so the numbering on screen, in the
     PDF and in the document agree. An id the corpus cannot resolve is left visible and
-    counted, never quietly dropped."""
+    counted, never quietly dropped.
+
+    `relevant`: the relevant rows the caller has already loaded (`full_rows=0`, at the
+    scenario's threshold). The brief's GET loaded them for its fingerprint and this
+    function loaded them again, twice per poll (audit A5-18)."""
     from .relevance import _get_above_threshold_articles          # lazy: chargé après
     from .report import cited_ids, renumber                       # lazy: chargé après
 
     ids = cited_ids(brief)
     if not ids:
         return brief
-    rows = _get_above_threshold_articles(scenario_id, full_rows=0) or []
+    rows = relevant if relevant is not None else (_get_above_threshold_articles(scenario_id, full_rows=0) or [])
     by_id = {int(a["id"]): a for a in rows if a.get("id") is not None}
 
     numbers: dict[int, int] = {}
@@ -1324,7 +1333,7 @@ def get_llm_evidence_brief(scenario_id: str, lang: str | None = Query(None)) -> 
         # sans être régénérés.
         if brief.get("evidence_level"):
             brief["evidence_level"] = brief_level(brief["evidence_level"], lang)
-        return with_resolved_references(brief, scenario_id)
+        return with_resolved_references(brief, scenario_id, articles)
 
     # Si un job précédent a ÉCHOUÉ, renvoyer l'erreur au lieu de relancer la
     # génération à chaque appel : sinon un échec persistant (mauvaise sortie LLM,

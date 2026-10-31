@@ -48,7 +48,12 @@ REQUIRED_TABLES = {
     # The ledger of the one-shot data migrations (api/schema_boot.py, run_once): without
     # it, a migration meant to run once per database ran at every boot (audit A4-02).
     "schema_migration",
+    # The per-article "reports a parameter" flag (api/param_terms.py, WP-18): the threshold
+    # curve and the parameter candidate scan join it.
+    "document_param_terms",
 }
+# Its triggers on the documents table, which write the flag at ingest.
+REQUIRED_DOCUMENT_TRIGGERS = {"trg_param_terms_doc_ins", "trg_param_terms_doc_upd", "trg_param_terms_doc_del"}
 
 # The one-shot data migrations a first boot must record as done, so that the next boot
 # skips them. `fulltext_chunk_flag_v1`: the first full agreement of `has_fulltext_chunk` with
@@ -278,6 +283,9 @@ with main.engine.begin() as c:
     out["_chunk_triggers"] = sorted(r[0] for r in c.execute(text(
         "SELECT tgname FROM pg_trigger WHERE tgrelid = to_regclass('document_chunk') "
         "AND NOT tgisinternal")))
+    out["_document_triggers"] = sorted(r[0] for r in c.execute(text(
+        "SELECT tgname FROM pg_trigger WHERE tgrelid = to_regclass('literature_document') "
+        "AND NOT tgisinternal")))
     out["_link_columns"] = sorted(r[0] for r in c.execute(text(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_schema='public' AND table_name='article_scenarios'")))
@@ -319,6 +327,8 @@ print("RESULT " + json.dumps(out))
     assert not lacking, f"a fresh database is missing full-text or claim columns: {sorted(lacking)}"
     lacking = REQUIRED_CHUNK_TRIGGERS - set(got.pop("_chunk_triggers"))
     assert not lacking, f"a fresh database does not keep has_fulltext_chunk, triggers missing: {sorted(lacking)}"
+    lacking = REQUIRED_DOCUMENT_TRIGGERS - set(got.pop("_document_triggers"))
+    assert not lacking, f"a fresh database does not write the parameter flag at ingest: {sorted(lacking)}"
     settings_columns = set(got.pop("_settings_columns"))
     lacking = REQUIRED_SETTINGS_COLUMNS - settings_columns
     assert not lacking, f"a fresh database is missing scenario settings columns: {sorted(lacking)}"

@@ -181,15 +181,49 @@ def agreement(by_obs: dict[Any, list[dict]]) -> list[dict[str, Any]]:
 # ─────────────────────────────────────────────────────────────────────────────
 # Reading and the overlay
 # ─────────────────────────────────────────────────────────────────────────────
-def load_reviews(doc_ids: list[int]) -> dict[tuple[int, str], list[dict]]:
+class Reviews(dict):
+    """{(document_id, obs_key): [decisions]}, as `load_reviews` returns it, with the keys of
+    each document indexed (`keys_of`). The overlay of one document looked for its stale
+    decisions by walking every review of every document (`for (d, k) in reviews if d ==
+    doc_id`): O(documents x reviews) over a corpus (audit A5-20). A plain dict still works,
+    walked as before."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._by_doc: dict[int, list[str]] = {}
+        for d, key in dict.keys(self):
+            self._by_doc.setdefault(d, []).append(key)
+
+    def __setitem__(self, k, v):
+        if k not in self:
+            self._by_doc.setdefault(k[0], []).append(k[1])
+        super().__setitem__(k, v)
+
+    def setdefault(self, k, default=None):
+        if k not in self:
+            self[k] = default
+        return self[k]
+
+    def keys_of(self, doc_id: int) -> list[str]:
+        return list(self._by_doc.get(doc_id, ()))
+
+
+def _keys_of(reviews: dict, doc_id: int) -> list[str]:
+    """The observation keys `reviews` holds decisions for, for one document."""
+    if isinstance(reviews, Reviews):
+        return reviews.keys_of(doc_id)
+    return [k for (d, k) in reviews if d == doc_id]
+
+
+def load_reviews(doc_ids: list[int]) -> Reviews:
     if not doc_ids:
-        return {}
+        return Reviews()
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT document_id, obs_key, reviewer, status, edits, note, updated_at
             FROM extraction_review WHERE document_id = ANY(:ids)
         """), {"ids": list(doc_ids)}).mappings().all()
-    out: dict[tuple[int, str], list[dict]] = {}
+    out = Reviews()
     for r in rows:
         d = dict(r)
         d["updated_at"] = d["updated_at"].isoformat(timespec="seconds") if d["updated_at"] else None
@@ -215,8 +249,10 @@ def overlay(doc_id: int, observations: list[dict], reviews: dict | None = None) 
                                  "note": r.get("note"), "updated_at": r.get("updated_at")} for r in rs],
                     "effective": apply_edits(o, c["edits"])})
     live = set(keys)
+    # The decisions of THIS document only, by its index: the same list, in the same order
+    # (the order the reviews were loaded in), without a walk over every other document's.
     stale = [{"obs_key": k, **{kk: r.get(kk) for kk in ("reviewer", "status", "edits", "note")}}
-             for (d, k), rs in reviews.items() if d == doc_id and k not in live for r in rs]
+             for k in _keys_of(reviews, doc_id) if k not in live for r in reviews.get((doc_id, k), ())]
     return out, stale
 
 

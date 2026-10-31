@@ -7,6 +7,9 @@ MODULES = (
     "core",
     "study_design",
     "pico_map",
+    # The terms of measure of an epidemiological parameter, and the flag kept per article
+    # (WP-18): read by schema_boot (its DDL), relevance (the threshold curve) and variables.
+    "param_terms",
     "documents",
     "scenario_store",
     "schema_boot",

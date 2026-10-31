@@ -253,7 +253,7 @@ def test_a_review_can_pool_its_parameters_without_a_model_being_built(scenario, 
                      {"id": 2, "quality_score": 0.6, "title": "B"}],
         "n_candidates": 7, "n_with_values": 2, "disease": "RSV",
     })
-    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0: [])
+    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0, **k: [])
 
     # The route runs the pass in the background and answers `started`; `wait=True` is the
     # synchronous form kept for scripts and tests, and carries the pass's answer as `result`.
@@ -278,7 +278,8 @@ def test_reading_the_variables_of_a_review_says_not_applicable_not_generating(sc
     """It used to answer "Generating, try again in 30 seconds" for a generation that
     had been refused and would never start."""
     main.patch_user_scenario(SID, main.UserScenarioPatch(kind=KIND_REVIEW))
-    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0: [{"id": 1}])
+    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, thr, full_rows=0, **k: [{"id": 1}])
+    patch_app(monkeypatch, "_has_above_threshold_articles", lambda sid, thr=None: True)
     out = main.get_scenario_variables(SID, lang="en")
     assert out["status"] == "not_applicable"
     assert out["reason_code"] == "review_scenario"

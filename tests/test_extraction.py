@@ -591,7 +591,9 @@ def test_both_assistant_paths_put_the_extraction_digest_in_their_prompt():
     from api import assistant
     for fn in (assistant.ask_stream_filtered, assistant.user_scenario_rag_assistant):
         src = inspect.getsource(fn)
-        assert "extraction_digest" in src and "extraction_to_prompt" in src, fn.__name__
+        assert "_scenario_digest_blocks" in src, fn.__name__       # the blocks both paths share
+        shared = inspect.getsource(assistant._scenario_digest_blocks)
+        assert "extraction_digest" in shared and "extraction_to_prompt" in shared, fn.__name__
         assert "EXTRACTION STRUCTUREE" in src, f"{fn.__name__} does not tell the model to quote the denominator"
 
 

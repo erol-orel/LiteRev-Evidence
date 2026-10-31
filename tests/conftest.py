@@ -89,7 +89,10 @@ def _no_openai_pause_carried_over():
 #: older transaction) and returns nothing; the others write no DDL: `document-search` and
 #: `bg-enrichment` loop for the life of the process on DML (the latter does nothing without
 #: an OpenAI key), `seed-demo` inserts rows once, and `warm-umap` is off (WARM_ON_STARTUP=0).
-_STARTUP_DDL_THREADS = ("ensure-perf-indexes",)
+_STARTUP_DDL_THREADS = ("ensure-perf-indexes",
+                        # The parameter flag's backfill (api/param_terms.py, WP-18): DML only,
+                        # but its batches read the documents table a fixture may be dropping.
+                        "param-terms-backfill")
 #: Seconds to wait for them, all together, before warning and moving on. Generous: the test
 #: database's tables are small, and the threads end in a second or two.
 _STARTUP_DDL_JOIN_SECONDS = 120.0
@@ -209,3 +212,21 @@ def patch_app(monkeypatch, name: str, value) -> None:
             found = True
     if not found:
         raise AttributeError(f"{name} is not defined in the API")
+
+
+@pytest.fixture(autouse=True)
+def _no_read_cache_carried_over():
+    """Each test starts with the per-scenario read caches of WP-18 empty: the assistant's
+    digests (`api.digest`) and the parameter candidates (`api.variables`). Keyed on the state
+    of a corpus, they are right in production, where a scenario's rows do not vanish and come
+    back with other contents under the same dates, as they do between two tests."""
+    def _clear():
+        try:
+            from api import digest, variables
+        except Exception:                                     # pragma: no cover - no fastapi
+            return
+        digest._DIGEST_CACHE.clear()
+        variables._PARAM_CANDIDATES_CACHE.clear()
+    _clear()
+    yield
+    _clear()

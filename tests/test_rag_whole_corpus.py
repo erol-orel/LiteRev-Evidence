@@ -59,10 +59,14 @@ def _rag_sources():
 
     from api import assistant
 
+    # The two scenario paths share their retrieval and their prompt blocks (WP-18): what
+    # they call is read with them.
+    shared = inspect.getsource(assistant._nearest_per_paper_sql) + inspect.getsource(
+        assistant._scenario_digest_blocks)
     return {
         "/ask/stream": inspect.getsource(assistant.ask_stream),
-        "/ask/stream/filtered": inspect.getsource(assistant.ask_stream_filtered),
-        "/user-scenarios/{id}/rag": inspect.getsource(assistant.user_scenario_rag_assistant),
+        "/ask/stream/filtered": inspect.getsource(assistant.ask_stream_filtered) + shared,
+        "/user-scenarios/{id}/rag": inspect.getsource(assistant.user_scenario_rag_assistant) + shared,
     }
 
 

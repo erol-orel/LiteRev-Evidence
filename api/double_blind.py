@@ -674,23 +674,34 @@ def get_user_scenario_double_blind_queue(
         """
         params = {"sid": scenario_id, "thr": thr, "n_audit": n_audit,
                   "smin": _learning().SUGGEST_MIN_SCORE, "n_suggest": _learning().SUGGESTED_IN_QUEUE}
-        rows = conn.execute(text(f"""
+        # The counts of what is left come with the rows, as window counts over the same
+        # `q`: they were a second statement recomputing the audit pool, the suggestions and
+        # `q` from scratch (audit A3-23). On every row of the page, and none when nothing is
+        # left, which is what they are then.
+        page = conn.execute(text(f"""
             {pending}
             SELECT id, title, abstract, year, journal, doi, similarity_score, rerank_score,
                    learned_score, reviewer_1_status, reviewer_2_status, audit_sample,
-                   below_threshold
+                   below_threshold, n_relevant_left, n_audit_left, n_suggested_left
             FROM (
                 SELECT q.*,
                        ROW_NUMBER() OVER (PARTITION BY audit_sample
                            ORDER BY audit_key,
                                     learned_score DESC NULLS LAST,
                                     relevance_rank) AS rn,
-                       COUNT(*) OVER (PARTITION BY audit_sample) AS n_part
+                       COUNT(*) OVER (PARTITION BY audit_sample) AS n_part,
+                       COUNT(*) FILTER (WHERE NOT audit_sample AND NOT below_threshold) OVER () AS n_relevant_left,
+                       COUNT(*) FILTER (WHERE audit_sample) OVER () AS n_audit_left,
+                       COUNT(*) FILTER (WHERE below_threshold) OVER () AS n_suggested_left
                 FROM q
             ) ranked
             ORDER BY (rn - 0.5) / n_part, audit_sample, id
             LIMIT :lim
         """), {**params, "lim": max(1, min(int(limit), 200))}).mappings().all()
+        _counts = ("n_relevant_left", "n_audit_left", "n_suggested_left")
+        counts = ({"relevant": page[0]["n_relevant_left"], "audit": page[0]["n_audit_left"],
+                   "suggested": page[0]["n_suggested_left"]} if page else {})
+        rows = [{k: v for k, v in r.items() if k not in _counts} for r in page]
         # L'échantillon d'audit est ce que la file SERT comme tel : les articles d'audit de
         # cette page y sont notés, une fois (idempotent), et les suggestions du modèle de
         # cette page dans leur propre table, pour que le kappa range chaque paire sous la
@@ -708,13 +719,6 @@ def get_user_scenario_double_blind_queue(
                     SELECT :sid, unnest(CAST(:ids AS bigint[]))
                     ON CONFLICT DO NOTHING
                 """), {"sid": scenario_id, "ids": _served})
-        counts = conn.execute(text(f"""
-            {pending}
-            SELECT COUNT(*) FILTER (WHERE NOT audit_sample AND NOT below_threshold) AS relevant,
-                   COUNT(*) FILTER (WHERE audit_sample) AS audit,
-                   COUNT(*) FILTER (WHERE below_threshold) AS suggested
-            FROM q
-        """), params).mappings().first() or {}
     n_rel, n_aud = int(counts.get("relevant") or 0), int(counts.get("audit") or 0)
     n_sug = int(counts.get("suggested") or 0)
     learning = _learning().learning_summary(scenario_id)

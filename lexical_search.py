@@ -496,6 +496,11 @@ _STATE: dict[str, Any] = {
 #: Seconds a readiness check stays valid for callers that arrive before the worker's
 #: first pass (or in processes that never start it, such as tests).
 _READY_TTL = 60.0
+#: Seconds the worker's own measure is trusted by a search. The worker glances every 30 s and
+#: re-counts the missing rows every 5 minutes; a request that re-measured after `_READY_TTL`
+#: ran the anti-join over every document on the request path four minutes out of five
+#: (audit A2-14). Past this silence the worker is presumed stuck and the request measures.
+_WORKER_TRUST_S = 900.0
 
 
 def configure(engine) -> None:
@@ -547,13 +552,17 @@ def _check_state(conn, count_missing: bool = True) -> None:
 def is_ready(refresh: bool = True) -> bool:
     """True when every document has a row, i.e. the FTS path answers the whole corpus.
 
-    Cheap after the worker's first pass (a cached flag). Before it - a search in the
-    first seconds after boot, or a process without the worker - runs the check itself,
-    once per `_READY_TTL`. Any failure means "not ready": the LIKE path is the safe side.
+    Cheap after the worker's first pass: its flag, trusted while the worker keeps
+    measuring (`_WORKER_TRUST_S`). Before it - a search in the first seconds after boot, or
+    a process without the worker - runs the check itself, once per `_READY_TTL`. Any
+    failure means "not ready": the LIKE path is the safe side.
     """
     if _engine is None:
         return False
     checked = _STATE["missing_checked_at"]
+    if (_worker_started and checked is not None
+            and time.time() - (_STATE["checked_at"] or 0) < _WORKER_TRUST_S):
+        return bool(_STATE["ready"])                     # the worker keeps it measured
     if refresh and (checked is None or time.time() - checked > _READY_TTL):
         with _lock:
             checked = _STATE["missing_checked_at"]
@@ -576,6 +585,11 @@ def use_fts(refresh: bool = True) -> bool:
     return is_ready(refresh=refresh)
 
 
+#: {term: whether PostgreSQL drops it}, filled by `stopword_terms`, emptied when full.
+_STOPWORD_MEMO: dict[str, bool] = {}
+_STOPWORD_MEMO_MAX = 4096
+
+
 def stopword_terms(terms: list[str]) -> list[str]:
     """The terms PostgreSQL would silently ignore: only stop words ("the", "it", "of"),
     and the truncation of a stop word shorter than STOPWORD_PREFIX_MIN (`out*`, `off*`,
@@ -592,17 +606,31 @@ def stopword_terms(terms: list[str]) -> list[str]:
         return []
     from sqlalchemy import text
     try:
-        params: dict = {}
-        idx = [0]
-        leaves = [(i, ast_to_tsquery_sql(("term", t), params, idx)) for i, t in enumerate(terms)]
-        values = ", ".join(f"({i}, {q})" for i, q in leaves if q)
-        if not values:
-            return []
-        with _engine.connect() as c:
-            empty = c.execute(text(
-                f"SELECT i FROM (VALUES {values}) AS v(i, q) WHERE numnode(q) = 0 ORDER BY i"),
-                params).scalars().all()
-        return [terms[i] for i in empty]
+        # Memoised per term: the answer depends on the term and on the text search
+        # configuration only, and the query was one more round trip per search, for a log
+        # line (audit A2-15). Only the terms never asked go to the database.
+        with _lock:
+            unknown = list(dict.fromkeys(t for t in terms if t not in _STOPWORD_MEMO))
+        if unknown:
+            params: dict = {}
+            idx = [0]
+            leaves = [(i, ast_to_tsquery_sql(("term", t), params, idx)) for i, t in enumerate(unknown)]
+            values = ", ".join(f"({i}, {q})" for i, q in leaves if q)
+            empty: set[int] = set()
+            if values:
+                with _engine.connect() as c:
+                    empty = set(c.execute(text(
+                        f"SELECT i FROM (VALUES {values}) AS v(i, q) WHERE numnode(q) = 0 ORDER BY i"),
+                        params).scalars().all())
+            with _lock:
+                if len(_STOPWORD_MEMO) + len(unknown) > _STOPWORD_MEMO_MAX:
+                    _STOPWORD_MEMO.clear()
+                for i, t in enumerate(unknown):
+                    # A term that compiles to no leaf is not a stop word the database drops:
+                    # it was never sent, as before.
+                    _STOPWORD_MEMO[t] = i in empty
+        with _lock:
+            return [t for t in terms if _STOPWORD_MEMO.get(t)]
     except Exception:                                      # noqa: BLE001
         return []
 

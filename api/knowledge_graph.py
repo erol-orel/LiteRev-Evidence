@@ -86,8 +86,10 @@ def _build_knowledge_graph(
     nodes_data = []
     for r in rows:
         try:
-            nums = re.findall(r"[-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?", r["emb_str"])
-            emb = np.array([float(x) for x in nums], dtype=np.float32)
+            # Le littéral pgvector, « [0.1,0.2,...] », lu par numpy en float32 (comme le
+            # clustering) : la liste de flottants Python construite par expression régulière
+            # coûtait le tiers du calcul. Les mêmes float32 (tests/test_the_heavy_reads_read_once.py).
+            emb = np.fromstring(str(r["emb_str"]).strip().strip("[]"), sep=",", dtype=np.float32)
             if len(emb) > 0:
                 nodes_data.append({
                     "id": r["id"],
@@ -228,25 +230,38 @@ def _build_knowledge_graph(
 # états. Le coût est une mise en forme de chaîne par appel, sur une requête qui lit
 # ensuite des milliers d'embeddings.
 def _kg_node_sql() -> str:
+    # UN passage par article, choisi sur son id : le résumé (`title_abstract`) d'abord, le
+    # premier autre passage porteur d'un vecteur à défaut, comme avant. Le vecteur n'est lu,
+    # et converti en texte, que pour les `max_nodes` articles retenus : la requête joignait
+    # CHAQUE passage de chaque article pertinent et convertissait chacun de leurs vecteurs
+    # en texte avant le DISTINCT ON (audit A5-19), 0,62 s sur 12 000 passages en local.
     return f"""
-    SELECT * FROM (
-        SELECT DISTINCT ON (d.id)
-            d.id, d.title, d.year, d.journal, d.study_design, d.quality_score,
-            d.citation_count,
-            c.embedding::text AS emb_str,
-            {screening_status_sql('d', 'ars')} AS screening_status,
-            ars.rerank_score, ars.similarity_score,
-            COALESCE((d.pico_json->>'study_design'), d.study_design, 'unknown') AS design
-        FROM literature_document d
-        {{join}}
-        WHERE {{where}}
-          AND d.is_duplicate IS NOT TRUE
-          AND c.embedding IS NOT NULL
-          AND d.abstract IS NOT NULL
-        ORDER BY d.id, (c.chunk_type = 'title_abstract') DESC, c.id
-    ) sub
-    ORDER BY {relevance_order_sql('sub', 'sub')}
-    LIMIT :max_nodes
+    SELECT top.*, ch.embedding::text AS emb_str
+    FROM (
+        SELECT * FROM (
+            SELECT d.id, d.title, d.year, d.journal, d.study_design, d.quality_score,
+                   d.citation_count, pick.chunk_id,
+                   {screening_status_sql('d', 'ars')} AS screening_status,
+                   ars.rerank_score, ars.similarity_score,
+                   COALESCE((d.pico_json->>'study_design'), d.study_design, 'unknown') AS design
+            FROM literature_document d
+            {{join}}
+            CROSS JOIN LATERAL (
+                SELECT c.id AS chunk_id
+                FROM document_chunk c
+                WHERE c.document_id = d.id AND c.embedding IS NOT NULL
+                ORDER BY (c.chunk_type = 'title_abstract') DESC, c.id
+                LIMIT 1
+            ) pick
+            WHERE {{where}}
+              AND d.is_duplicate IS NOT TRUE
+              AND d.abstract IS NOT NULL
+        ) sub
+        ORDER BY {relevance_order_sql('sub', 'sub')}
+        LIMIT :max_nodes
+    ) top
+    JOIN document_chunk ch ON ch.id = top.chunk_id
+    ORDER BY {relevance_order_sql('top', 'top')}
 """
 
 
@@ -272,8 +287,7 @@ def _compute_user_kg(scenario_id: str, max_nodes: int = 400, min_similarity: flo
     _thr = _get_scenario_threshold(scenario_id)
     _relevant = " AND " + f"{relevant_gate_tail_sql('d', 'ars', ':thr')}"
     sql = _kg_node_sql().format(
-        join=("JOIN article_scenarios ars ON ars.document_id = d.id"
-              " JOIN document_chunk c ON c.document_id = d.id"),
+        join="JOIN article_scenarios ars ON ars.document_id = d.id",
         where="ars.scenario_id = :sid" + _relevant,
     )
     with engine.connect() as conn:
@@ -926,21 +940,46 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
 
 # Construit à l'appel : la porte lit l'interrupteur du cross-encoder, et une constante
 # de module l'aurait figée à l'import.
-def _concept_rows_sql() -> str:
+def _concept_scope_sql() -> str:
+    """The articles the concept map reads: the relevant ones with an abstract. The FROM and
+    WHERE of `_concept_rows_sql`, written once for it, the to-do and the reset."""
     return f"""
-    SELECT d.id, d.title, d.year, d.quality_score AS quality, d.doi, d.pmid, d.country,
-           d.study_design, d.pico_json, d.metadata_json, d.keywords, d.concepts_json, d.abstract,
-           COALESCE(d.concepts_attempts, 0) AS concepts_attempts,
-           COALESCE(ars.similarity_score, 0) AS similarity
     FROM literature_document d
     JOIN article_scenarios ars ON ars.document_id = d.id
     WHERE ars.scenario_id = :sid
       AND d.is_duplicate IS NOT TRUE
       AND d.abstract IS NOT NULL
       AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+"""
+
+
+def _concept_rows_sql(extra_where: str = "") -> str:
+    return f"""
+    SELECT d.id, d.title, d.year, d.quality_score AS quality, d.doi, d.pmid, d.country,
+           d.study_design, d.pico_json, d.metadata_json, d.keywords, d.concepts_json, d.abstract,
+           COALESCE(d.concepts_attempts, 0) AS concepts_attempts,
+           COALESCE(ars.similarity_score, 0) AS similarity
+    {_concept_scope_sql()}
+      {extra_where}
     ORDER BY {relevance_order_sql('d', 'ars', ':thr')}
     LIMIT :cap
 """
+
+
+def _concepts_missing_sql(doc: str = "d") -> str:
+    """TRUE when this article has no concepts, as `_concepts_annotatable` reads it in Python
+    (`not row.get("concepts_json")`): no value, or an empty or false JSON value. Pure."""
+    return (f"({doc}.concepts_json IS NULL OR {doc}.concepts_json IN "
+            "('null'::jsonb, '{}'::jsonb, '[]'::jsonb, '\"\"'::jsonb, 'false'::jsonb, '0'::jsonb))")
+
+
+def _within_graph_cap_sql() -> str:
+    """With an operational cap on the map (`CONCEPT_GRAPH_MAX_ARTICLES` > 0), the articles
+    the map reads are its first `:graph_cap` in relevance order; without one, all. Pure."""
+    if CONCEPT_GRAPH_MAX_ARTICLES <= 0:
+        return ""
+    return (f"AND d.id IN (SELECT d.id {_concept_scope_sql()}"
+            f" ORDER BY {relevance_order_sql('d', 'ars', ':thr')} LIMIT :graph_cap)")
 
 
 # Aucun plafond par défaut : la carte compte les concepts de TOUS les articles pertinents
@@ -1163,11 +1202,8 @@ def _extract_concepts_for_scenario(scenario_id: str, max_articles: int | None = 
         return 0
     from concurrent.futures import ThreadPoolExecutor
     from llm_usage import MeteredOpenAI as _OAI
-    rows, _ = _concept_rows(scenario_id)
-    todo = [r for r in rows if _concepts_annotatable(r)]
     _cap = int(max_articles or CONCEPT_MAX_ARTICLES or 0)
-    if _cap > 0:
-        todo = todo[:_cap]
+    todo = _concepts_todo(scenario_id, _cap if _cap > 0 else None)
     if not todo:
         return 0
     watch = ProviderWatch(cooldown=_openai_pause_reason)
@@ -1213,17 +1249,40 @@ def _extract_concepts_for_scenario(scenario_id: str, max_articles: int | None = 
     return done
 
 
+def _concepts_todo(scenario_id: str, cap: int | None = None) -> list[dict]:
+    """The articles a concept pass would annotate, in relevance order, at most `cap`: those of
+    the map's scope (`_concept_rows`) without concepts that can still be annotated
+    (`concepts_annotatable_sql`, the SQL half of `_concepts_annotatable`).
+
+    The pass loaded every relevant row, abstract, PICO and metadata included, to keep the
+    few it would annotate (audit A5-17); the predicate now runs in the database."""
+    thr = _get_scenario_threshold(scenario_id)
+    with engine.connect() as conn:
+        return [dict(r) for r in conn.execute(text(_concept_rows_sql(
+            f"AND {_concepts_missing_sql('d')} AND {concepts_annotatable_sql('d')} {_within_graph_cap_sql()}")),
+            {"sid": scenario_id, "thr": thr, "cap": cap,
+             "graph_cap": CONCEPT_GRAPH_MAX_ARTICLES}).mappings().all()]
+
+
 def reset_concepts_given_up(scenario_id: str) -> int:
     """Rend leurs tentatives aux articles pertinents du scénario laissés de côté après
-    CONCEPTS_MAX_ATTEMPTS échecs, sans concepts. Renvoie combien."""
-    rows, _ = _concept_rows(scenario_id)
-    ids = [int(r["id"]) for r in rows
-           if not r.get("concepts_json") and int(r.get("concepts_attempts") or 0) >= CONCEPTS_MAX_ATTEMPTS]
-    if ids:
-        with engine.begin() as conn:
-            conn.execute(text("UPDATE literature_document SET concepts_attempts = 0 "
-                              "WHERE id = ANY(CAST(:ids AS bigint[]))"), {"ids": ids})
-    return len(ids)
+    CONCEPTS_MAX_ATTEMPTS échecs, sans concepts. Renvoie combien.
+
+    UN UPDATE sur la portée de la carte : il chargeait toutes les lignes pertinentes pour
+    en garder les ids (audit A5-17)."""
+    thr = _get_scenario_threshold(scenario_id)
+    with engine.begin() as conn:
+        return int(conn.execute(text(f"""
+            UPDATE literature_document d SET concepts_attempts = 0
+            FROM article_scenarios ars
+            WHERE ars.document_id = d.id AND ars.scenario_id = :sid
+              AND d.is_duplicate IS NOT TRUE
+              AND d.abstract IS NOT NULL
+              AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+              AND {_concepts_missing_sql('d')}
+              AND COALESCE(d.concepts_attempts, 0) >= {int(CONCEPTS_MAX_ATTEMPTS)}
+              {_within_graph_cap_sql()}
+        """), {"sid": scenario_id, "thr": thr, "graph_cap": CONCEPT_GRAPH_MAX_ARTICLES}).rowcount or 0)
 
 
 _concept_jobs_lock = threading.Lock()

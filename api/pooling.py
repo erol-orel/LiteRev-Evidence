@@ -397,8 +397,12 @@ def _study(r: dict[str, Any]) -> dict[str, Any]:
             "x": r["x"], "n": r["n"], "review_status": r["review_status"]}
 
 
-def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, split_disease: bool = True) -> list[dict[str, Any]]:
-    groups, _ = build_groups(rows, split_disease)
+def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, split_disease: bool = True,
+                  groups: dict[tuple, list[dict]] | None = None) -> list[dict[str, Any]]:
+    """`groups`: what `build_groups(rows, split_disease)` already returned, so the rows are
+    not grouped again (audit A7-35)."""
+    if groups is None:
+        groups, _ = build_groups(rows, split_disease)
     out = []
     for (sheet, g, label, disease), items in groups.items():
         studies = [{**_study(r), "composition": r["composition"]} for r in items]
@@ -429,12 +433,14 @@ def pooled_groups(rows: list[dict[str, Any]], min_studies: int = MIN_STUDIES, sp
 
 
 def pooled_comparisons(rows: list[dict[str, Any]], order: dict[tuple, int], min_studies: int = MIN_STUDIES,
-                       split_disease: bool = True) -> list[dict[str, Any]]:
+                       split_disease: bool = True, groups: dict[tuple, list[dict]] | None = None) -> list[dict[str, Any]]:
     """Odds ratios between two labels of one group, over the papers that report both. The pair is
     ordered as the codebook orders its labels (male before female). A paper whose row for either
     label gives the composition of its sample is left out of the pair, and counted in
-    `excluded_composition`: 142 men and 81 women among 225 people are not two groups with cases."""
-    groups, _ = build_groups(rows, split_disease)
+    `excluded_composition`: 142 men and 81 women among 225 people are not two groups with cases.
+    `groups`: what `build_groups(rows, split_disease)` already returned (audit A7-35)."""
+    if groups is None:
+        groups, _ = build_groups(rows, split_disease)
     out = []
     for (sheet, g, disease), labels in _by_category(groups).items():
         pairs = []
@@ -540,12 +546,14 @@ def pooled_estimates(scenario_id: str, reviewed_only: bool = False, verified_onl
     rows, excl, index = collect_rows(scenario_id, reviewed_only, verified_only)
     order = {(n["sheet"], n["l1"], n["l2"]): i for i, n in enumerate(index.nodes) if n.get("l2")}
     names = display_names(index, lang)
+    # The rows grouped ONCE: the proportions, the odds ratios and the count of composition
+    # pairs each grouped them again (audit A7-35). Read-only from here on.
     _groups, dropped = build_groups(rows, split_disease)
     # Pairs, where the other reasons count rows: a row that gives the composition of a sample
     # still counts in the proportions, marked, and only the odds ratios leave it out.
     excl = {**excl, "composition": composition_pairs(_groups)}
-    _all_pooled = pooled_groups(rows, min_studies, split_disease)
-    _all_comps = pooled_comparisons(rows, order, min_studies, split_disease)
+    _all_pooled = pooled_groups(rows, min_studies, split_disease, groups=_groups)
+    _all_comps = pooled_comparisons(rows, order, min_studies, split_disease, groups=_groups)
     # Le nom lisible, à côté de la clé qui reste la clé : rien en aval ne change de
     # regroupement, seul l'affichage cesse de montrer l'identifiant interne.
     for g in _all_pooled:

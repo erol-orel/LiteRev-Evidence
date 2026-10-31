@@ -723,6 +723,15 @@ def export_scenario_cluster(
         + (f", et {_no_abs} article(s) sans résumé n'y figurent pas" if _no_abs else "")
         + ". Pour la liste complète des articles pertinents, utilisez l'export du corpus."
     )
+    # Un clustering calculé AVANT le dernier mouvement du corpus décrit le corpus d'avant :
+    # il est refusé pour un découpage (`subsets._cluster_membership`), et il était exporté
+    # sans un mot (audit A7-17). Le fichier le dit, avec les deux dates.
+    _stale = bool(cache.get("stale"))
+    if _stale:
+        coverage += (f" ATTENTION : ce clustering a été calculé le {str(cache.get('built_at'))[:10]}, "
+                     f"avant le dernier mouvement du corpus ({str(cache.get('corpus_moved_at'))[:10]}) : "
+                     "ce groupe décrit le corpus d'avant, pas le sous-ensemble pertinent actuel. "
+                     "Recalculez le clustering pour un groupe à jour.")
     return articles_export_response(
         scenario_id, format, articles, include_abstract,
         subset="cluster", subset_label=_slug(_name) or f"cluster-{cluster_id}",
@@ -731,7 +740,10 @@ def export_scenario_cluster(
                     "clustering_lang": cache.get("lang") or lang,
                     "n_docs_clustered": _n_clustered, "n_docs_eligible": _n_eligible,
                     "top_words": match.get("top_words") or [],
-                    "cluster_summary": match.get("summary") or ""})
+                    "cluster_summary": match.get("summary") or "",
+                    "clustering_stale": _stale,
+                    "clustering_built_at": cache.get("built_at"),
+                    "corpus_moved_at": cache.get("corpus_moved_at")})
 
 
 def _csv_set(value: str | None) -> set[str]:

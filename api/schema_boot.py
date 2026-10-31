@@ -31,6 +31,7 @@ from .core import (
 #: record names the pause of either (`openai_pause_summary`), not the "bulk" role's alone.
 _WORKER_ROLES = ("embedding", "bulk")
 from .documents import EmbeddingStopped, _embed_chunks_resilient
+from .param_terms import param_terms_ddl, start_param_terms_backfill
 from llm_usage import model_for as _model
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -127,6 +128,19 @@ try:
     _ensure_document_search()
 except Exception as _e:
     logger.warning(f"_ensure_document_search: {_e}")
+
+
+def _ensure_param_terms() -> None:
+    """The side table of the per-article "reports a parameter" flag, its function and its
+    two triggers on `literature_document` (api/param_terms.py). Recorded in `schema.ok`: the
+    threshold curve and the parameter candidate scan join the table."""
+    _exec_ddl_isolated(param_terms_ddl(), "_ensure_param_terms")
+
+
+try:
+    _ensure_param_terms()
+except Exception as _e:
+    logger.warning(f"_ensure_param_terms: {_e}")
 
 
 #: L'index unique qui ferme la course entre fetchers parallèles sur le titre normalisé,
@@ -1531,6 +1545,14 @@ def startup_event() -> None:
         _lex.start_worker()
     except Exception as _e:
         logger.warning(f"spawn document_search worker: {_e}")
+
+    # The "reports a parameter" flag of the documents that have none yet, or one of an
+    # older regex (api/param_terms.py): in the background, by batches. Until a document
+    # has its flag, the threshold curve and the candidate scan read its text instead.
+    try:
+        start_param_terms_backfill()
+    except Exception as _e:
+        logger.warning(f"spawn document_param_terms backfill: {_e}")
 
     # Scénario de démonstration intégré (dataset RÉEL grippe + modèle entraîné) : rend
     # l'essai « données réelles » visible dans la liste. Idempotent (id stable) et
