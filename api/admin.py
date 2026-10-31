@@ -887,7 +887,17 @@ def _after(changes: list[dict[str, Any]]) -> dict[str, Any]:
         # refusal of the other provider set (a credit spent, a key refused) no longer holds it;
         # the ceiling's and the brake's still do.
         now_in_force = _provider_in_force()
-        effects["provider"] = {"provider": now_in_force, "pause_lifted": lift_provider_pauses(now_in_force)}
+        effects["provider"] = {"provider": now_in_force, "pause_lifted": lift_provider_pauses(now_in_force),
+                               "relaunched": []}
+        # The owner's wish of 30 October 2026: the work that waits starts again once the chat
+        # calls are switched, by the rule of a ceiling raise (`_relaunch_today`: a scenario new
+        # at its refusal, once, its paid steps on the provider now in force). Only when calls
+        # are allowed now: under a ceiling still reached, or the brake, a relaunch would be
+        # refused at its first paid step, and they go on as they would have (midnight, or the
+        # brake's release). A change that leaves the provider as it was relaunches nothing.
+        if any(ch["name"] == "LLM_PROVIDER" and ch["old"] != ch["new"] for ch in changes) \
+                and _calls_allowed_now():
+            effects["provider"]["relaunched"] = _relaunch_today("provider switched")
     bust_monitor_cache()
     return effects
 

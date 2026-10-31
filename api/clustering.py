@@ -424,7 +424,9 @@ def _cluster_summary_llm(client, title: str | None, docs: list, lang: str | None
             f"Rédigez un résumé concis (3-4 phrases, max 120 mots) {lang_word} : "
             f"thématique commune, évidences clés, valeur opérationnelle pour la pratique clinique et la santé publique."
         ) + _llm_lang_directive(lang)}],
-        max_tokens=200, temperature=0.3,
+        # 120 mots en français dépassent 200 jetons au compteur de Claude : le 30 octobre
+        # 2026 un résumé de Haiku s'arrêtait au milieu d'une phrase. Un plafond ne se paie pas.
+        max_tokens=400, temperature=0.3,
     )
     return (completion.choices[0].message.content or "").strip()
 

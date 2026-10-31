@@ -70,6 +70,10 @@ and the interface says how many articles they draw.
   names the one that held each key, or says none did, never a value: read it there when a
   key seems missing. The manual server command runs in "production-admin" and sees them
   empty.
+- `OPENAI_API_KEY` (the embeddings, whatever answers the chat roles) is a line of the
+  canonical file written by hand. A key set in the environment "production" as the secret
+  `LITEREV_OPENAI_API_KEY` replaces it at the next deploy; a name of its own, so a forgotten
+  repository secret `OPENAI_API_KEY` can never replace the key in service.
 - OpenAlex takes its key in the URL (`api_key=`): every OpenAlex call goes through
   `openalex_params` (`api/sources.py`), and any error text that can carry a URL goes through
   `redact_keys` (`api/core.py`) before it is logged or stored. Without the key, OpenAlex

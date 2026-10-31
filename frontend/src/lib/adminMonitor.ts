@@ -628,18 +628,24 @@ export function confirmationText(s: LimitSetting, next: SettingValue, ctx: Limit
     return withSentence(t("admin.limits.confirmBrakeOff"), relaunchSentence(ctx, t));
   }
   if (s.name === "LLM_PROVIDER") {
-    // Who answers the chat roles from the next call; the ceiling and the brake hold both. Then
-    // what it costs, role by role: the two providers' prices differ several times over, both ways.
+    // Who answers the chat roles from the next call; the ceiling counts the chat calls of both,
+    // the brake holds every call. Then what it costs, role by role: the two providers' prices
+    // differ several times over, both ways. Then the waiting pipelines the switch relaunches,
+    // when calls are allowed (neither the ceiling nor the brake holds them): said, with how many.
     const said = t("admin.limits.confirmProvider").replace("{provider}", choiceLabel(s.name, next, t));
     const prices = providerPriceChanges(ctx?.provider, String(s.value), String(next), t);
-    return prices ? `${said} ${prices}` : said;
+    const withPrices = prices ? `${said} ${prices}` : said;
+    const relaunches = ctx && !ctx.ceiling_refusing && !ctx.brake_on && String(next) !== String(s.value)
+      ? relaunchSentence(ctx, t, true) : "";
+    return withSentence(withPrices, relaunches);
   }
   if (s.name === "LLM_REASONING_EFFORT" && ctx?.provider?.current === "anthropic") {
-    // Claude answers the chat roles at each role's own effort: the change waits for OpenAI.
+    // Claude answers the chat roles, and since 30 October 2026 the panel's effort is theirs too
+    // (claude_provider._effort): say what it does to them, and that their thinking is billed.
     const generic = t("admin.limits.confirmGeneric")
       .replace("{name}", label).replace("{old}", oldText).replace("{new}", newText)
       .replace("{applies}", t(`admin.limits.applies.${s.applies}`));
-    return `${generic} ${t("admin.limits.confirmEffortOpenAiOnly")}`;
+    return `${generic} ${t("admin.limits.confirmEffortClaude")}`;
   }
   if (s.name === "EXTRACTION_MAX_CHARS" && Number(next) > Number(s.value)) {
     // Raised: every paper cut at a smaller limit is due again, and paid for, at the next
