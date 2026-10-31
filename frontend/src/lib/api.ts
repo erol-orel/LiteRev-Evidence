@@ -139,9 +139,17 @@ function _isOwnApi(input: RequestInfo | URL): boolean {
 function _withAccessKey(input: RequestInfo | URL, init?: RequestInit): RequestInit | undefined {
   const key = getApiKey();
   if (!key || !_isOwnApi(input)) return init;
-  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-  if (!headers.has("X-API-Key")) headers.set("X-API-Key", key);
-  return { ...(init ?? {}), headers };
+  const given = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+  // The headers keep the shape the caller gave them (a plain object stays one).
+  if (given instanceof Headers) {
+    if (given.has("X-API-Key")) return init;
+    const headers = new Headers(given);
+    headers.set("X-API-Key", key);
+    return { ...(init ?? {}), headers };
+  }
+  const entries = Array.isArray(given) ? Object.fromEntries(given) : { ...(given ?? {}) };
+  if (Object.keys(entries).some((k) => k.toLowerCase() === "x-api-key")) return init;
+  return { ...(init ?? {}), headers: { ...entries, "X-API-Key": key } };
 }
 
 /** A GET export, downloaded with the key: a plain link cannot send it, and the export routes

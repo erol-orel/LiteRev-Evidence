@@ -2,7 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { Copy, KeyRound } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
+  AdminKeyRefused,
+  AdminNotConfigured,
   createApiUser,
+  isRateLimited,
   fetchApiUsers,
   fetchScenarioOwners,
   revokeApiUser,
@@ -31,6 +34,13 @@ export function AdminUsers() {
   const [issued, setIssued] = useState<{ name: string; key: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+  // In the interface's language, as the rest of the panel says it (the server's text is
+  // English); a refused or absent admin key is the monitor's to say, once, above.
+  const say = useCallback((e: unknown) => {
+    if (e instanceof AdminKeyRefused || e instanceof AdminNotConfigured) return;
+    setError(isRateLimited(e) ? t("admin.tooManyRefused")
+      : t("admin.readError").replace("{error}", e instanceof Error ? e.message : String(e)));
+  }, [t]);
 
   const load = useCallback(async () => {
     try {
@@ -39,9 +49,9 @@ export function AdminUsers() {
       setScenarios(s.scenarios);
       setError(null);
     } catch (e) {
-      setError((e as Error).message);
+      say(e);
     }
-  }, []);
+  }, [say]);
   useEffect(() => { void load(); }, [load]);
 
   const issue = async () => {
@@ -55,7 +65,7 @@ export function AdminUsers() {
       setEmail("");
       await load();
     } catch (e) {
-      setError((e as Error).message);
+      say(e);
     } finally {
       setBusy(false);
     }
@@ -67,7 +77,7 @@ export function AdminUsers() {
       await revokeApiUser(u.id);
       await load();
     } catch (e) {
-      setError((e as Error).message);
+      say(e);
     }
   };
 
@@ -76,7 +86,7 @@ export function AdminUsers() {
       await setScenarioOwner(scenarioId, userId || null);
       await load();
     } catch (e) {
-      setError((e as Error).message);
+      say(e);
     }
   };
 
