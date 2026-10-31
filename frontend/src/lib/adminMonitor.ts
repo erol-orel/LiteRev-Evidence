@@ -339,6 +339,41 @@ export const putAdminLimits = (changes: Record<string, SettingValue>) =>
 export const resetAdminLimit = (name: string) =>
   adminFetch<LimitsPayload>(`/admin/limits/${encodeURIComponent(name)}`, { method: "DELETE" });
 
+/** A user and its key's first characters: never the key, never its hash (api/admin.py). */
+export interface ApiUser {
+  id: string;
+  name: string;
+  email: string | null;
+  key_prefix: string;
+  created_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  scenarios: number;
+}
+
+export interface ScenarioOwnerRow {
+  id: string;
+  name: string;
+  /** null: the master key alone sees it. */
+  owner_user_id: string | null;
+  created_at: string | null;
+}
+
+export const fetchApiUsers = () => adminFetch<{ users: ApiUser[] }>("/admin/users");
+/** The key comes back in this answer only: the server keeps its hash. */
+export const createApiUser = (name: string, email: string) =>
+  adminFetch<{ user: ApiUser; key: string }>("/admin/users", {
+    method: "POST", body: JSON.stringify({ name, email }),
+  });
+export const revokeApiUser = (id: string) =>
+  adminFetch<{ user: ApiUser }>(`/admin/users/${encodeURIComponent(id)}/revoke`, { method: "POST" });
+export const fetchScenarioOwners = () => adminFetch<{ scenarios: ScenarioOwnerRow[] }>("/admin/scenario-owners");
+export const setScenarioOwner = (scenarioId: string, userId: string | null) =>
+  adminFetch<{ scenario_id: string; owner_user_id: string | null }>(
+    `/admin/scenario-owners/${encodeURIComponent(scenarioId)}`,
+    { method: "PUT", body: JSON.stringify({ user_id: userId }) },
+  );
+
 /** The per-setting errors of a refused change (422 `detail.errors`), or null. */
 export function limitErrors(err: unknown): Record<string, string> | null {
   if (!(err instanceof AdminRequestError)) return null;

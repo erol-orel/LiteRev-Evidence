@@ -88,5 +88,9 @@ and the interface says how many articles they draw.
   embeddings stay on OpenAI) is a secret of the GitHub environment "production" too (or
   `CLAUDE_API_KEY`), never a variable, written by the deploy job the same way. Without it the
   panel refuses the switch. `redact_keys` masks its value and any `Bearer` credential.
+- Every route but `/health` needs a key (api/core.py, `access_refusal`): `WRITE_API_KEY` is the
+  master key (everything), and each user has its own key, issued from `#admin` and stored as
+  its SHA-256 only (`api_users`), which sees the shared library and its own scenarios
+  (`user_scenarios.owner_user_id`). Runbook section 22.
 - Never print, commit or paste a key: check presence, never values. More in
   `docs/ops-runbook.md`, "Keys".

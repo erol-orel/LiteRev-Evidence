@@ -20,6 +20,7 @@ import type {
 import { COVERAGE_KEYS, SHEET_KEYS, filterArticles, listProgressKey, quotesToCheck, share, shouldReloadList, sortArticles } from "../lib/extraction";
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import type { CoverageKey, ExtractionFilter, ExtractionSort, ItemMode } from "../lib/extraction";
+import { KeyedDownloadLink } from "./KeyedDownloadLink";
 
 const PAGE = 100;
 const POLL_MS = 4000;
@@ -298,16 +299,16 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
             </span>
           )}
           {extracted > 0 && (["xlsx", "csv"] as const).map((f) => (
-            <a key={f} href={extractionExportUrl(scenarioId, f)} download
+            <KeyedDownloadLink key={f} href={extractionExportUrl(scenarioId, f)}
               className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] text-white/70 hover:bg-white/10 transition">
               <Download size={11} />{f === "xlsx" ? T("downloadExcel") : T("downloadCsv")}
-            </a>
+            </KeyedDownloadLink>
           ))}
           {extracted > 0 && (["pdf", "docx"] as const).map((f) => (
-            <a key={f} href={extractionReportUrl(scenarioId, f, currentLang())} download
+            <KeyedDownloadLink key={f} href={extractionReportUrl(scenarioId, f, currentLang())}
               className="flex items-center gap-1.5 rounded-xl border border-brand-500/30 bg-brand-500/10 px-3 py-1.5 text-[11px] text-brand-300 hover:bg-brand-500/20 transition">
               <Download size={11} />{f === "pdf" ? T("downloadReportPdf") : T("downloadReportWord")}
-            </a>
+            </KeyedDownloadLink>
           ))}
           {extracted > 0 && hasApiKey() && !status.running && (
             <button onClick={recheckQuotes} disabled={recheck.busy} title={T("recheckHint")}

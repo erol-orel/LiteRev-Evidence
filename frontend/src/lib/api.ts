@@ -95,13 +95,69 @@ export async function safeFetch(
 ): Promise<Response> {
   const retries = opts.retries ?? 2;
   const allow5xx = opts.retryOn5xx ?? _isGet(init);
+  const keyed = _withAccessKey(input, init);
   for (let attempt = 0; ; attempt++) {
-    const resp = await globalThis.fetch(input, init);
+    const resp = await globalThis.fetch(input, keyed);
     const retryable =
       resp.status === 429 || (allow5xx && _RETRYABLE_5XX.has(resp.status));
-    if (!retryable || attempt >= retries) return resp;
+    if (!retryable || attempt >= retries) {
+      if (resp.status === 401 && _isOwnApi(input) && !_urlOf(input).includes("/admin/")) {
+        // Every API route needs a key since 31 October 2026 (api/core.py, `access_refusal`):
+        // a 401 means the key is missing, wrong or revoked, and the app asks for one.
+        globalThis.dispatchEvent?.(new CustomEvent(ACCESS_KEY_REFUSED_EVENT));
+      }
+      return resp;
+    }
     await _sleep(_backoffMs(resp, attempt));
   }
+}
+
+/** Raised on a 401 from the API: `App` shows the access key screen. */
+export const ACCESS_KEY_REFUSED_EVENT = "literev:access-key-refused";
+
+function _urlOf(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.href;
+  return (input as Request).url ?? "";
+}
+
+/** A call to this application's API (never a third-party URL, which must not see the key). */
+function _isOwnApi(input: RequestInfo | URL): boolean {
+  const url = _urlOf(input);
+  if (url.startsWith(API_BASE_URL)) return true;
+  try {
+    const parsed = new URL(url, globalThis.location?.href);
+    return parsed.origin === globalThis.location?.origin && parsed.pathname.startsWith(API_BASE_URL);
+  } catch {
+    return false;
+  }
+}
+
+/** The stored key on every call to the API: reads need it too since 31 October 2026, and
+ *  each user has its own (one key per user, scenarios not shared). A call that already sets
+ *  the header keeps its own. */
+function _withAccessKey(input: RequestInfo | URL, init?: RequestInit): RequestInit | undefined {
+  const key = getApiKey();
+  if (!key || !_isOwnApi(input)) return init;
+  const given = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+  // The headers keep the shape the caller gave them (a plain object stays one).
+  if (given instanceof Headers) {
+    if (given.has("X-API-Key")) return init;
+    const headers = new Headers(given);
+    headers.set("X-API-Key", key);
+    return { ...(init ?? {}), headers };
+  }
+  const entries = Array.isArray(given) ? Object.fromEntries(given) : { ...(given ?? {}) };
+  if (Object.keys(entries).some((k) => k.toLowerCase() === "x-api-key")) return init;
+  return { ...(init ?? {}), headers: { ...entries, "X-API-Key": key } };
+}
+
+/** A GET export, downloaded with the key: a plain link cannot send it, and the export routes
+ *  need it like every other. The file keeps the name the server gives it. */
+export async function downloadUrl(url: string, fallback = "export"): Promise<void> {
+  const r = await safeFetch(url);
+  if (!r.ok) throw new Error(await apiError(r));
+  await downloadResponse(r, fallback);
 }
 
 /** Traduit un statut HTTP en message utilisateur (langue courante). */

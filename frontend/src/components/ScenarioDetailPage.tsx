@@ -208,6 +208,7 @@ import { pollJob, type PollHandle } from "../lib/poll";
 import {
   CONCEPTS_DRAWN_PER_TYPE, composeConceptMap, composedConceptCount, composedFilter,
 } from "../lib/conceptMap";
+import { KeyedDownloadLink } from "./KeyedDownloadLink";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -4699,10 +4700,10 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                     </button>
                     <span className="text-white/25">{t("scenarioDetail.rag.historyExport")}</span>
                     {(["pdf", "docx", "md"] as const).map(fmt => (
-                      <a key={fmt} href={questionExportUrl(scenarioId, q.id, fmt)}
+                      <KeyedDownloadLink key={fmt} href={questionExportUrl(scenarioId, q.id, fmt)}
                          className="rounded-xl border border-white/10 px-2.5 py-1 text-white/50 hover:text-white hover:bg-white/10 transition font-mono uppercase">
                         {fmt}
-                      </a>
+                      </KeyedDownloadLink>
                     ))}
                     <button type="button" disabled={busy === `del:${q.id}`}
                       onClick={() => remove(q.id)}
@@ -7450,10 +7451,10 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                           .replace("{auc}", queue.learning.cv_auc.toFixed(2))
                       : ""}
                   </p>
-                  <a href={learnedSuggestionsExportUrl(scenarioId)}
+                  <KeyedDownloadLink href={learnedSuggestionsExportUrl(scenarioId)}
                      className="inline-flex items-center gap-1 text-gold-300/90 underline hover:text-gold-200">
                     {t("scenarioDetail.doubleBlind.learningDownloadAll")}
-                  </a>
+                  </KeyedDownloadLink>
                 </>
               ) : (
                 <p>

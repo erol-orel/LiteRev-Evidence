@@ -10,6 +10,7 @@ import type {
   CodebookProposal, CodebookResponse, CodebookTemplate, UnmappedResponse,
 } from "../lib/api";
 import { mappedShare, nodeOptions } from "../lib/codebook";
+import { KeyedDownloadLink } from "./KeyedDownloadLink";
 
 // Lignes de la proposition montrées d'un coup. Une annexe de deux cents valeurs se lit,
 // mais pas dans un panneau : au-delà, le tableau défile.
@@ -157,10 +158,10 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
               <span className="rounded-md border border-white/10 bg-white/5 px-2 py-1 text-white/60">
                 {cb.source === "custom" ? T("sourceCustom").replace("{n}", String(cb.n_nodes)) : T("sourceDefault")}
               </span>
-              <a href={codebookExportUrl(scenarioId)} download
+              <KeyedDownloadLink href={codebookExportUrl(scenarioId)}
                 className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-white/70 hover:bg-white/10 transition">
                 <Download size={10} />{T("download")}
-              </a>
+              </KeyedDownloadLink>
               {keyed ? (
                 <>
                   <button onClick={() => fileRef.current?.click()}

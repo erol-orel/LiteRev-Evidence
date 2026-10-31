@@ -22,14 +22,24 @@ function watchBrowser(page: Page): () => void {
   return () => expect(problems, "errors seen by the browser").toEqual([]);
 }
 
-/** Open the app with the interface language (and the admin key) already chosen. */
+/** Open the app with the interface language and the access key already chosen. Every API
+ *  route needs a key since 31 October 2026 (one per user): without one, the app asks for it. */
 async function openApp(page: Page, opts: { lang?: "fr" | "en"; withKey?: boolean } = {}) {
   await page.addInitScript(({ lang, key }) => {
     if (lang) localStorage.setItem("literev-lang", lang);
     if (key) localStorage.setItem("api_key", key);
-  }, { lang: opts.lang, key: opts.withKey ? API_KEY : "" });
+  }, { lang: opts.lang, key: opts.withKey === false ? "" : API_KEY });
   await page.goto("/");
 }
+
+test("asks for the access key, and opens once it is given", async ({ page }) => {
+  await openApp(page, { lang: "en", withKey: false });
+  await expect(page.getByRole("heading", { name: en.accessKey.title })).toBeVisible();
+  await page.getByLabel(en.accessKey.placeholder).fill(API_KEY);
+  await page.getByRole("button", { name: en.accessKey.submit }).click();
+  await nav(page, en.nav.scenarios).click();
+  await expect(seededCard(page)).toBeVisible();
+});
 
 const nav = (page: Page, label: string) => page.getByRole("button", { name: label, exact: true }).first();
 const seededCard = (page: Page) => page.getByTestId("scenario-card").filter({ hasText: SCENARIO_NAME }).first();

@@ -289,6 +289,9 @@ jobs:
             python3 /opt/literev-api/scripts/check_health.py /tmp/literev_health.json
             # DB + app OK : GET qui interroge la base. Remplace l'ancien POST /search
             # (endpoint retiré). -f fait échouer le smoke test sur tout statut != 2xx.
-            curl -fsS http://localhost:8000/corpus/fulltext-stats >/dev/null
+            # Toute route demande une clé depuis le 31 octobre 2026 (api/core.py,
+            # `access_refusal`) : la clé maîtresse du fichier canonique, jamais affichée.
+            K=$(sed -n 's/^WRITE_API_KEY=//p' /etc/literev-api.env | tail -n 1 | tr -d "\"'")
+            curl -fsS -H "X-API-Key: $K" http://localhost:8000/corpus/fulltext-stats >/dev/null
             echo "Smoke test passed"
           EOF

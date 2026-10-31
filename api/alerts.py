@@ -10,11 +10,11 @@ import os
 import re
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import app, engine, logger, require_api_key, require_scenario_access
 from .gesica import _get_scenario_name
 from .scenario_store import _get_scenario_threshold, relevance_order_sql, relevant_gate_tail_sql
 
@@ -76,7 +76,8 @@ class AlertSubscriptionIn(BaseModel):
 
 
 @app.post("/alerts/subscribe")
-def subscribe_alerts(payload: AlertSubscriptionIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
+                     _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Enregistre une alerte email pour un scénario.
 
     ATTENTION, ce que cet endpoint fait vraiment : il ENREGISTRE l'abonnement, il
@@ -86,6 +87,7 @@ def subscribe_alerts(payload: AlertSubscriptionIn, _: None = Depends(require_api
     stocké mais aucun email ne partira jamais. La réponse porte donc `delivery`, qui
     dit lequel des deux prérequis manque, plutôt que de promettre un envoi.
     """
+    require_scenario_access(request, payload.scenario_id)   # une clé d'utilisateur : ses scénarios
     email = _clean_email(payload.email) or payload.email
     with engine.begin() as conn:
         _ensure_alert_subscription(conn, email, payload.scenario_id, payload.frequency)

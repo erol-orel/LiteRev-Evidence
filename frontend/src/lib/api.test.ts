@@ -365,7 +365,7 @@ describe("scenario endpoints", () => {
     expect(fetchMock.mock.calls[2][0]).toBe("/api/scenarios/usr-abc/threshold-curve");
   });
 
-  it("previews a narrowing without the write key and applies it with one", async () => {
+  it("previews a narrowing and applies it, both with the access key", async () => {
     const plan = {
       relevant: 5, keep: 3, exclude: 2, undecided: 1, by_dimension: {}, combine: "all",
       unassigned: "keep", reason: "scope: ...", meta: {}, exclude_sample: [1, 2],
@@ -376,8 +376,11 @@ describe("scenario endpoints", () => {
     await previewScenarioSubset("usr-abc", { clusters: [0, 1] });
     const [previewUrl, previewInit] = fetchMock.mock.calls[0];
     expect(previewUrl).toBe("/api/user-scenarios/usr-abc/subset/preview");
-    // A preview writes nothing, so it must not carry the admin key around.
-    expect((previewInit as RequestInit).headers).toEqual({ "Content-Type": "application/json" });
+    // A preview writes nothing, but every route needs a key since 31 October 2026 (one per
+    // user, its own scenarios only): it carries it like every call to the API.
+    expect((previewInit as RequestInit).headers).toEqual({
+      "Content-Type": "application/json", "X-API-Key": "secret",
+    });
     expect((previewInit as RequestInit).body).toBe(JSON.stringify({ clusters: [0, 1] }));
 
     await applyScenarioSubset("usr-abc", { clusters: [0], unassigned: "exclude" });
