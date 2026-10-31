@@ -52,7 +52,9 @@ echo "  OK - $(cat $REPO_DIR/main.py $REPO_DIR/api/*.py | md5sum | cut -d' ' -f1
 
 # ── 3. Dépendances backend ────────────────────────────────────
 echo "[3/8] Installation dépendances backend..."
-"$VENV_PIP" install -q -r "$REPO_DIR/requirements.txt"
+# The versions are those of constraints.txt, frozen from this venv: pip moves a package only
+# when its pin changes there, and CI has tested that same set.
+"$VENV_PIP" install -q -r "$REPO_DIR/requirements.txt" -c "$REPO_DIR/constraints.txt"
 echo "  OK"
 
 # ── 4. Migrations base de données ─────────────────────────────

@@ -19,7 +19,7 @@ PGPASSWORD='...' psql -h 10.10.1.10 -U literev -d literev
 
 Deux workflows GitHub Actions :
 
-1. **`deploy.yml`** - sur chaque PR : CI (syntaxe Python `compileall` + résolution `requirements.txt` + build frontend `npm ci && npm run build`). Sur chaque push/merge sur `main` : déploiement SSH (exécute `deploy.sh` : git pull, deps, migrations, build, bascule nginx atomique, restart + health check bloquant).
+1. **`deploy.yml`** - sur chaque PR : CI (syntaxe Python `compileall` + résolution `requirements.txt` aux versions de `constraints.txt` + tests dans l'environnement de `requirements-dev.txt` aux mêmes versions + build frontend `npm ci && npm run build`). Sur chaque push/merge sur `main` : déploiement SSH (exécute `deploy.sh` : git pull, deps aux versions figées de `constraints.txt`, migrations, build, bascule nginx atomique, restart + health check bloquant).
 2. **`server-command.yml`** - déclenchement manuel (onglet *Actions* → *Server command (manual)* → *Run workflow*) pour lancer une commande ponctuelle et journalisée sur le serveur : `diagnose`, `migrate`, `restart`, `logs`, `deploy`, ou une commande libre (`custom`).
 
 #### Configuration initiale (une seule fois)

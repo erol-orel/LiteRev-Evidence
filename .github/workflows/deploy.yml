@@ -31,43 +31,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            constraints.txt
 
       - name: Python syntax check (backend + scripts + tools)
         run: python -m compileall -q *.py api/*.py scripts/*.py tools/*.py
 
-      - name: Validate requirements.txt is resolvable
-        run: pip install --dry-run -r requirements.txt
+      # The versions are those of constraints.txt, frozen from the server's venv: a floor raised
+      # in requirements.txt past its pin fails here, until the pin moves with it.
+      - name: Validate the requirements resolve to the frozen versions
+        run: pip install --dry-run -r requirements.txt -c constraints.txt
 
       - name: Backend tests (pytest)
         env:
-          # main.py imports the heavy ML libs lazily, so most tests only need the
-          # import-critical subset. We ALSO install the CORE ML wheels (numpy/pandas/
-          # scikit-learn/scipy/optuna/joblib - fast, unlike prophet/umap/cmdstanpy) so
-          # tests/test_model_trainer.py actually runs (real training correctness).
           # Integration tests use the Postgres service above; pure tests need no DB.
           DB_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
           WRITE_API_KEY: test-write-key
           OPENAI_API_KEY: ""
         run: |
-          # httpx : requis par starlette.testclient (fastapi.testclient.TestClient).
-          #   Sans lui, TOUT test passant par TestClient échoue au setup avec
-          #   « requires the httpx2 package » - invisible en local, où httpx est souvent
-          #   déjà installé.
-          # openpyxl : dépendance d'exécution (requirements.txt) de l'export Excel. Sans
-          #   elle, tests/test_model_export.py se SAUTE entièrement via importorskip et
-          #   la CI passait au vert sans jamais exécuter le code d'export.
-          # reportlab : dépendance d'exécution (requirements.txt) des exports PDF, celui du
-          #   dossier de preuves comme celui d'une réponse à une question. Sans elle, les
-          #   tests qui fabriquent un PDF échouent au lieu de vérifier le document.
-          # uvicorn + requests : servent l'API au smoke test navigateur (scripts/smoke_e2e.py)
-          #   plus bas - la construction d'un corpus importe requests même sans source en direct.
-          # pyflakes : tests/test_no_undefined_names.py. Trois noms jamais importés dans
-          #   api/pipeline.py faisaient échouer en silence les étapes PICO, métadonnées et
-          #   cross-encoder de chaque pipeline complet ; ni la compilation ni les tests ne
-          #   le voyaient, parce qu'un nom indéfini ne lève qu'au moment où la ligne tourne.
-          pip install pytest fastapi pydantic "sqlalchemy>=2.0" python-dotenv python-multipart "psycopg[binary]" \
-            httpx openpyxl reportlab uvicorn requests pyflakes \
-            numpy pandas scikit-learn scipy optuna joblib lightgbm xgboost statsmodels
+          # Everything production installs, at the versions it runs (constraints.txt), plus the
+          # test tools: requirements-dev.txt says why each one is there. The smoke test further
+          # down serves the API from this same environment.
+          pip install -r requirements-dev.txt -c constraints.txt
           pytest -q
 
       - uses: actions/setup-node@v4

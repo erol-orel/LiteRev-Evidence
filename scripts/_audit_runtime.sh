@@ -31,6 +31,10 @@ while IFS= read -r line; do
   pkg=$(echo "$line" | sed -E 's/[><=!~ ].*//' | tr 'A-Z' 'a-z')
   grep -iq "^${pkg}==" /tmp/_frozen.txt || echo "  MISSING/!=req: $line"
 done < requirements.txt
+echo "== PIP vs constraints.txt (installed at another version than its pin, or not pinned) =="
+cd /opt/literev-api && .venv/bin/pip freeze --all 2>/dev/null | grep -v -E '^(pip|setuptools)==' | tr 'A-Z' 'a-z' | sort > /tmp/_frozen_all.txt
+grep -E '^[A-Za-z0-9]' constraints.txt | tr 'A-Z' 'a-z' | sort > /tmp/_pinned.txt
+comm -23 /tmp/_frozen_all.txt /tmp/_pinned.txt | sed 's/^/  DRIFT: /' | head -40
 echo "== DISK / MEM =="
 df -h / /opt 2>/dev/null | sed -n '1,6p'; free -m | sed -n '1,3p'
 echo "== RECENT ERRORS in journal (last 1500 lines, filtered) =="

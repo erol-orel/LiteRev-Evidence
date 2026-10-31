@@ -690,8 +690,10 @@ graph TD
 
 **Pipeline (GitHub Actions → SSH → `deploy.sh`).** `.github/workflows/deploy.yml`:
 - On every PR **and** push to `main`: a **CI** job (`Build & checks`) runs
-  `python -m compileall` on the backend, verifies `requirements.txt` resolves,
-  and does a frontend `npm ci && npm run build`.
+  `python -m compileall` on the backend, verifies `requirements.txt` resolves to
+  the versions frozen in `constraints.txt`, runs the tests in the environment of
+  `requirements-dev.txt` at those same versions, and does a frontend
+  `npm ci && npm run build`. `deploy.sh` installs with the same constraints.
 - On push to `main` only: a **deploy** job SSHes to the server and runs
   `deploy.sh`, then a smoke test (`/health` returns `ok` and `/search` returns
   results).
