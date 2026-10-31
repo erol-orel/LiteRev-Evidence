@@ -1422,3 +1422,45 @@ And, to see that a GET writes no DDL: `ALTER SYSTEM SET log_statement = 'ddl'; S
 pg_reload_conf();` as a superuser, open a few scenario pages, read the PostgreSQL log, then
 `ALTER SYSTEM RESET log_statement; SELECT pg_reload_conf();`. The only DDL lines are those
 of a start of the API (each deploy), never one per request.
+
+## 21. The unique index on (title, DOI), and the duplicates folded to build it
+
+`uq_litdoc_title_norm_doi` closes the race between parallel searches on the ingest rule of
+`_ingest_doc_direct`: two notices of the same project with the same normalized title (20
+characters or more) and the same normalized DOI, a missing DOI counting as `''`, are one
+work. Until 31 October 2026 it had never existed in production (nor the older
+`uq_litdoc_title_norm`): every start tried to build it and failed on 1,263 groups of such
+notices (2,542 rows), and duplicates kept coming in.
+
+While the index is missing, each start (in the background index thread, after the API
+serves) first runs `merge_title_doi_duplicates` (api/schema_boot.py), in one transaction:
+
+- each group keeps its most complete notice (an abstract, then a full text, then the oldest);
+  the others are marked `is_duplicate = TRUE`, `canonical_id = <kept id>`, never deleted, so
+  every read that already skips duplicates skips them;
+- a duplicate's link to a scenario the kept notice is not in moves onto the kept notice (the
+  screened link first, then the best scored), and a duplicate's screening decision is copied
+  onto the kept notice's link that had none: no scenario loses an article or a decision;
+- the touched scenarios get their stored article count recounted and their corpus dated as
+  moved (`mark_corpus_moved`), so their free caches are rebuilt.
+
+Then the index is built CONCURRENTLY. A notice that arrives between the merge and the build
+makes the build fail; a second merge and a second build follow at once. Once the index is
+valid, a start reads the catalogue and does nothing else.
+
+Every step is logged, enough to undo it in reverse order:
+
+```sql
+SELECT merged_at, count(*) FROM document_merge_log GROUP BY 1;            -- notices marked
+SELECT action, count(*) FROM document_merge_link_log GROUP BY 1;         -- moved, decision_copied
+```
+
+To undo one run (`:at` = its `merged_at`), first `DROP INDEX uq_litdoc_title_norm_doi` (it
+would refuse the unmarked notices; the next start merges them again unless the code
+changes), then put the moved links back
+(`UPDATE article_scenarios a SET document_id = l.duplicate_id FROM document_merge_link_log l
+WHERE l.merged_at = :at AND l.action = 'moved' AND a.scenario_id = l.scenario_id AND
+a.document_id = l.canonical_id`), clear the copied decisions on the kept links (their
+screening columns were empty before), then unmark the notices
+(`UPDATE literature_document d SET is_duplicate = FALSE, canonical_id = NULL FROM
+document_merge_log l WHERE l.merged_at = :at AND d.id = l.duplicate_id`).

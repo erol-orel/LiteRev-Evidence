@@ -159,15 +159,175 @@ _TITLE_DOI_INDEX_SQL = (
     "AND (is_duplicate IS NULL OR is_duplicate = FALSE)")
 
 
-def _ensure_title_doi_unique_index() -> str:
-    """Remplace uq_litdoc_title_norm par uq_litdoc_title_norm_doi, au démarrage.
+#: Les colonnes d'un lien de scénario qui portent une décision de relecture : recopiées sur le
+#: lien de la notice gardée quand seul celui du doublon en avait une.
+_DECISION_COLUMNS = ("screening_status", "screening_reason", "screening_notes", "screened_at",
+                     "reviewer_1_status", "reviewer_1_reason", "reviewer_2_status",
+                     "reviewer_2_reason", "kappa_resolved", "kappa_final_status")
 
-    Sur la table de production (≈ 494 000 lignes), sans bloquer les écritures : le nouvel
+#: Le journal de chaque fusion : la notice marquée et celle qu'elle rejoint, puis chaque lien
+#: déplacé et chaque décision recopiée. Assez pour tout défaire, dans l'ordre inverse.
+_MERGE_LOG_DDL = (
+    """CREATE TABLE IF NOT EXISTS document_merge_log (
+        merged_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+        rule         TEXT   NOT NULL,
+        duplicate_id BIGINT NOT NULL,
+        canonical_id BIGINT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS document_merge_link_log (
+        merged_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+        rule         TEXT   NOT NULL,
+        action       TEXT   NOT NULL,
+        scenario_id  TEXT   NOT NULL,
+        duplicate_id BIGINT NOT NULL,
+        canonical_id BIGINT NOT NULL)""",
+)
+
+
+def _columns(conn, table: str) -> set[str]:
+    return {r[0] for r in conn.execute(text(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = :t"), {"t": table})}
+
+
+def merge_title_doi_duplicates() -> dict:
+    """Les notices qui empêchent l'index unique (titre normalisé, DOI normalisé) de naître,
+    rendues à la règle de l'ingestion, en UNE transaction.
+
+    L'index n'a jamais existé en production : ni uq_litdoc_title_norm (la migration
+    d1e5f7a2b4c6 l'a sauté sur des collisions), ni uq_litdoc_title_norm_doi (sa construction
+    échouait à chaque démarrage, 31 octobre 2026 : 1 263 groupes, 2 542 notices). Rien ne
+    fermait donc la course entre recherches parallèles, et des doublons selon la règle même
+    de `_ingest_doc_direct` (même titre de 20 caractères ou plus, même DOI, un DOI absent
+    valant '') entraient encore. Les notices d'un même groupe sont un même travail : la
+    seconde arrivée aurait été repliée sur la première.
+
+    Dans chaque groupe, la notice gardée est la plus complète (un résumé, puis un texte
+    intégral, puis la plus ancienne). Les autres sont MARQUÉES doublons (`is_duplicate`,
+    `canonical_id`), jamais effacées : le contrat que suivent déjà les lectures et la
+    maintenance du corpus (api/search.py, `_DUP_FLAG_UPDATE_SQL`). Un scénario ne perd
+    rien : le lien d'un doublon vers un scénario où la notice gardée n'est pas est déplacé
+    sur elle (le lien jugé d'abord, puis le mieux noté), et la décision de relecture d'un
+    doublon est recopiée sur le lien de la notice gardée qui n'en avait pas. Tout est
+    inscrit dans `document_merge_log` et `document_merge_link_log`.
+
+    Ensuite, hors transaction et sans jamais lever : le nombre d'articles stocké des
+    scénarios touchés est recompté, et leur corpus daté comme ayant bougé
+    (`mark_corpus_moved`). Renvoie les comptes."""
+    rule = "title_doi"
+    out = {"marked": 0, "kept": 0, "links_moved": 0, "decisions_copied": 0, "scenarios": 0}
+    touched: list[str] = []
+    with engine.begin() as conn:
+        conn.execute(text("SET LOCAL lock_timeout = '30s'"))
+        doc_cols, link_cols = _columns(conn, "literature_document"), _columns(conn, "article_scenarios")
+        keep_order = ("(NULLIF(btrim(COALESCE(abstract, '')), '') IS NOT NULL) DESC, "
+                      + ("COALESCE(has_fulltext_chunk, FALSE) DESC, " if "has_fulltext_chunk" in doc_cols else "")
+                      + "id")
+        conn.execute(text(f"""
+            CREATE TEMP TABLE _tdc_dups ON COMMIT DROP AS
+            SELECT id, keep_id FROM (
+                SELECT id, FIRST_VALUE(id) OVER w AS keep_id, ROW_NUMBER() OVER w AS rn
+                FROM literature_document
+                WHERE project_context IS NOT NULL AND title_norm IS NOT NULL
+                  AND length(title_norm) >= 20 AND (is_duplicate IS NULL OR is_duplicate = FALSE)
+                WINDOW w AS (PARTITION BY project_context, title_norm,
+                                          lower(btrim(COALESCE(doi, ''))) ORDER BY {keep_order})
+            ) r WHERE rn > 1"""))
+        out["marked"] = int(conn.execute(text("SELECT count(*) FROM _tdc_dups")).scalar() or 0)
+        if not out["marked"]:
+            return out
+        out["kept"] = int(conn.execute(text("SELECT count(DISTINCT keep_id) FROM _tdc_dups")).scalar() or 0)
+        for ddl in _MERGE_LOG_DDL:
+            conn.execute(text(ddl))
+        touched = [r[0] for r in conn.execute(text(
+            "SELECT DISTINCT scenario_id FROM article_scenarios "
+            "WHERE document_id IN (SELECT id FROM _tdc_dups)"))]
+
+        # Les liens à déplacer : un par (scénario, notice gardée), le jugé d'abord.
+        link_order = ", ".join(
+            [c for c, ok in (("(a.screening_status IS NOT NULL) DESC", "screening_status" in link_cols),
+                             ("a.similarity_score DESC NULLS LAST", "similarity_score" in link_cols)) if ok]
+            + ["a.document_id"])
+        conn.execute(text(f"""
+            CREATE TEMP TABLE _tdc_move ON COMMIT DROP AS
+            SELECT DISTINCT ON (a.scenario_id, x.keep_id)
+                   a.scenario_id, a.document_id AS duplicate_id, x.keep_id AS canonical_id
+            FROM article_scenarios a JOIN _tdc_dups x ON x.id = a.document_id
+            WHERE NOT EXISTS (SELECT 1 FROM article_scenarios b
+                              WHERE b.scenario_id = a.scenario_id AND b.document_id = x.keep_id)
+            ORDER BY a.scenario_id, x.keep_id, {link_order}"""))
+        out["links_moved"] = conn.execute(text("""
+            UPDATE article_scenarios a SET document_id = m.canonical_id FROM _tdc_move m
+            WHERE a.scenario_id = m.scenario_id AND a.document_id = m.duplicate_id""")).rowcount
+        conn.execute(text(
+            "INSERT INTO document_merge_link_log (rule, action, scenario_id, duplicate_id, canonical_id) "
+            "SELECT :rule, 'moved', scenario_id, duplicate_id, canonical_id FROM _tdc_move"), {"rule": rule})
+
+        # Les décisions : celle d'un doublon, sur le lien gardé qui n'en avait pas.
+        decisions = [c for c in _DECISION_COLUMNS if c in link_cols]
+        if "screening_status" in decisions:
+            newest = "a.screened_at DESC NULLS LAST, " if "screened_at" in link_cols else ""
+            conn.execute(text(f"""
+                CREATE TEMP TABLE _tdc_copy ON COMMIT DROP AS
+                SELECT DISTINCT ON (a.scenario_id, x.keep_id)
+                       a.scenario_id, a.document_id AS duplicate_id, x.keep_id AS canonical_id
+                FROM article_scenarios a JOIN _tdc_dups x ON x.id = a.document_id
+                JOIN article_scenarios b ON b.scenario_id = a.scenario_id AND b.document_id = x.keep_id
+                WHERE a.screening_status IS NOT NULL AND b.screening_status IS NULL
+                ORDER BY a.scenario_id, x.keep_id, {newest}a.document_id"""))
+            out["decisions_copied"] = conn.execute(text(f"""
+                UPDATE article_scenarios b SET {", ".join(f"{c} = a.{c}" for c in decisions)}
+                FROM _tdc_copy c JOIN article_scenarios a
+                  ON a.scenario_id = c.scenario_id AND a.document_id = c.duplicate_id
+                WHERE b.scenario_id = c.scenario_id AND b.document_id = c.canonical_id""")).rowcount
+            conn.execute(text(
+                "INSERT INTO document_merge_link_log (rule, action, scenario_id, duplicate_id, canonical_id) "
+                "SELECT :rule, 'decision_copied', scenario_id, duplicate_id, canonical_id FROM _tdc_copy"),
+                {"rule": rule})
+
+        conn.execute(text(
+            "INSERT INTO document_merge_log (rule, duplicate_id, canonical_id) "
+            "SELECT :rule, id, keep_id FROM _tdc_dups"), {"rule": rule})
+        canonical = ", canonical_id = x.keep_id" if "canonical_id" in doc_cols else ""
+        conn.execute(text(f"UPDATE literature_document d SET is_duplicate = TRUE{canonical} "
+                          "FROM _tdc_dups x WHERE d.id = x.id"))
+    out["scenarios"] = len(touched)
+    logger.warning(
+        f"{TITLE_DOI_INDEX} : {out['marked']} notices marquées doublons de {out['kept']} autres "
+        f"(même titre, même DOI), {out['links_moved']} liens de scénario déplacés, "
+        f"{out['decisions_copied']} décisions recopiées, {out['scenarios']} scénarios touchés ; "
+        "journal : document_merge_log, document_merge_link_log")
+    from .scenario_store import mark_corpus_moved   # lu à l'appel : les tests le remplacent
+    for sid in touched:
+        # Deux transactions : un scénario sans ligne de réglages ne perd pas son compte.
+        for step in ("article_count", "corpus_moved"):
+            try:
+                with engine.begin() as conn:
+                    if step == "article_count":
+                        conn.execute(text("""
+                            UPDATE user_scenarios SET article_count = (
+                                SELECT COUNT(DISTINCT a.document_id) FROM article_scenarios a
+                                JOIN literature_document d ON d.id = a.document_id
+                                WHERE a.scenario_id = :sid
+                                  AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE))
+                            WHERE id = :sid"""), {"sid": sid})
+                    else:
+                        mark_corpus_moved(conn, sid)
+            except Exception as e:                           # noqa: BLE001 - jamais bloquant
+                logger.warning(f"merge_title_doi_duplicates, scénario {sid}, {step} : {e}")
+    return out
+
+
+def _ensure_title_doi_unique_index() -> str:
+    """Bâtit uq_litdoc_title_norm_doi au démarrage, puis retire uq_litdoc_title_norm.
+
+    Sur la table de production (2 millions de lignes), sans bloquer les écritures : le nouvel
     index est bâti CONCURRENTLY, donc hors de toute transaction (AUTOCOMMIT), AVANT que
-    l'ancien soit retiré, et l'ancien n'est retiré que si le nouveau est VALIDE. Un
-    échec de construction laisse un index invalide, retiré aussitôt ; l'ancien reste
-    alors en place et la relance suivante réessaie. Idempotent et peu coûteux à rejouer :
-    une lecture du catalogue, un IF NOT EXISTS, un DROP IF EXISTS. Renvoie « ok »,
+    l'ancien soit retiré, et l'ancien n'est retiré que si le nouveau est VALIDE. Tant que
+    l'index manque, les notices qui l'empêcheraient de naître sont d'abord rendues à la règle
+    de l'ingestion (`merge_title_doi_duplicates`) ; une notice arrivée entre cette fusion et
+    la construction la fait échouer, et une seconde fusion suivie d'un second essai la
+    rattrape. Un échec laisse un index invalide, retiré aussitôt, et la relance suivante
+    réessaie. Index déjà valide : une lecture du catalogue, rien d'autre. Renvoie « ok »,
     « invalid » ou « failed »."""
     def _state(conn):
         return conn.execute(text("SELECT i.indisvalid FROM pg_index i "
@@ -175,18 +335,27 @@ def _ensure_title_doi_unique_index() -> str:
                             {"n": TITLE_DOI_INDEX}).scalar()
     try:
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            if _state(conn) is False:                 # reste d'une construction interrompue
-                conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {TITLE_DOI_INDEX}"))
-            try:
-                conn.execute(text(_TITLE_DOI_INDEX_SQL))
-            except Exception as e:                       # noqa: BLE001
-                logger.warning(f"{TITLE_DOI_INDEX} : construction impossible ({e}) ; "
-                               f"{_OLD_TITLE_INDEX} reste en place")
-                conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {TITLE_DOI_INDEX}"))
-                return "failed"
-            if not _state(conn):
-                conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {TITLE_DOI_INDEX}"))
-                return "invalid"
+            if _state(conn) is not True:
+                for attempt in (1, 2):
+                    if _state(conn) is False:             # reste d'une construction interrompue
+                        conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {TITLE_DOI_INDEX}"))
+                    merge_title_doi_duplicates()
+                    try:
+                        conn.execute(text(_TITLE_DOI_INDEX_SQL))
+                        break
+                    except Exception as e:                   # noqa: BLE001
+                        conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {TITLE_DOI_INDEX}"))
+                        if attempt == 2:
+                            old = conn.execute(text("SELECT to_regclass(:n) IS NOT NULL"),
+                                               {"n": _OLD_TITLE_INDEX}).scalar()
+                            logger.warning(
+                                f"{TITLE_DOI_INDEX} : construction impossible ({e}) ; "
+                                + (f"{_OLD_TITLE_INDEX} reste en place" if old
+                                   else "aucun index unique sur le titre en attendant"))
+                            return "failed"
+                if not _state(conn):
+                    conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {TITLE_DOI_INDEX}"))
+                    return "invalid"
             conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {_OLD_TITLE_INDEX}"))
         return "ok"
     except Exception as e:                               # noqa: BLE001
