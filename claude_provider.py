@@ -24,8 +24,8 @@ module translates the one into a Claude request and the other back:
     refuses all three on every model, so an answer is probable rather than reproducible;
   - `response_format` json_schema becomes structured outputs (`output_config.format`);
     json_object, which Claude has no equivalent for, is asked for in the system prompt (never
-    by an assistant prefill, which these models refuse), and a Markdown fence around the whole
-    answer is removed;
+    by an assistant prefill, which these models refuse), and the object is cut out of any text
+    or fence around it (`json_object_text`);
   - the answer's `stop_reason` becomes a `finish_reason` (max_tokens is "length", so the cut
     answer and condensed retry logic keeps working), and its usage OpenAI's three counts plus
     the cache reads and writes, per model when a refusal fallback served the turn;
@@ -44,13 +44,16 @@ module translates the one into a Claude request and the other back:
 Per role (`llm_usage.claude_role_of`): bulk on Claude Haiku 5.5 with thinking off (its answer is
 the only output billed) at effort medium; write on Claude Opus 5.5 (thinking cannot be turned
 off) at effort medium; chat on Claude Sonnet 5.5 at effort low. Opus 5.5 and Sonnet 5.5 are
-sent with the server-side refusal fallback (`fallbacks: "default"`); Haiku 5.5 has none. The
-effort is the role's, never the admin panel's reasoning effort (LLM_REASONING_EFFORT), which is
-OpenAI's setting: the panel and /health say so (`request_settings`).
+sent with the server-side refusal fallback (`fallbacks: "default"`); Haiku 5.5 has none. Those
+efforts are the roles' own: since 30 October 2026 the admin panel's reasoning effort
+(LLM_REASONING_EFFORT) drives Claude too, from low to max, `none` keeping them, and the bulk
+role held at high so its thinking stays off (`_effort`). The panel and /health say what each
+role is sent (`request_settings`).
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -254,9 +257,31 @@ def _profile(model: str) -> dict[str, Any]:
     return _PROFILES.get(llm_usage._model_family(model), {})
 
 
-def _effort(kwargs: dict, role: str) -> str:
+def has_server_fallback(model: str) -> bool:
+    """Is this model sent with the server-side refusal fallback (`_PROFILES`)?"""
+    return bool(_profile(model).get("fallback"))
+
+
+def _effort(kwargs: dict, role: str, profile: dict[str, Any] | None = None) -> str:
+    """The effort sent: the call site's own when it names one; else the admin panel's reasoning
+    effort (LLM_REASONING_EFFORT), the owner's decision of 30 October 2026, one setting for both
+    providers; else, the panel at `none` or at the API's default, the role's
+    (`CLAUDE_ROLE_EFFORT`: bulk medium, write medium, chat low). From the panel, a model sent
+    with its thinking off (Haiku 5.5, the bulk role) is held at `high`: above it the thinking
+    could not stay off, and the passes over thousands of articles would start paying for it."""
     asked = str(kwargs.get("reasoning_effort") or "").strip().lower()
-    return asked if asked in _EFFORTS else llm_usage.CLAUDE_ROLE_EFFORT.get(role, "medium")
+    if asked in _EFFORTS:
+        return asked
+    try:
+        panel = str(llm_usage.reasoning_effort() or "").strip().lower()
+    except Exception:                                        # noqa: BLE001 - the role's, in doubt
+        panel = ""
+    if panel not in _EFFORTS:
+        return llm_usage.CLAUDE_ROLE_EFFORT.get(role, "medium")
+    thinking = (profile or {}).get("thinking") or {}
+    if thinking.get("type") == "disabled" and panel in ("xhigh", "max"):
+        return "high"
+    return panel
 
 
 def _thinking_of(profile: dict[str, Any], effort: str) -> dict[str, str] | None:
@@ -291,7 +316,7 @@ def request_settings(model: str) -> dict[str, Any]:
     """What a request of the call sites (none sends an effort) to this Claude model is sent
     besides its own text, read off the request `build_request` makes (`sent_settings`). For the
     admin panel, /health and the records that name an extractor (scripts/gold_standard.py),
-    which say that the panel's reasoning effort, OpenAI's setting, does not reach Claude."""
+    which say the effort each Claude role is sent, the panel's own when it sets one."""
     request, _, _ = build_request({"model": model, "messages": [{"role": "user", "content": "."}]})
     return sent_settings(request)
 
@@ -325,7 +350,7 @@ def build_request(kwargs: dict) -> tuple[dict, bool, bool]:
     except (TypeError, ValueError):
         ceiling = DEFAULT_MAX_TOKENS
     ceiling = math.ceil(ceiling * TOKENIZER_MARGIN)
-    effort = _effort(kwargs, role)
+    effort = _effort(kwargs, role, profile)
     thinking = _thinking_of(profile, effort)
     if _thinks(thinking):
         ceiling += THINKING_HEADROOM.get(role, 0)
@@ -365,6 +390,38 @@ def strip_fence(text: str) -> str:
         if not tag or tag.isalnum():
             inner = inner[newline + 1:]
     return inner.strip()
+
+
+def json_object_text(text: str, model: str = "") -> str:
+    """The JSON object of an answer asked for as one (`response_format` json_object): the text
+    without a fence wrapped round the whole of it (`strip_fence`); when that is not JSON, the
+    span from its first brace to its last, when THAT parses. Else the text as is, logged with
+    its first characters: the call site's parser says what it says, and the log says what the
+    model wrote.
+
+    The system prompt asks for the object and nothing else, and Claude mostly complies; but
+    on 30 October 2026 seven articles of the extraction failed, again and again, on "Expecting
+    value: line 1 column 1 (char 0)": a sentence before the object, or a fence followed by a
+    note, which `strip_fence` (the WHOLE answer fenced) leaves alone. OpenAI's json_object mode
+    guaranteed the object; here the text around it is cut instead."""
+    s = strip_fence(text)
+    try:
+        json.loads(s)
+        return s
+    except (TypeError, ValueError):
+        pass
+    start, end = (s or "").find("{"), (s or "").rfind("}")
+    if 0 <= start < end:
+        candidate = s[start:end + 1]
+        try:
+            json.loads(candidate)
+            return candidate
+        except ValueError:
+            pass
+    head = " ".join((s or "").split())[:80]
+    logger.warning(f"Claude ({model or 'unknown model'}): an answer asked as one JSON object is not "
+                   f"JSON ({len(s or '')} characters): {head!r}")
+    return s
 
 
 def _num(value: Any) -> int:
@@ -442,7 +499,7 @@ def to_completion(message: Any, requested_model: str, json_object: bool = False,
                        f"request (refusal, category {_refusal_category(message)!r})")
         text = ""
     elif json_object:
-        text = strip_fence(text)
+        text = json_object_text(text, str(getattr(message, "model", None) or requested_model))
     return SimpleNamespace(
         id=getattr(message, "id", None), object="chat.completion", provider="anthropic",
         model=str(getattr(message, "model", None) or requested_model), stop_reason=stop,

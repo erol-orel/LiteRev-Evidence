@@ -357,6 +357,23 @@ describe("the confirmation of a change", () => {
     expect(confirmationText(budget, 8, braked, t)).toContain(en.admin.limits.budgetRefuses);
   });
 
+  it("says that a switch of provider relaunches the waiting pipelines, when calls are allowed", () => {
+    const provider: LimitSetting = { ...budget, name: "LLM_PROVIDER", kind: "choice", value: "openai", unit: "",
+                                     choices: ["openai", "anthropic"], min: null, max: null,
+                                     fallback: { value: "openai", source: "default" } };
+    const allowed = { ...ctx, ceiling_refusing: false, cost_today_usd: 2, relaunchable: 3 };
+    const relaunch = en.admin.limits.confirmRelaunch.replace("{n}", "3");
+    expect(confirmationText(provider, "anthropic", allowed, t)).toContain(relaunch);
+    // Under the ceiling reached, or the brake: nothing is relaunched, nothing said.
+    expect(confirmationText(provider, "anthropic", { ...allowed, ceiling_refusing: true }, t)).not.toContain(relaunch);
+    expect(confirmationText(provider, "anthropic", { ...allowed, brake_on: true }, t)).not.toContain(relaunch);
+    // None waiting, or a count the server could not make: no sentence.
+    expect(confirmationText(provider, "anthropic", { ...allowed, relaunchable: 0 }, t))
+      .not.toContain(en.admin.limits.confirmRelaunchUnknown);
+    expect(confirmationText(provider, "anthropic", { ...allowed, relaunchable: null }, t))
+      .not.toContain(en.admin.limits.confirmRelaunchUnknown);
+  });
+
   it("says a reset to a server value equal to the override changes nothing", () => {
     const brake: LimitSetting = { ...budget, name: "OPENAI_PAUSED", kind: "bool", value: false, unit: "",
                                   source: "override", fallback: { value: false, source: "default" }, min: null, max: null };
