@@ -1,0 +1,22 @@
+# What CI installs to run the tests: everything production installs, plus the tools the tests
+# use. Always with the constraints, so CI runs the versions the server runs:
+#   pip install -r requirements-dev.txt -c constraints.txt
+# A package the API needs goes in requirements.txt, never here.
+-r requirements.txt
+pytest
+# tests/test_no_undefined_names.py. Three names never imported in api/pipeline.py once
+# failed the PICO, metadata and cross-encoder steps of every full pipeline in silence: neither
+# the compilation nor the tests saw it, because an undefined name raises only when its line runs.
+pyflakes
+# The server's psycopg finds libpq on the system; the CI runner takes it from this wheel, whose
+# version must be psycopg's own (constraints.txt).
+psycopg-binary
+# starlette.testclient needs httpx, and httpx2 in the newer releases: without them, every test
+# going through TestClient fails at setup, which a local machine that has them never shows.
+httpx
+httpx2
+# The tests read the reports back: the Word one with python-docx, the PDFs with pypdf (also the
+# reader api/additions.py falls back on when pdftotext is missing), the images with Pillow.
+python-docx
+pypdf
+pillow

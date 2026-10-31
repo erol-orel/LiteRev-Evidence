@@ -96,17 +96,15 @@ jobs:
         with:
           python-version: "3.10"
 
-      # The local demo: the API as the browser smoke test runs it, plus what the demo shows:
-      # the model the demo scenario trains at startup (scikit-learn, optuna), the clustering
-      # (umap-learn, hdbscan), and Pillow for the frames. A deployment needs Pillow only.
+      # The local demo: the API as CI tests it (requirements-dev.txt, at the versions of
+      # constraints.txt), which also carries what the demo shows: the model the demo scenario
+      # trains at startup, the clustering, and Pillow for the frames. A deployment needs Pillow only.
       - name: Backend dependencies
         run: |
           if [ -n "$BASE_URL" ]; then
-            pip install pillow
+            pip install pillow -c constraints.txt
           else
-            pip install fastapi pydantic "sqlalchemy>=2.0" python-dotenv python-multipart "psycopg[binary]" \
-              uvicorn requests openpyxl reportlab numpy pandas scikit-learn scipy optuna joblib \
-              lightgbm xgboost statsmodels umap-learn hdbscan pillow
+            pip install -r requirements-dev.txt -c constraints.txt
           fi
 
       # ffmpeg encodes; Inter is the font the interface is designed with.

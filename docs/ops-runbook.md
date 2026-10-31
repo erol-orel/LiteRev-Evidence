@@ -1511,3 +1511,36 @@ waits for a read-only key.
   name every scenario: they stay the master key's until they are filtered per user.
 - `ACCESS_GATE=0` turns the gate off, for the test suite only (`tests/conftest.py`); a user key
   then opens nothing, since nothing would bound it.
+
+## 23. The Python versions are frozen (WP-27, 31 October 2026)
+
+**What.** `constraints.txt` pins every package of the server's venv to the version it runs,
+frozen on 31 October 2026 (Python 3.10.12), plus the few test tools the server does not run.
+`requirements.txt` keeps the floors; `requirements-dev.txt` is `-r requirements.txt` plus the
+test tools. Every install reads the pins: `deploy.sh`, the CI dry run, the CI test environment
+(the browser smoke test serves the API from it), and both installs of the demo workflow. So CI
+tests the versions production runs, and the deploy moves a package only when its pin changes.
+`tests/test_the_versions_are_those_production_runs.py` pins all of that.
+
+**Moving a package.** Change its line in `constraints.txt` (and its floor in `requirements.txt`
+when the code needs the new version), let CI run, merge: the deploy installs the new pin. A floor
+raised past its pin fails the CI dry run until the pin moves with it.
+
+**Adding a package.** Its floor in `requirements.txt` (or `requirements-dev.txt` for a test
+tool), its pin in `constraints.txt`: `pip install --dry-run -r requirements-dev.txt -c
+constraints.txt` on Python 3.10 says which versions its dependencies take, and each new one
+needs its pin too, or it floats.
+
+**Refreshing the whole file from the server.**
+
+```bash
+/opt/literev-api/.venv/bin/pip freeze --all | grep -v -E '^(pip|setuptools)=='
+```
+
+through the server command (`custom`); keep the header and the test tools section.
+`scripts/_audit_runtime.sh` lists, under "PIP vs constraints.txt", every installed package whose
+version is not its pin: empty means the server runs the lock.
+
+**Known limits.** The lock also pins packages no requirements file declares (torch,
+transformers, sentence-transformers, their CUDA libraries, psycopg2-binary, pgvector, pytest):
+they are on the server, nothing installs them, and their removal is a decision of its own.
