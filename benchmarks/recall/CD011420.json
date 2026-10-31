@@ -1,0 +1,316 @@
+{
+ "id": "CD011420",
+ "title": "Lateral flow urine lipoarabinomannan assay for detecting active tuberculosis in HIV-positive adults",
+ "kind": "DTA",
+ "objective": "Primary objectives To assess the accuracy of lateral flow urine lipoarabinomannan assay (LF-LAM) for the diagnosis of active tuberculosis (TB) disease in HIV-positive adults who have signs and symptoms suggestive of TB. To assess the accuracy of the LF-LAM as a screening test for active TB disease in HIV-positive adults irrespective of signs and symptoms suggestive of TB. Secondary objectives To compare the diagnostic accuracy of LF-LAM and existing tests, sputum smear microscopy or sputum Xpert® MTB/RIF, as well as determine the diagnostic accuracy of LF-LAM when added to existing tests. To investigate heterogeneity of test accuracy in the included studies. Possible sources of heterogeneity include CD4 count and clinical setting (inpatient versus outpatient setting).",
+ "eligibility": "We included primary studies that evaluated the accuracy of LF-LAM for diagnosis of or screening for active TB in people living with HIV and compared the index test with a defined reference standard. We also included studies that assessed the diagnostic accuracy of one of the alternative tests (sputum microscopy or sputum Xpert® MTB/RIF) in addition to LF-LAM. Eligible study types included randomized controlled trials, cross-sectional studies, and observational cohort studies. We included abstracts with sufficient data. We excluded case-control studies. We included studies that provided data from which we could extract true positive (TP), false positive (FP), true negative (TN), and false negative (FN) values, based on one of the reference standards defined below.",
+ "reference_query": "(test[tiab] OR assay[tiab] OR antigen[tiab] OR Ag[tiab] OR lateral flow assay*[tiab] OR urine antigen[tiab] OR point of care[tiab])\nAND\t(LAM[tiab] OR \"lipoarabinomannan\"[Supplementary Concept] OR lipoarabinomannan[tiab])\nAND (Tuberculosis[Mesh] OR Mycobacterium tuberculosis[Mesh] OR tuberculosis[tiab] Or TB[tiab]) AND 1940/01/01:2015/02/28[crdt]",
+ "reference_query_syntax": "pubmed",
+ "search_window": {
+  "start": "1940-01-01",
+  "end": "2015-02-28",
+  "field": "crdt"
+ },
+ "candidates": 251,
+ "included": [
+  {
+   "pmid": "24571362",
+   "doi": "10.1186/1471-2334-14-110",
+   "title": "Diagnostic accuracy of a point-of-care urine test for tuberculosis screening among newly-diagnosed HIV-infected adults: a prospective, clinic-based study.",
+   "year": 2014
+  },
+  {
+   "pmid": "25415288",
+   "doi": "10.1097/qai.0000000000000436",
+   "title": "Value of urine lipoarabinomannan grade and second test for optimizing clinic-based screening for HIV-associated pulmonary tuberculosis.",
+   "year": 2015
+  },
+  {
+   "pmid": "22015305",
+   "doi": "10.1016/s1473-3099(11)70251-1",
+   "title": "Diagnostic accuracy of a low-cost, urine antigen, point-of-care screening assay for HIV-associated pulmonary tuberculosis before antiretroviral therapy: a descriptive study.",
+   "year": 2012
+  },
+  {
+   "pmid": "24675585",
+   "doi": "10.1097/qai.0000000000000151",
+   "title": "Diagnostic accuracy of a rapid urine lipoarabinomannan test for tuberculosis in HIV-infected adults.",
+   "year": 2014
+  },
+  {
+   "pmid": "22362849",
+   "doi": "10.1183/09031936.00201711",
+   "title": "Diagnostic accuracy of a urine lipoarabinomannan strip-test for TB detection in HIV-infected hospitalised patients.",
+   "year": 2012
+  }
+ ],
+ "screened_in": [
+  {
+   "pmid": "19793430",
+   "doi": null,
+   "title": "Diagnostic accuracy of commercial urinary lipoarabinomannan detection in African tuberculosis suspects and patients.",
+   "year": 2009
+  },
+  {
+   "pmid": "21765364",
+   "doi": "10.1097/qai.0b013e31822b75d4",
+   "title": "Diagnostic accuracy of a urine lipoarabinomannan enzyme-linked immunosorbent assay for screening ambulatory HIV-infected persons for tuberculosis.",
+   "year": 2011
+  },
+  {
+   "pmid": "22710249",
+   "doi": "10.1016/j.tube.2012.05.009",
+   "title": "Rapid detection of Mycobacterium tuberculosis biomarkers in a sandwich immunoassay format using a waveguide-based optical biosensor.",
+   "year": 2012
+  },
+  {
+   "pmid": "25006829",
+   "doi": "10.1097/qad.0000000000000305",
+   "title": "Underestimation of the incremental diagnostic yield of HIV-associated tuberculosis in studies of the Determine TB-LAM Ag urine assay.",
+   "year": 2014
+  },
+  {
+   "pmid": "20534796",
+   "doi": "10.1128/jcm.00363-10",
+   "title": "Quantitative analysis of a urine-based assay for detection of lipoarabinomannan in patients with tuberculosis.",
+   "year": 2010
+  },
+  {
+   "pmid": "22815718",
+   "doi": "10.1371/journal.pone.0039966",
+   "title": "The diagnostic accuracy of urine-based Xpert MTB/RIF in HIV-infected hospitalized patients who are smear-negative or sputum scarce.",
+   "year": 2012
+  },
+  {
+   "pmid": "20108382",
+   "doi": "10.1097/qad.0b013e32832e05c8",
+   "title": "Urine lipoarabinomannan assay for tuberculosis screening before antiretroviral therapy diagnostic yield and association with immune reconstitution disease.",
+   "year": 2009
+  },
+  {
+   "pmid": "24346639",
+   "doi": "10.1097/qai.0000000000000091",
+   "title": "Predictive value of anemia for tuberculosis in HIV-infected patients in Sub-Saharan Africa: an indication for routine microbiological investigation using new rapid assays.",
+   "year": 2014
+  },
+  {
+   "pmid": "20352098",
+   "doi": "10.1371/journal.pone.0009848",
+   "title": "Clinical utility of a commercial LAM-ELISA assay for TB diagnosis in HIV-infected patients using urine and sputum samples.",
+   "year": 2010
+  },
+  {
+   "pmid": "19715562",
+   "doi": "10.1186/1471-2334-9-141",
+   "title": "Low sensitivity of a urine LAM-ELISA in the diagnosis of pulmonary tuberculosis.",
+   "year": 2009
+  },
+  {
+   "pmid": "23485389",
+   "doi": "10.5588/ijtld.12.0627",
+   "title": "Cost utility of lateral-flow urine lipoarabinomannan for tuberculosis diagnosis in HIV-infected African adults.",
+   "year": 2013
+  },
+  {
+   "pmid": "22362849",
+   "doi": "10.1183/09031936.00201711",
+   "title": "Diagnostic accuracy of a urine lipoarabinomannan strip-test for TB detection in HIV-infected hospitalised patients.",
+   "year": 2012
+  },
+  {
+   "pmid": "24637544",
+   "doi": "10.1097/qad.0000000000000264",
+   "title": "Comparative performance of urinary lipoarabinomannan assays and Xpert MTB/RIF in HIV-infected individuals.",
+   "year": 2014
+  },
+  {
+   "pmid": "11295196",
+   "doi": "10.1016/s0167-7012(01)00239-1",
+   "title": "Rapid diagnosis of tuberculosis by detection of mycobacterial lipoarabinomannan in urine.",
+   "year": 2001
+  },
+  {
+   "pmid": "22555166",
+   "doi": "10.1097/qad.0b013e3283553685",
+   "title": "Clinical significance of lipoarabinomannan detection in urine using a low-cost point-of-care diagnostic assay for HIV-associated tuberculosis.",
+   "year": 2012
+  },
+  {
+   "pmid": "10806179",
+   "doi": "10.1164/ajrccm.161.5.9908125",
+   "title": "Diagnosis of tuberculosis by a visually detectable immunoassay for lipoarabinomannan.",
+   "year": 2000
+  },
+  {
+   "pmid": "24571362",
+   "doi": "10.1186/1471-2334-14-110",
+   "title": "Diagnostic accuracy of a point-of-care urine test for tuberculosis screening among newly-diagnosed HIV-infected adults: a prospective, clinic-based study.",
+   "year": 2014
+  },
+  {
+   "pmid": "25415288",
+   "doi": "10.1097/qai.0000000000000436",
+   "title": "Value of urine lipoarabinomannan grade and second test for optimizing clinic-based screening for HIV-associated pulmonary tuberculosis.",
+   "year": 2015
+  },
+  {
+   "pmid": "11345220",
+   "doi": "10.1080/003655401300077306",
+   "title": "Diagnostic evaluation of urinary lipoarabinomannan at an Ethiopian tuberculosis centre.",
+   "year": 2001
+  },
+  {
+   "pmid": "16139316",
+   "doi": "10.1016/j.trstmh.2005.04.014",
+   "title": "Detection of mycobacterial lipoarabinomannan with an antigen-capture ELISA in unprocessed urine of Tanzanian patients with suspected tuberculosis.",
+   "year": 2005
+  },
+  {
+   "pmid": "19692904",
+   "doi": "10.1097/qai.0b013e3181b98430",
+   "title": "Diagnostic accuracy of a urine lipoarabinomannan test for tuberculosis in hospitalized patients in a High HIV prevalence setting.",
+   "year": 2009
+  },
+  {
+   "pmid": "22710609",
+   "doi": "10.5588/ijtld.11.0614",
+   "title": "Diagnostic accuracy of induced sputum LAM ELISA for tuberculosis diagnosis in sputum-scarce patients.",
+   "year": 2012
+  },
+  {
+   "pmid": "23825194",
+   "doi": "10.1128/cvi.00375-13",
+   "title": "Modification of clearview tuberculosis (TB) enzyme-linked immunosorbent assay for TB patients not infected with HIV.",
+   "year": 2013
+  },
+  {
+   "pmid": "19723379",
+   "doi": null,
+   "title": "Blinded evaluation of commercial urinary lipoarabinomannan for active tuberculosis: a pilot study.",
+   "year": 2009
+  },
+  {
+   "pmid": "1401008",
+   "doi": "10.1128/jcm.30.9.2415-2418.1992",
+   "title": "Detection of lipoarabinomannan as a diagnostic test for tuberculosis.",
+   "year": 1992
+  },
+  {
+   "pmid": "11928861",
+   "doi": "10.1080/00365540110077263",
+   "title": "Circulating antibodies to lipoarabinomannan in relation to sputum microscopy, clinical features and urinary anti-lipoarabinomannan detection in pulmonary tuberculosis.",
+   "year": 2002
+  },
+  {
+   "pmid": "24274710",
+   "doi": "10.3109/00365548.2013.853133",
+   "title": "Reasons for false-positive lipoarabinomannan ELISA results in a Tanzanian population.",
+   "year": 2014
+  },
+  {
+   "pmid": "22412939",
+   "doi": "10.1371/journal.pone.0032876",
+   "title": "Test characteristics of urinary lipoarabinomannan and predictors of mortality among hospitalized HIV-infected tuberculosis suspects in Tanzania.",
+   "year": 2012
+  },
+  {
+   "pmid": "25000489",
+   "doi": "10.1371/journal.pone.0101459",
+   "title": "Point-of-care lateral flow assays for tuberculosis and cryptococcal antigenuria predict death in HIV infected adults in Uganda.",
+   "year": 2014
+  },
+  {
+   "pmid": "24675585",
+   "doi": "10.1097/qai.0000000000000151",
+   "title": "Diagnostic accuracy of a rapid urine lipoarabinomannan test for tuberculosis in HIV-infected adults.",
+   "year": 2014
+  },
+  {
+   "pmid": "21996695",
+   "doi": "10.1093/infdis/jir450",
+   "title": "Adjunctive tests for diagnosis of tuberculosis: serology, ELISPOT for site-specific lymphocytes, urinary lipoarabinomannan, string test, and fine needle aspiration.",
+   "year": 2011
+  },
+  {
+   "pmid": "23390504",
+   "doi": "10.1371/journal.pone.0054875",
+   "title": "Can point-of-care urine LAM strip testing for tuberculosis add value to clinical decision making in hospitalised HIV-infected persons?",
+   "year": 2013
+  },
+  {
+   "pmid": "21203513",
+   "doi": "10.1371/journal.pone.0015664",
+   "title": "Comparison of a clinical prediction rule and a LAM antigen-detection assay for the rapid diagnosis of TBM in a high HIV prevalence setting.",
+   "year": 2010
+  },
+  {
+   "pmid": "19277111",
+   "doi": "10.1371/journal.pone.0004689",
+   "title": "Clinical diagnostic utility of IP-10 and LAM antigen levels for the diagnosis of tuberculous pleural effusions in a high burden setting.",
+   "year": 2009
+  },
+  {
+   "pmid": "22536883",
+   "doi": "10.1186/1471-2334-12-103",
+   "title": "Point-of-care detection of lipoarabinomannan (LAM) in urine for diagnosis of HIV-associated tuberculosis: a state of the art review.",
+   "year": 2012
+  },
+  {
+   "pmid": "21963941",
+   "doi": "10.1097/qai.0b013e31823801de",
+   "title": "Urinary lipoarabinomannan as predictor for the tuberculosis immune reconstitution inflammatory syndrome.",
+   "year": 2011
+  },
+  {
+   "pmid": "22015305",
+   "doi": "10.1016/s1473-3099(11)70251-1",
+   "title": "Diagnostic accuracy of a low-cost, urine antigen, point-of-care screening assay for HIV-associated pulmonary tuberculosis before antiretroviral therapy: a descriptive study.",
+   "year": 2012
+  },
+  {
+   "pmid": "22568711",
+   "doi": "10.2217/fmb.12.34",
+   "title": "Antigen detection as a point-of-care test for TB: the case of lipoarabinomannan.",
+   "year": 2012
+  },
+  {
+   "pmid": "19878608",
+   "doi": "10.1186/1743-8454-6-13",
+   "title": "Utility of a novel lipoarabinomannan assay for the diagnosis of tuberculous meningitis in a resource-poor high-HIV prevalence setting.",
+   "year": 2009
+  },
+  {
+   "pmid": "21247063",
+   "doi": "10.1021/pr101070j",
+   "title": "Single-molecule detection on a protein-array assay platform for the exposure of a tuberculosis antigen.",
+   "year": 2011
+  },
+  {
+   "pmid": "25075867",
+   "doi": "10.1371/journal.pone.0103285",
+   "title": "Prognostic value of a quantitative analysis of lipoarabinomannan in urine from patients with HIV-associated tuberculosis.",
+   "year": 2014
+  },
+  {
+   "pmid": "24168211",
+   "doi": "10.1186/1741-7015-11-231",
+   "title": "HIV-associated tuberculosis: relationship between disease severity and the sensitivity of new sputum-based and urine-based diagnostic assays.",
+   "year": 2013
+  }
+ ],
+ "provenance": {
+  "collection": "CLEF eHealth 2019 TAR, Task 2, training set, DTA",
+  "source": "https://github.com/CLEF-TAR/tar",
+  "commit": "dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20",
+  "files": [
+   "2019-TAR/Task2/Training/DTA/topics/CD011420",
+   "2019-TAR/Task2/Training/DTA/qrels/full.train.dta.abs.2019.qrels",
+   "2019-TAR/Task2/Training/DTA/qrels/full.train.dta.content.2019.qrels",
+   "2019-TAR/Task1/Training/DTA/protocols/CD011420"
+  ],
+  "licence": "MIT (Copyright (c) 2017 Leif Azzopardi)",
+  "included_means": "kept in the final review (content-level qrels)",
+  "screened_in_means": "kept at title and abstract screening (abstract-level qrels)",
+  "metadata": "NCBI E-utilities esummary, 2026-10-31"
+ }
+}

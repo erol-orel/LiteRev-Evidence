@@ -1,0 +1,865 @@
+{
+ "id": "CD011787",
+ "title": "Parents' and informal caregivers' views and experiences of communication about routine childhood vaccination: a synthesis of qualitative evidence",
+ "kind": "Qualitative",
+ "reference_query": "Immunization/\nImmunization Programs/\nImmunization, Schedule/\nVaccination/\nMass Vaccination/\nVaccines/\nor/1-6\nChild/\nChild, Preschool/\nInfant/\nexp Infant, Newborn/\nChild Care/\nInfant Care/\nChild Welfare/\nMothers/\nPregnant Women/\nFathers/\nParents/\n(child* or infant* or newborn* or new born* or neonat* or baby or babies or toddler*).ti,ab.\n(mother* or pregnant women or father* or parent*).ti,ab.\nParenting/\nMaternal Behavior/\nPaternal Behavior/\nor/8-23\nCorrespondence as Topic/\nCommunication/\nCommunication Barriers/\nHealth Communication/\nPersuasive Communication/\nPropaganda/\nCommunications Media/\nMass Media/\nInternet/\nBlogging/\nSocial Media/\nSocial Networking/\nRadio/\nTelevision/\nTelephone/\nCellular Phone/\nText Messaging/\nElectronic Mail/\nAnswering Services/\nReminder Systems/\nHotlines/\nHealth Promotion/\nSocial Marketing/\n\"Marketing of Health Services\"/\nHealth Education/\nCounseling/\nMotivation/\nInformation Dissemination/\nConsumer Health Information/\nPatient Education as Topic/\nPamphlets/\nInformation Literacy/\nHealth Literacy/\nInformation Seeking Behavior/\nKnowledge/\nComprehension/\nHealth Knowledge, Attitudes, Practice/\nAttitude to Health/\nPatient Acceptance of Health Care/\n\"Power (Psychology)\"/\nDecision Making/\nDecision Support Techniques/\nUncertainty/\nPerception/\nor/25-68\n7 and 24 and 69\n((communicat* or inform* or rumor* or promot* or discuss* or persua* or motivat* or empower* or counsel* or educat*) and (vaccin* or revaccinat* or immuniz* or immunis*)).ti.\n((communicat* or inform* or rumor* or promot* or discuss* or persua* or motivat* or empower* or counsel* or educat*) adj6 (vaccinat* or revaccinat* or immuniz* or immunis*)).ab.\n((mass media or media campaign* or social media? or network* or net work* or telephon* or phone* or hotline* or hot line* or answering service* or reminder? or radio or television or online or on line web or internet or e mail* or sms or text message* or messaging or blog? or blogging or face book or facebook or twitter or e health or m health or pamphlet? or brochure? or booklet?) and (vaccin* or revaccinat* or immuniz* or immunis*)).ti.\n((mass media or media campaign* or social media? or network* or net work* or telephon* or phone* or hotline* or hot line* or answering service* or reminder? or radio or television or online or on line web or internet or e mail* or sms or text message* or messaging or blog? or blogging or face book or facebook or twitter or e health or m health or pamphlet? or brochure? or booklet?) adj6 (vaccin* or revaccinat* or immuniz* or immunis*)).ab.\n((decide or deciding or decision* or consent*) and (vaccin* or revaccinat* or immuniz* or immunis*)).ti.\n((decide or deciding or decision* or consent*) adj6 (vaccinat* or revaccinat* or immuniz* or immunis*)).ab.\n((understand* or comprehen* or knowledge or skill or skills or literacy) and (vaccin* or revaccinat* or immuniz* or immunis*)).ti.\n((understand* or comprehen* or knowledge or skill or skills or literacy) adj6 (vaccinat* or revaccinat* or immuniz* or immunis*)).ab.\n((attitud* or perception* or perceiv* or aware* or uncertain* or hesitan*) and (vaccin* or revaccinat* or immuniz* or immunis*)).ti.\n((attitud* or perception* or perceiv* or aware* or uncertain* or hesitan*) adj6 (vaccin* or revaccinat* or immuniz* or immunis*)).ab.\n((accept* or willing* or concern or concerns or concerned or objection? or against or reject or refus* or resist* or anxiety or anxious or feeling? or emotion*) and (vaccin* or revaccinat* or immuniz* or immunis*)).ti.\n((accept* or willing* or concern or concerns or concerned or objection? or against or reject or refus* or resist* or anxiety or anxious or feeling? or emotion*) adj6 (vaccin* or revaccinat* or immuniz* or immunis*)).ab.\nor/71-82\n83 and 24\n70 or 84\nlimit 85 to \"qualitative (maximizes sensitivity)\"\nQualitative Research/ or Interviews as Topic/ or (qualitative or group discussion? or focus group? or themes).ti,ab.\n85 and 87\n86 or 88\nexp Animals/\nHumans/\n90 not (90 and 91)\nreview.pt.\nmeta analysis.pt.\nnews.pt.\ncomment.pt.\neditorial.pt.\ncochrane database of systematic reviews.jn.\ncomment on.cm.\n(systematic review or literature review).ti.\nor/92-100\n89 not 101\nlimit 102 to (danish or english or french or norwegian or swedish)\nlimit 103 to ED=19460101-20160830",
+ "reference_query_syntax": "ovid",
+ "search_window": {
+  "start": "1946-01-01",
+  "end": "2016-08-30",
+  "field": "ed"
+ },
+ "candidates": 4369,
+ "included": [
+  {
+   "pmid": "17959583",
+   "doi": "10.1093/her/cym065",
+   "title": "Developing tailored immunization materials for concerned mothers.",
+   "year": 2008
+  },
+  {
+   "pmid": "15926642",
+   "doi": null,
+   "title": "Factors influencing African-American mothers' concerns about immunization safety: a summary of focus group findings.",
+   "year": 2005
+  },
+  {
+   "pmid": "22230590",
+   "doi": "10.1016/j.vaccine.2011.12.127",
+   "title": "U.K. parents' decision-making about measles-mumps-rubella (MMR) vaccine 10 years after the MMR-autism controversy: a qualitative analysis.",
+   "year": 2012
+  },
+  {
+   "pmid": "15239914",
+   "doi": null,
+   "title": "Managing controversy through consultation: a qualitative study of communication and trust around MMR vaccination decisions.",
+   "year": 2004
+  },
+  {
+   "pmid": "23209917",
+   "doi": "10.1155/2012/175694",
+   "title": "Factors that influence vaccination decision-making by parents who visit an anthroposophical child welfare center: a focus group study.",
+   "year": 2012
+  },
+  {
+   "pmid": "24137033",
+   "doi": "10.1177/0009922813506608",
+   "title": "Parent perspectives on the design of a personal online pediatric immunization record.",
+   "year": 2014
+  },
+  {
+   "pmid": "17391507",
+   "doi": "10.1186/1471-2458-7-42",
+   "title": "Parents' champions vs. vested interests: who do parents believe about MMR? A qualitative study.",
+   "year": 2007
+  },
+  {
+   "pmid": "18384249",
+   "doi": null,
+   "title": "Rural parents' perspectives about information on child immunization.",
+   "year": 2008
+  },
+  {
+   "pmid": "26328551",
+   "doi": "10.1186/s12889-015-2200-9",
+   "title": "Addressing issues of vaccination literacy and psychological empowerment in the measles-mumps-rubella (MMR) vaccination decision-making: a qualitative study.",
+   "year": 2015
+  },
+  {
+   "pmid": "25200366",
+   "doi": "10.1177/0009922814548838",
+   "title": "Parents' choices and rationales for alternative vaccination schedules: a qualitative study.",
+   "year": 2015
+  },
+  {
+   "pmid": "16651306",
+   "doi": "10.1542/peds.2005-1728",
+   "title": "Qualitative analysis of mothers' decision-making about vaccines for infants: the importance of trust.",
+   "year": 2006
+  },
+  {
+   "pmid": "21942999",
+   "doi": "10.1186/1471-2458-11-723",
+   "title": "More support for mothers: a qualitative study on factors affecting immunisation behaviour in Kampala, Uganda.",
+   "year": 2011
+  },
+  {
+   "pmid": "19961504",
+   "doi": "10.1111/j.1365-2214.2009.01020.x",
+   "title": "Parents' views about pre-school immunization: an interview study in southern England.",
+   "year": 2010
+  },
+  {
+   "pmid": "20722796",
+   "doi": "10.1111/j.1365-2648.2010.05403.x",
+   "title": "What informs parents' decision-making about childhood vaccinations?",
+   "year": 2010
+  },
+  {
+   "pmid": "17850931",
+   "doi": "10.1016/j.vaccine.2007.08.008",
+   "title": "'It's just the normal thing to do': exploring parental decision-making about the 'five-in-one' vaccine.",
+   "year": 2007
+  },
+  {
+   "pmid": "27335987",
+   "doi": "10.1177/2333794x15616332",
+   "title": "Identifying Parents Who Are Amenable to Pro-Vaccination Conversations.",
+   "year": 2015
+  },
+  {
+   "pmid": "18853886",
+   "doi": null,
+   "title": "Parents' difficulties with decisions about childhood immunisation.",
+   "year": 2008
+  },
+  {
+   "pmid": "22182354",
+   "doi": "10.1186/1471-2458-11-943",
+   "title": "Making sense of perceptions of risk of diseases and vaccinations: a qualitative study combining models of health beliefs, decision-making and risk perception.",
+   "year": 2011
+  },
+  {
+   "pmid": "24076175",
+   "doi": "10.1016/j.vaccine.2013.08.104",
+   "title": "How parents make decisions about their children's vaccinations.",
+   "year": 2013
+  },
+  {
+   "pmid": "18463280",
+   "doi": "10.1258/jrsm.2008.070363",
+   "title": "Perceptions of childhood immunization in a minority community: qualitative study.",
+   "year": 2008
+  },
+  {
+   "pmid": "17090559",
+   "doi": "10.1093/eurpub/ckl250",
+   "title": "The barriers against childhood immunizations: a qualitative research among socio-economically disadvantaged mothers.",
+   "year": 2007
+  },
+  {
+   "pmid": "25333802",
+   "doi": "10.1097/nmc.0000000000000081",
+   "title": "Health promotion text blasts for minority adolescent mothers.",
+   "year": 2014
+  },
+  {
+   "pmid": "17293012",
+   "doi": "10.1016/j.vaccine.2007.01.082",
+   "title": "Vaccine safety perceptions and experience with adverse events following immunization in Kazakhstan and Uzbekistan: a summary of key informant interviews and focus groups.",
+   "year": 2007
+  },
+  {
+   "pmid": "11761204",
+   "doi": null,
+   "title": "Parents' perspectives on the MMR immunisation: a focus group study.",
+   "year": 2001
+  },
+  {
+   "pmid": "26285195",
+   "doi": "10.17269/cjph.106.4803",
+   "title": "\"If they tell me to get it, I'll get it. If they don't...\": Immunization decision-making processes of immigrant mothers.",
+   "year": 2015
+  },
+  {
+   "pmid": "9659770",
+   "doi": "10.1111/j.1467-842x.1998.tb01411.x",
+   "title": "Vaccine preventable diseases and immunisations: a qualitative study of mothers' perceptions of severity, susceptibility, benefits and barriers.",
+   "year": 1998
+  },
+  {
+   "pmid": "25188870",
+   "doi": "10.3109/01460862.2014.951131",
+   "title": "Maternal concerns about immunization over 0-24 month children: a qualitative research.",
+   "year": 2014
+  },
+  {
+   "pmid": "23050003",
+   "doi": "10.1371/journal.pone.0046274",
+   "title": "Fatigue and fear with shifting polio eradication strategies in India: a study of social resistance to vaccination.",
+   "year": 2012
+  }
+ ],
+ "screened_in": [
+  {
+   "pmid": "22333837",
+   "doi": "10.1186/1471-2458-12-128",
+   "title": "An exploratory qualitative assessment of factors influencing childhood vaccine providers' intention to recommend immunization in the Netherlands.",
+   "year": 2012
+  },
+  {
+   "pmid": "17376937",
+   "doi": "10.1136/adc.2006.109686",
+   "title": "MMR: marginalised, misrepresented and rejected? Autism: a focus group study.",
+   "year": 2007
+  },
+  {
+   "pmid": "17959583",
+   "doi": "10.1093/her/cym065",
+   "title": "Developing tailored immunization materials for concerned mothers.",
+   "year": 2008
+  },
+  {
+   "pmid": "10879368",
+   "doi": "10.1525/maq.2000.14.2.159",
+   "title": "Sterilizing vaccines or the politics of the womb: retrospective study of a rumor in Cameroon.",
+   "year": 2000
+  },
+  {
+   "pmid": "15926642",
+   "doi": null,
+   "title": "Factors influencing African-American mothers' concerns about immunization safety: a summary of focus group findings.",
+   "year": 2005
+  },
+  {
+   "pmid": "10823970",
+   "doi": "10.1016/s0891-5245(00)70022-8",
+   "title": "Factors influencing the immunization status of children in a rural setting.",
+   "year": 2000
+  },
+  {
+   "pmid": "21734767",
+   "doi": "10.2471/blt.10.084244",
+   "title": "Barriers to immunization among children of migrant workers from Myanmar living in Tak province, Thailand.",
+   "year": 2011
+  },
+  {
+   "pmid": "20566520",
+   "doi": "10.1177/1010539509342119",
+   "title": "Programmatic aspects of dropouts in child vaccination in Bangladesh: findings from a prospective study.",
+   "year": 2011
+  },
+  {
+   "pmid": "22230590",
+   "doi": "10.1016/j.vaccine.2011.12.127",
+   "title": "U.K. parents' decision-making about measles-mumps-rubella (MMR) vaccine 10 years after the MMR-autism controversy: a qualitative analysis.",
+   "year": 2012
+  },
+  {
+   "pmid": "15239914",
+   "doi": null,
+   "title": "Managing controversy through consultation: a qualitative study of communication and trust around MMR vaccination decisions.",
+   "year": 2004
+  },
+  {
+   "pmid": "18295940",
+   "doi": "10.1016/j.vaccine.2008.01.011",
+   "title": "Parents' vaccination comprehension and decisions.",
+   "year": 2008
+  },
+  {
+   "pmid": "20815995",
+   "doi": "10.1071/py10002",
+   "title": "A picture speaks a thousand words: evaluation of a pictorial post-vaccination care resource in Australia.",
+   "year": 2010
+  },
+  {
+   "pmid": "18093700",
+   "doi": "10.1016/j.vaccine.2007.11.001",
+   "title": "European citizens' opinions on immunisation.",
+   "year": 2008
+  },
+  {
+   "pmid": "23711160",
+   "doi": "10.1186/1471-2458-13-511",
+   "title": "The role of religious leaders in promoting acceptance of vaccination within a minority group: a qualitative study.",
+   "year": 2013
+  },
+  {
+   "pmid": "21168211",
+   "doi": "10.1016/j.evalprogplan.2010.10.005",
+   "title": "Evaluability Assessment of an immunization improvement strategy in rural Burkina Faso: intervention theory versus reality, information need and evaluations.",
+   "year": 2011
+  },
+  {
+   "pmid": "22300721",
+   "doi": "10.1016/j.vaccine.2012.01.049",
+   "title": "Barriers to and facilitators of child influenza vaccine - perspectives from parents, teens, marketing and healthcare professionals.",
+   "year": 2012
+  },
+  {
+   "pmid": "15532760",
+   "doi": null,
+   "title": "Perceptions of childhood immunisations in rural Transkei--a qualitative study.",
+   "year": 2004
+  },
+  {
+   "pmid": "10818657",
+   "doi": null,
+   "title": "Vaccine, yes; injection, no: maternal responses to the introduction of Haemophilus influenzae type b (Hib) vaccine.",
+   "year": 1999
+  },
+  {
+   "pmid": "25252540",
+   "doi": null,
+   "title": "Early vaccination: what dissuades parents from vaccinating their children?",
+   "year": 2014
+  },
+  {
+   "pmid": "18647132",
+   "doi": "10.1071/he08161",
+   "title": "Tapping midwives' views about the neonatal hepatitis B vaccine: how welcome is a move towards a health promoting orientation?",
+   "year": 2008
+  },
+  {
+   "pmid": "12752911",
+   "doi": "10.1046/j.1466-7657.2003.00147.x",
+   "title": "Expectations of the child health nurse in Sweden: two perspectives.",
+   "year": 2003
+  },
+  {
+   "pmid": "17381813",
+   "doi": "10.1111/j.1467-9566.2007.00544.x",
+   "title": "'Trusting blindly can be the biggest risk of all': organised resistance to childhood vaccination in the UK.",
+   "year": 2007
+  },
+  {
+   "pmid": "19828058",
+   "doi": "10.1186/1472-698x-9-s1-s14",
+   "title": "Determinants of parents' reticence toward vaccination in urban areas in Benin (West Africa).",
+   "year": 2009
+  },
+  {
+   "pmid": "23209917",
+   "doi": "10.1155/2012/175694",
+   "title": "Factors that influence vaccination decision-making by parents who visit an anthroposophical child welfare center: a focus group study.",
+   "year": 2012
+  },
+  {
+   "pmid": "21244560",
+   "doi": "10.1111/j.1440-1754.2010.01956.x",
+   "title": "Maternal reasons for non-immunisation and partial immunisation in northern Nigeria.",
+   "year": 2011
+  },
+  {
+   "pmid": "9452710",
+   "doi": "10.1001/archpedi.152.1.65",
+   "title": "What mothers in the Women, Infants, and Children (WIC) program feel about WIC and immunization linkage activities. A summary of focus groups in Wisconsin.",
+   "year": 1998
+  },
+  {
+   "pmid": "24137033",
+   "doi": "10.1177/0009922813506608",
+   "title": "Parent perspectives on the design of a personal online pediatric immunization record.",
+   "year": 2014
+  },
+  {
+   "pmid": "17391507",
+   "doi": "10.1186/1471-2458-7-42",
+   "title": "Parents' champions vs. vested interests: who do parents believe about MMR? A qualitative study.",
+   "year": 2007
+  },
+  {
+   "pmid": "19736365",
+   "doi": null,
+   "title": "Deconstructing social resistance to pulse polio campaign in two North Indian districts.",
+   "year": 2009
+  },
+  {
+   "pmid": "22852838",
+   "doi": "10.1186/1472-6963-12-231",
+   "title": "How healthcare professionals respond to parents with religious objections to vaccination: a qualitative study.",
+   "year": 2012
+  },
+  {
+   "pmid": "18384249",
+   "doi": null,
+   "title": "Rural parents' perspectives about information on child immunization.",
+   "year": 2008
+  },
+  {
+   "pmid": "26328551",
+   "doi": "10.1186/s12889-015-2200-9",
+   "title": "Addressing issues of vaccination literacy and psychological empowerment in the measles-mumps-rubella (MMR) vaccination decision-making: a qualitative study.",
+   "year": 2015
+  },
+  {
+   "pmid": "19124332",
+   "doi": "10.1177/1010539508327030",
+   "title": "Child immunization coverage in rural hard-to-reach Haor areas of Bangladesh: possible alternative strategies.",
+   "year": 2009
+  },
+  {
+   "pmid": "25200366",
+   "doi": "10.1177/0009922814548838",
+   "title": "Parents' choices and rationales for alternative vaccination schedules: a qualitative study.",
+   "year": 2015
+  },
+  {
+   "pmid": "15909755",
+   "doi": null,
+   "title": "Assessment of functioning of Pulse Polio Kendras and house to house activity in Delhi: is there any scope for improvement?",
+   "year": 2003
+  },
+  {
+   "pmid": "17181497",
+   "doi": "10.5694/j.1326-5377.2006.tb00720.x",
+   "title": "Community perceptions about infectious disease risk posed by new arrivals: A qualitative study.",
+   "year": 2006
+  },
+  {
+   "pmid": "25363481",
+   "doi": "10.1080/17441692.2014.972967",
+   "title": "Designing the Expanded Programme on Immunisation (EPI) as a service: Prioritising patients over administrative logic.",
+   "year": 2014
+  },
+  {
+   "pmid": "18457065",
+   "doi": "10.1177/003335490812300205",
+   "title": "Measles outbreak associated with a church congregation: a study of immunization attitudes of congregation members.",
+   "year": 2008
+  },
+  {
+   "pmid": "17291321",
+   "doi": "10.1111/j.1365-2214.2006.00647.x",
+   "title": "Gaps in parental understandings and experiences of vaccine-preventable diseases: a qualitative study.",
+   "year": 2007
+  },
+  {
+   "pmid": "16651306",
+   "doi": "10.1542/peds.2005-1728",
+   "title": "Qualitative analysis of mothers' decision-making about vaccines for infants: the importance of trust.",
+   "year": 2006
+  },
+  {
+   "pmid": "16581162",
+   "doi": "10.1016/j.vaccine.2006.03.003",
+   "title": "'Combined vaccines are like a sudden onslaught to the body's immune system': parental concerns about vaccine 'overload' and 'immune-vulnerability'.",
+   "year": 2006
+  },
+  {
+   "pmid": "7550808",
+   "doi": "10.1001/archpedi.1995.02170230024003",
+   "title": "What mothers say about why poor children fall behind on immunizations. A summary of focus groups in North Carolina.",
+   "year": 1995
+  },
+  {
+   "pmid": "18693373",
+   "doi": null,
+   "title": "Social determinants and polio 'endgame': a qualitative study in high risk districts of India.",
+   "year": 2008
+  },
+  {
+   "pmid": "21942999",
+   "doi": "10.1186/1471-2458-11-723",
+   "title": "More support for mothers: a qualitative study on factors affecting immunisation behaviour in Kampala, Uganda.",
+   "year": 2011
+  },
+  {
+   "pmid": "19051114",
+   "doi": "10.1080/10810730802487463",
+   "title": "Development of vaccine risk communication messages using risk comparisons and mathematical modeling.",
+   "year": 2008
+  },
+  {
+   "pmid": "19961504",
+   "doi": "10.1111/j.1365-2214.2009.01020.x",
+   "title": "Parents' views about pre-school immunization: an interview study in southern England.",
+   "year": 2010
+  },
+  {
+   "pmid": "2073715",
+   "doi": null,
+   "title": "Application of multiple methods to study the immunization programme in an urban area of Guinea.",
+   "year": 1990
+  },
+  {
+   "pmid": "19893825",
+   "doi": null,
+   "title": "Improving childhood immunisation coverage rates--evaluation of a divisional program.",
+   "year": 2009
+  },
+  {
+   "pmid": "22338289",
+   "doi": "10.1111/j.1548-1387.2011.01179.x",
+   "title": "Vaccination campaigns in postsocialist Ukraine: health care providers navigating uncertainty.",
+   "year": 2011
+  },
+  {
+   "pmid": "23226894",
+   "doi": "10.2471/blt.12.106260",
+   "title": "Parental perceptions surrounding polio and self-reported non-participation in polio supplementary immunization activities in Karachi, Pakistan: a mixed methods study.",
+   "year": 2012
+  },
+  {
+   "pmid": "24005660",
+   "doi": "10.12968/bjon.2013.22.15.893",
+   "title": "Influencing factors in MMR immunisation decision making.",
+   "year": 2013
+  },
+  {
+   "pmid": "16878519",
+   "doi": null,
+   "title": "Parental views on the introduction of an infant pneumococcal vaccine.",
+   "year": 2006
+  },
+  {
+   "pmid": "20722796",
+   "doi": "10.1111/j.1365-2648.2010.05403.x",
+   "title": "What informs parents' decision-making about childhood vaccinations?",
+   "year": 2010
+  },
+  {
+   "pmid": "23964059",
+   "doi": "10.1177/1049732313501891",
+   "title": "Vaccine perceptions among Oregon health care providers.",
+   "year": 2013
+  },
+  {
+   "pmid": "16765498",
+   "doi": "10.1016/j.socscimed.2006.04.025",
+   "title": "Perspectives on polio and immunization in Northern Nigeria.",
+   "year": 2006
+  },
+  {
+   "pmid": "10886801",
+   "doi": "10.1046/j.1365-3156.2000.00560.x",
+   "title": "Causes of low attendance at national immunization days for polio eradication in Bushenyi district, Uganda.",
+   "year": 2000
+  },
+  {
+   "pmid": "17850931",
+   "doi": "10.1016/j.vaccine.2007.08.008",
+   "title": "'It's just the normal thing to do': exploring parental decision-making about the 'five-in-one' vaccine.",
+   "year": 2007
+  },
+  {
+   "pmid": "26458802",
+   "doi": "10.1016/j.vaccine.2015.09.092",
+   "title": "I Immunise: An evaluation of a values-based campaign to change attitudes and beliefs.",
+   "year": 2015
+  },
+  {
+   "pmid": "19261156",
+   "doi": "10.1111/j.1525-1446.2009.00768.x",
+   "title": "Vaccination competence.",
+   "year": 2009
+  },
+  {
+   "pmid": "27335987",
+   "doi": "10.1177/2333794x15616332",
+   "title": "Identifying Parents Who Are Amenable to Pro-Vaccination Conversations.",
+   "year": 2015
+  },
+  {
+   "pmid": "17945010",
+   "doi": "10.1186/1471-2431-7-32",
+   "title": "A qualitative assessment of factors influencing acceptance of a new rotavirus vaccine among health care providers and consumers.",
+   "year": 2007
+  },
+  {
+   "pmid": "18853886",
+   "doi": null,
+   "title": "Parents' difficulties with decisions about childhood immunisation.",
+   "year": 2008
+  },
+  {
+   "pmid": "12519289",
+   "doi": "10.1046/j.1365-2648.2003.02507.x",
+   "title": "Exploring childhood immunization uptake with First Nations mothers in north-western Ontario, Canada.",
+   "year": 2003
+  },
+  {
+   "pmid": "22672710",
+   "doi": "10.1186/1471-2458-12-408",
+   "title": "How orthodox protestant parents decide on the vaccination of their children: a qualitative study.",
+   "year": 2012
+  },
+  {
+   "pmid": "23457322",
+   "doi": "10.1136/bmjopen-2012-001905",
+   "title": "The interactions of ethical notions and moral values of immediate stakeholders of immunisation services in two Indian states: a qualitative study.",
+   "year": 2013
+  },
+  {
+   "pmid": "22182354",
+   "doi": "10.1186/1471-2458-11-943",
+   "title": "Making sense of perceptions of risk of diseases and vaccinations: a qualitative study combining models of health beliefs, decision-making and risk perception.",
+   "year": 2011
+  },
+  {
+   "pmid": "11098447",
+   "doi": "10.1111/j.1744-6155.2000.tb00105.x",
+   "title": "Insights on immunizations from caregivers of children receiving Medicaid-funded services.",
+   "year": 2000
+  },
+  {
+   "pmid": "18703263",
+   "doi": "10.1016/j.socscimed.2008.07.006",
+   "title": "'Avoiding harm to others' considerations in relation to parental measles, mumps and rubella (MMR) vaccination discussions - an analysis of an online chat forum.",
+   "year": 2008
+  },
+  {
+   "pmid": "16046042",
+   "doi": "10.1016/j.socscimed.2005.05.033",
+   "title": "'Between the demands of truth and government': health practitioners, trust and immunisation work.",
+   "year": 2006
+  },
+  {
+   "pmid": "21660604",
+   "doi": "10.1007/s10995-011-0826-5",
+   "title": "A qualitative analysis of vaccine safety perceptions and concerns among caretakers in Uganda.",
+   "year": 2012
+  },
+  {
+   "pmid": "20045099",
+   "doi": "10.1016/j.vaccine.2009.12.022",
+   "title": "A postmodern Pandora's box: anti-vaccination misinformation on the Internet.",
+   "year": 2010
+  },
+  {
+   "pmid": "26319742",
+   "doi": "10.1016/j.vaccine.2015.08.064",
+   "title": "On pins and needles: how vaccines are portrayed on Pinterest.",
+   "year": 2015
+  },
+  {
+   "pmid": "19616497",
+   "doi": "10.1016/j.vaccine.2009.06.100",
+   "title": "Reasons for non-adherence to vaccination at mother and child care clinics (MCCs) in Lambaréné, Gabon.",
+   "year": 2009
+  },
+  {
+   "pmid": "10575782",
+   "doi": "10.1111/j.1467-842x.1999.tb01316.x",
+   "title": "A qualitative analysis of parental decision making for childhood immunisation.",
+   "year": 1999
+  },
+  {
+   "pmid": "22053765",
+   "doi": "10.1080/07370016.2011.615178",
+   "title": "Factors influencing parental decision making when parents choose to deviate from the standard pediatric immunization schedule.",
+   "year": 2011
+  },
+  {
+   "pmid": "11257989",
+   "doi": "10.1007/bf03404842",
+   "title": "Mothers' perceptions of childhood immunizations in First Nations communities of the Sioux Lookout Zone.",
+   "year": 2001
+  },
+  {
+   "pmid": "23666833",
+   "doi": "10.1177/1010539513486177",
+   "title": "Barriers to immunization among children of HIV-infected mothers in Kolkata, India: a qualitative study.",
+   "year": 2015
+  },
+  {
+   "pmid": "18281295",
+   "doi": "10.1093/fampra/cmn001",
+   "title": "Parents and nurses during the immunization of children--where is the power? A conversation analysis.",
+   "year": 2008
+  },
+  {
+   "pmid": "17214863",
+   "doi": "10.1111/j.1745-7599.2006.00185.x",
+   "title": "Barriers to immunizations: Multiethnic parents of under- and unimmunized children speak.",
+   "year": 2007
+  },
+  {
+   "pmid": "11824920",
+   "doi": "10.1016/s0277-9536(01)00130-7",
+   "title": "'The cold hard facts' immunisation and vaccine preventable diseases in Australia's newsprint media 1993-1998.",
+   "year": 2002
+  },
+  {
+   "pmid": "20009632",
+   "doi": "10.1097/phh.0b013e3181b0b8bc",
+   "title": "Qualitative analysis of immunization programs with most improved childhood vaccination coverage from 2001 to 2004.",
+   "year": 2010
+  },
+  {
+   "pmid": "8140450",
+   "doi": "10.1016/0277-9536(94)90393-x",
+   "title": "Social and psychological costs of preventive child health services in Haiti.",
+   "year": 1994
+  },
+  {
+   "pmid": "20692220",
+   "doi": "10.1016/j.vaccine.2010.07.077",
+   "title": "Factors affecting compliance with measles vaccination in Lao PDR.",
+   "year": 2010
+  },
+  {
+   "pmid": "24076175",
+   "doi": "10.1016/j.vaccine.2013.08.104",
+   "title": "How parents make decisions about their children's vaccinations.",
+   "year": 2013
+  },
+  {
+   "pmid": "17052810",
+   "doi": "10.1016/j.vaccine.2006.05.010",
+   "title": "What maintains parental support for vaccination when challenged by anti-vaccination messages? A qualitative study.",
+   "year": 2006
+  },
+  {
+   "pmid": "18463280",
+   "doi": "10.1258/jrsm.2008.070363",
+   "title": "Perceptions of childhood immunization in a minority community: qualitative study.",
+   "year": 2008
+  },
+  {
+   "pmid": "17090559",
+   "doi": "10.1093/eurpub/ckl250",
+   "title": "The barriers against childhood immunizations: a qualitative research among socio-economically disadvantaged mothers.",
+   "year": 2007
+  },
+  {
+   "pmid": "23974378",
+   "doi": "10.1353/hpu.2013.0127",
+   "title": "\"Necesita una vacuna\": what Spanish-speakers want in text-message immunization reminders.",
+   "year": 2013
+  },
+  {
+   "pmid": "7999218",
+   "doi": null,
+   "title": "How disease prevention fails without good communication.",
+   "year": 1994
+  },
+  {
+   "pmid": "17972971",
+   "doi": null,
+   "title": "Meningococcal B: tell me everything you know and everything you don't know. New Zealanders' decision-making regarding an immunisation programme.",
+   "year": 2007
+  },
+  {
+   "pmid": "16461176",
+   "doi": "10.1016/j.jmpt.2005.12.005",
+   "title": "Immunization and the chiropractor-patient interaction: a Western canadian study.",
+   "year": 2006
+  },
+  {
+   "pmid": "25847214",
+   "doi": "10.1111/maq.12214",
+   "title": "Social Cultivation of Vaccine Refusal and Delay among Waldorf (Steiner) School Parents.",
+   "year": 2015
+  },
+  {
+   "pmid": "19833982",
+   "doi": "10.2105/ajph.2009.161364",
+   "title": "Text4Health: a qualitative evaluation of parental readiness for text message immunization reminders.",
+   "year": 2009
+  },
+  {
+   "pmid": "11963513",
+   "doi": "10.1007/bf03404549",
+   "title": "Refusals and delay of immunization within southwest Alberta. Understanding alternative beliefs and religious perspectives.",
+   "year": 2002
+  },
+  {
+   "pmid": "25333802",
+   "doi": "10.1097/nmc.0000000000000081",
+   "title": "Health promotion text blasts for minority adolescent mothers.",
+   "year": 2014
+  },
+  {
+   "pmid": "19063650",
+   "doi": "10.5993/ajhb.33.3.7",
+   "title": "Parents questioning immunization: evaluation of an intervention.",
+   "year": 2009
+  },
+  {
+   "pmid": "19432597",
+   "doi": "10.1111/j.1365-2648.2009.04999.x",
+   "title": "Nurse and parent partnership during children's vaccinations: a conversation analysis.",
+   "year": 2009
+  },
+  {
+   "pmid": "17293012",
+   "doi": "10.1016/j.vaccine.2007.01.082",
+   "title": "Vaccine safety perceptions and experience with adverse events following immunization in Kazakhstan and Uzbekistan: a summary of key informant interviews and focus groups.",
+   "year": 2007
+  },
+  {
+   "pmid": "8419093",
+   "doi": "10.1177/000992289303200101",
+   "title": "Perceptions of vaccine efficacy, illness, and health among inner-city parents.",
+   "year": 1993
+  },
+  {
+   "pmid": "11761204",
+   "doi": null,
+   "title": "Parents' perspectives on the MMR immunisation: a focus group study.",
+   "year": 2001
+  },
+  {
+   "pmid": "16005122",
+   "doi": "10.1016/j.vaccine.2005.03.053",
+   "title": "The New Zealand national immunisation hotline--what are callers seeking?",
+   "year": 2005
+  },
+  {
+   "pmid": "24492016",
+   "doi": "10.1016/j.vaccine.2014.01.018",
+   "title": "Refusal of oral polio vaccine in northwestern Pakistan: a qualitative and quantitative study.",
+   "year": 2014
+  },
+  {
+   "pmid": "22230593",
+   "doi": "10.1016/j.vaccine.2011.12.129",
+   "title": "Characterizing providers' immunization communication practices during health supervision visits with vaccine-hesitant parents: a pilot study.",
+   "year": 2012
+  },
+  {
+   "pmid": "26285195",
+   "doi": "10.17269/cjph.106.4803",
+   "title": "\"If they tell me to get it, I'll get it. If they don't...\": Immunization decision-making processes of immigrant mothers.",
+   "year": 2015
+  },
+  {
+   "pmid": "19542268",
+   "doi": "10.1093/pubmed/fdp048",
+   "title": "Reaching every district (RED) approach to strengthen routine immunization services: evaluation in the African region, 2005.",
+   "year": 2010
+  },
+  {
+   "pmid": "9659770",
+   "doi": "10.1111/j.1467-842x.1998.tb01411.x",
+   "title": "Vaccine preventable diseases and immunisations: a qualitative study of mothers' perceptions of severity, susceptibility, benefits and barriers.",
+   "year": 1998
+  },
+  {
+   "pmid": "8513723",
+   "doi": null,
+   "title": "Female involvement in intervention programmes: the EPI experience in Saradidi, Kenya.",
+   "year": 1993
+  },
+  {
+   "pmid": "25188870",
+   "doi": "10.3109/01460862.2014.951131",
+   "title": "Maternal concerns about immunization over 0-24 month children: a qualitative research.",
+   "year": 2014
+  },
+  {
+   "pmid": "12848408",
+   "doi": "10.1093/pubmed/fdg034",
+   "title": "A qualitative investigation of vaccine risk perception amongst parents who immunize their children: a matter of public health concern.",
+   "year": 2003
+  },
+  {
+   "pmid": "15095772",
+   "doi": "10.1017/s026646230300062x",
+   "title": "Do participants understand a stated preference health survey? A qualitative approach to assessing validity.",
+   "year": 2003
+  },
+  {
+   "pmid": "23050003",
+   "doi": "10.1371/journal.pone.0046274",
+   "title": "Fatigue and fear with shifting polio eradication strategies in India: a study of social resistance to vaccination.",
+   "year": 2012
+  }
+ ],
+ "provenance": {
+  "collection": "CLEF eHealth 2019 TAR, Task 2, testing set, Qualitative",
+  "source": "https://github.com/CLEF-TAR/tar",
+  "commit": "dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20",
+  "files": [
+   "2019-TAR/Task2/Testing/Qualitative/topics/CD011787",
+   "2019-TAR/Task2/Testing/Qualitative/qrels/full.test.qualitative.abs.2019.qrels",
+   "2019-TAR/Task2/Testing/Qualitative/qrels/full.test.qualitative.content.2019.qrels"
+  ],
+  "licence": "MIT (Copyright (c) 2017 Leif Azzopardi)",
+  "included_means": "kept in the final review (content-level qrels)",
+  "screened_in_means": "kept at title and abstract screening (abstract-level qrels)",
+  "metadata": "NCBI E-utilities esummary, 2026-10-31"
+ }
+}
