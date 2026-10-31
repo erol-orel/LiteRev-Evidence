@@ -9,12 +9,16 @@
 #   API         : localhost:8000 (uvicorn main:app - code in /opt/literev-api/api/)
 #
 # Garanties :
-#   - un build frontend qui échoue ABORTE le déploiement (le site live reste intact)
+#   - le commit installé est celui que CI a testé (DEPLOY_SHA), sinon la tête de main
+#   - un build frontend qui échoue ABORTE le déploiement (le site live reste intact, et le
+#     code sur le disque revient à celui qui tourne)
 #   - bascule atomique du frontend (aucune fenêtre où le site est vide)
-#   - dépendances backend installées + migrations alembic appliquées
-#   - health check bloquant : un /health non OK fait échouer le déploiement
+#   - dépendances backend aux versions de constraints.txt + migrations alembic après le build
+#   - health check bloquant : une API qui tombe, ou se tait 10 min, fait revenir la version
+#     d'avant (code, dépendances, frontend) et échouer le déploiement
 #
-# Usage : bash /opt/literev-api/deploy.sh
+# Usage : bash /opt/literev-api/deploy.sh             (DEPLOY_SHA=<commit> pour un commit précis)
+#         bash /opt/literev-api/deploy.sh --rollback  (revenir à la version d'avant le dernier)
 # =============================================================
 set -euo pipefail
 
@@ -25,19 +29,154 @@ VENV_PY="$REPO_DIR/.venv/bin/python3"
 VENV_PIP="$REPO_DIR/.venv/bin/pip"
 [ -x "$VENV_PY" ] || VENV_PY="python3"
 [ -x "$VENV_PIP" ] || VENV_PIP="pip3"
+PREVIOUS="${NGINX_ROOT}.prev"               # le frontend d'avant la bascule (étape 6)
+FAILED_FRONTEND="${NGINX_ROOT}.failed"      # celui d'un déploiement rendu à l'ancien
+PREV_FILE="$REPO_DIR/.git/literev-deploy-prev"   # le commit que ce déploiement remplace
+
+# >>> deploy_rollback : rendre le code et le frontend d'avant quand le déploiement échoue
+# Avant le redémarrage, un échec (dépendances, build) laissait sur le disque un code que le
+# processus ne fait pas tourner, et que le redémarrage suivant aurait lancé sans l'avoir
+# essayé. Après lui, une API qui ne revenait pas laissait le site en panne jusqu'à une
+# intervention à la main. restore_previous rend le commit d'avant ($PREV_FILE, écrit à
+# l'étape 1), ses dépendances et, quand ce déploiement l'avait basculé, le frontend d'avant ;
+# puis, si on le lui demande, redémarre l'API et attend sa réponse. Le schéma reste : les
+# migrations et les DDL de démarrage ajoutent, et le code d'avant ignore ce qu'il ne lit pas.
+
+# Attend /health jusqu'à $1 s comptées depuis le redémarrage (HEALTH_WAITED), et rend la main
+# plus tôt quand le processus tombe ($2 : NRestarts lu juste après le redémarrage).
+wait_for_health() {
+  HEALTH=""
+  while [ "${HEALTH_WAITED:-0}" -lt "$1" ]; do
+    sleep 2
+    HEALTH_WAITED=$(( ${HEALTH_WAITED:-0} + 2 ))
+    HEALTH=$(curl -fsS --max-time 5 http://localhost:8000/health 2>/dev/null || true)
+    [ -n "$HEALTH" ] && return 0
+    if [ $((HEALTH_WAITED % 10)) -eq 0 ]; then
+      echo "  ... en attente de /health ($HEALTH_WAITED s, service $(systemctl is-active literev-api 2>/dev/null || true))"
+      if [ -n "${2:-}" ] && api_fell "$2"; then return 1; fi
+    fi
+  done
+  return 1
+}
+
+api_restarts() { systemctl show literev-api -p NRestarts --value 2>/dev/null || true; }
+
+# Vrai quand le processus est tombé depuis le redémarrage : arrêté, en échec, ou relancé par
+# systemd (NRestarts a monté). Un processus qui tourne sans être retombé démarre lentement.
+api_fell() {
+  local state now
+  state=$(systemctl is-active literev-api 2>/dev/null || true)
+  case "$state" in failed|inactive) return 0 ;; esac
+  now=$(api_restarts)
+  [ -n "$now" ] && [ -n "$1" ] && [ "$now" -gt "$1" ] 2>/dev/null
+}
+
+restore_previous() {   # $1 : la raison ; $2 = restart : redémarrer l'API et l'attendre
+  local prev head changed=0
+  prev=$(cat "$PREV_FILE" 2>/dev/null || true)
+  head=$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)
+  if [ -z "$prev" ]; then
+    echo "  RETOUR ARRIÈRE impossible ($1) : aucun commit d'avant noté dans $PREV_FILE"
+    return 1
+  fi
+  if [ "$prev" != "$head" ]; then
+    echo "  RETOUR ARRIÈRE ($1) : le code rendu à $(git -C "$REPO_DIR" log --oneline -1 "$prev")"
+    git -C "$REPO_DIR" reset -q --hard "$prev" || { echo "  ÉCHEC - git reset vers $prev"; return 1; }
+    if [ -f "$REPO_DIR/constraints.txt" ]; then
+      "$VENV_PIP" install -q -r "$REPO_DIR/requirements.txt" -c "$REPO_DIR/constraints.txt" \
+        || echo "  AVERTISSEMENT - les dépendances d'avant ne se sont pas réinstallées"
+    else
+      "$VENV_PIP" install -q -r "$REPO_DIR/requirements.txt" \
+        || echo "  AVERTISSEMENT - les dépendances d'avant ne se sont pas réinstallées"
+    fi
+    changed=1
+  fi
+  if [ "${FRONTEND_SWAPPED:-0}" = 1 ] && [ -d "$PREVIOUS" ]; then
+    rm -rf "$FAILED_FRONTEND"
+    if mv "$NGINX_ROOT" "$FAILED_FRONTEND" && mv "$PREVIOUS" "$NGINX_ROOT"; then
+      echo "  RETOUR ARRIÈRE ($1) : le frontend d'avant est servi (celui du déploiement en échec : $FAILED_FRONTEND)"
+    else
+      echo "  AVERTISSEMENT - le frontend d'avant n'a pas pu être remis en place"
+    fi
+    FRONTEND_SWAPPED=0
+    changed=1
+  fi
+  if [ "$changed" = 0 ]; then
+    echo "  RETOUR ARRIÈRE ($1) : rien à rendre, le code et le frontend sont déjà ceux d'avant"
+    return 0
+  fi
+  if [ "${2:-}" = restart ]; then
+    systemctl restart literev-api
+    HEALTH_WAITED=0
+    if wait_for_health 300; then
+      echo "  OK - la version d'avant répond : $(git -C "$REPO_DIR" log --oneline -1)"
+    else
+      echo "  ÉCHEC - la version d'avant ne répond pas non plus : lire le journal du service"
+      return 1
+    fi
+  fi
+  return 0
+}
+# <<< deploy_rollback
+
+# Le smoke test du workflow a échoué après un déploiement qui s'est dit réussi : la version
+# d'avant revient, code, dépendances et frontend, et l'API redémarre sur elle.
+if [ "${1:-}" = "--rollback" ]; then
+  echo "[rollback] Retour à la version d'avant le dernier déploiement..."
+  FRONTEND_SWAPPED=1
+  if restore_previous "le smoke test a échoué" restart; then exit 0; else exit 1; fi
+fi
 
 echo ""
 echo "========================================"
 echo "  LiteRev Deploy - $(date '+%Y-%m-%d %H:%M:%S')"
 echo "========================================"
 
-# ── 1. Git pull ───────────────────────────────────────────────
-echo "[1/8] Git pull..."
+# ── 1. Git : le commit testé ──────────────────────────────────
+echo "[1/8] Git : le commit à déployer..."
 cd "$REPO_DIR"
-git reset --hard HEAD          # discard any server-side manual edits
-git clean -fd                  # remove untracked files
-git pull origin main
-echo "  OK - $(git log --oneline -1)"
+# >>> deploy_commit : le commit que CI a testé, et celui qu'il remplace
+# Le job de déploiement passe DEPLOY_SHA, le commit de sa run (github.sha) : celui que CI a
+# testé. `git pull` prenait la tête de main de la minute, qui pouvait être un commit fusionné
+# depuis et pas encore testé. Sans DEPLOY_SHA (la commande manuelle `deploy`, un lancement à
+# la main), c'est la tête de main. Un commit qui n'est pas sur main est refusé. Le commit
+# remplacé est noté dans $PREV_FILE (git clean ne touche pas .git), pour le retour arrière.
+checkout_deploy_target() {
+  local target=origin/main
+  if [ -z "${DEPLOY_PREV_SHA:-}" ]; then
+    if [ -n "${DEPLOY_REEXEC:-}" ]; then
+      # Relancé par un deploy.sh d'avant ce bloc, qui a déjà tiré main : ORIG_HEAD est le
+      # commit que son `git pull` a remplacé.
+      DEPLOY_PREV_SHA=$(git rev-parse -q --verify ORIG_HEAD || git rev-parse HEAD)
+    else
+      DEPLOY_PREV_SHA=$(git rev-parse HEAD)
+    fi
+    export DEPLOY_PREV_SHA
+  fi
+  git reset -q --hard HEAD       # discard any server-side manual edits
+  git clean -fdq                 # remove untracked files
+  git fetch -q origin main
+  if [ -n "${DEPLOY_SHA:-}" ]; then
+    if ! printf '%s' "$DEPLOY_SHA" | grep -Eqx '[0-9a-f]{40}'; then
+      echo "  ÉCHEC - DEPLOY_SHA n'est pas un identifiant de commit complet : rien n'est déployé"
+      return 1
+    fi
+    if ! git merge-base --is-ancestor "$DEPLOY_SHA" origin/main 2>/dev/null; then
+      echo "  ÉCHEC - $DEPLOY_SHA n'est pas un commit de main : rien n'est déployé"
+      return 1
+    fi
+    target=$DEPLOY_SHA
+  fi
+  git reset -q --hard "$target"
+  printf '%s\n' "$DEPLOY_PREV_SHA" > "$PREV_FILE"
+  if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+    echo "  NOTE - main est déjà à $(git rev-parse --short origin/main) : ce déploiement installe le"
+    echo "  commit testé, $(git rev-parse --short HEAD) ; le déploiement suivant installera le sien"
+  fi
+}
+# <<< deploy_commit
+checkout_deploy_target
+echo "  OK - $(git log --oneline -1) (remplace $(git rev-parse --short "$DEPLOY_PREV_SHA"))"
 
 # Re-exec pour utiliser le deploy.sh fraichement tiré
 if [ -z "${DEPLOY_REEXEC:-}" ]; then
@@ -45,9 +184,21 @@ if [ -z "${DEPLOY_REEXEC:-}" ]; then
   exec bash "$REPO_DIR/deploy.sh"
 fi
 
+# Un échec avant le redémarrage (étapes 2 à 7) : le processus fait encore tourner le code
+# d'avant ; le disque et le frontend y reviennent avec lui.
+BEFORE_RESTART=1
+FRONTEND_SWAPPED=0
+on_deploy_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ "${BEFORE_RESTART:-0}" = 1 ]; then
+    restore_previous "échec avant le redémarrage, code $rc" || true
+  fi
+}
+trap on_deploy_exit EXIT
+
 # ── 2. Vérification syntaxe Python (tous les modules importés) ─
 echo "[2/8] Vérification syntaxe Python..."
-"$VENV_PY" -m compileall -q "$REPO_DIR"/*.py "$REPO_DIR"/scripts/*.py "$REPO_DIR"/tools/*.py
+"$VENV_PY" -m compileall -q "$REPO_DIR"/*.py "$REPO_DIR"/api/*.py "$REPO_DIR"/scripts/*.py "$REPO_DIR"/tools/*.py
 echo "  OK - $(cat $REPO_DIR/main.py $REPO_DIR/api/*.py | md5sum | cut -d' ' -f1)"
 
 # ── 3. Dépendances backend ────────────────────────────────────
@@ -57,23 +208,8 @@ echo "[3/8] Installation dépendances backend..."
 "$VENV_PIP" install -q -r "$REPO_DIR/requirements.txt" -c "$REPO_DIR/constraints.txt"
 echo "  OK"
 
-# ── 4. Migrations base de données ─────────────────────────────
-# Non bloquant : le schéma est aussi garanti au démarrage par les fonctions
-# _ensure_*() des modules api/. Un échec alembic est journalisé mais n'interrompt
-# pas le déploiement (l'app applique ses DDL idempotentes au boot).
-echo "[4/8] Migrations alembic (non bloquant)..."
-if [ -f "$REPO_DIR/alembic.ini" ]; then
-  if ( cd "$REPO_DIR" && "$VENV_PY" -m alembic upgrade head ); then
-    echo "  OK"
-  else
-    echo "  AVERTISSEMENT : alembic upgrade a échoué - on continue (DDL au boot)."
-  fi
-else
-  echo "  (pas d'alembic.ini, étape ignorée)"
-fi
-
-# ── 5. Build frontend (dans un répertoire temporaire) ─────────
-echo "[5/8] Build frontend..."
+# ── 4. Build frontend (dans un répertoire temporaire) ─────────
+echo "[4/8] Build frontend..."
 cd "$FRONTEND_DIR"
 npm ci --silent
 rm -rf "$FRONTEND_DIR/dist"
@@ -94,10 +230,25 @@ TITLE=$(grep -o '<title>.*</title>' "$FRONTEND_DIR/dist/index.html")
 BUNDLE=$(ls "$FRONTEND_DIR/dist/assets/"*.js 2>/dev/null | xargs -n1 basename | head -1 || true)
 echo "  OK - $TITLE | $BUNDLE"
 
+# ── 5. Migrations base de données ─────────────────────────────
+# Non bloquant : le schéma est aussi garanti au démarrage par les fonctions
+# _ensure_*() des modules api/. Un échec alembic est journalisé mais n'interrompt
+# pas le déploiement (l'app applique ses DDL idempotentes au boot). Après le build :
+# un build qui casse laisse la base telle que le code d'avant la connaît.
+echo "[5/8] Migrations alembic (non bloquant)..."
+if [ -f "$REPO_DIR/alembic.ini" ]; then
+  if ( cd "$REPO_DIR" && "$VENV_PY" -m alembic upgrade head ); then
+    echo "  OK"
+  else
+    echo "  AVERTISSEMENT : alembic upgrade a échoué - on continue (DDL au boot)."
+  fi
+else
+  echo "  (pas d'alembic.ini, étape ignorée)"
+fi
+
 # ── 6. Déploiement atomique vers nginx ────────────────────────
 echo "[6/8] Bascule atomique vers $NGINX_ROOT..."
 STAGING="${NGINX_ROOT}.new"
-PREVIOUS="${NGINX_ROOT}.prev"
 rm -rf "$STAGING"
 mkdir -p "$STAGING"
 cp -r "$FRONTEND_DIR/dist/"* "$STAGING/"
@@ -105,6 +256,7 @@ cp -r "$FRONTEND_DIR/dist/"* "$STAGING/"
 rm -rf "$PREVIOUS"
 [ -d "$NGINX_ROOT" ] && mv "$NGINX_ROOT" "$PREVIOUS"
 mv "$STAGING" "$NGINX_ROOT"
+FRONTEND_SWAPPED=1
 echo "  OK - $(grep -o '<title>.*</title>' $NGINX_ROOT/index.html)"
 echo "  Rollback dispo : $PREVIOUS"
 
@@ -437,33 +589,27 @@ bind_api_to_loopback() {
 bind_api_to_loopback || true
 # <<< api_unit_host
 
+BEFORE_RESTART=0
 systemctl restart literev-api
+RESTARTS_AT_START=$(api_restarts)
+HEALTH_WAITED=0
 # L'API met de dix à soixante secondes à répondre après un redémarrage (imports, DDL de
 # démarrage, contrôle du schéma). Six essais de deux secondes l'ont déclarée morte à 12 s
-# pendant qu'elle démarrait (déploiement de 9950b81) : le frontend a été rendu à sa
-# version précédente pour rien, et le déploiement s'est dit en échec avec une API saine.
-# Le 28 octobre 2026 (ffb6d26), le démarrage a attendu cinq minutes et demie : les DDL de
-# démarrage attendaient un verrou tenu par les instructions de l'ancien processus, que la
-# base distante finissait d'exécuter. Jusqu'à 180 s, en disant où l'on en est toutes les
-# dix secondes.
-HEALTH=""
-for i in $(seq 1 90); do
-  sleep 2
-  HEALTH=$(curl -fsS --max-time 5 http://localhost:8000/health 2>/dev/null || true)
-  [ -n "$HEALTH" ] && break
-  if [ $((i % 5)) -eq 0 ]; then
-    echo "  ... en attente de /health ($((i * 2)) s, service $(systemctl is-active literev-api || true))"
-  fi
-done
+# pendant qu'elle démarrait (déploiement de 9950b81). Le 28 octobre 2026 (ffb6d26), le
+# démarrage a attendu cinq minutes et demie : les DDL de démarrage attendaient un verrou tenu
+# par les instructions de l'ancien processus, que la base distante finissait d'exécuter.
+# D'où deux temps : 180 s, puis, tant que le processus tourne sans être retombé (un démarrage
+# lent, pas une panne), jusqu'à 10 min. Un processus tombé (arrêté, en échec, relancé par
+# systemd) n'est pas attendu davantage : la version d'avant revient (restore_previous), code,
+# dépendances et frontend, et le déploiement se dit en échec.
+if ! wait_for_health 180 && ! api_fell "$RESTARTS_AT_START"; then
+  echo "  /health se tait depuis 180 s, mais le processus tourne sans être retombé : un démarrage"
+  echo "  lent (le 28 octobre 2026, cinq minutes et demie derrière un verrou). Attente jusqu'à 10 min."
+  wait_for_health 600 "$RESTARTS_AT_START" || true
+fi
 if [ -z "$HEALTH" ]; then
-  # Le frontend N'EST PLUS rendu à sa version précédente : il a été construit pour le code
-  # qui démarre, et une API lente finit par répondre avec ce code. Le rendre à l'ancienne
-  # version servait un frontend d'une version derrière l'API (le cas du 28 octobre 2026,
-  # réparé à la main), et ne sauvait rien quand l'API ne revenait pas. L'ancienne version
-  # reste dans $PREVIOUS pour un retour à la main.
-  echo "  ÉCHEC - /health ne répond pas après 180 s. Le frontend déployé reste en place"
-  echo "  (version précédente : $PREVIOUS). Lire le journal du service sur le serveur."
-  echo "  Service : $(systemctl is-active literev-api || true)"
+  echo "  ÉCHEC - /health ne répond pas après $HEALTH_WAITED s (service $(systemctl is-active literev-api || true))."
+  restore_previous "l'API ne répond pas" restart || true
   exit 1
 fi
 echo "  Service : $(systemctl is-active literev-api)"

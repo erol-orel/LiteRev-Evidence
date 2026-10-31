@@ -7,10 +7,15 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# The jobs read the repository and nothing more: no write token reaches a step.
+permissions:
+  contents: read
+
 jobs:
   ci:
     name: Build & checks
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     services:
       # Plain Postgres for the integration tests (they use a minimal schema, no
       # pgvector needed). The suite auto-skips DB tests if this is unreachable.
@@ -111,10 +116,30 @@ jobs:
     needs: ci
     runs-on: ubuntu-latest
     environment: production
+    # deploy.sh waits up to ten minutes for a slow start, then up to five for the version
+    # before; the build and the rest fit in the remainder.
+    timeout-minutes: 45
     concurrency:
       group: production-deploy
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
+
+      # One SSH setup for the steps below (scripts/ssh_to_server.sh): the deploy key, the
+      # server's host key pinned from DEPLOY_HOST_KEY when it is set, and a `Host literev` entry
+      # with the keepalives. ServerAliveInterval: deploy.sh builds the frontend on the server,
+      # minutes without one line of output; without a probe, a NAT or firewall in between cut
+      # the idle link and ssh died on "client_loop: send disconnect: Broken pipe" (code 255),
+      # seen on the deploy of bfaf4fc, killed at 4 min 50 in the middle of the build. 30 s x 20 =
+      # 10 min of silence tolerated. ConnectTimeout covers the connection only, not its length.
+      - name: Prepare SSH to the server
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY || vars.DEPLOY_HOST_KEY }}
+        run: bash scripts/ssh_to_server.sh
+
       # Keys kept as secrets of THIS environment ("production") reach the server here, on
       # every deploy, before deploy.sh restarts the API. The Semantic Scholar key sat in
       # this environment while the manual server command (environment "production-admin")
@@ -124,9 +149,6 @@ jobs:
       # does not hold leaves the server's line as it is.
       - name: Install the API keys kept in this environment
         env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           # The key under each of its usual names, secret or variable: the deploy of #353 found
           # no secret called SEMANTIC_SCHOLAR_API_KEY here although the key was saved in this
           # environment, under a name nobody could see from outside (the API that lists names
@@ -167,9 +189,6 @@ jobs:
           # replace the key in service.
           P1_LITEREV_OPENAI_API_KEY: ${{ secrets.LITEREV_OPENAI_API_KEY }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
           # The first usual name that is set, for each key; its NAME is printed, never a value.
           pick() {
             local target=$1; shift
@@ -212,57 +231,22 @@ jobs:
             fi
           done
           REMOTE
-          } | ssh -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=15 \
-              -i ~/.ssh/deploy_key \
-              "$DEPLOY_USER@$DEPLOY_HOST" \
-              bash
+          } | ssh literev bash
 
+      # The commit this run tested, never the head of main of the minute: a merge that landed
+      # since is deployed by its own run, after this one (the concurrency group).
       - name: Deploy via SSH (runs deploy.sh on the server)
+        id: deploy
         env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SHA: ${{ github.sha }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          # ServerAliveInterval : deploy.sh construit le frontend SUR LE SERVEUR (npm ci +
-          # tsc + vite), soit plusieurs minutes SANS UNE SEULE LIGNE de sortie. Sans
-          # sonde applicative, un équipement intermédiaire (NAT/pare-feu) coupe la
-          # connexion inactive et ssh meurt sur « client_loop: send disconnect: Broken
-          # pipe » (code 255) - constaté sur le déploiement de bfaf4fc, tué à 4 min 50 en
-          # plein [5/7] Build frontend. Le déploiement s'arrête alors AVANT la bascule du
-          # frontend et AVANT le redémarrage de l'API : rien de cassé, mais rien de
-          # déployé non plus, et l'échec ressemble à une erreur de build.
-          # 30 s x 20 = 10 min de silence tolérées, en gardant le lien actif.
-          # ConnectTimeout ne couvre QUE l'établissement de la connexion, pas sa durée.
-          ssh -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=15 \
-              -o ServerAliveInterval=30 \
-              -o ServerAliveCountMax=20 \
-              -i ~/.ssh/deploy_key \
-              "$DEPLOY_USER@$DEPLOY_HOST" \
-              'cd /opt/literev-api && git reset --hard HEAD && bash deploy.sh'
+          printf '%s' "$DEPLOY_SHA" | grep -Eqx '[0-9a-f]{40}'
+          ssh literev "cd /opt/literev-api && git reset --hard HEAD && DEPLOY_SHA=$DEPLOY_SHA bash deploy.sh"
 
       - name: Smoke test (health + corpus stats)
-        env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        id: smoke
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          # Mêmes sondes que l'étape de déploiement : ce smoke test est court, mais il
-          # suit un redémarrage d'API et ne doit pas échouer sur un lien coupé.
-          ssh -o StrictHostKeyChecking=accept-new \
-              -o ConnectTimeout=15 \
-              -o ServerAliveInterval=30 \
-              -o ServerAliveCountMax=20 \
-              -i ~/.ssh/deploy_key \
-              "$DEPLOY_USER@$DEPLOY_HOST" \
-              bash << 'EOF'
+          ssh literev bash << 'EOF'
             set -e
             # Le corps n'est PAS affiché : ce journal est public (dépôt public). Le verdict
             # de check_health.py ci-dessous nomme ce qui manque, et rien d'autre.
@@ -283,3 +267,10 @@ jobs:
             curl -fsS -H "X-API-Key: $K" http://localhost:8000/corpus/fulltext-stats >/dev/null
             echo "Smoke test passed"
           EOF
+
+      # deploy.sh said it succeeded, and the smoke test did not: the version before comes back,
+      # code, dependencies and frontend, and the API restarts on it (deploy.sh --rollback). The
+      # run stays red, and its log says which version answers.
+      - name: Roll back when the smoke test fails
+        if: failure() && steps.deploy.outcome == 'success' && steps.smoke.outcome == 'failure'
+        run: ssh literev 'cd /opt/literev-api && bash deploy.sh --rollback'

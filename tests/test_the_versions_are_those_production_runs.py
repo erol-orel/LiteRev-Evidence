@@ -79,6 +79,10 @@ def test_the_dev_requirements_start_from_production():
 
 def test_the_deploy_installs_with_the_constraints():
     sh = (ROOT / "deploy.sh").read_text(encoding="utf-8")
+    # The rollback reinstalls the commit before, which may predate the lock: it passes the
+    # constraints when that commit has them (tests/test_the_deploy_installs_the_tested_commit...).
+    rollback = sh[sh.index("# >>> deploy_rollback"):sh.index("# <<< deploy_rollback")]
+    sh = sh.replace(rollback, "")
     installs = [line for line in sh.splitlines() if "pip" in line.lower() and " install" in line
                 and not line.lstrip().startswith("#")]
     assert installs, "deploy.sh installs the backend dependencies"

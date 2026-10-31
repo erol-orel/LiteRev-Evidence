@@ -586,8 +586,8 @@ GitHub holds the keys that reach the server through a workflow:
   `CLAUDE_API_KEY`.
 - the manual **server command** (`server-command.yml`) runs in the environment
   "production-admin": it sees `NCBI_API_KEY` and the SSH deploy secrets, and NOT the
-  production environment's secrets. Its `set-s2-key` therefore finds the Semantic
-  Scholar key empty; the deploy is the path that works.
+  production environment's secrets. Its `set-s2-key` option found the Semantic Scholar key
+  empty for that reason, and is gone (31 October 2026); the deploy is the path that works.
 
 Checking a key without seeing it: `GET /sources/health` (`config.*_api_key`: true or
 false), or on the server `sudo python3 scripts/env_audit.py --live`. A workflow log shows
@@ -1544,3 +1544,58 @@ version is not its pin: empty means the server runs the lock.
 **Known limits.** The lock also pins packages no requirements file declares (torch,
 transformers, sentence-transformers, their CUDA libraries, psycopg2-binary, pgvector, pytest):
 they are on the server, nothing installs them, and their removal is a decision of its own.
+
+## 24. The deploy installs the tested commit, and falls back on the version before (WP-34)
+
+**The tested commit.** The deploy job passes its run's commit (`github.sha`, the one CI
+tested) to `deploy.sh` as `DEPLOY_SHA`; `deploy.sh` checks that commit out instead of pulling
+the head of `main`, and refuses one that is not on `main`. A merge that lands during a deploy
+is installed by its own run, after this one (the concurrency group). Its log says so when
+`main` is already further. The manual `deploy` command passes nothing and installs the head of
+`main`. Re-running an older deploy run from the Actions tab installs that older commit: a way
+back that needs no SSH.
+
+**The version before.** `deploy.sh` notes the commit it replaces in
+`/opt/literev-api/.git/literev-deploy-prev`. It goes back to it, with that commit's
+dependencies and, when the deploy had switched it, the frontend before
+(`/var/www/literev-frontend.prev`; the failed one is kept as `.failed`), in three cases:
+
+- a step fails before the restart (dependencies, build): the API was not restarted, so the
+  files on disk go back to the code it runs, and the next restart cannot start an untried one;
+- after the restart, the API falls (stopped, failed, or restarted by systemd) or stays silent
+  for 10 minutes: the version before comes back and the API restarts on it. A process that
+  runs without falling is a slow start, not a failure: it is waited for up to 10 minutes (the
+  start of 28 October 2026 took five and a half, behind a lock);
+- `deploy.sh` succeeded but the workflow's smoke test failed: the step "Roll back when the
+  smoke test fails" runs `deploy.sh --rollback`.
+
+The run stays red in all three, and its log names the version that answers. The schema is not
+taken back: migrations and the startup DDL add, and the code before ignores what it does not
+read. By hand, on the server: `cd /opt/literev-api && sudo bash deploy.sh --rollback`.
+
+**Order of the steps.** Git, syntax (`compileall`, `api/` included), dependencies, frontend
+build, then the Alembic migrations, so that a build that breaks leaves the database as the
+running code knows it; then the frontend switch, nginx, and the restart.
+
+**The server's host key.** Both workflows prepare SSH through `scripts/ssh_to_server.sh`.
+With `DEPLOY_HOST_KEY` set (a secret or a variable of the environments "production" and
+"production-admin"), a server answering with another key is refused. To set it, from a machine
+you trust:
+
+```bash
+ssh-keyscan -t ed25519 <the server's address>
+```
+
+compare the fingerprint (`ssh-keygen -lf -` on that output) with the server's own,
+`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`, and save the line as `DEPLOY_HOST_KEY`.
+Unset, the first key met is accepted as before, and each run warns with the fingerprint it
+saw. A rebuilt server has a new key: update `DEPLOY_HOST_KEY` with it, or every deploy fails.
+
+**The workflows.** `permissions: contents: read` on both (no write token reaches a step);
+`timeout-minutes` 60 for CI, 45 for the deploy and the server command. The server command's
+`migrate` runs Alembic with the API's venv; its `set-s2-key` option is gone.
+
+**Still to do (WP-34).** The frontend is still built on the server (`npm ci`, `vite build`):
+building it in CI and copying `dist/` is the next step. The server command's free `custom`
+option stays, run by the repository owner only: a private repository on the current GitHub
+plan offers no required reviewer on an environment.
