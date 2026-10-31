@@ -1,0 +1,2008 @@
+{
+ "id": "CD008122",
+ "title": "Rapid diagnostic tests for diagnosing uncomplicated P. falciparum malaria in endemic countries",
+ "kind": "DTA",
+ "objective": "To assess the diagnostic accuracy of RDTs for detecting clinical P. falciparum malaria (symptoms suggestive of malaria plus P. falciparum parasitaemia detectable by microscopy) in persons living in malaria endemic areas who present to ambulatory healthcare facilities with symptoms of malaria, and to identify which types and brands of commercial test best detect clinical P. falciparum malaria. Investigation of sources of heterogeneity We planned to investigate heterogeneity in relation to the index test (by commercial test, test type and grouped by HRP-2/pLDH) and reference tests (microscopy vs PCR), as well as the study participants' age, endemicity of malaria, and geographic area (by continent).",
+ "eligibility": "Studies evaluating one or more RDTs in a consecutive series of patients, or a randomly-selected series of patients, were eligible. Where the report did not explicitly state that sampling was consecutive, but consecutive sampling was judged most probable, the study was included. Studies were excluded if they did not present sufficient data to allow us to extract or calculate absolute numbers of true positives, false positives, false negatives, and true negatives. Studies were also excluded if they were not available in English, or if they presented insufficient information to fully assess their eligibility.",
+ "reference_query": "Exp Malaria/\nExp Plasmodium/\nMalaria.ti,ab\n1 or 2 or 3\nExp Reagent kits, diagnostic/\nrapid diagnos* test*.ti,ab\nRDT.ti,ab\nDipstick*.ti,ab\nRapid diagnos* device*.ti,ab\nMRDD.ti,ab\nOptiMal.ti,ab\nBinax NOW.ti,ab\nParaSight.ti,ab\nImmunochromatograph*.ti,ab\nAntigen detection method*.ti,ab\nRapid malaria antigen test*.ti,ab\nCombo card test*.ti,ab\nImmunoassay Immunoassay/\nChromatography Chromatography/\nEnzyme-linked immunosorbent assay/\nRapid test*.ti,ab\nCard test*.ti,ab\nRapid AND (detection* or diagnos*).ti,ab\n5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or 20 or 21 or 22 or 23\n4 and 24\nLimit 25 to Humans\nlimit 26 to ed=19400101-20100114",
+ "reference_query_syntax": "ovid",
+ "search_window": {
+  "start": "1940-01-01",
+  "end": "2010-01-14",
+  "field": "ed"
+ },
+ "candidates": 1911,
+ "included": [
+  {
+   "pmid": "9373631",
+   "doi": "10.1016/s0035-9203(97)90254-6",
+   "title": "Malaria diagnosis by field workers using an immunochromatographic test.",
+   "year": 1997
+  },
+  {
+   "pmid": "12206045",
+   "doi": null,
+   "title": "The Para Check-PC Test:--a simple rapid Dip stick test to detect Plasmodium falciparum infection.",
+   "year": 2001
+  },
+  {
+   "pmid": "18240951",
+   "doi": "10.1086/526502",
+   "title": "Rapid diagnostic tests for malaria at sites of varying transmission intensity in Uganda.",
+   "year": 2008
+  },
+  {
+   "pmid": "12791849",
+   "doi": "10.1128/jcm.41.6.2358-2366.2003",
+   "title": "Devices for rapid diagnosis of Malaria: evaluation of prototype assays that detect Plasmodium falciparum histidine-rich protein 2 and a Plasmodium vivax-specific antigen.",
+   "year": 2003
+  },
+  {
+   "pmid": "18256418",
+   "doi": null,
+   "title": "Accuracy and reliability of malaria diagnostic techniques for guiding febrile outpatient treatment in malaria-endemic countries.",
+   "year": 2008
+  },
+  {
+   "pmid": "11398664",
+   "doi": null,
+   "title": "Field studies on the sensitivity and specificity of an immunochromatographic test for the detection of Plasmodium falciparum malaria in tribal areas of Orissa.",
+   "year": 1999
+  },
+  {
+   "pmid": "8980591",
+   "doi": "10.1111/j.1365-3156.1996.tb00112.x",
+   "title": "ParaSight-F test to diagnose malaria in hypo-endemic and epidemic prone regions of Vietnam.",
+   "year": 1996
+  },
+  {
+   "pmid": "12174772",
+   "doi": "10.1016/s0035-9203(02)90091-x",
+   "title": "Validity, reliability and ease of use in the field of five rapid tests for the diagnosis of Plasmodium falciparum malaria in Uganda.",
+   "year": 2002
+  },
+  {
+   "pmid": "12712759",
+   "doi": null,
+   "title": "Evaluation of ParaHITf strip test for diagnosis of malarial infection.",
+   "year": 2002
+  },
+  {
+   "pmid": "16117960",
+   "doi": "10.1016/s0035-9203(03)80100-1",
+   "title": "Evaluation of a new Plasmodium lactate dehydrogenase assay (OptiMAL-IT) for the detection of malaria.",
+   "year": 2003
+  },
+  {
+   "pmid": "18981501",
+   "doi": null,
+   "title": "Evaluation of two new immunochromatographic assays for diagnosis of malaria.",
+   "year": 2008
+  },
+  {
+   "pmid": "11205592",
+   "doi": null,
+   "title": "Field trial of the RTM dipstick method for the rapid diagnosis of malaria based on the detection of Plasmodium falciparum HRP-2 antigen in whole blood.",
+   "year": 2001
+  },
+  {
+   "pmid": "16492359",
+   "doi": "10.1179/136485906x78571",
+   "title": "Comparison of the Paracheck-Pf test with microscopy, for the confirmation of Plasmodium falciparum malaria in Tanzania.",
+   "year": 2006
+  },
+  {
+   "pmid": "11123823",
+   "doi": "10.1046/j.1365-3156.2000.00645.x",
+   "title": "Field evaluation of the ICT malaria P.f/P.v immunochromatographic test for diagnosis of Plasmodium falciparum and P.vivax infection in forest villages of Chhindwara, central India.",
+   "year": 2000
+  },
+  {
+   "pmid": "10983554",
+   "doi": "10.1080/00034983.2000.11813560",
+   "title": "Evaluation of a rapid diagnostic test, 'Determine malaria pf', in epidemic-prone, forest villages of central India (Madhya Pradesh).",
+   "year": 2000
+  },
+  {
+   "pmid": "15228812",
+   "doi": "10.1089/1530366041210774",
+   "title": "Relative utility of dipsticks for diagnosis of malaria in mesoendemic area for Plasmodium falciparum and P. vivax in northeastern India.",
+   "year": 2004
+  },
+  {
+   "pmid": "10511977",
+   "doi": "10.1051/parasite/1999063273",
+   "title": "A comparison of thick smears, QBC malaria, PCR and PATH falciparum malaria test trip in Plasmodium falciparum diagnosis.",
+   "year": 1999
+  },
+  {
+   "pmid": "10928351",
+   "doi": null,
+   "title": "A comparison of three malaria diagnostic tests, under field conditions in North-west Thailand.",
+   "year": 1999
+  },
+  {
+   "pmid": "10746389",
+   "doi": "10.4314/cajm.v45i4.8461",
+   "title": "Diagnostic performance of two antigen capture tests for the diagnosis of Plasmodium falciparum malaria in Zimbabwe.",
+   "year": 1999
+  },
+  {
+   "pmid": "10072131",
+   "doi": "10.4269/ajtmh.1999.60.173",
+   "title": "Comparison of a parasite lactate dehydrogenase-based immunochromatographic antigen detection assay (OptiMAL) with microscopy for the detection of malaria parasites in human blood samples.",
+   "year": 1999
+  },
+  {
+   "pmid": "16505556",
+   "doi": "10.4103/0255-0857.19895",
+   "title": "Evaluation of different methods for diagnosis of P. falciparum malaria.",
+   "year": 2006
+  },
+  {
+   "pmid": "9236821",
+   "doi": "10.1046/j.1365-3156.1997.d01-318.x",
+   "title": "Trial of the ParaSight-F test for malaria diagnosis in the primary health care system, Zimbabwe.",
+   "year": 1997
+  },
+  {
+   "pmid": "11693975",
+   "doi": null,
+   "title": "Diagnosis of malaria in a remote area of the Philippines: comparison of techniques and their acceptance by health workers and the community.",
+   "year": 2001
+  },
+  {
+   "pmid": "19271402",
+   "doi": null,
+   "title": "Evaluation of Paracheck pf o and Parascreen pan/pf o tests for the diagnosis of malaria in an endemic area, South Ethiopia.",
+   "year": 2008
+  },
+  {
+   "pmid": "19482001",
+   "doi": "10.1016/j.actatropica.2009.05.014",
+   "title": "Evaluation of the performance of CareStart Malaria Pf/Pv Combo and Paracheck Pf tests for the diagnosis of malaria in Wondo Genet, southern Ethiopia.",
+   "year": 2009
+  },
+  {
+   "pmid": "15000726",
+   "doi": "10.1179/000349804225003127",
+   "title": "Comparison of the OptiMAL rapid antigen test with field microscopy for the detection of Plasmodium vivax and P. falciparum: considerations for the application of the rapid test in Afghanistan.",
+   "year": 2004
+  },
+  {
+   "pmid": "14510166",
+   "doi": null,
+   "title": "Evaluation of a rapid immunochromatographic card test for Plasmodium falciparum in Ibadan, Nigeria.",
+   "year": 2001
+  },
+  {
+   "pmid": "9754317",
+   "doi": "10.1051/parasite/1998052189",
+   "title": "Diagnosis of Plasmodium falciparum malaria using ParaSight F, ICT malaria PF and malaria IgG CELISA assays.",
+   "year": 1998
+  },
+  {
+   "pmid": "19407111",
+   "doi": null,
+   "title": "Accuracy of malaria diagnosis by microscopy, rapid diagnostic test, and PCR methods and evidence of antimalarial overprescription in non-severe febrile patients in two Tanzanian hospitals.",
+   "year": 2009
+  },
+  {
+   "pmid": "17360871",
+   "doi": null,
+   "title": "Which malaria rapid test for Madagascar? Field and laboratory evaluation of three tests and expert microscopy of samples from suspected malaria patients in Madagascar.",
+   "year": 2007
+  },
+  {
+   "pmid": "18620560",
+   "doi": "10.1186/1475-2875-7-126",
+   "title": "The usefulness of a new rapid diagnostic test, the First Response Malaria Combo (pLDH/HRP2) card test, for malaria diagnosis in the forested belt of central India.",
+   "year": 2008
+  },
+  {
+   "pmid": "17300631",
+   "doi": "10.1111/j.1365-3156.2006.01779.x",
+   "title": "Is molecular biology the best alternative for diagnosis of malaria to microscopy? A comparison between microscopy, antigen detection and molecular tests in rural Kenya and urban Tanzania.",
+   "year": 2007
+  },
+  {
+   "pmid": "10715695",
+   "doi": "10.1080/00034989957925",
+   "title": "The diagnosis of Plasmodium falciparum infection in Gambian children, by field staff using the rapid, manual, ParaSight-F test.",
+   "year": 1999
+  },
+  {
+   "pmid": "10497842",
+   "doi": null,
+   "title": "Trial with ParaSight-F in the detection of Plasmodium falciparum infection in Chennai (Tamil Nadu), India.",
+   "year": 1998
+  },
+  {
+   "pmid": "16711337",
+   "doi": null,
+   "title": "Role of ICT malaria immunochromatographic test for rapid diagnosis of malaria.",
+   "year": 2006
+  },
+  {
+   "pmid": "10232784",
+   "doi": "10.1016/s0001-706x(99)00003-0",
+   "title": "Application of the ParaSight-F dipstick test for malaria diagnosis in a district control program.",
+   "year": 1999
+  },
+  {
+   "pmid": "18959777",
+   "doi": "10.1186/1475-2875-7-221",
+   "title": "Operational accuracy and comparative persistent antigenicity of HRP2 rapid diagnostic tests for Plasmodium falciparum malaria in a hyperendemic region of Uganda.",
+   "year": 2008
+  },
+  {
+   "pmid": "9444000",
+   "doi": null,
+   "title": "Operational trial of ParaSight-F (dipstick) in the diagnosis of falciparum malaria at the primary health care level.",
+   "year": 1997
+  },
+  {
+   "pmid": "17556616",
+   "doi": null,
+   "title": "Comparison of HRP2- and pLDH-based rapid diagnostic tests for malaria with longitudinal follow-up in Kampala, Uganda.",
+   "year": 2007
+  },
+  {
+   "pmid": "8758063",
+   "doi": "10.1016/s0035-9203(96)90231-x",
+   "title": "A field trial of the ParaSight-F test for the diagnosis of Plasmodium falciparum infection.",
+   "year": 1996
+  },
+  {
+   "pmid": "15255320",
+   "doi": "10.4038/cmj.v49i1.3276",
+   "title": "Evaluation of a rapid whole blood immunochromatographic assay for the diagnosis of Plasmodium falciparum and Plasmodium vivax malaria.",
+   "year": 2004
+  },
+  {
+   "pmid": "19399156",
+   "doi": "10.1371/journal.pmed.1000070",
+   "title": "Influence of rapid malaria diagnostic tests on treatment and health outcome in fever patients, Zanzibar: a crossover validation study.",
+   "year": 2009
+  },
+  {
+   "pmid": "18163135",
+   "doi": null,
+   "title": "Comparison of clinical, microscopic and rapid diagnostic test methods in the diagnosis of Plasmodium falciparum malaria in Enugu, Nigeria.",
+   "year": 2007
+  },
+  {
+   "pmid": "17172395",
+   "doi": null,
+   "title": "Evaluation of three rapid tests for diagnosis of P. falciparum and P. vivax malaria in Colombia.",
+   "year": 2006
+  },
+  {
+   "pmid": "10696409",
+   "doi": "10.1016/s0035-9203(99)90359-0",
+   "title": "An assessment of the accuracy of clinical diagnosis, local microscopy and a rapid immunochromatographic card test in comparison with expert microscopy in the diagnosis of malaria in rural Kenya.",
+   "year": 1999
+  },
+  {
+   "pmid": "8940977",
+   "doi": "10.4269/ajtmh.1996.55.482",
+   "title": "The evaluation of a dipstick test for Plasmodium falciparum in mining areas of Venezuela.",
+   "year": 1996
+  },
+  {
+   "pmid": "9125830",
+   "doi": null,
+   "title": "Clinical trials of a new immunochromatographic test for diagnosis of Plasmodium falciparum malaria in Goa.",
+   "year": 1996
+  },
+  {
+   "pmid": "10405377",
+   "doi": "10.1128/jcm.37.8.2412-2417.1999",
+   "title": "Field evaluation of the ICT malaria P.f/P.v immunochromatographic test for detection of Plasmodium falciparum and Plasmodium vivax in patients with a presumptive clinical diagnosis of malaria in eastern Indonesia.",
+   "year": 1999
+  },
+  {
+   "pmid": "19173772",
+   "doi": "10.1179/136485909x384983",
+   "title": "Rapid diagnostic tests for the home-based management of malaria, in a high-transmission area.",
+   "year": 2009
+  },
+  {
+   "pmid": "19635896",
+   "doi": null,
+   "title": "Use of a histidine-rich protein 2-based rapid diagnostic test for malaria by health personnel during routine consultation of febrile outpatients in a peripheral health facility in Yaounde, Cameroon.",
+   "year": 2009
+  },
+  {
+   "pmid": "14513934",
+   "doi": null,
+   "title": "Rapid immunochromatographic diagnosis and Rolling Back Malaria--experiences from an African control program.",
+   "year": 2001
+  },
+  {
+   "pmid": "12812358",
+   "doi": "10.4269/ajtmh.2003.68.624",
+   "title": "Performance of the OptiMAL test for malaria diagnosis among suspected malaria patients at the rural health centers.",
+   "year": 2003
+  },
+  {
+   "pmid": "10492788",
+   "doi": "10.1016/s0035-9203(99)90175-x",
+   "title": "Evaluation of a rapid test for histidine rich protein 2 for diagnosis of Plasmodium falciparum infection in Cameroonian children.",
+   "year": 1999
+  },
+  {
+   "pmid": "19270300",
+   "doi": null,
+   "title": "Performance of malaria rapid diagnostic tests as part of routine malaria case management in Kenya.",
+   "year": 2009
+  },
+  {
+   "pmid": "12662417",
+   "doi": "10.1179/000349803125002544",
+   "title": "The hospital- and field-based performances of the OptiMAL test, for malaria diagnosis and treatment monitoring in central India.",
+   "year": 2003
+  },
+  {
+   "pmid": "10546844",
+   "doi": "10.1016/s0001-706x(99)00040-6",
+   "title": "Comparison of a rapid field immunochromatographic test to expert microscopy for the detection of Plasmodium falciparum asexual parasitemia in Thailand.",
+   "year": 1999
+  },
+  {
+   "pmid": "12932092",
+   "doi": null,
+   "title": "Rapid diagnostic devices for malaria: field evaluation of a new prototype immunochromatographic assay for the detection of Plasmodium falciparum and non-falciparum Plasmodium.",
+   "year": 2003
+  }
+ ],
+ "screened_in": [
+  {
+   "pmid": "15361993",
+   "doi": "10.1590/s1413-86702004000200005",
+   "title": "Evaluation of the rapid diagnostic test OptiMAL for diagnosis of malaria due to Plasmodium vivax.",
+   "year": 2004
+  },
+  {
+   "pmid": "19187517",
+   "doi": "10.1111/j.1365-3156.2009.02228.x",
+   "title": "Performance of OptiMAL-IT compared to microscopy, for malaria detection in Burkina Faso.",
+   "year": 2009
+  },
+  {
+   "pmid": "10715695",
+   "doi": "10.1080/00034989957925",
+   "title": "The diagnosis of Plasmodium falciparum infection in Gambian children, by field staff using the rapid, manual, ParaSight-F test.",
+   "year": 1999
+  },
+  {
+   "pmid": "17175704",
+   "doi": null,
+   "title": "Comparison of different diagnostic techniques in Plasmodium falciparum cerebral malaria.",
+   "year": 2006
+  },
+  {
+   "pmid": "11989528",
+   "doi": "10.1179/000349802125000457",
+   "title": "Multicentre study, in patients with imported malaria, on the sensitivity and specificity of a dipstick test (ICT Malaria P.f./P.v.) compared with expert microscopy.",
+   "year": 2002
+  },
+  {
+   "pmid": "16483425",
+   "doi": "10.1258/004947506775599012",
+   "title": "Comparison with the Pan Malaria IgG assays for malaria diagnosis and direct microscopy among suspected malaria patients in Sanliurfa.",
+   "year": 2006
+  },
+  {
+   "pmid": "18038150",
+   "doi": "10.1007/s00436-007-0782-6",
+   "title": "Diagnosis of Plasmodium falciparum malaria in pregnancy in sub-Saharan Africa: the challenges and public health implications.",
+   "year": 2008
+  },
+  {
+   "pmid": "12689544",
+   "doi": null,
+   "title": "Evaluation of Plasmodium-lactate dehydrogenase based immunochromatographic kit for the diagnosis of malaria.",
+   "year": 2003
+  },
+  {
+   "pmid": "18160449",
+   "doi": "10.1128/jcm.02110-07",
+   "title": "Rapid diagnosis of vivax malaria by the SD Bioline Malaria Antigen test when thrombocytopenia is present.",
+   "year": 2008
+  },
+  {
+   "pmid": "10561760",
+   "doi": null,
+   "title": "A comparison of antigen dipstick assays with polymerase chain reaction (PCR) technique and blood film examination in the rapid diagnosis of malaria.",
+   "year": 1999
+  },
+  {
+   "pmid": "18320124",
+   "doi": null,
+   "title": "[Evaluation of two rapid diagnostic tests, NOW ICT Malaria Pf/Pv and OptiMAL, for diagnosis of malaria].",
+   "year": 2007
+  },
+  {
+   "pmid": "11773110",
+   "doi": "10.1128/jcm.40.1.155-158.2002",
+   "title": "Evaluation of the OptiMAL rapid antigen test and species-specific PCR to detect placental Plasmodium falciparum infection at delivery.",
+   "year": 2002
+  },
+  {
+   "pmid": "15591666",
+   "doi": null,
+   "title": "A bedside dipstick method to detect Plasmodium falciparum.",
+   "year": 2004
+  },
+  {
+   "pmid": "16711337",
+   "doi": null,
+   "title": "Role of ICT malaria immunochromatographic test for rapid diagnosis of malaria.",
+   "year": 2006
+  },
+  {
+   "pmid": "11003728",
+   "doi": "10.2310/7060.2000.00055",
+   "title": "Use of dipstick tests for the rapid diagnosis of malaria in nonimmune travelers.",
+   "year": 2000
+  },
+  {
+   "pmid": "16931409",
+   "doi": "10.1016/s1473-3099(06)70579-5",
+   "title": "The reliability of diagnostic techniques in the diagnosis and management of malaria in the absence of a gold standard.",
+   "year": 2006
+  },
+  {
+   "pmid": "15155979",
+   "doi": null,
+   "title": "Evaluation of a malaria rapid diagnostic test for assessing the burden of malaria during pregnancy.",
+   "year": 2004
+  },
+  {
+   "pmid": "19635896",
+   "doi": null,
+   "title": "Use of a histidine-rich protein 2-based rapid diagnostic test for malaria by health personnel during routine consultation of febrile outpatients in a peripheral health facility in Yaounde, Cameroon.",
+   "year": 2009
+  },
+  {
+   "pmid": "9612775",
+   "doi": null,
+   "title": "[Serum HRP-2 antigens and imported Plasmodium falciparum malaria: comparison of ParaSight-F and ICT malaria P.f].",
+   "year": 1997
+  },
+  {
+   "pmid": "14513934",
+   "doi": null,
+   "title": "Rapid immunochromatographic diagnosis and Rolling Back Malaria--experiences from an African control program.",
+   "year": 2001
+  },
+  {
+   "pmid": "18240951",
+   "doi": "10.1086/526502",
+   "title": "Rapid diagnostic tests for malaria at sites of varying transmission intensity in Uganda.",
+   "year": 2008
+  },
+  {
+   "pmid": "9861398",
+   "doi": "10.1016/s0035-9203(98)91013-6",
+   "title": "Evaluation of two tests based on the detection of histidine rich protein 2 for the diagnosis of imported Plasmodium falciparum malaria.",
+   "year": 1998
+  },
+  {
+   "pmid": "18256418",
+   "doi": null,
+   "title": "Accuracy and reliability of malaria diagnostic techniques for guiding febrile outpatient treatment in malaria-endemic countries.",
+   "year": 2008
+  },
+  {
+   "pmid": "18297164",
+   "doi": "10.2471/blt.07.042259",
+   "title": "Cost-effectiveness of malaria diagnostic methods in sub-Saharan Africa in an era of combination therapy.",
+   "year": 2008
+  },
+  {
+   "pmid": "17006296",
+   "doi": "10.1097/01.inf.0000235747.28644.6f",
+   "title": "Evaluation of malaria screening in newly arrived refugees to the United States by microscopy and rapid antigen capture enzyme assay.",
+   "year": 2006
+  },
+  {
+   "pmid": "9986839",
+   "doi": "10.1128/jcm.37.3.721-723.1999",
+   "title": "Sensitivity and specificity of dipstick tests for rapid diagnosis of malaria in nonimmune travelers.",
+   "year": 1999
+  },
+  {
+   "pmid": "11693975",
+   "doi": null,
+   "title": "Diagnosis of malaria in a remote area of the Philippines: comparison of techniques and their acceptance by health workers and the community.",
+   "year": 2001
+  },
+  {
+   "pmid": "18165483",
+   "doi": null,
+   "title": "A review of malaria diagnostic tools: microscopy and rapid diagnostic test (RDT).",
+   "year": 2007
+  },
+  {
+   "pmid": "12516921",
+   "doi": null,
+   "title": "Quick detection of malaria.",
+   "year": 2002
+  },
+  {
+   "pmid": "11952945",
+   "doi": "10.1046/j.1365-3156.2002.00869.x",
+   "title": "Comparison of three antigen detection methods for diagnosis and therapeutic monitoring of malaria: a field study from southern Vietnam.",
+   "year": 2002
+  },
+  {
+   "pmid": "11425156",
+   "doi": "10.4269/ajtmh.2001.64.20",
+   "title": "Diagnosis of imported malaria by Plasmodium lactate dehydrogenase (pLDH) and histidine-rich protein 2 (PfHRP-2)-based immunocapture assays.",
+   "year": 2001
+  },
+  {
+   "pmid": "10948029",
+   "doi": "10.1136/bmj.321.7259.484",
+   "title": "Rapid diagnosis of Falciparum malaria by using the ParaSight F test in travellers returning to the United Kingdom: prospective study.",
+   "year": 2000
+  },
+  {
+   "pmid": "17360871",
+   "doi": null,
+   "title": "Which malaria rapid test for Madagascar? Field and laboratory evaluation of three tests and expert microscopy of samples from suspected malaria patients in Madagascar.",
+   "year": 2007
+  },
+  {
+   "pmid": "14605156",
+   "doi": "10.1128/jcm.41.11.5178-5182.2003",
+   "title": "Multicenter study to evaluate the OptiMAL test for rapid diagnosis of malaria in U.S. hospitals.",
+   "year": 2003
+  },
+  {
+   "pmid": "10232784",
+   "doi": "10.1016/s0001-706x(99)00003-0",
+   "title": "Application of the ParaSight-F dipstick test for malaria diagnosis in a district control program.",
+   "year": 1999
+  },
+  {
+   "pmid": "19399156",
+   "doi": "10.1371/journal.pmed.1000070",
+   "title": "Influence of rapid malaria diagnostic tests on treatment and health outcome in fever patients, Zanzibar: a crossover validation study.",
+   "year": 2009
+  },
+  {
+   "pmid": "12409392",
+   "doi": "10.1128/jcm.40.11.4166-4171.2002",
+   "title": "Evaluation of the ICT malaria P.f/P.v and the OptiMal rapid diagnostic tests for malaria in febrile returned travellers.",
+   "year": 2002
+  },
+  {
+   "pmid": "16530797",
+   "doi": "10.1016/j.puhe.2005.11.007",
+   "title": "Use of rapid diagnostic tests for malaria in an emergency situation after the flood disaster in Mozambique.",
+   "year": 2006
+  },
+  {
+   "pmid": "18711803",
+   "doi": "10.1016/s0399-077x(08)73052-x",
+   "title": "[Malaria diagnosis: thickdrop and bloodsmear examination, and rapid test].",
+   "year": 2008
+  },
+  {
+   "pmid": "10884866",
+   "doi": "10.1080/00034980050006393",
+   "title": "Comparison of blood-film microscopy, the OptiMAL dipstick, Rhodamine-123 fluorescence staining and PCR, for monitoring antimalarial treatment.",
+   "year": 2000
+  },
+  {
+   "pmid": "12461593",
+   "doi": "10.1007/s10096-002-0831-0",
+   "title": "Rapid immunochromatographic malarial antigen detection unreliable for detecting Plasmodium malariae and Plasmodium ovale.",
+   "year": 2002
+  },
+  {
+   "pmid": "12596367",
+   "doi": null,
+   "title": "[Comparative study of four malaria diagnostic techniques used in Ivory Coast].",
+   "year": 2002
+  },
+  {
+   "pmid": "17962153",
+   "doi": null,
+   "title": "[Rapid diagnostic test for malaria: preliminary study in Madagascar in 2003].",
+   "year": 2007
+  },
+  {
+   "pmid": "10900922",
+   "doi": null,
+   "title": "[Rapid methods for the diagnosis of tropical malaria].",
+   "year": 2000
+  },
+  {
+   "pmid": "10928351",
+   "doi": null,
+   "title": "A comparison of three malaria diagnostic tests, under field conditions in North-west Thailand.",
+   "year": 1999
+  },
+  {
+   "pmid": "15821800",
+   "doi": "10.1590/s0037-86822005000200015",
+   "title": "Evaluation of an immunochromatography test for malaria diagnosis under different storage conditions.",
+   "year": 2005
+  },
+  {
+   "pmid": "12567635",
+   "doi": null,
+   "title": "[Diagnosis of falciparum malaria using ICT].",
+   "year": 2000
+  },
+  {
+   "pmid": "16553923",
+   "doi": "10.1111/j.1365-3156.2006.01580.x",
+   "title": "Operational response to malaria epidemics: are rapid diagnostic tests cost-effective?",
+   "year": 2006
+  },
+  {
+   "pmid": "18983278",
+   "doi": "10.1111/j.1365-3156.2008.02163.x",
+   "title": "Evaluation of a rapid diagnostic test specific for Plasmodium vivax.",
+   "year": 2008
+  },
+  {
+   "pmid": "19019233",
+   "doi": "10.1186/1475-2875-7-239",
+   "title": "Dispensary level pilot implementation of rapid diagnostic tests: an evaluation of RDT acceptance and usage by providers and patients--Tanzania, 2005.",
+   "year": 2008
+  },
+  {
+   "pmid": "19399160",
+   "doi": "10.1371/journal.pmed.1000063",
+   "title": "The role of rapid diagnostic tests in managing malaria.",
+   "year": 2009
+  },
+  {
+   "pmid": "11398664",
+   "doi": null,
+   "title": "Field studies on the sensitivity and specificity of an immunochromatographic test for the detection of Plasmodium falciparum malaria in tribal areas of Orissa.",
+   "year": 1999
+  },
+  {
+   "pmid": "16117960",
+   "doi": "10.1016/s0035-9203(03)80100-1",
+   "title": "Evaluation of a new Plasmodium lactate dehydrogenase assay (OptiMAL-IT) for the detection of malaria.",
+   "year": 2003
+  },
+  {
+   "pmid": "18981501",
+   "doi": null,
+   "title": "Evaluation of two new immunochromatographic assays for diagnosis of malaria.",
+   "year": 2008
+  },
+  {
+   "pmid": "15552593",
+   "doi": "10.1081/ias-200033853",
+   "title": "Inter-test comparison between filter paper absorbed blood eluate and serum for malaria serology by enzyme immunoassay: an operational feasibility.",
+   "year": 2004
+  },
+  {
+   "pmid": "9431947",
+   "doi": "10.1128/jcm.36.1.203-206.1998",
+   "title": "Evaluation of the OptiMAL test for rapid diagnosis of Plasmodium vivax and Plasmodium falciparum malaria.",
+   "year": 1998
+  },
+  {
+   "pmid": "15728862",
+   "doi": null,
+   "title": "Usefulness of a rapid on-site Plasmodium falciparum diagnosis (Paracheck PF) in forest migrants and among the indigenous population at the site of their occupational activities in central India.",
+   "year": 2005
+  },
+  {
+   "pmid": "10929047",
+   "doi": "10.1046/j.1365-2141.2000.01974.x",
+   "title": "Performance of the OptiMAL malaria antigen capture dipstick for malaria diagnosis and treatment monitoring at the Hospital for Tropical Diseases, London.",
+   "year": 2000
+  },
+  {
+   "pmid": "11230422",
+   "doi": "10.1128/jcm.39.3.1025-1031.2001",
+   "title": "Persistent ICT malaria P.f/P.v panmalarial and HRP2 antigen reactivity after treatment of Plasmodium falciparum malaria is associated with gametocytemia and results in false-positive diagnoses of Plasmodium vivax in convalescence.",
+   "year": 2001
+  },
+  {
+   "pmid": "14708867",
+   "doi": null,
+   "title": "Methods used in the diagnosis of malaria: where do we stand?",
+   "year": 2003
+  },
+  {
+   "pmid": "19686072",
+   "doi": "10.1086/605436",
+   "title": "Diagnostic performance of rapid diagnostic tests versus blood smears for malaria in US clinical practice.",
+   "year": 2009
+  },
+  {
+   "pmid": "16943212",
+   "doi": "10.1093/tropej/fml037",
+   "title": "Evidence behind the WHO guidelines: hospital care for children: what is the precision of rapid diagnostic tests for malaria?",
+   "year": 2006
+  },
+  {
+   "pmid": "8940977",
+   "doi": "10.4269/ajtmh.1996.55.482",
+   "title": "The evaluation of a dipstick test for Plasmodium falciparum in mining areas of Venezuela.",
+   "year": 1996
+  },
+  {
+   "pmid": "19416497",
+   "doi": "10.1186/1475-2875-8-90",
+   "title": "Test characteristics of two rapid antigen detection tests (SD FK50 and SD FK60) for the diagnosis of malaria in returned travellers.",
+   "year": 2009
+  },
+  {
+   "pmid": "18498626",
+   "doi": "10.1186/1475-2875-7-89",
+   "title": "Performance and usefulness of the Hexagon rapid diagnostic test in children with asymptomatic malaria living in the Mount Cameroon region.",
+   "year": 2008
+  },
+  {
+   "pmid": "12791849",
+   "doi": "10.1128/jcm.41.6.2358-2366.2003",
+   "title": "Devices for rapid diagnosis of Malaria: evaluation of prototype assays that detect Plasmodium falciparum histidine-rich protein 2 and a Plasmodium vivax-specific antigen.",
+   "year": 2003
+  },
+  {
+   "pmid": "17244413",
+   "doi": "10.1179/136485907x154647",
+   "title": "Performance characteristics of a rapid diagnostic test for malaria, when used to confirm cerebral malaria in children and young adults.",
+   "year": 2007
+  },
+  {
+   "pmid": "11398670",
+   "doi": null,
+   "title": "Serial ParaSight-F test in patients with severe malaria.",
+   "year": 1999
+  },
+  {
+   "pmid": "11262857",
+   "doi": null,
+   "title": "Evaluation & usefulness of a immunochromatographic test for rapid detection of Plasmodium falciparum infection.",
+   "year": 2000
+  },
+  {
+   "pmid": "9988333",
+   "doi": "10.4269/ajtmh.1999.60.109",
+   "title": "Immunocapture diagnostic assays for malaria using Plasmodium lactate dehydrogenase (pLDH).",
+   "year": 1999
+  },
+  {
+   "pmid": "9582585",
+   "doi": "10.1016/s0732-8893(98)00003-0",
+   "title": "A rapid immunochromatographic test (ICT) for diagnosis of Plasmodium falciparum.",
+   "year": 1998
+  },
+  {
+   "pmid": "12387772",
+   "doi": "10.1016/s0163-4453(02)91055-8",
+   "title": "Usefulness of an inexpensive, Paracheck test in detecting asymptomatic infectious reservoir of plasmodium falciparum during dry season in an inaccessible terrain in central India.",
+   "year": 2002
+  },
+  {
+   "pmid": "12712759",
+   "doi": null,
+   "title": "Evaluation of ParaHITf strip test for diagnosis of malarial infection.",
+   "year": 2002
+  },
+  {
+   "pmid": "19271402",
+   "doi": null,
+   "title": "Evaluation of Paracheck pf o and Parascreen pan/pf o tests for the diagnosis of malaria in an endemic area, South Ethiopia.",
+   "year": 2008
+  },
+  {
+   "pmid": "19478249",
+   "doi": null,
+   "title": "Effect of malaria rapid diagnostic tests on the management of uncomplicated malaria with artemether-lumefantrine in Kenya: a cluster randomized trial.",
+   "year": 2009
+  },
+  {
+   "pmid": "19413207",
+   "doi": "10.4314/eamj.v85i11.9670",
+   "title": "Comparison of blood smear microscopy to a rapid diagnostic test for in-vitro testing for P. falciparum malaria in Kenyan school children.",
+   "year": 2008
+  },
+  {
+   "pmid": "18524335",
+   "doi": null,
+   "title": "Evaluation of the OptiMAL test for diagnosis of malaria in Venezuela.",
+   "year": 2008
+  },
+  {
+   "pmid": "19682968",
+   "doi": "10.1016/j.actatropica.2009.08.011",
+   "title": "Plasmodium falciparum parasite infection prevalence from a household survey in Zambia using microscopy and a rapid diagnostic test: implications for monitoring and evaluation.",
+   "year": 2009
+  },
+  {
+   "pmid": "12587607",
+   "doi": null,
+   "title": "[Diagnosis of malaria with immunochromatographic test The Novara experience].",
+   "year": 2002
+  },
+  {
+   "pmid": "18441999",
+   "doi": null,
+   "title": "[Establishment and evaluation of colloid gold labeled immunochromatographic strip test for rapid diagnosis of malaria].",
+   "year": 2007
+  },
+  {
+   "pmid": "16603648",
+   "doi": "10.1136/jcp.2005.032904",
+   "title": "Use of rapid diagnostic tests for diagnosis of malaria in the UK.",
+   "year": 2006
+  },
+  {
+   "pmid": "12572958",
+   "doi": "10.1080/09674845.2002.11783665",
+   "title": "Non-microscopic method for malaria diagnosis using OptiMAL IT, a second-generation dipstick for malaria pLDH antigen detection.",
+   "year": 2002
+  },
+  {
+   "pmid": "18620560",
+   "doi": "10.1186/1475-2875-7-126",
+   "title": "The usefulness of a new rapid diagnostic test, the First Response Malaria Combo (pLDH/HRP2) card test, for malaria diagnosis in the forested belt of central India.",
+   "year": 2008
+  },
+  {
+   "pmid": "10339800",
+   "doi": "10.1016/s1246-7820(99)80014-7",
+   "title": "[Comparison of two techniques for detection of anti-Plasmodium falciparum antibodies: Falciparum-spot IF (Biomérieux) and Malaria IgG Celisa (BMD). Preliminary results].",
+   "year": 1999
+  },
+  {
+   "pmid": "19222821",
+   "doi": "10.1111/j.1365-3156.2009.02246.x",
+   "title": "Rapid malaria diagnostic tests vs. clinical management of malaria in rural Burkina Faso: safety and effect on clinical decisions. A randomized trial.",
+   "year": 2009
+  },
+  {
+   "pmid": "12219143",
+   "doi": "10.1590/s0074-02762002000500025",
+   "title": "Performance of OptiMAL(R) in the diagnosis of Plasmodium vivax and Plasmodium falciparum infections in a malaria referral center in Colombia.",
+   "year": 2002
+  },
+  {
+   "pmid": "19362256",
+   "doi": "10.1016/j.diagmicrobio.2009.01.029",
+   "title": "Malaria overdiagnosis and burden of malaria misdiagnosis in the suburbs of central Sudan: special emphasis on artemisinin-based combination therapy era.",
+   "year": 2009
+  },
+  {
+   "pmid": "7856824",
+   "doi": "10.4269/ajtmh.1995.52.45",
+   "title": "The diagnosis of Plasmodium falciparum infection using a new antigen detection system.",
+   "year": 1995
+  },
+  {
+   "pmid": "10444320",
+   "doi": "10.1046/j.1365-3156.1999.00419.x",
+   "title": "Feasibility of a rapid dipstick antigen-capture assay for self-testing of travellers' malaria.",
+   "year": 1999
+  },
+  {
+   "pmid": "8944258",
+   "doi": "10.1016/s0035-9203(96)90298-9",
+   "title": "ParaSight-F test for the detection of treatment failure in multidrug resistant Plasmodium falciparum malaria.",
+   "year": 1996
+  },
+  {
+   "pmid": "16259289",
+   "doi": "10.1590/s0036-36342005000400005",
+   "title": "[Efficacy of a rapid test to diagnose Plasmodium vivax in symptomatic patients of Chiapas, Mexico].",
+   "year": 2005
+  },
+  {
+   "pmid": "16492359",
+   "doi": "10.1179/136485906x78571",
+   "title": "Comparison of the Paracheck-Pf test with microscopy, for the confirmation of Plasmodium falciparum malaria in Tanzania.",
+   "year": 2006
+  },
+  {
+   "pmid": "17034070",
+   "doi": "10.1038/nrmicro1524",
+   "title": "Evaluation of rapid diagnostic tests: malaria.",
+   "year": 2006
+  },
+  {
+   "pmid": "10511977",
+   "doi": "10.1051/parasite/1999063273",
+   "title": "A comparison of thick smears, QBC malaria, PCR and PATH falciparum malaria test trip in Plasmodium falciparum diagnosis.",
+   "year": 1999
+  },
+  {
+   "pmid": "2446789",
+   "doi": null,
+   "title": "[Value of rapid diagnosis of Plasmodium falciparum using indirect monoclonal immunofluorescence].",
+   "year": 1987
+  },
+  {
+   "pmid": "11251904",
+   "doi": "10.1046/j.1365-3156.2001.00694.x",
+   "title": "Paracheck-Pf: a new, inexpensive and reliable rapid test for P. falciparum malaria.",
+   "year": 2001
+  },
+  {
+   "pmid": "10489737",
+   "doi": null,
+   "title": "Evaluation of a rapid antigen capture assay for the diagnosis of falciparum malaria.",
+   "year": 1999
+  },
+  {
+   "pmid": "19519915",
+   "doi": "10.1186/1475-2875-8-129",
+   "title": "Evaluation of the SD FK70 malaria Ag Plasmodium vivax rapid diagnostic test in a non-endemic setting.",
+   "year": 2009
+  },
+  {
+   "pmid": "17135432",
+   "doi": "10.1128/jcm.00816-06",
+   "title": "The sensitivity of the OptiMAL rapid diagnostic test to the presence of Plasmodium falciparum gametocytes compromises its ability to monitor treatment outcomes in an area of Papua New Guinea in which malaria is endemic.",
+   "year": 2007
+  },
+  {
+   "pmid": "15490787",
+   "doi": null,
+   "title": "Malaria diagnosis: false negative parasight-F tests in falciparum malaria patients in Nigeria.",
+   "year": 2004
+  },
+  {
+   "pmid": "9754317",
+   "doi": "10.1051/parasite/1998052189",
+   "title": "Diagnosis of Plasmodium falciparum malaria using ParaSight F, ICT malaria PF and malaria IgG CELISA assays.",
+   "year": 1998
+  },
+  {
+   "pmid": "11388505",
+   "doi": "10.4269/ajtmh.2000.63.139",
+   "title": "Performance of the OptiMAL assay for detection and identification of malaria infections in asymptomatic residents of Irian Jaya, Indonesia.",
+   "year": 2000
+  },
+  {
+   "pmid": "19996417",
+   "doi": "10.4269/ajtmh.2009.09-0202",
+   "title": "Rapid malaria tests: where do we go after 20 years?",
+   "year": 2009
+  },
+  {
+   "pmid": "15655012",
+   "doi": "10.1111/j.1365-3156.2004.01349.x",
+   "title": "Comparison of the OptiMAL rapid test and microscopy for detection of malaria in pregnant women in Nigeria.",
+   "year": 2005
+  },
+  {
+   "pmid": "10696408",
+   "doi": "10.1016/s0035-9203(99)90357-7",
+   "title": "Field evaluation of the OptiMAL rapid malaria diagnostic test during anti-malarial therapy in Guyana.",
+   "year": 1999
+  },
+  {
+   "pmid": "10696409",
+   "doi": "10.1016/s0035-9203(99)90359-0",
+   "title": "An assessment of the accuracy of clinical diagnosis, local microscopy and a rapid immunochromatographic card test in comparison with expert microscopy in the diagnosis of malaria in rural Kenya.",
+   "year": 1999
+  },
+  {
+   "pmid": "12139227",
+   "doi": "10.4269/ajtmh.2002.66.314",
+   "title": "Short report: Field evaluation of posttreatment sensitivity for monitoring parasite clearance of Plasmodium falciparum malaria by use of the Determine Malaria pf test in central India.",
+   "year": 2002
+  },
+  {
+   "pmid": "14516298",
+   "doi": "10.1046/j.1365-3156.2003.01115.x",
+   "title": "Rapid diagnostic testing for malaria.",
+   "year": 2003
+  },
+  {
+   "pmid": "11205592",
+   "doi": null,
+   "title": "Field trial of the RTM dipstick method for the rapid diagnosis of malaria based on the detection of Plasmodium falciparum HRP-2 antigen in whole blood.",
+   "year": 2001
+  },
+  {
+   "pmid": "17543127",
+   "doi": "10.1186/1475-2875-6-74",
+   "title": "An exploratory study of factors that affect the performance and usage of rapid diagnostic tests for malaria in the Limpopo Province, South Africa.",
+   "year": 2007
+  },
+  {
+   "pmid": "10699018",
+   "doi": "10.1128/jcm.38.3.1184-1186.2000",
+   "title": "Plasmodium falciparum histidine-rich protein 2-based immunocapture diagnostic assay for malaria: cross-reactivity with rheumatoid factors.",
+   "year": 2000
+  },
+  {
+   "pmid": "9509174",
+   "doi": "10.1016/s0035-9203(97)90514-9",
+   "title": "Comparison of two rapid, HRP2-based diagnostic tests for Plasmodium falciparum.",
+   "year": 1997
+  },
+  {
+   "pmid": "14740873",
+   "doi": null,
+   "title": "Evaluation of the Binax NOW ICT test versus polymerase chain reaction and microscopy for the detection of malaria in returned travelers.",
+   "year": 2003
+  },
+  {
+   "pmid": "16282293",
+   "doi": null,
+   "title": "Evaluation of a rapid diagnostic test for assessing the burden of malaria at delivery in India.",
+   "year": 2005
+  },
+  {
+   "pmid": "19019399",
+   "doi": "10.1016/j.trstmh.2008.10.003",
+   "title": "Out with the old, in with the new: the utility of rapid diagnostic tests for malaria diagnosis in Africa.",
+   "year": 2009
+  },
+  {
+   "pmid": "14552743",
+   "doi": "10.1590/s1413-86702003000500008",
+   "title": "Role of the Parasight-F test in the diagnosis of complicated Plasmodium falciparum malarial infection.",
+   "year": 2003
+  },
+  {
+   "pmid": "16192446",
+   "doi": "10.1099/jmm.0.46067-0",
+   "title": "Invalid result of Plasmodium falciparum malaria detection with the BinaxNOW Malaria rapid diagnostic test.",
+   "year": 2005
+  },
+  {
+   "pmid": "15638301",
+   "doi": null,
+   "title": "Plasmodium lactate dehydrogenase assay to detect malarial parasites.",
+   "year": 2004
+  },
+  {
+   "pmid": "11728042",
+   "doi": "10.1080/003655401317074563",
+   "title": "Evaluation of a dipstick test for the rapid diagnosis of imported malaria among patients presenting within the network TropNetEurop.",
+   "year": 2001
+  },
+  {
+   "pmid": "18383801",
+   "doi": null,
+   "title": "Antigen capture immuno-chromatographic strip format in detecting parasite-specific lactate dehydrogenase to diagnose malaria in nonimmune patients.",
+   "year": 2007
+  },
+  {
+   "pmid": "18959777",
+   "doi": "10.1186/1475-2875-7-221",
+   "title": "Operational accuracy and comparative persistent antigenicity of HRP2 rapid diagnostic tests for Plasmodium falciparum malaria in a hyperendemic region of Uganda.",
+   "year": 2008
+  },
+  {
+   "pmid": "19173772",
+   "doi": "10.1179/136485909x384983",
+   "title": "Rapid diagnostic tests for the home-based management of malaria, in a high-transmission area.",
+   "year": 2009
+  },
+  {
+   "pmid": "14655635",
+   "doi": null,
+   "title": "Diagnostic and prognostic utility of rapid strip (OptiMal and Paracheck) versus conventional smear microscopy in adult patients of acute, uncomplicated P. falciparum malaria in Mumbai, India.",
+   "year": 2003
+  },
+  {
+   "pmid": "10696410",
+   "doi": "10.1016/s0035-9203(99)90361-9",
+   "title": "Field trial of the direct acridine orange method and ParaSight-F test for the rapid diagnosis of malaria at district hospitals in Dar es Salaam, Tanzania.",
+   "year": 1999
+  },
+  {
+   "pmid": "18166801",
+   "doi": "10.3324/haematol.11695",
+   "title": "Assessment of malaria in pregnancy using rapid diagnostic tests and its association with HIV infection and hematologic parameters in South-Eastern Nigeria.",
+   "year": 2008
+  },
+  {
+   "pmid": "18793410",
+   "doi": "10.1186/1475-2875-7-176",
+   "title": "Should countries implementing an artemisinin-based combination malaria treatment policy also introduce rapid diagnostic tests?",
+   "year": 2008
+  },
+  {
+   "pmid": "18719728",
+   "doi": null,
+   "title": "[Concordance between thick blood smear, immunochromatography and polymerase chain reaction for malaria diagnosis].",
+   "year": 2008
+  },
+  {
+   "pmid": "19735557",
+   "doi": "10.1186/1475-2875-8-211",
+   "title": "PfHRP2 and PfLDH antigen detection for monitoring the efficacy of artemisinin-based combination therapy (ACT) in the treatment of uncomplicated falciparum malaria.",
+   "year": 2009
+  },
+  {
+   "pmid": "12454171",
+   "doi": "10.1128/jcm.40.12.4675-4678.2002",
+   "title": "Comparison of two commercial assays with expert microscopy for confirmation of symptomatically diagnosed malaria.",
+   "year": 2002
+  },
+  {
+   "pmid": "17713633",
+   "doi": null,
+   "title": "[Evaluation of ICT malaria immunochromatographic Binax NOW ICT P.f/P.v test for rapid diagnosis of malaria in a Colombian endemic area].",
+   "year": 2007
+  },
+  {
+   "pmid": "16216106",
+   "doi": "10.1111/j.1469-0691.2005.01253.x",
+   "title": "Performance of the Now Malaria rapid diagnostic test with returned travellers: a 2-year retrospective study in a French teaching hospital.",
+   "year": 2005
+  },
+  {
+   "pmid": "9227798",
+   "doi": "10.1016/s0001-706x(97)00674-8",
+   "title": "Post treatment sensitivity studies with the ParaSight-F test for malaria diagnosis in Zimbabwe.",
+   "year": 1997
+  },
+  {
+   "pmid": "12792694",
+   "doi": "10.1590/s0034-89102003000300021",
+   "title": "Performance of an immunochromatography test for vivax malaria in the Amazon region, Brazil.",
+   "year": 2003
+  },
+  {
+   "pmid": "11411942",
+   "doi": "10.1007/s004360000360",
+   "title": "Evaluation of rapid immunocapture assays for diagnosis of Plasmodium vivax in Korea.",
+   "year": 2001
+  },
+  {
+   "pmid": "9017909",
+   "doi": "10.3347/kjp.1996.34.4.239",
+   "title": "Glutamate dehydrogenase antigen detection in Plasmodium falciparum infections.",
+   "year": 1996
+  },
+  {
+   "pmid": "17300631",
+   "doi": "10.1111/j.1365-3156.2006.01779.x",
+   "title": "Is molecular biology the best alternative for diagnosis of malaria to microscopy? A comparison between microscopy, antigen detection and molecular tests in rural Kenya and urban Tanzania.",
+   "year": 2007
+  },
+  {
+   "pmid": "12061980",
+   "doi": "10.1179/000349802125000817",
+   "title": "Field evaluation of the ICT Malaria P.f./P.v. immunochromatographic test in India.",
+   "year": 2002
+  },
+  {
+   "pmid": "19836683",
+   "doi": "10.1016/s0929-693x(09)75308-4",
+   "title": "[Imported malaria: diagnostic traps and rapid tests].",
+   "year": 2009
+  },
+  {
+   "pmid": "16813240",
+   "doi": null,
+   "title": "[Efficiency of KAT-quick P.f. test (KAT medical, SAR) among the populations of drug-resistant parasites].",
+   "year": 2006
+  },
+  {
+   "pmid": "17919672",
+   "doi": "10.1016/j.trstmh.2007.08.007",
+   "title": "Malaria diagnosis under field conditions in the Venezuelan Amazon.",
+   "year": 2008
+  },
+  {
+   "pmid": "12078230",
+   "doi": null,
+   "title": "[Diagnosis of Falciparum malaria by immunochromatographic test].",
+   "year": 1998
+  },
+  {
+   "pmid": "11532200",
+   "doi": "10.1186/1471-2334-1-10",
+   "title": "An assessment of the usefulness of a rapid immuno-chromatographic test, \"Determine trade mark malaria pf\" in evaluation of intervention measures in forest villages of central India.",
+   "year": 2001
+  },
+  {
+   "pmid": "10492788",
+   "doi": "10.1016/s0035-9203(99)90175-x",
+   "title": "Evaluation of a rapid test for histidine rich protein 2 for diagnosis of Plasmodium falciparum infection in Cameroonian children.",
+   "year": 1999
+  },
+  {
+   "pmid": "9769889",
+   "doi": null,
+   "title": "[ParaSight F in the diagnosis of Plasmodium falciparum malaria].",
+   "year": 1998
+  },
+  {
+   "pmid": "18589463",
+   "doi": "10.1016/j.trstmh.2008.05.014",
+   "title": "Monitoring malaria control in Khammouane province, Laos: an active case detection survey of Plasmodium falciparum malaria using the Paracheck rapid diagnostic test.",
+   "year": 2008
+  },
+  {
+   "pmid": "17148078",
+   "doi": "10.1080/00365540600818011",
+   "title": "Bedside diagnosis of imported malaria using the Binax Now malaria antigen detection test.",
+   "year": 2006
+  },
+  {
+   "pmid": "12950138",
+   "doi": "10.3349/ymj.2003.44.4.747",
+   "title": "Development and evaluation of an immunochromatographic kit for the detection of antibody to Plasmodium vivax infection in South Korea.",
+   "year": 2003
+  },
+  {
+   "pmid": "11487366",
+   "doi": "10.1080/13648590120068971",
+   "title": "Malaria diagnosis and treatment under the strategy of the integrated management of childhood illness (IMCI): relevance of laboratory support from the rapid immunochromatographic tests of ICT Malaria P.f/P.v and OptiMal.",
+   "year": 2001
+  },
+  {
+   "pmid": "11225143",
+   "doi": null,
+   "title": "Rapid diagnostic tests for malaria.",
+   "year": 2001
+  },
+  {
+   "pmid": "8980591",
+   "doi": "10.1111/j.1365-3156.1996.tb00112.x",
+   "title": "ParaSight-F test to diagnose malaria in hypo-endemic and epidemic prone regions of Vietnam.",
+   "year": 1996
+  },
+  {
+   "pmid": "16027061",
+   "doi": null,
+   "title": "Evaluation of a parasite lactate dehydrogenase-based colloid gold-immunochromatography assay for diagnosis of Plasmodium falciparum.",
+   "year": 2005
+  },
+  {
+   "pmid": "18202438",
+   "doi": "10.1128/cmr.00035-07",
+   "title": "Update on rapid diagnostic testing for malaria.",
+   "year": 2008
+  },
+  {
+   "pmid": "15767635",
+   "doi": "10.7326/0003-4819-142-6-200503150-00025",
+   "title": "Rapid diagnostic test for Plasmodium falciparum in 32 Marines medically evacuated from Liberia with a febrile illness.",
+   "year": 2005
+  },
+  {
+   "pmid": "10203469",
+   "doi": "10.1128/jcm.37.5.1269-1273.1999",
+   "title": "Detection and species determination of malaria parasites by PCR: comparison with microscopy and with ParaSight-F and ICT malaria Pf tests in a clinical environment.",
+   "year": 1999
+  },
+  {
+   "pmid": "12214515",
+   "doi": null,
+   "title": "[Efficiency and specificity of the KAT-test for rapid diagnosis of falciparum malaria].",
+   "year": 2002
+  },
+  {
+   "pmid": "19482001",
+   "doi": "10.1016/j.actatropica.2009.05.014",
+   "title": "Evaluation of the performance of CareStart Malaria Pf/Pv Combo and Paracheck Pf tests for the diagnosis of malaria in Wondo Genet, southern Ethiopia.",
+   "year": 2009
+  },
+  {
+   "pmid": "18513771",
+   "doi": "10.1016/j.trstmh.2008.04.018",
+   "title": "Point-of-care testing for malaria outbreak management.",
+   "year": 2008
+  },
+  {
+   "pmid": "11904103",
+   "doi": "10.1016/s0001-706x(02)00031-1",
+   "title": "A comparison of two rapid field immunochromatographic tests to expert microscopy in the diagnosis of malaria.",
+   "year": 2002
+  },
+  {
+   "pmid": "9231194",
+   "doi": "10.1016/s0035-9203(97)90074-2",
+   "title": "Comparative evaluation of four techniques for the diagnosis of Plasmodium falciparum infections.",
+   "year": 1997
+  },
+  {
+   "pmid": "11358000",
+   "doi": "10.4269/ajtmh.2000.63.76",
+   "title": "Use of the Parasight-F diagnostic test for imported malaria in a travel clinic.",
+   "year": 2000
+  },
+  {
+   "pmid": "8266395",
+   "doi": "10.1016/0035-9203(93)90061-t",
+   "title": "Immunoassays for tropical parasitic infections.",
+   "year": 1993
+  },
+  {
+   "pmid": "16124417",
+   "doi": null,
+   "title": "Rapid immunochromatography-based detection of mixed-species malaria infection in Pakistan.",
+   "year": 2005
+  },
+  {
+   "pmid": "16124416",
+   "doi": null,
+   "title": "Field evaluation of malaria rapid diagnostic tests for the diagnosis of P. falciparum and non-P. falciparum infections.",
+   "year": 2005
+  },
+  {
+   "pmid": "8653815",
+   "doi": null,
+   "title": "A rapid dipstick antigen capture assay for the diagnosis of falciparum malaria. WHO Informal Consultation on Recent Advances in Diagnostic Techniques and Vaccines for Malaria.",
+   "year": 1996
+  },
+  {
+   "pmid": "18298604",
+   "doi": "10.1111/j.1365-3156.2008.02015.x",
+   "title": "End-user errors in applying two malaria rapid diagnostic tests in a remote area of Sudan.",
+   "year": 2008
+  },
+  {
+   "pmid": "17362594",
+   "doi": "10.1179/136485907x156997",
+   "title": "A comparison of three diagnostic techniques for malaria: a rapid diagnostic test (NOW Malaria), PCR and microscopy.",
+   "year": 2007
+  },
+  {
+   "pmid": "17486264",
+   "doi": "10.1590/s0037-86822007000100020",
+   "title": "[Evaluation of the Optimal-IT and ICT P.f./P.v. rapid dipstick tests for diagnosing malaria within primary healthcare in the municipality of Manaus, Amazonas].",
+   "year": 2007
+  },
+  {
+   "pmid": "10072132",
+   "doi": "10.4269/ajtmh.1999.60.177",
+   "title": "Comparison of five methods of malaria detection in the outpatient setting.",
+   "year": 1999
+  },
+  {
+   "pmid": "10072131",
+   "doi": "10.4269/ajtmh.1999.60.173",
+   "title": "Comparison of a parasite lactate dehydrogenase-based immunochromatographic antigen detection assay (OptiMAL) with microscopy for the detection of malaria parasites in human blood samples.",
+   "year": 1999
+  },
+  {
+   "pmid": "16505556",
+   "doi": "10.4103/0255-0857.19895",
+   "title": "Evaluation of different methods for diagnosis of P. falciparum malaria.",
+   "year": 2006
+  },
+  {
+   "pmid": "18951743",
+   "doi": "10.1016/j.medmal.2008.09.004",
+   "title": "[Can the thick drop/smear examination for malaria be replaced by a rapid diagnostic test in first intention? The Mayotte experience].",
+   "year": 2009
+  },
+  {
+   "pmid": "9279979",
+   "doi": null,
+   "title": "Assessing the economic impact of a rapid on-site malaria diagnostic test.",
+   "year": 1996
+  },
+  {
+   "pmid": "19270300",
+   "doi": null,
+   "title": "Performance of malaria rapid diagnostic tests as part of routine malaria case management in Kenya.",
+   "year": 2009
+  },
+  {
+   "pmid": "9764322",
+   "doi": "10.1016/s0035-9203(98)90730-1",
+   "title": "Comparison of the ParaSight-F test and the ICT Malaria Pf test with the polymerase chain reaction for the diagnosis of Plasmodium falciparum malaria in travellers.",
+   "year": 1998
+  },
+  {
+   "pmid": "18680960",
+   "doi": "10.4314/thrb.v10i1.14336",
+   "title": "Paracheck Pf compared with microscopy for diagnosis of Plasmodium falciparum malaria among children in Tanga City, north-eastern Tanzania.",
+   "year": 2008
+  },
+  {
+   "pmid": "11380433",
+   "doi": "10.1046/j.1365-2141.2001.02782.x",
+   "title": "Following the course of malaria treatment by detecting parasite lactate dehydrogenase enzyme.",
+   "year": 2001
+  },
+  {
+   "pmid": "9444000",
+   "doi": null,
+   "title": "Operational trial of ParaSight-F (dipstick) in the diagnosis of falciparum malaria at the primary health care level.",
+   "year": 1997
+  },
+  {
+   "pmid": "12436172",
+   "doi": "10.1590/s0036-46652002000500012",
+   "title": "Evaluation of a rapid dipstick test, Malar-Check, for the diagnosis of Plasmodium falciparum malaria in Brazil.",
+   "year": 2002
+  },
+  {
+   "pmid": "18163135",
+   "doi": null,
+   "title": "Comparison of clinical, microscopic and rapid diagnostic test methods in the diagnosis of Plasmodium falciparum malaria in Enugu, Nigeria.",
+   "year": 2007
+  },
+  {
+   "pmid": "9929032",
+   "doi": "10.1016/s0140-6736(05)74930-8",
+   "title": "False-positive rapid tests for malaria in patients with rheumatoid factor.",
+   "year": 1999
+  },
+  {
+   "pmid": "15461206",
+   "doi": null,
+   "title": "Comparison of optimal malarial test with light microscopy for the diagnosis of malaria.",
+   "year": 2004
+  },
+  {
+   "pmid": "12206045",
+   "doi": null,
+   "title": "The Para Check-PC Test:--a simple rapid Dip stick test to detect Plasmodium falciparum infection.",
+   "year": 2001
+  },
+  {
+   "pmid": "10444878",
+   "doi": null,
+   "title": "Evaluation of a rapid and inexpensive dipstick assay for the diagnosis of Plasmodium falciparum malaria.",
+   "year": 1999
+  },
+  {
+   "pmid": "15066340",
+   "doi": "10.1016/j.jinf.2004.01.007",
+   "title": "Performance of the OptiMAL dipstick test for management of severe and complicated malaria cases in a tertiary hospital, central India.",
+   "year": 2004
+  },
+  {
+   "pmid": "7570824",
+   "doi": "10.1016/0035-9203(94)90409-x",
+   "title": "Laboratory diagnosis of malaria by village health workers using the rapid manual ParaSight-F test.",
+   "year": 1994
+  },
+  {
+   "pmid": "9886191",
+   "doi": "10.4269/ajtmh.1998.59.868",
+   "title": "Malaria diagnosis by dipstick assay in a Honduran population with coendemic Plasmodium falciparum and Plasmodium vivax.",
+   "year": 1998
+  },
+  {
+   "pmid": "17506881",
+   "doi": "10.1186/1475-2875-6-58",
+   "title": "Paracheck-Pf accuracy and recently treated Plasmodium falciparum infections: is there a risk of over-diagnosis?",
+   "year": 2007
+  },
+  {
+   "pmid": "18626455",
+   "doi": null,
+   "title": "Evaluation of alternative diagnostic techniques for diagnosis of cerebral malaria in a tertiary referral hospital in Bangladesh.",
+   "year": 2008
+  },
+  {
+   "pmid": "10463010",
+   "doi": null,
+   "title": "Rapid diagnosis of malaria--a new approach.",
+   "year": 1999
+  },
+  {
+   "pmid": "12454146",
+   "doi": "10.1128/jcm.40.12.4528-4530.2002",
+   "title": "Evaluation of the Makromed dipstick assay versus PCR for diagnosis of Plasmodium falciparum malaria in returned travelers.",
+   "year": 2002
+  },
+  {
+   "pmid": "11700187",
+   "doi": "10.1016/s0001-706x(01)00155-3",
+   "title": "Detection of Plasmodium ovale by the ICT malaria P.f/P.v. immunochromatographic test.",
+   "year": 2001
+  },
+  {
+   "pmid": "14510166",
+   "doi": null,
+   "title": "Evaluation of a rapid immunochromatographic card test for Plasmodium falciparum in Ibadan, Nigeria.",
+   "year": 2001
+  },
+  {
+   "pmid": "15916076",
+   "doi": null,
+   "title": "Detection of P. vivax antigens in malaria endemic populations of Nepal by ELISA using monoclonal antibodies raised against Thai isolates.",
+   "year": 2004
+  },
+  {
+   "pmid": "12971557",
+   "doi": null,
+   "title": "Determining cost-effectiveness and cost component of three malaria diagnostic models being used in remote non-microscope areas.",
+   "year": 2003
+  },
+  {
+   "pmid": "11500771",
+   "doi": "10.1590/s0074-02762001000500018",
+   "title": "Diagnostic performance characteristics of rapid dipstick test for Plasmodium vivax malaria.",
+   "year": 2001
+  },
+  {
+   "pmid": "15549388",
+   "doi": "10.1007/s00436-004-1213-6",
+   "title": "Co-reactivity of plasmodial histidine-rich protein 2 and aldolase on a combined immuno-chromographic-malaria dipstick (ICT) as a potential semi-quantitative marker of high Plasmodium falciparum parasitaemia.",
+   "year": 2004
+  },
+  {
+   "pmid": "9509627",
+   "doi": null,
+   "title": "Comparative performance of the ParaSight F test for detection of Plasmodium falciparum in malaria-immune and nonimmune populations in Irian Jaya, Indonesia.",
+   "year": 1997
+  },
+  {
+   "pmid": "8846490",
+   "doi": null,
+   "title": "ParaSight-F rapid manual diagnostic test of Plasmodium falciparum infection.",
+   "year": 1995
+  },
+  {
+   "pmid": "15452770",
+   "doi": "10.1007/s10096-004-1202-9",
+   "title": "Comparative diagnostic performance of two commercial rapid tests for malaria in a non-endemic area.",
+   "year": 2004
+  },
+  {
+   "pmid": "15904775",
+   "doi": "10.1016/j.arcped.2005.03.021",
+   "title": "[Tests for rapid diagnosis of malaria].",
+   "year": 2005
+  },
+  {
+   "pmid": "9797836",
+   "doi": "10.1080/00034989859320",
+   "title": "Evaluation of OptiMAL, a dipstick test for the diagnosis of malaria.",
+   "year": 1998
+  },
+  {
+   "pmid": "9656392",
+   "doi": null,
+   "title": "The ICT Malaria Pf: a simple, rapid dipstick test for the diagnosis of Plasmodium falciparum malaria at the Thai-Myanmar border.",
+   "year": 1997
+  },
+  {
+   "pmid": "15365017",
+   "doi": "10.1128/jcm.42.9.4237-4241.2004",
+   "title": "Persistent histidine-rich protein 2, parasite lactate dehydrogenase, and panmalarial antigen reactivity after clearance of Plasmodium falciparum monoinfection.",
+   "year": 2004
+  },
+  {
+   "pmid": "10492756",
+   "doi": "10.1016/s0035-9203(99)90018-4",
+   "title": "MalaQuick versus ParaSight F as a diagnostic aid in travellers' malaria.",
+   "year": 1999
+  },
+  {
+   "pmid": "10746389",
+   "doi": "10.4314/cajm.v45i4.8461",
+   "title": "Diagnostic performance of two antigen capture tests for the diagnosis of Plasmodium falciparum malaria in Zimbabwe.",
+   "year": 1999
+  },
+  {
+   "pmid": "16859025",
+   "doi": null,
+   "title": "[Interpreteation of immunochromatographic tests with HRP-2 antigen in children under 5 years in an area of high risk of malaria transmission in Papua New Guinea].",
+   "year": 2004
+  },
+  {
+   "pmid": "19930609",
+   "doi": "10.1186/1475-2875-8-262",
+   "title": "Test characteristics of the SD FK80 Plasmodium falciparum/Plasmodium vivax malaria rapid diagnostic test in a non-endemic setting.",
+   "year": 2009
+  },
+  {
+   "pmid": "11427610",
+   "doi": "10.1128/jcm.39.7.2736-2737.2001",
+   "title": "Limited level of accuracy provided by available rapid diagnosis tests for malaria enhances the need for PCR-based reference laboratories.",
+   "year": 2001
+  },
+  {
+   "pmid": "11755428",
+   "doi": "10.1016/s0001-706x(01)00189-9",
+   "title": "Performance appraisal of rapid on-site malaria diagnosis (ICT malaria Pf/Pv test) in relation to human resources at village level in Myanmar.",
+   "year": 2002
+  },
+  {
+   "pmid": "12932092",
+   "doi": null,
+   "title": "Rapid diagnostic devices for malaria: field evaluation of a new prototype immunochromatographic assay for the detection of Plasmodium falciparum and non-falciparum Plasmodium.",
+   "year": 2003
+  },
+  {
+   "pmid": "10583325",
+   "doi": "10.1046/j.1365-2257.1999.00220.x",
+   "title": "Diagnosis of malaria: a review of alternatives to conventional microscopy.",
+   "year": 1999
+  },
+  {
+   "pmid": "11781267",
+   "doi": "10.1128/cmr.15.1.66-78.2002",
+   "title": "Rapid diagnostic tests for malaria parasites.",
+   "year": 2002
+  },
+  {
+   "pmid": "12174773",
+   "doi": "10.1016/s0035-9203(02)90092-1",
+   "title": "Field and laboratory comparative evaluation of ten rapid malaria diagnostic tests.",
+   "year": 2002
+  },
+  {
+   "pmid": "12174772",
+   "doi": "10.1016/s0035-9203(02)90091-x",
+   "title": "Validity, reliability and ease of use in the field of five rapid tests for the diagnosis of Plasmodium falciparum malaria in Uganda.",
+   "year": 2002
+  },
+  {
+   "pmid": "10983554",
+   "doi": "10.1080/00034983.2000.11813560",
+   "title": "Evaluation of a rapid diagnostic test, 'Determine malaria pf', in epidemic-prone, forest villages of central India (Madhya Pradesh).",
+   "year": 2000
+  },
+  {
+   "pmid": "19527797",
+   "doi": "10.1016/j.parint.2009.06.004",
+   "title": "Cross-reactivity in rapid diagnostic tests between human malaria and zoonotic simian malaria parasite Plasmodium knowlesi infections.",
+   "year": 2009
+  },
+  {
+   "pmid": "18598344",
+   "doi": "10.1186/1475-2875-7-118",
+   "title": "Evaluation of light microscopy and rapid diagnostic test for the detection of malaria under operational field conditions: a household survey in Ethiopia.",
+   "year": 2008
+  },
+  {
+   "pmid": "16862709",
+   "doi": null,
+   "title": "[Usefulness of the \"OptiMAL Rapid Malaria test\" for rapid detection of malaria imported to Poland].",
+   "year": 2004
+  },
+  {
+   "pmid": "15007639",
+   "doi": "10.1007/s00436-004-1069-9",
+   "title": "Performance of an immunochromatographic test for the rapid diagnosis of malaria.",
+   "year": 2004
+  },
+  {
+   "pmid": "11582872",
+   "doi": null,
+   "title": "[Evaluation of the OptiMal test in the diagnosis of imported malarial outbreak].",
+   "year": 2001
+  },
+  {
+   "pmid": "17172395",
+   "doi": null,
+   "title": "Evaluation of three rapid tests for diagnosis of P. falciparum and P. vivax malaria in Colombia.",
+   "year": 2006
+  },
+  {
+   "pmid": "9125830",
+   "doi": null,
+   "title": "Clinical trials of a new immunochromatographic test for diagnosis of Plasmodium falciparum malaria in Goa.",
+   "year": 1996
+  },
+  {
+   "pmid": "10405377",
+   "doi": "10.1128/jcm.37.8.2412-2417.1999",
+   "title": "Field evaluation of the ICT malaria P.f/P.v immunochromatographic test for detection of Plasmodium falciparum and Plasmodium vivax in patients with a presumptive clinical diagnosis of malaria in eastern Indonesia.",
+   "year": 1999
+  },
+  {
+   "pmid": "8665389",
+   "doi": "10.1111/j.1365-3156.1996.tb00031.x",
+   "title": "Parasite-specific lactate dehydrogenase for the diagnosis of Plasmodium falciparum infection in an endemic area in west Uganda.",
+   "year": 1996
+  },
+  {
+   "pmid": "17556616",
+   "doi": null,
+   "title": "Comparison of HRP2- and pLDH-based rapid diagnostic tests for malaria with longitudinal follow-up in Kampala, Uganda.",
+   "year": 2007
+  },
+  {
+   "pmid": "18053347",
+   "doi": "10.1179/146532807x245698",
+   "title": "Performance of a rapid antigen test for the diagnosis of congenital malaria.",
+   "year": 2007
+  },
+  {
+   "pmid": "14766829",
+   "doi": "10.1128/jcm.42.2.636-638.2004",
+   "title": "Evaluation of the RealArt Malaria LC real-time PCR assay for malaria diagnosis.",
+   "year": 2004
+  },
+  {
+   "pmid": "10999091",
+   "doi": null,
+   "title": "Immunochromatographic test for the diagnosis of Falciparum malaria.",
+   "year": 1999
+  },
+  {
+   "pmid": "11123823",
+   "doi": "10.1046/j.1365-3156.2000.00645.x",
+   "title": "Field evaluation of the ICT malaria P.f/P.v immunochromatographic test for diagnosis of Plasmodium falciparum and P.vivax infection in forest villages of Chhindwara, central India.",
+   "year": 2000
+  },
+  {
+   "pmid": "9439488",
+   "doi": "10.1016/s0140-6736(05)78155-1",
+   "title": "Non-microscopic methods for diagnosis of malaria.",
+   "year": 1998
+  },
+  {
+   "pmid": "18031779",
+   "doi": "10.1016/j.trstmh.2007.09.014",
+   "title": "Assessment of three new parasite lactate dehydrogenase (pan-pLDH) tests for diagnosis of uncomplicated malaria.",
+   "year": 2008
+  },
+  {
+   "pmid": "15000726",
+   "doi": "10.1179/000349804225003127",
+   "title": "Comparison of the OptiMAL rapid antigen test with field microscopy for the detection of Plasmodium vivax and P. falciparum: considerations for the application of the rapid test in Afghanistan.",
+   "year": 2004
+  },
+  {
+   "pmid": "17401497",
+   "doi": "10.1590/s0100-879x2007000400012",
+   "title": "Comparison of the diagnosis of malaria by microscopy, immunochromatography and PCR in endemic areas of Venezuela.",
+   "year": 2007
+  },
+  {
+   "pmid": "15255320",
+   "doi": "10.4038/cmj.v49i1.3276",
+   "title": "Evaluation of a rapid whole blood immunochromatographic assay for the diagnosis of Plasmodium falciparum and Plasmodium vivax malaria.",
+   "year": 2004
+  },
+  {
+   "pmid": "9692145",
+   "doi": "10.1016/s0035-9203(98)90945-2",
+   "title": "False positive ParaSight-F test for malaria in patients with rheumatoid factor.",
+   "year": 1998
+  },
+  {
+   "pmid": "11191436",
+   "doi": null,
+   "title": "Rapid diagnostic modalities for malaria.",
+   "year": 2000
+  },
+  {
+   "pmid": "15217738",
+   "doi": null,
+   "title": "[Malaria diagnosis and treatment in a rural Health Centre in Mayotte (Comoro archipelago, 2002)].",
+   "year": 2004
+  },
+  {
+   "pmid": "19407111",
+   "doi": null,
+   "title": "Accuracy of malaria diagnosis by microscopy, rapid diagnostic test, and PCR methods and evidence of antimalarial overprescription in non-severe febrile patients in two Tanzanian hospitals.",
+   "year": 2009
+  },
+  {
+   "pmid": "12662417",
+   "doi": "10.1179/000349803125002544",
+   "title": "The hospital- and field-based performances of the OptiMAL test, for malaria diagnosis and treatment monitoring in central India.",
+   "year": 2003
+  },
+  {
+   "pmid": "10546844",
+   "doi": "10.1016/s0001-706x(99)00040-6",
+   "title": "Comparison of a rapid field immunochromatographic test to expert microscopy for the detection of Plasmodium falciparum asexual parasitemia in Thailand.",
+   "year": 1999
+  },
+  {
+   "pmid": "9373632",
+   "doi": "10.1016/s0035-9203(97)90255-8",
+   "title": "The ParaSight-F dipstick test as a routine diagnostic tool for malaria in Sri Lanka.",
+   "year": 1997
+  },
+  {
+   "pmid": "9373633",
+   "doi": "10.1016/s0035-9203(97)90257-1",
+   "title": "The ParaSight-F rapid dipstick antigen capture assay for monitoring parasite clearance after drug treatment of Plasmodium falciparum malaria.",
+   "year": 1997
+  },
+  {
+   "pmid": "9373631",
+   "doi": "10.1016/s0035-9203(97)90254-6",
+   "title": "Malaria diagnosis by field workers using an immunochromatographic test.",
+   "year": 1997
+  },
+  {
+   "pmid": "18976561",
+   "doi": "10.3201/eid1411.080480",
+   "title": "Use of malaria rapid diagnostic test to identify Plasmodium knowlesi infection.",
+   "year": 2008
+  },
+  {
+   "pmid": "12632146",
+   "doi": "10.1007/s00436-002-0764-7",
+   "title": "Comparison of three antigen detection tests for diagnosis and follow-up of falciparum malaria in travellers returning to Berlin, Germany.",
+   "year": 2003
+  },
+  {
+   "pmid": "11388507",
+   "doi": "10.4269/ajtmh.2000.63.150",
+   "title": "Diagnosis of malaria in non-endemic countries by the ParaSight-F test.",
+   "year": 2000
+  },
+  {
+   "pmid": "15228812",
+   "doi": "10.1089/1530366041210774",
+   "title": "Relative utility of dipsticks for diagnosis of malaria in mesoendemic area for Plasmodium falciparum and P. vivax in northeastern India.",
+   "year": 2004
+  },
+  {
+   "pmid": "10862317",
+   "doi": null,
+   "title": "Rapid diagnosis of falciparum malaria by detection of Plasmodium falciparum HRP-2 antigen.",
+   "year": 1999
+  },
+  {
+   "pmid": "9236821",
+   "doi": "10.1046/j.1365-3156.1997.d01-318.x",
+   "title": "Trial of the ParaSight-F test for malaria diagnosis in the primary health care system, Zimbabwe.",
+   "year": 1997
+  },
+  {
+   "pmid": "9002372",
+   "doi": null,
+   "title": "Laboratory diagnosis of malaria.",
+   "year": 1996
+  },
+  {
+   "pmid": "16014858",
+   "doi": null,
+   "title": "False-positive results of a Plasmodium falciparum histidine-rich protein 2-detecting malaria rapid diagnostic test due to high sensitivity in a community with fluctuating low parasite density.",
+   "year": 2005
+  },
+  {
+   "pmid": "14996360",
+   "doi": "10.1111/j.1365-3156.2004.01199.x",
+   "title": "Short communication: An assessment of the use of malaria rapid tests by village health volunteers in rural Laos.",
+   "year": 2004
+  },
+  {
+   "pmid": "19272157",
+   "doi": "10.1186/1475-2875-8-39",
+   "title": "Feasibility and acceptability of home-based management of malaria strategy adapted to Sudan's conditions using artemisinin-based combination therapy and rapid diagnostic test.",
+   "year": 2009
+  },
+  {
+   "pmid": "9063360",
+   "doi": "10.4269/ajtmh.1997.56.44",
+   "title": "Parasight F test compared with the polymerase chain reaction and microscopy for the diagnosis of Plasmodium falciparum malaria in travelers.",
+   "year": 1997
+  },
+  {
+   "pmid": "10734522",
+   "doi": null,
+   "title": "Parasight-F dipstick antigen test in the diagnosis of falciparum malaria in Ethiopia.",
+   "year": 1999
+  },
+  {
+   "pmid": "15272742",
+   "doi": null,
+   "title": "Evaluation of the KAT-Quick Malaria Rapid Test for rapid diagnosis of falciparum malaria in Thailand.",
+   "year": 2004
+  },
+  {
+   "pmid": "18541764",
+   "doi": null,
+   "title": "Modeling the financial and clinical implications of malaria rapid diagnostic tests in the case-management of older children and adults in Kenya.",
+   "year": 2008
+  },
+  {
+   "pmid": "10497842",
+   "doi": null,
+   "title": "Trial with ParaSight-F in the detection of Plasmodium falciparum infection in Chennai (Tamil Nadu), India.",
+   "year": 1998
+  },
+  {
+   "pmid": "8758063",
+   "doi": "10.1016/s0035-9203(96)90231-x",
+   "title": "A field trial of the ParaSight-F test for the diagnosis of Plasmodium falciparum infection.",
+   "year": 1996
+  },
+  {
+   "pmid": "11716121",
+   "doi": "10.4269/ajtmh.2001.65.599",
+   "title": "Comparison of methods for the rapid laboratory assessment of children with malaria.",
+   "year": 2001
+  },
+  {
+   "pmid": "11716120",
+   "doi": "10.4269/ajtmh.2001.65.593",
+   "title": "Detection of histidine rich protein 2 and panmalarial ICT Malaria Pf/Pv test antigens after chloroquine treatment of uncomplicated falciparum malaria does not reliably predict treatment outcome in eastern Indonesia.",
+   "year": 2001
+  },
+  {
+   "pmid": "7906328",
+   "doi": "10.1016/s0140-6736(94)91520-2",
+   "title": "Diagnosis of malaria by detection of Plasmodium falciparum HRP-2 antigen with a rapid dipstick antigen-capture assay.",
+   "year": 1994
+  },
+  {
+   "pmid": "12812358",
+   "doi": "10.4269/ajtmh.2003.68.624",
+   "title": "Performance of the OptiMAL test for malaria diagnosis among suspected malaria patients at the rural health centers.",
+   "year": 2003
+  },
+  {
+   "pmid": "11293505",
+   "doi": "10.3349/ymj.2001.42.1.84",
+   "title": "Evaluation of diagnostic methods of re-emerging malaria in Korean patients.",
+   "year": 2001
+  },
+  {
+   "pmid": "12164291",
+   "doi": "10.4269/ajtmh.2002.66.379",
+   "title": "Field evaluation of the ICT Malaria Pf/Pv immunochromatographic test for the detection of asymptomatic malaria in a Plasmodium falciparum/vivax endemic area in Thailand.",
+   "year": 2002
+  },
+  {
+   "pmid": "16548497",
+   "doi": null,
+   "title": "[Rapid immunochromatographic tests for detection of malaria: principles and strategies for use].",
+   "year": 2005
+  },
+  {
+   "pmid": "17259188",
+   "doi": "10.1136/bmj.39073.496829.ae",
+   "title": "Rapid diagnostic tests compared with malaria microscopy for guiding outpatient treatment of febrile illness in Tanzania: randomised trial.",
+   "year": 2007
+  },
+  {
+   "pmid": "12518844",
+   "doi": "10.4269/ajtmh.2002.67.563",
+   "title": "Short report: Failure of the OptiMAL rapid malaria test as a tool for the detection of asymptomatic malaria in an area of Thailand endemic for Plasmodium falciparum and P. vivax.",
+   "year": 2002
+  },
+  {
+   "pmid": "10748901",
+   "doi": "10.1016/s0035-9203(00)90439-5",
+   "title": "ParaSight-F test results in cerebral malaria patients before and after treatment in Chittagong Medical College Hospital, Bangladesh.",
+   "year": 2000
+  },
+  {
+   "pmid": "10748900",
+   "doi": "10.1016/s0035-9203(00)90438-3",
+   "title": "Performance of a commercial immunochromatographic test for the diagnosis of vivax malaria in Turkey.",
+   "year": 2000
+  },
+  {
+   "pmid": "12224568",
+   "doi": "10.4269/ajtmh.2002.66.649",
+   "title": "Assessing the Parasight-F test in northeastern Papua, Indonesia, an area of mixed Plasmodium falciparum and Plasmodium vivax transmission.",
+   "year": 2002
+  },
+  {
+   "pmid": "1406728",
+   "doi": "10.1016/0890-8508(92)90017-r",
+   "title": "Colorimetric detection of Plasmodium falciparum and direct sequencing of amplified gene fragments using a solid phase method.",
+   "year": 1992
+  }
+ ],
+ "provenance": {
+  "collection": "CLEF eHealth 2019 TAR, Task 2, training set, DTA",
+  "source": "https://github.com/CLEF-TAR/tar",
+  "commit": "dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20",
+  "files": [
+   "2019-TAR/Task2/Training/DTA/topics/CD008122",
+   "2019-TAR/Task2/Training/DTA/qrels/full.train.dta.abs.2019.qrels",
+   "2019-TAR/Task2/Training/DTA/qrels/full.train.dta.content.2019.qrels",
+   "2019-TAR/Task1/Training/DTA/protocols/CD008122"
+  ],
+  "licence": "MIT (Copyright (c) 2017 Leif Azzopardi)",
+  "included_means": "kept in the final review (content-level qrels)",
+  "screened_in_means": "kept at title and abstract screening (abstract-level qrels)",
+  "metadata": "NCBI E-utilities esummary, 2026-10-31"
+ }
+}
