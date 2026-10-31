@@ -2160,10 +2160,23 @@ def reconcile_fulltext_chunk_flag(full: bool = True, batch: int = FULLTEXT_FLAG_
     return out
 
 
+def _reconcile_fulltext_flag_quietly() -> None:
+    """The drift repair of `has_fulltext_chunk` (the TRUE pass), in a thread of its own, logged
+    and never raised."""
+    try:
+        done = reconcile_fulltext_chunk_flag(full=False)
+        if done["set_true"]:
+            logger.info(f"has_fulltext_chunk : {done['set_true']} articles marqués après coup, "
+                        f"sur {done['documents']} qui détiennent un texte.")
+    except Exception as e:                                   # noqa: BLE001 - jamais bloquant
+        logger.warning(f"has_fulltext_chunk : mise d'accord de fond impossible ({e})")
+
+
 def _ensure_fulltext_chunk_flag(full: bool | None = None) -> dict[str, int] | None:
     """La colonne `has_fulltext_chunk`, ses fonctions et ses triggers, puis la mise d'accord
     (`reconcile_fulltext_chunk_flag`). Idempotent. `full` : None, le passage FAUX seulement
-    tant que la migration n'est pas inscrite ; True (les tests), toujours.
+    tant que la migration n'est pas inscrite, et la mise d'accord en arrière-plan une fois
+    qu'elle l'est (`_reconcile_fulltext_flag_quietly`) ; True (les tests), toujours, ici.
 
     Les triggers ne naissent que si `document_chunk` existe (une base neuve de la CI ne l'a
     pas encore) : rien n'est alors inscrit comme échec dans `schema.ok`, bloquant au
@@ -2179,6 +2192,15 @@ def _ensure_fulltext_chunk_flag(full: bool | None = None) -> dict[str, int] | No
             with engine.connect() as c:
                 full = not c.execute(text("SELECT 1 FROM schema_migration WHERE name = :n"),
                                      {"n": FULLTEXT_FLAG_MIGRATION}).first()
+            if not full:
+                # The first fill is recorded and the triggers keep the column: the repair of a
+                # drift runs behind the startup, not before it. Run before it, its DISTINCT
+                # over the chunks (10 s warm) and its batches held every restart; the first
+                # fill itself (100,809 articles) kept production at 502 for 14 minutes on
+                # 30 October 2026, which the deploy's 180-second wait took for a failure.
+                threading.Thread(target=_reconcile_fulltext_flag_quietly, daemon=True,
+                                 name="fulltext-flag-reconcile").start()
+                return None
         done = reconcile_fulltext_chunk_flag(full=bool(full))
         if full:
             with engine.begin() as c:
