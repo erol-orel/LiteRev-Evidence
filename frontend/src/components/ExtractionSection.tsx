@@ -17,7 +17,7 @@ import {
 import type {
   ExtractionArticle, ExtractionArticlesResponse, ExtractionDigest, ExtractionObservation, ExtractionStatus,
 } from "../lib/api";
-import { COVERAGE_KEYS, SHEET_KEYS, filterArticles, quotesToCheck, share, sortArticles } from "../lib/extraction";
+import { COVERAGE_KEYS, SHEET_KEYS, filterArticles, listProgressKey, quotesToCheck, share, shouldReloadList, sortArticles } from "../lib/extraction";
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import type { CoverageKey, ExtractionFilter, ExtractionSort, ItemMode } from "../lib/extraction";
 
@@ -89,8 +89,14 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
     return () => { alive = false; };
   }, [load, apply]);
 
-  // While a run is going: follow its progress, and refresh the figures now and then.
+  // While a run is going: follow its progress, and refresh the figures now and then, only when
+  // the progress moved: the list is every relevant article, and a run that waits read it again
+  // every 12 seconds for nothing (audit A9-21).
   const running = !!status?.running;
+  const listKey = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (status && !status.running) listKey.current = listProgressKey(status);
+  }, [status]);
   React.useEffect(() => {
     if (!running) return;
     let tick = 0;
@@ -99,7 +105,10 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
       fetchExtractionStatus(scenarioId)
         .then((st) => {
           setStatus(st);
-          if (!st.running || tick % 3 === 0) reload().catch(() => undefined);
+          if (shouldReloadList(listKey.current, st, tick)) {
+            listKey.current = listProgressKey(st);
+            reload().catch(() => undefined);
+          }
         })
         .catch(() => undefined);
     }, POLL_MS);

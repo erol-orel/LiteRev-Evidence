@@ -132,11 +132,31 @@ def test_bibtex_records():
     assert "@article{anonnd_8," in bib
 
 
+class _FakeSnapshot:
+    """`SnapshotRows` without a database: the rows, their number counted first, the ids
+    found, and whether the connection was given back."""
+
+    def __init__(self, rows):
+        self._rows = [dict(r) for r in rows]
+        self.count, self.counts = len(self._rows), {}
+        self.ids = [int(r["id"]) for r in self._rows]
+        self.pulled, self.closed = 0, False
+
+    def __iter__(self):
+        for r in self._rows:
+            self.pulled += 1
+            yield dict(r)
+        self.close()
+
+    def close(self):
+        self.closed = True
+
+
 def test_the_endpoint_serves_a_named_file(monkeypatch):
     from fastapi.testclient import TestClient
 
     patch_app(monkeypatch, "_get_user_scenario_or_404", lambda sid: {"id": sid, "name": "Chikungunya Europe", "query": "q"})
-    patch_app(monkeypatch, "_get_above_threshold_articles", lambda sid, threshold=None, **k: _articles())
+    patch_app(monkeypatch, "open_relevant_rows", lambda sid, thr, include_abstract=True: _FakeSnapshot(_articles()))
     patch_app(monkeypatch, "_export_extra_fields", lambda ids: {7: {"id": 7, "pmid": "39000001", "source": "pubmed", "url": None, "keywords": "Aedes"}})
     client = TestClient(main.app)
     r = client.get("/user-scenarios/usr-x/relevant/export?format=ris")
@@ -157,8 +177,8 @@ def _client(monkeypatch):
     patch_app(monkeypatch, "_get_user_scenario_or_404",
               lambda sid: {"id": sid, "name": "Chikungunya Europe", "query": "q"})
     patch_app(monkeypatch, "_export_extra_fields", lambda ids: {})
-    patch_app(monkeypatch, "articles_by_ids", lambda sid, ids: [
-        a for a in _articles() if int(a["id"]) in {int(i) for i in ids}])
+    patch_app(monkeypatch, "open_rows_by_ids", lambda sid, ids, include_abstract=True, want_ids=False: _FakeSnapshot(
+        a for a in _articles() if int(a["id"]) in {int(i) for i in ids}))
     return TestClient(main.app)
 
 
@@ -285,8 +305,8 @@ def test_a_concept_beyond_the_drawn_map_is_exported_rather_than_refused(monkeypa
                   if f"outcome number {k:02d}" not in drawn)
     client = _client(monkeypatch)
     patch_app(monkeypatch, "_concept_rows", lambda sid: (rows, len(rows)))
-    patch_app(monkeypatch, "articles_by_ids", lambda sid, ids: [
-        {"id": int(i), "title": f"Article {i}"} for i in ids])
+    patch_app(monkeypatch, "open_rows_by_ids", lambda sid, ids, include_abstract=True, want_ids=False:
+              _FakeSnapshot({"id": int(i), "title": f"Article {i}"} for i in ids))
     r = client.get(f"/user-scenarios/usr-x/concepts/export?concepts=outcome:{beyond}&format=json")
     assert r.status_code == 200, r.text
     assert r.headers["x-article-count"] == "2"
@@ -301,8 +321,8 @@ def test_the_composed_map_export_follows_the_filters_not_the_display_cut(monkeyp
     ]
     client = _client(monkeypatch)
     patch_app(monkeypatch, "_concept_rows", lambda sid: (rows, len(rows)))
-    patch_app(monkeypatch, "articles_by_ids", lambda sid, ids: [
-        {"id": int(i), "title": f"Article {i}"} for i in ids])
+    patch_app(monkeypatch, "open_rows_by_ids", lambda sid, ids, include_abstract=True, want_ids=False:
+              _FakeSnapshot({"id": int(i), "title": f"Article {i}"} for i in ids))
 
     everything = client.get("/user-scenarios/usr-x/concepts/export?composed=true&format=json")
     assert everything.status_code == 200, everything.text
@@ -552,3 +572,224 @@ def test_a_long_id_list_goes_in_the_body(monkeypatch):
                        json={"ids": list(range(20001))}).status_code == 400
     assert client.post("/gesica/scenarios/influenza-surveillance/articles/export",
                        json={"ids": [7]}).status_code == 200
+
+
+# ── WP-19 (audit A7-18): nothing whole in memory ─────────────────────────────
+# Every export built the whole file in memory: the rows of the subset as a list, then the
+# file as one string or one workbook, then the bytes. The text formats now leave row by
+# row from a generator, the workbook is written in openpyxl's write-only mode to a spooled
+# file, and the count the header, the JSON `meta` and the Markdown heading state is read
+# first, in the same snapshot as the rows.
+def _many(n, pulled=None, abstract_chars=40):
+    """`n` articles made on demand; `pulled[0]` counts those already handed out."""
+    for i in range(n):
+        if pulled is not None:
+            pulled[0] += 1
+        yield {"id": 100000 + i, "title": f"Paper {i} on {{braces}} and =formulas", "authors": "Roe B; Doe J",
+               "year": 2000 + i % 25, "journal": "Journal", "doi": f"10.1/{i}", "pmid": str(30000000 + i),
+               "similarity_score": 0.5, "rerank_score": None, "language": "eng", "keywords": "a; b",
+               "source": "pubmed", "url": None, "abstract": "x" * abstract_chars,
+               "pico_json": {"P": "people", "I": "=1+1", "C": "", "O": "cases"}}
+
+
+def test_each_text_format_streams_the_file_it_renders_whole():
+    """Streamed from a generator or rendered from a list, the same bytes; and the JSON is,
+    character for character, what `json.dumps` writes of the whole document."""
+    rows = main.export_rows(_many(7))
+    meta = {"scenario": "Chikungunya", "n_articles": 7, "nested": {"a": [1, 2]}}
+    for fmt in ("csv", "json", "ris", "bibtex", "md"):
+        streamed = b"".join(main.stream_export(fmt, iter(rows), "Chikungunya", meta, len(rows)))
+        assert streamed == main.render_export(fmt, rows, "Chikungunya", meta), fmt
+    whole = json.dumps({"meta": meta, "articles": rows}, ensure_ascii=False, indent=2, default=str)
+    assert main.to_json(iter(rows), meta) == whole
+    empty = json.dumps({"meta": meta, "articles": []}, ensure_ascii=False, indent=2, default=str)
+    assert main.to_json(iter([]), meta) == empty
+    assert main.to_json([], None) == json.dumps({"meta": {}, "articles": []}, indent=2)
+    md = b"".join(main.stream_export("md", iter(rows), "T", {}, 7)).decode()
+    assert md.startswith("# T\n\n7 articles, most relevant first.") and md.count("**Paper") == 7
+
+
+def test_a_text_file_leaves_before_its_last_row_is_read(monkeypatch):
+    """The first chunk of every text format is out while most rows are still unread."""
+    from api import exports
+    monkeypatch.setattr(exports, "EXPORT_CHUNK_CHARS", 2000)
+    for fmt in ("csv", "json", "ris", "bibtex", "md"):
+        pulled = [0]
+        chunks = main.stream_export(fmt, main.iter_export_rows(_many(5000, pulled)), "T", {}, 5000)
+        first = next(chunks)
+        assert first and pulled[0] < 100, (fmt, pulled[0])
+        rest = b"".join(chunks)
+        assert pulled[0] == 5000 and len(first) + len(rest) > 5000 * 40, fmt
+
+
+def test_the_workbook_holds_no_row_in_memory():
+    """Written in write-only mode: what the process holds while it writes does not grow
+    with the rows (12 MB of abstracts go through, a few MB at most are held), and the
+    workbook is the same one: header, rows, the formula guard, the filter, the frozen
+    header, the provenance sheet."""
+    import tempfile
+    import tracemalloc
+
+    import openpyxl
+
+    out = tempfile.TemporaryFile()
+    tracemalloc.start()
+    try:
+        n = main.write_xlsx(main.iter_export_rows(_many(3000, abstract_chars=4000)), out,
+                            "H5N1 / field: [notes]", ["Scenario: s"])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert n == 3000
+    assert peak < 6 * 1024 * 1024, f"{peak / 1e6:.1f} MB held to write 12 MB of rows"
+    out.seek(0)
+    wb = openpyxl.load_workbook(out, read_only=False)
+    assert wb.sheetnames == ["H5N1   field   notes", "Provenance"]
+    ws = wb.worksheets[0]
+    assert ws.max_row == 3001 and ws.freeze_panes == "A2"
+    assert ws.auto_filter.ref == f"A1:{openpyxl.utils.get_column_letter(len(main.EXPORT_COLUMNS))}3001"
+    head = [c.value for c in ws[1]]
+    assert head == list(main.EXPORT_COLUMNS)
+    cell = ws.cell(row=2, column=head.index("pico_intervention") + 1)
+    assert cell.value == "=1+1" and cell.data_type == "s"
+    assert wb["Provenance"]["A2"].value == "Scenario: s"
+
+
+def _snap_client(monkeypatch, snap):
+    from fastapi.testclient import TestClient
+    patch_app(monkeypatch, "_get_user_scenario_or_404", lambda sid: {"id": sid, "name": "Big", "query": "q"})
+    patch_app(monkeypatch, "open_relevant_rows", lambda sid, thr, include_abstract=True: snap)
+    return TestClient(main.app)
+
+
+def test_the_count_comes_first_and_the_rows_after(monkeypatch):
+    """The route answers with a stream: its headers state the count read first, and not one
+    row has been read when the response object is handed back; the client then receives
+    every row, and the snapshot's connection is given back at the end."""
+    from fastapi.responses import StreamingResponse
+
+    from api import exports
+    snap = _FakeSnapshot(_many(1200))
+    _snap_client(monkeypatch, snap)
+    resp = exports.relevant_articles_export("usr-big", "csv", None, True)
+    assert isinstance(resp, StreamingResponse)
+    assert resp.headers["x-article-count"] == "1200" and snap.pulled == 0 and not snap.closed
+    assert resp.headers["content-disposition"].endswith('_1200.csv"')
+
+    for fmt in ("csv", "json", "md", "ris", "bibtex"):
+        snap = _FakeSnapshot(_many(1200))
+        r = _snap_client(monkeypatch, snap).get(f"/user-scenarios/usr-big/relevant/export?format={fmt}")
+        assert r.status_code == 200, (fmt, r.text[:200])
+        assert r.headers["x-article-count"] == "1200" and snap.pulled == 1200 and snap.closed, fmt
+        if fmt == "json":
+            out = json.loads(r.text)
+            assert out["meta"]["n_articles"] == len(out["articles"]) == 1200
+        if fmt == "md":
+            assert "1200 articles, most relevant first." in r.text
+
+
+def test_the_workbook_is_written_then_sent_with_its_length(monkeypatch):
+    """A zip cannot leave while it is written (its directory comes last): the workbook goes
+    to a spooled file, the snapshot is given back once the rows are read, and the file is
+    sent with its length."""
+    import io
+
+    import openpyxl
+
+    from api import exports
+    snap = _FakeSnapshot(_many(800))
+    _snap_client(monkeypatch, snap)
+    resp = exports.relevant_articles_export("usr-big", "xlsx", None, True)
+    assert snap.pulled == 800 and snap.closed, "read to the end and given back before sending"
+    size = int(resp.headers["content-length"])
+    r = _snap_client(monkeypatch, _FakeSnapshot(_many(800))).get(
+        "/user-scenarios/usr-big/relevant/export?format=xlsx")
+    assert r.status_code == 200 and r.headers["x-article-count"] == "800"
+    assert size > 0 and int(r.headers["content-length"]) == len(r.content)
+    assert openpyxl.load_workbook(io.BytesIO(r.content)).worksheets[0].max_row == 801
+
+
+def test_a_refused_export_gives_its_snapshot_back(monkeypatch):
+    """A snapshot opened for a response that fails before it holds the rows is closed, not
+    left to the garbage collector with a connection of the pool."""
+    from api import exports
+    snap = _FakeSnapshot(_many(3))
+    _snap_client(monkeypatch, snap)
+
+    def _boom(*a, **k):
+        raise RuntimeError("provenance unreadable")
+    patch_app(monkeypatch, "threshold_provenance", _boom)
+    try:
+        exports.relevant_articles_export("usr-big", "csv", None, True)
+    except RuntimeError:
+        pass
+    assert snap.closed and snap.pulled == 0
+
+
+SID_SNAPSHOT = "usr-export-snapshot"
+
+
+def test_the_count_and_the_rows_are_read_in_one_snapshot(db_conn):
+    """An article that enters the relevant subset between the count and the rows does not
+    appear in a file whose header did not count it, and the connection goes back to the
+    pool when the rows are read."""
+    from conftest import ensure_document_columns
+
+    from api import exports
+    ensure_document_columns(db_conn.cursor())
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID_SNAPSHOT,))
+        cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9230 AND 9239")
+        cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) "
+                    "VALUES (%s,'Snapshot','q',NOW(),NOW()) ON CONFLICT (id) DO NOTHING", (SID_SNAPSHOT,))
+        for i in range(9230, 9236):
+            cur.execute("INSERT INTO literature_document (id, title, abstract, year, source, project_context, pmid) "
+                        "VALUES (%s,%s,'an abstract long enough to count as one',2024,'pubmed','literev',%s)",
+                        (i, f"Snap {i}", str(i)))
+            cur.execute("INSERT INTO article_scenarios (document_id, scenario_id, similarity_score) "
+                        "VALUES (%s,%s,%s)", (i, SID_SNAPSHOT, 0.9 if i < 9235 else 0.1))
+    try:
+        before = main.engine.pool.checkedout()
+        snap = exports.open_relevant_rows(SID_SNAPSHOT, 0.5)
+        assert snap.count == 5
+        with db_conn.cursor() as cur:            # another connection moves the subset
+            cur.execute("UPDATE article_scenarios SET similarity_score = 0.95 "
+                        "WHERE scenario_id = %s AND document_id = 9235", (SID_SNAPSHOT,))
+        rows = list(snap)
+        assert [r["id"] for r in rows] == [9230, 9231, 9232, 9233, 9234]
+        assert rows[0]["pmid"] == "9230" and "language" in rows[0] and "rerank_score" in rows[0]
+        assert main.engine.pool.checkedout() == before
+        assert exports.open_relevant_rows(SID_SNAPSHOT, 0.5).count == 6
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID_SNAPSHOT,))
+            cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9230 AND 9239")
+            cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID_SNAPSHOT,))
+
+
+def test_a_snapshot_left_unread_is_ended_by_the_server(db_conn, monkeypatch):
+    """A response never read to its end (a client gone, an object an error keeps alive) held its
+    connection idle in its transaction, and its lock on the documents: a schema change waited
+    behind it for as long as the object lived. The server now ends such a transaction after
+    EXPORT_IDLE_IN_TRANSACTION_S, and its lock with it."""
+    import time
+
+    from conftest import ensure_document_columns
+
+    from api import exports
+    ensure_document_columns(db_conn.cursor())
+    monkeypatch.setattr(exports, "EXPORT_IDLE_IN_TRANSACTION_S", 1)
+    held = exports.open_relevant_rows("usr-export-nobody", 0.5)      # counted, never read
+    assert held.count == 0
+
+    def _idle_snapshots():
+        with db_conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() "
+                        "AND state = 'idle in transaction' AND query LIKE 'SELECT COUNT(*) AS n%'")
+            return cur.fetchone()[0]
+    assert _idle_snapshots() >= 1
+    deadline = time.time() + 10
+    while _idle_snapshots() and time.time() < deadline:
+        time.sleep(0.2)
+    assert _idle_snapshots() == 0, "the server ended the abandoned snapshot"
+    held.close()                                     # on a connection the server closed: no error

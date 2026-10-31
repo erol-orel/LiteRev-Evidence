@@ -429,3 +429,67 @@ def test_pdf_text_says_when_no_reader_is_available(monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "pypdf", None)
     with pytest.raises(A.PdfReaderMissing):
         A.pdf_text(b"%PDF-1.4")
+
+
+# ── WP-19 (audit A4-35): one file in memory at a time, one pass of the reader ──
+def test_a_pdf_is_read_in_one_pass(monkeypatch):
+    """A PDF of more than 20,000 characters was read twice: whole, then its first two pages
+    for the metadata. One pdftotext pass now gives both, split on its form feeds (which the
+    sanitizer would have removed, gluing the last word of a page to the first of the next)."""
+    import subprocess
+    import types
+
+    calls = []
+    pages = [PDF_PAGE, "Second page of the article.", "Body " + "x" * 30000, ""]
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="\f".join(pages), stderr="")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(A, "crossref_by_doi", lambda doi, strict_429=False: None)
+    full, head = A.pdf_text_and_head(b"%PDF-1.4")
+    assert len(calls) == 1 and "-l" not in calls[0]
+    assert head.endswith("Second page of the article.") and "x" * 100 not in head
+    assert "Second page of the article.\n\nBody" in full and "\f" not in full
+    calls.clear()
+    recs = A.records_from_pdf(b"%PDF-1.4")
+    assert len(calls) == 1, calls
+    assert recs and recs[0]["title"].startswith("Protective equipment use among poultry workers")
+
+
+def test_the_upload_reads_one_file_then_processes_it(monkeypatch):
+    """Fifty files of 30 MB were all read into memory before the first was processed (1.5 GB
+    for one request). Each is now read, processed and released before the next is read; and
+    every size is checked before anything is read or added."""
+    from fastapi.testclient import TestClient
+    from starlette.datastructures import UploadFile
+
+    import main
+    from conftest import patch_app
+
+    log: list[tuple[str, str]] = []
+    real_read = UploadFile.read
+
+    async def logged_read(self, size=-1):
+        log.append(("read", self.filename))
+        return await real_read(self, size)
+    monkeypatch.setattr(UploadFile, "read", logged_read)
+    patch_app(monkeypatch, "_get_user_scenario_or_404", lambda sid: {"id": sid})
+    monkeypatch.setattr(A, "_process_one_file", lambda sid, name, data, include: (
+        log.append(("process", name)) or ({"name": name, "records": 1, "added": 1, "already_in_corpus": 0,
+                                           "skipped": 0, "error": None}, [])))
+    monkeypatch.setattr(A, "score_new_links", lambda sid: True)
+    client = TestClient(main.app)
+    files = [("files", (f"f{i}.ris", b"TY  - JOUR\nTI  - T\nER  -\n", "text/plain")) for i in range(3)]
+    r = client.post(f"/user-scenarios/{SID}/articles/upload", headers=KEY, files=files)
+    assert r.status_code == 200, r.text
+    assert log == [(step, f"f{i}.ris") for i in range(3) for step in ("read", "process")]
+    assert r.json()["totals"]["added"] == 3
+
+    log.clear()
+    monkeypatch.setattr(A, "MAX_FILE_BYTES", 30)
+    files = [("files", ("small.ris", b"TY  - JOUR\nER  -\n", "text/plain")),
+             ("files", ("large.ris", b"x" * 31, "text/plain"))]
+    r = client.post(f"/user-scenarios/{SID}/articles/upload", headers=KEY, files=files)
+    assert r.status_code == 413 and "large.ris" in r.json()["detail"]
+    assert log == [], "nothing read or added before every size was checked"

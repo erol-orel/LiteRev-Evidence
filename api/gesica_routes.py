@@ -171,9 +171,9 @@ def get_concept_graph(scenario_id: str, refresh: bool = False,
 # ─── PDF EVIDENCE BRIEF CÔTÉ SERVEUR ─────────────────────────────────────────
 
 @app.get("/gesica/scenarios/{scenario_id}/evidence-brief/pdf")
-def get_evidence_brief_pdf(scenario_id: str):
+def get_evidence_brief_pdf(scenario_id: str, lang: str | None = Query(None)):
     """Delegue a l'implementation user-scenario unifiee (pipeline unique)."""
-    return get_user_scenario_evidence_brief_pdf(scenario_id)
+    return get_user_scenario_evidence_brief_pdf(scenario_id, lang)
 
 # ─── Les doublons d'une même réponse : 307 vers la route qui reste ───────────
 # `/pico` servait `/pico-bulk` à l'octet près, `/screening` `/screening-progress`, et

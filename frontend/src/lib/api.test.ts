@@ -560,3 +560,29 @@ describe("the calls of a page open", () => {
     expect(both.offset).toBe(100);
   });
 });
+
+describe("the model export says when its dataset was cut (audit A6-15)", () => {
+  it("reads the counts from the headers and keeps them only when the file is short", async () => {
+    const { datasetCut, datasetRowsOf } = await import("./api");
+    const cut = datasetRowsOf(new Headers({ "X-Dataset-Rows": "50000", "X-Dataset-Rows-Total": "120000" }));
+    expect(cut).toEqual({ rows: 50000, total: 120000 });
+    expect(datasetCut(cut)).toEqual(cut);
+    const whole = datasetRowsOf(new Headers({ "X-Dataset-Rows": "800", "X-Dataset-Rows-Total": "800" }));
+    expect(datasetCut(whole)).toBeNull();
+    expect(datasetRowsOf(new Headers())).toBeNull();
+    expect(datasetCut(null)).toBeNull();
+  });
+});
+
+describe("the cluster map says how it was drawn (audit A7-13)", () => {
+  it("names the reason a map is a PCA projection, and nothing for UMAP", async () => {
+    const { projectionNote } = await import("./api");
+    expect(projectionNote(undefined)).toBeNull();
+    expect(projectionNote({ method: "umap", umap: { status: "done" } })).toBeNull();
+    expect(projectionNote({ method: "pca", umap: { status: "timeout", timeout_s: 60 } }))
+      .toEqual({ key: "umapTimedOut", vars: { s: 60 } });
+    expect(projectionNote({ method: "pca", umap: { status: "skipped", max_docs: 8000 } }))
+      .toEqual({ key: "umapSkipped", vars: { max: 8000 } });
+    expect(projectionNote({ method: "pca", umap: { status: "unavailable" } })?.key).toBe("umapUnavailable");
+  });
+});

@@ -403,7 +403,7 @@ def test_the_frame_for_a_model_takes_the_training_columns():
 
 
 def test_the_forecast_label_follows_the_language():
-    src = inspect.getsource(main.monitor_scenario_model)
+    src = inspect.getsource(main._monitor_model)
     assert '_DEFAULT_ALERT_LABELS.get("unavailable"' not in src
     assert main._alert_labels("en")["unavailable"] != main._alert_labels("fr")["unavailable"]
 

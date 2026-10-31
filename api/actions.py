@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger
+from .core import _norm_lang, app, engine, logger, register_job_registry
 from .documents import _llm_lang_directive
 from .gesica import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
@@ -20,6 +20,7 @@ from llm_usage import model_for as _model
 
 # ─── ACTIONS RECOMMANDÉES (carte tableau de bord, généralisé aux user scenarios) ─
 _ACTIONS_JOBS: dict[str, dict] = {}
+register_job_registry("actions", _ACTIONS_JOBS)
 #: Tentatives automatiques avant d'arrêter de relancer de soi-même. La carte est
 #: interrogée à chaque affichage : sans borne, un modèle en panne coûterait un appel par
 #: ouverture d'onglet.

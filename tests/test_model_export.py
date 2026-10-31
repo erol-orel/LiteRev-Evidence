@@ -89,3 +89,94 @@ def test_xlsx_includes_the_seir_block_with_provenance():
 def test_xlsx_seir_sheet_says_so_when_there_is_no_seir_model():
     ws = load_workbook(io.BytesIO(model_export.build_model_xlsx(_bundle())))["SEIR parameters"]
     assert "no SEIR model" in str(ws.cell(row=2, column=1).value)
+
+
+# ── WP-19 (audit A6-15): the dataset is capped, said so, and read once ───────
+SID = "usr-model-export-cap"
+
+
+def _seed_dataset(db_conn, tmp_path, n_rows):
+    import pandas as pd
+
+    import main
+    path = tmp_path / "data.csv"
+    pd.DataFrame({"date": [f"2024-01-{1 + i % 28:02d}" for i in range(n_rows)],
+                  "cases": list(range(n_rows)), "temp": [0.5] * n_rows}).to_csv(path, index=False)
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
+        if cur.fetchone()[0]:
+            main._ensure_user_scenarios_table()
+        cur.execute("DELETE FROM scenario_model_dataset WHERE scenario_id = %s", (SID,))
+        cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) VALUES "
+                    "(%s, 'Model export', 'q', NOW(), NOW()) ON CONFLICT (id) DO NOTHING", (SID,))
+        cur.execute("INSERT INTO scenario_model_dataset (scenario_id, filename, stored_path, n_rows, n_cols, "
+                    "columns_json, is_active) VALUES (%s, 'data.csv', %s, %s, 3, %s, TRUE)",
+                    (SID, str(path), n_rows, '["date", "cases", "temp"]'))
+
+
+def _cleanup(db_conn):
+    with db_conn.cursor() as cur:
+        cur.execute("DELETE FROM scenario_model_dataset WHERE scenario_id = %s", (SID,))
+        cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
+
+
+def test_the_export_carries_the_first_rows_and_says_it_was_cut(db_conn, tmp_path, monkeypatch):
+    """A dataset holds up to 500,000 rows; the export carries MODEL_EXPORT_MAX_ROWS of them
+    and says so in the JSON, the headers and the workbook. The file is read once, and the
+    monitor scores the frame it was handed."""
+    import json
+
+    import pandas as pd
+    from fastapi.testclient import TestClient
+
+    import main
+    from api import model_training as M
+
+    _seed_dataset(db_conn, tmp_path, 130)
+    monkeypatch.setattr(M, "MODEL_EXPORT_MAX_ROWS", 100)
+    reads = []
+    real_read = pd.read_csv
+    monkeypatch.setattr(pd, "read_csv", lambda *a, **k: reads.append(a[0]) or real_read(*a, **k))
+    handed = []
+    real_monitor = M._monitor_model
+    monkeypatch.setattr(M, "_monitor_model", lambda sid, window=7, lang=None, frame=None: (
+        handed.append(frame) or real_monitor(sid, window, lang, frame=frame)))
+    client = TestClient(main.app)
+    key = {"X-API-Key": "test-write-key"}
+    try:
+        r = client.get(f"/scenarios/{SID}/model/export", headers=key)
+        assert r.status_code == 200, r.text
+        ds = json.loads(r.text)["dataset"]
+        assert len(ds["rows"]) == 100 and ds["rows"][0] == {"date": "2024-01-01", "cases": 0, "temp": 0.5}
+        assert ds["rows_truncated"] is True and ds["n_rows_total"] == 130 and ds["n_rows_exported"] == 100
+        assert r.headers["x-dataset-rows"] == "100" and r.headers["x-dataset-rows-total"] == "130"
+        assert "100 premières lignes sur 130" in json.loads(r.text)["reproducibility_note"]
+        assert len(reads) == 1 and handed and len(handed[0]) == 130, "read once, and the monitor got it"
+
+        reads.clear()
+        x = client.get(f"/scenarios/{SID}/model/export.xlsx", headers=key)
+        assert x.status_code == 200 and x.headers["x-dataset-rows-total"] == "130"
+        wb = load_workbook(io.BytesIO(x.content))
+        assert wb.sheetnames == ["Variables", "Dataset (first 100 rows)", "Model runs", "SEIR parameters",
+                                 "Export notes"]
+        assert wb["Dataset (first 100 rows)"].max_row == 101
+        assert "first 100 of 130 rows" in wb["Export notes"]["A2"].value
+        assert len(reads) == 1
+
+        # Under the cap: the whole dataset, flagged as such.
+        monkeypatch.setattr(M, "MODEL_EXPORT_MAX_ROWS", 500)
+        ds = json.loads(client.get(f"/scenarios/{SID}/model/export", headers=key).text)["dataset"]
+        assert len(ds["rows"]) == 130 and ds["rows_truncated"] is False
+        assert client.get(f"/scenarios/{SID}/model/export?include_data=false", headers=key).json()["dataset"].get("rows") is None
+    finally:
+        _cleanup(db_conn)
+
+
+def test_a_prediction_request_is_bounded():
+    from fastapi.testclient import TestClient
+
+    import main
+    from api import model_training as M
+    r = TestClient(main.app).post(f"/scenarios/{SID}/model/predict", headers={"X-API-Key": "test-write-key"},
+                                  json={"rows": [{"x": 1}] * (M.MODEL_PREDICT_MAX_ROWS + 1)})
+    assert r.status_code == 413 and str(M.MODEL_PREDICT_MAX_ROWS) in r.json()["detail"]

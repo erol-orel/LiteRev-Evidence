@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ExtractionArticle } from "./api";
-import { COVERAGE_KEYS, editIsValid, editPayload, filterArticles, kappaBand, quotesToCheck, share, sortArticles } from "./extraction";
+import { COVERAGE_KEYS, editIsValid, editPayload, filterArticles, kappaBand, listProgressKey, quotesToCheck, share, shouldReloadList, sortArticles } from "./extraction";
 
 const art = (id: number, over: Partial<ExtractionArticle> = {}): ExtractionArticle => ({
   id, title: `Paper ${id}`, year: 2020 + id, doi: null, journal: null, has_extraction: true,
@@ -106,5 +106,24 @@ describe("edit payload", () => {
     expect(editIsValid(f)).toBe(true);
     expect(editIsValid({ ...f, value: "abc" })).toBe(false);
     expect(editIsValid({ ...f, covariate: "  " })).toBe(false);
+  });
+});
+
+describe("listProgressKey and shouldReloadList (audit A9-21)", () => {
+  const st = (n: number, done: number, running = true) =>
+    ({ n_extracted: n, running, job: { total: 50, done, failed: 0 } });
+
+  it("refetches the list only when the run moved, at most every third tick", () => {
+    const key = listProgressKey(st(10, 4));
+    expect(shouldReloadList(key, st(10, 4), 3)).toBe(false);          // nothing moved: no 5,000-row page
+    expect(shouldReloadList(key, st(11, 5), 2)).toBe(false);          // moved, not the third tick yet
+    expect(shouldReloadList(key, st(11, 5), 3)).toBe(true);
+    expect(shouldReloadList(key, st(10, 5), 6)).toBe(true);           // a re-read moved a row
+  });
+
+  it("always refetches once the run has ended", () => {
+    const key = listProgressKey(st(10, 4));
+    expect(shouldReloadList(key, st(10, 4, false), 1)).toBe(true);
+    expect(shouldReloadList(null, { n_extracted: 0, running: true, job: null }, 3)).toBe(true);
   });
 });

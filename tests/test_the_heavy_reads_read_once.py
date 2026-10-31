@@ -701,15 +701,18 @@ def test_a_stale_clustering_is_labelled_in_the_prompt_and_the_export(corpus):
         _store_clustering(cur, built_hours_ago=5, moved_hours_ago=1)
     block = clusters_to_prompt(SID)
     assert "ATTENTION" in block and "corpus d'avant" in block and "Theme 0" in block
-    body = main.export_scenario_cluster(SID, 0, format="json", lang=None, include_abstract=False).body
-    text_ = body.decode("utf-8")
+    # The export is a stream since WP-19: read through the application, to its end.
+    from fastapi.testclient import TestClient
+    client = TestClient(main.app)
+    url = f"/user-scenarios/{SID}/clusters/0/export?format=json&include_abstract=false"
+    text_ = client.get(url).text
     assert "ATTENTION" in text_ and "corpus d'avant" in text_
     meta = json.loads(text_).get("meta") or {}
     assert meta.get("clustering_stale") is True
     with corpus.cursor() as cur:
         _store_clustering(cur, built_hours_ago=1, moved_hours_ago=5)
     assert "ATTENTION" not in clusters_to_prompt(SID)
-    fresh = main.export_scenario_cluster(SID, 0, format="json", lang=None, include_abstract=False).body.decode()
+    fresh = client.get(url).text
     assert "ATTENTION" not in fresh and json.loads(fresh)["meta"]["clustering_stale"] is False
 
 

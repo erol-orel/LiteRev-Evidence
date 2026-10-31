@@ -26,6 +26,7 @@ from .core import (
     engine,
     logger,
     redact_keys,
+    register_job_registry,
     require_api_key,
 )
 from .documents import _truncate_to_tokens
@@ -1475,6 +1476,7 @@ _RERANK_JOBS: dict[str, dict] = {}
 #: Le verrou qui rend « lire puis écrire » indivisible. Deux appels simultanés
 #: pouvaient tous deux voir « pas de job » et démarrer leur fil.
 _rerank_jobs_lock = threading.Lock()
+register_job_registry("scoring", _RERANK_JOBS, lock=_rerank_jobs_lock)
 
 
 #: Silence au-delà duquel un scoring « en cours » est tenu pour mort. Lu sur le dernier

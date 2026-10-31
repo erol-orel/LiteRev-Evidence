@@ -11,7 +11,7 @@ from fastapi import Depends, Query
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app, engine, logger,
-                   require_api_key)
+                   require_api_key, register_job_registry)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
@@ -48,7 +48,7 @@ from llm_usage import provenance as _provenance
 # `api/documents.py` : les deux ont divergé, et l'interface a fini par afficher une
 # distribution de niveaux à laquelle la notation des affirmations ne croyait pas.
 from .study_design import (LEVEL_HIGH, LEVEL_NA, LEVEL_ORDER, LEVEL_UNKNOWN,  # noqa: E402
-                           LEVEL_VERY_LOW, classify, design_label, grade_level,
+                           LEVEL_VERY_LOW, classify, design_case, design_label, grade_level,
                            level_label, raw_design_sql, strongest, weaken)
 
 #: Le devis brut d'un article, écrit UNE fois (cf. api/study_design.raw_design_sql).
@@ -689,41 +689,99 @@ def _pdf_text(value: Any, limit: int, fallback: str = "") -> str:
     return _esc(raw)
 
 
-def pdf_articles_sql() -> str:
-    """Les articles que le PDF du brief liste, dans l'ordre où il les liste. Construit à
-    l'appel : l'ordre lit l'interrupteur du cross-encoder.
+#: Articles the brief's PDF lists, the most relevant first. It printed EVERY relevant article,
+#: synchronously (audit A5-16): thousands of entries for a large scenario, a PDF of hundreds
+#: of pages built inside the request. The PDF is a summary to hand over; the list of every
+#: relevant article is the export (`/relevant/export`), and the PDF says so under its list,
+#: with both counts, and in its X-Brief-Articles headers. The counts and the distribution
+#: above the list are counted over the whole relevant subset, as before.
+BRIEF_PDF_MAX_ARTICLES = 50
 
-    « Articles les plus pertinents » : trier par qualité donnait une liste qui n'est pas
-    celle du tri par pertinence de l'application ; puis un COALESCE écrit à la main en
-    donnait une troisième. C'est l'ordre de l'application (`relevance_order_sql`), le même
-    que le brief et la carte des concepts (audit A5-15)."""
+#: Every text of the PDF, in the two languages of the interface.
+_PDF_TEXT = {
+    "fr": {
+        "tagline": "LiteRev : Evidence to Scenario",
+        "title": "Evidence Brief : {name}",
+        "generated": "Scénario utilisateur · Généré le {date} à {time} UTC",
+        "corpus": "Corpus documentaire", "indicator": "Indicateur", "value": "Valeur",
+        "total": "Articles du corpus (uniques)", "relevant": "Articles pertinents utilisés (≥ {thr})",
+        "included": "Articles inclus", "pending": "En attente", "with_pico": "Pertinents avec PICO",
+        "period": "Période (pertinents)", "designs": "Distribution par type d'étude",
+        "design": "Type d'étude", "count": "Nombre", "top": "Articles les plus pertinents",
+        "untitled": "Sans titre", "no_journal": "Journal inconnu",
+        "cut": ("Les {n} articles les plus pertinents sur {total}. La liste complète des articles "
+                "pertinents est dans l'export des articles pertinents (CSV, Excel, RIS, BibTeX, JSON "
+                "ou Markdown)."),
+        "all": "Les {n} articles pertinents, du plus pertinent au moins pertinent.",
+        "footer": "Ce document a été généré automatiquement par LiteRev.",
+    },
+    "en": {
+        "tagline": "LiteRev: Evidence to Scenario",
+        "title": "Evidence Brief: {name}",
+        "generated": "User scenario · Generated on {date} at {time} UTC",
+        "corpus": "Document corpus", "indicator": "Indicator", "value": "Value",
+        "total": "Articles in the corpus (unique)", "relevant": "Relevant articles used (≥ {thr})",
+        "included": "Included articles", "pending": "Pending", "with_pico": "Relevant with PICO",
+        "period": "Period (relevant)", "designs": "Distribution by study design",
+        "design": "Study design", "count": "Count", "top": "Most relevant articles",
+        "untitled": "Untitled", "no_journal": "Unknown journal",
+        "cut": ("The {n} most relevant of {total} articles. The complete list of the relevant "
+                "articles is in the export of the relevant articles (CSV, Excel, RIS, BibTeX, JSON "
+                "or Markdown)."),
+        "all": "The {n} relevant articles, the most relevant first.",
+        "footer": "This document was generated automatically by LiteRev.",
+    },
+}
+
+
+def _pdf_articles_from_where() -> str:
+    """The articles the brief's PDF can list: the relevant ones of the `literev` context that
+    carry an abstract."""
     return f"""
-        SELECT d.id, d.title, d.year, d.journal, d.authors,
-               COALESCE((d.pico_json->>'study_design'), d.study_design, 'N/A') AS design
         FROM article_scenarios ars
         JOIN literature_document d ON d.id = ars.document_id
         WHERE d.project_context = 'literev' AND ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
           AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
+    """
+
+
+def pdf_articles_sql(limit: int = BRIEF_PDF_MAX_ARTICLES) -> str:
+    """Les articles que le PDF du brief liste, dans l'ordre où il les liste : les `limit` plus
+    pertinents. Construit à l'appel : l'ordre lit l'interrupteur du cross-encoder.
+
+    « Articles les plus pertinents » : trier par qualité donnait une liste qui n'est pas
+    celle du tri par pertinence de l'application ; puis un COALESCE écrit à la main en
+    donnait une troisième. C'est l'ordre de l'application (`relevance_order_sql`), le même
+    que le brief et la carte des concepts (audit A5-15). Le devis de chaque article est celui
+    de la distribution au-dessus de la liste (`design_case`), donc traduisible : le texte
+    brut d'une source n'a pas de libellé anglais."""
+    return f"""
+        SELECT d.id, d.title, d.year, d.journal, d.authors,
+               {design_case(f"lower({_raw_design_d})")} AS design
+        {_pdf_articles_from_where()}
         ORDER BY {relevance_order_sql('d', 'ars', ':thr')}
-        LIMIT 100000
+        LIMIT {max(1, int(limit))}
     """
 
 
 @app.get("/user-scenarios/{scenario_id}/evidence-brief/pdf")
-def get_user_scenario_evidence_brief_pdf(scenario_id: str):
-    """PDF Evidence Brief pour un scénario utilisateur."""
+def get_user_scenario_evidence_brief_pdf(scenario_id: str, lang: str | None = Query(None)):
+    """PDF Evidence Brief pour un scénario utilisateur, dans la langue de l'interface (`lang`,
+    le français par défaut), daté en UTC : les comptes et la distribution des devis sur tout
+    le sous-ensemble pertinent, puis les BRIEF_PDF_MAX_ARTICLES articles les plus pertinents,
+    avec une note qui dit combien la liste complète en compte et où la trouver."""
     row = _get_user_scenario_or_404(scenario_id)
-    # Injecter le scénario utilisateur dans user_scenarios avec is_system=True temporairement
-    # n'est plus nécessaire : get_evidence_brief_pdf lit maintenant depuis la DB via _get_db_gesica_scenario_or_404
-    # On crée une entrée temporaire dans user_scenarios si nécessaire
-    # Pour les user_scenarios, on appelle directement la logique PDF avec les données du scénario
+    from datetime import datetime as _dt, timezone as _tz
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import cm
     from reportlab.lib import colors
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
     import io as _io
+
+    want = "en" if _msg(lang, "fr", "en") == "en" else "fr"
+    T = _PDF_TEXT[want]
 
     # Comme le panneau Evidences à l'écran : tout porte sur le SOUS-ENSEMBLE
     # PERTINENT (≥ seuil sémantique, via article_scenarios), pas le corpus complet.
@@ -747,6 +805,8 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
         """), {"sid": scenario_id, "thr": eff_thr}).mappings().first()
         top_articles = _conn.execute(text(pdf_articles_sql()),
                                      {"sid": scenario_id, "thr": eff_thr}).mappings().all()
+        n_listable = int(_conn.execute(text(f"SELECT COUNT(*) {_pdf_articles_from_where()}"),
+                                       {"sid": scenario_id, "thr": eff_thr}).scalar() or 0)
         # ── La MÊME distribution que l'écran ─────────────────────────────────
         # Celle-ci combinait les deux champs à la main, dans l'autre ordre, sans écarter
         # les marqueurs d'absence, et coupait à huit lignes : le PDF remis au partenaire
@@ -778,10 +838,12 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
     _body_style = ParagraphStyle("UB", parent=_styles["Normal"], fontSize=9, textColor=_light_text, spaceAfter=4, leading=14)
     _small_style = ParagraphStyle("US", parent=_styles["Normal"], fontSize=7, textColor=colors.HexColor("#6b7280"), spaceAfter=2)
 
+    _now = _dt.now(_tz.utc)
     _story = []
-    _story.append(Paragraph("LiteRev : Evidence to Scenario", _small_style))
-    _story.append(Paragraph(f"Evidence Brief : {row['name']}", _title_style))
-    _story.append(Paragraph(f"Scénario utilisateur · Généré le {__import__('datetime').datetime.now().strftime('%d/%m/%Y à %H:%M')}", _small_style))
+    _story.append(Paragraph(_pdf_text(T["tagline"], 200), _small_style))
+    _story.append(Paragraph(_pdf_text(T["title"].format(name=row["name"]), 300), _title_style))
+    _story.append(Paragraph(T["generated"].format(
+        date=_now.strftime("%d/%m/%Y" if want == "fr" else "%d %b %Y"), time=_now.strftime("%H:%M")), _small_style))
     _story.append(HRFlowable(width="100%", thickness=2, color=_brand_green, spaceAfter=12))
 
     _total = int(corpus_stats["total"] or 0)
@@ -791,11 +853,11 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
     _year_min = corpus_stats["year_min"] or "N/A"
     _year_max = corpus_stats["year_max"] or "N/A"
 
-    _story.append(Paragraph("Corpus documentaire", _h2_style))
-    _stats_data = [["Indicateur", "Valeur"], ["Articles du corpus (uniques)", str(_total)],
-                   [f"Articles pertinents utilisés (≥ {eff_thr:.2f})", str(_relevant)],
-                   ["Articles inclus", str(_included) if _included > 0 else "En attente"], ["Pertinents avec PICO", str(_with_pico)],
-                   ["Période (pertinents)", f"{_year_min} – {_year_max}"]]
+    _story.append(Paragraph(T["corpus"], _h2_style))
+    _stats_data = [[T["indicator"], T["value"]], [T["total"], str(_total)],
+                   [T["relevant"].format(thr=f"{eff_thr:.2f}"), str(_relevant)],
+                   [T["included"], str(_included) if _included > 0 else T["pending"]], [T["with_pico"], str(_with_pico)],
+                   [T["period"], f"{_year_min} – {_year_max}"]]
     _st = Table(_stats_data, colWidths=[10*cm, 6*cm])
     _st.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), _dark_green), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
                               ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"), ("FONTSIZE", (0,0), (-1,-1), 9),
@@ -804,38 +866,45 @@ def get_user_scenario_evidence_brief_pdf(scenario_id: str):
     _story.append(_st)
 
     if study_designs:
-        _story.append(Paragraph("Distribution par type d'étude", _h2_style))
-        _dd = [["Type d'étude", "Nombre"]] + [[str(d["design"]), str(d["n"])] for d in study_designs]
-        _dt = Table(_dd, colWidths=[10*cm, 6*cm])
-        _dt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), _dark_green), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+        _story.append(Paragraph(T["designs"], _h2_style))
+        _dd = [[T["design"], T["count"]]] + [[design_label(str(d["design"]), want), str(d["n"])] for d in study_designs]
+        _dt_ = Table(_dd, colWidths=[10*cm, 6*cm])
+        _dt_.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), _dark_green), ("TEXTCOLOR", (0,0), (-1,0), colors.white),
                                   ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"), ("FONTSIZE", (0,0), (-1,-1), 9),
                                   ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.HexColor("#f9fafb"), colors.white]),
                                   ("GRID", (0,0), (-1,-1), 0.5, colors.HexColor("#e5e7eb")), ("PADDING", (0,0), (-1,-1), 6)]))
-        _story.append(_dt)
+        _story.append(_dt_)
 
     if top_articles:
-        _story.append(Paragraph("Articles les plus pertinents", _h2_style))
+        _story.append(Paragraph(T["top"], _h2_style))
         for _i, _art in enumerate(top_articles, 1):
-            _story.append(Paragraph(f"<b>{_i}. {_pdf_text(_art['title'], 120, 'Sans titre')}</b>",
+            _story.append(Paragraph(f"<b>{_i}. {_pdf_text(_art['title'], 120, T['untitled'])}</b>",
                                     ParagraphStyle("at", parent=_body_style, fontSize=9, textColor=_dark_green)))
             _story.append(Paragraph(_pdf_text(_art['authors'], 80), _small_style))
             _story.append(Paragraph(
-                f"{_art['year'] or 'N/A'} · {_pdf_text(_art['journal'], 120, 'Journal inconnu')}"
-                f" · {_pdf_text(_art['design'], 60)}", _small_style))
+                f"{_art['year'] or 'N/A'} · {_pdf_text(_art['journal'], 120, T['no_journal'])}"
+                f" · {_pdf_text(design_label(str(_art['design']), want), 60)}", _small_style))
             _story.append(Spacer(1, 4))
+        # What the list leaves out, said under it: the PDF is read on its own.
+        _note = (T["cut"].format(n=len(top_articles), total=n_listable) if n_listable > len(top_articles)
+                 else T["all"].format(n=len(top_articles)))
+        _story.append(Paragraph(f"<i>{_pdf_text(_note, 600)}</i>", _small_style))
 
     _story.append(HRFlowable(width="100%", thickness=1, color=colors.HexColor("#e5e7eb"), spaceBefore=16))
-    _story.append(Paragraph("Ce document a été généré automatiquement par LiteRev.", _small_style))
+    _story.append(Paragraph(T["footer"], _small_style))
     _doc.build(_story)
     _buf.seek(0)
     from fastapi.responses import Response as _Resp
     return _Resp(content=_buf.read(), media_type="application/pdf",
-                 headers={"Content-Disposition": f'attachment; filename="evidence_brief_{scenario_id}.pdf"'})
+                 headers={"Content-Disposition": f'attachment; filename="evidence_brief_{scenario_id}.pdf"',
+                          "X-Brief-Articles": str(len(top_articles)),
+                          "X-Brief-Articles-Total": str(n_listable)})
 
 
 # ─── EVIDENCE BRIEF LLM AUTOMATIQUE ──────────────────────────────────────────
 
 _BRIEF_GENERATION_JOBS: dict[str, dict] = {}
+register_job_registry("brief", _BRIEF_GENERATION_JOBS)
 
 # Version du CONTEXTE du brief, partagée par l'écrivain et le lecteur du cache. Une SEULE
 # constante, parce que les deux ont divergé une fois (« v4 » écrit, « v3 » cherché) :

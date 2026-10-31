@@ -227,8 +227,9 @@ erDiagram
   default), so an unpinned scenario is enriched like a pinned one. The pipeline
   also caches the default SEIR projection (`seir_projection_json`, stale as soon
   as the variables are regenerated) and the concept map (`concept_graph_json`).
-  At startup the API compiles the UMAP/HDBSCAN kernels in the background
-  (`WARM_ON_STARTUP`), and relaunches the searches and pipelines a restart
+  At startup the API warms HDBSCAN in the background (`WARM_ON_STARTUP`; UMAP is not
+  warmed there any more: it runs in a process of its own, see the memory bullet below),
+  and relaunches the searches and pipelines a restart
   interrupted, in the language they were started in (`pipeline_lang`,
   `RESUME_ON_STARTUP`), for NEW scenarios only: never through a full pipeline
   (`pipeline_done_at`) and created less than `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago.
@@ -249,6 +250,32 @@ erDiagram
   left running, when it ends: `extraction.when_extraction_ends`) is marked
   `pipeline_budget_paused_at`, and relaunched once the next day if the scenario was new
   at that refusal (`schema_boot.budget_resume_sql`).
+- **Nothing whole in memory (WP-19).** The exports read their rows over a server-side
+  cursor, counted first in the same REPEATABLE READ snapshot (`exports.SnapshotRows`: the
+  count goes in `X-Article-Count`, the JSON `meta`, the Markdown heading and the file
+  name; the server ends a snapshot left idle in its transaction for 10 minutes,
+  `EXPORT_IDLE_IN_TRANSACTION_S`), and the five text formats leave row by row; the workbook is written in openpyxl's
+  write-only mode to a spooled file (memory up to 8 MB, then disk), then sent with its
+  length. `extraction_status` is counted in SQL (`extraction.extraction_counts`, SQL
+  twins of `_needs_extraction`, `_waiting_for_fulltext`, `_given_up`, `_upgradable`, held
+  to the Python by an agreement matrix), the extraction JSON detoasted once per row; the
+  Python predicates and `_relevant_rows` stay with the job. An upload reads and processes
+  one file at a time, a PDF with one pdftotext pass. The model's export carries at most
+  `MODEL_EXPORT_MAX_ROWS` (50,000) rows of its dataset and says so (`rows_truncated`,
+  `X-Dataset-Rows`, the workbook's sheet name, the dashboard); the brief's PDF lists the
+  `BRIEF_PDF_MAX_ARTICLES` (50) most relevant articles under the counts of the whole
+  subset, says where the complete list is, in the language asked, dated in UTC. These
+  caps bound a file, never an extraction. UMAP runs in a process of its own
+  (`api/umap_projection.py`), terminated at `UMAP_TIMEOUT_S` (60) and not started above
+  `UMAP_MAX_DOCS` (8,000): the map then is a PCA projection with K-Means groups, and the
+  payload (`projection`) and the interface say so; an article without a stored vector is
+  left out of a map drawn from the vectors and counted (`n_docs_no_vector`), never placed
+  at the centroid. The quantile forest predicts with a sparse product in bounded chunks;
+  a prediction request takes at most 10,000 rows. Every in-memory registry of background
+  jobs forgets its finished records after `JOB_RECORD_TTL_S` (an hour,
+  `core.register_job_registry`), each search and pipeline step logs `rss_mb=`
+  (`core.log_rss`), and `/admin/memory/tracemalloc` (admin key) names the lines that hold
+  what grew.
 - **Every extraction reads all the relevant articles.** Above the threshold or included
   by a reviewer, never the excluded, never a sample. Since a corpus of thousands of
   abstracts does not fit in one prompt, the rule is kept by map then reduce: the
@@ -430,7 +457,7 @@ for the scripts, tools and tests.
 
 | Module | What it holds |
 |---|---|
-| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), `require_api_key`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active` |
+| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), `require_api_key`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
 | `documents` | `DocumentIn`/`ChunkIn`, resilient embeddings, `sanitize_db_text`, quality score, document detail and evidence summary, quality recompute |
 | `scenario_store` | `_get_user_scenario_or_404`, `_get_scenario_threshold` (the lookups every domain needs) |
 | `schema_boot` | the startup DDL (`STARTUP_SCHEMA`, every table and column a request reads), the performance indexes, `startup_event` (run by the app's lifespan) and the background enrichment worker |
@@ -442,7 +469,7 @@ for the scripts, tools and tests.
 | `gesica` | catalogue metadata, stats, listing, detail and corpus of built-in scenarios, `_get_scenario_name` |
 | `terrain` | `/terrain/*` field data |
 | `living_review` | living review status, run and trigger |
-| `clustering` | clustering jobs, UMAP/HDBSCAN core, visualisation cache, per-language summaries, endpoints |
+| `clustering` | clustering jobs, UMAP/HDBSCAN core (UMAP in a process of its own, `api/umap_projection.py`, outside `api.MODULES`), visualisation cache, per-language summaries, endpoints |
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
 | `double_blind` | double-blind decisions, conflicts, Cohen's kappa; the queue follows `learned_score` once a model is trained |
 | `learning` | the queue learns from the decisions: after them, a logistic regression on the scenario's decided articles (stored embeddings, read in binary, else TF-IDF) scores every article (`article_scenarios.learned_score`), `scenario_learning` keeps its state, `/learned-ranking` reports what it still expects and the below-threshold articles it would include. In the background a scenario retrains at most once per 30 s, not at all when nothing it reads changed, and its matrix is kept in memory between two retrainings |
@@ -452,7 +479,7 @@ for the scripts, tools and tests.
 | `scenarios` | `user_scenarios` DDL, CRUD, folders, detail, corpus endpoint, populate/pipeline launchers and job dicts, counts, activity, embedding status, model status |
 | `pipeline` | `_run_user_scenario_populate`, `_run_user_scenario_full_pipeline`, the full-pipeline endpoint |
 | `relevance` | semantic scoring, Cohere cross-encoder rerank, `scenario_settings`, `_get_above_threshold_articles`, rerank and settings endpoints, corpus rebuild, chunk backfill |
-| `exports` | the relevant articles of a scenario as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export`, pure formatters) |
+| `exports` | the relevant articles of a scenario, or a subset, as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export` and the subset exports; pure generator formatters, rows streamed from one snapshot, the workbook written to a spooled file) |
 | `variables` | variables and model spec from the evidence, per-language localisation, and the **targeted extraction of the epidemiological parameters** (`params_mentioned`, `_parameter_candidate_articles`, `extract_epidemic_observations`, `merge_epidemic_observations`, `/epidemic-parameters/{candidates,extract}`) |
 | `review` | screening progress, PRISMA flow, PICO stats / bulk / per article, per-article screening |
 | `evidence` | evidence brief (structured, LLM, PDF) |
@@ -465,6 +492,7 @@ for the scripts, tools and tests.
 | `situation_reports` | ReliefWeb tables, budget, ingestion and listing |
 | `model_training` | training jobs, demo seed, training, comparison, run, prediction, export, monitoring |
 | `gesica_routes` | the `/gesica/*` forwarders and the URL aliases |
+| `admin` | the owner's monitor, limits and memory snapshot (`/admin/monitor`, `/admin/limits`, `/admin/memory/tracemalloc`), behind the admin key |
 
 Two rules keep the package cycle-free: a module only imports **from the modules
 before it** at module level, and a reference to a later module is a lazy

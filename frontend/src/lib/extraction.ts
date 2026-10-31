@@ -1,4 +1,4 @@
-import type { ExtractionArticle } from "./api";
+import type { ExtractionArticle, ExtractionStatus } from "./api";
 
 /** What a paper can report on, in the order the screen shows it. Same keys as the API. */
 export const COVERAGE_KEYS = [
@@ -85,4 +85,20 @@ export function editIsValid(f: { value: string; n_cases: string; pop_risk: strin
   const p = editPayload(f);
   return f.covariate.trim().length > 0
     && (["value", "n_cases", "pop_risk"] as const).every((k) => p[k] === null || Number.isFinite(p[k] as number));
+}
+
+/** What the article list shows of a run's progress: the papers extracted and the papers the run
+ *  has read (a re-read changes a row without changing the first). The list is fetched again only
+ *  when this moved: it is every relevant article, in pages of 5,000 (audit A9-21). */
+export function listProgressKey(st: Pick<ExtractionStatus, "n_extracted" | "job">): string {
+  return `${st.n_extracted}:${st.job?.done ?? 0}:${st.job?.failed ?? 0}`;
+}
+
+/** Whether a poll of a running extraction refetches the article list and the digest: always once
+ *  the run has ended; while it runs, at most every `every`-th tick (as before), and only when the
+ *  progress moved since the list was last fetched. */
+export function shouldReloadList(lastKey: string | null, st: Pick<ExtractionStatus, "n_extracted" | "job" | "running">,
+                                 tick: number, every = 3): boolean {
+  if (!st.running) return true;
+  return tick % every === 0 && listProgressKey(st) !== lastKey;
 }

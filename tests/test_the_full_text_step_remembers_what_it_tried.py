@@ -696,7 +696,8 @@ def test_openalex_is_asked_for_a_page_of_dois_in_one_call(monkeypatch):
 # ── A4-36: no abstract invented from the first 1,500 characters of a PDF ─────────
 def test_a_pdf_without_a_recognisable_abstract_gets_none(monkeypatch):
     body = "Avian influenza among poultry workers\n\n" + "Exposure was measured. " * 60
-    monkeypatch.setattr(A, "pdf_text", lambda data, first_pages=None: body)
+    # One reading of the file gives the whole text and its first pages (WP-19).
+    monkeypatch.setattr(A, "pdf_text_and_head", lambda data, head_pages=2: (body, body))
     monkeypatch.setattr(A, "guess_pdf_metadata", lambda text_: {
         "title": "Avian influenza among poultry workers", "abstract": None, "doi": None, "pmid": None,
         "year": 2021, "authors": None, "journal": None})

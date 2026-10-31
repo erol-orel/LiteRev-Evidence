@@ -40,7 +40,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger, require_api_key
+from .core import _norm_lang, app, engine, logger, require_api_key, register_job_registry
 from .digest import _rows
 from .enrichment import pico_extractable_sql
 from .extraction import extraction_possible_sql
@@ -541,6 +541,7 @@ _SPEND_LADDER = {FREE: (FREE,), ONE_CALL: (FREE, ONE_CALL), ONE_PASS: (FREE, ONE
 #: le pipeline. Rien n'est persisté, parce que l'état DURABLE est le résultat lui-même,
 #: que `GET /outputs` lit en base.
 _REBUILD_JOBS: dict[str, dict[str, Any]] = {}
+register_job_registry("outputs", _REBUILD_JOBS)
 
 
 def _rebuild_steps(scenario_id: str, lang: str) -> dict[str, Any]:

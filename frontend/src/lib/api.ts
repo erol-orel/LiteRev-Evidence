@@ -1096,6 +1096,26 @@ export interface ScenarioClustering {
   // keeps them all. points_shown < points_total ⇒ the plot is a sample.
   points_total?: number;
   points_shown?: number;
+  /** Relevant articles without a stored vector, left out of a map drawn from the vectors. */
+  n_docs_no_vector?: number;
+  /** How the map was drawn: UMAP, or PCA when UMAP was stopped at its timeout, not started
+   *  above `max_docs` articles, or unavailable. */
+  projection?: ClusterProjection;
+}
+
+export interface ClusterProjection {
+  method: "umap" | "pca";
+  umap?: { status: "done" | "timeout" | "skipped" | "unavailable" | "error"; timeout_s?: number; max_docs?: number; seconds?: number };
+}
+
+/** What the map's caption says of how it was drawn, as a locale key and its values, or null for
+ *  a UMAP map. Pure. */
+export function projectionNote(p: ClusterProjection | undefined): { key: string; vars: Record<string, number> } | null {
+  if (!p || p.method !== "pca") return null;
+  const u = p.umap;
+  if (u?.status === "timeout") return { key: "umapTimedOut", vars: { s: Math.round(u.timeout_s ?? 60) } };
+  if (u?.status === "skipped") return { key: "umapSkipped", vars: { max: u.max_docs ?? 0 } };
+  return { key: "umapUnavailable", vars: {} };
 }
 
 export interface ScenarioRagResponse {
@@ -2959,9 +2979,12 @@ export async function fetchDoubleBlindConflicts(
 
 // ─── Evidence Brief PDF côté serveur ─────────────────────────────────────────
 
-export function getEvidenceBriefPdfUrl(scenarioId: string): string {
+/** The server's brief PDF, in the interface's language and dated in UTC: the counts over every
+ *  relevant article, then the 50 most relevant, with a note on where the complete list is (the
+ *  export of the relevant articles). */
+export function getEvidenceBriefPdfUrl(scenarioId: string, lang?: string): string {
   const base = scenarioBase(scenarioId);
-  return `${base}/${scenarioId}/evidence-brief/pdf`;
+  return `${base}/${scenarioId}/evidence-brief/pdf${lang ? `?lang=${encodeURIComponent(lang)}` : ""}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4599,14 +4622,34 @@ export async function fetchSeirProjection(
   return r.json();
 }
 
-// Bundle de reproductibilité d'un modèle (spec + runs + hyperparamètres + dataset +
-// prédiction) - authentifié (expose le schéma/les données du scénario).
-export async function exportModelBundle(scenarioId: string, includeData = true): Promise<Record<string, unknown>> {
-  const r = await safeFetch(
-    `${API_BASE_URL}/scenarios/${scenarioId}/model/export?include_data=${includeData}`,
+/** The rows of a model's dataset an export carries, and of how many: the API carries at most
+ *  50,000 (`X-Dataset-Rows`, `X-Dataset-Rows-Total`, and `rows_truncated` in the JSON). */
+export interface DatasetRows { rows: number; total: number }
+
+/** The counts an export's headers state, or null when it carries no dataset. */
+export function datasetRowsOf(headers: Headers): DatasetRows | null {
+  const rows = Number(headers.get("X-Dataset-Rows"));
+  const total = Number(headers.get("X-Dataset-Rows-Total"));
+  return headers.get("X-Dataset-Rows") !== null && Number.isFinite(rows) && Number.isFinite(total)
+    ? { rows, total } : null;
+}
+
+/** The counts when the export was cut short of the whole dataset, else null: what the screen says. */
+export function datasetCut(d: DatasetRows | null): DatasetRows | null {
+  return d && d.rows < d.total ? d : null;
+}
+
+// Bundle de reproductibilité d'un modèle (spec + runs + hyperparamètres + dataset, au plus
+// 50 000 lignes + prédiction) - authentifié (expose le schéma/les données du scénario).
+export async function exportModelBundle(
+  scenarioId: string, includeData = true, lang?: string,
+): Promise<{ bundle: Record<string, unknown>; rows: DatasetRows | null }> {
+  const q = new URLSearchParams({ include_data: String(includeData) });
+  if (lang) q.set("lang", lang);
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/export?${q}`,
     { headers: authHeaders() });
   if (!r.ok) throw new Error(httpMessage(r.status));
-  return r.json();
+  return { rows: datasetRowsOf(r.headers), bundle: await r.json() };
 }
 
 // ─── Relevant articles export (csv, xlsx, ris, bibtex, json, md) ─────────────
@@ -4890,13 +4933,17 @@ export function downloadBlob(blob: Blob, filename: string): void {
 }
 
 // Même export, en classeur Excel (.xlsx) : feuilles Variables / Dataset (valeurs +
-// issue) / Model runs. Renvoie le binaire à télécharger.
-export async function exportModelXlsx(scenarioId: string): Promise<Blob> {
+// issue, au plus 50 000 lignes) / Model runs. Renvoie le binaire à télécharger, et les
+// lignes qu'il porte.
+export async function exportModelXlsx(
+  scenarioId: string, lang?: string,
+): Promise<{ blob: Blob; rows: DatasetRows | null }> {
+  const q = lang ? `?lang=${encodeURIComponent(lang)}` : "";
   const r = await safeFetch(
-    `${API_BASE_URL}/scenarios/${scenarioId}/model/export.xlsx`,
+    `${API_BASE_URL}/scenarios/${scenarioId}/model/export.xlsx${q}`,
     { headers: authHeaders() });
   if (!r.ok) throw new Error(httpMessage(r.status));
-  return r.blob();
+  return { rows: datasetRowsOf(r.headers), blob: await r.blob() };
 }
 
 // Projection AVEC paramètres modifiés par l'utilisateur (onglet SEIR) - explore des

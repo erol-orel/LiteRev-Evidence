@@ -35,6 +35,7 @@ import {
   fetchScenarioClusteringStatus,
   askScenarioRagStreamFiltered,
   type RagMeta,
+  projectionNote,
   fetchScenarioPrisma,
   fetchScenarioCounts,
   uploadModelData,
@@ -70,6 +71,8 @@ import {
   generateSyntheticData,
   getModelTrainStatus,
   getModelMonitor,
+  datasetCut,
+  type DatasetRows,
   exportModelBundle,
   exportModelXlsx,
   listOutcomeTemplates,
@@ -1526,7 +1529,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
     setExportingSeir(true);
     setLoadError("");
     try {
-      const blob = await exportModelXlsx(scenarioId);
+      const { blob } = await exportModelXlsx(scenarioId);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url; a.download = `model_${scenarioId}.xlsx`; a.style.display = "none";
@@ -4127,19 +4130,34 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
               {/* Carte UMAP 2D (SVG) */}
               <div className="lg:col-span-1 space-y-4">
                 <div className="rounded-2xl border border-white/5 bg-white/2 p-4 flex flex-col gap-3">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-gold-400">{t("scenarioDetail.clustering.umapProjection")}</span>
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-gold-400">
+                    {t(data.projection?.method === "pca" ? "scenarioDetail.clustering.pcaProjection" : "scenarioDetail.clustering.umapProjection")}
+                  </span>
                   <p className="text-[10px] text-white/40 leading-4">{t("scenarioDetail.clustering.umapCaption")}</p>
+                  {(() => {
+                    // The map says how it was drawn when UMAP did not draw it (WP-19).
+                    const note = projectionNote(data.projection);
+                    return note && (
+                      <p role="note" className="text-[10px] text-amber-300/80 leading-4">
+                        {Object.entries(note.vars).reduce((acc, [k, v]) => acc.replace(`{${k}}`, v.toLocaleString()),
+                          t(`scenarioDetail.clustering.${note.key}`))}
+                      </p>
+                    );
+                  })()}
                   <div className="w-full bg-[rgb(var(--surface))] rounded-xl border border-white/5 overflow-hidden">
                     <UmapScatterPlot clusters={data.clusters} selectedCluster={selectedCluster} onSelectCluster={setSelectedCluster}/>
                   </div>
                   <div className="flex items-center justify-between text-[10px] text-white/25 font-mono">
-                    <span>← UMAP dim 1 →</span>
+                    <span>← {data.projection?.method === "pca" ? "PCA" : "UMAP"} dim 1 →</span>
                     <span>
                       {data.n_docs} {t("scenarioDetail.clustering.articles")} · {data.n_clusters} {t("scenarioDetail.clustering.articlesClustersSeparator")}
                       {data.n_docs_total != null && data.n_docs_total > data.n_docs && (
                         <> · {t("scenarioDetail.clustering.docsCapped")
                           .replace("{n}", data.n_docs.toLocaleString())
                           .replace("{total}", data.n_docs_total.toLocaleString())}</>
+                      )}
+                      {!!data.n_docs_no_vector && (
+                        <> · {t("scenarioDetail.clustering.docsNoVector").replace("{n}", data.n_docs_no_vector.toLocaleString())}</>
                       )}
                       {data.points_total != null && data.points_shown != null && data.points_shown < data.points_total && (
                         <> · {t("scenarioDetail.clustering.pointsSampled")
@@ -9867,6 +9885,8 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
   // manque côté serveur…) : l'utilisateur cliquait, rien ne se passait, rien ne
   // l'expliquait. L'export ne doit pas casser la page - mais il doit se plaindre.
   const [exportError, setExportError] = useState("");
+  // The dataset cut at the export's cap (50,000 rows): the file says so, and so does the screen.
+  const [exportCut, setExportCut] = useState<DatasetRows | null>(null);
   const _download = (blob: Blob, name: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -9882,17 +9902,22 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
   const doExport = async () => {
     setExporting(true);
     setExportError("");
+    setExportCut(null);
     try {
-      const bundle = await exportModelBundle(scenarioId);
+      const { bundle, rows } = await exportModelBundle(scenarioId, true, lang);
       _download(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" }), `model_${scenarioId}.json`);
+      setExportCut(datasetCut(rows));
     } catch (e) { _exportErr(e); }
     finally { setExporting(false); }
   };
   const doExportXlsx = async () => {
     setExportingXlsx(true);
     setExportError("");
+    setExportCut(null);
     try {
-      _download(await exportModelXlsx(scenarioId), `model_${scenarioId}.xlsx`);
+      const { blob, rows } = await exportModelXlsx(scenarioId, lang);
+      _download(blob, `model_${scenarioId}.xlsx`);
+      setExportCut(datasetCut(rows));
     } catch (e) { _exportErr(e); }
     finally { setExportingXlsx(false); }
   };
@@ -9954,6 +9979,13 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
             {t("scenarioDetail.model.dashboard.exportFailed")} {exportError}
           </p>
         </div>
+      )}
+      {exportCut && (
+        <p role="status" className="rounded-xl border border-amber-400/25 bg-amber-400/5 px-3 py-2 text-[11px] text-amber-100/85 leading-relaxed">
+          {t("scenarioDetail.model.dashboard.exportCut")
+            .replace("{rows}", exportCut.rows.toLocaleString(locale))
+            .replace("{total}", exportCut.total.toLocaleString(locale))}
+        </p>
       )}
 
       {/* Prédiction actuelle (héros) */}

@@ -17,7 +17,7 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import text
 
 from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
-                   require_api_key)
+                   require_api_key, register_job_registry)
 from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_update_params
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
@@ -777,6 +777,7 @@ _FINDINGS_WORKERS = 4
 _FINDINGS_MAX_ATTEMPTS = 3
 _findings_lock = threading.Lock()
 _findings_jobs: dict[str, dict[str, Any]] = {}
+register_job_registry("findings", _findings_jobs, lock=_findings_lock)
 
 _FINDINGS_ATTEMPTS_SQL = ("CASE WHEN jsonb_typeof(d.pico_json->'findings_attempts') = 'number' "
                           "THEN (d.pico_json->>'findings_attempts')::int ELSE 0 END")
@@ -1025,6 +1026,7 @@ def get_scenario_findings_status(scenario_id: str) -> dict[str, Any]:
 ENRICHMENT_KINDS = ("pico", "metadata", "fulltext")
 _enrich_jobs_lock = threading.Lock()
 _enrich_jobs: dict[tuple[str, str], dict[str, Any]] = {}
+register_job_registry("enrichment", _enrich_jobs, lock=_enrich_jobs_lock)
 
 
 def _batch_worker(kind: str) -> Callable[..., dict]:
