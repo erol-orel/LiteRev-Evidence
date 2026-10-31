@@ -1176,6 +1176,70 @@ def relaunch_budget_paused_pipelines(now=None, only: str | None = None, same_day
     return started
 
 
+# ─── Pipelines allés au bout sans un article scoré (embeddings refusés) ──────────────
+#: The first wait before a pipeline that found nothing scored is relaunched again, doubled at
+#: each relaunch up to `_UNRANKED_RELAUNCH_MAX_S`: never a tight loop on embeddings that keep
+#: failing.
+UNRANKED_RELAUNCH_FIRST_S = 1800
+_UNRANKED_RELAUNCH_MAX_S = 6 * 3600
+#: scenario id -> (no relaunch before this epoch second, the next wait). In memory: a restart
+#: forgets it, and the next cycle may relaunch once more, which is what a restart is for.
+_UNRANKED_RELAUNCHED: dict[str, tuple[float, float]] = {}
+
+
+def relaunch_unranked_pipelines(now: float | None = None) -> list[str]:
+    """Relaunch, once the embeddings work again, the pipeline of a NEW scenario that went to
+    its end without a single article scored (`populate_status = 'unranked'`, the search's
+    scoring refused; the pipeline's own embeddings refused too). On 30 October 2026, OpenAI's
+    credit spent, every search of the day ended so: nothing relevant, so no full text, no PICO,
+    no brief, no visualisation, and the card said to set a threshold. The pipeline embeds,
+    scores and runs the rest; once it finds scores the search reads `done`
+    (`pipeline._mark_ranked`) and is not relaunched again.
+
+    New as for the restart (`relaunch_new_scenario_hours`): an older scenario is relaunched
+    from its card. Only a scenario whose pipeline ran: a search saved without one gets its
+    scores from the automatic scoring (`relevance._maybe_autorerank`), and no paid step it did
+    not ask for. Nothing while the embeddings are paused or calls refused, without reading the
+    base. Called at each cycle of the background worker. Returns the scenarios relaunched.
+
+    Only a scenario with not one score: `populate_status` is written by the search, and a later
+    pipeline that scored the corpus left it at `unranked` until #436. On its deploy, at 16:30
+    UTC on 30 October 2026, the first cycle relaunched the full pipeline of a 100,675-article
+    scenario scored that morning. A search left `unranked` that has scores reads `done` here
+    instead, and is never relaunched."""
+    if (not os.getenv("OPENAI_API_KEY") or _openai_pause_reason("embedding") is not None
+            or not _llm_usage.calls_allowed()):
+        return []
+    import time as _t
+    now = _t.time() if now is None else now
+    _scored = ("EXISTS (SELECT 1 FROM article_scenarios a WHERE a.scenario_id = us.id "
+               "AND a.similarity_score IS NOT NULL)")
+    with engine.begin() as _c:
+        _c.execute(text(f"UPDATE user_scenarios us SET populate_status = 'done' "
+                        f"WHERE us.populate_status = 'unranked' AND {_scored}"))
+        rows = _c.execute(text(f"""
+            SELECT us.id, us.pipeline_lang FROM user_scenarios us
+            WHERE us.populate_status = 'unranked'
+              AND us.pipeline_done_at IS NOT NULL
+              AND COALESCE(us.pipeline_status, '') NOT IN ('running', 'starting')
+              AND COALESCE(us.is_system, FALSE) = FALSE
+              AND us.created_at >= LOCALTIMESTAMP - make_interval(hours => :new_hours)
+              AND NOT {_scored}
+            ORDER BY us.created_at
+        """), {"new_hours": relaunch_new_scenario_hours()}).mappings().fetchall()
+    started: list[str] = []
+    for r in rows:
+        not_before, wait = _UNRANKED_RELAUNCHED.get(r["id"], (0.0, float(UNRANKED_RELAUNCH_FIRST_S)))
+        if now < not_before:
+            continue
+        _UNRANKED_RELAUNCHED[r["id"]] = (now + wait, min(float(_UNRANKED_RELAUNCH_MAX_S), wait * 2))
+        status = _start_full_pipeline(r["id"], r.get("pipeline_lang"))
+        logger.warning(f"Pipeline {r['id']} (scénario neuf) allé au bout sans un article scoré, "
+                       f"embeddings de nouveau permis → relancé ({status}).")
+        started.append(r["id"])
+    return started
+
+
 def _mark_interrupted_runs() -> int:
     """Les entraînements de modèle que le redémarrage a coupés : leur ligne
     `scenario_model_run` reste à `running` sans fil pour la finir. Marquées `interrupted`,
@@ -1313,6 +1377,12 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["relaunched"] = len(relaunch_budget_paused_pipelines() or [])
     except Exception as _bpe:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG relance des pipelines arrêtés par le plafond: {_bpe}")
+    # Et ceux qu'aucun score n'a laissés avancer (embeddings refusés), une fois les
+    # embeddings de nouveau permis.
+    try:
+        _did["relaunched_unranked"] = len(relaunch_unranked_pipelines() or [])
+    except Exception as _upe:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG relance des pipelines sans score: {_upe}")
 
     # ── 1 bis. LES TEXTES INTÉGRAUX EN ATTENTE SUR UNE ERREUR ─────────────────
     # Une erreur ne compte qu'espacée de la précédente : après une panne, l'article

@@ -183,9 +183,22 @@ def test_what_each_role_is_sent_is_said_as_the_request_is_built(monkeypatch):
         assert req["output_config"]["effort"] == said["effort"]
         assert {"disabled": "off"}.get(req["thinking"]["type"], req["thinking"]["type"]) == said["thinking"]
         assert ("fallbacks" in req) is said["fallback"]
-    # The panel's reasoning effort, OpenAI's setting, never reaches a Claude request.
+    # The panel's reasoning effort drives Claude too (the owner's decision of 30 October 2026):
+    # from low to max it is each role's effort; at none, or the API's default, the role's own.
     monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "high")
-    assert _req(SONNET)[0]["output_config"]["effort"] == "low"
+    assert _req(SONNET)[0]["output_config"]["effort"] == "high"
+    req = _req(HAIKU)[0]
+    assert req["output_config"]["effort"] == "high" and req["thinking"] == {"type": "disabled"}
+    monkeypatch.setattr(llm_usage, "reasoning_effort", lambda: "max")
+    req = _req(HAIKU)[0]
+    assert req["output_config"]["effort"] == "high" and req["thinking"] == {"type": "disabled"}, \
+        "the bulk role is held at high: its thinking stays off"
+    assert _req(OPUS)[0]["output_config"]["effort"] == "max"
+    assert cp.request_settings(OPUS)["effort"] == "max", "what the panel and /health show"
+    for unset in ("none", ""):
+        monkeypatch.setattr(llm_usage, "reasoning_effort", lambda unset=unset: unset)
+        assert _req(SONNET)[0]["output_config"]["effort"] == "low"
+        assert _req(HAIKU)[0]["output_config"]["effort"] == "medium"
 
 
 def test_a_call_sites_own_effort_wins_and_never_pairs_disabled_thinking_with_xhigh():
