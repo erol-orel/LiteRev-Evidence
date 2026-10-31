@@ -54,6 +54,13 @@ Same conventions as part 1.
   1 KB; a TestClient test on the four API headers; a CORS preflight test for the removed
   origin.
 - Effort: S to M.
+- As done: the setting the unit's flag carries is pinned by `deploy.sh` itself, as the drop-in
+  `literev-api.service.d/zz-literev-forwarded.conf` (`Environment=FORWARDED_ALLOW_IPS=127.0.0.1`,
+  the variable uvicorn reads when the flag is absent), written only when it differs and followed by
+  `systemctl daemon-reload` before the restart; every deploy then reads the nginx proxy
+  directives, the bind address and that value into its log. One server action is left after
+  the merge: copy those lines from the first deploy's log into `docs/INFRASTRUCTURE.md`,
+  "Relevé", since the directives can only be read on the server.
 
 ### WP-16. The dashboard and the library-wide routes
 - Closes: A0-06, A4-14, A4-17, A7-22, A7-21, A4-16, A7-24, A0-13, the Stats part of A9-25.

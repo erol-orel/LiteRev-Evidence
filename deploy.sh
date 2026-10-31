@@ -106,33 +106,256 @@ mv "$STAGING" "$NGINX_ROOT"
 echo "  OK - $(grep -o '<title>.*</title>' $NGINX_ROOT/index.html)"
 echo "  Rollback dispo : $PREVIOUS"
 
-# ── 7. Taille maximale d'un envoi (nginx) ─────────────────────
-# Sans directive, nginx refuse tout corps de requête au-delà d'1 Mo (sa valeur par
-# défaut) : un 413 renvoyé par le proxy, que l'API ne voit jamais et dont elle ne peut
-# donc rien dire. L'export de criblage d'une équipe (1 524 notices, 4,2 Mo) et un PDF
-# ordinaire étaient refusés avant d'arriver. C'est l'application qui doit poser la
+# ── 7. nginx : taille des envois, compression, en-têtes ───────
+# Étape NON BLOQUANTE, sûre à chaque déploiement : un fichier (un extrait, ou le fichier du
+# site en b) n'est écrit que s'il a changé, `nginx -t` le valide AVANT tout rechargement,
+# et sur un refus le fichier précédent est remis en place (un extrait qui n'existait pas
+# est retiré) sans recharger.
+# nginx n'est jamais redémarré : un `reload` garde les anciens processus tant que la
+# nouvelle configuration n'est pas chargée. Le détail : docs/INFRASTRUCTURE.md.
+echo "[7/8] nginx : taille des envois, compression, en-têtes..."
+
+# install_nginx_files LIBELLÉ CHEMIN CONTENU [CHEMIN CONTENU ...]
+# Les fichiers d'un même appel sont posés ensemble et validés par un seul `nginx -t` :
+# l'un peut nommer une variable que l'autre définit. Sur un refus, tous reprennent leur
+# état d'avant. Renvoie 0 quand tout est en place, 1 sinon ; à appeler avec `|| true`.
+install_nginx_files() {
+  local label="$1"; shift
+  local -a paths=() contents=() touched=()
+  local i changed=0 ok=1 workdir why
+  while [ $# -ge 2 ]; do paths+=("$1"); contents+=("$2"); shift 2; done
+  if ! command -v nginx >/dev/null 2>&1; then
+    echo "  AVERTISSEMENT : $label : nginx introuvable, rien d'écrit."
+    return 1
+  fi
+  for i in "${!paths[@]}"; do
+    [ "$(cat "${paths[$i]}" 2>/dev/null || true)" = "${contents[$i]}" ] || changed=1
+  done
+  if [ "$changed" = 0 ]; then
+    echo "  OK - $label : déjà en place"
+    return 0
+  fi
+  workdir=$(mktemp -d) || { echo "  AVERTISSEMENT : $label : mktemp en échec, rien d'écrit."; return 1; }
+  for i in "${!paths[@]}"; do
+    if [ -e "${paths[$i]}" ]; then cp -p "${paths[$i]}" "$workdir/$i" || ok=0; fi
+  done
+  # Une copie de sauvegarde manquée : on n'écrit rien (et on ne remet donc rien en état).
+  if [ "$ok" = 1 ]; then
+    for i in "${!paths[@]}"; do
+      touched+=("$i")
+      { mkdir -p "$(dirname "${paths[$i]}")" && printf '%s\n' "${contents[$i]}" > "${paths[$i]}"; } 2>/dev/null || { ok=0; break; }
+    done
+  fi
+  if [ "$ok" = 1 ] && nginx -t >/dev/null 2>&1; then
+    rm -rf "$workdir"
+    if systemctl reload nginx; then
+      echo "  OK - $label"
+    else
+      echo "  AVERTISSEMENT : $label écrit et validé, reload nginx en échec : pas encore actif."
+    fi
+    return 0
+  fi
+  # La raison du refus (une ligne de nginx -t : un nom de directive et un chemin, aucun
+  # secret), lue AVANT la remise en état.
+  why=$(nginx -t 2>&1 | grep -m1 -E '\[(emerg|alert|crit)\]' || true)
+  # Seuls les fichiers que cet appel a touchés reprennent leur état d'avant.
+  for i in ${touched[@]+"${touched[@]}"}; do
+    if [ -e "$workdir/$i" ]; then cp -p "$workdir/$i" "${paths[$i]}"; else rm -f "${paths[$i]}"; fi
+  done
+  rm -rf "$workdir"
+  echo "  AVERTISSEMENT : $label non écrit, ou refusé par nginx -t : version précédente remise, nginx non rechargé."
+  if [ -n "$why" ]; then echo "    $why"; fi
+  return 1
+}
+
+# nginx_http_line NOM VALEUR... : la directive de niveau http, sauf si nginx.conf ou un
+# autre fichier de conf.d la pose déjà (Ubuntu y écrit `gzip on;`) : posée deux fois au
+# même niveau, nginx -t refuserait l'extrait entier. Elle est alors laissée telle quelle.
+NGINX_HTTP_LEVEL_FILES="${NGINX_HTTP_LEVEL_FILES:-/etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf}"
+nginx_http_line() {
+  local name="$1" f
+  for f in $NGINX_HTTP_LEVEL_FILES; do
+    [ -f "$f" ] || continue
+    case "$f" in */literev-headers.conf) continue ;; esac
+    if grep -Eq "^[[:space:]]*${name}[[:space:]]" "$f"; then
+      echo "# $name : déjà posé par $f, laissé tel quel"
+      return 0
+    fi
+  done
+  echo "$*;"
+}
+
+# a) La compression et les en-têtes (audit A0-07, A0-08). En premier : si le site inclut
+# l'extrait des en-têtes et qu'il a disparu, nginx -t refuse tout, et c'est cette écriture
+# qui le remet. nginx compressait le seul HTML (gzip_types par défaut) : le bundle de
+# 862 ko partait tel quel. Les en-têtes sont ceux que l'API pose elle-même (api/core.py,
+# SECURITY_HEADERS), plus `frame-ancestors 'self'` : une politique réduite à cette
+# directive ne touche à aucun script (l'unique script en ligne de la page est celui du
+# thème, frontend/index.html). Chaque valeur passe par une `map` sur l'en-tête de l'API :
+# vide quand l'API l'a déjà posé, et un add_header vide n'est pas envoyé, d'où un seul
+# exemplaire de chaque en-tête sur les réponses de /api.
+# Un bloc location qui pose ses propres add_header n'hérite d'AUCUN add_header du niveau
+# http (règle de nginx) : c'est le cas de `/`, de `/assets/` et des images. L'étape b)
+# inclut l'extrait dans ces blocs.
+NGINX_HEADERS_SNIPPET="/etc/nginx/snippets/literev-headers.conf"
+NGINX_HTTP_CONF="/etc/nginx/conf.d/literev-headers.conf"
+NGINX_HEADERS=$(cat <<'NGINX'
+# Écrit par deploy.sh à chaque déploiement : une modification faite ici est remplacée.
+# Inclus par deploy.sh dans chaque bloc du site qui pose ses propres add_header (docs/INFRASTRUCTURE.md).
+add_header Strict-Transport-Security $literev_hsts always;
+add_header X-Content-Type-Options $literev_nosniff always;
+add_header X-Frame-Options $literev_frame_options always;
+add_header Referrer-Policy $literev_referrer_policy always;
+add_header Content-Security-Policy $literev_csp always;
+NGINX
+)
+NGINX_HTTP=$(
+  echo "# Écrit par deploy.sh à chaque déploiement : une modification faite ici est remplacée."
+  nginx_http_line server_tokens off
+  nginx_http_line gzip on
+  nginx_http_line gzip_vary on
+  nginx_http_line gzip_proxied any
+  nginx_http_line gzip_comp_level 5
+  nginx_http_line gzip_min_length 1024
+  nginx_http_line gzip_types text/css text/javascript application/javascript application/json image/svg+xml
+  cat <<'NGINX'
+map $upstream_http_strict_transport_security $literev_hsts { "" "max-age=31536000"; default ""; }
+map $upstream_http_x_content_type_options $literev_nosniff { "" "nosniff"; default ""; }
+map $upstream_http_x_frame_options $literev_frame_options { "" "SAMEORIGIN"; default ""; }
+map $upstream_http_referrer_policy $literev_referrer_policy { "" "strict-origin-when-cross-origin"; default ""; }
+map $upstream_http_content_security_policy $literev_csp { "" "frame-ancestors 'self'"; default ""; }
+include /etc/nginx/snippets/literev-headers.conf;
+NGINX
+)
+install_nginx_files "compression et en-têtes" \
+  "$NGINX_HEADERS_SNIPPET" "$NGINX_HEADERS" "$NGINX_HTTP_CONF" "$NGINX_HTTP" || true
+
+# b) L'extrait dans les blocs du site qui posent leurs propres add_header (revue de WP-15 :
+# sans lui, `/` et le bundle partaient sans les en-têtes). scripts/nginx_site_headers.py
+# lit chaque fichier de sites-enabled comme nginx le lit et ajoute
+# `include .../literev-headers.conf;` avant le premier add_header de chaque bloc server,
+# location ou if qui en pose un et ne l'inclut pas encore ; il n'écrit rien lui-même. Les
+# fichiers passent par install_nginx_files : copie de sauvegarde hors de sites-enabled,
+# nginx -t avant le reload, fichier d'avant remis sans recharger sur un refus. Un bloc
+# sans add_header propre n'est jamais touché (il hérite déjà du niveau http), un bloc qui
+# envoie lui-même l'un des cinq en-têtes non plus (il partirait deux fois) : la NOTE le
+# nomme. Rien à ajouter : rien d'écrit, rien de rechargé.
+NGINX_SITE_TOOL="$REPO_DIR/scripts/nginx_site_headers.py"
+nginx_site_files=()
+for f in /etc/nginx/sites-enabled/*; do
+  if [ -f "$f" ]; then nginx_site_files+=("$f"); fi
+done
+# Une ligne par bloc qui attend encore l'extrait ; rien quand tous l'ont.
+nginx_site_pending() {
+  "$VENV_PY" -I "$NGINX_SITE_TOOL" missing --conf-dir /etc/nginx \
+    --snippet "$NGINX_HEADERS_SNIPPET" "${nginx_site_files[@]}" \
+    || echo "(liste impossible : $NGINX_SITE_TOOL en échec)"
+}
+if [ ${#nginx_site_files[@]} -eq 0 ]; then
+  echo "  NOTE : aucun fichier dans /etc/nginx/sites-enabled : en-têtes des blocs du site non vérifiés."
+elif [ ! -f "$NGINX_HEADERS_SNIPPET" ] || [ ! -f "$NGINX_HTTP_CONF" ]; then
+  echo "  AVERTISSEMENT : $NGINX_HEADERS_SNIPPET absent : les blocs du site qui posent leurs"
+  echo "  propres add_header restent sans les en-têtes."
+else
+  nginx_pending=$(nginx_site_pending)
+  if [ -z "$nginx_pending" ]; then
+    echo "  OK - en-têtes dans les blocs du site : déjà en place"
+  else
+    while IFS= read -r line; do echo "    bloc sans les en-têtes : $line"; done <<< "$nginx_pending"
+    nginx_site_args=()
+    for f in "${nginx_site_files[@]}"; do
+      if nginx_edited=$("$VENV_PY" -I "$NGINX_SITE_TOOL" add --conf-dir /etc/nginx \
+          --snippet "$NGINX_HEADERS_SNIPPET" "$f"); then
+        nginx_site_args+=("$f" "$nginx_edited")
+      else
+        echo "  AVERTISSEMENT : $f illisible, laissé tel quel."
+      fi
+    done
+    if [ ${#nginx_site_args[@]} -gt 0 ]; then
+      install_nginx_files "en-têtes dans les blocs du site" "${nginx_site_args[@]}" || true
+    fi
+    nginx_pending=$(nginx_site_pending)
+    if [ -n "$nginx_pending" ]; then
+      echo "  NOTE : ces blocs du site posent leurs propres add_header et n'ont toujours pas les"
+      echo "  en-têtes (docs/INFRASTRUCTURE.md, « nginx, le proxy de l'API et les en-têtes ») :"
+      while IFS= read -r line; do echo "    $line"; done <<< "$nginx_pending"
+    fi
+  fi
+fi
+
+# c) La taille d'un envoi. Sans directive, nginx refuse tout corps de requête au-delà d'1 Mo
+# (sa valeur par défaut) : un 413 renvoyé par le proxy, que l'API ne voit jamais et dont
+# elle ne peut donc rien dire. L'export de criblage d'une équipe (1 524 notices, 4,2 Mo) et
+# un PDF ordinaire étaient refusés avant d'arriver. C'est l'application qui doit poser la
 # limite, avec son message : on laisse donc passer un peu plus que son propre plafond
 # (api/additions.py, MAX_FILE_BYTES), pinné par tests/test_the_upload_limit_is_the_app_s.py.
-# Étape NON BLOQUANTE : un nginx qui refuse de recharger ne doit pas empêcher le
-# déploiement du code, et la configuration précédente reste alors en place.
-echo "[7/8] Taille maximale d'un envoi (nginx)..."
 NGINX_SNIPPET="/etc/nginx/conf.d/literev-uploads.conf"
 NGINX_BODY_LIMIT="client_max_body_size 32m;"
-if [ "$(cat "$NGINX_SNIPPET" 2>/dev/null || true)" = "$NGINX_BODY_LIMIT" ]; then
-  echo "  OK - déjà en place ($NGINX_BODY_LIMIT)"
-elif printf '%s\n' "$NGINX_BODY_LIMIT" > "$NGINX_SNIPPET" 2>/dev/null && nginx -t >/dev/null 2>&1; then
-  if systemctl reload nginx; then
-    echo "  OK - $NGINX_BODY_LIMIT"
-  else
-    echo "  AVERTISSEMENT : reload nginx en échec - limite écrite, pas encore active."
-  fi
-else
-  echo "  AVERTISSEMENT : $NGINX_SNIPPET non écrit, ou nginx -t en échec : limite inchangée."
-  rm -f "$NGINX_SNIPPET" 2>/dev/null || true
-fi
+install_nginx_files "taille d'un envoi ($NGINX_BODY_LIMIT)" "$NGINX_SNIPPET" "$NGINX_BODY_LIMIT" || true
 
 # ── 8. Redémarrage API + health check bloquant ────────────────
 echo "[8/8] Redémarrage API..."
+
+# >>> api_unit_forwarded : la confiance d'uvicorn dans X-Forwarded-*, posée avant le redémarrage
+# Le plan de WP-15 demande `--forwarded-allow-ips 127.0.0.1` dans l'unité. uvicorn (comme
+# gunicorn) lit la même valeur dans la variable FORWARDED_ALLOW_IPS quand l'option manque :
+# un extrait de l'unité la pose, sans lire ni réécrire sa ligne ExecStart, ni rien afficher
+# de l'unité ou de son environnement (son override.conf porte des secrets). L'extrait n'est
+# écrit que s'il diffère, suivi d'un `systemctl daemon-reload`, qui ne redémarre rien : le
+# redémarrage juste en dessous l'applique. Sur un échec (écriture ou daemon-reload),
+# l'extrait d'avant est remis, ou retiré s'il n'existait pas. Étape non bloquante, sans
+# effet sur un serveur sain : 127.0.0.1 est déjà la valeur par défaut, l'extrait la fige
+# contre un Environment= d'un autre extrait (« zz- » : lu le dernier, il l'emporte). Une
+# ligne FORWARDED_ALLOW_IPS du fichier d'environnement de l'unité (/etc/literev-api.env)
+# l'emporterait encore : proxy_report, plus bas, le dit sans en afficher la valeur.
+API_UNIT_DROPIN="/etc/systemd/system/literev-api.service.d/zz-literev-forwarded.conf"
+API_UNIT_DROPIN_TEXT=$(cat <<'UNIT'
+# Écrit par deploy.sh à chaque déploiement : une modification faite ici est remplacée.
+# uvicorn ne croit X-Forwarded-* que de nginx (docs/INFRASTRUCTURE.md, « Le proxy que l'API croit »).
+[Service]
+Environment=FORWARDED_ALLOW_IPS=127.0.0.1
+UNIT
+)
+# install_api_unit_dropin CHEMIN CONTENU : 0 quand l'extrait est en place, 1 sinon ; à
+# appeler avec `|| true`.
+install_api_unit_dropin() {
+  local path="$1" content="$2" backup="" had=0
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "  AVERTISSEMENT : unité : systemctl introuvable, FORWARDED_ALLOW_IPS non posé."
+    return 1
+  fi
+  if [ "$(cat "$path" 2>/dev/null || true)" = "$content" ]; then
+    echo "  OK - unité : FORWARDED_ALLOW_IPS=127.0.0.1 déjà en place ($path)"
+    return 0
+  fi
+  if [ -e "$path" ]; then
+    had=1
+    if ! { backup=$(mktemp) && cp -p "$path" "$backup"; }; then
+      [ -n "$backup" ] && rm -f "$backup"
+      echo "  AVERTISSEMENT : unité : copie de sauvegarde de $path impossible, rien d'écrit."
+      return 1
+    fi
+  fi
+  # Écrit à côté puis renommé : systemd ne lit que les fichiers en .conf d'un dossier .d,
+  # et ne voit donc jamais un extrait à moitié écrit.
+  if { mkdir -p "$(dirname "$path")" && printf '%s\n' "$content" > "$path.new" \
+         && mv -f "$path.new" "$path"; } 2>/dev/null \
+     && systemctl daemon-reload >/dev/null 2>&1; then
+    [ -n "$backup" ] && rm -f "$backup"
+    echo "  OK - unité : FORWARDED_ALLOW_IPS=127.0.0.1 posé ($path), daemon-reload fait"
+    return 0
+  fi
+  rm -f "$path.new"
+  if [ "$had" = 1 ]; then cp -p "$backup" "$path"; rm -f "$backup"; else rm -f "$path"; fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  echo "  AVERTISSEMENT : unité : FORWARDED_ALLOW_IPS non posé (écriture ou daemon-reload en"
+  echo "  échec) : extrait d'avant remis ; uvicorn garde la confiance d'avant (127.0.0.1 sans"
+  echo "  autre réglage)."
+  return 1
+}
+install_api_unit_dropin "$API_UNIT_DROPIN" "$API_UNIT_DROPIN_TEXT" || true
+# <<< api_unit_forwarded
+
 systemctl restart literev-api
 # L'API met de dix à soixante secondes à répondre après un redémarrage (imports, DDL de
 # démarrage, contrôle du schéma). Six essais de deux secondes l'ont déclarée morte à 12 s
@@ -164,6 +387,89 @@ if [ -z "$HEALTH" ]; then
 fi
 echo "  Service : $(systemctl is-active literev-api)"
 echo "  Health  : $HEALTH"
+
+# >>> proxy_report : le proxy que l'API croit (revue de WP-15), en lecture seule
+# client_ip (api/core.py) lit l'adresse du visiteur au dernier rang de X-Forwarded-For. Il
+# faut que nginx l'y pose ($proxy_add_x_forwarded_for) et que personne n'atteigne l'API sans
+# passer par nginx (écoute sur la boucle locale seule) ; sinon chaque visiteur choisit son
+# adresse, ou tous partagent celle de nginx et une seule limite de débit. Chaque déploiement
+# lit ce que le serveur dit de ces deux points et des options d'uvicorn, et l'écrit dans son
+# journal, sans rien changer. Ce journal est public : il ne reçoit que les lignes proxy_pass
+# et X-Forwarded-* de nginx, l'adresse d'écoute, les options --host et
+# --forwarded-allow-ips de l'unité, et la PRÉSENCE de FORWARDED_ALLOW_IPS dans
+# l'environnement du service, avec un oui ou un non à « vaut-il 127.0.0.1, la valeur que
+# l'extrait de l'unité pose (api_unit_forwarded, plus haut) ? », jamais une valeur de cet
+# environnement.
+proxy_report() {
+  local nginx_proxy="" listen="" addr bad="" flags="" pid="" fwd="?" fwd_local=0 line
+  local -a addrs=()
+  echo "  Proxy (lecture seule ; docs/INFRASTRUCTURE.md, « Le proxy que l'API croit ») :"
+  # a) nginx : ce qu'il envoie à l'API, depuis nginx.conf, inclusions (proxy_params) et
+  # héritage des proxy_set_header compris.
+  if [ -f /etc/nginx/nginx.conf ]; then
+    nginx_proxy=$("$VENV_PY" -I "$NGINX_SITE_TOOL" proxy --conf-dir /etc/nginx --port 8000 \
+      /etc/nginx/nginx.conf 2>/dev/null) || true
+    [ -n "$nginx_proxy" ] || nginx_proxy="NOTE - lecture de la configuration en échec : X-Forwarded-For non vérifié"
+  else
+    nginx_proxy="NOTE - /etc/nginx/nginx.conf absent : X-Forwarded-For non vérifié"
+  fi
+  while IFS= read -r line; do echo "    nginx : $line"; done <<< "$nginx_proxy"
+  # b) L'adresse d'écoute de l'API.
+  if command -v ss >/dev/null 2>&1; then
+    listen=$(ss -ltnH 'sport = :8000' 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ' || true)
+  else
+    echo "    uvicorn : NOTE - ss introuvable : adresse d'écoute non lue"
+  fi
+  read -ra addrs <<< "$listen" || true        # sans glob : « [::1]:8000 » en est un
+  for addr in ${addrs[@]+"${addrs[@]}"}; do
+    case "$addr" in
+      127.*:8000|"[::1]:8000"|localhost:8000) ;;
+      *) bad="$bad $addr" ;;
+    esac
+  done
+  if [ -n "$bad" ]; then
+    echo "    uvicorn : ATTENTION - écoute sur$bad : joignable sans nginx si le pare-feu laisse"
+    echo "    passer le port 8000, et le client y écrit lui-même le dernier rang de X-Forwarded-For"
+  elif [ -n "$listen" ]; then
+    echo "    uvicorn : OK - écoute sur ${listen% } seulement : nginx seul l'atteint"
+  elif command -v ss >/dev/null 2>&1; then
+    echo "    uvicorn : NOTE - rien en écoute sur le port 8000 d'après ss : adresse d'écoute non lue"
+  fi
+  # c) Les options de l'unité (deux seulement, par grep -o : le reste de la ligne n'est pas
+  # affiché) et FORWARDED_ALLOW_IPS dans l'environnement du processus : présent ou non, et
+  # s'il vaut exactement 127.0.0.1 (grep -c : un compte, jamais la ligne).
+  flags=$(systemctl show literev-api -p ExecStart --value 2>/dev/null \
+    | grep -o -- '--host[= ][^ ;]*\|--forwarded-allow-ips[= ][^ ;]*' | tr '\n' ' ' || true)
+  flags=${flags% }
+  pid=$(systemctl show literev-api -p MainPID --value 2>/dev/null || true)
+  if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ]; then
+    fwd=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -c '^FORWARDED_ALLOW_IPS=' || true)
+    fwd_local=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null \
+      | grep -cx 'FORWARDED_ALLOW_IPS=127\.0\.0\.1' || true)
+  fi
+  echo "    uvicorn : options de l'unité : ${flags:-ni --host ni --forwarded-allow-ips}"
+  case "$flags" in
+    *--forwarded-allow-ips*) ;;
+    *)
+      case "$fwd" in
+        0) echo "    uvicorn : OK - FORWARDED_ALLOW_IPS absent : il ne croit X-Forwarded-* que de la boucle locale (sa valeur par défaut)" ;;
+        "?"|"") echo "    uvicorn : NOTE - environnement du service non lu : FORWARDED_ALLOW_IPS non vérifié" ;;
+        *)
+          if [ "${fwd_local:-0}" -gt 0 ] 2>/dev/null; then
+            echo "    uvicorn : OK - FORWARDED_ALLOW_IPS=127.0.0.1 : il ne croit X-Forwarded-* que de nginx"
+          else
+            echo "    uvicorn : NOTE - FORWARDED_ALLOW_IPS de l'environnement du service ne vaut pas 127.0.0.1"
+            echo "    (valeur non affichée) : un réglage de l'unité l'emporte sur l'extrait de deploy.sh, le"
+            echo "    plus souvent une ligne du fichier d'environnement (/etc/literev-api.env) : la retirer"
+            echo "    ramène sa confiance à nginx"
+          fi
+          ;;
+      esac
+      ;;
+  esac
+}
+# <<< proxy_report
+proxy_report || true
 
 echo ""
 echo "========================================"

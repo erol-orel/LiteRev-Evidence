@@ -531,110 +531,117 @@ def _check_folder(conn, folder_id: str | None) -> None:
         raise HTTPException(status_code=422, detail=f"Dossier inconnu : {folder_id!r}")
 
 
-def _user_scenario_to_gesica_format(
-    row: dict[str, Any], counts_map: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Convertit une ligne user_scenarios au format GesicaScenario (liste).
+def _model_summary(m: Any) -> dict[str, Any]:
+    """The card's line on the active model of a scenario: its family and its headline
+    metric (the one the run names, else the first it reports)."""
+    if not m:
+        return {"has_model": False}
+    mj = m["metrics_json"] or {}
+    mv = mj.get(m["metric"]) if m["metric"] else (list(mj.values())[0] if mj else None)
+    return {"has_model": True, "family": m["family"], "metric": m["metric"],
+            "metric_value": (float(mv) if isinstance(mv, (int, float)) else None)}
 
-    Si counts_map est fourni (chemin liste), on y lit les compteurs déjà agrégés
-    au lieu d'exécuter la requête d'agrégation une fois PAR scénario (évite le N+1).
-    Les appels unitaires (création / lecture d'un seul scénario) le laissent à None
-    et interrogent la base normalement."""
-    if counts_map is not None:
-        counts = counts_map.get(str(row["id"]))
-    else:
-        with engine.connect() as conn:
-            counts = conn.execute(text(f"""
-                SELECT
-                    COUNT(DISTINCT ars.document_id) AS article_count,
-                    COUNT(DISTINCT ars.document_id) FILTER (
-                        WHERE {screening_status_sql('d', 'ars')} = 'included'
-                    ) AS included_count,
-                    COUNT(DISTINCT ars.document_id) FILTER (
-                        WHERE {screening_status_sql('d', 'ars')} = 'excluded'
-                    ) AS excluded_count
-                FROM article_scenarios ars
-                JOIN literature_document d ON d.id = ars.document_id
-                WHERE ars.scenario_id = :sid
-                  AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-            """), {"sid": row["id"]}).mappings().first()
 
-    article_count = int(counts["article_count"] or 0) if counts else 0
-    included = int(counts["included_count"] or 0) if counts else 0
-    excluded = int(counts["excluded_count"] or 0) if counts else 0
+def _scenario_card_extras(conn, ids: list[str] | None = None) -> tuple[dict[str, dict], dict[str, dict]]:
+    """The two set-based reads behind the scenario cards: the reviewers' decisions
+    (included, excluded) and the active model, for EVERY scenario of the list at once
+    (`ids` None) or for the named ones. The list ran two more queries PER scenario after
+    aggregating every link of every scenario (audit A4-18), 3.5 to 7 s per page open.
 
-    # Actions recommandées (cache) + résumé du modèle entraîné, pour la carte
-    # généralisée du tableau de bord (mêmes blocs que les scénarios GESICA).
-    actions: list = []
-    model_summary: dict[str, Any] = {"has_model": False}
+    The decisions are read from the decided links only (the partial index
+    `ix_ars_decided`, a few thousand of the links), each joined to its document by its
+    primary key to leave the duplicates out, as `scenario_counts` does: a decision lives
+    on the link (`screening_status_sql`), but an article flagged a duplicate after it was
+    decided leaves the scenario's corpus, its page and the stored `article_count` the
+    card divides by. Counted here, it showed "1 included" on the card and 0 on the page,
+    with no row left on the page to find or undo it. The article count is NOT recomputed
+    here: the card reads the stored `user_scenarios.article_count`, which the search
+    writes and the scenario page heals (`_heal_stored_article_count`).
+
+    The recommended actions are no longer read: they are cached per language as a dict,
+    which the card never could use from here, and the card reads them from their own
+    route (`GET /scenarios/{id}/recommended-actions`) when it is opened.
+
+    A database without the model table (a fresh one, before any training) gives every card
+    "no model" rather than an error."""
+    params: dict[str, Any] = {} if ids is None else {"ids": [str(i) for i in ids]}
+
+    def scope(alias: str) -> str:
+        return "" if ids is None else f" AND {alias}.scenario_id = ANY(:ids)"
+
+    status = screening_status_sql("d", "ars")
+    decided = {
+        str(r["scenario_id"]): dict(r)
+        for r in conn.execute(text(f"""
+            SELECT ars.scenario_id,
+                   COUNT(*) FILTER (WHERE {status} = 'included') AS included_count,
+                   COUNT(*) FILTER (WHERE {status} = 'excluded') AS excluded_count
+            FROM article_scenarios ars
+            JOIN literature_document d ON d.id = ars.document_id AND d.is_duplicate IS NOT TRUE
+            WHERE {status} IN ('included', 'excluded'){scope("ars")}
+            GROUP BY ars.scenario_id
+        """), params).mappings().all()
+    }
+    models: dict[str, dict] = {}
     try:
-        with engine.connect() as _c2:
-            _a = _c2.execute(text(
-                "SELECT recommended_actions_json FROM scenario_settings WHERE scenario_id = :sid"
-            ), {"sid": row["id"]}).scalar()
-            if isinstance(_a, list):
-                actions = _a
-            _m = _c2.execute(text("""
-                SELECT family, metric, metrics_json FROM scenario_model_run
-                WHERE scenario_id = :sid AND is_active = TRUE
-                ORDER BY created_at DESC LIMIT 1
-            """), {"sid": row["id"]}).mappings().first()
-            if _m:
-                mj = _m["metrics_json"] or {}
-                mv = mj.get(_m["metric"]) if _m["metric"] else (list(mj.values())[0] if mj else None)
-                model_summary = {
-                    "has_model": True, "family": _m["family"], "metric": _m["metric"],
-                    "metric_value": (float(mv) if isinstance(mv, (int, float)) else None),
-                }
-    except Exception as _e_card:
-        logger.warning(f"Card extras {row['id']}: {_e_card}")
+        for m in conn.execute(text(f"""
+            SELECT DISTINCT ON (mr.scenario_id) mr.scenario_id, mr.family, mr.metric, mr.metrics_json
+            FROM scenario_model_run mr
+            WHERE mr.is_active = TRUE{scope("mr")}
+            ORDER BY mr.scenario_id, mr.created_at DESC
+        """), params).mappings().all():
+            models[str(m["scenario_id"])] = _model_summary(m)
+    except Exception as _e:                                  # noqa: BLE001 - table absente
+        logger.warning(f"scenario cards, model summaries: {_e}")
+    return decided, models
 
-    # Recherche multi-facettes : l'expression COMPLÈTE (« (A) AND (B) ») est ce que
-    # la carte et l'indicateur d'activité doivent montrer ; `query` reste la facette
-    # principale (identité du scénario, stratégie booléenne live).
+
+def _user_scenario_to_gesica_format(
+    row: dict[str, Any], decided: dict[str, Any] | None = None,
+    models: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One scenario as its card on the dashboard reads it, and nothing else.
+
+    The list sent every field a scenario page might want, three of them the full query
+    text again (`combined_query`, `description` and the title, for a boolean strategy of
+    three thousand characters), plus `living_evidence_note`, `recommended_actions` and
+    `relevant_articles` that no screen read: 264 KB for the list on every page open (audit
+    A0-04). The query text now travels ONCE, in `query`, with `sub_queries` and
+    `combinator`, from which the client composes the full expression of a multi-facet
+    search (`scenarioQueryText`, frontend/src/lib/searchText.ts), as it already did for a
+    replayed search. `title` is the client's copy of `name`, and a user scenario's
+    cluster is always "user": the client sets both.
+
+    `decided` and `models` come from `_scenario_card_extras` (the list reads them once for
+    every scenario). A single card (creation, patch) reads its own, by the same two
+    queries restricted to it."""
+    if decided is None or models is None:
+        with engine.connect() as conn:
+            decided, models = _scenario_card_extras(conn, [str(row["id"])])
+    counts = decided.get(str(row["id"])) or {}
     _sub_clean = _normalize_sub_queries(row.get("sub_queries"))
-    _combined = _combined_query_text(row["query"], _sub_clean, row.get("combinator"))
     return {
         "id": row["id"],
         "name": row["name"],
-        "title": row["name"],
-        "description": f"Recherche sauvegardée : {_combined}",
-        "cluster": "user",
-        "article_count": article_count,
-        "included_count": included,
-        "excluded_count": excluded,
-        "kappa_score": None,
-        "hidden": False,
-        "recommended_actions": actions,
-        "model": model_summary,
-        "relevant_articles": [],
-        "living_evidence_note": (
-            f"Living Evidence Review · {article_count} articles indexés. Mis à jour automatiquement à chaque ingestion."
-            if article_count > 0
-            else "Aucun article indexé. Lancez l'ingestion multi-sources pour construire le corpus."
-        ),
+        "article_count": int(row.get("article_count") or 0),
+        "included_count": int(counts.get("included_count") or 0),
+        "excluded_count": int(counts.get("excluded_count") or 0),
+        "model": models.get(str(row["id"])) or {"has_model": False},
         "pinned": bool(row.get("pinned", False)),
         "query": row["query"],
-        "combined_query": _combined,
         "sub_queries": _sub_clean if len(_sub_clean) >= 2 else None,
         "combinator": (row.get("combinator") if len(_sub_clean) >= 2 else None),
         "mode": row["mode"],
         "kind": normalise_kind(row.get("kind")),
-        "capabilities": sorted(capabilities_for(row.get("kind"))),
         "filters": row.get("filters") or {},
         "result_count": row.get("result_count", 0),
         "folder_id": row.get("folder_id"),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         # Never `created_ip`: the creator's address is read through the admin key only, in
         # the monitor (api/admin.py). This card is served to anyone.
-        "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
         "is_user_scenario": True,
         "populate_status": row.get("populate_status", "idle"),
         "pipeline_status": row.get("pipeline_status", "idle"),
-        "pipeline_step": row.get("pipeline_step"),
-        "pipeline_progress": row.get("pipeline_progress", 0),
-        # Le dernier pipeline complet fini ; vide pour un scénario qui n'en a jamais fini.
-        "pipeline_done_at": _iso_or_none(row.get("pipeline_done_at")),
         # Le pipeline ou la recherche, interrompus par un redémarrage et non relancés
         # (scénario existant) : la carte le dit, et son bouton « Tout recalculer » les
         # relance. Chacun par sa marque : `pipeline_step` pour le pipeline,
@@ -814,47 +821,33 @@ def _purge_duplicate_searches(conn) -> list[tuple[str, list[str]]]:
 
 @app.get("/user-scenarios")
 def list_user_scenarios() -> list[dict[str, Any]]:
-    """Liste tous les scénarios utilisateur (recherches sauvegardées).
+    """Liste tous les scénarios utilisateur (recherches sauvegardées), au format de leur
+    carte (`_user_scenario_to_gesica_format`).
 
-    LECTURE PURE. Elle dédupliquait au passage, c'est-à-dire qu'elle supprimait des
-    lignes : voir `_purge_duplicate_searches`, qui s'exécute maintenant à la création."""
-    with engine.begin() as conn:
+    LECTURE PURE, sous `engine.connect()`. Elle dédupliquait au passage, c'est-à-dire
+    qu'elle supprimait des lignes : voir `_purge_duplicate_searches`, qui s'exécute
+    maintenant à la création.
+
+    THREE statements, whatever the number of scenarios: the rows, the decisions and the
+    models (`_scenario_card_extras`). The article count is the stored one: the list
+    aggregated every link of every scenario, joined to the documents, on each page open,
+    and then ran two more queries per scenario (audit A4-18)."""
+    with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT
                 us.id, us.name, us.query, us.mode, us.kind, us.filters,
-                us.pinned, us.folder_id, us.created_at, us.updated_at,
-                us.populate_status, us.pipeline_status, us.pipeline_step, us.pipeline_progress,
-                us.pipeline_done_at, us.pipeline_budget_paused_at, us.pipeline_budget_paused_by,
-                us.populate_interrupted_at,
+                us.pinned, us.folder_id, us.created_at,
+                us.populate_status, us.pipeline_status, us.pipeline_step,
+                us.pipeline_budget_paused_at, us.pipeline_budget_paused_by, us.populate_interrupted_at,
                 {budget_resume_sql('us')} AS budget_resumes_alone,
                 COALESCE(us.result_count, 0) AS result_count,
                 COALESCE(us.article_count, 0) AS article_count,
-                us.is_system, us.sub_queries, us.combinator
+                us.sub_queries, us.combinator
             FROM user_scenarios us
             ORDER BY us.pinned DESC, us.created_at DESC
         """), {"new_hours": relaunch_new_scenario_hours()}).mappings().all()
-
-        # Compteurs (articles / inclus / exclus) de TOUS les scénarios en UNE
-        # requête, puis lookup par scénario → évite une requête d'agrégation par
-        # ligne (N+1). Même forme que sql_counts dans /gesica/scenarios.
-        counts_map: dict[str, Any] = {
-            str(cr["scenario_id"]): dict(cr)
-            for cr in conn.execute(text(f"""
-                SELECT ars.scenario_id,
-                       COUNT(DISTINCT ars.document_id) AS article_count,
-                       COUNT(DISTINCT ars.document_id) FILTER (
-                           WHERE {screening_status_sql('d', 'ars')} = 'included'
-                       ) AS included_count,
-                       COUNT(DISTINCT ars.document_id) FILTER (
-                           WHERE {screening_status_sql('d', 'ars')} = 'excluded'
-                       ) AS excluded_count
-                FROM article_scenarios ars
-                JOIN literature_document d ON d.id = ars.document_id
-                WHERE (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-                GROUP BY ars.scenario_id
-            """)).mappings().all()
-        }
-    return [_user_scenario_to_gesica_format(dict(r), counts_map) for r in rows]
+        decided, models = _scenario_card_extras(conn)
+    return [_user_scenario_to_gesica_format(dict(r), decided, models) for r in rows]
 
 
 @app.post("/user-scenarios", status_code=201)
@@ -1381,6 +1374,7 @@ def get_user_scenario_corpus(
     abstract_chars: int | None = Query(None, ge=0, le=20000),
     sort: str = "relevance",
     no_abstract: bool = False,
+    page_only: bool = False,
 ) -> dict[str, Any]:
     """
     Retourne le corpus d'articles pour un scénario utilisateur.
@@ -1410,6 +1404,17 @@ def get_user_scenario_corpus(
 
     Ces deux paramètres filtrent la VUE : `total` reste la taille du corpus et
     `filtered_total` dit combien d'articles la vue retient.
+
+    A LATER PAGE asked with `page_only=true` (`offset > 0`, "load more") carries its
+    articles and nothing it shares with the first one: the counters (`scenario_counts`),
+    the filtered total and the two distributions are those of the first page, which the
+    screen keeps, and they were recomputed over the whole scenario for every page (audit
+    A4-20). Such an answer says so (`page_only: true`) and omits those keys, so that
+    merging it over the first page keeps them. The slim answer is asked for, never
+    assumed: a later page without the flag is answered whole, as before, because a
+    screen loaded before this change replaces its data with the page it receives, and
+    without `total` or the distributions its corpus tab threw on the next render. The
+    flag is ignored on the first page, which always carries everything.
     """
     from .relevance import _maybe_autorerank, _rerank_job_active  # lazy: relevance is loaded after this module
     if sort not in ("relevance", "year_desc", "year_asc"):
@@ -1487,6 +1492,15 @@ def get_user_scenario_corpus(
     _screated = row.get("created_at")
     _filtered = bool(year_from or year_to or source or fulltext_only or _terms or relevant_only
                      or no_abstract)
+    # The whole answer, unless a later page asks for its articles only (`page_only`). A
+    # direct caller gets the plain default, False.
+    whole = not (offset > 0 and page_only is True)
+    counts: dict[str, Any] = {}
+    filtered_total = None
+    unscored = 0
+    year_dist: list = []
+    source_dist: list = []
+    source_breakdown: dict[str, int] = {}
     with engine.connect() as conn:
         if _terms:
             _hits = conn.execute(
@@ -1501,16 +1515,10 @@ def get_user_scenario_corpus(
         # Les filtres de la vue (année, source, texte intégral) ne changent PAS la
         # taille du corpus ; quand il y en a, on compte à part la vue filtrée et on
         # renvoie les deux - `total` reste le corpus, `filtered_total` la vue.
-        counts = scenario_counts(scenario_id, threshold=eff_threshold, conn=conn)
-        total = counts["total"]
-        above_threshold = counts["above_threshold"]
-        relevant = counts["relevant"]
-        unscored = counts["unscored"]
-        newly_fetched = counts["newly_fetched"] if _screated else None
-        from_local = counts["from_local"] if _screated else None
-        with_fulltext = counts["with_fulltext"]
-        filtered_total = None
-        if _filtered:
+        if whole:
+            counts = scenario_counts(scenario_id, threshold=eff_threshold, conn=conn)
+            unscored = counts["unscored"]
+        if whole and _filtered:
             filtered_total = int(conn.execute(text(f"""
                 SELECT COUNT(*)
                 FROM literature_document d
@@ -1550,81 +1558,18 @@ def get_user_scenario_corpus(
             LIMIT :limit OFFSET :offset
         """), {**params, 'threshold': eff_threshold, 'screated': _screated,
                **({'abstract_chars': int(abstract_chars)} if abstract_chars is not None else {})}).mappings().all()
-        year_dist = conn.execute(text(f"""
-            SELECT d.year, COUNT(*) AS cnt
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
-            WHERE {where}
-              AND d.year >= 1800 AND d.year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
-            GROUP BY d.year ORDER BY d.year DESC
-        """), {k: v for k, v in params.items() if k not in ('limit', 'offset')}).mappings().all()
-        # Répartition par source, en distinguant la base locale (docs déjà en base
-        # avant ce scénario) des références ramenées en direct par les APIs pendant
-        # la construction du corpus (docs créés après la création du scénario).
-        # PAS de LIMIT SQL : un ancien « LIMIT 12 » coupait les sources classées #13+
-        # (arXiv, bioRxiv, medRxiv, OpenAIRE…) → la SOMME des badges était inférieure au
-        # compteur d'en-tête (p.ex. 5758 badges vs 6031 total). On récupère TOUTES les
-        # sources et on regroupe la traîne dans « Autres » ci-dessous, si bien que la
-        # somme des badges = le total du corpus.
-        source_dist = conn.execute(text(f"""
-            SELECT d.source,
-                   COUNT(*) AS cnt,
-                   COUNT(*) FILTER (WHERE :screated IS NULL OR d.created_at < :screated) AS local_cnt,
-                   COUNT(*) FILTER (WHERE :screated IS NOT NULL AND d.created_at >= :screated) AS live_cnt
-            FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
-            WHERE {where}
-            GROUP BY d.source ORDER BY cnt DESC
-        """), {**{k: v for k, v in params.items() if k not in ('limit', 'offset')},
-               'screated': _screated}).mappings().all()
-        # Dict {source: n_local, "source (live)": n_live} pour le panneau de recherche.
-        # On détaille les 12 plus grosses sources ; le reste est regroupé dans « Autres »
-        # (local + live) → les badges totalisent EXACTEMENT le compteur du corpus.
-        source_breakdown: dict[str, int] = {}
-        _TOP_SOURCES = 12
-        _tail_local = _tail_live = 0
-        for _i, r in enumerate(source_dist):
-            _src = r["source"] or "Autre"
-            _lc, _vc = int(r["local_cnt"] or 0), int(r["live_cnt"] or 0)
-            if _i < _TOP_SOURCES:
-                if _lc > 0:
-                    source_breakdown[_src] = _lc
-                if _vc > 0:
-                    source_breakdown[f"{_src} (live)"] = _vc
-            else:
-                _tail_local += _lc
-                _tail_live += _vc
-        if _tail_local > 0:
-            source_breakdown["Autres"] = _tail_local
-        if _tail_live > 0:
-            source_breakdown["Autres (live)"] = _tail_live
+        if whole:
+            year_dist, source_dist, source_breakdown = _corpus_distributions(
+                conn, where, {k: v for k, v in params.items() if k not in ('limit', 'offset')}, _screated)
 
     # Auto-score : si des articles ne sont pas encore scorés, on lance le rerank
-    # en arrière-plan (une fois). Le seuil devient alors exploitable.
+    # en arrière-plan (une fois). Le seuil devient alors exploitable. La première page
+    # l'a déjà demandé : une page suivante (`page_only`) ne relit pas les compteurs pour le savoir.
     rerank_running = _maybe_autorerank(scenario_id) if unscored > 0 else False
 
-    return {
+    out: dict[str, Any] = {
         "scenario_id": scenario_id,
         "scenario_title": row["name"],
-        "total": total,
-        "above_threshold": above_threshold,
-        "below_threshold": counts["below_threshold"],
-        "unscored": unscored,
-        # Les notices sans résumé, à juger sur leur titre (`no_abstract=true` les liste) :
-        # above + below + unscored + no_abstract = total.
-        "no_abstract": counts["no_abstract"],
-        # Ce que les extractions lisent VRAIMENT : la porte commune, comptée. Distinct de
-        # `above_threshold`, qui n'est qu'un partage par le score.
-        "relevant": relevant,
-        "from_local": from_local,
-        "newly_fetched": newly_fetched,
-        "docs_with_fulltext": with_fulltext,
-        "docs_abstract_only": max(0, total - with_fulltext),
-        # Le corpus COMPLET quand la vue est filtrée par année / source / texte
-        # intégral : `total` reste la taille du corpus, pas celle de la vue.
-        "filtered_total": filtered_total,
-        "counts": counts,
-        "source_breakdown": source_breakdown,
         # Lu sur le signe de vie du job : une entrée « en cours » laissée par un fil tué
         # au redémarrage faisait afficher un scoring en cours pour toujours.
         "rerank_running": rerank_running or _rerank_job_active(scenario_id),
@@ -1635,10 +1580,94 @@ def get_user_scenario_corpus(
         "limit": limit,
         "abstract_truncated": abstract_chars is not None,
         "articles": [dict(a) for a in articles],
-        "year_distribution": [{"year": r["year"], "count": int(r["cnt"])} for r in year_dist],
-        "source_distribution": [{"source": r["source"], "count": int(r["cnt"])} for r in source_dist],
+        "page_only": not whole,
         "is_user_scenario": True,
     }
+    if not whole:
+        return out
+    total = counts["total"]
+    with_fulltext = counts["with_fulltext"]
+    out.update({
+        "total": total,
+        "above_threshold": counts["above_threshold"],
+        "below_threshold": counts["below_threshold"],
+        "unscored": unscored,
+        # Les notices sans résumé, à juger sur leur titre (`no_abstract=true` les liste) :
+        # above + below + unscored + no_abstract = total.
+        "no_abstract": counts["no_abstract"],
+        # Ce que les extractions lisent VRAIMENT : la porte commune, comptée. Distinct de
+        # `above_threshold`, qui n'est qu'un partage par le score.
+        "relevant": counts["relevant"],
+        "from_local": counts["from_local"] if _screated else None,
+        "newly_fetched": counts["newly_fetched"] if _screated else None,
+        "docs_with_fulltext": with_fulltext,
+        "docs_abstract_only": max(0, total - with_fulltext),
+        # Le corpus COMPLET quand la vue est filtrée par année / source / texte
+        # intégral : `total` reste la taille du corpus, pas celle de la vue.
+        "filtered_total": filtered_total,
+        "counts": counts,
+        "source_breakdown": source_breakdown,
+        "year_distribution": [{"year": r["year"], "count": int(r["cnt"])} for r in year_dist],
+        "source_distribution": [{"source": r["source"], "count": int(r["cnt"])} for r in source_dist],
+    })
+    return out
+
+
+def _corpus_distributions(conn, where: str, params: dict[str, Any],
+                          screated: Any) -> tuple[list, list, dict[str, int]]:
+    """The two distributions of the corpus view (by year, by source) and the source badges
+    of the search page, over the view's WHERE (`params` binds it, without the page's
+    `limit` and `offset`). Not read for a later page asked with `page_only` (cf.
+    get_user_scenario_corpus)."""
+    year_dist = conn.execute(text(f"""
+        SELECT d.year, COUNT(*) AS cnt
+        FROM literature_document d
+        JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+        WHERE {where}
+          AND d.year >= 1800 AND d.year <= EXTRACT(YEAR FROM CURRENT_DATE)::int
+        GROUP BY d.year ORDER BY d.year DESC
+    """), params).mappings().all()
+    # Répartition par source, en distinguant la base locale (docs déjà en base
+    # avant ce scénario) des références ramenées en direct par les APIs pendant
+    # la construction du corpus (docs créés après la création du scénario).
+    # PAS de LIMIT SQL : un ancien « LIMIT 12 » coupait les sources classées #13+
+    # (arXiv, bioRxiv, medRxiv, OpenAIRE…) → la SOMME des badges était inférieure au
+    # compteur d'en-tête (p.ex. 5758 badges vs 6031 total). On récupère TOUTES les
+    # sources et on regroupe la traîne dans « Autres » ci-dessous, si bien que la
+    # somme des badges = le total du corpus.
+    source_dist = conn.execute(text(f"""
+        SELECT d.source,
+               COUNT(*) AS cnt,
+               COUNT(*) FILTER (WHERE :screated IS NULL OR d.created_at < :screated) AS local_cnt,
+               COUNT(*) FILTER (WHERE :screated IS NOT NULL AND d.created_at >= :screated) AS live_cnt
+        FROM literature_document d
+        JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+        WHERE {where}
+        GROUP BY d.source ORDER BY cnt DESC
+    """), {**params, 'screated': screated}).mappings().all()
+    # Dict {source: n_local, "source (live)": n_live} pour le panneau de recherche.
+    # On détaille les 12 plus grosses sources ; le reste est regroupé dans « Autres »
+    # (local + live) → les badges totalisent EXACTEMENT le compteur du corpus.
+    source_breakdown: dict[str, int] = {}
+    _TOP_SOURCES = 12
+    _tail_local = _tail_live = 0
+    for _i, r in enumerate(source_dist):
+        _src = r["source"] or "Autre"
+        _lc, _vc = int(r["local_cnt"] or 0), int(r["live_cnt"] or 0)
+        if _i < _TOP_SOURCES:
+            if _lc > 0:
+                source_breakdown[_src] = _lc
+            if _vc > 0:
+                source_breakdown[f"{_src} (live)"] = _vc
+        else:
+            _tail_local += _lc
+            _tail_live += _vc
+    if _tail_local > 0:
+        source_breakdown["Autres"] = _tail_local
+    if _tail_live > 0:
+        source_breakdown["Autres (live)"] = _tail_live
+    return year_dist, source_dist, source_breakdown
+
 
 # Verrous pour protéger l'accès concurrent aux états de jobs en mémoire (H-4)
 _populate_jobs_lock = threading.Lock()
@@ -2298,12 +2327,18 @@ def _counts_consistency(counts: dict) -> tuple[bool, list[dict]]:
 def _heal_stored_article_count(scenario_id: str, ref: int) -> bool:
     """Remet la copie stockée du nombre d'articles au compte réel du corpus.
 
-    `user_scenarios.article_count` est un cache écrit par la recherche. Un article ajouté
-    ou retiré à la main depuis ne le touche pas, et l'écart s'affichait en rouge sur la
-    page du scénario : six articles importés à la main donnaient « 52 759, attendu
-    52 765 », à charge pour le relecteur de deviner lequel des deux nombres croire. Aucun
-    panneau n'a besoin de cette copie (la liste comme l'en-tête comptent en direct), donc
-    hors recherche en cours on la remet d'aplomb, sans bannière.
+    `user_scenarios.article_count` est un cache écrit par la recherche, et c'est lui que
+    les cartes AFFICHENT : la liste des scénarios (`GET /user-scenarios`) et la carte
+    qu'une création ou une modification renvoie le lisent tel quel au lieu de compter les
+    liens (WP-14, audit A4-18). Rien d'autre ne l'écrit : ni les ajouts à la main
+    (api/additions.py), ni l'ingestion en direct (`ingest_live_records`, api/sources.py),
+    ni la purge des doublons (api/corpus.py). Cette réparation, que fait `/counts` (la
+    page du scénario l'appelle à l'ouverture, puis après un changement du corpus fait
+    depuis la page), est donc ce qui remet les cartes d'aplomb après eux : la retirer
+    laisserait chaque carte sur un compte périmé. L'écart s'affichait aussi en rouge sur
+    la page du scénario : six articles importés à la main donnaient « 52 759, attendu
+    52 765 », à charge pour le relecteur de deviner lequel des deux nombres croire. Hors
+    recherche en cours, la copie est donc remise au compte réel, sans bannière.
 
     `updated_at` n'est PAS touché : ouvrir la page d'un scénario ne doit pas le faire
     remonter en tête de la liste, qui est triée par cette colonne.
@@ -2461,6 +2496,98 @@ def _score_failures_for(scenario_id: str) -> dict[str, Any]:
         return {"failed": 0, "failed_reason": None}
 
 
+def embedding_status_sql() -> str:
+    """The RAG indexing of ONE scenario's corpus, in one statement (`:sid`).
+
+    - Only the scenario's chunks are read, and once: its non-duplicate documents joined
+      to their summary and full-text chunks (`ix_doc_chunk_doc_type (document_id,
+      chunk_type)`). The full-text aggregate ran over every full-text chunk of the
+      library, then kept the scenario's.
+    - `chunk` reduces each chunk to four narrow values (its document, summary or not,
+      embedded or not, pending or not) BEFORE anything is grouped: `OFFSET 0` keeps the
+      planner from folding it into the aggregate, so the content (about 1.3 KB a chunk)
+      never reaches a sort or a hash. `per_doc` then makes ONE row per document over both
+      chunk types, and every figure is a count over those rows. The first version
+      grouped the two types apart and joined the two aggregates by a FULL JOIN, which the
+      planner could not estimate (10 to 13 million rows for 8k to 41k documents): a cost
+      of 0.7 to 1.4 million, so full JIT compilation on every call, sorts on disk with the
+      content inside, and the whole chunk table read twice on a large scenario. Measured
+      on a seeded copy (300k documents, 600k chunks of production width): 0.6 to 0.8 s
+      and 2.3 to 3.1 s for the 8k and the 41k scenarios, 0.12 s and 0.36 to 0.45 s in
+      this form, which reads document_chunk by index only. Its estimate (39k and 125k
+      there) can still cross `jit_above_cost` on a large scenario, so the route runs it
+      with JIT off.
+    - Abstract-only means a summary and no full-text section: a flag of the document's
+      row, where a correlated NOT EXISTS was evaluated for every summary chunk.
+    - "Pending" is the worker's rule (`pipeline._EMB_TODO_SQL`, the background worker and
+      `/admin/embed-pending`): no vector yet, content long enough to carry one, fewer
+      than three refusals. The summary chunk of a full-text document is pending like any
+      other, since the worker embeds it (it is the document's constant vector for the
+      clustering); it was left out here, and a chunk refused three times was kept in, so
+      the counter disagreed with the worker both ways. What the worker gives up on is
+      counted apart: `given_up_chunks`, and `given_up_docs`, the documents left with no
+      vector at all and nothing pending, which are neither indexed nor in progress.
+    - A document is complete in full text (`ft_docs_complete`, served as
+      `docs_fully_embedded`) when nothing of its full text is pending AND at least one of
+      its sections carries a vector. "Nothing pending" alone counted a document whose
+      sections were all given up, none searchable, as complete in full text. A section
+      given up beside embedded ones does not hold the document back: too short to carry
+      a vector (20 characters or fewer), it never will, and the full text is searchable
+      through the others.
+      Pure."""
+    from .pipeline import _EMB_TODO_SQL     # lazy: pipeline is loaded after this module
+    return f"""
+        WITH chunk AS (
+            SELECT c.document_id,
+                   c.chunk_type = 'title_abstract' AS ta,
+                   c.embedding IS NOT NULL AS embedded,
+                   ({_EMB_TODO_SQL}) IS TRUE AS todo
+            FROM article_scenarios ars
+            JOIN literature_document ld ON ld.id = ars.document_id
+            JOIN document_chunk c ON c.document_id = ars.document_id
+                                 AND c.chunk_type IN ('title_abstract', 'fulltext_section')
+            WHERE ars.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE
+            OFFSET 0
+        ),
+        per_doc AS (
+            SELECT document_id,
+                   bool_or(ta) AS has_ta,
+                   bool_or(NOT ta) AS has_ft,
+                   bool_or(ta AND embedded) AS ta_embedded,
+                   bool_or(ta AND todo) AS ta_pending,
+                   COUNT(*) FILTER (WHERE ta AND todo) AS ta_pending_chunks,
+                   COUNT(*) FILTER (WHERE NOT ta) AS ft_chunks,
+                   COUNT(*) FILTER (WHERE NOT ta AND todo) AS ft_pending_chunks,
+                   COUNT(*) FILTER (WHERE NOT ta AND embedded) AS ft_embedded_chunks,
+                   COUNT(*) FILTER (WHERE embedded) AS embedded_chunks,
+                   COUNT(*) FILTER (WHERE todo) AS pending_chunks,
+                   COUNT(*) FILTER (WHERE NOT embedded AND NOT todo) AS given_up_chunks
+            FROM chunk
+            GROUP BY document_id
+        )
+        SELECT
+            COUNT(*) FILTER (WHERE has_ta) AS ta_total_docs,
+            COUNT(*) FILTER (WHERE ta_embedded) AS ta_embedded_docs,
+            COUNT(*) FILTER (WHERE ta_pending) AS ta_pending_docs,
+            COALESCE(SUM(ta_pending_chunks), 0) AS ta_pending_chunks,
+            COUNT(*) FILTER (WHERE has_ta AND NOT has_ft) AS abstract_only_docs,
+            COUNT(*) FILTER (WHERE has_ta AND NOT has_ft AND ta_pending) AS abstract_only_pending,
+            COUNT(*) FILTER (WHERE has_ta AND NOT has_ft AND ta_embedded) AS abstract_only_embedded,
+            COUNT(*) FILTER (WHERE has_ft) AS ft_total_docs,
+            COUNT(*) FILTER (WHERE has_ft AND ft_pending_chunks = 0
+                               AND ft_embedded_chunks > 0) AS ft_docs_complete,
+            COUNT(*) FILTER (WHERE ft_pending_chunks > 0) AS ft_docs_pending,
+            COALESCE(SUM(ft_chunks), 0) AS ft_total_chunks,
+            COALESCE(SUM(ft_pending_chunks), 0) AS ft_pending_chunks,
+            COALESCE(SUM(ft_embedded_chunks), 0) AS ft_embedded_chunks,
+            COUNT(*) FILTER (WHERE pending_chunks > 0) AS docs_pending,
+            COALESCE(SUM(given_up_chunks), 0) AS given_up_chunks,
+            COUNT(*) FILTER (WHERE given_up_chunks > 0 AND embedded_chunks = 0
+                               AND pending_chunks = 0) AS given_up_docs
+        FROM per_doc
+    """
+
+
 @app.get("/user-scenarios/{scenario_id}/embedding-status")
 def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     """
@@ -2468,71 +2595,34 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     Reports separately:
     - title+abstract docs pending (1 chunk each)
     - fulltext papers pending (N chunks each)
+
+    The chunk figures come from one statement over the scenario's own chunks
+    (`embedding_status_sql`), and "pending" is the worker's rule. It took 5 to 10 s on
+    every scenario page (audit A0-05, A4-23): a correlated NOT EXISTS per summary chunk,
+    an aggregate over every full-text chunk of the library, and a pending rule of its
+    own, which left the panel "in progress" over chunks the worker would never take.
+    The page reads it only when its panel is on screen, every 15 s while work is pending.
     """
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
         # Corpus, scorés et rerankés : le comptage COMMUN, donc un seul instantané.
         # Comptés séparément, « scorés » pouvait dépasser « total » (441 sur 433) :
         # en READ COMMITTED, deux instructions d'une même connexion voient deux états
-        # de la base, et le pipeline écrivait entre les deux.
-        counts = scenario_counts(scenario_id, conn=conn)
+        # de la base, et le pipeline écrivait entre les deux. The documents the chunker
+        # will never cut are counted in that same statement, and only here: the other
+        # routes of a page open do not read them.
+        counts = scenario_counts(scenario_id, conn=conn, with_uncuttable=True)
         # Ce que le rerank PEUT couvrir : les articles qui ont un résumé exploitable.
         from .relevance import _rerank_coverage  # lazy: relevance is loaded after this module
         rerank_cov = _rerank_coverage(scenario_id, conn=conn)
 
-        # Title+abstract: one chunk per doc. Un chunk title_abstract n'est "en
-        # attente" QUE s'il sera réellement embeddé par le worker - qui IGNORE
-        # (a) les chunks trop courts (length <= 20) et (b) le title_abstract d'un
-        # doc qui possède aussi du plein texte (on embed alors le plein texte). Sans
-        # ces deux filtres, le compteur restait bloqué à un petit nombre "en cours".
-        ta = conn.execute(text("""
-            SELECT
-                COUNT(DISTINCT ars.document_id) AS total_docs,
-                COUNT(DISTINCT CASE WHEN c.embedding IS NOT NULL THEN ars.document_id END) AS embedded_docs,
-                COUNT(DISTINCT CASE
-                    WHEN c.embedding IS NULL
-                     AND length(c.content) > 20
-                     AND NOT EXISTS (
-                         SELECT 1 FROM document_chunk c2
-                         WHERE c2.document_id = ars.document_id
-                           AND c2.chunk_type = 'fulltext_section'
-                     )
-                    THEN ars.document_id END) AS pending_docs
-            FROM article_scenarios ars
-            JOIN document_chunk c ON c.document_id = ars.document_id
-                AND c.chunk_type = 'title_abstract'
-            JOIN literature_document ld ON ld.id = ars.document_id
-            WHERE ars.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE
-        """), {"sid": scenario_id}).mappings().first()
-
-        # Full-text: multiple chunks per doc
-        ft = conn.execute(text("""
-            SELECT
-                COUNT(DISTINCT d.document_id) AS total_ft_docs,
-                COUNT(DISTINCT CASE WHEN ft_emb.pending_chunks = 0 THEN d.document_id END) AS ft_docs_complete,
-                COUNT(DISTINCT CASE WHEN ft_emb.pending_chunks > 0 THEN d.document_id END) AS ft_docs_pending,
-                COALESCE(SUM(ft_emb.total_chunks), 0) AS total_ft_chunks,
-                COALESCE(SUM(ft_emb.pending_chunks), 0) AS pending_ft_chunks,
-                COALESCE(SUM(ft_emb.embedded_chunks), 0) AS embedded_ft_chunks
-            FROM (
-                SELECT DISTINCT ars.document_id
-                FROM article_scenarios ars
-                JOIN document_chunk c ON c.document_id = ars.document_id
-                    AND c.chunk_type = 'fulltext_section'
-                JOIN literature_document ld ON ld.id = ars.document_id
-                WHERE ars.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE
-            ) d
-            JOIN (
-                SELECT
-                    c.document_id,
-                    COUNT(*) AS total_chunks,
-                    COUNT(*) FILTER (WHERE c.embedding IS NULL) AS pending_chunks,
-                    COUNT(*) FILTER (WHERE c.embedding IS NOT NULL) AS embedded_chunks
-                FROM document_chunk c
-                WHERE c.chunk_type = 'fulltext_section'
-                GROUP BY c.document_id
-            ) ft_emb ON ft_emb.document_id = d.document_id
-        """), {"sid": scenario_id}).mappings().first()
+        # L'indexation RAG du corpus, en UNE instruction (`embedding_status_sql`), sans JIT :
+        # un comptage court ne rembourse jamais la compilation (0,45 à 1,3 s mesurées sur
+        # la forme précédente, encore 57 ms sur celle-ci pour un scénario de 41k, dont
+        # l'estimation dépasse jit_above_cost). SET LOCAL ne vaut que pour la transaction
+        # de cette connexion, annulée quand elle retourne au pool.
+        conn.execute(text("SET LOCAL jit = off"))
+        ch = conn.execute(text(embedding_status_sql()), {"sid": scenario_id}).mappings().first()
 
     # Scores de pertinence (RANKING) - INDÉPENDANT de l'indexation RAG ci-dessus.
     # Le similarity_score affiché est calculé EN LIGNE pendant la phase "scoring"
@@ -2546,22 +2636,32 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     ranking = {"total": counts["total"] - counts["no_abstract"], "scored": counts["scored"],
                "reranked": counts["reranked"], "no_abstract": counts["no_abstract"]}
 
-    ta_total = int(ta["total_docs"] or 0)
-    ta_embedded = int(ta["embedded_docs"] or 0)
-    ta_pending = int(ta["pending_docs"] or 0)
+    ta_total = int(ch["ta_total_docs"] or 0)
+    ta_embedded = int(ch["ta_embedded_docs"] or 0)
+    ta_pending = int(ch["ta_pending_docs"] or 0)
 
     corpus_total = counts["total"]
     chunkless = counts["chunkless"]
-    ft_total = int(ft["total_ft_docs"] or 0)
-    ft_pending_docs = int(ft["ft_docs_pending"] or 0)
-    ft_total_chunks = int(ft["total_ft_chunks"] or 0)
-    ft_pending_chunks = int(ft["pending_ft_chunks"] or 0)
-    ft_embedded_chunks = int(ft["embedded_ft_chunks"] or 0)
+    # A document without a chunk waits only if the chunker can still cut it
+    # (`title_abstract_cuttable_sql`): 'Erratum.' with no abstract never gets a chunk, and
+    # counted as pending it kept the indexing card in progress, read every 15 s, for good.
+    chunkless_uncuttable = min(chunkless, counts.get("chunkless_uncuttable", 0))
+    chunkless_pending = chunkless - chunkless_uncuttable
+    ft_total = int(ch["ft_total_docs"] or 0)
+    ft_pending_docs = int(ch["ft_docs_pending"] or 0)
+    ft_total_chunks = int(ch["ft_total_chunks"] or 0)
+    ft_pending_chunks = int(ch["ft_pending_chunks"] or 0)
+    ft_embedded_chunks = int(ch["ft_embedded_chunks"] or 0)
 
-    # Docs without any fulltext = abstract-only
-    abstract_only_total = ta_total - ft_total
-    # Total pending embedding work
-    total_pending_chunks = ta_pending + ft_pending_chunks
+    # Les documents sans texte intégral, comptés par la jointure sur les documents à
+    # texte intégral (et non plus par une soustraction, qui pouvait devenir négative).
+    abstract_only_total = int(ch["abstract_only_docs"] or 0)
+    abstract_only_pending = int(ch["abstract_only_pending"] or 0)
+    # Counted, not subtracted: a summary the worker gave up on is neither pending nor
+    # embedded, and the subtraction counted it as indexed.
+    abstract_only_embedded = int(ch["abstract_only_embedded"] or 0)
+    # Total pending embedding work: the chunks the worker WILL embed.
+    total_pending_chunks = int(ch["ta_pending_chunks"] or 0) + ft_pending_chunks
 
     # ── Pertinence (ranking) : honnête, découplé de l'indexation RAG ────────────
     rank_total = int(ranking["total"] or 0)
@@ -2596,9 +2696,9 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
     # Ce qui change, c'est qu'aucun bouton ne suit : `cohere_disabled` dit pourquoi.
     cohere_partial = cohere_configured and rank_reranked > 0 and not cohere_ready
 
-    if chunkless > 0:
+    if chunkless_pending > 0:
         status = "partial"
-        status_label = f"{chunkless} document(s) pas encore découpé(s) (sans chunk) - invisibles à la recherche"
+        status_label = f"{chunkless_pending} document(s) pas encore découpé(s) (sans chunk) - invisibles à la recherche"
     elif total_pending_chunks == 0 and ta_total > 0:
         status = "complete"
         status_label = "All embeddings complete"
@@ -2607,19 +2707,24 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
         status_label = "No embeddings yet - only lexical search available"
     else:
         status = "partial"
-        status_label = f"{ta_pending} abstract-only docs + {ft_pending_chunks} fulltext chunks still to embed"
+        status_label = f"{ta_pending} title+abstract chunks + {ft_pending_chunks} fulltext chunks still to embed"
 
     return {
         "scenario_id": scenario_id,
         "status": status,
         "status_label": status_label,
         "corpus_total": corpus_total,
+        # Every document without a chunk, then split: those the chunker will still cut
+        # (pending, the card waits for them) and those it never will (too little text,
+        # or outside the literev context), counted apart like `given_up_docs`.
         "chunkless": chunkless,
+        "chunkless_pending": chunkless_pending,
+        "chunkless_uncuttable": chunkless_uncuttable,
         "counts": counts,
         "abstract_only": {
             "total_docs": abstract_only_total,
-            "embedded_docs": max(0, abstract_only_total - ta_pending),
-            "pending_docs": ta_pending,
+            "embedded_docs": abstract_only_embedded,
+            "pending_docs": abstract_only_pending,
         },
         "title_abstract_chunks": {
             "total_docs": ta_total,
@@ -2628,13 +2733,24 @@ def get_user_scenario_embedding_status(scenario_id: str) -> dict[str, Any]:
         },
         "fulltext": {
             "total_docs": ft_total,
-            "docs_fully_embedded": int(ft["ft_docs_complete"] or 0),
+            "docs_fully_embedded": int(ch["ft_docs_complete"] or 0),
             "docs_pending": ft_pending_docs,
             "total_chunks": ft_total_chunks,
             "embedded_chunks": ft_embedded_chunks,
             "pending_chunks": ft_pending_chunks,
         },
         "total_pending_chunks": total_pending_chunks,
+        # The documents with at least one chunk still to embed, each counted once: a
+        # full-text document whose summary and sections both wait is one document.
+        "docs_pending": int(ch["docs_pending"] or 0),
+        # The chunks the worker will NOT embed (refused three times, or too short to
+        # carry a vector): neither pending nor indexed, and never waited for.
+        "given_up_chunks": int(ch["given_up_chunks"] or 0),
+        # The documents those leave with no vector at all and nothing pending: the
+        # Assistant's search cannot reach them, so the indexing card counts them apart,
+        # neither indexed nor in progress (corpus_total = indexed + docs_pending +
+        # chunkless_pending + given_up_docs + chunkless_uncuttable).
+        "given_up_docs": int(ch["given_up_docs"] or 0),
         # ── Pertinence (ranking) : compteurs réels du classement affiché ─────────
         # Découplé de l'indexation RAG : `scored`/`reranked` portent sur les scores
         # effectivement présents sur article_scenarios (ce que l'utilisateur voit).

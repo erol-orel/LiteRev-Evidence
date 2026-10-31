@@ -1276,6 +1276,8 @@ copyQuery: "Copier",
       inFulltextSuffix: " en texte intégral)",
       chunklessWarningPrefix: "⚠ ",
       chunklessWarningSuffix: " document(s) sans contenu exploitable (ni résumé ni texte).",
+      givenUpDocs:
+        "{n} document(s) sans vecteur : l'API d'embedding les a refusés trois fois, ou leur texte est trop court. La recherche de l'Assistant ne les atteint pas.",
       coverageComplete:
         "L'Assistant interroge uniquement les articles pertinents (≥ seuil de pertinence), pas tout le corpus.",
       coverageExpandingPrefix:

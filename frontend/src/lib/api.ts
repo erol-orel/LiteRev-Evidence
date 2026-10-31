@@ -1,6 +1,7 @@
 import type { SearchResult } from "../types/search";
 import { currentLang, tStandalone } from "../i18n/LanguageProvider";
 import { pollJob } from "./poll";
+import { scenarioQueryText } from "./searchText";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
@@ -144,24 +145,18 @@ export interface FilterOption {
   label: string;
 }
 
+/** What the search page reads to frame its year slider: the years of the library, as
+ *  the oldest and the newest one (`/corpus/year-bounds`). The six other lists of the old
+ *  `/filters-options` (sources, types, diseases, scenarios, places, categories) were
+ *  computed by seven scans of the library on every page open, and no screen read them. */
 export interface FilterOptions {
-  source?: FilterOption[];
-  sourceType?: FilterOption[];
-  diseaseOrCondition?: FilterOption[];
-  scenarioType?: FilterOption[];
-  geographicScope?: FilterOption[];
-  evidenceCategory?: FilterOption[];
   year?: FilterOption[];
 }
 
-export interface ApiFilterOptions {
-  source?: FilterOption[];
-  source_type?: FilterOption[];
-  disease_or_condition?: FilterOption[];
-  scenario_type?: FilterOption[];
-  geographic_scope?: FilterOption[];
-  evidence_category?: FilterOption[];
-  year?: FilterOption[];
+/** `GET /corpus/year-bounds`: null on an empty library. */
+export interface ApiYearBounds {
+  year_min: number | null;
+  year_max: number | null;
 }
 
 export interface DocumentChunk {
@@ -247,16 +242,10 @@ export interface ApiDocumentDetailResponse {
 
 // --- MAPPER FUNCTIONS ---
 
-function mapFilterOptionsFromApi(apiOpts: ApiFilterOptions): FilterOptions {
-  return {
-    source: apiOpts.source,
-    sourceType: apiOpts.source_type,
-    diseaseOrCondition: apiOpts.disease_or_condition,
-    scenarioType: apiOpts.scenario_type,
-    geographicScope: apiOpts.geographic_scope,
-    evidenceCategory: apiOpts.evidence_category,
-    year: apiOpts.year,
-  };
+function mapYearBoundsFromApi(bounds: ApiYearBounds): FilterOptions {
+  const years = [bounds.year_min, bounds.year_max]
+    .filter((y): y is number => typeof y === "number" && Number.isFinite(y));
+  return { year: Array.from(new Set(years)).map((y) => ({ value: y, label: String(y) })) };
 }
 
 function mapDocumentDetailFromApi(apiDoc: ApiDocumentDetail): DocumentDetail {
@@ -300,18 +289,11 @@ function mapDocumentChunkFromApi(apiChunk: ApiDocumentChunk): DocumentChunk {
 
 // --- API FUNCTIONS ---
 
-export async function getFilterOptions(): Promise<FilterOptions> {
-  const response = await safeFetch(`${API_BASE_URL}/filters-options`);
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(
-      text || `Filter options failed with status ${response.status}`,
-    );
-  }
-
-  const apiData: ApiFilterOptions = await response.json();
-  return mapFilterOptionsFromApi(apiData);
+export async function getYearBounds(): Promise<FilterOptions> {
+  const response = await safeFetch(`${API_BASE_URL}/corpus/year-bounds`);
+  if (!response.ok) throw new Error(httpMessage(response.status));
+  const apiData: ApiYearBounds = await response.json();
+  return mapYearBoundsFromApi(apiData);
 }
 
 export async function fetchDocumentDetail(
@@ -1069,6 +1051,18 @@ export interface ScenarioCorpus {
   source_distribution: Array<{ source: string; count: number }>;
   is_user_scenario?: boolean;
   scenario_title?: string;
+  /** A later page asked with `pageOnly` ("load more", `offset > 0`): it carries its
+   *  articles only. The counters, the filtered total and the distributions are the first
+   *  page's, absent here, and kept by `appendCorpusPage`. */
+  page_only?: boolean;
+}
+
+/** "Load more": the next page's articles after those shown. A later page omits what it
+ *  shares with the first (counters, filtered total, distributions: `page_only`), so the
+ *  first page's values stay; what it does carry (the scoring flag, the page bounds)
+ *  replaces the old. */
+export function appendCorpusPage(prev: ScenarioCorpus, next: ScenarioCorpus): ScenarioCorpus {
+  return { ...prev, ...next, articles: [...prev.articles, ...next.articles] };
 }
 
 export interface ClusterTopic {
@@ -1451,12 +1445,18 @@ export async function fetchScenarioCorpus(
     /** Order of the WHOLE corpus, on the server: a page sorted by year in the browser
      *  only re-sorted the rows it had downloaded. */
     sort?: "relevance" | "year_desc" | "year_asc";
+    /** A later page (`offset > 0`) without what it shares with the first: counters,
+     *  filtered total, distributions. Asked for, never assumed, so that a screen loaded
+     *  before the server learned it still gets whole pages. Merge the answer over the
+     *  first page with `appendCorpusPage`. */
+    pageOnly?: boolean;
   }
 ): Promise<ScenarioCorpus> {
   const params = new URLSearchParams();
   if (options?.limit) params.set('limit', String(options.limit));
   if (options?.sort && options.sort !== "relevance") params.set('sort', options.sort);
   if (options?.offset) params.set('offset', String(options.offset));
+  if (options?.pageOnly && options?.offset) params.set('page_only', 'true');
   if (options?.yearFrom) params.set('year_from', String(options.yearFrom));
   if (options?.yearTo) params.set('year_to', String(options.yearTo));
   if (options?.fulltextOnly) params.set('fulltext_only', 'true');
@@ -3024,9 +3024,9 @@ export function scenarioBase(scenarioId: string): string {
 
 export interface UserScenario extends GesicaScenario {
   query: string;
-  // Multi-facet search: full expression "(A) AND (B)" for display, plus the saved
-  // facets/combinator so a replay can restore them. Absent on single-query searches.
-  combined_query?: string;
+  // Multi-facet search: the saved facets and combinator, so that a replay can restore
+  // them; absent on single-query searches. The full expression "(A) AND (B)" shown on the
+  // card is composed from them (`scenarioQueryText`): the list no longer sends it.
   sub_queries?: SubQuery[] | null;
   combinator?: "union" | "intersection" | null;
   mode: string;
@@ -3039,14 +3039,9 @@ export interface UserScenario extends GesicaScenario {
   created_at: string | null;
   // No `created_ip`: the creator's address is served through the admin key only (the admin
   // monitor, lib/adminMonitor.ts), never with the public scenario.
-  updated_at: string | null;
   is_user_scenario: true;
   populate_status?: string;
   pipeline_status?: string;
-  pipeline_step?: string | null;
-  pipeline_progress?: number;
-  /** When the last full pipeline finished; null for a scenario that never finished one. */
-  pipeline_done_at?: string | null;
   /** Its pipeline or search was cut by a server restart and not relaunched (an existing
    *  scenario): "Rebuild everything" runs it again. */
   pipeline_interrupted?: boolean;
@@ -3182,7 +3177,13 @@ export interface EmbeddingStatus {
   status: 'none' | 'partial' | 'complete';
   status_label: string;
   corpus_total?: number;
+  /** Every document without a chunk: `chunkless_pending` plus `chunkless_uncuttable`. */
   chunkless?: number;
+  /** The documents without a chunk that the chunker will still cut: pending. */
+  chunkless_pending?: number;
+  /** The documents without a chunk that the chunker never will (too little text, or
+   *  outside the library's context): neither indexed nor in progress. */
+  chunkless_uncuttable?: number;
   abstract_only: {
     total_docs: number;
     embedded_docs: number;
@@ -3202,6 +3203,13 @@ export interface EmbeddingStatus {
     pending_chunks: number;
   };
   total_pending_chunks: number;
+  /** The documents with at least one chunk the worker will still embed, each once. */
+  docs_pending?: number;
+  /** The chunks the worker gave up on (refused three times, or too short): never pending. */
+  given_up_chunks?: number;
+  /** The documents those leave with no vector and nothing pending: neither indexed nor
+   *  in progress, since the Assistant's search cannot reach them. */
+  given_up_docs?: number;
   /** Le jeu de compteurs commun, d'un seul instantané (cf. CorpusCounts). */
   counts?: CorpusCounts;
   // Pertinence (ranking) - scores réellement présents sur le corpus (≠ indexation RAG).
@@ -3233,6 +3241,11 @@ export interface EmbeddingStatus {
 
 // ─── CRUD user-scenarios ──────────────────────────────────────────────────────
 
+// One row of `GET /user-scenarios` (or the card a creation or a patch answers) as the
+// dashboard reads it. The row carries what the card shows and nothing twice (WP-14): the
+// title is the name, a user scenario's cluster is "user", its description is its query
+// text, and what the card never read (the living-evidence note, the cached actions, the
+// article list) is no longer sent; the card reads the actions from their own route.
 function _mapUserScenario(u: any): UserScenario {
   // article_count = articles réellement en DB après ingestion + nettoyage
   // result_count  = snapshot du nombre de résultats au moment de la recherche
@@ -3243,17 +3256,16 @@ function _mapUserScenario(u: any): UserScenario {
     ...u,
     articleCount,
     resultCount: u.result_count ?? u.resultCount ?? 0,
-    livingEvidenceNote: u.living_evidence_note ?? u.livingEvidenceNote ?? '',
-    recommendedActions: u.recommended_actions ?? u.recommendedActions ?? [],
-    relevantArticles: u.relevant_articles ?? u.relevantArticles ?? [],
-    hidden: u.hidden ?? false,
-    cluster: u.cluster ?? 'user',
-    title: u.title ?? u.name ?? '',
-    description: u.description ?? `Recherche : ${u.query ?? ''}`,
+    livingEvidenceNote: '',
+    recommendedActions: [],
+    relevantArticles: [],
+    hidden: false,
+    cluster: 'user',
+    title: u.name ?? '',
+    description: scenarioQueryText(u),
+    is_user_scenario: true,
     populate_status: u.populate_status ?? 'idle',
     pipeline_status: u.pipeline_status ?? 'idle',
-    pipeline_step: u.pipeline_step ?? null,
-    pipeline_progress: u.pipeline_progress ?? 0,
     kind: (u.kind === 'review' ? 'review' : 'predictive') as ScenarioKind,
   };
 }
@@ -3351,6 +3363,9 @@ export interface CorpusCounts {
   pending: number;
   with_fulltext: number;
   chunkless: number;
+  /** Those of `chunkless` the chunker never cuts. Counted for /embedding-status only:
+   *  absent from /counts, from the corpus answer and from older answers. */
+  chunkless_uncuttable?: number;
   newly_fetched: number;
   from_local: number;
   years_covered: number;

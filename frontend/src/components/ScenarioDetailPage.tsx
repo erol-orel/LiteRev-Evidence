@@ -5,6 +5,8 @@ import { VariablesOfInterestPanel } from "./VariablesOfInterestPanel";
 import { ReadinessStrip } from "./ReadinessStrip";
 import { StaleNote } from "./StaleNote";
 import { ConceptAnnotationStatus } from "./ConceptAnnotationStatus";
+import { useEmbeddingStatus, useScoresStatus } from "./useEmbeddingStatus";
+import { indexingCoverage, indexingPending } from "../lib/embeddingStatus";
 import { SourcePlanPanel } from "./SourcePlanPanel";
 import { SourceQueryTable } from "./SourceQueryTable";
 import { formatEpiInterval, formatEpiNumber } from "../lib/epiFormat";
@@ -27,6 +29,7 @@ import {
   fetchScenarioDetail,
   patchUserScenario,
   fetchScenarioCorpus,
+  appendCorpusPage,
   fetchDocumentDetail,
   fetchScenarioClustering,
   fetchScenarioClusteringStatus,
@@ -136,7 +139,6 @@ import {
   fetchEpidemicParameterCandidates,
   extractEpidemicParameters,
   hasApiKey,
-  fetchUserScenarioEmbeddingStatus,
   searchLive,
   ingestLiveRecords,
   getSearchStrategy,
@@ -149,7 +151,6 @@ import {
   type PooledEpidemicParameter,
   type ScenarioCapability,
   type ScenarioKind,
-  type EmbeddingStatus,
   type ScenarioDetail,
   type ScenarioCorpus,
   type ScenarioClustering,
@@ -3180,7 +3181,15 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
-  const [embeddingStatus, setEmbeddingStatus] = useState<EmbeddingStatus | null>(null);
+  // La carte des scores : lue quand elle est à l'écran, puis toutes les 15 s tant qu'un
+  // scoring tourne (rerank_running) et que des articles attendent leur score ; relue quand
+  // ce scoring démarre ou finit, quand un recalcul vient de finir (refreshNonce) ou que des
+  // articles ont été ajoutés à la main (scoresRefresh). Sans scoring en cours (plafond du
+  // jour atteint, scénario en pause), des articles non scorés ne bougent pas : les relire
+  // toutes les 15 s coûtait 0,4 à 2 s de base par lecture, jusqu'à minuit.
+  const [scoresRefresh, setScoresRefresh] = useState(0);
+  const { status: embeddingStatus, anchorRef: scoresAnchorRef } =
+    useScoresStatus(scenarioId, data?.rerank_running === true, `${refreshNonce ?? 0}.${scoresRefresh}`);
   // Outside papers (PDF, RIS, BibTeX, nbib, CSV, Excel) added by hand to the corpus.
   const [showAdd, setShowAdd] = useState(false);
   // The decisions of a review already screened elsewhere.
@@ -3225,10 +3234,6 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
       .then(setData)
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
-    // Charger le statut d'embedding si c'est un user-scenario
-    fetchUserScenarioEmbeddingStatus(scenarioId)
-      .then(setEmbeddingStatus)
-      .catch(() => {}); // Silencieux si pas un user-scenario
   }, [scenarioId]);
 
   // Tant qu'un scoring (rerank Cohere) tourne en arrière-plan, on rafraîchit le
@@ -3247,9 +3252,9 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
     return () => clearTimeout(id);
   }, [data, scenarioId, threshold, search]);
 
-  // Un recalcul de scores vient de finir : relire exactement les pages affichées, et le
-  // statut d'embedding avec elles (la carte des scores en vit). Pas de remontage : ce qui
-  // est à l'écran reste à l'écran.
+  // Un recalcul de scores vient de finir : relire exactement les pages affichées (le
+  // statut d'embedding, dont vit la carte des scores, suit `refreshNonce` de lui-même).
+  // Pas de remontage : ce qui est à l'écran reste à l'écran.
   const firstNonce = useRef(true);
   useEffect(() => {
     if (firstNonce.current) { firstNonce.current = false; return; }
@@ -3258,7 +3263,6 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
       limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
       ...(threshold != null ? { threshold } : {}), ...search,
     }).then(setData).catch(() => {});
-    fetchUserScenarioEmbeddingStatus(scenarioId).then(setEmbeddingStatus).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshNonce]);
 
@@ -3267,9 +3271,12 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
     setLoadingMore(true);
     fetchScenarioCorpus(scenarioId, {
       limit: CORPUS_PAGE_SIZE, offset: data.articles.length, abstractChars: ABSTRACT_EXCERPT_CHARS,
+      pageOnly: true,
       ...(threshold != null ? { threshold } : {}), ...search,
     })
-      .then((next) => setData((prev) => (prev ? { ...next, articles: [...prev.articles, ...next.articles] } : next)))
+      // Une page suivante demandée avec `pageOnly` ne porte que ses articles : les
+      // compteurs et les répartitions de la première restent.
+      .then((next) => setData((prev) => (prev ? appendCorpusPage(prev, next) : next)))
       .catch((e) => setError(e.message))
       .finally(() => setLoadingMore(false));
   };
@@ -3309,7 +3316,9 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
 
       {/* Scores de pertinence = le classement AFFICHÉ (calculé en ligne pendant le
           scoring). L'indexation RAG (Assistant) vit désormais dans l'onglet
-          « Assistant IA », pas ici : elle n'affecte pas ce classement. */}
+          « Assistant IA », pas ici : elle n'affecte pas ce classement. Le point d'ancrage
+          est toujours rendu : c'est lui qui dit quand la carte entre dans l'écran. */}
+      <div ref={scoresAnchorRef} data-testid="scores-card-anchor">
       {embeddingStatus && (() => {
         // « 441 / 433 articles scorés » : les deux nombres venaient de deux requêtes,
         // d'où un numérateur plus grand que son dénominateur. Un seul objet désormais.
@@ -3394,6 +3403,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
           </div>
         );
       })()}
+      </div>
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
       {/* Liste des articles.
 
@@ -3521,7 +3531,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
                                                 ...(threshold != null ? { threshold } : {}), ...search })
                 .then(setData)
                 .catch(() => {});
-              fetchUserScenarioEmbeddingStatus(scenarioId).then(setEmbeddingStatus).catch(() => {});
+              setScoresRefresh((n) => n + 1);
               onCorpusChanged?.();
             }}
           />
@@ -4727,24 +4737,11 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
   const [historyKey, setHistoryKey] = useState(0);
 
   // Indexation RAG du corpus : combien de documents l'Assistant peut déjà
-  // interroger. Rafraîchi tant que des chunks restent à vectoriser, pour que la
-  // couverture se mette à jour en direct sous les yeux de l'utilisateur.
-  const [embeddingStatus, setEmbeddingStatus] = useState<EmbeddingStatus | null>(null);
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setInterval> | null = null;
-    const stop = () => { if (timer) { clearInterval(timer); timer = null; } };
-    const load = () => fetchUserScenarioEmbeddingStatus(scenarioId)
-      .then((s) => {
-        if (stopped) return;
-        setEmbeddingStatus(s);
-        if ((s.total_pending_chunks ?? 0) === 0 && (s.chunkless ?? 0) === 0) stop();
-      })
-      .catch(() => { /* non bloquant */ });
-    load();
-    timer = setInterval(load, 4000);
-    return () => { stopped = true; stop(); };
-  }, [scenarioId]);
+  // interroger. Lue quand la carte est à l'écran, puis toutes les 15 s tant que des
+  // morceaux restent à vectoriser (elle l'était toutes les 4 s, onglet visible ou non),
+  // pour que la couverture se mette à jour sous les yeux de l'utilisateur.
+  const { status: embeddingStatus, anchorRef: indexingAnchorRef } =
+    useEmbeddingStatus(scenarioId, indexingPending);
 
   // Abandonner un stream RAG en cours au démontage (navigation hors du scénario) :
   // sinon le reader SSE continue de tourner et appelle setState sur un composant
@@ -4843,16 +4840,17 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
       />
 
       {/* Indexation du corpus pour l'Assistant (RAG) - couverture documentaire.
-          Déplacée ici depuis l'onglet Corpus : c'est la fonctionnalité concernée. */}
+          Déplacée ici depuis l'onglet Corpus : c'est la fonctionnalité concernée. Le
+          point d'ancrage est toujours rendu : il dit quand la carte entre dans l'écran. */}
+      <div ref={indexingAnchorRef} data-testid="indexing-card-anchor">
       {embeddingStatus && (() => {
-        const total = embeddingStatus.corpus_total ?? embeddingStatus.ranking?.total ?? 0;
-        const chunkless = embeddingStatus.chunkless ?? 0;
-        const pendingChunks = embeddingStatus.total_pending_chunks ?? 0;
-        // Progrès réconcilié AU NIVEAU DOCUMENT (somme == total).
-        const pendingDocs = (embeddingStatus.title_abstract_chunks?.pending_docs ?? 0)
-          + (embeddingStatus.fulltext?.docs_pending ?? 0) + chunkless;
-        const indexedDocs = Math.max(0, total - pendingDocs);
-        const complete = pendingChunks === 0 && chunkless === 0;
+        // Progrès réconcilié AU NIVEAU DOCUMENT (indexés + en cours + abandonnés ==
+        // total) : un document dont le résumé et les sections attendent tous deux compte
+        // une fois (`docs_pending`), et un document sans vecteur que le worker ne
+        // reprendra plus n'est ni indexé ni en cours (`given_up_docs`), pas plus qu'un
+        // document que le découpage ne prendra jamais (`chunkless_uncuttable`).
+        const { total, uncuttableDocs, pendingChunks, pendingDocs, givenUpDocs, indexedDocs, complete } =
+          indexingCoverage(embeddingStatus);
         return (
           <div className={`rounded-2xl border px-4 py-3 flex items-start gap-3 ${complete ? 'border-forest-500/20 bg-forest-500/5' : 'border-gold-500/20 bg-gold-500/5'}`}>
             <div className="shrink-0 mt-0.5">
@@ -4870,9 +4868,15 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
                   <span className="text-white/40">{t("scenarioDetail.rag.inFulltextPrefix")}{embeddingStatus.fulltext?.docs_fully_embedded}/{embeddingStatus.fulltext?.total_docs}{t("scenarioDetail.rag.inFulltextSuffix")}</span>
                 )}
               </p>
-              {chunkless > 0 ? (
-                <p className="text-[10px] text-gold-300">{t("scenarioDetail.rag.chunklessWarningPrefix")}{chunkless}{t("scenarioDetail.rag.chunklessWarningSuffix")}</p>
-              ) : complete ? (
+              {givenUpDocs > 0 && (
+                <p className="text-[10px] text-gold-300" data-testid="indexing-given-up">
+                  {t("scenarioDetail.rag.givenUpDocs").replace("{n}", givenUpDocs.toLocaleString())}
+                </p>
+              )}
+              {uncuttableDocs > 0 && (
+                <p className="text-[10px] text-gold-300" data-testid="indexing-uncuttable">{t("scenarioDetail.rag.chunklessWarningPrefix")}{uncuttableDocs}{t("scenarioDetail.rag.chunklessWarningSuffix")}</p>
+              )}
+              {complete ? (
                 <p className="text-[10px] text-forest-400">{t("scenarioDetail.rag.coverageComplete")}</p>
               ) : (
                 <p className="text-[10px] text-white/40">
@@ -4883,6 +4887,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
           </div>
         );
       })()}
+      </div>
 
       {/* Questions suggérées */}
       {suggestedQuestions.length > 0 && !streamedText && !streaming && (

@@ -55,6 +55,174 @@ Après modification : `systemctl restart literev-api`.
 cd /opt/literev-api && ./deploy.sh
 ```
 
+## nginx, le proxy de l'API et les en-têtes
+
+### Ce que l'on voit de l'extérieur (29 octobre 2026)
+
+- nginx 1.18.0 (Ubuntu) sert les pages et `/assets/` depuis `/var/www/literev-frontend/`,
+  et relaie `/api/` vers l'API en retirant le préfixe (`/api/health` → `/health`).
+- `gzip on;` vient du `nginx.conf` d'Ubuntu, avec la liste de types par défaut : le seul
+  HTML était compressé, pas le bundle de 862 ko ni le JSON de l'API (audit A0-07).
+- Les blocs `location` de `/`, de `/assets/` et des images posent leurs propres
+  `add_header` (`Cache-Control`, `Pragma`, `Expires`). Règle de nginx : un bloc qui pose
+  un seul `add_header` n'hérite d'AUCUN `add_header` des niveaux au-dessus.
+
+### Ce que `deploy.sh` écrit à chaque déploiement (étape 7)
+
+Chaque fichier n'est écrit que s'il a changé ; `nginx -t` le valide avant tout
+`systemctl reload nginx` ; sur un refus, la version précédente est remise en place (un
+fichier qui n'existait pas est retiré), nginx n'est pas rechargé, et le journal du
+déploiement donne la ligne d'erreur de `nginx -t`. nginx n'est jamais redémarré.
+
+| Fichier | Contenu |
+|---|---|
+| `/etc/nginx/conf.d/literev-uploads.conf` | `client_max_body_size 32m;` (au-dessus de la limite de l'API, pour que ce soit elle qui réponde) |
+| `/etc/nginx/conf.d/literev-headers.conf` | niveau http : `server_tokens off;`, `gzip_vary on;`, `gzip_proxied any;`, `gzip_comp_level 5;`, `gzip_min_length 1024;`, `gzip_types` du JavaScript, du CSS, du JSON et du SVG ; une `map` par en-tête ; l'inclusion de l'extrait ci-dessous |
+| `/etc/nginx/snippets/literev-headers.conf` | les cinq `add_header ... always;` : `Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy: frame-ancestors 'self'` |
+| le fichier du site (`/etc/nginx/sites-enabled/`) | une ligne `include /etc/nginx/snippets/literev-headers.conf;` dans chaque bloc qui pose ses propres `add_header`, et rien d'autre (ci-dessous) |
+
+- Une directive que `nginx.conf` (ou un autre fichier de `conf.d`) pose déjà n'est pas
+  réécrite : posée deux fois au même niveau, `nginx -t` refuserait le fichier entier. Le
+  fichier écrit le dit en commentaire (`# gzip : déjà posé par /etc/nginx/nginx.conf`).
+- Chaque `map` vaut la valeur de l'en-tête quand la réponse n'en a pas, et une chaîne vide
+  quand l'API l'a déjà posé (`api/core.py`, `SECURITY_HEADERS`, les quatre mêmes valeurs) ;
+  un `add_header` vide n'est pas envoyé. Sur `/api`, chaque en-tête sort donc une fois.
+- `frame-ancestors 'self'` est la seule directive de la politique : elle ne touche à aucun
+  script. L'inventaire des scripts en ligne, pour le jour où la politique en couvrira :
+  un seul, celui qui pose le thème avant le premier rendu (`frontend/index.html`).
+
+### Les blocs du site qui posent leurs propres `add_header`
+
+Ces blocs n'héritent pas des en-têtes du niveau http : avec le seul extrait de `conf.d`,
+`/` et le bundle partaient sans eux, et seul `/api` les avait, de l'API elle-même. Le
+déploiement (étape 7, b) inclut donc l'extrait dans le fichier du site, sans personne sur
+le serveur :
+
+- `scripts/nginx_site_headers.py` lit chaque fichier de `/etc/nginx/sites-enabled/` comme
+  nginx le lit (chaînes entre guillemets, commentaires, `${var}`) et ajoute
+  `include /etc/nginx/snippets/literev-headers.conf;` avant le premier `add_header` de chaque
+  bloc `server`, `location` ou `if` qui en pose un (directement ou par un fichier qu'il
+  inclut) et n'inclut pas encore l'extrait. Il n'écrit rien lui-même.
+- Le fichier modifié suit le même chemin que les extraits : copie de sauvegarde hors de
+  `sites-enabled` (nginx y lirait tout fichier), écriture à travers le lien vers
+  `sites-available`, `nginx -t`, puis `reload` ; sur un refus, le fichier d'avant est remis
+  octet pour octet et nginx n'est pas rechargé.
+- Un bloc sans `add_header` propre n'est jamais touché : il hérite déjà du niveau http.
+  Un bloc qui envoie lui-même l'un des cinq en-têtes ne l'est pas non plus (l'en-tête
+  partirait deux fois) : le journal le nomme dans une ligne `NOTE`, à régler à la main.
+- Quand chaque bloc a l'extrait, l'étape le dit (`déjà en place`) et ne recharge rien.
+  Tant qu'un bloc l'attend (refus de `nginx -t`, bloc en conflit, fichier illisible), le
+  journal de chaque déploiement le nomme, fichier et ligne.
+
+### Le proxy que l'API croit
+
+`client_ip` (`api/core.py`) lit l'adresse du client dans `X-Forwarded-For`, au
+`TRUSTED_PROXY_HOPS`-ième rang en partant de la fin (1 par défaut : nginx seul devant). La
+limite de débit et la provenance d'un scénario en dépendent.
+
+**Ce que le code attend.** Pas encore relevé sur le serveur au 29 octobre 2026 : voir
+« Relevé » plus bas.
+
+- nginx, sur le `proxy_pass` vers le port 8000 :
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` (ou `$remote_addr`) :
+  nginx met en dernier l'adresse qu'il voit, la seule que le client ne peut pas écrire. La
+  directive peut être dans le bloc, dans un fichier qu'il inclut (le `proxy_params`
+  d'Ubuntu la porte), ou à un niveau au-dessus si le bloc ne pose aucun `proxy_set_header`
+  (même règle d'héritage qu'`add_header`). Sans elle, nginx relaie l'en-tête du client tel
+  quel : qui en envoie un choisit son adresse, et tous les autres arrivent de 127.0.0.1,
+  une seule adresse pour la limite de débit (600 requêtes par minute, 30 pour les routes
+  coûteuses) ;
+- uvicorn n'écoute que sur la boucle locale (`127.0.0.1:8000`) : personne ne l'atteint sans
+  passer par nginx, donc personne n'écrit seul le dernier rang de `X-Forwarded-For` ;
+- la confiance d'uvicorn limitée à nginx : il ne croit les en-têtes `X-Forwarded-*` que de
+  127.0.0.1. C'est déjà sa valeur par défaut, qu'une variable `FORWARDED_ALLOW_IPS`
+  élargirait ; `deploy.sh` la fige (plus bas). Elle ne protège pas la limite de débit :
+  `client_ip` lit l'en-tête lui-même, et la confiance d'uvicorn ne change que
+  `request.client` et le schéma (`X-Forwarded-Proto`). Ce qui la protège, ce sont les deux
+  points du dessus.
+
+**Ce que chaque déploiement pose.** Le plan demandait `--forwarded-allow-ips 127.0.0.1` dans
+l'unité. uvicorn (comme gunicorn) lit la même valeur dans la variable `FORWARDED_ALLOW_IPS`
+quand l'option manque : `deploy.sh`, à l'étape 8 juste avant le redémarrage, écrit l'extrait
+`/etc/systemd/system/literev-api.service.d/zz-literev-forwarded.conf` :
+
+```ini
+[Service]
+Environment=FORWARDED_ALLOW_IPS=127.0.0.1
+```
+
+Il ne l'écrit que s'il diffère, puis lance `systemctl daemon-reload` (qui ne redémarre rien) ;
+le redémarrage de l'étape l'applique. Sur un échec, l'extrait d'avant est remis, ou retiré
+s'il n'existait pas, et le déploiement continue : uvicorn garde la confiance d'avant
+(127.0.0.1 sans autre réglage). Cette écriture ne lit ni n'affiche rien de l'unité : ni sa
+ligne `ExecStart`, ni son `override.conf`, qui porte des secrets. Préfixé `zz-`, l'extrait
+est lu après les autres et l'emporte sur un `Environment=` de l'un d'eux. Deux réglages
+l'emporteraient encore : une option `--forwarded-allow-ips` dans `ExecStart` (le journal
+l'affiche, valeur comprise), et une ligne `FORWARDED_ALLOW_IPS` du fichier d'environnement
+`/etc/literev-api.env` (pour systemd, un `EnvironmentFile=` l'emporte sur un
+`Environment=`) : le journal le dit par une `NOTE`, sans en afficher la valeur, et c'est
+cette ligne qu'il faut alors retirer.
+
+**Ce que chaque déploiement lit.** `deploy.sh`, à l'étape 8 une fois `/health` revenu, lit
+ces trois points sans rien changer et les écrit dans son journal, sous la ligne
+`Proxy (lecture seule ...)`, chacun précédé de `OK`, `ATTENTION` ou `NOTE` :
+
+- `nginx :` une ligne par `proxy_pass` vers le port 8000 (direct ou par un `upstream`),
+  lue par `scripts/nginx_site_headers.py proxy` depuis `/etc/nginx/nginx.conf`, à travers
+  chaque `include` et avec l'héritage de nginx : le fichier et la ligne du `proxy_pass`, et
+  ceux de `X-Forwarded-For` et `X-Forwarded-Proto` ;
+- `uvicorn :` l'adresse d'écoute du port 8000 (`ss`), les seules options `--host` et
+  `--forwarded-allow-ips` de l'unité (`grep -o` sur son `ExecStart`), et la présence, pas la
+  valeur, de `FORWARDED_ALLOW_IPS` dans l'environnement du processus, avec un `OK` s'il vaut
+  exactement 127.0.0.1 (un compte de `grep -cx`, jamais la ligne).
+
+Le journal de `deploy.yml` est public : rien d'autre n'y part, ni l'unité, ni son
+environnement, ni une autre directive de nginx. Pour lire les mêmes points hors d'un
+déploiement, sur le serveur, sans afficher l'unité entière (son fichier `override.conf`
+porte des secrets) :
+
+```bash
+/opt/literev-api/.venv/bin/python3 -I /opt/literev-api/scripts/nginx_site_headers.py proxy /etc/nginx/nginx.conf
+ss -ltn 'sport = :8000'                      # attendu : 127.0.0.1:8000, pas 0.0.0.0
+systemctl show literev-api -p ExecStart --value | grep -o -- '--host[= ][^ ;]*\|--forwarded-allow-ips[= ][^ ;]*'
+tr '\0' '\n' < /proc/$(systemctl show literev-api -p MainPID --value)/environ | grep -cx 'FORWARDED_ALLOW_IPS=127\.0\.0\.1'   # attendu : 1
+```
+
+Rien n'est plus à poser à la main dans l'unité : l'extrait de l'étape 8 tient lieu de
+`--forwarded-allow-ips 127.0.0.1`.
+
+**Relevé : le seul point de WP-15 qui reste à faire sur le serveur.** Les directives ne se
+lisent que là, et ce document ne peut donc les porter qu'après le premier déploiement qui
+fait cette lecture. Une fois WP-15 fusionné, recopier ici, depuis le journal de ce
+déploiement (étape « Deploy via SSH » de `deploy.yml`), la ligne `unité :` de l'étape 8 et
+les lignes `nginx :` et `uvicorn :` qui suivent `Proxy (lecture seule ...)`, avec la date et
+le commit. Une ligne `ATTENTION` se règle avant tout le reste (le site pour
+`X-Forwarded-For`, l'unité pour l'adresse d'écoute), hors présentation.
+
+_Pas encore relevé._
+
+### CORS
+
+Le navigateur appelle l'API sur l'origine du site (`/api`), sans CORS. La liste ne sert
+qu'à une page servie d'une autre origine : `FRONTEND_URL` (par défaut
+`https://literev-scenario.com`, plusieurs origines séparées par des virgules). Les origines
+locales (`http://localhost` et `http://127.0.0.1`, tout port) n'y entrent qu'avec
+`CORS_DEV_ORIGINS=1`, jamais en production ; `npm run dev` et `vite preview` n'en ont pas
+besoin, ils relaient `/api` eux-mêmes.
+
+### Vérifier depuis n'importe où (sans clé)
+
+```bash
+# Compression : l'API (GET, pas -I : une route GET de l'API répond 405 à HEAD) et le bundle
+curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' https://literev-scenario.com/api/user-scenarios | grep -i '^content-encoding'
+JS=$(curl -s https://literev-scenario.com/ | grep -o 'assets/index-[^"]*\.js' | head -1)
+curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' "https://literev-scenario.com/$JS" | grep -i '^content-encoding'
+# En-têtes et version de nginx, sur la page et sur le bundle (deux blocs location distincts :
+# chacun doit avoir les cinq, une fois chacun)
+curl -sI https://literev-scenario.com/ | grep -i '^server\|^strict-transport\|^x-content-type\|^x-frame\|^referrer-policy\|^content-security'
+curl -sI "https://literev-scenario.com/$JS" | grep -i '^strict-transport\|^x-content-type\|^x-frame\|^referrer-policy\|^content-security'
+```
+
 ## Stack
 
 - **Backend** : FastAPI + SQLAlchemy + pgvector (Python 3.10)

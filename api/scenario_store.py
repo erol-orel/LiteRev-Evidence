@@ -145,6 +145,23 @@ def _get_scenario_rerank_threshold(scenario_id: str) -> float:
     return float(row["rerank_threshold"]) if row and row["rerank_threshold"] is not None else DEFAULT_RERANK_THRESHOLD
 
 
+def rerank_threshold_view(stored: Any) -> dict[str, Any]:
+    """The rerank threshold as the settings show it, from the value STORED in
+    `scenario_settings.rerank_threshold`: the one in force, the stored one, and whether
+    they differ (`dormant`). ONE formula for `GET` and `PATCH /scenarios/{id}/settings`,
+    which computed the dormant flag two different ways (audit A3-27): the GET compared the
+    stored value with a second read of the one in force, the PATCH tested the switch and
+    the truth of the stored value. They agreed only while the default stayed 0.
+
+    In force is `_get_scenario_rerank_threshold`'s rule without its read: the stored value
+    (NULL reads as the default) while the cross-encoder is on, the default when it is off.
+    Pure but for the switch it reads."""
+    stored_f = DEFAULT_RERANK_THRESHOLD if stored is None else float(stored)
+    in_force = stored_f if cross_encoder_enabled() else DEFAULT_RERANK_THRESHOLD
+    return {"rerank_threshold": in_force, "rerank_threshold_stored": stored_f,
+            "rerank_threshold_dormant": stored_f != in_force}
+
+
 def scenario_rerank_threshold_sql(sid: str = ":sid") -> str:
     """Le seuil de rerank, LU DANS la requête, comme celui de similarité.
 
@@ -218,6 +235,22 @@ def has_fulltext_chunk_sql(doc: str = "d") -> str:
     worker passait de 2 à 10 s, le statut global de 1,3 à 5,2 s). La règle ne change pas :
     un morceau de type `FULLTEXT_CHUNK_TYPES` rangé, et rien d'autre."""
     return f"({doc}.has_fulltext_chunk IS TRUE)"
+
+
+def title_abstract_cuttable_sql(doc: str = "d") -> str:
+    """Can the chunker cut `doc` into its `title_abstract` chunk? The rule of the two
+    writers of that chunk: the ingestion (api/sources.py, at least 30 characters of
+    content) and `_backfill_title_abstract_chunks` (api/relevance.py), which reads this
+    predicate: a document of the `literev` context, not a duplicate, with at least 30
+    characters of title and abstract. A document without a chunk that fails it ('Erratum.'
+    with no abstract) stays without one for good, so the indexing card does not wait for
+    it (`chunkless_uncuttable`, counted by scenario_counts for /embedding-status only).
+    NULL for a document without a context, which a WHERE drops like FALSE: negate it with
+    `IS NOT TRUE`. Not cheap: it builds title and abstract into one string and measures
+    it, about six times the cost of a chunk lookup per row. Pure."""
+    return (f"({doc}.project_context = 'literev'"
+            f" AND {doc}.is_duplicate IS NOT TRUE"
+            f" AND length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30)")
 
 
 def _fulltext_types_sql() -> str:
@@ -686,13 +719,26 @@ def scenario_scope_sql(scope: str, doc: str = "ld", link: str = "asn",
 #
 # Le seuil et la date de création du scénario sont lus DANS la même instruction : les
 # passer en paramètres aurait rouvert la porte à deux lectures à deux instants.
-def scenario_counts_sql() -> str:
+def scenario_counts_sql(with_uncuttable: bool = False) -> str:
     """L'instruction unique qui compte le corpus d'un scénario. Pure : aucune
     connexion, testable hors base. Paramètres liés : `sid`, et `thr` (seuil forcé,
-    NULL → le seuil en vigueur du scénario, cf. scenario_threshold_sql)."""
+    NULL → le seuil en vigueur du scénario, cf. scenario_threshold_sql).
+
+    `with_uncuttable` adds `chunkless_uncuttable`, the documents without a chunk that the
+    chunker will never cut, to the same statement, so that it is counted in the same
+    snapshot as `chunkless`. Only /embedding-status reads it: the other routes of a page
+    open (/counts, the corpus first page) leave it out and do not pay for it."""
     status = screening_status_sql("d", "ars")
     fulltext = has_fulltext_chunk_sql("d")
     chunkless = "NOT EXISTS (SELECT 1 FROM document_chunk c WHERE c.document_id = d.id)"
+    # The chunkless documents the chunker will never cut. The chunk lookup comes first:
+    # it is an index probe, false for almost every document, and the executor stops an AND
+    # at its first false, so the row rule (title and abstract built into one string, then
+    # measured, about six times the cost of the probe) runs only for the few documents
+    # without a chunk. In the other order, on a 41k scenario, the statement took 17% more.
+    uncuttable = f"{chunkless} AND {title_abstract_cuttable_sql('d')} IS NOT TRUE"
+    uncuttable_col = (f"COUNT(*) FILTER (WHERE {uncuttable}) AS chunkless_uncuttable,"
+                      if with_uncuttable else "")
     in_range = "d.year BETWEEN 1800 AND EXTRACT(YEAR FROM CURRENT_DATE)::int"
     # Les notices sans résumé forment leur propre case : ni au-dessus, ni en dessous du
     # seuil, ni « non scorées » (leur score, s'il existe, ne lit que le titre et n'ouvre
@@ -725,6 +771,7 @@ def scenario_counts_sql() -> str:
                                AND {status} IS DISTINCT FROM 'excluded')      AS pending,
             COUNT(*) FILTER (WHERE {fulltext})                                AS with_fulltext,
             COUNT(*) FILTER (WHERE {chunkless})                               AS chunkless,
+            {uncuttable_col}
             COUNT(*) FILTER (WHERE s.screated IS NOT NULL
                                AND d.created_at >= s.screated)                AS newly_fetched,
             COUNT(*) FILTER (WHERE s.screated IS NULL
@@ -749,21 +796,25 @@ _COUNT_KEYS = ("total", "above_threshold", "below_threshold", "unscored", "score
 
 
 def scenario_counts(scenario_id: str, threshold: float | None = None,
-                    conn: Any = None) -> dict[str, Any]:
+                    conn: Any = None, with_uncuttable: bool = False) -> dict[str, Any]:
     """Tous les compteurs d'articles d'un scénario, d'un seul instantané.
 
     Le SEUL endroit où le corpus d'un scénario est compté. Tout panneau qui affiche
     un nombre d'articles lit ce dictionnaire ; aucun n'écrit son propre COUNT, sinon
     deux chiffres du même écran se remettent à diverger.
+
+    `with_uncuttable` (the embedding status only) adds `chunkless_uncuttable`; without
+    it the key is absent, never a zero that was not counted.
     """
     params = {"sid": scenario_id, "thr": float(threshold) if threshold is not None else None}
-    sql = text(scenario_counts_sql())
+    sql = text(scenario_counts_sql(with_uncuttable=with_uncuttable))
+    keys = _COUNT_KEYS + (("chunkless_uncuttable",) if with_uncuttable else ())
     if conn is not None:
         row = conn.execute(sql, params).mappings().first()
     else:
         with engine.connect() as _c:
             row = _c.execute(sql, params).mappings().first()
-    out: dict[str, Any] = {k: int(row[k] or 0) for k in _COUNT_KEYS} if row else {k: 0 for k in _COUNT_KEYS}
+    out: dict[str, Any] = {k: int(row[k] or 0) for k in keys} if row else {k: 0 for k in keys}
     out["threshold"] = float(row["threshold"]) if row and row["threshold"] is not None else (
         float(threshold) if threshold is not None else DEFAULT_SIMILARITY_THRESHOLD)
     out["year_min"] = int(row["year_min"]) if row and row["year_min"] is not None else None

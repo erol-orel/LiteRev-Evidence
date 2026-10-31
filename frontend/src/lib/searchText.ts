@@ -72,6 +72,24 @@ export function combinedQueryText(sub: SubQuery[], combinator: "union" | "inters
   return expr;
 }
 
+// Le texte d'une recherche enregistrée tel que la carte le montre : l'expression complète
+// d'une recherche multi-facettes, sinon sa requête. La liste des scénarios l'envoyait tout
+// fait (`combined_query`, puis encore dans `description`), en plus de `query` : la même
+// stratégie booléenne de plusieurs milliers de caractères voyageait trois fois par ligne
+// (audit A0-04). Il est composé ici, depuis `query`, `sub_queries` et `combinator`, que
+// chaque ligne porte déjà, comme le serveur le compose (api/search.py:_combined_query_text).
+export function scenarioQueryText(s: {
+  query?: string | null;
+  sub_queries?: SubQuery[] | null;
+  combinator?: string | null;
+}): string {
+  const sub = Array.isArray(s.sub_queries) ? s.sub_queries : null;
+  if (sub && sub.filter((q) => (q?.text ?? "").trim()).length >= 2) {
+    return combinedQueryText(sub, s.combinator === "intersection" ? "intersection" : "union");
+  }
+  return (s.query ?? "").trim();
+}
+
 // Miroir CLIENT de main.py:_looks_boolean - détecte une SYNTAXE booléenne (opérateurs
 // AND/OR/NOT en majuscules, tags [dp]/[tiab]…, guillemets doubles, parenthèses) pour
 // afficher le type détecté sans que l'utilisateur ait à le taguer. Le backend refait
