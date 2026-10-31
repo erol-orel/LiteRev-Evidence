@@ -172,14 +172,16 @@ _MERGE_LOG_DDL = (
         merged_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
         rule         TEXT   NOT NULL,
         duplicate_id BIGINT NOT NULL,
-        canonical_id BIGINT NOT NULL)""",
+        canonical_id BIGINT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS document_merge_link_log (
         merged_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
         rule         TEXT   NOT NULL,
         action       TEXT   NOT NULL,
         scenario_id  TEXT   NOT NULL,
         duplicate_id BIGINT NOT NULL,
-        canonical_id BIGINT NOT NULL)""",
+        canonical_id BIGINT NOT NULL
+    )""",
 )
 
 
