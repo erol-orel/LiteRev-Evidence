@@ -293,6 +293,13 @@ required for the app to run - they're guardrails.
   counts, the LLM generators - with OpenAI and Cohere stubbed and random
   embeddings seeded; it is what showed clustering all 25,000 articles peaking at
   3 GB of RAM, hence `CLUSTER_MAX_DOCS`.
+- The learned ranking (`api/learning.py`) keeps the embedding or TF-IDF matrix of each
+  scenario being screened between two retrainings: 104 MB for 17,000 articles, at most
+  256 MB in all (`MATRIX_CACHE_MAX_BYTES`), forgotten after 30 minutes without a
+  retraining (`MATRIX_CACHE_IDLE_S`). A larger scenario (690 MB for 112,000 articles)
+  is not kept and reads its vectors again at each retraining, which the background
+  worker starts at most once every 30 s per scenario (`RETRAIN_MIN_INTERVAL_S`). Each
+  retraining logs `learned ranking <scenario>: ... in N s`.
 - `scripts/audit_scenario.py` cross-checks every number the interface shows for
   one scenario (card count, header total, PRISMA arithmetic and screened count,
   embedding status, clustering sizes and language, threshold, cached artefacts)

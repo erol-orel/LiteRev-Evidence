@@ -17,13 +17,23 @@ them: that is how a paper the question's wording missed gets back in front of a 
 What the model reads: the stored title and abstract embedding of each article
 (document_chunk, `title_abstract`) when the decided articles all have one and nearly
 every candidate does, else TF-IDF of the title and abstract. The model is a logistic
-regression with balanced classes (scikit-learn). Both are cheap: a scenario of 17,000
-articles retrains in seconds, in a background thread, after each decision. What decides
-(the label of a row, the training, the choice of representation) is pure and tested
-without a database; nothing here samples, and every article of the scenario is scored.
+regression with balanced classes (scikit-learn). What decides (the label of a row, the
+training, the choice of representation) is pure and tested without a database; nothing
+here samples, and every article of the scenario is scored.
+
+What it costs. A retraining used to read every embedding of the scenario as a pgvector
+literal and parse it into Python floats: about 0.5 GB and 11 s on 17,000 articles, 3.6 GB
+and over a minute on 112,000, after every decision (audit A3-20). Now the decisions and
+the ids are read first, the representation is chosen on them, and only then is the one
+it needs read: the embeddings, in binary, into a float32 matrix (`_embedding_matrix`),
+or the titles and abstracts for TF-IDF, never both; either matrix is kept in memory
+between two retrainings. In the background a scenario retrains at most once every
+RETRAIN_MIN_INTERVAL_S, and not at all when nothing it reads has changed since the
+scores it wrote.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -62,6 +72,26 @@ SUGGESTED_IN_QUEUE = 200
 #: Cross-validated AUC is reported from this many decisions of each kind: fewer folds
 #: would say little.
 CV_MIN_PER_CLASS = 10
+#: A scenario retrains in the background at most once in this many seconds. Two reviewers
+#: deciding every few seconds each asked for a full retraining; the decisions that land
+#: within the interval are taken together by the run that starts when it ends.
+RETRAIN_MIN_INTERVAL_S = 30.0
+#: Matrices kept between two retrainings (embeddings, or TF-IDF), all scenarios together:
+#: the embeddings of 17,000 articles are 104 MB of float32, so two such scenarios fit. A
+#: matrix larger than the whole budget (112,000 articles: 690 MB) is not kept, and is read
+#: again at each retraining.
+MATRIX_CACHE_MAX_BYTES = 256 * 1024 * 1024
+#: A kept matrix, and what a scenario was last trained on, are forgotten after this long
+#: without a retraining: a review left for the day does not hold memory until the restart.
+MATRIX_CACHE_IDLE_S = 30 * 60
+#: Vectors read per query when they are not kept: one query per thousand, so what the
+#: driver returns for a large scenario (700 MB on 112,000 articles) never sits in memory
+#: beside the matrix, only one batch of it.
+VECTOR_BATCH = 1000
+#: Rows scored per call to the model: its coefficients are float64, so each float32 batch
+#: it scores is copied to float64 first, which for the whole matrix of a large scenario
+#: would be a second copy twice its size.
+PREDICT_BATCH = 4096
 
 DECIDED = ("included", "excluded")
 
@@ -136,7 +166,11 @@ def train_scores(x_labelled, y, x_all, *, sparse: bool) -> tuple[list[float], fl
         except Exception as e:  # pragma: no cover - a degenerate fold
             logger.warning(f"learned ranking: cross-validation skipped ({e})")
     model.fit(x_labelled, y)
-    return [float(p) for p in model.predict_proba(x_all)[:, 1]], auc
+    n = x_all.shape[0] if hasattr(x_all, "shape") else len(x_all)
+    scores: list[float] = []
+    for i in range(0, n, PREDICT_BATCH):
+        scores.extend(float(p) for p in model.predict_proba(x_all[i:i + PREDICT_BATCH])[:, 1])
+    return scores, auc
 
 
 def parse_vector(s: str) -> list[float]:
@@ -144,12 +178,46 @@ def parse_vector(s: str) -> list[float]:
     return [float(v) for v in s.strip()[1:-1].split(",") if v]
 
 
+def parse_vector_f32(s: str):
+    """The same literal as a float32 array, parsed in C. `parse_vector` builds a Python float
+    per value, about 32 bytes each and 1,536 per article: on 17,000 articles that list was
+    most of the memory and the time of a retraining (audit A3-20). A stored embedding is a
+    float4, so float32 holds it exactly; a literal it cannot read to the end is an error,
+    never a shorter vector."""
+    import numpy as np
+    body = s.strip()[1:-1]
+    if not body.strip():
+        return np.empty(0, dtype=np.float32)
+    v = np.fromstring(body, sep=",", dtype=np.float32)
+    if v.size != body.count(",") + 1:
+        raise ValueError(f"unreadable vector literal ({v.size} of {body.count(',') + 1} values)")
+    return v
+
+
+def decode_vector(v):
+    """A stored embedding as the driver returns it in binary, as a float32 array:
+    pgvector's own form (bytes: the dimension and an unused field, two big-endian int16,
+    then the values, big-endian float4), the literal of a text column, or an array when a
+    pgvector adapter is registered on the connection."""
+    import numpy as np
+    if isinstance(v, str):
+        return parse_vector_f32(v)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        dim = int.from_bytes(bytes(v[:2]), "big")
+        if len(v) != 4 + 4 * dim:
+            raise ValueError(f"unreadable binary vector ({len(v)} bytes for {dim} values)")
+        return np.frombuffer(v, dtype=">f4", count=dim, offset=4).astype(np.float32)
+    return np.asarray(v, dtype=np.float32)
+
+
 # ── Reading the scenario ─────────────────────────────────────────────────────
 def _candidates(conn, scenario_id: str) -> list[dict]:
+    """Every article of the scenario, with what decides its label and the score it holds
+    now. No title and no abstract: only the TF-IDF branch reads them (`_texts`)."""
     return [dict(r) for r in conn.execute(text("""
-        SELECT ars.document_id AS id, d.title, d.abstract,
+        SELECT ars.document_id AS id,
                ars.screening_status, ars.reviewer_1_status, ars.reviewer_2_status,
-               ars.kappa_final_status
+               ars.kappa_final_status, ars.learned_score
         FROM article_scenarios ars
         JOIN literature_document d ON d.id = ars.document_id
         WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE
@@ -157,15 +225,197 @@ def _candidates(conn, scenario_id: str) -> list[dict]:
     """), {"sid": scenario_id}).mappings().all()]
 
 
-def _embeddings(conn, scenario_id: str) -> dict[int, list[float]]:
+def _texts(conn, scenario_id: str) -> dict[int, tuple[str, str]]:
+    """Title and abstract of every article of the scenario, for TF-IDF and nothing else."""
+    return {int(i): (t or "", a or "") for i, t, a in conn.execute(text("""
+        SELECT d.id, d.title, d.abstract
+        FROM article_scenarios ars
+        JOIN literature_document d ON d.id = ars.document_id
+        WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE
+    """), {"sid": scenario_id}).all()}
+
+
+def _embedded(conn, scenario_id: str):
+    """(document, chunk, row version) of the title and abstract embedding of each article
+    of the scenario that has one, by document: ids only, under a megabyte where the
+    vectors are a hundred, and enough to choose the representation. The row version
+    (`xmin`) changes with every write of the row: a chunk whose abstract arrives late has
+    its embedding emptied and written again under the same id (api/sources.py), and a
+    kept vector must not outlive that."""
+    import numpy as np
     rows = conn.execute(text("""
-        SELECT DISTINCT ON (c.document_id) c.document_id, CAST(c.embedding AS text) AS emb
+        SELECT DISTINCT ON (c.document_id) c.document_id, c.id, CAST(CAST(c.xmin AS text) AS bigint)
         FROM document_chunk c
         JOIN article_scenarios ars ON ars.document_id = c.document_id AND ars.scenario_id = :sid
+        JOIN literature_document d ON d.id = c.document_id
         WHERE c.chunk_type = 'title_abstract' AND c.embedding IS NOT NULL
+          AND d.is_duplicate IS NOT TRUE
         ORDER BY c.document_id, c.id
     """), {"sid": scenario_id}).all()
-    return {int(d): parse_vector(e) for d, e in rows}
+    # Plain tuples: numpy walks SQLAlchemy's Row objects fifty times slower.
+    return np.asarray([tuple(r) for r in rows], dtype=np.int64).reshape(-1, 3)
+
+
+def _read_vectors(conn, chunk_ids: list[int]):
+    """(chunk, float32 vector) for these chunks, VECTOR_BATCH per query. A chunk whose
+    embedding was emptied since its id was read is not returned.
+
+    Read in binary, on the driver's own cursor (SQLAlchemy's text() has no binary mode):
+    pgvector sends its four bytes per value as they are stored, where the text literal
+    cost the server a decimal formatting of every value and the client a parsing of it,
+    about 19 bytes a value. On 17,000 articles: 105 MB in 0.5 s, against 330 MB in 3.5 s.
+    The same query reads a text column (CI's Postgres has no pgvector) as its literal."""
+    cur = conn.connection.driver_connection.cursor(binary=True)
+    try:
+        for i in range(0, len(chunk_ids), VECTOR_BATCH):
+            cur.execute("SELECT c.id, c.embedding FROM document_chunk c"
+                        " WHERE c.id = ANY(CAST(%s AS bigint[])) AND c.embedding IS NOT NULL",
+                        ([int(c) for c in chunk_ids[i:i + VECTOR_BATCH]],))
+            for cid, emb in cur.fetchall():
+                yield int(cid), decode_vector(emb)
+    finally:
+        cur.close()
+
+
+# What a scenario's retraining keeps in memory: the matrix it last read or built (`_kept`:
+# its embeddings, or the TF-IDF of its titles and abstracts), and the fingerprints of what
+# it was last trained on and of the scores it wrote (`_trained`). Both are forgotten after
+# MATRIX_CACHE_IDLE_S without a retraining.
+class _Kept:
+    __slots__ = ("keys", "nbytes", "used", "x")
+
+    def __init__(self, keys, x, used: float) -> None:
+        self.keys, self.x, self.used = keys, x, used
+        # A TF-IDF matrix is sparse: its size is that of its three arrays.
+        self.nbytes = (x.nbytes if hasattr(x, "nbytes")
+                       else sum(a.nbytes for a in (x.data, x.indices, x.indptr)))
+
+
+_kept: dict[str, _Kept] = {}
+_trained: dict[str, tuple[str, str, float]] = {}
+_kept_lock = threading.Lock()
+
+
+def _forget_idle(now: float) -> None:
+    """Under `_kept_lock`."""
+    for sid in [s for s, k in _kept.items() if now - k.used > MATRIX_CACHE_IDLE_S]:
+        del _kept[sid]
+    for sid in [s for s, t in _trained.items() if now - t[2] > MATRIX_CACHE_IDLE_S]:
+        del _trained[sid]
+
+
+def _kept_matrix(scenario_id: str, now: float) -> _Kept | None:
+    with _kept_lock:
+        _forget_idle(now)
+        return _kept.get(scenario_id)
+
+
+def _keep(scenario_id: str, keys, x, now: float) -> None:
+    """Keep this matrix for the scenario in place of the one it had, then forget the least
+    recently used of the others until they all fit in MATRIX_CACHE_MAX_BYTES. A matrix
+    that does not fit alone is not kept."""
+    entry = _Kept(keys, x, now)
+    with _kept_lock:
+        _kept.pop(scenario_id, None)
+        if entry.nbytes > MATRIX_CACHE_MAX_BYTES:
+            return
+        _kept[scenario_id] = entry
+        total = sum(k.nbytes for k in _kept.values())
+        for sid in sorted(_kept, key=lambda s: _kept[s].used):
+            if total <= MATRIX_CACHE_MAX_BYTES:
+                break
+            if sid != scenario_id:
+                total -= _kept.pop(sid).nbytes
+
+
+def _embedding_matrix(conn, scenario_id: str, keys):
+    """The float32 matrix of the embeddings named by `keys` (from `_embedded`), one row per
+    key in their order, and the keys of the rows it holds (a vector emptied in the
+    meantime has none).
+
+    Kept per scenario between two retrainings, and checked against the keys at each one:
+    a kept row whose chunk and row version are unchanged is copied, and only the others
+    are read. A decision reads no vector; a search that adds two hundred articles reads
+    two hundred. The keys decide, not `corpus_moved_at`, which the plan named: that date
+    moves when an article crosses the relevance gate, so with nearly every exclusion, and
+    not when an article arrives below the gate or a vector is written again, while the
+    model scores the articles on both sides of the gate."""
+    import numpy as np
+    now = time.monotonic()
+    kept = _kept_matrix(scenario_id, now)
+    if kept is not None and not isinstance(kept.keys, np.ndarray):
+        kept = None                                     # a TF-IDF matrix: nothing to reuse
+    if kept is not None and np.array_equal(kept.keys, keys):
+        kept.used = now
+        return kept.keys, kept.x
+    n = len(keys)
+    x = None
+    filled = np.zeros(n, dtype=bool)
+    missing = list(range(n))
+    if kept is not None and len(kept.keys):
+        held = {(c, v): i for i, (c, v) in enumerate(kept.keys[:, 1:].tolist())}
+        old, new, missing = [], [], []
+        for j, (c, v) in enumerate(keys[:, 1:].tolist()):
+            i = held.get((c, v))
+            if i is None:
+                missing.append(j)
+            else:
+                old.append(i)
+                new.append(j)
+        if new:
+            x = np.empty((n, kept.x.shape[1]), dtype=np.float32)
+            x[new] = kept.x[old]
+            filled[new] = True
+    row_of = {int(keys[j, 1]): j for j in missing}
+    for cid, vec in _read_vectors(conn, list(row_of)):
+        if x is None:
+            x = np.empty((n, vec.size), dtype=np.float32)
+        # A vector of another width fails here, as the ragged list of lists did before.
+        x[row_of[cid]] = vec
+        filled[row_of[cid]] = True
+    if x is None:
+        x = np.empty((0, 0), dtype=np.float32)
+        keys = keys[:0]
+    elif not filled.all():
+        keys, x = keys[filled], x[filled]
+    x.flags.writeable = False
+    _keep(scenario_id, keys, x, now)
+    return keys, x
+
+
+def _tfidf_matrix(scenario_id: str, key: str, docs: list[str]):
+    """The TF-IDF of these texts, kept like the embedding matrix under `key`, the
+    fingerprint of the ids and the texts it is built from. The vectorizer reads the texts
+    and nothing else, so a decision changes nothing of it, and on 17,000 abstracts it was
+    18 s of a 30 s retraining."""
+    now = time.monotonic()
+    kept = _kept_matrix(scenario_id, now)
+    if kept is not None and isinstance(kept.keys, str) and kept.keys == key:
+        kept.used = now
+        return kept.x
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    vec = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True, stop_words="english",
+                          max_features=TFIDF_MAX_FEATURES)
+    x = vec.fit_transform(docs)
+    _keep(scenario_id, key, x, now)
+    return x
+
+
+def _digest(*parts) -> str:
+    h = hashlib.sha1()
+    for p in parts:
+        h.update(p if isinstance(p, bytes) else str(p).encode("utf-8", "surrogatepass"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _scores_digest(ids: list[int], scores: list) -> str:
+    """The learned scores of these articles as they stand (None for no score). Compared with
+    the ones this process wrote, so a skipped retraining never leaves scores another write
+    erased (a link rebuilt carries none)."""
+    import numpy as np
+    return _digest(np.asarray(ids, dtype=np.int64).tobytes(),
+                   np.asarray([np.nan if s is None else float(s) for s in scores], dtype=np.float64).tobytes())
 
 
 def _write_scores(conn, scenario_id: str, ids: list[int], scores: list[float]) -> None:
@@ -200,10 +450,20 @@ def status_row(scenario_id: str, conn=None) -> dict | None:
 
 
 # ── Training ─────────────────────────────────────────────────────────────────
-def retrain(scenario_id: str) -> dict[str, Any]:
+def retrain(scenario_id: str, *, force: bool = True) -> dict[str, Any]:
     """Train on the scenario's decisions and score every article of it. Returns the
     state written, which the panel reads. Too few decisions: the scores are cleared, so
-    the queue falls back to the relevance order, and the state says what it waits for."""
+    the queue falls back to the relevance order, and the state says what it waits for.
+
+    The decisions and the ids are read first; then the representation is chosen, and only
+    what it reads is read: the embeddings (`_embedding_matrix`) or the titles and
+    abstracts, never both, and neither with too few decisions.
+
+    `force=False`, the background worker: nothing is trained or written when the
+    decisions, the articles, what the model reads of them and the scores in place are all
+    as this process last left them (the second, agreeing vote of a double-blind pair
+    teaches nothing new). The state then comes back with `skipped`."""
+    import numpy as np
     t0 = time.perf_counter()
     with engine.connect() as conn:
         cands = _candidates(conn, scenario_id)
@@ -212,32 +472,57 @@ def retrain(scenario_id: str) -> dict[str, Any]:
         labelled = [c for c in cands if labels[c["id"]] is not None]
         n_inc = sum(1 for c in labelled if labels[c["id"]] == 1)
         n_exc = len(labelled) - n_inc
-        embs = _embeddings(conn, scenario_id) if enough_to_train(n_inc, n_exc) else {}
+        ids = [c["id"] for c in cands]
+        rep, keys, texts, text_key = None, None, None, ""
+        if enough_to_train(n_inc, n_exc):
+            keys = _embedded(conn, scenario_id)
+            embedded = set(keys[:, 0].tolist())
+            rep = choose_representation(len(labelled), sum(1 for c in labelled if c["id"] in embedded),
+                                        len(cands), sum(1 for c in cands if c["id"] in embedded))
+            if rep == "tfidf":
+                texts = _texts(conn, scenario_id)
+                text_key = _digest(np.asarray(ids, dtype=np.int64).tobytes(),
+                                   "\x01".join(f"{t}\x00{a}" for t, a in (texts.get(i, ("", "")) for i in ids)))
+        inputs = _digest(np.asarray(ids, dtype=np.int64).tobytes(),
+                         np.asarray([-1 if labels[i] is None else labels[i] for i in ids], dtype=np.int8).tobytes(),
+                         rep or "", keys.tobytes() if rep == "embeddings" else b"", text_key)
+        if not force:
+            held = _scores_digest(ids, [c["learned_score"] for c in cands])
+            with _kept_lock:
+                _forget_idle(time.monotonic())
+                last = _trained.get(scenario_id)
+            if last is not None and last[:2] == (inputs, held):
+                return {**(status_row(scenario_id, conn) or {}), "skipped": True}
+        if rep == "embeddings":
+            keys, x = _embedding_matrix(conn, scenario_id, keys)
     status: dict[str, Any] = {"trained": False, "n_included": n_inc, "n_excluded": n_exc,
                               "n_candidates": len(cands), "min_per_class": MIN_PER_CLASS,
                               "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    if not enough_to_train(n_inc, n_exc):
+    if rep is None:
         status["reason"] = "too_few_decisions"
         with engine.begin() as conn:
             _write_scores(conn, scenario_id, [], [])
             _write_status(conn, scenario_id, status)
+        with _kept_lock:
+            _trained[scenario_id] = (inputs, _scores_digest(ids, [None] * len(ids)), time.monotonic())
         return status
 
-    rep = choose_representation(len(labelled), sum(1 for c in labelled if c["id"] in embs),
-                                len(cands), sum(1 for c in cands if c["id"] in embs))
     if rep == "embeddings":
-        import numpy as np
-        scored = [c for c in cands if c["id"] in embs]
-        x_all = np.asarray([embs[c["id"]] for c in scored], dtype=float)
-        x_lab = np.asarray([embs[c["id"]] for c in labelled], dtype=float)
+        row_of = {d: i for i, d in enumerate(keys[:, 0].tolist())}
+        scored = [c for c in cands if c["id"] in row_of]
+        # The rows are the scored articles, in their order, so the kept matrix is scored as
+        # it is, without a copy; only a link removed between the two reads makes it pick.
+        x_all = x if len(scored) == len(keys) else x[[row_of[c["id"]] for c in scored]]
+        labelled = [c for c in labelled if c["id"] in row_of]
+        # The decided rows in float64, as they were fitted before: scikit-learn fits float32
+        # in float32. A few thousand rows; the matrix itself stays float32.
+        x_lab = np.asarray(x[[row_of[c["id"]] for c in labelled]], dtype=np.float64)
         sparse = False
     else:
-        from sklearn.feature_extraction.text import TfidfVectorizer
-        scored = [c for c in cands if ((c["title"] or "") + (c["abstract"] or "")).strip()]
-        texts = [f"{c['title'] or ''}. {c['abstract'] or ''}" for c in scored]
-        vec = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True, stop_words="english",
-                              max_features=TFIDF_MAX_FEATURES)
-        x_all = vec.fit_transform(texts)
+        txt = {c["id"]: texts.get(c["id"], ("", "")) for c in cands}
+        scored = [c for c in cands if (txt[c["id"]][0] + txt[c["id"]][1]).strip()]
+        x_all = _tfidf_matrix(scenario_id, text_key,
+                              [f"{txt[c['id']][0]}. {txt[c['id']][1]}" for c in scored])
         pos = {c["id"]: i for i, c in enumerate(scored)}
         labelled = [c for c in labelled if c["id"] in pos]
         x_lab = x_all[[pos[c["id"]] for c in labelled]]
@@ -247,39 +532,57 @@ def retrain(scenario_id: str) -> dict[str, Any]:
     status.update({"trained": True, "representation": rep, "n_scored": len(scored),
                    "cv_auc": None if auc is None else round(auc, 3),
                    "fit_seconds": round(time.perf_counter() - t0, 2)})
+    scored_ids = [c["id"] for c in scored]
     with engine.begin() as conn:
-        _write_scores(conn, scenario_id, [c["id"] for c in scored], scores)
+        _write_scores(conn, scenario_id, scored_ids, scores)
         _write_status(conn, scenario_id, status)
+    by_id = dict(zip(scored_ids, scores))
+    with _kept_lock:
+        _trained[scenario_id] = (inputs, _scores_digest(ids, [by_id.get(i) for i in ids]), time.monotonic())
     logger.info(f"learned ranking {scenario_id}: {n_inc} included, {n_exc} excluded, {len(scored)} scored "
                 f"({rep}) in {status['fit_seconds']} s")
     return status
 
 
-# One retraining in flight per scenario; a decision that lands while one runs makes it
-# run once more at the end, never N times.
+# One retraining in flight per scenario, at most one start per RETRAIN_MIN_INTERVAL_S: a
+# decision that lands while one runs, or sooner than that after the last start, makes it
+# run once more when the interval is over, never N times.
 _lock = threading.Lock()
 _running: set[str] = set()
 _again: set[str] = set()
+_last_start: dict[str, float] = {}
 
 
 def _worker(scenario_id: str) -> None:
     while True:
+        with _lock:
+            wait = _last_start.get(scenario_id, float("-inf")) + RETRAIN_MIN_INTERVAL_S - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        with _lock:
+            # Every decision written so far is read by the run that starts now.
+            _again.discard(scenario_id)
+            _last_start[scenario_id] = time.monotonic()
         try:
-            retrain(scenario_id)
+            retrain(scenario_id, force=False)
         except Exception as e:
             logger.warning(f"learned ranking {scenario_id}: {e}")
         with _lock:
             if scenario_id in _again:
-                _again.discard(scenario_id)
                 continue
             _running.discard(scenario_id)
             return
 
 
 def schedule_retrain(scenario_id: str) -> bool:
-    """Retrain in the background once the caller's transaction is committed. Returns
-    whether a thread was started (False: one is running and will run again)."""
+    """Retrain in the background once the caller's transaction is committed: at once when
+    the scenario's last retraining started RETRAIN_MIN_INTERVAL_S ago or more, else when
+    that interval is over. Returns whether a thread was started (False: one is running or
+    waiting, and will run again)."""
     with _lock:
+        now = time.monotonic()
+        for sid in [s for s, t in _last_start.items() if now - t >= RETRAIN_MIN_INTERVAL_S and s not in _running]:
+            del _last_start[sid]
         if scenario_id in _running:
             _again.add(scenario_id)
             return False
