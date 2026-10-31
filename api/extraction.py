@@ -60,7 +60,6 @@ from .scenario_store import (FULLTEXT_CHUNK_TYPES, FULLTEXT_PROJECT_CONTEXT, _ge
                              corpus_moved_at, cross_encoder_enabled, fulltext_settled_sql,
                              has_fulltext_chunk_sql, relevant_gate_sql, scenario_scope_sql,
                              scores_stale_sql, screening_status_sql)
-from .schema_boot import _exec_ddl_isolated
 import runtime_settings
 from llm_usage import LLMProviderError, LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import json_content as _json_content
@@ -270,45 +269,9 @@ REF_READ_COLUMNS = (("Extracted from", "source"), ("Characters read", "chars_rea
                     ("Answer cut, complete rows kept (Y/N)", "salvaged"))
 
 
-def _ensure_extraction_columns() -> None:
-    stmts = [
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_json JSONB",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_at TIMESTAMP",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_attempts INTEGER DEFAULT 0",
-        # Paramètres épidémiologiques extraits PAR ARTICLE. La règle de la maison : le
-        # travail par article est mis en cache sur sa ligne (comme pico_json et
-        # concepts_json), et seule la réduction est refaite. Cette extraction ne cachait
-        # rien et renvoyait au modèle les mêmes résumés à chaque régénération.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS epi_params_json JSONB",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS epi_params_at TIMESTAMP",
-        # Le lien d'accès ouvert rendu par Unpaywall. Il était écrit dans `url` en
-        # posant `has_fulltext = true`, sans stocker une ligne de texte : le panneau
-        # annonçait « texte intégral récupéré » pour une adresse.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS oa_url TEXT",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS oa_url_found_at TIMESTAMP",
-        # Tentatives d'annotation des concepts. Sans ce compteur, un article qu'aucun
-        # passage ne sait annoter restait « manquant » et relançait un passage payant à
-        # chaque affichage de la carte des concepts, jusqu'à quarante fois par page.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS concepts_attempts INTEGER DEFAULT 0",
-        # L'article est EN COURS de lecture par un passage (Cost PR C) : un seul appel payé à
-        # la fois par article, quels que soient le passage et le scénario. Pris et rendu par
-        # `_claim_article` et `_release`, ignoré passé EXTRACTION_CLAIM_STALE_S. Sans index : la prise
-        # reste une mise à jour HOT, et seul le démarrage parcourt la colonne.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_claimed_at TIMESTAMP",
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_claimed_by TEXT",
-        # Les appels de cet article qui ont dépassé leur délai, d'affilée. Un délai dépassé est
-        # facturé (la réponse a été écrite, en partie au moins) sans compter de tentative, et
-        # l'article revenait à chaque passage : au bout de _MAX_TIMEOUTS, ses tentatives sont
-        # épuisées d'un coup, et seul `retry_given_up` le rend.
-        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_timeouts INTEGER DEFAULT 0",
-    ]
-    _exec_ddl_isolated(stmts, "_ensure_extraction_columns")
-
-
-try:
-    _ensure_extraction_columns()
-except Exception as _e:                                       # noqa: BLE001 - never blocks startup
-    logger.warning(f"_ensure_extraction_columns: {_e}")
+# The per-article columns of the extraction (extraction_json, epi_params_json, oa_url,
+# concepts_attempts...) are created at startup: schema_boot._ensure_extraction_columns,
+# with the other columns that requests read (audit A5-32).
 
 
 # ─────────────────────────────────────────────────────────────────────────────

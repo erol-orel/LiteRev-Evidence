@@ -277,12 +277,17 @@ def test_no_reader_of_the_text_held_probes_the_chunks():
     import inspect
     from api import assistant, corpus, gesica, review, scenarios, variables_of_interest as V
     for fn in (assistant.ask_stream_filtered, scenarios.get_user_scenario_corpus, review.get_user_scenario_prisma,
-               gesica.get_scenario_detail, gesica.get_corpus_stats_by_year_named, corpus.get_fulltext_stats,
-               V._head_counts):
+               gesica.get_scenario_detail, V._head_counts):
         src = inspect.getsource(fn)
         assert "chunk_type = 'fulltext_section'" not in src, fn.__name__
         assert "has_fulltext_chunk_sql(" in src, fn.__name__
         assert "d.has_fulltext IS TRUE" not in src, fn.__name__
+    # The Stats tab's full-text figures (WP-16 moved the heatmap to api/corpus.py and wrote
+    # both readers as SQL constants): the flag, never the chunks.
+    for name in ("FULLTEXT_BY_SOURCE_SQL", "SCENARIO_MATRICES_SQL"):
+        sql = getattr(corpus, name)
+        assert S.has_fulltext_chunk_sql("d") in sql and "document_chunk" not in sql, name
+        assert "d.has_fulltext IS TRUE" not in sql, name
     modality = dict(V._VALUE_SOURCES)["has_fulltext"]
     assert "has_fulltext_chunk" in modality and "d.has_fulltext IS" not in modality
 

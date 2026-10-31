@@ -182,7 +182,7 @@ def seeded(db_conn):
                     "scenario_id TEXT, document_id BIGINT, "
                     "PRIMARY KEY (scenario_id, document_id))")
         created = ensure_document_columns(cur)
-        main._ensure_score_pass_table()               # created on demand by the app, needed below
+        main._ensure_scoring_tables()                 # created at startup by the app, needed below
         for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
                          ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
             cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")

@@ -869,6 +869,12 @@ def test_the_relaunch_respects_a_running_job_and_the_launcher_clears_the_mark(sc
 
 
 def test_the_background_worker_runs_the_relaunch_every_cycle():
-    worker = inspect.getsource(SB.startup_event)
+    # The cycle of the worker (WP-17): the free abstract backfill first, whatever the key;
+    # the relaunch of the budget-paused pipelines once the key is there, before any paid step.
+    worker = inspect.getsource(SB._enrichment_cycle)
     assert "relaunch_budget_paused_pipelines()" in worker
-    assert worker.index("relaunch_budget_paused_pipelines()") < worker.index("_backfill_abstracts_once(")
+    assert worker.index("_backfill_abstracts_once(") < worker.index("if not openai_key:")
+    assert (worker.index("if not openai_key:") < worker.index("relaunch_budget_paused_pipelines()")
+            < worker.index("background_embedding_sql()") < worker.index("background_pico_sql()"))
+    # The loop hands each cycle the record the admin monitor reads (`_new_cycle_record`).
+    assert "_enrichment_cycle(_did)" in inspect.getsource(SB._background_enrichment_worker)

@@ -16,6 +16,9 @@ os.environ.setdefault("OPENAI_API_KEY", "")
 # No background side effects in the tests: no UMAP warm-up at startup, no automatic
 # full pipeline after a corpus build (the tests stub or drive the workers themselves).
 os.environ.setdefault("WARM_ON_STARTUP", "0")
+# Nor the background enrichment worker: its abstract backfill no longer waits for an OpenAI
+# key (WP-17), so a test entering the app's lifespan would query Europe PMC behind its back.
+os.environ.setdefault("ENRICHMENT_WORKER_ON_STARTUP", "0")
 os.environ.setdefault("AUTO_PIPELINE_AFTER_SEARCH", "0")
 # No daily cost ceiling unless a test sets one: the fake answers of the tests are recorded in
 # the test database, and a ceiling read from it would make a test depend on what earlier runs
@@ -169,7 +172,12 @@ def ensure_document_columns(cur) -> bool:
                      # 'pending', ce qui détruisait les inclusions manuelles qu'une
                      # restriction de portée avait recouvertes.
                      ("prior_screening_status", "VARCHAR(20)"),
-                     ("prior_screening_reason", "TEXT")):
+                     ("prior_screening_reason", "TEXT"),
+                     # The score attempts of a link, created at startup only
+                     # (schema_boot._ensure_scoring_tables): relevance no longer adds them
+                     # on the fly when a test rebuilt the table without them (WP-17).
+                     ("score_attempts", "INTEGER DEFAULT 0"),
+                     ("score_failed_reason", "TEXT")):
         cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
     # "We hold the full text" is a stored column the database keeps right through triggers on
     # `document_chunk` (`has_fulltext_chunk`): a table created here, or by an earlier test,

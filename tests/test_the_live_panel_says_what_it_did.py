@@ -258,11 +258,18 @@ def test_the_strategy_cache_key_carries_the_prompt_version():
 
 # ── A2-06: the library check is indexed ──────────────────────────────────────
 def test_the_library_check_uses_indexed_lookups():
+    """Both halves of the check fold to lower case, as the panel compares them, and each
+    reads its expression index: `ix_litdoc_external_id_lower` since WP-17, which is what let
+    the external id be folded again without scanning the table (the index part of A2-06)."""
+    sql = SRC.library_check_sql()
+    assert "LOWER(external_id) = ANY(CAST(:eids AS text[]))" in sql
+    assert "LOWER(doi) = ANY(CAST(:dois AS text[]))" in sql
     src = inspect.getsource(SRC._federated_live_search)
-    assert "external_id = ANY(CAST(:eids AS text[]))" in src
-    assert "LOWER(doi) = ANY(CAST(:dois AS text[]))" in src
-    assert "LOWER(external_id) = ANY" not in src
+    assert "text(library_check_sql())" in src
+    assert 'ext_ids.add(str(r["external_id"]).strip().lower())' in src
     assert "ix_litdoc_doi_lower ON literature_document (LOWER(doi))" in SB._DOI_LOWER_INDEX_SQL
+    assert dict(SB.LIBRARY_INDEXES)["ix_litdoc_external_id_lower"].endswith(
+        "ix_litdoc_external_id_lower ON literature_document (LOWER(external_id))")
 
 
 def test_the_new_doi_index_is_built_without_blocking_writes():

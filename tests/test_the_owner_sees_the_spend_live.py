@@ -775,8 +775,9 @@ def test_the_background_worker_keeps_a_state_record_the_monitor_reads(admin_key,
         with SB._WORKER_STATE_LOCK:
             SB._WORKER_STATE.clear()
             SB._WORKER_STATE.update(saved)
-    # The worker itself writes it: each phase, then the cycle's summary and its pause.
-    src = inspect.getsource(SB.startup_event)
+    # The worker itself writes it: each phase, then the cycle's summary and its pause. Its
+    # cycle and its loop live beside the startup since WP-17 (`_enrichment_cycle`).
+    src = inspect.getsource(SB._enrichment_cycle) + inspect.getsource(SB._background_enrichment_worker)
     for phase in ("relaunch", "abstract_backfill", "embedding", "pico", "sleeping", "no_openai_key"):
         assert f'phase="{phase}"' in src, phase
     # Its pause: the common one, else either role it calls (embeddings, the PICO's "bulk").

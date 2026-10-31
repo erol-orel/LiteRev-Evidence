@@ -153,30 +153,10 @@ def _fallback_text(row: dict) -> str:
 SCORE_MAX_ATTEMPTS = _env_int("SCORE_MAX_ATTEMPTS", 3, 1)
 
 
-def _ensure_score_columns() -> None:
-    """Les colonnes de comptage des essais existent-elles ? Elles sont posées au démarrage
-    (api/scenarios.py), mais pas sur une base montée après coup ni sur une table que des
-    tests reconstruisent. Le catalogue est interrogé à chaque fois plutôt que mémorisé :
-    une réponse gardée en mémoire survivait à la reconstruction de la table, et la
-    requête suivante tombait sur une colonne absente. Jamais bloquant."""
-    try:
-        with engine.begin() as _c:
-            have = {r[0] for r in _c.execute(text(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_name = 'article_scenarios' "
-                "AND column_name IN ('score_attempts', 'score_failed_reason')"))}
-            if "score_attempts" not in have:
-                _c.execute(text("ALTER TABLE article_scenarios "
-                                "ADD COLUMN IF NOT EXISTS score_attempts INTEGER DEFAULT 0"))
-            if "score_failed_reason" not in have:
-                _c.execute(text("ALTER TABLE article_scenarios "
-                                "ADD COLUMN IF NOT EXISTS score_failed_reason TEXT"))
-    except Exception as _e:                                  # noqa: BLE001 - jamais bloquant
-        logger.warning(f"_ensure_score_columns: {_e}")
-
-
 def _not_given_up_sql(link: str = "asn") -> str:
-    _ensure_score_columns()
+    """L'article a encore des essais. Les colonnes d'essais naissent au démarrage
+    (schema_boot._ensure_scoring_tables) : elles étaient vérifiées au catalogue à chaque
+    appel, deux fois par lot du repli et dans le statut du rerank (audit A3-08). Pur."""
     return f"COALESCE({link}.score_attempts, 0) < {int(SCORE_MAX_ATTEMPTS)}"
 
 
@@ -192,34 +172,9 @@ def _not_given_up_sql(link: str = "asn") -> str:
 # La règle, désormais : on ne recalcule TOUT que si la question a changé depuis le
 # dernier balayage complet ; sinon on ne comble que les manques. Un rescore demandé à la
 # main par un relecteur reste complet, lui : qui clique veut tout refaire.
-#: La même DDL est jouée au démarrage par api/schema_boot.py (liste de démarrage), qui
-#: précède ce module dans l'ordre d'import : la création à la demande ci-dessous n'est
-#: qu'un filet pour une base plus ancienne.
-SCORE_PASS_DDL = (
-    """CREATE TABLE IF NOT EXISTS scenario_score_pass (
-        scenario_id VARCHAR(64) NOT NULL,
-        kind        VARCHAR(16) NOT NULL,
-        query_sha   VARCHAR(40) NOT NULL,
-        updated_at  TIMESTAMP NOT NULL DEFAULT NOW(),
-        PRIMARY KEY (scenario_id, kind)
-    )""",
-    # Le vecteur de la question, gardé avec l'empreinte du texte plongé (audit A3-11) :
-    # chaque passage complet replongeait la question, et un vecteur à peine différent
-    # marquait tous les scores « changés » et déplaçait le corpus.
-    "ALTER TABLE scenario_score_pass ADD COLUMN IF NOT EXISTS query_vector TEXT",
-)
-
-
-def _ensure_score_pass_table() -> None:
-    """La table qui retient quelle question a produit les scores. Créée à la demande,
-    jamais bloquante : sans elle, on retombe sur un balayage complet, l'ancien usage."""
-    for _sql in SCORE_PASS_DDL:
-        try:
-            with engine.begin() as _c:
-                _c.execute(text(_sql))
-        except Exception as _e:                              # noqa: BLE001 - jamais bloquant
-            logger.warning(f"_ensure_score_pass_table: {_e}")
-
+#: La table qui retient quelle question a produit les scores (`scenario_score_pass`) naît
+#: au démarrage (schema_boot._ensure_scoring_tables) : elle était recréée ici, à chaque
+#: lecture ou écriture d'un balayage (audit A3-08).
 
 #: La ligne de `scenario_score_pass` qui porte le vecteur de la question (sa `kind`).
 QUERY_VECTOR_KIND = "query_vector"
@@ -436,7 +391,6 @@ def needs_full_score_pass(scenario_id: str, query: str, kind: str) -> bool:
     sinon un relecteur qui réécrit la phrase du scénario laisserait l'empreinte de la
     stratégie en place, et les scores qui répondent à l'ancienne question ne seraient
     jamais refaits."""
-    _ensure_score_pass_table()
     query = scoring_query_text(scenario_id, query)
     try:
         with engine.connect() as _c:
@@ -461,7 +415,6 @@ def note_full_score_pass(scenario_id: str, query: str, kind: str, scored_sha: st
     l'extraction payait le sous-ensemble pertinent de l'ancienne question, et le scénario
     n'était jamais rescoré sur la nouvelle (`needs_full_score_pass` la disait faite). Tout
     appelant qui tient le rapport la passe ; sans elle, la question est résolue ici."""
-    _ensure_score_pass_table()
     query = scoring_query_text(scenario_id, query)
     sha = scored_sha or score_query_sha(query)
     try:
@@ -535,7 +488,6 @@ def forget_score_passes(scenario_id: str) -> None:
     d'eux-mêmes. Oublié avec les balayages, il était replongé à chaque « Recalculer
     scores », un vecteur à peine différent marquait chaque score « changé », le corpus
     bougeait et un article au bord du seuil pouvait changer de côté (audit A3-11)."""
-    _ensure_score_pass_table()
     try:
         with engine.begin() as _c:
             _c.execute(text("DELETE FROM scenario_score_pass WHERE scenario_id = :sid AND kind <> :qv"),
@@ -547,7 +499,6 @@ def forget_score_passes(scenario_id: str) -> None:
 def _note_score_attempts(scenario_id: str, doc_ids: list, reason: str) -> None:
     """Compter un essai manqué sur ces articles, avec sa raison. Jamais d'erreur : c'est
     de la comptabilité, elle ne doit pas faire échouer un passage de scoring."""
-    _ensure_score_columns()
     if not doc_ids:
         return
     try:
@@ -564,7 +515,6 @@ def _note_score_attempts(scenario_id: str, doc_ids: list, reason: str) -> None:
 
 def _clear_score_attempts(scenario_id: str, doc_ids: list | None = None) -> None:
     """Oublier les essais manqués : le score est tombé, ou on repart de zéro à la demande."""
-    _ensure_score_columns()
     try:
         with engine.begin() as _c:
             if doc_ids:
@@ -1654,75 +1604,8 @@ def _rerank_final_entry(n_cosine: int, ce: dict, cos: dict | None = None) -> dic
     return entry
 
 
-def _ensure_scenario_settings_table():
-    """Table pour stocker les paramètres par scénario (seuil, etc.).
-
-    `similarity_threshold` n'a PLUS de valeur par défaut : la DDL écrivait 0.45 dans toute
-    ligne créée pour une autre raison (cache de visualisation, seuil de rerank, découpage),
-    si bien que « jamais choisi » se lisait « choisi 0.45 », et qu'un changement du seuil
-    de départ n'aurait jamais atteint ces scénarios. Rien n'est stocké tant qu'une personne
-    n'a pas réglé le seuil, et `similarity_threshold_set_at` date ce réglage (cf.
-    scenario_store.threshold_chosen_sql)."""
-    with engine.begin() as conn:
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS scenario_settings (
-                scenario_id     VARCHAR(80) PRIMARY KEY,
-                similarity_threshold FLOAT,
-                rerank_threshold     FLOAT DEFAULT 0,
-                evidence_brief_json  JSONB DEFAULT NULL,
-                brief_generated_at   TIMESTAMP DEFAULT NULL,
-                variables_json       JSONB DEFAULT NULL,
-                variables_validated  BOOLEAN DEFAULT FALSE,
-                variables_generated_at TIMESTAMP DEFAULT NULL,
-                updated_at           TIMESTAMP DEFAULT NOW()
-            )
-        """))
-        # Ajoutée après coup : la table existe déjà en production, donc le CREATE ci-dessus
-        # ne la crée pas et la colonne doit être posée séparément. NULL vaut 0, soit la
-        # porte d'avant, pour tous les scénarios déjà là.
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS rerank_threshold FLOAT DEFAULT 0"))
-        # Idempotent : sans défaut, DROP DEFAULT ne fait rien.
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ALTER COLUMN similarity_threshold DROP DEFAULT"))
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS similarity_threshold_set_at TIMESTAMP"))
-        # La date du dernier mouvement du sous-ensemble pertinent. Aucune autre date ne
-        # bouge quand une passe de scoring écrit un score, si bien qu'un résultat payé
-        # (clustering, carte des concepts, actions) serait servi comme neuf après un
-        # mouvement que personne n'a vu passer. Cf. `mark_corpus_moved`.
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS corpus_moved_at TIMESTAMP"))
-        # La date du dernier constat que le spec actif est TOUJOURS celui de ce corpus (son
-        # évidence n'a pas bougé, cf. `variables._confirm_spec_is_current`). À part de
-        # `variables_generated_at`, qui reste la date d'écriture ou de validation du spec :
-        # l'onglet Variables l'affiche comme « validé par un relecteur humain le », et la
-        # réécrire à chaque réutilisation datait une validation que personne n'avait faite.
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP"))
-        # La taille de l'échantillon d'audit du double aveugle, pris sous le seuil (0 = éteint).
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS double_blind_below_sample INTEGER DEFAULT 0"))
-        # Le dernier passage d'extraction : son départ et sa fin. Un départ sans fin, sans
-        # job en mémoire, dit qu'un redémarrage l'a coupé (cf. api/extraction.py).
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_started_at TIMESTAMP"))
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_finished_at TIMESTAMP"))
-        # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
-        # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
-        # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et
-        # l'extraction ne paie rien (`scenario_store.scores_stale_sql`, `mark_scoring_question`).
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_question_sha VARCHAR(40)"))
-        conn.execute(text(
-            "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS scores_stale_since TIMESTAMP"))
-    logger.info("Table scenario_settings vérifiée/créée.")
-
-try:
-    _ensure_scenario_settings_table()
-except Exception as _e:
-    logger.warning(f"_ensure_scenario_settings_table: {_e}")
+# `scenario_settings` naît au démarrage, avant les colonnes que d'autres modules lui
+# ajoutent : schema_boot._ensure_scenario_settings_table.
 
 
 def _embed_query_vector(query: str) -> str | None:
