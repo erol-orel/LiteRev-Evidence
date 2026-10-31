@@ -1464,3 +1464,50 @@ a.document_id = l.canonical_id`), clear the copied decisions on the kept links (
 screening columns were empty before), then unmark the notices
 (`UPDATE literature_document d SET is_duplicate = FALSE, canonical_id = NULL FROM
 document_merge_log l WHERE l.merged_at = :at AND d.id = l.duplicate_id`).
+
+## 22. Every route needs a key, and each user has its own (31 October 2026)
+
+Until 31 October 2026 every GET answered without a key: the list of scenarios with their names
+and queries, their counts, their CSV exports and the brief PDF, to anyone who knew the address.
+The owner asked for a key on everything and one key per user, the scenarios not shared.
+
+**Who sees what.**
+
+- The **master key** (`WRITE_API_KEY`) sees and does everything, as before.
+- A **user key** (`lrk_...`) sees the shared library (the articles, the corpus statistics, the
+  helpers of a new search, the assistant over the library) and the scenarios its user owns:
+  those it creates, and those the owner hands it. A scenario of another user, or one made
+  before the keys, answers 404 to it, as if it did not exist; a route that acts on the whole
+  server answers 403 (the list is `_USER_ROUTES` in `api/core.py`: what is not there and is not
+  a scenario's own route stays the master key's).
+- Without a key, or with a wrong or revoked one, every route but `/health` answers 401, and the
+  interface shows its access key screen.
+
+**Issuing a key.** Open the app with `#admin` (the admin key), section "Users and keys": a name
+and an optional email, then "Issue a key". The key is shown **once**: copy it and send it to the
+user. Only its SHA-256 and its first ten characters are kept (`api_users`). The user pastes it in
+the access key screen, kept on their device if they tick the box.
+
+**Revoking a key.** Same section, "Revoke": the key stops working at once (the gate's 30-second
+memory is cleared); the user's scenarios stay, and the master key still sees them.
+
+**Handing a scenario over.** Same section, "Who sees each scenario": the scenarios created before
+the keys are the master key's alone; choosing a user moves one to that user's list (and out of
+nobody else's: the master key keeps seeing everything).
+
+**Scripts and tools.** Every call needs the key now: `scripts/preflight_demo.py` and
+`scripts/demo_corpus.py` take `--api-key`; `scripts/audit_scenario.py` and
+`scripts/bench_scenario.py` read `LITEREV_API_KEY` (or `WRITE_API_KEY`); the deploy's smoke test
+reads the master key from `/etc/literev-api.env`, without printing it. The local demo tour puts
+its key in the browser; the remote tour of the live site runs without one, so that it can only
+read (`tests/test_demo_video.py`), and it now meets the access key screen: filming the live site
+waits for a read-only key.
+
+**Known limits.**
+
+- The library is shared: an article a user's search brings in is an article of the library, and
+  another user's search can find it. A PDF added by hand to a scenario becomes such an article.
+- The dashboard's per-scenario figures (`/corpus/fulltext-stats`, `/corpus/stats/by-year/named`)
+  name every scenario: they stay the master key's until they are filtered per user.
+- `ACCESS_GATE=0` turns the gate off, for the test suite only (`tests/conftest.py`); a user key
+  then opens nothing, since nothing would bound it.

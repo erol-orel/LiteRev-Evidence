@@ -4,6 +4,7 @@ import { useI18n } from "../i18n/LanguageProvider";
 import { extractionDatasetUrl, fetchReviewSummary } from "../lib/api";
 import type { ReviewStatus, ReviewSummary } from "../lib/api";
 import { kappaBand, share } from "../lib/extraction";
+import { KeyedDownloadLink } from "./KeyedDownloadLink";
 
 const BAR: Record<ReviewStatus, string> = {
   accepted: "bg-brand-500", edited: "bg-sky-400", rejected: "bg-rose-400/70", conflict: "bg-gold-400", unreviewed: "bg-white/10",
@@ -93,10 +94,10 @@ export function ReviewSummaryCard({ scenarioId, reviewer, onReviewer, tick }: {
       )}
 
       <div className="flex flex-wrap items-center gap-3">
-        <a href={extractionDatasetUrl(scenarioId)} download
+        <KeyedDownloadLink href={extractionDatasetUrl(scenarioId)}
           className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] text-white/70 hover:bg-white/10 transition">
           <Download size={10} />{T("dataset")}
-        </a>
+        </KeyedDownloadLink>
         <span className="text-[10px] text-white/35">{T("datasetHint")}</span>
       </div>
     </div>

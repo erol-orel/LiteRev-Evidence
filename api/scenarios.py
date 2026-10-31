@@ -15,8 +15,8 @@ from fastapi import Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
-from .core import (_msg, _norm_lang, app, client_ip, engine, logger,
-                   require_api_key, register_job_registry)
+from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger,
+                   require_api_key, require_scenario_access, register_job_registry)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
     CORPUS_PAGE_DEFAULT,
@@ -237,6 +237,23 @@ def _ensure_user_scenarios_table() -> None:
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS is_system BOOLEAN DEFAULT FALSE",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS hidden BOOLEAN DEFAULT FALSE",
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS title TEXT",
+            # Les clés par utilisateur (api/core.py, `access_refusal`) : le propriétaire d'un
+            # scénario et d'un dossier. NULL : la clé maîtresse seule les voit, ce que sont
+            # tous les scénarios d'avant les clés, jusqu'à ce que le panneau d'administration
+            # en donne un à un utilisateur.
+            """CREATE TABLE IF NOT EXISTS api_users (
+                id           VARCHAR(40)  PRIMARY KEY,
+                name         VARCHAR(255) NOT NULL,
+                email        VARCHAR(255),
+                key_hash     CHAR(64)     NOT NULL UNIQUE,
+                key_prefix   VARCHAR(16)  NOT NULL,
+                created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                last_used_at TIMESTAMPTZ,
+                revoked_at   TIMESTAMPTZ
+            )""",
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(40)",
+            "ALTER TABLE user_scenario_folders ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(40)",
+            "CREATE INDEX IF NOT EXISTS ix_user_scenarios_owner_user ON user_scenarios (owner_user_id)",
         )
         # Cache PERSISTANT des stratégies booléennes : même requête (clé normalisée) →
         # MÊME booléen, de façon déterministe, à travers les requêtes, les redémarrages
@@ -753,10 +770,10 @@ def _purge_duplicate_searches(conn) -> list[tuple[str, list[str]]]:
         SELECT id FROM user_scenarios
         WHERE pinned = false AND folder_id IS NULL
           AND id NOT IN (
-            SELECT DISTINCT ON (query, mode, sub_queries, combinator) id
+            SELECT DISTINCT ON (owner_user_id, query, mode, sub_queries, combinator) id
             FROM user_scenarios
             WHERE pinned = false AND folder_id IS NULL
-            ORDER BY query, mode, sub_queries, combinator, created_at DESC
+            ORDER BY owner_user_id, query, mode, sub_queries, combinator, created_at DESC
           )
         UNION
         SELECT u.id FROM user_scenarios u
@@ -764,6 +781,7 @@ def _purge_duplicate_searches(conn) -> list[tuple[str, list[str]]]:
           AND EXISTS (
             SELECT 1 FROM user_scenarios p
             WHERE p.pinned = true AND p.query = u.query AND p.mode = u.mode
+              AND p.owner_user_id IS NOT DISTINCT FROM u.owner_user_id
               AND p.sub_queries IS NOT DISTINCT FROM u.sub_queries
               AND COALESCE(p.combinator, '') = COALESCE(u.combinator, '')
           )
@@ -779,7 +797,7 @@ def _purge_duplicate_searches(conn) -> list[tuple[str, list[str]]]:
 
 
 @app.get("/user-scenarios")
-def list_user_scenarios() -> list[dict[str, Any]]:
+def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
     """Liste tous les scénarios utilisateur (recherches sauvegardées), au format de leur
     carte (`_user_scenario_to_gesica_format`).
 
@@ -791,6 +809,8 @@ def list_user_scenarios() -> list[dict[str, Any]]:
     models (`_scenario_card_extras`). The article count is the stored one: the list
     aggregated every link of every scenario, joined to the documents, on each page open,
     and then ran two more queries per scenario (audit A4-18)."""
+    # Une clé d'utilisateur ne voit que ses scénarios ; la clé maîtresse, tous (api/core.py).
+    _caller = caller_of(request)
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT
@@ -803,8 +823,9 @@ def list_user_scenarios() -> list[dict[str, Any]]:
                 COALESCE(us.article_count, 0) AS article_count,
                 us.sub_queries, us.combinator
             FROM user_scenarios us
+            {'WHERE us.owner_user_id = :uid' if _caller.kind == 'user' else ''}
             ORDER BY us.pinned DESC, us.created_at DESC
-        """), {"new_hours": relaunch_new_scenario_hours()}).mappings().all()
+        """), {"new_hours": relaunch_new_scenario_hours(), "uid": _caller.user_id}).mappings().all()
         decided, models = _scenario_card_extras(conn)
     return [_user_scenario_to_gesica_format(dict(r), decided, models) for r in rows]
 
@@ -815,6 +836,8 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     """Crée ou met à jour un scénario utilisateur depuis une recherche sauvegardée.
     Pour les recherches récentes (non épinglées, sans dossier), upsert par query+mode
     afin d'éviter l'accumulation de doublons lors des relances de recherche."""
+    # Le scénario est à la clé qui le crée (api/core.py) ; la clé maîtresse : à personne.
+    _uid = caller_of(request).user_id
     import uuid
     # Une correction proposée en attente ne vaut que pour l'écran de recherche : elle n'est
     # jamais enregistrée avec la stratégie du scénario (le choix a déjà été fait).
@@ -850,15 +873,17 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
             pinned_existing = conn.execute(text("""
                 SELECT id FROM user_scenarios
                 WHERE query = :query AND mode = :mode AND pinned = true AND folder_id IS NULL
+                  AND owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
                 ORDER BY created_at DESC LIMIT 1
-            """), {"query": payload.query, "mode": payload.mode}).scalar()
+            """), {"query": payload.query, "mode": payload.mode, "uid": _uid}).scalar()
             if pinned_existing:
                 return _user_scenario_to_gesica_format(_get_user_scenario_or_404(pinned_existing))
             existing = conn.execute(text("""
                 SELECT id FROM user_scenarios
                 WHERE query = :query AND mode = :mode AND pinned = false AND folder_id IS NULL
+                  AND owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
                 ORDER BY created_at DESC LIMIT 1
-            """), {"query": payload.query, "mode": payload.mode}).scalar()
+            """), {"query": payload.query, "mode": payload.mode, "uid": _uid}).scalar()
             if existing:
                 conn.execute(text("""
                     UPDATE user_scenarios
@@ -888,8 +913,9 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                 WHERE query = :query AND mode = :mode AND pinned = false AND folder_id IS NULL
                   AND sub_queries IS NOT DISTINCT FROM CAST(:sub_queries AS jsonb)
                   AND COALESCE(combinator, '') = COALESCE(:combinator, '')
+                  AND owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
                 ORDER BY created_at DESC LIMIT 1
-            """), {"query": payload.query, "mode": payload.mode,
+            """), {"query": payload.query, "mode": payload.mode, "uid": _uid,
                    "sub_queries": json.dumps(payload.sub_queries) if payload.sub_queries else None,
                    "combinator": payload.combinator}).scalar()
             if existing:
@@ -919,8 +945,8 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     new_id = "usr-" + str(uuid.uuid4()).replace("-", "")[:12]
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip)
-            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip)
+            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip, owner_user_id)
+            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip, :owner_user_id)
         """), {
             "id": new_id,
             "name": payload.name,
@@ -935,6 +961,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
             "combinator": payload.combinator if payload.sub_queries else None,
             "owner_email": payload.owner_email,
             "created_ip": client_ip(request) if request is not None else None,
+            "owner_user_id": _uid,
         })
         # La question lue à la recherche suit le scénario NEUF, pour que ce sur quoi les
         # scores jugeront soit ce que l'utilisateur a vu et accepté. Sur ce chemin
@@ -1026,7 +1053,8 @@ def set_user_scenario_owner(scenario_id: str, payload: ScenarioOwnerIn,
 
 
 @app.get("/user-scenarios/by-owner")
-def list_user_scenarios_by_owner(email: str, _: None = Depends(require_api_key)) -> list[dict[str, Any]]:
+def list_user_scenarios_by_owner(email: str, request: Request = None,
+                                 _: None = Depends(require_api_key)) -> list[dict[str, Any]]:
     """Liste les scénarios appartenant à un email (« mes scénarios »).
 
     Protégé par clé API : à la différence du listing GLOBAL (public, sans email),
@@ -1037,11 +1065,14 @@ def list_user_scenarios_by_owner(email: str, _: None = Depends(require_api_key))
     e = _clean_email(email)
     if not e:
         return []
+    caller = caller_of(request)
     with engine.connect() as conn:
         rows = conn.execute(text(
             "SELECT id, name, query, created_at, article_count FROM user_scenarios "
-            "WHERE owner_email = :e ORDER BY created_at DESC"
-        ), {"e": e}).mappings().all()
+            "WHERE owner_email = :e "
+            + ("AND owner_user_id = :uid " if caller.kind == "user" else "")
+            + "ORDER BY created_at DESC"
+        ), {"e": e, "uid": caller.user_id}).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -1137,17 +1168,20 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
 # ── Dossiers (folders) ────────────────────────────────────────────────────────
 
 @app.get("/user-scenario-folders")
-def list_folders() -> list[dict[str, Any]]:
-    """Liste tous les dossiers de scénarios utilisateur."""
+def list_folders(request: Request = None) -> list[dict[str, Any]]:
+    """Liste les dossiers de scénarios utilisateur : tous pour la clé maîtresse, les siens pour
+    une clé d'utilisateur (api/core.py)."""
+    caller = caller_of(request)
     with engine.connect() as conn:
-        rows = conn.execute(text("""
+        rows = conn.execute(text(f"""
             SELECT f.id, f.name, f.color, f.sort_order, f.created_at,
                    COUNT(s.id) AS scenario_count
             FROM user_scenario_folders f
             LEFT JOIN user_scenarios s ON s.folder_id = f.id
+            {'WHERE f.owner_user_id = :uid' if caller.kind == 'user' else ''}
             GROUP BY f.id, f.name, f.color, f.sort_order, f.created_at
             ORDER BY f.sort_order ASC, f.created_at DESC
-        """)).mappings().all()
+        """), {"uid": caller.user_id}).mappings().all()
     return [
         {
             "id": r["id"],
@@ -1162,15 +1196,17 @@ def list_folders() -> list[dict[str, Any]]:
 
 
 @app.post("/user-scenario-folders", status_code=201)
-def create_folder(payload: FolderIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def create_folder(payload: FolderIn, request: Request = None,
+                  _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Crée un nouveau dossier."""
     import uuid
     new_id = "fld-" + str(uuid.uuid4()).replace("-", "")[:12]
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO user_scenario_folders (id, name, color, sort_order)
-            VALUES (:id, :name, :color, :sort_order)
-        """), {"id": new_id, "name": payload.name, "color": payload.color, "sort_order": payload.sort_order})
+            INSERT INTO user_scenario_folders (id, name, color, sort_order, owner_user_id)
+            VALUES (:id, :name, :color, :sort_order, :uid)
+        """), {"id": new_id, "name": payload.name, "color": payload.color, "sort_order": payload.sort_order,
+               "uid": caller_of(request).user_id})
     with engine.connect() as conn:
         row = conn.execute(text("SELECT id, name, color, sort_order, created_at FROM user_scenario_folders WHERE id = :id"), {"id": new_id}).mappings().first()
     # Réponse construite sur les valeurs connues (insérées) : robuste même si le
@@ -1182,9 +1218,23 @@ def create_folder(payload: FolderIn, _: None = Depends(require_api_key)) -> dict
     }
 
 
+def _require_folder_access(request: Request, folder_id: str) -> None:
+    """Le dossier d'un autre utilisateur n'existe pas pour une clé d'utilisateur : 404."""
+    caller = caller_of(request)
+    if caller.kind != "user":
+        return
+    with engine.connect() as conn:
+        owner = conn.execute(text("SELECT owner_user_id FROM user_scenario_folders WHERE id = :id"),
+                             {"id": folder_id}).first()
+    if owner is None or owner[0] != caller.user_id:
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+
+
 @app.patch("/user-scenario-folders/{folder_id}")
-def patch_folder(folder_id: str, payload: FolderIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def patch_folder(folder_id: str, payload: FolderIn, request: Request = None,
+                 _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Renomme ou recolore un dossier."""
+    _require_folder_access(request, folder_id)
     with engine.begin() as conn:
         result = conn.execute(text("""
             UPDATE user_scenario_folders
@@ -1209,8 +1259,10 @@ def patch_folder(folder_id: str, payload: FolderIn, _: None = Depends(require_ap
 
 
 @app.delete("/user-scenario-folders/{folder_id}")
-def delete_folder(folder_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def delete_folder(folder_id: str, request: Request = None,
+                  _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Supprime un dossier (les scénarios sont conservés, leur folder_id devient NULL)."""
+    _require_folder_access(request, folder_id)
     with engine.begin() as conn:
         # Désassocier les scénarios
         conn.execute(text("UPDATE user_scenarios SET folder_id = NULL WHERE folder_id = :id"), {"id": folder_id})
@@ -2405,7 +2457,7 @@ def get_user_scenario_counts(scenario_id: str) -> dict[str, Any]:
 
 
 @app.get("/activity")
-def get_activity() -> dict[str, Any]:
+def get_activity(request: Request = None) -> dict[str, Any]:
     """Recherches et pipelines EN COURS, tous scénarios utilisateur confondus - pour
     l'indicateur global de l'interface, visible sur toutes les pages.
 
@@ -2418,15 +2470,17 @@ def get_activity() -> dict[str, Any]:
     failed / error, marqués interrompus, pour un scénario existant, qui sort donc d'ici
     (cf. schema_boot._relaunch_orphans)."""
     from datetime import datetime as _dt, timezone as _tz
+    caller = caller_of(request)     # une clé d'utilisateur : ses scénarios seulement
     with engine.connect() as conn:
-        rows = conn.execute(text("""
+        rows = conn.execute(text(f"""
             SELECT id, name, query, pinned, populate_status, pipeline_status, pipeline_step,
                    COALESCE(article_count, 0) AS article_count, sub_queries, combinator
             FROM user_scenarios
-            WHERE pipeline_status IN ('running', 'starting') OR populate_status = 'running'
+            WHERE (pipeline_status IN ('running', 'starting') OR populate_status = 'running')
+              {'AND owner_user_id = :uid' if caller.kind == 'user' else ''}
             ORDER BY updated_at DESC
             LIMIT 30
-        """)).mappings().all()
+        """), {"uid": caller.user_id}).mappings().all()
     items: list[dict[str, Any]] = []
     for r in rows:
         pipeline_running = r["pipeline_status"] in ("running", "starting")

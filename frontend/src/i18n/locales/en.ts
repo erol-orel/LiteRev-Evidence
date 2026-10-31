@@ -142,6 +142,26 @@ export const en: Translations = {
       threads: "{n} threads",
       commit: "Version {commit}",
     },
+    users: {
+      title: "Users and keys",
+      intro: "Each user gets their own key and sees only the scenarios they create or that you hand them. The key is shown once, here; only a hash is kept. Your own key sees everything.",
+      name: "Name",
+      email: "Email (optional)",
+      create: "Issue a key",
+      keyOnce: "The key for {name}, shown this once: copy it and send it to them.",
+      copy: "Copy",
+      copied: "Copied",
+      revoke: "Revoke",
+      revokeConfirm: "Revoke the key of {name}? It stops working at once; their scenarios stay, and your key still sees them.",
+      revoked: "revoked",
+      lastUsed: "last used {when}",
+      never: "never used",
+      scenarios: "{n} scenarios",
+      handTitle: "Who sees each scenario",
+      handIntro: "A scenario created before the keys is yours alone. Hand one to a user and it moves to their list.",
+      masterOnly: "Only your key",
+      empty: "No user yet.",
+    },
     limits: {
       title: "Limits",
       intro: "Changed here, they apply without a restart and win over the server's file until \"back to server value\".",
@@ -261,10 +281,10 @@ export const en: Translations = {
     },
   },
   header: {
-    adminKeyActive: "Admin key",
+    adminKeyActive: "Access key",
     readOnly: "Read-only",
     adminKeyActiveTooltip:
-      "Admin key active on this device - click to remove it",
+      "Your access key is on this device - click to remove it",
     adminKeySetTooltip:
       "Set the admin key (X-API-Key) to enable writes",
     languageLabel: "Language",
@@ -279,9 +299,17 @@ export const en: Translations = {
     demoVideoOpen: "Open the video file",
     demoVideoClose: "Close",
     removeKeyConfirm:
-      "Remove the admin key from this device? Writes will be disabled (read-only).",
+      "Remove your access key from this device? LiteRev will ask for it again.",
     setKeyPrompt:
       "Admin key (X-API-Key) - paste your write key. It stays on this device (localStorage).",
+  },
+  accessKey: {
+    title: "Access key",
+    body: "LiteRev needs your access key. Each user has their own, and sees only their own scenarios: ask the owner of this site for one.",
+    placeholder: "Paste your access key",
+    remember: "Remember it on this device",
+    submit: "Open LiteRev",
+    refused: "This key was refused: it is wrong, or it was revoked.",
   },
   common: {
     delete: "Delete",

@@ -140,6 +140,26 @@ export const fr = {
       threads: "{n} threads",
       commit: "Version {commit}",
     },
+    users: {
+      title: "Utilisateurs et clés",
+      intro: "Chaque utilisateur reçoit sa propre clé et ne voit que les scénarios qu'il crée ou que vous lui confiez. La clé ne s'affiche qu'une fois, ici ; seul son condensé est gardé. Votre clé à vous voit tout.",
+      name: "Nom",
+      email: "Email (facultatif)",
+      create: "Émettre une clé",
+      keyOnce: "La clé de {name}, affichée cette seule fois : copiez-la et transmettez-la-lui.",
+      copy: "Copier",
+      copied: "Copiée",
+      revoke: "Révoquer",
+      revokeConfirm: "Révoquer la clé de {name} ? Elle cesse de marcher aussitôt ; ses scénarios restent, et votre clé les voit toujours.",
+      revoked: "révoquée",
+      lastUsed: "utilisée {when}",
+      never: "jamais utilisée",
+      scenarios: "{n} scénarios",
+      handTitle: "Qui voit chaque scénario",
+      handIntro: "Un scénario créé avant les clés n'est qu'à vous. Confiez-le à un utilisateur et il passe dans sa liste.",
+      masterOnly: "Votre clé seule",
+      empty: "Aucun utilisateur pour l'instant.",
+    },
     limits: {
       title: "Limites",
       intro: "Changées ici, elles s'appliquent sans redémarrage et l'emportent sur le fichier du serveur jusqu'à « retour à la valeur du serveur ».",
@@ -259,10 +279,10 @@ export const fr = {
     },
   },
   header: {
-    adminKeyActive: "Clé admin",
+    adminKeyActive: "Clé d'accès",
     readOnly: "Lecture seule",
     adminKeyActiveTooltip:
-      "Clé admin active sur cet appareil - cliquer pour la retirer",
+      "Votre clé d'accès est sur cet appareil - cliquer pour la retirer",
     adminKeySetTooltip:
       "Définir la clé admin (X-API-Key) pour activer les écritures",
     languageLabel: "Langue",
@@ -277,9 +297,17 @@ export const fr = {
     demoVideoOpen: "Ouvrir le fichier vidéo",
     demoVideoClose: "Fermer",
     removeKeyConfirm:
-      "Retirer la clé admin de cet appareil ? Les écritures seront désactivées (lecture seule).",
+      "Retirer votre clé d'accès de cet appareil ? LiteRev la redemandera.",
     setKeyPrompt:
       "Clé admin (X-API-Key) - collez votre clé d'écriture. Elle reste sur cet appareil (localStorage).",
+  },
+  accessKey: {
+    title: "Clé d'accès",
+    body: "LiteRev demande votre clé d'accès. Chaque utilisateur a la sienne et ne voit que ses scénarios : demandez-en une au responsable du site.",
+    placeholder: "Collez votre clé d'accès",
+    remember: "La garder sur cet appareil",
+    submit: "Ouvrir LiteRev",
+    refused: "Cette clé a été refusée : elle est fausse, ou elle a été révoquée.",
   },
   common: {
     delete: "Supprimer",

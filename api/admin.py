@@ -57,6 +57,9 @@ from .core import (
     note_ceiling_lifted,
     redact_keys,
     registered_job_registries,
+    forget_access_cache,
+    hash_user_key,
+    new_user_key,
     require_admin_key,
 )
 
@@ -942,3 +945,124 @@ def delete_admin_limit(name: str) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
     effects = _after([done]) if done else {}
     return {"changed": [done] if done else [], "effects": effects, **_limits_payload()}
+
+
+
+# ─── Users and their keys (per-user keys, api/core.py `access_refusal`) ───────────────────
+# The owner issues a key per user from the admin panel: the key is shown ONCE, in the answer
+# to its creation, and only its SHA-256 and its first characters are kept. A user key sees the
+# shared library and the scenarios it owns; the scenarios made before the keys belong to no
+# one (the master key alone sees them) until they are handed to a user here.
+
+def _user_row(r) -> dict[str, Any]:
+    def _iso(v):
+        return v.isoformat() if v else None
+    return {"id": r["id"], "name": r["name"], "email": r["email"], "key_prefix": r["key_prefix"],
+            "created_at": _iso(r["created_at"]), "last_used_at": _iso(r["last_used_at"]),
+            "revoked_at": _iso(r["revoked_at"]), "scenarios": int(r.get("scenarios") or 0)}
+
+
+@app.get("/admin/users", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def list_api_users() -> dict[str, Any]:
+    """Every user, its key's first characters (never the key, never its hash), when it was
+    last used, whether it is revoked, and how many scenarios it owns."""
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT u.id, u.name, u.email, u.key_prefix, u.created_at, u.last_used_at, u.revoked_at,
+                   (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = u.id) AS scenarios
+            FROM api_users u ORDER BY u.created_at DESC
+        """)).mappings().all()
+    return {"users": [_user_row(r) for r in rows]}
+
+
+@app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin_key)],
+          include_in_schema=False)
+async def create_api_user(request: Request) -> dict[str, Any]:
+    """{name, email?} -> the user and its key, shown this once."""
+    try:
+        body = await request.json()
+    except Exception:                                        # noqa: BLE001
+        body = None
+    name = " ".join(str((body or {}).get("name") or "").split())[:255]
+    email = (str((body or {}).get("email") or "").strip().lower() or None)
+    if not name:
+        raise HTTPException(status_code=422, detail="A name is required")
+    if email and ("@" not in email or len(email) > 255):
+        raise HTTPException(status_code=422, detail="Not an email address")
+    import uuid
+    key = new_user_key()
+    user_id = "usk-" + uuid.uuid4().hex[:12]
+
+    def _insert():
+        with engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO api_users (id, name, email, key_hash, key_prefix) "
+                "VALUES (:id, :name, :email, :h, :p)"),
+                {"id": user_id, "name": name, "email": email, "h": hash_user_key(key), "p": key[:10]})
+            return conn.execute(text("SELECT *, 0 AS scenarios FROM api_users WHERE id = :id"),
+                                {"id": user_id}).mappings().first()
+    row = await run_in_threadpool(_insert)
+    forget_access_cache()
+    logger.info(f"admin: user key issued for {user_id}")
+    return {"user": _user_row(row), "key": key}
+
+
+@app.post("/admin/users/{user_id}/revoke", dependencies=[Depends(require_admin_key)],
+          include_in_schema=False)
+def revoke_api_user(user_id: str) -> dict[str, Any]:
+    """The key stops working at once (the gate's 30-second memory is cleared); the user's
+    scenarios stay, and the master key still sees them."""
+    with engine.begin() as conn:
+        row = conn.execute(text(
+            "UPDATE api_users SET revoked_at = COALESCE(revoked_at, NOW()) WHERE id = :id "
+            "RETURNING *, (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = :id) AS scenarios"),
+            {"id": user_id}).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Unknown user")
+    forget_access_cache()
+    logger.info(f"admin: user key revoked for {user_id}")
+    return {"user": _user_row(row)}
+
+
+@app.get("/admin/scenario-owners", dependencies=[Depends(require_admin_key)], include_in_schema=False)
+def list_scenario_owners() -> dict[str, Any]:
+    """Every user scenario with its owner (None: the master key's alone), for the panel's
+    hand-over list. System scenarios (GESICA) stay the master key's and are not listed."""
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT id, name, owner_user_id, created_at FROM user_scenarios
+            WHERE COALESCE(is_system, FALSE) = FALSE
+            ORDER BY created_at DESC
+        """)).mappings().all()
+    return {"scenarios": [{"id": r["id"], "name": r["name"], "owner_user_id": r["owner_user_id"],
+                           "created_at": r["created_at"].isoformat() if r["created_at"] else None}
+                          for r in rows]}
+
+
+@app.put("/admin/scenario-owners/{scenario_id}", dependencies=[Depends(require_admin_key)],
+         include_in_schema=False)
+async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, Any]:
+    """{user_id: "usk-..." | null}: hand a scenario to a user, or back to the master key alone."""
+    try:
+        body = await request.json()
+    except Exception:                                        # noqa: BLE001
+        body = None
+    user_id = (body or {}).get("user_id") if isinstance(body, dict) else None
+    user_id = str(user_id) if user_id else None
+
+    def _set():
+        with engine.begin() as conn:
+            if user_id and not conn.execute(text("SELECT 1 FROM api_users WHERE id = :id"),
+                                            {"id": user_id}).first():
+                return "no_user"
+            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id"),
+                             {"u": user_id, "id": scenario_id}).rowcount
+            return "ok" if n else "no_scenario"
+    outcome = await run_in_threadpool(_set)
+    if outcome == "no_user":
+        raise HTTPException(status_code=422, detail="Unknown user")
+    if outcome == "no_scenario":
+        raise HTTPException(status_code=404, detail="Unknown scenario")
+    forget_access_cache()
+    logger.info(f"admin: scenario {scenario_id} handed to {user_id or 'the master key'}")
+    return {"scenario_id": scenario_id, "owner_user_id": user_id}

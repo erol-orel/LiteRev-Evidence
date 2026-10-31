@@ -67,6 +67,7 @@ import {
   hasApiKey,
   setApiKey,
   clearApiKey,
+  ACCESS_KEY_REFUSED_EVENT,
   type UserScenario,
   type UserScenarioPipelineStatus,
   type ScenarioFolder,
@@ -105,6 +106,7 @@ import type {
   SearchMode,
   SearchResult,
 } from "./types/search";
+import { AccessKeyScreen } from "./components/AccessKeyScreen";
 
 // Les cinq listes de filtres GESICA (type de source, maladie, type de scénario, zone,
 // catégorie de preuve) ont été retirées de la page de recherche : elles filtraient des
@@ -2007,6 +2009,15 @@ export default function App() {
   // Clé d'écriture admin (X-API-Key). Saisie une fois, stockée en localStorage côté
   // navigateur - jamais dans le bundle public (cf. authHeaders dans lib/api).
   const [apiKeySet, setApiKeySet] = useState<boolean>(() => hasApiKey());
+  // Every API route needs a key since 31 October 2026, one per user (api/core.py,
+  // `access_refusal`): a 401 from the API means the key is missing, wrong or revoked, and the
+  // application shows the access key screen instead of pages it may not fill.
+  const [accessRefused, setAccessRefused] = useState(false);
+  useEffect(() => {
+    const onRefused = () => setAccessRefused(true);
+    globalThis.addEventListener(ACCESS_KEY_REFUSED_EVENT, onRefused);
+    return () => globalThis.removeEventListener(ACCESS_KEY_REFUSED_EVENT, onRefused);
+  }, []);
   // La vidéo de démonstration, ouverte depuis l'en-tête.
   const [showDemo, setShowDemo] = useState(false);
   // The length of the video being played, read from the file itself once it has loaded:
@@ -3016,6 +3027,19 @@ export default function App() {
     { id: "terrain", label: t("nav.terrain"), icon: <Cloud size={14} className="text-brand-400" /> },
     { id: "stats", label: t("nav.stats"), icon: <BarChart2 size={14} /> },
   ];
+
+  if (!apiKeySet || accessRefused) {
+    return (
+      <AccessKeyScreen
+        refused={accessRefused}
+        onSubmit={(key, remember) => {
+          setApiKey(key, remember);
+          // A fresh start with the key: every page loads again, nothing kept from the refusal.
+          globalThis.location?.reload();
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[image:var(--app-shell)] text-white">

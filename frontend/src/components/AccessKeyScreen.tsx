@@ -1,0 +1,54 @@
+import React from "react";
+import { KeyRound } from "lucide-react";
+import { useI18n } from "../i18n/LanguageProvider";
+
+/** The screen LiteRev shows without a key, or after a key was refused.
+ *
+ *  Every API route needs a key since 31 October 2026, and each user has its own (one key per
+ *  user, the scenarios not shared): without one the application has nothing it may show. The
+ *  key stays in this browser, kept across visits only when asked. */
+export function AccessKeyScreen({ refused, onSubmit }: {
+  refused: boolean;
+  onSubmit: (key: string, remember: boolean) => void;
+}) {
+  const { t } = useI18n();
+  const [key, setKey] = React.useState("");
+  const [remember, setRemember] = React.useState(true);
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-[rgb(var(--surface))] px-4">
+      <form
+        className="w-full max-w-md rounded-2xl border border-white/10 bg-white/5 p-6 space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (key.trim()) onSubmit(key.trim(), remember);
+        }}
+      >
+        <h1 className="flex items-center gap-2 text-lg font-semibold text-white">
+          <KeyRound size={18} /> {t("accessKey.title")}
+        </h1>
+        <p className="text-sm text-white/70">{t("accessKey.body")}</p>
+        {refused && <p role="alert" className="text-sm text-rose-300">{t("accessKey.refused")}</p>}
+        <input
+          type="password"
+          autoComplete="off"
+          aria-label={t("accessKey.placeholder")}
+          placeholder={t("accessKey.placeholder")}
+          value={key}
+          onChange={(e) => setKey(e.target.value)}
+          className="w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white placeholder:text-white/40"
+        />
+        <label className="flex items-center gap-2 text-xs text-white/60">
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+          {t("accessKey.remember")}
+        </label>
+        <button
+          type="submit"
+          disabled={!key.trim()}
+          className="w-full rounded-lg bg-brand-500 px-3 py-2 text-sm font-medium text-onsolid disabled:opacity-40"
+        >
+          {t("accessKey.submit")}
+        </button>
+      </form>
+    </div>
+  );
+}

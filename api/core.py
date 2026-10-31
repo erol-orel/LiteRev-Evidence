@@ -8,11 +8,13 @@ from __future__ import annotations
 import logging
 import os
 import re
+import hashlib as _hashlib
 import secrets as _secrets
 import threading
 import time
 import time as _time_mod
 from collections import defaultdict
+from dataclasses import dataclass as _dataclass
 from contextlib import asynccontextmanager as _asynccontextmanager
 from typing import Any
 
@@ -21,7 +23,7 @@ from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import PlainTextResponse
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 
 def _msg(lang, fr: str, en: str) -> str:
@@ -471,7 +473,7 @@ def client_ip(request: Request) -> str:
 #: snapshot), with any method or trailing part:
 #: the middleware gates them before the router (`admin_refusal`). The older /admin/*
 #: maintenance routes take the write key and are not matched.
-ADMIN_PATH = re.compile(r"^/admin/(?:monitor|limits|memory)(?:/.*)?$")
+ADMIN_PATH = re.compile(r"^/admin/(?:monitor|limits|memory|users|scenario-owners)(?:/.*)?$")
 
 
 def _route_path(request: Request) -> str:
@@ -618,6 +620,16 @@ async def rate_limit_middleware(request: Request, call_next):
             from starlette.responses import JSONResponse as _JSONResponse
             status, detail, headers = refused
             return _JSONResponse(status_code=status, content={"detail": detail}, headers=headers or None)
+
+    # Every other route needs a key, the master one or a user's (`access_refusal`): only
+    # /health answers without one, and the admin routes passed their own gate just above.
+    elif access_gate_enabled() and request.method != "OPTIONS" and _route_path(request) != "/health":
+        from starlette.concurrency import run_in_threadpool as _in_thread
+        from starlette.responses import JSONResponse as _JSONResponse
+        refused = await _in_thread(access_refusal, request)
+        if refused is not None:
+            status, detail = refused
+            return _JSONResponse(status_code=status, content={"detail": detail})
 
     # Le plafond du processus sur les routes coûteuses : une adresse qui change ne le remet
     # pas à zéro. La clé d'écriture en dispense (le travail de l'exploitant n'attend pas
@@ -772,7 +784,10 @@ def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     # Comparaison en octets (`key_is_valid`) : `compare_digest` lève TypeError sur une
     # chaîne qui porte un caractère non ASCII, et un en-tête `X-API-Key` mal formé
     # répondait 500 avec sa trace au lieu de 401 (audit A11-16).
-    if not key_is_valid(x_api_key):
+    # Une clé d'utilisateur écrit aussi, sur ses scénarios : le contrôle d'accès, avant le
+    # routeur, a refusé ceux des autres et les routes de tout le serveur (`access_refusal`).
+    # Sans ce contrôle (ACCESS_GATE=0), rien ne la bornerait : elle ne vaut alors rien.
+    if not key_is_valid(x_api_key) and not (access_gate_enabled() and resolve_caller(x_api_key) is not None):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
@@ -939,6 +954,191 @@ def require_admin_key(request: Request, x_admin_key: str | None = Header(default
     if refused is not None:
         status, detail, headers = refused
         raise HTTPException(status_code=status, detail=detail, headers=headers or None)
+
+
+
+# ─── Per-user keys: every read needs a key, a user sees only its own scenarios ──────────
+# Until 31 October 2026 every GET answered without a key: the list of scenarios (names and
+# queries), their counts and their full exports, to anyone. The owner asked for a key on
+# everything and one key per user, so that the users' scenarios are not shared. Two callers:
+#  - the master key (WRITE_API_KEY), which sees and does everything, as before;
+#  - a user key, issued from the admin panel and stored as its SHA-256 only (`api_users`):
+#    it sees the shared library and the scenarios it owns (`user_scenarios.owner_user_id`),
+#    nothing else, and the routes that act on the whole server stay the master's.
+# The scenarios created before the keys have no owner: the master key alone sees them, until
+# the admin panel hands one to a user. /health stays open (the deploy and the monitors read
+# it), and the admin routes keep their own key (X-Admin-Key), gated before this one.
+
+def access_gate_enabled() -> bool:
+    """On unless ACCESS_GATE says 0: the test suite turns it off by default (tests/conftest.py)
+    and the access tests turn it back on. Read at each request."""
+    return (os.getenv("ACCESS_GATE") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+@_dataclass(frozen=True)
+class Caller:
+    kind: str                     # "master" | "user"
+    user_id: str | None = None
+    name: str | None = None
+
+
+MASTER_CALLER = Caller("master")
+USER_KEY_PREFIX = "lrk_"
+_ACCESS_CACHE_TTL_S = 30.0
+_user_keys: dict[str, tuple[float, Caller | None]] = {}
+_scenario_owners: dict[str, tuple[float, str | None]] = {}
+_access_lock = threading.Lock()
+
+
+def hash_user_key(key: str) -> str:
+    """What `api_users` keeps of a key. A key is 32 random bytes, so one SHA-256 suffices:
+    there is no password to stretch, and the lookup stays an index read."""
+    return _hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def new_user_key() -> str:
+    return USER_KEY_PREFIX + _secrets.token_urlsafe(32)
+
+
+def forget_access_cache() -> None:
+    """After a key is issued or revoked, or a scenario changes hands."""
+    with _access_lock:
+        _user_keys.clear()
+        _scenario_owners.clear()
+
+
+def resolve_caller(x_api_key: str | None) -> Caller | None:
+    """The caller a key names, or None. The master key first, compared in bytes; a user key
+    by its hash, kept 30 s in memory (a revocation clears it)."""
+    if key_is_valid(x_api_key):
+        return MASTER_CALLER
+    if not isinstance(x_api_key, str) or not x_api_key.startswith(USER_KEY_PREFIX) or len(x_api_key) > 200:
+        return None
+    digest = hash_user_key(x_api_key)
+    now = time.time()
+    with _access_lock:
+        hit = _user_keys.get(digest)
+    if hit and hit[0] > now:
+        return hit[1]
+    caller = None
+    try:
+        with engine.begin() as conn:
+            row = conn.execute(text(
+                "SELECT id, name FROM api_users WHERE key_hash = :h AND revoked_at IS NULL"),
+                {"h": digest}).first()
+            if row:
+                caller = Caller("user", row[0], row[1])
+                conn.execute(text("UPDATE api_users SET last_used_at = NOW() WHERE id = :id"), {"id": row[0]})
+    except Exception as e:                                   # noqa: BLE001 - no table yet: no user
+        logger.debug(f"resolve_caller: {e}")
+    with _access_lock:
+        _user_keys[digest] = (now + _ACCESS_CACHE_TTL_S, caller)
+    return caller
+
+
+def scenario_owner(scenario_id: str) -> tuple[bool, str | None]:
+    """(the scenario exists among the user scenarios, its owner's id or None). An owner found
+    is kept 30 s; an absence is not kept, so a scenario just created is seen at once."""
+    now = time.time()
+    with _access_lock:
+        hit = _scenario_owners.get(scenario_id)
+    if hit and hit[0] > now:
+        return True, hit[1]
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text("SELECT owner_user_id FROM user_scenarios WHERE id = :id"),
+                               {"id": scenario_id}).first()
+    except Exception:                                        # noqa: BLE001
+        return False, None
+    if row is None:
+        return False, None
+    with _access_lock:
+        _scenario_owners[scenario_id] = (now + _ACCESS_CACHE_TTL_S, row[0])
+    return True, row[0]
+
+
+def caller_of(request: Request | None) -> Caller:
+    """The caller the gate resolved for this request; the master when the gate is off."""
+    caller = getattr(getattr(request, "state", None), "caller", None) if request is not None else None
+    return caller if isinstance(caller, Caller) else MASTER_CALLER
+
+
+def caller_owns(caller: Caller, scenario_id: str | None) -> bool:
+    if caller.kind == "master" or not scenario_id:
+        return caller.kind == "master" or not scenario_id
+    exists, owner = scenario_owner(str(scenario_id))
+    return exists and owner == caller.user_id
+
+
+def require_scenario_access(request: Request | None, scenario_id: str | None) -> None:
+    """For a scenario named in a request BODY (the gate reads paths and query strings only):
+    404 for a user that does not own it, as if it did not exist."""
+    if scenario_id and not caller_owns(caller_of(request), str(scenario_id)):
+        raise HTTPException(status_code=404, detail="Scenario not found")
+
+
+#: A scenario's own routes, under either prefix; `by-owner` is a list, not a scenario.
+_SCENARIO_PATH = re.compile(r"^/(?:user-scenarios|scenarios)/([^/]+)(?:/.*)?$")
+_NOT_A_SCENARIO = frozenset({"by-owner"})
+#: What a user key may call besides its scenarios' routes: the shared library, the helpers of
+#: a new search, its own lists (filtered by their handlers) and the assistant. Everything else
+#: that is not a scenario's route acts on the whole server and stays the master key's.
+_USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
+    ("GET", r"^/user-scenarios$"), ("POST", r"^/user-scenarios$"),
+    ("GET", r"^/user-scenarios/by-owner$"),
+    ("GET", r"^/user-scenario-folders$"), ("POST", r"^/user-scenario-folders$"),
+    ("PATCH", r"^/user-scenario-folders/[^/]+$"), ("DELETE", r"^/user-scenario-folders/[^/]+$"),
+    ("GET", r"^/activity$"),
+    ("POST", r"^/ask$"), ("POST", r"^/ask/stream$"), ("POST", r"^/ask/stream/filtered$"),
+    ("POST", r"^/search-strategy$"), ("POST", r"^/source-query-plan$"),
+    ("POST", r"^/scoring-question$"), ("POST", r"^/search-facets$"),
+    ("POST", r"^/alerts/subscribe$"), ("DELETE", r"^/alerts/unsubscribe$"),
+    ("GET", r"^/codebook/templates$"), ("GET", r"^/corpus/year-bounds$"), ("GET", r"^/corpus/stats$"),
+    ("GET", r"^/study-design-vocabulary$"), ("GET", r"^/documents/[^/]+$"),
+    ("GET", r"^/evidence-summary/[^/]+$"), ("GET", r"^/geo/nuts/status$"), ("GET", r"^/geo/resolve$"),
+    ("GET", r"^/model/connectors$"), ("GET", r"^/model/outcome-templates$"),
+    ("GET", r"^/search/limits$"), ("GET", r"^/sources/health$"), ("GET", r"^/terrain/[^/]+$"),
+    ("GET", r"^/enrichment/status$"), ("GET", r"^/reliefweb/status$"), ("GET", r"^/reliefweb/reports$"),
+))
+#: Global routes a user key may call only for one of its scenarios, named in the query string
+#: (`scenario_id=`, checked above): without it they list the whole server's.
+_USER_ROUTES_FOR_A_SCENARIO = tuple((m, re.compile(p)) for m, p in (
+    ("GET", r"^/enrichment/jobs$"),
+))
+#: Wrong keys per client address: past this many in the window, 429 (a key is 32 random
+#: bytes, so this only spares the database a flood).
+user_key_failures = _FailedAttempts(50, 600)
+
+
+def access_refusal(request: Request) -> tuple[int, str] | None:
+    """Why the gate refuses this request, as (status, detail), or None; on a pass, the caller
+    goes to `request.state.caller`. 401 without a valid key; for a user key, 404 on a scenario
+    it does not own (a scenario of another user does not exist for it) and 403 on a route that
+    acts on the whole server."""
+    ip = client_ip(request)
+    if user_key_failures.blocked(ip):
+        return 429, "Too many refused keys; try again later."
+    caller = resolve_caller(request.headers.get("x-api-key"))
+    if caller is None:
+        user_key_failures.record(ip)
+        return 401, "An access key is required"
+    request.state.caller = caller
+    if caller.kind == "master":
+        return None
+    path, method = _route_path(request), request.method.upper()
+    query = request.query_params
+    for name in ("scenario_id", "sid"):
+        if query.get(name) and not caller_owns(caller, query.get(name)):
+            return 404, "Scenario not found"
+    m = _SCENARIO_PATH.match(path)
+    if m and m.group(1) not in _NOT_A_SCENARIO:
+        return None if caller_owns(caller, m.group(1)) else (404, "Scenario not found")
+    if any(meth == method and rx.match(path) for meth, rx in _USER_ROUTES):
+        return None
+    if query.get("scenario_id") and any(meth == method and rx.match(path)
+                                        for meth, rx in _USER_ROUTES_FOR_A_SCENARIO):
+        return None
+    return 403, "This needs the master key"
 
 
 # Seuil minimal de similarité (cosinus) pour qu'un chunk soit jugé pertinent par

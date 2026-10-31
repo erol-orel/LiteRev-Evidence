@@ -20,6 +20,9 @@ os.environ.setdefault("WARM_ON_STARTUP", "0")
 # key (WP-17), so a test entering the app's lifespan would query Europe PMC behind its back.
 os.environ.setdefault("ENRICHMENT_WORKER_ON_STARTUP", "0")
 os.environ.setdefault("AUTO_PIPELINE_AFTER_SEARCH", "0")
+# The per-user key gate (api/core.py, `access_refusal`) is on in production; off here, so the
+# suite's many key-less reads keep testing what they test. The access tests turn it on.
+os.environ.setdefault("ACCESS_GATE", "0")
 # No daily cost ceiling unless a test sets one: the fake answers of the tests are recorded in
 # the test database, and a ceiling read from it would make a test depend on what earlier runs
 # recorded today (tests/test_a_day_of_openai_costs_ten_dollars.py sets its own).

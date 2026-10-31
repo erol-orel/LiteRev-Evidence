@@ -9,12 +9,12 @@ import os
 import re
 from typing import Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import RAG_MIN_SIMILARITY, _msg, app, engine, logger
+from .core import RAG_MIN_SIMILARITY, _msg, app, engine, logger, require_scenario_access
 from .documents import _llm_lang_directive
 from .scenario_store import (
     DEFAULT_SIMILARITY_THRESHOLD,
@@ -400,11 +400,13 @@ def ask_assistant(payload: AskIn) -> dict[str, Any]:
         }
 
 @app.post("/ask/stream")
-async def ask_stream(payload: StreamAskIn) -> StreamingResponse:
+async def ask_stream(payload: StreamAskIn, request: Request = None) -> StreamingResponse:
     """
     Version streaming (SSE) de l'endpoint /ask.
     Retourne les tokens au fur et à mesure via Server-Sent Events.
     """
+    # Le scénario du corps : une clé d'utilisateur ne lit que les siens (api/core.py).
+    require_scenario_access(request, payload.scenario_id)
     from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI
 
     question = payload.question.strip()
@@ -736,11 +738,13 @@ def user_scenario_rag_assistant(scenario_id: str, payload: AskIn) -> dict[str, A
 # ─── ASSISTANT IA FILTRÉ PAR SEUIL ───────────────────────────────────────────
 
 @app.post("/ask/stream/filtered")
-async def ask_stream_filtered(payload: StreamAskIn):
+async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
     """
     Version de /ask/stream qui filtre les chunks par seuil de similarité
     et priorise les articles validés humainement.
     """
+    # Le scénario du corps : une clé d'utilisateur ne lit que les siens (api/core.py).
+    require_scenario_access(request, payload.scenario_id)
     from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI, MeteredOpenAI as SyncOpenAI
 
     question = payload.question.strip()

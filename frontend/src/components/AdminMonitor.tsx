@@ -37,6 +37,7 @@ import {
 } from "../lib/adminMonitor";
 import { isAdminPause, pauseReasonText } from "../lib/llmPause";
 import { LimitsSection, SettingRow } from "./AdminLimits";
+import { AdminUsers } from "./AdminUsers";
 
 /** What the server said of the stored key: fine, refused (401), or no admin key there (404). */
 type KeyState = "ok" | "refused" | "absent";
@@ -582,6 +583,9 @@ export function AdminMonitor() {
             )}
           </Section>
 
+          <Section title={A("users.title")}>
+            <AdminUsers />
+          </Section>
           <Section title={t("admin.limits.title")}>
             <LimitsSection data={limits} context={context} busyName={busyName} errors={fieldErrors}
               generalError={limitsError} onSave={onSave} onReset={onReset} timeZone={budgetTz} />

@@ -13,8 +13,31 @@ Below, `$BASE` = the API base and `$KEY` = the admin key.
 
 ## Authentication
 
-Mutating endpoints require the **`X-API-Key`** header, compared (constant-time) against the
-running service's `WRITE_API_KEY`. `GET` stats/status endpoints are open.
+**Every route needs a key since 31 October 2026**, reads included: `/health` alone answers
+without one. The key goes in the **`X-API-Key`** header and is one of two kinds:
+
+- the **master key**, the running service's `WRITE_API_KEY` (compared in constant time): it
+  sees and does everything, as before;
+- a **user key** (`lrk_...`), issued from the admin panel (`#admin`, "Users and keys") or by
+  `POST /admin/users`: it sees the shared library and the scenarios its user owns, nothing
+  else. A scenario of another user, or one created before the keys (no owner), answers 404 to
+  it, by path, by query string (`scenario_id=`) and by request body; a route that acts on the
+  whole server (`/admin/*`, `/llm-usage`, `/gesica/*`, `/alerts/subscriptions`, ingest,
+  living review, the dashboard's per-scenario figures) answers 403. Only the key's SHA-256 is
+  stored (`api_users`).
+
+In the tables below, **open** therefore means *any valid key*, and **key** means *the master
+key, or a user key on its own scenario*. Without a key, or with a wrong or revoked one: `401`.
+
+| Method | Path | Auth | Purpose |
+|--------|------|------|---------|
+| GET | `/admin/users` | admin | the users, their key's first characters, last use, revocation, scenarios owned |
+| POST | `/admin/users` | admin | `{name, email?}`: issues a key, returned **once** |
+| POST | `/admin/users/{id}/revoke` | admin | the key stops working at once; the scenarios stay |
+| GET | `/admin/scenario-owners` | admin | every user scenario and its owner (null: the master key's) |
+| PUT | `/admin/scenario-owners/{scenario_id}` | admin | `{user_id \| null}`: hands a scenario to a user, or back |
+
+*admin* = the `X-Admin-Key` header (`ADMIN_API_KEY`), as for `/admin/monitor`.
 
 Read the key from the **running process** - this is authoritative. systemd may inject
 `WRITE_API_KEY` via a drop-in `Environment=` **or a separate `EnvironmentFile=`** (find it with

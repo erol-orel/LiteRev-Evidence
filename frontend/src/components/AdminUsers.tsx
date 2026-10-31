@@ -1,0 +1,156 @@
+import { useCallback, useEffect, useState } from "react";
+import { Copy, KeyRound } from "lucide-react";
+import { useI18n } from "../i18n/LanguageProvider";
+import {
+  createApiUser,
+  fetchApiUsers,
+  fetchScenarioOwners,
+  revokeApiUser,
+  setScenarioOwner,
+  type ApiUser,
+  type ScenarioOwnerRow,
+} from "../lib/adminMonitor";
+
+/** Users and their keys, in the admin panel.
+ *
+ *  Every API route needs a key since 31 October 2026, and each user has its own: it sees only
+ *  the scenarios it creates or that the owner hands it, and the owner's key sees everything.
+ *  A key is shown once, in the answer to its creation; the server keeps its hash only. */
+export function AdminUsers() {
+  const { t } = useI18n();
+  const U = (k: string, vars?: Record<string, string | number>) => {
+    let s = t(`admin.users.${k}`);
+    for (const [name, v] of Object.entries(vars ?? {})) s = s.replace(`{${name}}`, String(v));
+    return s;
+  };
+  const [users, setUsers] = useState<ApiUser[]>([]);
+  const [scenarios, setScenarios] = useState<ScenarioOwnerRow[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [issued, setIssued] = useState<{ name: string; key: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [u, s] = await Promise.all([fetchApiUsers(), fetchScenarioOwners()]);
+      setUsers(u.users);
+      setScenarios(s.scenarios);
+      setError(null);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const issue = async () => {
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    try {
+      const r = await createApiUser(name.trim(), email.trim());
+      setIssued({ name: r.user.name, key: r.key });
+      setCopied(false);
+      setName("");
+      setEmail("");
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async (u: ApiUser) => {
+    if (!window.confirm(U("revokeConfirm", { name: u.name }))) return;
+    try {
+      await revokeApiUser(u.id);
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const handOver = async (scenarioId: string, userId: string) => {
+    try {
+      await setScenarioOwner(scenarioId, userId || null);
+      await load();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const active = users.filter((u) => !u.revoked_at);
+  return (
+    <div className="space-y-3 text-[12px]">
+      <p className="text-white/60">{U("intro")}</p>
+      {error && <p role="alert" className="text-rose-300">{error}</p>}
+      <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); void issue(); }}>
+        <input aria-label={U("name")} placeholder={U("name")} value={name} onChange={(e) => setName(e.target.value)}
+          className="min-w-0 flex-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-white" />
+        <input aria-label={U("email")} placeholder={U("email")} type="email" value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          className="min-w-0 flex-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-white" />
+        <button type="submit" disabled={!name.trim() || busy}
+          className="inline-flex items-center gap-1 rounded-lg bg-brand-500 px-3 py-1 text-onsolid disabled:opacity-40">
+          <KeyRound size={12} /> {U("create")}
+        </button>
+      </form>
+      {issued && (
+        <div className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2">
+          <p className="text-amber-200">{U("keyOnce", { name: issued.name })}</p>
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 flex-1 break-all rounded bg-black/20 px-2 py-1 text-white">{issued.key}</code>
+            <button type="button"
+              onClick={() => { void navigator.clipboard?.writeText(issued.key); setCopied(true); }}
+              className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-white/80">
+              <Copy size={12} /> {copied ? U("copied") : U("copy")}
+            </button>
+          </div>
+        </div>
+      )}
+      {users.length === 0 ? (
+        <p className="text-white/50">{U("empty")}</p>
+      ) : (
+        <ul className="divide-y divide-white/10">
+          {users.map((u) => (
+            <li key={u.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5">
+              <span className="font-medium text-white">{u.name}</span>
+              {u.email && <span className="text-white/50">{u.email}</span>}
+              <code className="text-white/40">{u.key_prefix}…</code>
+              <span className="text-white/50">{U("scenarios", { n: u.scenarios })}</span>
+              <span className="text-white/40">
+                {u.last_used_at ? U("lastUsed", { when: new Date(u.last_used_at).toLocaleString() }) : U("never")}
+              </span>
+              {u.revoked_at ? (
+                <span className="ml-auto text-rose-300">{U("revoked")}</span>
+              ) : (
+                <button type="button" onClick={() => void revoke(u)}
+                  className="ml-auto rounded border border-rose-500/40 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10">
+                  {U("revoke")}
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="space-y-1">
+        <p className="font-medium text-white/80">{U("handTitle")}</p>
+        <p className="text-white/50">{U("handIntro")}</p>
+        <ul className="max-h-64 divide-y divide-white/10 overflow-y-auto">
+          {scenarios.map((s) => (
+            <li key={s.id} className="flex items-center gap-2 py-1">
+              <span className="min-w-0 flex-1 truncate text-white/80" title={s.id}>{s.name}</span>
+              <select aria-label={s.name} value={s.owner_user_id ?? ""}
+                onChange={(e) => void handOver(s.id, e.target.value)}
+                className="rounded border border-white/15 bg-white/5 px-1 py-0.5 text-white">
+                <option value="">{U("masterOnly")}</option>
+                {active.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+              </select>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
