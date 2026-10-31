@@ -337,8 +337,15 @@ def federation(monkeypatch):
         c.execute(text("DELETE FROM literature_document WHERE title LIKE :t"), {"t": f"%exh-{tag}%"})
 
 
-def test_an_exhaustive_search_takes_every_record_the_strategy_matches(federation):
+def test_an_exhaustive_search_takes_every_record_the_strategy_matches(federation, monkeypatch):
+    from api import search as S
     run, fake = federation
+    # HPAI has 45 logical operators, over OpenAlex's cap of 40: sent as it is, it travels in
+    # two parts (`openalex_source_query`), and a split boolean announces no total, its parts
+    # overlapping. The cap raised, it travels whole, the case whose total this test pins.
+    # Alone on a fresh database the test is skipped (the ingestion lacks columns another
+    # test adds), so the stale expectation only failed in the suite's order.
+    monkeypatch.setattr(S, "OPENALEX_MAX_OPERATORS", 1000)
     job = run(force_live=True)
     fig = job.get("prisma_identification") or {}
     by = fig.get("records_by_source") or {}
