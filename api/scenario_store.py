@@ -1293,6 +1293,9 @@ SCENARIO_CHILD_TABLES = (
     "double_blind_suggested",
     "alert_subscriptions",
     "situation_report_scenarios",
+    # Le journal des liens déplacés par la fusion titre + DOI (schema_boot,
+    # merge_title_doi_duplicates) : sans le scénario, rien n'est à remettre.
+    "document_merge_link_log",
 )
 
 
