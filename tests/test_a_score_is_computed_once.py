@@ -20,7 +20,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from api import relevance as R  # noqa: E402
+from api import relevance as R
 
 pytestmark = pytest.mark.skipif(not (os.getenv("DB_URL") or os.getenv("DATABASE_URL")),
                                 reason="pas de base")

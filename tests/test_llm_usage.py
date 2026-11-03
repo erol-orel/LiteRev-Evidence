@@ -320,7 +320,7 @@ def test_the_real_sdk_can_actually_be_instrumented(monkeypatch):
     only symptom would be an empty table next to a real invoice. Skipped where the SDK
     is not installed - CI does not install it - so it guards the machines that matter.
     """
-    openai = pytest.importorskip("openai")
+    pytest.importorskip("openai")
     monkeypatch.setenv("OPENAI_ENABLED", "0")
     client = llm_usage.MeteredOpenAI(api_key="sk-not-a-real-key")
     assert client.chat.completions.create.__name__ == "metered"

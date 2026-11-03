@@ -20,8 +20,8 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from api import pipeline as P  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+from api import pipeline as P
+from api import schema_boot as SB
 
 SID = "usr-test-resume-0001"
 OTHER = "usr-test-resume-0002"

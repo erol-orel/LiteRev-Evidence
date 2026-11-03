@@ -10,8 +10,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from conftest import ensure_document_columns
 
 SID = "usr-prisma-reasons"
 IDS = list(range(9420, 9437))           # 17 articles, a range no other test seeds
@@ -60,7 +60,7 @@ def seeded(db_conn):
         # Fifteen excluded: two share "wrong population", thirteen have a reason each, and
         # one has none. Two more are kept, to show they are not counted.
         reasons = ["wrong population", "wrong population"] + [f"reason {k:02d}" for k in range(12)] + [None]
-        for i, reason in zip(IDS, reasons):
+        for i, reason in zip(IDS, reasons, strict=True):
             cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score, "
                         "screening_status, screening_reason) VALUES (%s, %s, 0.9, 'excluded', %s)",
                         (SID, i, reason))

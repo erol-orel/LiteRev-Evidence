@@ -33,9 +33,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api import scenario_store as S  # noqa: E402
+import main
+from api import relevance as R
+from api import scenario_store as S
 
 
 def test_it_is_off_unless_someone_turns_it_on():

@@ -26,7 +26,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import seir_model as sm  # noqa: E402
+import seir_model as sm
 
 
 # ── 1. La période infectieuse ────────────────────────────────────────────────

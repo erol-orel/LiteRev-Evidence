@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from fastapi import Depends, Query
-from sqlalchemy import text, bindparam
+from sqlalchemy import text
 
 from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, _norm_lang,
                    _openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
@@ -36,8 +36,6 @@ from .search import (
     LIVE_MAX_PER_SOURCE,
     OPENAIRE_MAX_OPERATORS,
     OPENALEX_BISECT_DEPTH,
-    OPENALEX_MAX_OPERATORS,
-    OPENALEX_SPLIT_MAX_PARTS,
     RANKED_PASS_MAX,
     SOURCE_OUTCOMES_COUNTED,
     S2_MAX_QUERY_ENCODED,
@@ -65,7 +63,6 @@ from .search import (
     _parse_boolean_ast,
     _plain_keywords,
     _prisma_identification_figures,
-    _search_local_doc_ids,
     _set_scenario_corpus,
     _shorten_boolean,
     _source_label,
@@ -82,7 +79,6 @@ from .search import (
     pubmed_source_term,
 )
 from .sources import (
-    EPMC_SEARCH_URL,
     NCBI_ESEARCH_CEILING,
     epmc_send,
     _NCBI_LAST,
@@ -1752,7 +1748,7 @@ def _save_source_cache(fetcher: str, query_hash: str, query: str, links: list,
                    "t": json.dumps(dict(totals or {})), "m": json.dumps(dict(meta or {}))})
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"_save_source_cache {fetcher}: {_e}")
-from .scenarios import (_pipeline_job_active, _pipeline_jobs_lock, _pipelines_awaiting_extraction,
+from .scenarios import (_pipeline_job_active, _pipeline_jobs_lock, _pipelines_awaiting_extraction,  # noqa: E402
                         _scenario_counts, _user_scenario_pipeline_jobs, _user_scenario_populate_jobs)
 
 def _run_user_scenario_populate(
@@ -1794,7 +1790,7 @@ def _run_user_scenario_populate(
     SPLIT_MAX_PARTS requêtes.
     `auto_pipeline=False` : ne pas enchaîner le pipeline complet après la recherche.
     """
-    from .relevance import _backfill_title_abstract_chunks, _run_cross_encoder_rerank, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
+    from .relevance import _backfill_title_abstract_chunks, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
     from .relevance import empty_scoring_reason  # lazy, like the line above
     import time as _time
     import xml.etree.ElementTree as ET
@@ -2810,7 +2806,7 @@ def _run_user_scenario_populate(
                     if _ef_key:
                         _ef_data["api_key"] = _ef_key
 
-                    def _efetch_once():
+                    def _efetch_once(_ef_key=_ef_key, _ef_data=_ef_data):
                         # Espacer le DÉMARRAGE de la requête vis-à-vis des autres appels
                         # eutils (verrou partagé), sans tenir le verrou pendant le POST
                         # (lent) afin de ne pas sérialiser PROSPERO/Cochrane.
@@ -2957,7 +2953,7 @@ def _run_user_scenario_populate(
                         # `mailto`, et la clé OpenAlex quand le serveur en a une (`openalex_params`).
                         _oa_params = openalex_params({**_oa_params, "per-page": _oa_batch,
                                                       "cursor": _oa_cursor})
-                    oa_resp = _with_retries(lambda: _requests.get("https://api.openalex.org/works",
+                    oa_resp = _with_retries(lambda _oa_params=_oa_params: _requests.get("https://api.openalex.org/works",
                                                                   params=_oa_params, timeout=20), "OpenAlex")
                     if (_oa_fetched == 0 and 400 <= oa_resp.status_code < 500 and oa_resp.status_code != 429
                             and _oa_depth.get(_ox_q, 0) < OPENALEX_BISECT_DEPTH):
@@ -3066,7 +3062,7 @@ def _run_user_scenario_populate(
             while _cr_fetched < _cr_limit:
                 if _budget_exhausted():
                     break  # budget fédération dépassé - on arrête de paginer
-                cr_resp = _with_retries(lambda: _requests.get(
+                cr_resp = _with_retries(lambda _cr_offset=_cr_offset: _requests.get(
                     "https://api.crossref.org/works",
                     # NB : PAS de sort=published desc ici (contrairement aux autres
                     # sources). Les dates Crossref sont peu fiables : un tri par date
@@ -3134,7 +3130,7 @@ def _run_user_scenario_populate(
             while _ep_fetched < _ep_limit:
                 if _budget_exhausted():
                     break  # budget fédération dépassé - on arrête de paginer
-                ep_resp = _with_retries(lambda: epmc_send(
+                ep_resp = _with_retries(lambda _ep_cursor_mark=_ep_cursor_mark: epmc_send(
                     _requests,
                     # Pas de tri par date : on laisse le tri par PERTINENCE (défaut Europe PMC)
                     # → au plafond de 2000, on garde les plus pertinents et non les plus récents.
@@ -3213,7 +3209,7 @@ def _run_user_scenario_populate(
             while _pp_fetched < _cap_strategy:
                 if _budget_exhausted():
                     break  # budget fédération dépassé
-                _pp_resp = _with_retries(lambda: epmc_send(
+                _pp_resp = _with_retries(lambda _pp_cursor=_pp_cursor: epmc_send(
                     _requests,
                     # Par PERTINENCE (le tri par défaut d'Europe PMC), comme toutes les bases
                     # qui le permettent : au plafond, on garde les préprints les plus
@@ -3332,7 +3328,7 @@ def _run_user_scenario_populate(
                     _p = {"query": _s2_bool, "fields": _fields}
                     if _tok:
                         _p["token"] = _tok
-                    _r = _with_retries(lambda: _requests.get(
+                    _r = _with_retries(lambda _p=_p: _requests.get(
                         "https://api.semanticscholar.org/graph/v1/paper/search/bulk",
                         params=_p, headers=s2_headers_paced(), timeout=25), "Semantic Scholar", retry_429=False)
                     if _r.status_code == 429:
@@ -3360,7 +3356,7 @@ def _run_user_scenario_populate(
                     if _budget_exhausted():
                         break
                     _bulk = min(100, _cap - _off)
-                    _r = _with_retries(lambda: _requests.get(
+                    _r = _with_retries(lambda _off=_off, _bulk=_bulk: _requests.get(
                         "https://api.semanticscholar.org/graph/v1/paper/search",
                         params={"query": _plain_q, "offset": _off, "limit": _bulk, "fields": _fields},
                         headers=s2_headers_paced(), timeout=20,
@@ -3405,7 +3401,7 @@ def _run_user_scenario_populate(
                 while _fetched < _cap_strategy:
                     if _budget_exhausted():
                         break
-                    _r = _with_retries(lambda: _requests.get(
+                    _r = _with_retries(lambda _dq=_dq, _page=_page: _requests.get(
                         f"https://doaj.org/api/search/articles/{_ulib.quote(_dq, safe='')}",
                         params={"pageSize": 100, "page": _page}, timeout=20,
                     ), "DOAJ")
@@ -3475,7 +3471,7 @@ def _run_user_scenario_populate(
                                "countTotal": "true"}
                     if _ct_token:
                         _params["pageToken"] = _ct_token
-                    _r = _with_retries(lambda: _requests.get("https://clinicaltrials.gov/api/v2/studies",
+                    _r = _with_retries(lambda _params=_params: _requests.get("https://clinicaltrials.gov/api/v2/studies",
                                                              params=_params, timeout=20), "ClinicalTrials.gov")
                     _r.raise_for_status()
                     _payload = _r.json()
@@ -3517,7 +3513,7 @@ def _run_user_scenario_populate(
                 _bulk = min(100, _cap_strategy - _core_fetched)
                 # Le booléen ENTIER, quelle que soit sa longueur : il voyage dans le corps
                 # JSON d'un POST, qu'aucune limite d'URL ne concerne (cf. `_core_q`).
-                _r = _with_retries(lambda: _requests.post(
+                _r = _with_retries(lambda _bulk=_bulk, _core_offset=_core_offset: _requests.post(
                     "https://api.core.ac.uk/v3/search/works",
                     headers={"Authorization": f"Bearer {_core_key}"},
                     json={"q": _core_q, "limit": _bulk, "offset": _core_offset},
@@ -3566,7 +3562,7 @@ def _run_user_scenario_populate(
                     if _budget_exhausted():
                         break
                     _bulk = min(100, _cap_strategy - _ax_start)
-                    _r = _with_retries(lambda: _requests.get(
+                    _r = _with_retries(lambda _axq=_axq, _ax_start=_ax_start, _bulk=_bulk: _requests.get(
                         "http://export.arxiv.org/api/query",
                         params={"search_query": _axq, "start": _ax_start, "max_results": _bulk},
                         timeout=25,
@@ -3623,7 +3619,7 @@ def _run_user_scenario_populate(
                 while _fetched < _cap_strategy:
                     if _budget_exhausted():
                         break
-                    _r = _with_retries(lambda: _requests.get(
+                    _r = _with_retries(lambda _oaq=_oaq, _cursor=_cursor: _requests.get(
                         "https://api.openaire.eu/graph/v2/researchProducts",
                         params={"search": _oaq, "pageSize": 50, "cursor": _cursor},
                         headers={"Accept": "application/json"}, timeout=25,

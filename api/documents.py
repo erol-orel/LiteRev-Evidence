@@ -182,8 +182,8 @@ def _strategy_is_degraded(strategy: object, query: str | None = None) -> bool:
 # Ce que la correction change, concrètement : une revue systématique n'est plus « Forte »
 # par sa seule forme. Sur un corpus réel, 108 revues d'études observationnelles
 # s'affichaient comme preuves fortes alors qu'il ne contenait que 2 essais randomisés.
-from .study_design import design_case as _design_case, grade_case as _grade_case
-from .study_design import (LEVEL_HIGH, LEVEL_LOW, LEVEL_MODERATE, LEVEL_VERY_LOW,
+from .study_design import design_case as _design_case, grade_case as _grade_case  # noqa: E402
+from .study_design import (LEVEL_HIGH, LEVEL_LOW, LEVEL_MODERATE, LEVEL_VERY_LOW,  # noqa: E402
                            classify as _classify_design, grade_level as _grade_level)
 
 _STUDY_DESIGN_CASE = _design_case("d")

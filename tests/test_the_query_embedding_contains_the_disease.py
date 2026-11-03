@@ -20,7 +20,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import relevance as R  # noqa: E402
+from api import relevance as R
 
 #: La forme de la requête de production : quatre blocs d'exposition en OU, longs, PUIS le
 #: bloc des virus, le tout bien au-delà de 2 000 caractères.

@@ -32,9 +32,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import extraction as X  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import main
+from api import extraction as X
+from conftest import ensure_document_columns, patch_app
 
 S1, S2 = "usr-sim-one-call-a", "usr-sim-one-call-b"
 A, B, C, D, E, F, XS, H = range(9401, 9409)

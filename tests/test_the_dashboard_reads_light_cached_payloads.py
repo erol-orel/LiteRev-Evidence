@@ -25,9 +25,9 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
-from api import corpus as C  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api import corpus as C
+from conftest import ensure_document_columns
 
 
 def _client():
@@ -115,7 +115,7 @@ def test_the_cache_serves_a_fresh_payload_without_computing():
     clock = _Clock()
     cache = C.DashboardCache(ttl_s=600, grace_s=600, clock=clock)
     calls = []
-    compute = lambda: calls.append(1) or {"n": len(calls)}  # noqa: E731
+    compute = lambda: calls.append(1) or {"n": len(calls)}
     assert cache.get("k", compute) == {"n": 1}
     clock.t += 599
     assert cache.get("k", compute) == {"n": 1} and len(calls) == 1

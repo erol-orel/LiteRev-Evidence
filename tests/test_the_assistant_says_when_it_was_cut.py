@@ -15,7 +15,7 @@ import pytest
 import llm_usage
 import main
 from api import assistant
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 SID = "usr-assistant-cut-test"
 IDS = (8801, 8802)

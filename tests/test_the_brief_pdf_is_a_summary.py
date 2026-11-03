@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("reportlab")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from conftest import ensure_document_columns
 
 SID = "usr-brief-pdf-summary"
 FROM = 9800

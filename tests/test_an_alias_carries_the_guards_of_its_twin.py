@@ -15,9 +15,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from fastapi.responses import RedirectResponse  # noqa: E402
-from fastapi.routing import APIRoute  # noqa: E402
+import main
+from fastapi.responses import RedirectResponse
+from fastapi.routing import APIRoute
 
 GESICA = "/gesica/scenarios/{scenario_id}"
 USER = "/user-scenarios/{scenario_id}"
@@ -78,7 +78,7 @@ def _pairs():
 
 def test_every_alias_has_the_guards_of_its_twin():
     missing = []
-    for method, path, route, twin_path, twin in _pairs():
+    for method, path, route, _twin_path, twin in _pairs():
         if _guards(route) != _guards(twin):
             missing.append(f"{method} {path}: {sorted(_guards(route))} vs twin {sorted(_guards(twin))}")
     assert not missing, "\n".join(missing)
@@ -86,7 +86,7 @@ def test_every_alias_has_the_guards_of_its_twin():
 
 def test_every_alias_has_the_bounds_of_its_twin():
     drift = []
-    for method, path, route, twin_path, twin in _pairs():
+    for method, path, route, _twin_path, twin in _pairs():
         mine, theirs = _bounds(route), _bounds(twin)
         for name in mine.keys() & theirs.keys():
             if mine[name] != theirs[name]:

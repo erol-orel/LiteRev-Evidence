@@ -16,8 +16,8 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main  # noqa: E402
-from api import learning  # noqa: E402
+import main
+from api import learning
 
 SID = "queue-learns"
 R1, R2 = "R-4444", "R-5555"

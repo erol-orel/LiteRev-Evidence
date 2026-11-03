@@ -25,8 +25,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as R  # noqa: E402
+import main
+from api import relevance as R
 
 SID = "rerank-cov"
 
@@ -572,7 +572,6 @@ def test_a_pass_that_succeeded_carries_no_error():
 def test_a_provider_error_that_carries_a_key_is_redacted_before_it_is_served():
     """A provider's error text can quote the URL it called, and an URL can carry a key. The
     repository's rule is that no key value is ever printed, stored or served."""
-    import os
 
     from api.core import URL_KEY_SETTINGS
     from api.relevance import _cosine_entry

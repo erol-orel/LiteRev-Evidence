@@ -19,7 +19,7 @@ import pytest
 
 pytest.importorskip("sklearn")
 
-from api import clustering as C  # noqa: E402
+from api import clustering as C
 
 WORDS = "influenza surveillance wastewater hospital vaccination outbreak model cohort trial".split()
 

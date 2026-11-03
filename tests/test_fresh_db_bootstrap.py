@@ -228,8 +228,6 @@ def test_every_schema_statement_starts_with_sql():
 
 def test_fresh_database_serves_every_required_endpoint(fresh_db):
     """The whole point: build from scratch, boot the real app, hit the real routes."""
-    import sqlalchemy as sa
-    from fastapi.testclient import TestClient
 
     _apply_schema(fresh_db)
 
@@ -375,7 +373,6 @@ print("RESULT " + json.dumps(out))
 
 def test_ddl_helper_isolates_failures(fresh_db):
     """One failing statement must not roll back the ones that succeeded before it."""
-    import sqlalchemy as sa
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     script = r"""

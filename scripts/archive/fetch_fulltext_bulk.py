@@ -28,7 +28,6 @@ import json
 import logging
 import os
 import re
-import sys
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -572,7 +571,6 @@ def process_document(row: dict, args: argparse.Namespace, engine) -> dict:
     doi = row.get("doi") or ""
     pmid = row.get("pmid") or ""
     openalex_id = row.get("openalex_id") or ""
-    source = row.get("source") or ""
     title = row.get("title") or ""
 
     result = {

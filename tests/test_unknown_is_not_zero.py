@@ -21,7 +21,7 @@ import json
 import pytest
 
 import main
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 SID = "usr-unknown-not-zero"
 OTHER = "usr-unknown-not-zero-other"

@@ -26,8 +26,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import api.sources as S  # noqa: E402
-from api.sources import EPMC_SEARCH_URL, epmc_query  # noqa: E402
+import api.sources as S
+from api.sources import EPMC_SEARCH_URL, epmc_query
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 HPAI = ('( ("Environmental Exposure"[mh] OR "Occupational Exposure"[mh] '

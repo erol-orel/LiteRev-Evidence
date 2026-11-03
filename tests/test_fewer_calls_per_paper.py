@@ -22,10 +22,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402,F401
-from api import codebook  # noqa: E402
-from api import extraction  # noqa: E402
+import llm_usage
+import main  # noqa: F401
+from api import codebook
+from api import extraction
 
 PAPER = ("Outbreak of HPAI A(H5N1) in poultry. Among veterinary staff, 7 of 7 were not vaccinated "
          "against seasonal influenza. No antibodies against H5N1 were detected in 11 sera.")

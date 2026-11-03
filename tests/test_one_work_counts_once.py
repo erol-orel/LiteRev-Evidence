@@ -19,7 +19,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from api.documents import doi_kind, doi_work_key, same_work_doi_match, same_work_survivors  # noqa: E402
+from api.documents import doi_kind, doi_work_key, same_work_doi_match, same_work_survivors
 
 TITLE = "live poultry exposure and public response to influenza a h7n9 in urban and rural china"
 

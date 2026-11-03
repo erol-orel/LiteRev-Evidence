@@ -16,9 +16,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.scenario_store import CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api.scenario_store import CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX
+from conftest import ensure_document_columns
 
 SID = "usr-page-bound-test"
 LONG = 9971

@@ -20,11 +20,11 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import gesica as G  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api import sources as SRC  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+from api import gesica as G
+from api import relevance as R
+from api import sources as SRC
+from conftest import patch_app
 
 SID = "usr-ce-switch-0001"
 

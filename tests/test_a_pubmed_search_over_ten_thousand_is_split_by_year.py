@@ -25,10 +25,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api import sources as S  # noqa: E402
+import main
+from api import sources as S
 
 # 23,000 records from 1950 to 2026, more each decade, as a real literature grows. Every
 # 25th record of a year (but the last) is also dated the next year: e-published in one,
@@ -146,7 +146,7 @@ def test_a_query_announcing_23000_is_read_whole_in_slices_under_the_ceiling():
     assert all(s["count"] <= 10_000 and s["kept"] == s["count"] and not s["capped"] for s in slices), slices
     # The slices cover every year once, oldest first, from an open past to an open future.
     assert slices[0]["from"] is None and slices[-1]["to"] is None
-    for a, b in zip(slices, slices[1:]):
+    for a, b in zip(slices, slices[1:], strict=False):
         assert a["to"] + 1 == b["from"], (a, b)
     # The sum of the slices counts the records that answer two years twice: it is NOT the
     # total, which stays the count of the whole query.

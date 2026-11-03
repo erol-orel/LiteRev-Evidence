@@ -1,4 +1,5 @@
-import os, time
+import os
+import time
 from sqlalchemy import create_engine, text
 e = create_engine(os.environ["DB_URL"])
 TABLES = ("literature_document", "document_chunk", "article_scenarios")
