@@ -10,13 +10,14 @@ import os
 import re
 from typing import Any
 
-from fastapi import Depends, Header, HTTPException, Query
+from fastapi import Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text, bindparam
 
 import lexical_search as _lex
 
-from .core import _norm_lang, app, engine, key_is_valid, logger, require_api_key
+from .core import (_norm_lang, app, engine, key_is_valid, logger, require_api_key,
+                   require_scenario_access)
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors
 from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move,
                              gate_rows_written, has_abstract_sql, relevant_ids_among,
@@ -3436,7 +3437,8 @@ class FacetPreviewIn(BaseModel):
 
 
 @app.post("/search-facets")
-def post_search_facets(payload: FacetPreviewIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def post_search_facets(payload: FacetPreviewIn, request: Request = None,
+                       _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Prévisualise l'appartenance au corpus AVANT de lancer la recherche.
 
     Pour chaque facette (requête principale + sous-requêtes) : détecte le type
@@ -3450,6 +3452,8 @@ def post_search_facets(payload: FacetPreviewIn, _: None = Depends(require_api_ke
     ajoute ensuite des articles des sources externes avant de refixer le corpus."""
     clean = _normalize_sub_queries(payload.sub_queries)
     filters = payload.filters if isinstance(payload.filters, dict) else {}
+    # A scenario named in the filters counts its articles: a user key, its own only.
+    require_scenario_access(request, filters.get("scenario_type"))
     facets: list[dict[str, Any]] = []
     id_sets: list[set] = []
     for sq in clean:

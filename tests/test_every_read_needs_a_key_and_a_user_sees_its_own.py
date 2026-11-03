@@ -133,7 +133,9 @@ def test_a_scenario_in_a_query_string_or_a_body_is_checked_too(gate):
 
 def test_a_user_cannot_act_on_the_whole_server(gate):
     h = {"X-API-Key": A_KEY}
-    for method, path in (("GET", "/llm-usage"), ("GET", "/gesica/scenarios"), ("GET", "/enrichment/jobs"),
+    # The preset list (/gesica/scenarios) is read by the home page: a user key gets it, empty
+    # (tests/test_a_user_counts_only_its_own_scenarios.py); a preset's own routes stay 403.
+    for method, path in (("GET", "/llm-usage"), ("GET", "/gesica/scenarios/x/detail"), ("GET", "/enrichment/jobs"),
                          ("GET", "/alerts/subscriptions"), ("GET", "/corpus/fulltext-stats"),
                          ("POST", "/admin/corpus-maintenance"), ("POST", "/living-review/run"),
                          ("GET", "/openapi.json")):

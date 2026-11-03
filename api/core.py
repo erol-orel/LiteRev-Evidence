@@ -1077,6 +1077,46 @@ def require_scenario_access(request: Request | None, scenario_id: str | None) ->
         raise HTTPException(status_code=404, detail="Scenario not found")
 
 
+def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = None,
+                          scenario_id: str | None = None, param: str = "visible_uid",
+                          ) -> tuple[str, dict[str, Any]]:
+    """The one condition that keeps, of what a list or a count reads over SEVERAL scenarios,
+    the scenarios this caller may see: (SQL to AND into a WHERE or a JOIN, its parameters).
+
+    Name the column that says whose a row is: `owner` for a row that carries its owner
+    (`user_scenarios.owner_user_id`, `user_scenario_folders.owner_user_id`), or `scenario_id`
+    for a row keyed by a scenario (`article_scenarios.scenario_id`). The master key, and the
+    gate turned off, see every scenario ("TRUE"); a user key sees those it owns, and none of
+    another user's, nor those made before the keys (no owner). The shared library is the
+    documents, which this condition never touches.
+
+    Every route that counts or lists over several scenarios at once goes through here, so
+    that the rule is written once (`tests/test_a_user_counts_only_its_own_scenarios.py`)."""
+    caller = who if isinstance(who, Caller) else caller_of(who)
+    if caller.kind != "user":
+        return "TRUE", {}
+    if (owner is None) == (scenario_id is None):
+        raise ValueError("visible_scenarios_sql: name exactly one of owner= or scenario_id=")
+    if owner is not None:
+        return f"{owner} = :{param}", {param: caller.user_id}
+    return (f"{scenario_id} IN (SELECT id FROM user_scenarios WHERE owner_user_id = :{param})",
+            {param: caller.user_id})
+
+
+def visible_scenario_ids(who: Request | Caller | None) -> set[str] | None:
+    """The ids of the scenarios this caller may see, or None for "all of them" (the master
+    key). For a payload computed once for everyone and cached, which a user's answer then
+    filters in Python (`/corpus/stats/by-year/named`): read live, never cached, so that a
+    scenario handed to another user leaves this one's figures at once."""
+    caller = who if isinstance(who, Caller) else caller_of(who)
+    if caller.kind != "user":
+        return None
+    cond, params = visible_scenarios_sql(caller, owner="owner_user_id")
+    with engine.connect() as conn:
+        return {str(r[0]) for r in conn.execute(
+            text(f"SELECT id FROM user_scenarios WHERE {cond}"), params)}
+
+
 #: A scenario's own routes, under either prefix; `by-owner` is a list, not a scenario.
 _SCENARIO_PATH = re.compile(r"^/(?:user-scenarios|scenarios)/([^/]+)(?:/.*)?$")
 _NOT_A_SCENARIO = frozenset({"by-owner"})
@@ -1099,6 +1139,10 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("GET", r"^/model/connectors$"), ("GET", r"^/model/outcome-templates$"),
     ("GET", r"^/search/limits$"), ("GET", r"^/sources/health$"), ("GET", r"^/terrain/[^/]+$"),
     ("GET", r"^/enrichment/status$"), ("GET", r"^/reliefweb/status$"), ("GET", r"^/reliefweb/reports$"),
+    # The home page and the Stats tab read these two lists over every scenario: their
+    # handlers keep a user key's own (`visible_scenarios_sql`). Refused, the home page's
+    # list of scenarios failed as a whole for every user key.
+    ("GET", r"^/gesica/scenarios$"), ("GET", r"^/corpus/stats/by-year/named$"),
 ))
 #: Global routes a user key may call only for one of its scenarios, named in the query string
 #: (`scenario_id=`, checked above): without it they list the whole server's.

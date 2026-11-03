@@ -16,7 +16,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
 from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger,
-                   require_api_key, require_scenario_access, register_job_registry)
+                   require_api_key, require_scenario_access, register_job_registry,
+                   visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
     CORPUS_PAGE_DEFAULT,
@@ -809,8 +810,10 @@ def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
     models (`_scenario_card_extras`). The article count is the stored one: the list
     aggregated every link of every scenario, joined to the documents, on each page open,
     and then ran two more queries per scenario (audit A4-18)."""
-    # Une clé d'utilisateur ne voit que ses scénarios ; la clé maîtresse, tous (api/core.py).
-    _caller = caller_of(request)
+    # Une clé d'utilisateur ne voit que ses scénarios ; la clé maîtresse, tous (api/core.py,
+    # `visible_scenarios_sql`). Les décisions et les modèles des cartes sont lus pour ces
+    # scénarios-là seulement, et non pour tous ceux du serveur.
+    visible, vparams = visible_scenarios_sql(request, owner="us.owner_user_id")
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT
@@ -823,10 +826,11 @@ def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
                 COALESCE(us.article_count, 0) AS article_count,
                 us.sub_queries, us.combinator
             FROM user_scenarios us
-            {'WHERE us.owner_user_id = :uid' if _caller.kind == 'user' else ''}
+            WHERE {visible}
             ORDER BY us.pinned DESC, us.created_at DESC
-        """), {"new_hours": relaunch_new_scenario_hours(), "uid": _caller.user_id}).mappings().all()
-        decided, models = _scenario_card_extras(conn)
+        """), {"new_hours": relaunch_new_scenario_hours(), **vparams}).mappings().all()
+        decided, models = _scenario_card_extras(
+            conn, None if visible == "TRUE" else [str(r["id"]) for r in rows])
     return [_user_scenario_to_gesica_format(dict(r), decided, models) for r in rows]
 
 
@@ -858,6 +862,8 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
         logger.warning(f"purge des doublons à la création : {_e_purge}")
     # Un dossier nommé doit exister : sa clé étrangère levait, d'où un 500 (audit A4-26).
     if payload.folder_id:
+        # Et il doit être à la clé qui range : celui d'un autre utilisateur n'existe pas.
+        _require_folder_access(request, payload.folder_id)
         with engine.connect() as _fc:
             _check_folder(_fc, payload.folder_id)
     # For unpinned auto-saved searches: upsert by query+mode to avoid duplicates.
@@ -1065,14 +1071,13 @@ def list_user_scenarios_by_owner(email: str, request: Request = None,
     e = _clean_email(email)
     if not e:
         return []
-    caller = caller_of(request)
+    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id")
     with engine.connect() as conn:
         rows = conn.execute(text(
             "SELECT id, name, query, created_at, article_count FROM user_scenarios "
-            "WHERE owner_email = :e "
-            + ("AND owner_user_id = :uid " if caller.kind == "user" else "")
-            + "ORDER BY created_at DESC"
-        ), {"e": e, "uid": caller.user_id}).mappings().all()
+            f"WHERE owner_email = :e AND {visible} "
+            "ORDER BY created_at DESC"
+        ), {"e": e, **vparams}).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -1116,9 +1121,13 @@ def delete_user_scenario(scenario_id: str, _: None = Depends(require_api_key)) -
 
 @app.patch("/user-scenarios/{scenario_id}")
 def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str | None = Query(None),
+                        request: Request = None,
                         _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Met à jour le nom, le pin, le mode ou les filtres d'un scénario utilisateur."""
     _get_user_scenario_or_404(scenario_id)
+    if payload.folder_id:
+        # Le dossier d'un autre utilisateur n'existe pas pour une clé d'utilisateur (404).
+        _require_folder_access(request, payload.folder_id)
     updates = []
     params: dict[str, Any] = {"id": scenario_id}
     if payload.name is not None:
@@ -1170,18 +1179,21 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
 @app.get("/user-scenario-folders")
 def list_folders(request: Request = None) -> list[dict[str, Any]]:
     """Liste les dossiers de scénarios utilisateur : tous pour la clé maîtresse, les siens pour
-    une clé d'utilisateur (api/core.py)."""
-    caller = caller_of(request)
+    une clé d'utilisateur (api/core.py). Le nombre de scénarios d'un dossier ne compte, lui
+    aussi, que ceux que la clé voit : la clé maîtresse peut ranger n'importe quel scénario
+    dans n'importe quel dossier."""
+    folders, fparams = visible_scenarios_sql(request, owner="f.owner_user_id")
+    scenarios, sparams = visible_scenarios_sql(request, owner="s.owner_user_id", param="visible_uid_s")
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT f.id, f.name, f.color, f.sort_order, f.created_at,
                    COUNT(s.id) AS scenario_count
             FROM user_scenario_folders f
-            LEFT JOIN user_scenarios s ON s.folder_id = f.id
-            {'WHERE f.owner_user_id = :uid' if caller.kind == 'user' else ''}
+            LEFT JOIN user_scenarios s ON s.folder_id = f.id AND {scenarios}
+            WHERE {folders}
             GROUP BY f.id, f.name, f.color, f.sort_order, f.created_at
             ORDER BY f.sort_order ASC, f.created_at DESC
-        """), {"uid": caller.user_id}).mappings().all()
+        """), {**fparams, **sparams}).mappings().all()
     return [
         {
             "id": r["id"],
@@ -1243,14 +1255,15 @@ def patch_folder(folder_id: str, payload: FolderIn, request: Request = None,
         """), {"id": folder_id, "name": payload.name, "color": payload.color, "sort_order": payload.sort_order})
         if result.rowcount == 0:
             raise HTTPException(status_code=404, detail="Dossier non trouvé")
+    scenarios, sparams = visible_scenarios_sql(request, owner="s.owner_user_id")
     with engine.connect() as conn:
-        row = conn.execute(text("""
+        row = conn.execute(text(f"""
             SELECT f.id, f.name, f.color, f.sort_order, f.created_at, COUNT(s.id) AS scenario_count
             FROM user_scenario_folders f
-            LEFT JOIN user_scenarios s ON s.folder_id = f.id
+            LEFT JOIN user_scenarios s ON s.folder_id = f.id AND {scenarios}
             WHERE f.id = :id
             GROUP BY f.id, f.name, f.color, f.sort_order, f.created_at
-        """), {"id": folder_id}).mappings().first()
+        """), {"id": folder_id, **sparams}).mappings().first()
     return {
         "id": row["id"], "name": row["name"], "color": row["color"],
         "sort_order": row["sort_order"], "scenario_count": row["scenario_count"],
@@ -2470,17 +2483,18 @@ def get_activity(request: Request = None) -> dict[str, Any]:
     failed / error, marqués interrompus, pour un scénario existant, qui sort donc d'ici
     (cf. schema_boot._relaunch_orphans)."""
     from datetime import datetime as _dt, timezone as _tz
-    caller = caller_of(request)     # une clé d'utilisateur : ses scénarios seulement
+    # Une clé d'utilisateur : ses scénarios seulement (api/core.py, `visible_scenarios_sql`).
+    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id")
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT id, name, query, pinned, populate_status, pipeline_status, pipeline_step,
                    COALESCE(article_count, 0) AS article_count, sub_queries, combinator
             FROM user_scenarios
             WHERE (pipeline_status IN ('running', 'starting') OR populate_status = 'running')
-              {'AND owner_user_id = :uid' if caller.kind == 'user' else ''}
+              AND {visible}
             ORDER BY updated_at DESC
             LIMIT 30
-        """), {"uid": caller.user_id}).mappings().all()
+        """), vparams).mappings().all()
     items: list[dict[str, Any]] = []
     for r in rows:
         pipeline_running = r["pipeline_status"] in ("running", "starting")
