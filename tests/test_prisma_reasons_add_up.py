@@ -60,7 +60,7 @@ def seeded(db_conn):
         # Fifteen excluded: two share "wrong population", thirteen have a reason each, and
         # one has none. Two more are kept, to show they are not counted.
         reasons = ["wrong population", "wrong population"] + [f"reason {k:02d}" for k in range(12)] + [None]
-        for i, reason in zip(IDS, reasons, strict=True):
+        for i, reason in zip(IDS, reasons, strict=False):          # the last two are kept: no reason
             cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score, "
                         "screening_status, screening_reason) VALUES (%s, %s, 0.9, 'excluded', %s)",
                         (SID, i, reason))
