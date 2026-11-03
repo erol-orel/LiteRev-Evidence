@@ -31,7 +31,7 @@ from fastapi import Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
 
@@ -726,14 +726,17 @@ def get_index(scenario_id: str | None) -> Index:
     return Index(get_codebook(scenario_id)["nodes"])
 
 
-def _store(scenario_id: str, nodes: list[dict[str, Any]] | None) -> None:
+def _store(scenario_id: str, nodes: list[dict[str, Any]] | None, by: str | None = None) -> None:
+    """Write the scenario's codebook (None: back to the default), and who wrote it
+    (`codebook_by`, WP-39: `core.actor_of`)."""
     payload = json.dumps({"nodes": nodes}, ensure_ascii=False) if nodes else None
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO scenario_settings (scenario_id, codebook_json)
-            VALUES (:sid, CAST(:j AS jsonb))
-            ON CONFLICT (scenario_id) DO UPDATE SET codebook_json = CAST(:j AS jsonb)
-        """), {"sid": scenario_id, "j": payload})
+            INSERT INTO scenario_settings (scenario_id, codebook_json, codebook_by)
+            VALUES (:sid, CAST(:j AS jsonb), :by)
+            ON CONFLICT (scenario_id) DO UPDATE SET codebook_json = CAST(:j AS jsonb),
+                                                    codebook_by = :by
+        """), {"sid": scenario_id, "j": payload, "by": by})
 
 
 def unmapped_labels(scenario_id: str, top: int = 50, offset: int = 0) -> dict[str, Any]:
@@ -790,7 +793,8 @@ def export_codebook(scenario_id: str) -> Response:
 
 
 @app.put("/user-scenarios/{scenario_id}/codebook")
-def write_codebook(scenario_id: str, payload: dict[str, Any], _: None = Depends(require_api_key)) -> dict[str, Any]:
+def write_codebook(scenario_id: str, payload: dict[str, Any], request: Request = None,
+                   _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Write `{"nodes": [...]}` as the scenario's codebook.
 
     `"mode": "add"` keeps the vocabulary already there and folds the nodes into it, which
@@ -806,7 +810,7 @@ def write_codebook(scenario_id: str, payload: dict[str, Any], _: None = Depends(
             nodes, n_added, n_merged = validate_nodes(payload.get("nodes")), 0, 0
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from None
-    _store(scenario_id, nodes)
+    _store(scenario_id, nodes, by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "n_nodes": len(nodes),
             "mode": "add" if add else "replace", "n_added": n_added, "n_merged": n_merged}
 
@@ -821,14 +825,15 @@ async def import_codebook(scenario_id: str, request: Request, _: None = Depends(
         nodes = parse_codebook_csv(body)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from None
-    _store(scenario_id, nodes)
+    _store(scenario_id, nodes, by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "n_nodes": len(nodes)}
 
 
 @app.delete("/user-scenarios/{scenario_id}/codebook")
-def reset_codebook(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def reset_codebook(scenario_id: str, request: Request = None,
+                   _: None = Depends(require_api_key)) -> dict[str, Any]:
     _get_user_scenario_or_404(scenario_id)
-    _store(scenario_id, None)
+    _store(scenario_id, None, by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "default", "n_nodes": len(DEFAULT_NODES)}
 
 
@@ -840,7 +845,7 @@ def read_codebook_templates(lang: str = Query("en", max_length=8)) -> dict[str, 
 
 
 @app.post("/user-scenarios/{scenario_id}/codebook/template/{key}")
-def load_codebook_template(scenario_id: str, key: str,
+def load_codebook_template(scenario_id: str, key: str, request: Request = None,
                            _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Replace the scenario's codebook with a starter.
 
@@ -854,7 +859,7 @@ def load_codebook_template(scenario_id: str, key: str,
         nodes = codebook_template(key)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
-    _store(scenario_id, nodes)
+    _store(scenario_id, nodes, by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "template": key,
             "n_nodes": len(nodes)}
 
@@ -867,7 +872,8 @@ def read_unmapped(scenario_id: str, top: int = Query(50, ge=1, le=500),
 
 
 @app.post("/user-scenarios/{scenario_id}/codebook/synonym")
-def add_synonym(scenario_id: str, payload: dict[str, Any], _: None = Depends(require_api_key)) -> dict[str, Any]:
+def add_synonym(scenario_id: str, payload: dict[str, Any], request: Request = None,
+                _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Map a label as a paper wrote it to a codebook node: adds it as a synonym of
     (sheet, l1, l2). The default codebook is copied into the scenario first."""
     _get_user_scenario_or_404(scenario_id)
@@ -887,6 +893,6 @@ def add_synonym(scenario_id: str, payload: dict[str, Any], _: None = Depends(req
                 f"{sheet} > {l1}" + (f" > {l2}" if l2 else "") + f" already has {_MAX_SYNONYMS} synonyms, "
                 f"the maximum: '{label}' was not added. Split the node, or remove a synonym first."))
         target["synonyms"] = target["synonyms"] + [label]
-    _store(scenario_id, cb["nodes"])
+    _store(scenario_id, cb["nodes"], by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "node": {"sheet": sheet, "l1": l1, "l2": l2},
             "synonyms": target["synonyms"]}

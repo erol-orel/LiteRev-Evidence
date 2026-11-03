@@ -7,11 +7,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import app, engine, require_api_key
+from .core import actor_name_sql, actor_of, app, engine, require_api_key
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
                              corpus_change, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
@@ -170,6 +170,7 @@ def _write_ars_screening(
     *,
     mark_moved: bool = True,
     screened_at: Any = _STAMP,
+    by: str | None = None,
 ) -> int:
     """La décision de screening de CETTE revue, écrite sur son lien (scenario_id,
     document_id) et nulle part ailleurs. Sans effet sur un article qui n'est pas dans le
@@ -194,7 +195,11 @@ def _write_ars_screening(
     date à écrire telle quelle (un retour en arrière remet celle d'avant) ; par défaut
     maintenant, et NULL quand le statut est effacé, au lieu de dater « jugé » un article
     qu'un retour en arrière rend à « jamais jugé ». Renvoie ce que l'écriture a fait au
-    sous-ensemble pertinent (`corpus_change`), pour la marque d'après la boucle."""
+    sous-ensemble pertinent (`corpus_change`), pour la marque d'après la boucle.
+
+    `by` : qui écrit (WP-39), comme `core.actor_of` le dit, posé sur `screened_by` avec la
+    décision ; None quand personne ne l'a demandé (un travail de fond), ou quand un retour
+    en arrière remet un statut d'avant qui n'avait pas d'auteur."""
     before = conn.execute(text(f"""
         SELECT ars.screening_status, {in_gate_sql('ars')} AS inside
         FROM article_scenarios ars
@@ -210,10 +215,11 @@ def _write_ars_screening(
         SET screening_status = :status,
             screening_reason = :reason,
             screening_notes  = :notes,
-            screened_at      = {when_sql}
+            screened_at      = {when_sql},
+            screened_by      = :by
         WHERE ars.scenario_id = :sid AND ars.document_id = :doc_id
         RETURNING {in_gate_sql('ars')} AS inside
-    """), {"status": status, "reason": reason, "notes": notes,
+    """), {"status": status, "reason": reason, "notes": notes, "by": by,
            "sid": scenario_id, "doc_id": document_id, **when}).first()
     # Le côté de la PORTE avant et après : « en attente » et « jamais jugé » s'y lisent
     # pareil, et un statut qui change sans faire entrer ni sortir l'article ne déplace
@@ -231,7 +237,7 @@ def _write_ars_screening(
 
 
 def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: str | None,
-                 was_settled: bool = False) -> tuple[bool | None, str | None]:
+                 was_settled: bool = False, by: str | None = None) -> tuple[bool | None, str | None]:
     """Ce que les deux votes d'un article décident, écrit dans la transaction de l'appelant.
 
     Deux votes : leur accord (le statut commun) ou leur désaccord (`conflict`), et le
@@ -241,7 +247,8 @@ def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: st
 
     Le vote l'écrivait, le changement de vote non : après « inclus, inclus », un relecteur
     qui passait à « exclu » laissait la revue sur « inclus », sans conflit à arbitrer (audit
-    A3-21). Les deux routes passent par ici. Renvoie (accord, statut final)."""
+    A3-21). Les deux routes passent par ici. Renvoie (accord, statut final). `by` : le
+    relecteur dont le vote règle (ou dérègle) la paire, auteur du statut de la revue."""
     params = {"sid": scenario_id, "article_id": article_id}
     if r1 and r2:
         agreement = r1 == r2
@@ -254,7 +261,8 @@ def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: st
         """), {**params, "resolved": agreement, "final": final_status})
         # Le statut final d'un désaccord arbitré dans CETTE revue n'a pas à décider du sort
         # de l'article dans les autres : il s'écrit sur le lien, par scénario.
-        _write_ars_screening(conn, scenario_id, article_id, final_status if agreement else "pending")
+        _write_ars_screening(conn, scenario_id, article_id, final_status if agreement else "pending",
+                             by=by)
         return agreement, final_status
     conn.execute(text("""
         UPDATE article_scenarios
@@ -262,7 +270,7 @@ def _settle_pair(conn, scenario_id: str, article_id: int, r1: str | None, r2: st
         WHERE scenario_id = :sid AND document_id = :article_id
     """), params)
     if was_settled:
-        _write_ars_screening(conn, scenario_id, article_id, "pending")
+        _write_ars_screening(conn, scenario_id, article_id, "pending", by=by)
     return None, None
 
 
@@ -362,15 +370,18 @@ def _audit_pool_sql() -> str:
 def submit_double_blind_decision(
     scenario_id: str,
     payload: DoubleBlindDecisionIn,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """
     Soumet la décision d'un reviewer (1 ou 2) pour le screening double-aveugle.
     Si les deux reviewers ont statué, calcule automatiquement la concordance.
+    Le vote garde la clé qui l'a rendu (`reviewer_N_by`, WP-39), derrière le code.
     """
     if payload.status not in ("included", "excluded", "pending"):
         raise HTTPException(status_code=422, detail="status invalide")
     code = _normalise_reviewer_code(payload.reviewer_code)
+    by = actor_of(request)
 
     with engine.begin() as conn:
         # Vérifier que l'article appartient bien au scénario (via article_scenarios)
@@ -408,13 +419,15 @@ def submit_double_blind_decision(
             UPDATE article_scenarios
             SET {col_status} = :status,
                 {col_reason} = :reason,
-                {col_status.replace('_status', '_decided_at')} = NOW()
+                {col_status.replace('_status', '_decided_at')} = NOW(),
+                {col_status.replace('_status', '_by')} = :by
             WHERE scenario_id = :sid AND document_id = :article_id
               AND {col_status} IS NULL
             RETURNING reviewer_1_status, reviewer_2_status
         """), {
             "status": payload.status,
             "reason": payload.reason,
+            "by": by,
             "sid": scenario_id,
             "article_id": payload.article_id,
         # `.mappings()` : la ligne était lue par son NOM sur un Row de SQLAlchemy 2, qui
@@ -443,7 +456,7 @@ def submit_double_blind_decision(
         r2 = ars_row["reviewer_2_status"]
         # Les deux relecteurs ont statué DANS CE SCÉNARIO : concordance et statut de la
         # revue, par la règle que le changement de vote partage (`_settle_pair`).
-        agreement, final_status = (_settle_pair(conn, scenario_id, payload.article_id, r1, r2)
+        agreement, final_status = (_settle_pair(conn, scenario_id, payload.article_id, r1, r2, by=by)
                                    if (r1 and r2) else (None, None))
 
     # Every decision teaches the queue (api/learning.py), once it is committed.
@@ -466,9 +479,11 @@ def resolve_conflict(
     article_id: int,
     final_status: str,
     arbitrator_notes: str | None = None,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
-    """Résout un conflit entre reviewers (arbitrage par un tiers)."""
+    """Résout un conflit entre reviewers (arbitrage par un tiers). L'arbitre est l'auteur du
+    statut de la revue (`screened_by`, WP-39)."""
     if final_status not in ("included", "excluded"):
         raise HTTPException(status_code=422, detail="final_status doit être 'included' ou 'excluded'")
 
@@ -492,7 +507,8 @@ def resolve_conflict(
         # Le dual-write global a été retiré ici aussi : un arbitrage rendu dans CETTE
         # revue décidait du sort de l'article dans toutes les autres.
         # Statut de screening de cette revue
-        _write_ars_screening(conn, scenario_id, article_id, final_status, notes=arbitrator_notes)
+        _write_ars_screening(conn, scenario_id, article_id, final_status, notes=arbitrator_notes,
+                             by=actor_of(request))
     _learning().schedule_retrain(scenario_id)
     return {"id": article_id, "final_status": final_status, "resolved": True}
 
@@ -584,7 +600,11 @@ def get_user_scenario_conflicts(scenario_id: str) -> list[dict[str, Any]]:
                        AS reviewer_1_code,
                    (SELECT reviewer_code FROM scenario_reviewer sr
                      WHERE sr.scenario_id = ars.scenario_id AND sr.reviewer_index = 2)
-                       AS reviewer_2_code
+                       AS reviewer_2_code,
+                   -- Et la clé derrière chaque vote (WP-39) : le nom de l'utilisateur, ou
+                   -- 'master' ; NULL pour un vote rendu avant que la clé soit notée.
+                   {actor_name_sql('ars.reviewer_1_by')} AS reviewer_1_by_name,
+                   {actor_name_sql('ars.reviewer_2_by')} AS reviewer_2_by_name
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid
@@ -767,6 +787,7 @@ def register_user_scenario_reviewer(
 def change_user_scenario_double_blind_decision(
     scenario_id: str,
     payload: DoubleBlindDecisionIn,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Revenir sur SA propre décision, et dire ce que cela annule.
@@ -788,6 +809,7 @@ def change_user_scenario_double_blind_decision(
         raise HTTPException(status_code=422,
                             detail="status must be included, excluded, pending or undecided")
     code = _normalise_reviewer_code(payload.reviewer_code or "")
+    by = actor_of(request)
     with engine.begin() as conn:
         reviewer = _reviewer_index_for_code(conn, scenario_id, code)
         col = f"reviewer_{reviewer}"
@@ -811,18 +833,19 @@ def change_user_scenario_double_blind_decision(
                 {col}_reason = :reason,
                 {col}_decided_at = NOW(),
                 {col}_changes = COALESCE({col}_changes, 0) + 1,
+                {col}_by = :by,
                 kappa_resolved = FALSE,
                 kappa_final_status = NULL
             WHERE scenario_id = :sid AND document_id = :article_id
             RETURNING reviewer_1_status, reviewer_2_status, {col}_changes AS changes
-        """), {"status": new_status, "reason": payload.reason,
+        """), {"status": new_status, "reason": payload.reason, "by": by,
                "sid": scenario_id, "article_id": payload.article_id}).mappings().first()
         # Dans la MÊME transaction : la paire est réglée de nouveau, et le statut de la revue
         # avec elle ; quand il change de côté, `_write_ars_screening` périme ce que le
         # sous-ensemble pertinent avait produit (cartes, clustering).
         agreement, final_status = _settle_pair(
             conn, scenario_id, payload.article_id, row["reviewer_1_status"], row["reviewer_2_status"],
-            was_settled=bool(before["kappa_final_status"]))
+            was_settled=bool(before["kappa_final_status"]), by=by)
         status_now = conn.execute(text(
             "SELECT screening_status FROM article_scenarios WHERE scenario_id = :sid AND document_id = :aid"),
             {"sid": scenario_id, "aid": payload.article_id}).scalar()
@@ -899,6 +922,7 @@ def resolve_user_scenario_conflict(
     article_id: int,
     final_status: str,
     arbitrator_notes: str | None = None,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Arbitrage d'un désaccord, pour un scénario utilisateur.
@@ -909,13 +933,14 @@ def resolve_user_scenario_conflict(
     alors vrai, `kappa_resolved` passait à vrai, et le kappa comptait une concordance
     que personne n'avait exprimée."""
     _get_user_scenario_or_404(scenario_id)
-    return resolve_conflict(scenario_id, article_id, final_status, arbitrator_notes)
+    return resolve_conflict(scenario_id, article_id, final_status, arbitrator_notes, request)
 
 
 @app.post("/user-scenarios/{scenario_id}/double-blind/decision")
 def submit_user_scenario_double_blind_decision(
     scenario_id: str,
     payload: DoubleBlindDecisionIn,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Décision double-aveugle pour un article d'un scénario utilisateur."""
@@ -928,4 +953,4 @@ def submit_user_scenario_double_blind_decision(
     if not exists:
         raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario utilisateur")
     # Déléguer à l'implémentation existante
-    return submit_double_blind_decision(scenario_id, payload)
+    return submit_double_blind_decision(scenario_id, payload, request)

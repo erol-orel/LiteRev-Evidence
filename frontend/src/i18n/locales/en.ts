@@ -310,6 +310,9 @@ export const en: Translations = {
     remember: "Remember it on this device",
     submit: "Open LiteRev",
     refused: "This key was refused: it is wrong, or it was revoked.",
+    // Who made a reviewer's write (WP-39), next to the labels the screens show.
+    byUser: "by {name}",
+    masterKey: "the master key",
   },
   common: {
     delete: "Delete",

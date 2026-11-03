@@ -49,6 +49,11 @@ systemctl list-timers | grep certbot                  # renewal timer present
 
 ## 2. Rotate `WRITE_API_KEY`
 
+A master key shorter than 32 characters is not refused: the API starts, and logs at each
+start a line beginning `SECURITY: WRITE_API_KEY is shorter than 32 characters`
+(`api/core.py`, `warn_write_key_length`; `journalctl -u literev-api | grep SECURITY`). Rotate
+it then, as below.
+
 ```bash
 sudo cp /etc/literev-api.env /etc/literev-api.env.bak
 NEW=$(openssl rand -hex 32)

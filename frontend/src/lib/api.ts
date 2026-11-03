@@ -2038,7 +2038,9 @@ export interface ExtractionObservation {
   /** The review state over all reviewers, and the fields after their corrections. */
   obs_key?: string;
   review_status?: ReviewStatus;
-  reviews?: { reviewer: string; status: string; edits: Record<string, unknown> | null; note: string | null }[];
+  /** `by_name`: the user whose key wrote the decision, or "master" (WP-39); null before. */
+  reviews?: { reviewer: string; status: string; edits: Record<string, unknown> | null; note: string | null;
+              by_name?: string | null }[];
   effective?: Partial<ExtractionObservation>;
 }
 

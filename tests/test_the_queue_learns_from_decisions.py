@@ -133,6 +133,8 @@ def seeded(db_conn, monkeypatch):
             # (schema_boot._ensure_double_blind_columns), no longer added by the vote (WP-17).
             "reviewer_1_decided_at timestamp, reviewer_2_decided_at timestamp,"
             "reviewer_1_changes integer DEFAULT 0, reviewer_2_changes integer DEFAULT 0,"
+            # Who made each write (WP-39), created at startup like the columns above.
+            "screened_by varchar(40), reviewer_1_by varchar(40), reviewer_2_by varchar(40),"
             "cluster_id integer, cluster_label text,"
             "PRIMARY KEY (scenario_id, document_id))")
         # The embedding column is text here: CI's Postgres has no pgvector, and the

@@ -32,14 +32,14 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, File, Form, HTTPException, UploadFile
+from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 
 from .additions import (MAX_FILE_BYTES, MAX_RECORDS_PER_FILE, TABLE_COLUMNS, _clean, _fold_name,
                         add_records, detect_kind, make_record, parse_bibtex, parse_nbib, parse_ris,
                         year_of)
-from .core import app, engine, logger, require_api_key
+from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key
 from .documents import _normalize_doi, _normalize_title
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
@@ -89,6 +89,10 @@ def _ensure_import_tables() -> None:
                undo        JSONB NOT NULL
            )""",
         "CREATE INDEX IF NOT EXISTS ix_decision_import_scenario ON scenario_decision_import (scenario_id, id DESC)",
+        # Who imported, and who undid (WP-39): `core.actor_of`, the id of a user key or
+        # 'master'. NULL for the imports made before.
+        "ALTER TABLE scenario_decision_import ADD COLUMN IF NOT EXISTS imported_by VARCHAR(40)",
+        "ALTER TABLE scenario_decision_import ADD COLUMN IF NOT EXISTS undone_by VARCHAR(40)",
     ], "_ensure_import_tables")
 
 
@@ -382,17 +386,18 @@ def _parse_when(value: Any) -> datetime | None:
 
 
 def _current_decisions(scenario_id: str, doc_ids: list[int]) -> dict[int, tuple]:
-    """What this scenario already says about those articles: status, reason, notes, and
-    when it was screened (the undo puts that date back too)."""
+    """What this scenario already says about those articles: status, reason, notes, when
+    it was screened and by whom (the undo puts that date and that author back too)."""
     if not doc_ids:
         return {}
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT document_id, screening_status, screening_reason, screening_notes, screened_at
+            SELECT document_id, screening_status, screening_reason, screening_notes, screened_at,
+                   screened_by
             FROM article_scenarios
             WHERE scenario_id = :sid AND document_id = ANY(CAST(:ids AS bigint[]))
         """), {"sid": scenario_id, "ids": [int(i) for i in doc_ids]}).all()
-    return {int(r[0]): (r[1], r[2], r[3], r[4]) for r in rows}
+    return {int(r[0]): (r[1], r[2], r[3], r[4], r[5]) for r in rows}
 
 
 def plan_import(scenario_id: str, records: list[dict], overwrite: bool, add_missing: bool) -> list[dict]:
@@ -437,8 +442,12 @@ def _counts(plan: list[dict]) -> dict[str, int]:
     return out
 
 
-def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str) -> dict[str, Any]:
+def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str,
+                 by: str | None = None) -> dict[str, Any]:
     """Write the decisions the plan calls for, remembering what each row said before.
+
+    `by` is who imports (WP-39, `core.actor_of`): the author of every decision written, and
+    of the import's own row (`imported_by`). The undo puts back each row's former author.
 
     One mark for the whole import, after the loop, the strongest of what its decisions did
     to the relevant subset (`mark_corpus_change`: moved it, or only reordered it): it was
@@ -451,11 +460,12 @@ def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str) -
         with engine.begin() as conn:
             change = CORPUS_KEPT
             for row in to_apply:
-                was = before.get(row["id"]) or (None, None, None, None)
+                was = before.get(row["id"]) or (None, None, None, None, None)
                 undo.append([row["id"], was[0], was[1], was[2],
-                             was[3].isoformat() if hasattr(was[3], "isoformat") else None])
+                             was[3].isoformat() if hasattr(was[3], "isoformat") else None, was[4]])
                 change = max(change, _write_ars_screening(conn, scenario_id, row["id"], row["decision"],
-                                                          row.get("reason"), note, mark_moved=False))
+                                                          row.get("reason"), note, mark_moved=False,
+                                                          by=by))
                 applied += 1
             mark_corpus_change(conn, scenario_id, change)
     # An inclusion their file holds and this corpus does not: added by hand, included.
@@ -465,7 +475,7 @@ def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str) -
         recs = [{"title": r["title"], "abstract": None, "doi": r.get("doi"), "pmid": r.get("pmid"),
                  "year": r.get("year"), "authors": None, "journal": None, "url": None, "fulltext": None}
                 for r in to_add if (r["title"] or r.get("doi") or r.get("pmid"))]
-        added = add_records(scenario_id, recs, filename, include=True)
+        added = add_records(scenario_id, recs, filename, include=True, by=by)
         for done in added:
             if done.get("id") and done.get("included"):
                 undo.append([int(done["id"]), None, None, None])
@@ -475,11 +485,11 @@ def apply_import(scenario_id: str, plan: list[dict], filename: str, note: str) -
     try:
         with engine.begin() as conn:
             import_id = conn.execute(text("""
-                INSERT INTO scenario_decision_import (scenario_id, filename, report, undo)
-                VALUES (:sid, :f, CAST(:r AS jsonb), CAST(:u AS jsonb))
+                INSERT INTO scenario_decision_import (scenario_id, filename, report, undo, imported_by)
+                VALUES (:sid, :f, CAST(:r AS jsonb), CAST(:u AS jsonb), :by)
                 RETURNING id
             """), {"sid": scenario_id, "f": filename[:200], "r": json.dumps(report),
-                   "u": json.dumps(undo)}).scalar()
+                   "u": json.dumps(undo), "by": by}).scalar()
     except Exception as e:                                   # noqa: BLE001 - the decisions are written
         logger.warning(f"apply_import {scenario_id}: the import could not be recorded ({e}); no undo for it")
     if applied or added:
@@ -572,6 +582,7 @@ async def import_decisions(
     mapping: str | None = Form(None),
     overwrite: bool = False,
     add_missing: bool = True,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Apply this review's decisions to the scenario.
@@ -589,7 +600,8 @@ async def import_decisions(
         raise HTTPException(status_code=422, detail="mapping must be a JSON object {field: column}") from None
     prepared = await run_in_threadpool(_prepare, scenario_id, name, data, asked, overwrite, add_missing, False)
     note = f"Imported from {name[:120]}"
-    done = await run_in_threadpool(apply_import, scenario_id, prepared["plan"], name, note)
+    done = await run_in_threadpool(apply_import, scenario_id, prepared["plan"], name, note,
+                                   actor_of(request))
     return {**done, "mapping": prepared["mapping"], "kind": prepared["kind"],
             "conflicts": [r for r in prepared["plan"] if r["action"] == "conflict"][:200]}
 
@@ -599,8 +611,10 @@ def list_decision_imports(scenario_id: str, limit: int = 20) -> dict[str, Any]:
     """The imports this scenario has had, newest first, and whether each was undone."""
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
-        rows = conn.execute(text("""
-            SELECT id, filename, created_at, undone_at, report
+        rows = conn.execute(text(f"""
+            SELECT id, filename, created_at, undone_at, report, imported_by, undone_by,
+                   {actor_name_sql('imported_by')} AS imported_by_name,
+                   {actor_name_sql('undone_by')} AS undone_by_name
             FROM scenario_decision_import WHERE scenario_id = :sid
             ORDER BY id DESC LIMIT :n
         """), {"sid": scenario_id, "n": max(1, min(int(limit), 200))}).mappings().all()
@@ -608,11 +622,13 @@ def list_decision_imports(scenario_id: str, limit: int = 20) -> dict[str, Any]:
         {"id": r["id"], "filename": r["filename"],
          "created_at": r["created_at"].isoformat() if r["created_at"] else None,
          "undone_at": r["undone_at"].isoformat() if r["undone_at"] else None,
+         "imported_by": r["imported_by"], "imported_by_name": r["imported_by_name"],
+         "undone_by": r["undone_by"], "undone_by_name": r["undone_by_name"],
          "report": r["report"]} for r in rows]}
 
 
 @app.post("/user-scenarios/{scenario_id}/decisions/undo")
-def undo_decision_import(scenario_id: str, import_id: int | None = None,
+def undo_decision_import(scenario_id: str, import_id: int | None = None, request: Request = None,
                          _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Put back what an import changed: the last one, or the one named.
 
@@ -639,11 +655,14 @@ def undo_decision_import(scenario_id: str, import_id: int | None = None,
             # status. An entry written before the date was kept has four fields: a status
             # put back to "never screened" then gets no date, instead of today's (A4-34).
             when = {"screened_at": _parse_when(entry[4])} if len(entry) > 4 else {}
+            # Its author comes back with it (WP-39). An entry written before the author was
+            # kept has five fields at most: the article is then put back by the one who undoes.
+            author = entry[5] if len(entry) > 5 else (actor_of(request) if status else None)
             change = max(change, _write_ars_screening(conn, scenario_id, int(doc_id), status, reason,
-                                                      notes, mark_moved=False, **when))
+                                                      notes, mark_moved=False, by=author, **when))
         mark_corpus_change(conn, scenario_id, change)
-        conn.execute(text("UPDATE scenario_decision_import SET undone_at = NOW() WHERE id = :i"),
-                     {"i": int(row["id"])})
+        conn.execute(text("UPDATE scenario_decision_import SET undone_at = NOW(), undone_by = :by "
+                          "WHERE id = :i"), {"i": int(row["id"]), "by": actor_of(request)})
     if entries:
         schedule_retrain(scenario_id)
     return {"scenario_id": scenario_id, "import_id": int(row["id"]), "restored": len(entries)}

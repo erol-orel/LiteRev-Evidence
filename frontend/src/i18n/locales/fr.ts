@@ -308,6 +308,9 @@ export const fr = {
     remember: "La garder sur cet appareil",
     submit: "Ouvrir LiteRev",
     refused: "Cette clé a été refusée : elle est fausse, ou elle a été révoquée.",
+    // Qui a fait l'écriture d'un relecteur (WP-39), à côté des libellés que les écrans montrent.
+    byUser: "par {name}",
+    masterKey: "la clé maîtresse",
   },
   common: {
     delete: "Supprimer",

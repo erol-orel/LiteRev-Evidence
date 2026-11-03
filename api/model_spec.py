@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
-from .core import GENERATION_JOB_STALE_S, _job_beat, _job_is_active, app, engine, logger, require_api_key, register_job_registry
+from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, actor_of, app, engine, logger,
+                   require_api_key, register_job_registry)
 from .variables import (
     MODEL_SPEC_SCHEMA,
     _DTYPES,
@@ -330,11 +331,13 @@ def get_scenario_spec_proposal(scenario_id: str) -> dict[str, Any]:
 
 @app.post("/scenarios/{scenario_id}/model/spec/proposal/validate")
 def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
+                                    request: Request = None,
                                     _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Valide ou rejette la proposition. Body: {"action": "accept"|"reject", "retrain": bool}.
     accept -> la proposition devient le spec actif (version +1), validé, et le
-    modèle est ré-entraîné si un dataset est branché.
+    modèle est ré-entraîné si un dataset est branché. L'un ou l'autre garde qui l'a fait
+    (`spec_decided_by`, `spec_decision`, `spec_decided_at` : WP-39).
     """
     from .model_training import _MODEL_TRAIN_JOBS, _claim_model_train, _run_model_training  # lazy: model_training is loaded after this module
     import json as _json
@@ -357,9 +360,10 @@ def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
         with engine.begin() as conn:
             conn.execute(text("""
                 UPDATE scenario_settings
-                SET variables_proposal_json = NULL, proposal_generated_at = NULL, updated_at = NOW()
+                SET variables_proposal_json = NULL, proposal_generated_at = NULL, updated_at = NOW(),
+                    spec_decided_by = :by, spec_decision = 'rejected', spec_decided_at = NOW()
                 WHERE scenario_id = :sid
-            """), {"sid": scenario_id})
+            """), {"sid": scenario_id, "by": actor_of(request)})
         return {"status": "rejected", "scenario_id": scenario_id}
 
     # accept : promouvoir la proposition en spec actif, version +1.
@@ -379,9 +383,10 @@ def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
                 variables_i18n = NULL,
                 variables_proposal_json = NULL,
                 proposal_generated_at = NULL,
-                updated_at = NOW()
+                updated_at = NOW(),
+                spec_decided_by = :by, spec_decision = 'accepted', spec_decided_at = NOW()
             WHERE scenario_id = :sid
-        """), {"sid": scenario_id, "vars": _json.dumps(proposal)})
+        """), {"sid": scenario_id, "vars": _json.dumps(proposal), "by": actor_of(request)})
 
     # Ré-entraînement automatique si un dataset est branché.
     retrain = payload.get("retrain", True)
@@ -569,7 +574,7 @@ def apply_outcome_template(scenario_id: str, payload: dict[str, Any],
 
 @app.post("/scenarios/{scenario_id}/model/spec/edit")
 def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
-                             lang: str | None = Query(None),
+                             lang: str | None = Query(None), request: Request = None,
                              _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Édite DIRECTEMENT le spec actif (sans régénérer depuis l'évidence) : choix de
@@ -710,9 +715,10 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
                 variables_generated_at = NOW(),
                 variables_lang = NULL,
                 variables_i18n = NULL,
-                updated_at = NOW()
+                updated_at = NOW(),
+                spec_decided_by = :by, spec_decision = 'edited', spec_decided_at = NOW()
             WHERE scenario_id = :sid
-        """), {"sid": scenario_id, "vars": _json.dumps(vj)})
+        """), {"sid": scenario_id, "vars": _json.dumps(vj), "by": actor_of(request)})
 
     # ── Ré-entraînement si demandé + dataset branché ──
     retrain = payload.get("retrain", True)

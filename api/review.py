@@ -9,10 +9,10 @@ import json
 import os
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
                              relevant_gate_sql, relevant_gate_tail_sql, screening_status_sql)
@@ -728,9 +728,11 @@ def screen_user_scenario_article(
     status: str,
     reason: str | None = None,
     notes: str | None = None,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
-    """Screening PRISMA pour un article d'un scénario utilisateur."""
+    """Screening PRISMA pour un article d'un scénario utilisateur. La décision garde la clé
+    qui l'a prise (`screened_by`, WP-39)."""
     _get_user_scenario_or_404(scenario_id)
     if status not in ("included", "excluded", "pending"):
         raise HTTPException(status_code=422, detail="status doit être 'included', 'excluded' ou 'pending'")
@@ -752,7 +754,8 @@ def screen_user_scenario_article(
     # Une décision qui change le statut périme aussi les cartes (thèmes, graphe, concepts)
     # dans la même transaction : `_write_ars_screening` s'en charge pour tous ses appelants.
     with engine.begin() as conn:
-        _write_ars_screening(conn, scenario_id, article_id, status, reason, notes)
+        _write_ars_screening(conn, scenario_id, article_id, status, reason, notes,
+                             by=actor_of(request))
     # Every decision teaches the double-blind queue (api/learning.py), once committed.
     from . import learning
     learning.schedule_retrain(scenario_id)

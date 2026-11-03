@@ -110,10 +110,11 @@ def screen_scenario_article(
     status: str,
     reason: str | None = None,
     notes: str | None = None,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ):
     """Delegue a l'implementation user-scenario unifiee (pipeline unique)."""
-    return screen_user_scenario_article(scenario_id, article_id, status, reason, notes)
+    return screen_user_scenario_article(scenario_id, article_id, status, reason, notes, request)
 
 
 @app.get("/gesica/scenarios/{scenario_id}/screening-progress")

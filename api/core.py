@@ -854,6 +854,30 @@ def warn_admin_key_state() -> str:
 warn_admin_key_state()
 
 
+#: The shortest master key (WRITE_API_KEY) the startup takes without a warning (WP-39): the
+#: admin key's floor. It opens everything, every user's scenarios included, since the keys
+#: became per user (`access_refusal`).
+WRITE_KEY_MIN_CHARS = ADMIN_KEY_MIN_CHARS
+
+
+def warn_write_key_length() -> bool:
+    """Says LOUDLY at startup when the master key is shorter than WRITE_KEY_MIN_CHARS, never
+    its value nor its length, and returns True then. The API still starts: refusing would
+    take production down at the next deploy over a key the owner set, and every page with
+    it; the warning, in the journal at each start, asks for a longer one instead."""
+    if len((WRITE_API_KEY or "").strip()) >= WRITE_KEY_MIN_CHARS:
+        return False
+    logger.error(
+        f"SECURITY: WRITE_API_KEY is shorter than {WRITE_KEY_MIN_CHARS} characters. It is the "
+        "master key: it opens every route and every user's scenarios. The API starts anyway; "
+        "rotate it in /etc/literev-api.env (docs/ops-runbook.md, \"Rotate WRITE_API_KEY\"): "
+        "openssl rand -hex 32")
+    return True
+
+
+warn_write_key_length()
+
+
 def admin_key_is_valid(x_admin_key: str | None) -> bool:
     """True when the header carries the admin key, compared in bytes (like `key_is_valid`)."""
     if admin_key_state() != "configured" or not isinstance(x_admin_key, str) or not x_admin_key:
@@ -1061,6 +1085,27 @@ def caller_of(request: Request | None) -> Caller:
     """The caller the gate resolved for this request; the master when the gate is off."""
     caller = getattr(getattr(request, "state", None), "caller", None) if request is not None else None
     return caller if isinstance(caller, Caller) else MASTER_CALLER
+
+
+#: What a write records as its author when the master key made it (`actor_of`).
+MASTER_ACTOR = "master"
+
+
+def actor_of(request: Request | None) -> str:
+    """Who makes this write, as the columns that record it keep it (WP-39, the identity half):
+    the id of the user key (`api_users.id`), or "master" for the master key, and for a write
+    made with the gate turned off (tests, ACCESS_GATE=0), where only the master key writes.
+    A reviewer's decision names its author: `screened_by`, `reviewer_N_by`, `imported_by`...
+    A column left NULL is a write made before this, or by a job no one asked for."""
+    caller = caller_of(request)
+    return caller.user_id if caller.kind == "user" and caller.user_id else MASTER_ACTOR
+
+
+def actor_name_sql(column: str) -> str:
+    """The name to show for the author `column` holds: the user's name, "master" for the
+    master key (the interface translates it), NULL when no one is recorded."""
+    return (f"CASE WHEN {column} = '{MASTER_ACTOR}' THEN '{MASTER_ACTOR}' "
+            f"ELSE (SELECT u.name FROM api_users u WHERE u.id = {column}) END")
 
 
 def caller_owns(caller: Caller, scenario_id: str | None) -> bool:

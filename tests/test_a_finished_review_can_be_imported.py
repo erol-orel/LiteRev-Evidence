@@ -461,7 +461,7 @@ def test_an_undo_entry_written_before_the_date_was_kept_still_undoes(seeded):
         cur.execute("SELECT undo FROM scenario_decision_import WHERE id = %s", (done["import_id"],))
         (undo,) = cur.fetchone()
         undo = undo if isinstance(undo, list) else json.loads(undo)
-        assert all(len(e) == 5 for e in undo)
+        assert all(len(e) == 6 for e in undo), "status, reason, notes, date and author (WP-39)"
         cur.execute("UPDATE scenario_decision_import SET undo = %s WHERE id = %s",
                     (json.dumps([e[:4] for e in undo]), done["import_id"]))
     assert c.post(f"/user-scenarios/{SID}/decisions/undo", headers=KEY).status_code == 200
