@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
 import { RecommendedActions } from "./components/RecommendedActions";
+import { ActionError } from "./components/ActionError";
+import { useAction } from "./lib/useAction";
 import { fetchActivity } from "./lib/api";
 import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
@@ -68,6 +70,7 @@ import {
   setApiKey,
   clearApiKey,
   ACCESS_KEY_REFUSED_EVENT,
+  errorText,
   type UserScenario,
   type UserScenarioPipelineStatus,
   type ScenarioFolder,
@@ -102,7 +105,6 @@ import {
 } from "./lib/searchText";
 import type {
   ProjectContext,
-  RelevanceLabel,
   SearchMode,
   SearchResult,
 } from "./types/search";
@@ -244,6 +246,13 @@ interface SavedSearch {
   // A search without preprints (`exclude_preprints` in the scenario's filters): restored
   // on replay, so the same search runs again.
   excludePreprints?: boolean;
+}
+
+/** A read of the scenario list that failed: which one, its route, and why. */
+interface ScenarioListError {
+  what: string;
+  path: string;
+  message: string;
 }
 
 // localStorage supprimé : les recherches sauvegardées sont désormais persistées en backend (table user_scenarios)
@@ -1276,7 +1285,6 @@ function ScenariosView({
   onDeleteSearch,
   onTogglePin,
   onPopulateUserScenario,
-  populatingId,
   pipelineStatuses = {},
   openScenarioId = null,
   onOpenedScenario,
@@ -1288,14 +1296,16 @@ function ScenariosView({
 }: {
   scenarios: GesicaScenario[];
   loading?: boolean;
-  error?: string | null;
+  /** Which call of the list failed (`what`, `path`) and why. */
+  error?: ScenarioListError | null;
   savedSearches?: SavedSearch[];
   userScenarios?: UserScenario[];
   onReplaySearch?: (s: SavedSearch) => void;
-  onDeleteSearch?: (id: string) => void;
-  onTogglePin?: (id: string) => void;
-  onPopulateUserScenario?: (id: string) => void;
-  populatingId?: string | null;
+  // The writes of a card answer on that card: each one resolves when it is done, and
+  // rejects with its reason, which the card shows (WP-21).
+  onDeleteSearch?: (id: string) => Promise<void>;
+  onTogglePin?: (id: string) => Promise<void>;
+  onPopulateUserScenario?: (id: string) => Promise<void>;
   pipelineStatuses?: Record<string, import('./lib/api').UserScenarioPipelineStatus>;
   /** Demande d'ouverture d'une page scénario venue de l'indicateur global de l'en-tête. */
   openScenarioId?: string | null;
@@ -1345,6 +1355,24 @@ function ScenariosView({
   // « all » par défaut : la page ne cache rien tant qu'on ne le demande pas.
   const [kindFilter, setKindFilter] = useState<'all' | 'review' | 'predictive'>('all');
   const scenarioTerms = scenarioQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  // A write launched from a card (rebuild, pin, folder, delete) is busy and fails on that
+  // card, where it was clicked: it went to the console, and the card came back as if done.
+  const cardAction = useAction((op: () => Promise<void>) => op());
+  // The same for a folder's header (delete, rename).
+  const folderAction = useAction((op: () => Promise<void>) => op());
+  // Deleting cannot be undone: it asks first, naming what goes and how much of it.
+  const confirmScenarioDelete = (s: GesicaScenario) => window.confirm(
+    t("scenarios.deleteScenarioConfirm")
+      .replace("{name}", s.title)
+      .replace("{n}", (s.articleCount ?? 0).toLocaleString()));
+  const confirmFolderDelete = (f: ScenarioFolder) => window.confirm(
+    t("scenarios.deleteFolderConfirm")
+      .replace("{name}", f.name)
+      .replace("{n}", userScenarios.filter((s) => (s as { folder_id?: string | null }).folder_id === f.id).length.toLocaleString()));
+  const deleteFromCard = (s: GesicaScenario) => {
+    if (!onDeleteSearch || !confirmScenarioDelete(s)) return;
+    void cardAction.runOn(s.id, () => onDeleteSearch(s.id));
+  };
 
   // Page détail d'un scénario (GESICA ou utilisateur)
   if (detailScenarioId) {
@@ -1365,8 +1393,12 @@ function ScenariosView({
       <div className="flex flex-col items-center justify-center py-16 gap-3">
         <div className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 max-w-xl text-center">
           <p className="font-semibold mb-1">{t("scenarios.loadErrorTitle")}</p>
-          <p className="text-sm text-red-400 font-mono break-all">{error}</p>
-          <p className="text-xs text-forest-400 mt-2">{t("scenarios.loadErrorHint1")} <code>/api/gesica/scenarios</code> {t("scenarios.loadErrorHint2")}</p>
+          {/* The call that failed, by name: the hint named /api/gesica/scenarios whichever
+              of the three reads had failed. */}
+          <p className="text-sm text-red-400 break-words">
+            {t("scenarios.loadFailedLine").replace("{what}", error.what).replace("{reason}", error.message)}
+          </p>
+          <p className="text-xs text-forest-400 mt-2">{t("scenarios.loadErrorHint1")} <code>{error.path}</code> {t("scenarios.loadErrorHint2")}</p>
         </div>
       </div>
     );
@@ -1458,11 +1490,14 @@ function ScenariosView({
             {isUser && (
               <>
                 {onPopulateUserScenario && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); onPopulateUserScenario(scenario.id); }}
-                    disabled={populatingId === scenario.id}
+                  // Busy until the server has answered the launch: the spinner came back
+                  // at once, before the request had even left, and a refused launch said
+                  // nothing.
+                  <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onPopulateUserScenario(scenario.id)); }}
+                    disabled={cardAction.busyOn(scenario.id)}
                     className="rounded-xl border border-forest-500/30 px-2 py-1 text-[10px] text-forest-300 hover:bg-forest-500/10 transition disabled:opacity-50"
                     title={t("scenarios.ingestArticlesTooltip")}>
-                    {populatingId === scenario.id ? <RotateCcw size={11} className="animate-spin" /> : <Zap size={11} />}
+                    {cardAction.busyOn(scenario.id) ? <RotateCcw size={11} className="animate-spin" /> : <Zap size={11} />}
                   </button>
                 )}
                 {onReplaySearch && (
@@ -1474,33 +1509,37 @@ function ScenariosView({
                     className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-white hover:bg-white/10 transition" title={t("scenarios.assignFolderTooltip")}><FolderOpen size={11} /></button>
                 )}
                 {onTogglePin && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); onTogglePin(scenario.id); }}
-                    className={`rounded-xl border px-2 py-1 text-[10px] transition ${(scenario as any).pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-white/30 hover:text-gold-300 hover:bg-white/10"}`}
+                  <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onTogglePin(scenario.id)); }}
+                    disabled={cardAction.busyOn(scenario.id)}
+                    className={`rounded-xl border px-2 py-1 text-[10px] transition disabled:opacity-50 ${(scenario as any).pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-white/30 hover:text-gold-300 hover:bg-white/10"}`}
                     title={(scenario as any).pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
                 )}
                 {onDeleteSearch && (
-                  <button type="button" onClick={(e) => { e.stopPropagation(); onDeleteSearch(scenario.id); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-red-400 hover:border-red-500/20 transition" title={t("scenarios.deleteTooltip")}>✕</button>
+                  <button type="button" onClick={(e) => { e.stopPropagation(); deleteFromCard(scenario); }}
+                    disabled={cardAction.busyOn(scenario.id)}
+                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")}>✕</button>
                 )}
               </>
             )}
             {!isUser && onDeleteSearch && (
-              <button type="button" onClick={(e) => { e.stopPropagation(); onDeleteSearch(scenario.id); }}
-                className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-red-400 hover:border-red-500/20 transition" title={t("scenarios.deleteTooltip")}>✕</button>
+              <button type="button" onClick={(e) => { e.stopPropagation(); deleteFromCard(scenario); }}
+                disabled={cardAction.busyOn(scenario.id)}
+                className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")}>✕</button>
             )}
             {isExpanded ? <ChevronUp size={16} className="text-forest-500" /> : <ChevronDown size={16} className="text-forest-500" />}
           </div>
         </div>
+        <ActionError error={cardAction.errorOn(scenario.id)} className="mt-2 block pl-12" />
         {/* Assignation à un dossier - INLINE, directement sous CETTE carte (plus de
             carte unique en haut de liste qui obligeait à scroller bien au-dessus). */}
         {assigningScenarioId === scenario.id && (
           <div className="mt-3 rounded-2xl border border-brand-400/30 bg-brand-500/5 p-3 space-y-2">
             <h4 className="text-xs font-semibold text-white">{t("scenarios.placeInFolder")}</h4>
             <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={async (e) => { e.stopPropagation(); if (onAssignFolder) await onAssignFolder(scenario.id, null); setAssigningScenarioId(null); }}
+              <button type="button" onClick={(e) => { e.stopPropagation(); if (!onAssignFolder) return; void cardAction.runOn(scenario.id, async () => { await onAssignFolder(scenario.id, null); setAssigningScenarioId(null); }); }}
                 className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-white/50 hover:text-white hover:bg-white/10 transition">{t("scenarios.noFolder")}</button>
               {folders.map(f => (
-                <button key={f.id} type="button" onClick={async (e) => { e.stopPropagation(); if (onAssignFolder) await onAssignFolder(scenario.id, f.id); setAssigningScenarioId(null); }}
+                <button key={f.id} type="button" onClick={(e) => { e.stopPropagation(); if (!onAssignFolder) return; void cardAction.runOn(scenario.id, async () => { await onAssignFolder(scenario.id, f.id); setAssigningScenarioId(null); }); }}
                   className="rounded-xl border px-3 py-1.5 text-xs hover:opacity-80 transition"
                   style={{ borderColor: f.color + '60', backgroundColor: f.color + '20', color: f.color }}>{f.name}</button>
               ))}
@@ -1938,7 +1977,7 @@ function ScenariosView({
                     <div className="flex gap-2 flex-1">
                       <input type="text" value={editFolderName} onChange={e => setEditFolderName(e.target.value)} className="flex-1 rounded-xl border border-white/10 bg-white/5 px-2 py-1 text-sm text-white focus:outline-none focus:border-brand-400" />
                       <input type="color" value={editFolderColor} onChange={e => setEditFolderColor(e.target.value)} className="w-8 h-8 rounded border border-white/10 bg-white/5 cursor-pointer" />
-                      <button type="button" onClick={async () => { if (onRenameFolder) await onRenameFolder(folder.id, editFolderName, editFolderColor); setEditingFolderId(null); }} className="rounded-xl bg-brand-500/20 border border-brand-500/30 px-2 py-1 text-xs text-brand-300">OK</button>
+                      <button type="button" disabled={folderAction.busyOn(folder.id)} onClick={() => { if (!onRenameFolder) return; void folderAction.runOn(folder.id, async () => { await onRenameFolder(folder.id, editFolderName, editFolderColor); setEditingFolderId(null); }); }} className="rounded-xl bg-brand-500/20 border border-brand-500/30 px-2 py-1 text-xs text-brand-300 disabled:opacity-50">OK</button>
                       <button type="button" onClick={() => setEditingFolderId(null)} className="rounded-xl border border-white/10 px-2 py-1 text-xs text-white/30">✕</button>
                     </div>
                   ) : (
@@ -1950,10 +1989,16 @@ function ScenariosView({
                   {editingFolderId !== folder.id && (
                     <div className="flex gap-1">
                       <button type="button" onClick={() => { setEditingFolderId(folder.id); setEditFolderName(folder.name); setEditFolderColor(folder.color); }} className="rounded-lg border border-white/10 px-2 py-1 text-xs text-white/30 hover:text-white transition" title={t("scenarios.renameTooltip")}>✏</button>
-                      <button type="button" onClick={() => onDeleteFolder && onDeleteFolder(folder.id)} className="rounded-lg border border-white/10 px-2 py-1 text-xs text-white/30 hover:text-red-400 transition" title={t("scenarios.deleteTooltip")}>✕</button>
+                      <button type="button" disabled={folderAction.busyOn(folder.id)}
+                        onClick={() => {
+                          if (!onDeleteFolder || !confirmFolderDelete(folder)) return;
+                          void folderAction.runOn(folder.id, () => onDeleteFolder(folder.id));
+                        }}
+                        className="rounded-lg border border-white/10 px-2 py-1 text-xs text-white/30 hover:text-red-400 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")}>✕</button>
                     </div>
                   )}
                 </div>
+                <ActionError error={folderAction.errorOn(folder.id)} className="block" />
                 {folderScenarios.length === 0 && (
                   <p className="text-xs text-white/30 italic">{t("scenarios.noScenarioInFolder")}</p>
                 )}
@@ -2082,7 +2127,6 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [relevanceMap, setRelevanceMap] = useState<Record<string, RelevanceLabel>>({});
   const [selectedResult, setSelectedResult] = useState<SearchResult | null>(null);
   const [selectedDocument, setSelectedDocument] = useState<DocumentDetailResponse | null>(null);
   const [evidenceSummary, setEvidenceSummary] = useState<EvidenceSummaryResponse | null>(null);
@@ -2096,12 +2140,11 @@ export default function App() {
   const statsKeptRef = useRef<Kept | null>(null);
   const [gesicaScenarios, setGesicaScenarios] = useState<GesicaScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
-  const [scenariosError, setScenariosError] = useState<string | null>(null);
+  const [scenariosError, setScenariosError] = useState<ScenarioListError | null>(null);
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [userScenarios, setUserScenarios] = useState<UserScenario[]>([]);
   const [saveSearchName, setSaveSearchName] = useState("");
   const [showSaveDialog, setShowSaveDialog] = useState(false);
-  const [populatingId, setPopulatingId] = useState<string | null>(null);
   const [pipelineStatuses, setPipelineStatuses] = useState<Record<string, UserScenarioPipelineStatus>>({});
   const pipelinePollRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
 
@@ -2162,6 +2205,12 @@ export default function App() {
   // relançait une recherche, l'ancienne boucle écrasait les résultats de la nouvelle.
   // On compare ce jeton pour abandonner toute écriture d'état d'une recherche périmée.
   const activeSearchRef = useRef(0);
+  // The search whose start (translation, then the scenario it creates) is still pending.
+  // A second Enter in that time created a second scenario for the same query: the button
+  // was disabled, the input was not. Cleared once the scenario exists.
+  const startingSearchRef = useRef<number | null>(null);
+  // A replayed search: bumped once its query is in the state, and run on the next render.
+  const [replayNonce, setReplayNonce] = useState(0);
   const [searchSourceBreakdown, setSearchSourceBreakdown] = useState<Record<string, number> | null>(null);
   const [searchTotalMatching, setSearchTotalMatching] = useState<number | null>(null);
   // Les pertinents du corpus (au-dessus du seuil ou inclus à la main) : ce que lisent
@@ -2378,10 +2427,16 @@ export default function App() {
     if (activeTab === "scenarios") {
       setLoadingScenarios(true);
       setScenariosError(null);
+      // Three reads; the one that failed is named, with its route. The error said
+      // "Error: ..." and pointed at /api/gesica/scenarios whichever one it was.
+      const named = <T,>(read: Promise<T>, what: string, path: string): Promise<T> =>
+        read.catch((e: unknown) => {
+          throw { what, path, message: errorText(e) } satisfies ScenarioListError;
+        });
       Promise.all([
-        fetchGesicaScenarios(),
-        fetchUserScenarios(),
-        fetchFolders(),
+        named(fetchGesicaScenarios(), t("scenarios.loadWhatBuiltIn"), "/api/gesica/scenarios"),
+        named(fetchUserScenarios(), t("scenarios.loadWhatUser"), "/api/user-scenarios"),
+        named(fetchFolders(), t("scenarios.loadWhatFolders"), "/api/user-scenario-folders"),
       ])
         .then(([gesica, user, foldersData]) => {
           setGesicaScenarios(gesica);
@@ -2409,10 +2464,10 @@ export default function App() {
           })));
           setLoadingScenarios(false);
         })
-        .catch((err) => { setScenariosError(String(err)); setLoadingScenarios(false); });
+        .catch((err: ScenarioListError) => { setScenariosError(err); setLoadingScenarios(false); });
     }
     // `lang` : le catalogue intégré est rendu par le serveur dans la langue de l'interface.
-  }, [activeTab, lang]);
+  }, [activeTab, lang, t]);
 
   // Deduplicate to ONE entry per document (keep the highest-scoring chunk per doc).
   // The backend returns one row per chunk; multiple chunks from the same document
@@ -2518,11 +2573,22 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, extraQueries, combinator, mode, projectContext, yearRange, filterOptions]);
 
+  // A replayed search runs on the render that holds its query (handleReplaySearch).
+  useEffect(() => {
+    if (replayNonce > 0) void handleSearch();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [replayNonce]);
+
   async function handleSearch() {
     if (!query.trim()) return;
+    // Re-entry: the start of the previous search is still pending, one scenario for one
+    // query. A correction proposed to it, still unanswered, is the exception: a new search
+    // is how one leaves it, as before.
+    if (startingSearchRef.current !== null && !proposalChoiceRef.current) return;
     // Une correction proposée à la recherche précédente n'attend plus de réponse.
     proposalChoiceRef.current?.("superseded");
     const mySearch = ++activeSearchRef.current;   // supersède toute recherche précédente
+    startingSearchRef.current = mySearch;
     setLoading(true);
     setError(null);
     setSearchUnranked(null);      // l'avertissement décrit le corpus précédent
@@ -2603,6 +2669,8 @@ export default function App() {
       // renvoyé tel quel à la création, filtres compris, et serait sinon relancé sans lui.
       // Pas de plafond envoyé : le serveur applique le sien.
       await populateUserScenario(sid, { includeLive, excludePreprints });
+      // The scenario exists and its build has started: a new search may now supersede it.
+      if (startingSearchRef.current === mySearch) startingSearchRef.current = null;
       // ── CONSTRUCTION COMPLÈTE PUIS AFFICHAGE ─────────────────────────────────
       // On construit tout le corpus (base locale ∪ sources en direct), on le score,
       // puis on l'affiche EN UNE FOIS. `renderCorpus` lit le corpus FINAL ; il
@@ -2791,10 +2859,11 @@ export default function App() {
       });
     } catch (err) {
       if (activeSearchRef.current === mySearch) {
-        setError(err instanceof Error ? err.message : t("common.unknownError"));
+        setError(errorText(err));
         setResults([]);
       }
     } finally {
+      if (startingSearchRef.current === mySearch) startingSearchRef.current = null;
       // Ne réinitialiser l'UI QUE si cette recherche est toujours l'active : une
       // recherche périmée ne doit pas remettre à zéro l'état de la nouvelle.
       if (activeSearchRef.current === mySearch) {
@@ -2853,18 +2922,22 @@ export default function App() {
     pipelinePollRef.current[scenarioId] = pollInterval;
   }
 
-  function _launchPipelineForScenario(scenarioId: string) {
+  function _launchPipelineForScenario(scenarioId: string): Promise<void> {
     // Déclencher le pipeline complet dès qu'un scénario est épinglé. Pas de plafond
     // explicite : le serveur applique LIVE_MAX_PER_SOURCE (2000 par défaut), le MÊME
     // que le populate lancé depuis l'API - 500 ici donnait un corpus différent pour
     // la même requête selon le point d'entrée. Un corpus qui reste à construire
     // (recherche multi-facettes) l'est par une recherche exhaustive, comme toute recherche.
-    startUserScenarioPipeline(scenarioId)
-      .then(() => _pollPipelineStatus(scenarioId))
-      .catch(err => console.warn('Pipeline launch failed:', err));
+    // The promise is the caller's: a refused launch is said where it was clicked, instead
+    // of going to the console while the button came back as if it had started.
+    return startUserScenarioPipeline(scenarioId).then(() => _pollPipelineStatus(scenarioId));
   }
 
-  function handleSaveAsScenario() {
+  // Saving a search as a scenario answers in its dialog: the dialog closed at once and a
+  // refused save went to the console.
+  const saveAction = useAction(() => saveAsScenario());
+
+  async function saveAsScenario() {
     if (!query.trim()) return;
     const _sub = buildSubQueries();
     // Nom par défaut = l'expression complète « (A) AND (B) » d'une recherche multi-facettes.
@@ -2876,16 +2949,13 @@ export default function App() {
     const existing = _sub ? undefined : userScenarios.find(s => s.query === query && s.mode === mode && !s.pinned);
     if (existing) {
       // Mettre à jour : renommer + épingler + lancer pipeline
-      patchUserScenario(existing.id, { name, pinned: true })
-        .then(updated => {
-          setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
-          setSavedSearches(prev => prev.map(s => s.id === updated.id ? { ...s, name, pinned: true } : s));
-          _launchPipelineForScenario(updated.id);
-        })
-        .catch(err => console.warn('Patch user_scenario failed:', err));
+      const updated = await patchUserScenario(existing.id, { name, pinned: true });
+      setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
+      setSavedSearches(prev => prev.map(s => s.id === updated.id ? { ...s, name, pinned: true } : s));
+      await _launchPipelineForScenario(updated.id);
     } else {
       // Créer un nouveau scénario épinglé + lancer pipeline
-      createUserScenario({
+      const newScenario = await createUserScenario({
         name,
         query: query.trim(),
         mode,
@@ -2898,24 +2968,23 @@ export default function App() {
                 scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
             : {}),
         ...(_sub ? { sub_queries: _sub, combinator } : {}),
-      }).then(newScenario => {
-        setUserScenarios(prev => [newScenario, ...prev]);
-        setSavedSearches(prev => [{
-          id: newScenario.id,
-          query: newScenario.query,
-          mode: newScenario.mode as SearchMode,
-          projectContext: (newScenario.filters?.projectContext ?? projectContext) as ProjectContext,
-          timestamp: newScenario.created_at ? new Date(newScenario.created_at).getTime() : Date.now(),
-          // result_count = snapshot de la recherche (sera remplacé par article_count après pipeline)
-          resultCount: newScenario.result_count ?? results.length,
-          name,
-          pinned: true,
-          subQueries: newScenario.sub_queries ?? null,
-          combinator: newScenario.combinator ?? null,
-          excludePreprints: newScenario.filters?.exclude_preprints === true,
-        }, ...prev]);
-        _launchPipelineForScenario(newScenario.id);
-      }).catch(err => console.warn('Create user_scenario failed:', err));
+      });
+      setUserScenarios(prev => [newScenario, ...prev]);
+      setSavedSearches(prev => [{
+        id: newScenario.id,
+        query: newScenario.query,
+        mode: newScenario.mode as SearchMode,
+        projectContext: (newScenario.filters?.projectContext ?? projectContext) as ProjectContext,
+        timestamp: newScenario.created_at ? new Date(newScenario.created_at).getTime() : Date.now(),
+        // result_count = snapshot de la recherche (sera remplacé par article_count après pipeline)
+        resultCount: newScenario.result_count ?? results.length,
+        name,
+        pinned: true,
+        subQueries: newScenario.sub_queries ?? null,
+        combinator: newScenario.combinator ?? null,
+        excludePreprints: newScenario.filters?.exclude_preprints === true,
+      }, ...prev]);
+      await _launchPipelineForScenario(newScenario.id);
     }
     setShowSaveDialog(false);
     setSaveSearchName("");
@@ -2939,43 +3008,31 @@ export default function App() {
     // La même recherche : avec ou sans préprints, comme elle a été faite.
     setExcludePreprints(!!s.excludePreprints);
     setActiveTab("search");
-    // Déclencher la recherche après mise à jour du state
-    setTimeout(() => {
-      const btn = document.getElementById("search-btn");
-      if (btn) btn.click();
-    }, 100);
+    // The search runs once the state above is the screen's: through the state, on the next
+    // render, instead of a click on the button found in the page 100 ms later (missed when
+    // the tab took longer to draw, and run on whatever the page held then).
+    setReplayNonce((n) => n + 1);
   }
 
-  function handleDeleteSavedSearch(id: string) {
-    deleteUserScenario(id)
-      .then(() => {
-        setUserScenarios(prev => prev.filter(s => s.id !== id));
-        setSavedSearches(prev => prev.filter(s => s.id !== id));
-      })
-      .catch(err => console.warn('Delete user_scenario failed:', err));
+  async function handleDeleteSavedSearch(id: string) {
+    await deleteUserScenario(id);
+    setUserScenarios(prev => prev.filter(s => s.id !== id));
+    setSavedSearches(prev => prev.filter(s => s.id !== id));
+    // A built-in scenario is deleted the same way, and leaves its own list too.
+    setGesicaScenarios(prev => prev.filter(s => s.id !== id));
   }
 
-  function handleTogglePin(id: string) {
+  async function handleTogglePin(id: string) {
     const current = userScenarios.find(s => s.id === id);
     if (!current) return;
-    patchUserScenario(id, { pinned: !current.pinned })
-      .then(updated => {
-        setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
-        setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, pinned: !s.pinned } : s));
-      })
-      .catch(err => console.warn('Toggle pin user_scenario failed:', err));
+    const updated = await patchUserScenario(id, { pinned: !current.pinned });
+    setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
+    setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, pinned: !s.pinned } : s));
   }
 
   async function handlePopulateUserScenario(id: string) {
     // Lancer le pipeline complet (PubMed + PICO + metadata + fulltext + clustering)
-    setPopulatingId(id);
-    try {
-      _launchPipelineForScenario(id);
-    } catch (err) {
-      console.warn('Pipeline launch failed:', err);
-    } finally {
-      setPopulatingId(null);
-    }
+    await _launchPipelineForScenario(id);
   }
 
   function handleReset() {
@@ -3225,7 +3282,6 @@ export default function App() {
             onDeleteSearch={handleDeleteSavedSearch}
             onTogglePin={handleTogglePin}
             onPopulateUserScenario={handlePopulateUserScenario}
-            populatingId={populatingId}
             pipelineStatuses={pipelineStatuses}
             openScenarioId={requestedScenarioId}
             onOpenedScenario={() => setRequestedScenarioId(null)}
@@ -3969,23 +4025,25 @@ export default function App() {
                           type="text"
                           value={saveSearchName}
                           onChange={e => setSaveSearchName(e.target.value)}
-                          onKeyDown={e => e.key === "Enter" && handleSaveAsScenario()}
+                          onKeyDown={e => { if (e.key === "Enter") void saveAction.run(); }}
                           placeholder={query}
                           className="w-full rounded-2xl border border-white/10 bg-forest-950/80 px-4 py-3 text-white outline-none placeholder:text-forest-500 focus:border-gold-400 mb-4"
                           autoFocus
                         />
+                        <ActionError error={saveAction.error} className="mb-3 block" />
                         <div className="flex gap-3 justify-end">
                           <button
                             type="button"
-                            onClick={() => { setShowSaveDialog(false); setSaveSearchName(""); }}
+                            onClick={() => { setShowSaveDialog(false); setSaveSearchName(""); saveAction.clear(); }}
                             className="rounded-xl border border-white/10 px-4 py-2 text-sm text-white/60 hover:text-white transition"
                           >
                             {t("common.cancel")}
                           </button>
                           <button
                             type="button"
-                            onClick={handleSaveAsScenario}
-                            className="rounded-xl bg-gold-400 px-4 py-2 text-sm font-semibold text-forest-950 hover:bg-gold-300 transition"
+                            onClick={() => void saveAction.run()}
+                            disabled={saveAction.busy}
+                            className="rounded-xl bg-gold-400 px-4 py-2 text-sm font-semibold text-forest-950 hover:bg-gold-300 transition disabled:opacity-60"
                           >
                             {t("search.save")}
                           </button>
@@ -4144,34 +4202,10 @@ export default function App() {
                           <p className="mt-4 text-sm leading-6 text-white/80">
                             {result.highlight || result.content}
                           </p>
-
-                          <div className="mt-5 flex flex-wrap gap-2">
-                            {(["pertinent", "non-pertinent", "incertain"] as RelevanceLabel[]).map(
-                              (tag) => {
-                                const isSelected = relevanceMap[result.id] === tag;
-                                const colorCls = tag === "pertinent"
-                                  ? isSelected ? "border-emerald-400 bg-emerald-500/20 text-emerald-300" : "border-white/10 bg-white/5 text-forest-400 hover:border-emerald-400/50 hover:text-emerald-300"
-                                  : tag === "non-pertinent"
-                                  ? isSelected ? "border-red-400 bg-red-500/20 text-red-300" : "border-white/10 bg-white/5 text-forest-400 hover:border-red-400/50 hover:text-red-300"
-                                  : isSelected ? "border-amber-400 bg-amber-500/20 text-amber-300" : "border-white/10 bg-white/5 text-forest-400 hover:border-amber-400/50 hover:text-amber-300";
-                                return (
-                                  <button
-                                    key={tag}
-                                    type="button"
-                                    onClick={() =>
-                                      setRelevanceMap((prev) => ({
-                                        ...prev,
-                                        [result.id]: tag,
-                                      }))
-                                    }
-                                    className={`rounded-full border px-3 py-1 text-xs transition font-medium ${colorCls}`}
-                                  >
-                                    {tag === "pertinent" ? t("search.relevanceRelevant") : tag === "non-pertinent" ? t("search.relevanceNotRelevant") : t("search.relevanceUncertain")}
-                                  </button>
-                                );
-                              },
-                            )}
-                          </div>
+                          {/* The "Relevant / Not relevant / Uncertain" tags that stood here saved
+                              nothing: a choice held in this page's memory, gone on reload, read
+                              by no analysis. An article is judged on the scenario's Review tab,
+                              where the decision is saved with its reason (WP-21). */}
                         </article>
                       ))}
 

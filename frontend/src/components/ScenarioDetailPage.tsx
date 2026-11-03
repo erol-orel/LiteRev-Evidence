@@ -15,6 +15,8 @@ import { useI18n } from "../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../theme/ThemeProvider";
 import { buildBriefHtml } from "../lib/briefPdf";
 import { CrossEncoderContext, crossEncoderOnIn, useCrossEncoderOn } from "../lib/crossEncoder";
+import { useAction } from "../lib/useAction";
+import { ActionError } from "./ActionError";
 import {
   ArrowLeft, Brain,
   ChevronDown, ChevronUp, Database, ExternalLink, FileText,
@@ -27,6 +29,7 @@ import {
 } from "lucide-react";
 import {
   fetchScenarioDetail,
+  errorText,
   patchUserScenario,
   fetchScenarioCorpus,
   appendCorpusPage,
@@ -310,6 +313,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
   // Une base interrogée de nouveau, seule : les autres sont rejouées depuis le cache.
   const [rerunning, setRerunning] = useState<string | null>(null);
   const [rerunNote, setRerunNote] = useState<string | null>(null);
+  const [rerunError, setRerunError] = useState<string | null>(null);
   const [liveData, setLiveData] = useState<LiveSearchResponse | null>(null);
   const [liveLoading, setLiveLoading] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
@@ -419,17 +423,31 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
       .finally(() => setQSaving(false));
   }, [scenarioId]);
 
+  // The rerun's note and its failure are two things: the refusal was written in the blue of
+  // the "rerun started" note, and read as one.
   const rerunSource = useCallback((source: string) => {
     setRerunning(source);
     setRerunNote(null);
+    setRerunError(null);
     rerunScenarioSource(scenarioId, source)
       .then(res => setRerunNote(
         t("scenarioDetail.queries.sourceQueryRerunStarted")
           .replace("{source}", res.source)
           .replace("{others}", String(res.replayed_from_cache.length))))
-      .catch(e => setRerunNote(e.message))
+      .catch(e => setRerunError(errorText(e)))
       .finally(() => setRerunning(null));
   }, [scenarioId, t]);
+
+  // The copy button says it copied (and says so only when the browser did).
+  const [queryCopied, setQueryCopied] = useState(false);
+  const copyQuery = (text: string) => {
+    const done = navigator.clipboard?.writeText(text);
+    if (!done) return;
+    done.then(() => {
+      setQueryCopied(true);
+      window.setTimeout(() => setQueryCopied(false), 1600);
+    }).catch(() => { /* a clipboard the browser refuses says nothing, as before */ });
+  };
 
   function runLiveSearch() {
     if (!isUserScenario(scenarioId)) return;
@@ -465,10 +483,10 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
             </span>
             <button
               type="button"
-              onClick={() => { void navigator.clipboard?.writeText(detail.combined_query || detail.query || ""); }}
+              onClick={() => copyQuery(detail.combined_query || detail.query || "")}
               className="ml-auto rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition"
             >
-              {t("scenarioDetail.queries.copyQuery")}
+              {queryCopied ? t("common.copied") : t("scenarioDetail.queries.copyQuery")}
             </button>
           </div>
           <code className="block max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl
@@ -761,6 +779,10 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
           {rerunNote && (
             <p className="mb-3 rounded-xl border border-sky-500/20 bg-sky-500/5 px-3 py-2
                           text-[11px] text-sky-200/85 leading-5">{rerunNote}</p>
+          )}
+          {rerunError && (
+            <p role="alert" className="mb-3 rounded-xl border border-rose-500/25 bg-rose-500/5 px-3 py-2
+                          text-[11px] text-rose-300 leading-5">{rerunError}</p>
           )}
           <div className="flex items-center gap-2 mb-3">
             <Brain size={12} className="text-violet-400" />
@@ -1526,9 +1548,12 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
   const [loadError, setLoadError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const [exportingSeir, setExportingSeir] = useState(false);
+  // A failed export is the export's: it was written into `loadError`, and a projection on
+  // screen turned into "the SEIR model could not be loaded".
+  const [exportError, setExportError] = useState("");
   const doExportSeirXlsx = async () => {
     setExportingSeir(true);
-    setLoadError("");
+    setExportError("");
     try {
       const { blob } = await exportModelXlsx(scenarioId);
       const url = URL.createObjectURL(blob);
@@ -1538,7 +1563,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
       a.click();
       setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 0);
     } catch (e) {
-      setLoadError(e instanceof Error ? e.message : String(e));
+      setExportError(errorText(e));
     } finally {
       setExportingSeir(false);
     }
@@ -1807,6 +1832,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
             {exportingSeir ? <Loader2 size={11} className="animate-spin" /> : <Table2 size={11} />}
             {t("scenarioDetail.model.dashboard.exportExcel")}
           </button>
+          <ActionError error={exportError} className="mb-1 block" />
           <p>{t("scenarioDetail.seir.population")}: <span className="font-mono text-white/80">{fmtPop(proj.population)}</span>{proj.geography ? ` · ${proj.geography}` : ""}</p>
           <p className="text-white/35">{proj.n_samples} {t("scenarioDetail.seir.draws")}</p>
         </div>
@@ -7179,15 +7205,20 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
 
   React.useEffect(() => { reload(); }, [reload]);
 
+  // What a vote, a change or an arbitration has to say, said in the section: it was an
+  // `alert()`, which stopped the page until dismissed and left nothing on screen after.
+  const [notice, setNotice] = React.useState<{ error: boolean; text: string } | null>(null);
+
   const decide = async (articleId: number, status: "included"|"excluded"|"pending", reason?: string | null) => {
-    if (!reviewerCode) { alert(t("scenarioDetail.doubleBlind.enterCodeFirst")); return; }
+    if (!reviewerCode) { setNotice({ error: true, text: t("scenarioDetail.doubleBlind.enterCodeFirst") }); return; }
     setSubmitting(articleId);
+    setNotice(null);
     try {
       await submitDoubleBlindDecision(scenarioId, {
         article_id: articleId, status, reason: reason ?? undefined, reviewer_code: reviewerCode });
       reload();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setNotice({ error: true, text: errorText(e) });
     } finally {
       setSubmitting(null);
     }
@@ -7198,15 +7229,16 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   const changeDecision = async (
     articleId: number, status: "included"|"excluded"|"pending"|"undecided",
   ) => {
-    if (!reviewerCode) { alert(t("scenarioDetail.doubleBlind.enterCodeFirst")); return; }
+    if (!reviewerCode) { setNotice({ error: true, text: t("scenarioDetail.doubleBlind.enterCodeFirst") }); return; }
     setSubmitting(articleId);
+    setNotice(null);
     try {
       const r = await changeDoubleBlindDecision(scenarioId, {
         article_id: articleId, status, reviewer_code: reviewerCode });
-      if (r.arbitration_cleared) alert(t("scenarioDetail.doubleBlind.arbitrationCleared"));
+      if (r.arbitration_cleared) setNotice({ error: false, text: t("scenarioDetail.doubleBlind.arbitrationCleared") });
       reload();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setNotice({ error: true, text: errorText(e) });
     } finally {
       setSubmitting(null);
     }
@@ -7214,11 +7246,12 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
 
   const arbitrate = async (articleId: number, finalStatus: "included"|"excluded") => {
     setSubmitting(articleId);
+    setNotice(null);
     try {
       await resolveDoubleBlindConflict(scenarioId, articleId, finalStatus);
       reload();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setNotice({ error: true, text: errorText(e) });
     } finally {
       setSubmitting(null);
     }
@@ -7263,6 +7296,17 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
         title={t("scenarioDetail.doubleBlind.title")}
         subtitle={t("scenarioDetail.doubleBlind.subtitle")}
       />
+
+      {notice && (
+        <div role={notice.error ? "alert" : "status"}
+          className={`flex items-start justify-between gap-3 rounded-xl border px-3 py-2 text-[11px] leading-5 ${
+            notice.error ? "border-rose-500/25 bg-rose-500/5 text-rose-300" : "border-gold-500/25 bg-gold-500/5 text-gold-300"
+          }`}>
+          <span>{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)} aria-label={t("common.close")}
+            className="shrink-0 opacity-70 hover:opacity-100"><X size={12} /></button>
+        </div>
+      )}
 
       {/* Identification reviewer */}
       {!reviewerCode ? (
@@ -7655,15 +7699,20 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
   const [lrStatus, setLrStatus] = React.useState<any>(null);
   const [lrLoading, setLrLoading] = React.useState(false);
 
+  // A refusal is said next to its button: it was an `alert()` that stopped the page.
+  const [subscribeError, setSubscribeError] = React.useState<string | null>(null);
+  const [dryRunError, setDryRunError] = React.useState<string | null>(null);
+
   const handleSubscribe = async () => {
     if (!email.trim()) return;
     setSubscribing(true);
+    setSubscribeError(null);
     try {
       const res = await subscribeAlerts(email, scenarioId, frequency);
       setSubscribed(true);
       setOwnerCovered(!!res.owner_set);
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setSubscribeError(errorText(e));
     } finally {
       setSubscribing(false);
     }
@@ -7671,11 +7720,12 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
 
   const handleDryRun = async () => {
     setLrLoading(true);
+    setDryRunError(null);
     try {
       const res = await triggerLivingReview(scenarioId, true);
       setLrStatus(res);
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setDryRunError(errorText(e));
     } finally {
       setLrLoading(false);
     }
@@ -7728,13 +7778,14 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
               ))}
             </div>
             <button onClick={handleSubscribe} disabled={subscribing || !email.trim()}
-              className="flex items-center gap-2 rounded-xl bg-brand-500 hover:bg-brand-400 text-white font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
+              className="flex items-center gap-2 rounded-xl bg-brand-500 hover:bg-brand-400 text-onsolid font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
             >
               {subscribing ? <Loader2 size={12} className="animate-spin"/> : <Bell size={12}/>}
               {t("scenarioDetail.alerts.subscribeButton")}
             </button>
           </div>
         )}
+        <ActionError error={subscribeError} className="block" />
       </div>
 
       {/* Living Review */}
@@ -7770,6 +7821,7 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
           {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
           {t("scenarioDetail.alerts.simulateDryRun")}
         </button>
+        <ActionError error={dryRunError} className="block" />
         {lrStatus && (
           <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 text-xs text-brand-300 space-y-1">
             <div className="font-semibold">{lrStatus.message}</div>
@@ -8313,6 +8365,11 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   };
 
   const handleRerank = async (missingOnly = false) => {
+    // Recomputing every score overwrites the existing ones, and with the cross-encoder on it
+    // passes the whole corpus through the billed reranker: it asks once more. Scoring the
+    // missing ones only does not.
+    if (!missingOnly && !window.confirm(t(ceOn
+      ? "scenarioDetail.seuil.rescoreAllConfirm" : "scenarioDetail.seuil.rescoreAllConfirmSemantic"))) return;
     setRerankError(null);
     setRerankStatus(t("scenarioDetail.seuil.launchScoring"));
     try {
@@ -10744,7 +10801,13 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
   const [counts, setCounts] = useState<Counts | null>(null);
   const [justFinished, setJustFinished] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
-  const [savingKind, setSavingKind] = useState(false);
+  // The nature of the question, saved from the header: a refusal was swallowed, and the
+  // toggle came back on the old nature without a word.
+  const kindAction = useAction(async (k: ScenarioKind) => {
+    await patchUserScenario(scenarioId, { kind: k });
+    setDetail(await fetchScenarioDetail(scenarioId));
+  });
+  const savingKind = kindAction.busy;
   useEffect(() => {
     if (!isUserScenario(scenarioId)) return;
     let alive = true;
@@ -10866,12 +10929,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
                     key={k}
                     onClick={() => {
                       if (detail.kind === k || savingKind) return;
-                      setSavingKind(true);
-                      patchUserScenario(scenarioId, { kind: k })
-                        .then(() => fetchScenarioDetail(scenarioId))
-                        .then(setDetail)
-                        .catch(() => {})
-                        .finally(() => setSavingKind(false));
+                      void kindAction.run(k);
                     }}
                     disabled={savingKind}
                     className={`rounded-lg px-2.5 py-1 text-[11px] transition disabled:opacity-50 ${
@@ -10887,6 +10945,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
                 ))}
               </div>
             )}
+            <ActionError error={kindAction.error} />
           </div>
           {/* La requête n'est plus déversée ici. Une stratégie de revue fait des milliers
               de caractères : en tête de page elle poussait tout le reste sous la ligne de
