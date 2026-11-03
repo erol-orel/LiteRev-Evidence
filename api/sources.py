@@ -1691,6 +1691,16 @@ _TITLE_MATCH_SQL = ("(:has_tn AND title_norm = :tn AND (NOT :has_doi"
                     " OR NULLIF(btrim(doi), '') IS NULL"
                     " OR lower(btrim(doi)) = lower(CAST(:doi AS text))))")
 
+#: Parmi les notices qui répondent aux clés de l'ingestion, celle qu'elle renvoie : une
+#: notice NON marquée doublon d'abord, puis par l'identifiant externe, puis par le DOI, puis
+#: la plus ancienne. Une notice marquée garde son identifiant et son titre (on ne l'efface
+#: jamais) : sans le premier critère, une notice déjà fusionnée pouvait être renvoyée au
+#: hasard de la table, liée au scénario, et cachée par toutes les lectures, qui écartent les
+#: doublons. `IS TRUE` : une comparaison à NULL (une notice sans identifiant ou sans DOI) trie
+#: comme FALSE, et non en tête, où DESC range NULL. Paramètres liés : eid, has_doi, doi.
+_MATCH_ORDER_SQL = ("is_duplicate IS TRUE, (external_id = :eid) IS TRUE DESC, "
+                    "(:has_doi AND doi = :doi) IS TRUE DESC")
+
 
 def _refresh_title_abstract_chunks(conn, doc_ids) -> list[int]:
     """Reconstruit le chunk `title_abstract` des documents dont le résumé est arrivé APRÈS
@@ -1801,7 +1811,7 @@ def _ingest_doc_direct(
                     external_id = :eid
                     OR {_TITLE_MATCH_SQL}
                     OR (:has_doi AND doi = :doi))
-                ORDER BY (external_id = :eid) DESC, (:has_doi AND doi = :doi) DESC
+                ORDER BY {_MATCH_ORDER_SQL}, id
                 LIMIT 1
             """), _match_params).scalar()
     except Exception:
@@ -1871,10 +1881,11 @@ def _ingest_doc_direct(
     # l'origine des documents orphelins observés en production.
     with engine.begin() as _c:
         # ON CONFLICT DO NOTHING SANS cible : capte un conflit sur N'IMPORTE quel
-        # index unique - uq_literature_document_doi (DOI) ET uq_litdoc_title_norm_doi
-        # (titre normalisé len≥20, et DOI). Ferme la course entre fetchers parallèles qui,
-        # avant l'index unique sur le titre, pouvaient tous deux passer le pré-SELECT
-        # puis INSÉRER deux lignes pour le même article sans DOI (préprint, essai).
+        # index unique - uq_literature_document_doi (DOI), uq_litdoc_title_norm_doi
+        # (titre normalisé len≥20, et DOI) ET uq_litdoc_ctx_external_source (projet,
+        # identifiant externe, source ; schema_boot). Ferme la course entre fetchers
+        # parallèles qui pouvaient tous deux passer le pré-SELECT puis INSÉRER deux lignes
+        # pour le même article sans DOI (préprint, essai), ou la même notice deux fois.
         doc_id = _c.execute(text("""
             INSERT INTO literature_document (
                 source, title, abstract, year, url, external_id,
@@ -1906,8 +1917,7 @@ def _ingest_doc_direct(
                     external_id = :eid
                     OR (:has_tn AND title_norm = :tn)
                     OR (:has_doi AND doi = :doi))
-                ORDER BY (external_id = :eid) DESC, (:has_doi AND doi = :doi) DESC,
-                         ({_TITLE_MATCH_SQL}) DESC
+                ORDER BY {_MATCH_ORDER_SQL}, ({_TITLE_MATCH_SQL}) IS TRUE DESC, id
                 LIMIT 1
             """), _match_params).scalar()
 

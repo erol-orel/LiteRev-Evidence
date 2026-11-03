@@ -2764,12 +2764,17 @@ def _run_user_scenario_populate(
                         # de lignes) une fois par lot de 1 000 PMID, par recherche.
                         # `pmid::text` écartait de surcroît l'index : on compare la
                         # colonne telle quelle à un tableau de texte.
+                        # Une notice NON marquée doublon d'abord, puis la plus ancienne : un
+                        # doublon fusionné garde son PMID, et `setdefault` plus bas liait au
+                        # scénario la première ligne venue, cachée ensuite par les lectures.
                         _krows = _kc.execute(text("""
-                            SELECT id, pmid::text AS pmid, external_id
-                            FROM literature_document WHERE pmid = ANY(:p)
-                            UNION
-                            SELECT id, pmid::text AS pmid, external_id
-                            FROM literature_document WHERE external_id = ANY(:e)
+                            SELECT id, pmid, external_id FROM (
+                                SELECT id, pmid::text AS pmid, external_id, is_duplicate
+                                FROM literature_document WHERE pmid = ANY(:p)
+                                UNION
+                                SELECT id, pmid::text AS pmid, external_id, is_duplicate
+                                FROM literature_document WHERE external_id = ANY(:e)
+                            ) _k ORDER BY is_duplicate IS TRUE, id
                         """), {"p": _chunk,
                                "e": [f"pmid:{p}" for p in _chunk]}).mappings().all()
                 except Exception:                            # base sans colonne external_id
