@@ -40,8 +40,13 @@ optuna>=3.4.0
 joblib>=1.3.0
 # ── Génération PDF (Evidence Brief) ──────────────────────────────────────────
 reportlab>=4.0.0
+# The reader of a PDF added by hand (api/additions.py) when pdftotext (poppler-utils) is
+# missing: imported there, so installed where the API runs.
+pypdf>=4.0.0
 # ── Climat (Copernicus CDS, optionnel mais importé en garde) ─────────────────
 cdsapi>=0.6.1
 # ── Migrations ───────────────────────────────────────────────────────────────
+# deploy.sh and the server command run `alembic upgrade` (alembic/env.py).
 alembic>=1.12.0
-python-dotenv>=1.0.0
+# Each line here is imported by the code it serves, or says why not:
+# tests/test_requirements_are_used.py.
