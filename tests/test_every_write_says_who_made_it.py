@@ -6,7 +6,8 @@ reviewer's write now records it, as `core.actor_of` says it: the id of the user 
 (`api_users.id`), or "master" for the master key.
 
 - `article_scenarios.screened_by`: one decision, an import, an inclusion by hand, the
-  agreement of two reviewers, an arbitration; the undo of an import puts the former back;
+  agreement of two reviewers, an arbitration, a narrowing (subset) and its undo; the undo of
+  an import puts the former back;
 - `article_scenarios.reviewer_1_by`, `reviewer_2_by`: each double-blind vote, and its change;
 - `scenario_decision_import.imported_by`, `undone_by`;
 - `scenario_settings.codebook_by`, `spec_decided_by` (with `spec_decision`, `spec_decided_at`);
@@ -236,7 +237,8 @@ def test_every_reviewer_write_records_its_author():
                main.review_observation, main.review_bulk, main.write_codebook, main.import_codebook,
                main.reset_codebook, main.load_codebook_template, main.add_synonym,
                main.validate_scenario_spec_proposal, main.validate_scenario_variables,
-               main.edit_scenario_model_spec, main.decide_proposal):
+               main.edit_scenario_model_spec, main.decide_proposal, main.apply_scenario_subset,
+               main.undo_scenario_subset):
         assert "actor_of(request)" in inspect.getsource(fn), fn.__name__
     for fn in (main.submit_user_scenario_double_blind_decision, main.resolve_user_scenario_conflict,
                main.screen_scenario_article):
