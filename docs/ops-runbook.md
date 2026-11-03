@@ -1657,6 +1657,8 @@ stays: xgboost requires it. The list before is in
 - checked: the archive is read back in full (`pg_restore -f /dev/null` decompresses every
   block) and its table-data entries counted; `/var/backups/literev/last-status.json` says
   `ok`, the file, its size, the time it took and the count, or the step that failed;
+- the first one, on 3 November 2026 at 22:44 UTC: 4.6 GB, 12 minutes, 40 tables with data,
+  read back in full; seven nights take about 32 GB of the 120 GB free;
 - read it: `cat /var/backups/literev/last-status.json`, `systemctl list-timers literev-backup.timer`,
   `journalctl -u literev-backup.service`; run one now: `systemctl start literev-backup.service`.
 
