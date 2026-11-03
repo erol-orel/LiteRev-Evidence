@@ -1,0 +1,27 @@
+# Dependabot opens pull requests that move a dependency; CI tests each one like any other, and
+# nothing merges on its own: every merge to main deploys to production (CLAUDE.md), so a person
+# merges, outside a presentation. A few at a time, once a week, so they are read.
+#
+# Python: production installs requirements.txt under the exact pins of constraints.txt, frozen
+# from the server. A version moves when its pin in constraints.txt moves (and its floor in
+# requirements.txt, if the floor is passed): a pull request that moves only a floor changes
+# nothing the server runs until the pin follows.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+
+  - package-ecosystem: npm
+    directory: "/frontend"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
