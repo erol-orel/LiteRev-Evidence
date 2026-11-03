@@ -797,9 +797,11 @@ def require_api_key_if_forced(force_refresh: bool = False,
 
     Une route de lecture qui accepte `?force_refresh=true` n'est plus une lecture : le
     rafraîchissement forcé du clustering recalculait UMAP/HDBSCAN et payait les résumés,
-    sans clé et sans borne. Le GET simple reste ouvert, le recalcul demande la clé."""
+    sans clé et sans borne. Le GET simple reste ouvert, le recalcul demande la clé.
+    Une clé en lecture seule ne le demande pas : un recalcul écrit et se paie."""
     if force_refresh:
         require_api_key(x_api_key)
+        refuse_read_only(x_api_key)
 
 
 def require_api_key_if_refresh(refresh: bool = False,
@@ -808,9 +810,20 @@ def require_api_key_if_refresh(refresh: bool = False,
 
     Même règle que ci-dessus pour la carte des concepts : le rafraîchissement recalcule la
     carte sur toute la base et ÉCRASE le cache servi à tout le monde, ce qui n'est plus une
-    lecture. Le GET simple reste ouvert."""
+    lecture. Le GET simple reste ouvert. Une clé en lecture seule ne le demande pas."""
     if refresh:
         require_api_key(x_api_key)
+        refuse_read_only(x_api_key)
+
+
+def refuse_read_only(x_api_key: str | None) -> None:
+    """403 for a read-only user key (`Caller.read_only`), on a READ that writes: the gate
+    refuses its other methods before the router, and a GET that recomputes and stores a
+    paid result (`?refresh=true`, `?force_refresh=true`) is a write all the same."""
+    if access_gate_enabled() and not key_is_valid(x_api_key):
+        caller = resolve_caller(x_api_key)
+        if caller is not None and caller.read_only:
+            raise HTTPException(status_code=403, detail=READ_ONLY_REFUSAL)
 
 
 def key_is_valid(x_api_key: str | None) -> bool:
@@ -1004,6 +1017,10 @@ class Caller:
     kind: str                     # "master" | "user"
     user_id: str | None = None
     name: str | None = None
+    #: A user key that may only look (`api_users.read_only`): the public demo tour's. Every
+    #: request but a read is refused 403 (`access_refusal`), and so is a read that asks for
+    #: a recomputation (`require_api_key_if_forced`, `require_api_key_if_refresh`).
+    read_only: bool = False
 
 
 MASTER_CALLER = Caller("master")
@@ -1048,16 +1065,32 @@ def resolve_caller(x_api_key: str | None) -> Caller | None:
     try:
         with engine.begin() as conn:
             row = conn.execute(text(
-                "SELECT id, name FROM api_users WHERE key_hash = :h AND revoked_at IS NULL"),
+                "SELECT id, name, read_only FROM api_users WHERE key_hash = :h AND revoked_at IS NULL"),
                 {"h": digest}).first()
             if row:
-                caller = Caller("user", row[0], row[1])
+                caller = Caller("user", row[0], row[1], bool(row[2]))
                 conn.execute(text("UPDATE api_users SET last_used_at = NOW() WHERE id = :id"), {"id": row[0]})
     except Exception as e:                                   # noqa: BLE001 - no table yet: no user
         logger.debug(f"resolve_caller: {e}")
+        caller = _resolve_caller_without_flag(digest)
     with _access_lock:
         _user_keys[digest] = (now + _ACCESS_CACHE_TTL_S, caller)
     return caller
+
+
+def _resolve_caller_without_flag(digest: str) -> Caller | None:
+    """The user a key names on a database whose `api_users` has no `read_only` yet (the
+    startup's ADD COLUMN failed): then no key can have been issued read-only, since the
+    admin panel writes that column, so every key there is a full user key. Without this,
+    one failed ALTER would refuse every user key with a 401."""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT id, name FROM api_users WHERE key_hash = :h AND revoked_at IS NULL"),
+                {"h": digest}).first()
+    except Exception:                                        # noqa: BLE001 - no table: no user
+        return None
+    return Caller("user", row[0], row[1]) if row else None
 
 
 def scenario_owner(scenario_id: str) -> tuple[bool, str | None]:
@@ -1197,6 +1230,9 @@ _USER_ROUTES_FOR_A_SCENARIO = tuple((m, re.compile(p)) for m, p in (
 #: Wrong keys per client address: past this many in the window, 429 (a key is 32 random
 #: bytes, so this only spares the database a flood).
 user_key_failures = _FailedAttempts(50, 600)
+#: What a read-only key may send: reads. Everything else is refused before the router.
+_READ_METHODS = frozenset({"GET", "HEAD"})
+READ_ONLY_REFUSAL = "This key is read-only: it can open and read, not change anything."
 
 
 def access_refusal(request: Request) -> tuple[int, str] | None:
@@ -1215,6 +1251,8 @@ def access_refusal(request: Request) -> tuple[int, str] | None:
     if caller.kind == "master":
         return None
     path, method = _route_path(request), request.method.upper()
+    if caller.read_only and method not in _READ_METHODS:
+        return 403, READ_ONLY_REFUSAL
     query = request.query_params
     for name in ("scenario_id", "sid"):
         if query.get(name) and not caller_owns(caller, query.get(name)):

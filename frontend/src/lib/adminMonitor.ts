@@ -345,6 +345,8 @@ export interface ApiUser {
   name: string;
   email: string | null;
   key_prefix: string;
+  /** A key that can only read (the public demo tour's): every other request is refused 403. */
+  read_only?: boolean;
   created_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -361,9 +363,9 @@ export interface ScenarioOwnerRow {
 
 export const fetchApiUsers = () => adminFetch<{ users: ApiUser[] }>("/admin/users");
 /** The key comes back in this answer only: the server keeps its hash. */
-export const createApiUser = (name: string, email: string) =>
+export const createApiUser = (name: string, email: string, readOnly = false) =>
   adminFetch<{ user: ApiUser; key: string }>("/admin/users", {
-    method: "POST", body: JSON.stringify({ name, email }),
+    method: "POST", body: JSON.stringify({ name, email, read_only: readOnly }),
   });
 export const revokeApiUser = (id: string) =>
   adminFetch<{ user: ApiUser }>(`/admin/users/${encodeURIComponent(id)}/revoke`, { method: "POST" });

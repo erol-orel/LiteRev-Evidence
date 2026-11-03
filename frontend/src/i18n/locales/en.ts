@@ -161,6 +161,9 @@ export const en: Translations = {
       handIntro: "A scenario created before the keys is yours alone. Hand one to a user and it moves to their list.",
       masterOnly: "Only your key",
       empty: "No user yet.",
+      readOnly: "Read only",
+      readOnlyBadge: "read only",
+      readOnlyHint: "This key can open and read its scenarios and the shared library, never change anything: every other request is refused. For the public demo tour.",
     },
     limits: {
       title: "Limits",

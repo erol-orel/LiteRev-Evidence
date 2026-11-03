@@ -1,0 +1,127 @@
+"""A read-only key opens and reads, and changes nothing: the public demo tour's key.
+
+The tour of the live site ran without a key, so that it could only read; since every route
+needs a key (PR #443) it met the access key screen, and a full user key would let anyone who
+watched it write. A user key now carries a flag, `api_users.read_only`, set when the admin
+panel issues it and shown in its list:
+
+- every request but a GET (or HEAD) is refused 403 before the router, with a sentence that
+  says why, whatever the route and whoever's scenario it names;
+- a GET follows the ownership rules of every user key: its own scenarios and the shared
+  library, another's scenario answers 404;
+- a GET that asks a recomputation (`?refresh=true`, `?force_refresh=true`) writes and pays all
+  the same: refused 403 too.
+
+Pinned on Postgres with the gate on.
+"""
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("psycopg")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import main  # noqa: E402
+from api import core as C  # noqa: E402
+
+MASTER = "test-write-key"
+ADMIN = "a" * 48
+R_KEY, A_KEY = "lrk_" + "R" * 43, "lrk_" + "F" * 43
+R, A = "usk-test-ro-r", "usk-test-ro-a"
+SR, SA = "usr-rotest-r", "usr-rotest-a"
+HR = {"X-API-Key": R_KEY}
+
+
+@pytest.fixture
+def keys(db_conn, monkeypatch):
+    main._ensure_user_scenarios_table()
+    monkeypatch.setenv("ACCESS_GATE", "1")
+    monkeypatch.setattr(C, "WRITE_API_KEY", MASTER)
+    monkeypatch.setattr(C, "ADMIN_API_KEY", ADMIN)
+    C.forget_access_cache()
+    C.user_key_failures.clear()
+    C.admin_failures.clear()
+
+    def purge(cur):
+        cur.execute("DELETE FROM user_scenarios WHERE id LIKE 'usr-rotest-%' OR owner_user_id LIKE 'usk-test-ro-%'")
+        cur.execute("DELETE FROM api_users WHERE id LIKE 'usk-test-ro-%' OR name = 'Demo tour (test)'")
+    with db_conn.cursor() as cur:
+        purge(cur)
+        for uid, name, key, ro in ((R, "Tour", R_KEY, True), (A, "Alice", A_KEY, False)):
+            cur.execute("INSERT INTO api_users (id, name, key_hash, key_prefix, read_only) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (uid, name, hashlib.sha256(key.encode()).hexdigest(), key[:10], ro))
+        for sid, owner in ((SR, R), (SA, A)):
+            cur.execute("INSERT INTO user_scenarios (id, name, query, owner_user_id) "
+                        "VALUES (%s, %s, 'measles', %s)", (sid, f"scenario {sid}", owner))
+    yield TestClient(main.app)
+    with db_conn.cursor() as cur:
+        purge(cur)
+    C.forget_access_cache()
+
+
+def _refused_as_read_only(r) -> bool:
+    return r.status_code == 403 and r.json().get("detail") == C.READ_ONLY_REFUSAL
+
+
+def test_it_reads_its_own_and_the_library(keys):
+    c = keys
+    r = c.get("/user-scenarios", headers=HR)
+    assert r.status_code == 200
+    assert {s["id"] for s in r.json() if s["id"].startswith("usr-rotest-")} == {SR}
+    r = c.get(f"/user-scenarios/{SR}/counts", headers=HR)
+    assert r.status_code not in (401, 403, 404), r.text[:200]
+    assert c.get("/corpus/stats", headers=HR).status_code not in (401, 403)
+    # Another's scenario does not exist for it, as for any user key.
+    r = c.get(f"/user-scenarios/{SA}/counts", headers=HR)
+    assert r.status_code == 404 and r.json()["detail"] == "Scenario not found"
+
+
+def test_every_other_method_is_refused_with_a_sentence(keys):
+    c = keys
+    for method, path, body in (
+            ("POST", "/user-scenarios", {"name": "x", "query": "y", "search_strategy": {"q": "x"}}),
+            ("PATCH", f"/user-scenarios/{SR}", {"name": "renamed"}),
+            ("DELETE", f"/user-scenarios/{SR}", None),
+            ("POST", f"/user-scenarios/{SR}/articles/1/screen?status=included", None),
+            ("POST", "/user-scenario-folders", {"name": "mine"}),
+            ("POST", "/ask", {"question": "what works?"}),
+            ("POST", "/search-strategy", {"query": "measles"}),
+            ("DELETE", f"/user-scenarios/{SA}", None)):
+        r = c.request(method, path, json=body, headers=HR)
+        assert _refused_as_read_only(r), (method, path, r.status_code, r.text[:200])
+    with main.engine.connect() as conn:
+        name = conn.execute(main.text("SELECT name FROM user_scenarios WHERE id = :i"), {"i": SR}).scalar()
+    assert name == f"scenario {SR}", "nothing was written"
+    # The same writes with a full user key are not refused by the gate.
+    r = c.patch(f"/user-scenarios/{SA}", json={"name": "renamed"}, headers={"X-API-Key": A_KEY})
+    assert r.status_code == 200, r.text[:200]
+
+
+def test_a_read_that_recomputes_is_a_write(keys):
+    c = keys
+    r = c.get(f"/user-scenarios/{SR}/concept-graph?refresh=true", headers=HR)
+    assert _refused_as_read_only(r), (r.status_code, r.text[:200])
+    r = c.get(f"/user-scenarios/{SR}/clustering?force_refresh=true", headers=HR)
+    assert _refused_as_read_only(r), (r.status_code, r.text[:200])
+
+
+def test_the_admin_panel_issues_and_lists_a_read_only_key(keys):
+    c = keys
+    adm = {"X-Admin-Key": ADMIN}
+    r = c.post("/admin/users", json={"name": "Demo tour (test)", "read_only": True}, headers=adm)
+    assert r.status_code == 201, r.text[:200]
+    key, user = r.json()["key"], r.json()["user"]
+    assert user["read_only"] is True
+    listed = {u["id"]: u for u in c.get("/admin/users", headers=adm).json()["users"]}
+    assert listed[user["id"]]["read_only"] is True and listed[A]["read_only"] is False
+    assert c.get("/user-scenarios", headers={"X-API-Key": key}).status_code == 200
+    assert _refused_as_read_only(c.post("/user-scenario-folders", json={"name": "x"},
+                                        headers={"X-API-Key": key}))
+    # Without the flag, a key is a full user key, as before.
+    r = c.post("/admin/users", json={"name": "Demo tour (test)"}, headers=adm)
+    assert r.json()["user"]["read_only"] is False

@@ -159,6 +159,9 @@ export const fr = {
       handIntro: "Un scénario créé avant les clés n'est qu'à vous. Confiez-le à un utilisateur et il passe dans sa liste.",
       masterOnly: "Votre clé seule",
       empty: "Aucun utilisateur pour l'instant.",
+      readOnly: "Lecture seule",
+      readOnlyBadge: "lecture seule",
+      readOnlyHint: "Cette clé ouvre et lit ses scénarios et la bibliothèque partagée, sans jamais rien changer : toute autre requête est refusée. Pour la visite publique de démonstration.",
     },
     limits: {
       title: "Limites",

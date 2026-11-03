@@ -255,6 +255,9 @@ def _ensure_user_scenarios_table() -> None:
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(40)",
             "ALTER TABLE user_scenario_folders ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR(40)",
             "CREATE INDEX IF NOT EXISTS ix_user_scenarios_owner_user ON user_scenarios (owner_user_id)",
+            # Une clé qui ne fait que lire (la visite publique de démonstration) : toute
+            # requête autre qu'une lecture est refusée 403 (api/core.py, `access_refusal`).
+            "ALTER TABLE api_users ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT FALSE",
         )
         # Cache PERSISTANT des stratégies booléennes : même requête (clé normalisée) →
         # MÊME booléen, de façon déterministe, à travers les requêtes, les redémarrages

@@ -1485,8 +1485,22 @@ The owner asked for a key on everything and one key per user, the scenarios not 
   before the keys, answers 404 to it, as if it did not exist; a route that acts on the whole
   server answers 403 (the list is `_USER_ROUTES` in `api/core.py`: what is not there and is not
   a scenario's own route stays the master key's).
+- A **read-only** user key (the box "Read only" when issuing it, `api_users.read_only`) sees
+  the same, and can only read: every request but a GET is refused 403 before the router, and so
+  is a GET that asks a recomputation (`?refresh=true`, `?force_refresh=true`). The key of the
+  public demo tour.
+- Every list or count over several scenarios (the list, the folders and their counts,
+  `/activity`, `/gesica/scenarios`, the Stats tab's matrices) keeps a user key's own scenarios
+  through one condition, `visible_scenarios_sql` (`api/core.py`).
 - Without a key, or with a wrong or revoked one, every route but `/health` answers 401, and the
   interface shows its access key screen.
+
+**Who decided.** Every write a reviewer makes records the key behind it (WP-39): the user's id,
+or `master` (`api/core.py`, `actor_of`): `article_scenarios.screened_by`, `reviewer_1_by`,
+`reviewer_2_by`; `scenario_decision_import.imported_by`, `undone_by`;
+`extraction_review.written_by`; `scenario_settings.codebook_by`, `spec_decided_by` (with
+`spec_decision`, `spec_decided_at`); the assistant's proposals carry `decided_by`. NULL is a
+write from before. The conflicts panel and the extraction review show the name.
 
 **Issuing a key.** Open the app with `#admin` (the admin key), section "Users and keys": a name
 and an optional email, then "Issue a key". The key is shown **once**: copy it and send it to the
@@ -1506,14 +1520,14 @@ nobody else's: the master key keeps seeing everything).
 reads the master key from `/etc/literev-api.env`, without printing it. The local demo tour puts
 its key in the browser; the remote tour of the live site runs without one, so that it can only
 read (`tests/test_demo_video.py`), and it now meets the access key screen: filming the live site
-waits for a read-only key.
+takes a read-only key, issued for it and handed the scenarios it shows.
 
 **Known limits.**
 
 - The library is shared: an article a user's search brings in is an article of the library, and
   another user's search can find it. A PDF added by hand to a scenario becomes such an article.
-- The dashboard's per-scenario figures (`/corpus/fulltext-stats`, `/corpus/stats/by-year/named`)
-  name every scenario: they stay the master key's until they are filtered per user.
+- `/corpus/fulltext-stats` (the library's full-text coverage, no scenario in it) stays the
+  master key's; the Stats tab shows its other panels to a user key.
 - `ACCESS_GATE=0` turns the gate off, for the test suite only (`tests/conftest.py`); a user key
   then opens nothing, since nothing would bound it.
 
