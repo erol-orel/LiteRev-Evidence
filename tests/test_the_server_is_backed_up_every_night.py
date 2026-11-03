@@ -116,3 +116,5 @@ def test_the_runbook_says_what_it_covers_and_what_it_does_not():
 def test_the_documented_cron_line_uses_the_api_venv(line):
     assert "python3 living_review_scheduler.py" not in line
     assert "/opt/literev-api/.venv/bin/python living_review_scheduler.py" in line
+    # the alert digests are subscribed to user scenarios: the nightly run must reach them
+    assert "--all-scenarios --user-scenarios" in line

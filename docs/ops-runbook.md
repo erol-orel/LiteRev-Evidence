@@ -1673,8 +1673,12 @@ ended on `No module named 'fastapi'` in `/var/log/literev-living-review.log`, an
 PubMed update ran. Both commands of that line (`living_review_scheduler.py` and
 `embed_corpus.py`) now run with `/opt/literev-api/.venv/bin/python`; the crontab before is in
 `/root/crontab-*.bak`, and `.venv/bin/python living_review_scheduler.py --list-scenarios`
-starts with it. The line still reads `--all-scenarios`, which takes the preset scenarios; the
-user scenarios need `--user-scenarios` as well (WP-33), a choice of cost left to the owner.
+starts with it. The line now also passes `--user-scenarios`: `--all-scenarios` takes only the
+preset scenarios, while the alert digests (`/usr/local/bin/literev-alerts`, 07:10) are
+subscribed to user scenarios, so without it no subscriber could ever receive a new article
+(their log read `no_new_articles` every day). It searches PubMed for the user scenarios that
+have an owner's address, links what is new to them with no score yet, and pays nothing itself:
+the worker embeds the new chunks and the next scoring scores them (WP-33).
 
 **What this backup does not cover.** It lives on the app server: losing that machine loses the
 dumps. And it leaves the 110 GB of chunks out. The Hetzner backup of `literev-db-01` (a daily
