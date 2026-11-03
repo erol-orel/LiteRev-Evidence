@@ -440,7 +440,19 @@ def _insert(conn, purpose, model, prompt, completion, ts_sql, *params):
                                                                prompt + completion))
 
 
-def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
+@pytest.fixture()
+def day_started_two_hours_ago(monkeypatch):
+    """The budget day (Geneva time) started two hours ago, whatever the clock says. Without it,
+    rows written 30 minutes ago belonged to yesterday between midnight and 00:30 in Geneva, and
+    both tests below failed every night between 23:00 and 23:30 UTC (22:00 in summer): seen on
+    3 November 2026 at 23:17 UTC."""
+    start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    monkeypatch.setattr(llm_usage, "budget_day_start", lambda now=None: start)
+    monkeypatch.setattr(llm_usage, "budget_resets_at", lambda now=None: start + timedelta(days=1))
+    return start
+
+
+def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows, day_started_two_hours_ago):
     conn = usage_rows
     day_start = llm_usage.budget_day_start()
     # A: three minutes ago, a million input tokens of gpt-5.6-luna: $0.20 (last 5, 15, 60 min).
@@ -486,7 +498,7 @@ def test_the_spend_arithmetic_on_known_rows(admin_key, usage_rows):
 
 
 def test_the_bar_and_the_projection_read_the_chat_spend_and_the_embeddings_are_shown_apart(
-        admin_key, usage_rows, monkeypatch):
+        admin_key, usage_rows, monkeypatch, day_started_two_hours_ago):
     """The owner's decision of 29 October 2026: the ceiling counts the chat models only. The bar
     compares the chat spend with the ceiling, the projection follows the chat rate, and the
     day's embeddings are reported beside it, never capped; the last quarter of an hour and the
