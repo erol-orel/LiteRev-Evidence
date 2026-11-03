@@ -322,6 +322,8 @@ export const en: Translations = {
     recommendedActionsStillRunning:
       "The recommended actions were still being generated when this page lost contact with the server: reload it in a moment to see them.",
     unknownError: "Unknown error",
+    copied: "Copied",
+    retry: "Try again",
     dailyCostCeiling:
       "daily LLM budget spent: ${spent} of ${budget} today, calls resume at midnight, Geneva time",
     adminPaused:
@@ -340,6 +342,7 @@ export const en: Translations = {
     assistantOff: "The assistant is switched off on this server.",
     assistantModel: "The model is temporarily unavailable: try again in a moment.",
     assistantDeclined: "The model declined this question (the provider's safety filter): rephrase it.",
+    timeout: "The server did not answer in time: try again in a moment.",
   },
   evidenceStrength: {
     strong: {

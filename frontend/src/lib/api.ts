@@ -91,13 +91,25 @@ function _backoffMs(resp: Response, attempt: number): number {
 export async function safeFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
-  opts: { retries?: number; retryOn5xx?: boolean } = {},
+  opts: { retries?: number; retryOn5xx?: boolean; timeoutMs?: number } = {},
 ): Promise<Response> {
   const retries = opts.retries ?? 2;
   const allow5xx = opts.retryOn5xx ?? _isGet(init);
   const keyed = _withAccessKey(input, init);
+  // A read that hangs (an API that never answers, a connection the network dropped without
+  // saying) left its spinner turning for ever. It now gives up after READ_TIMEOUT_MS and says
+  // so. A caller with its own signal (the assistant's stream, a cancellable read) keeps it;
+  // a write never times out here: cut on the client, it would still run on the server, and
+  // the screen would only lose its outcome. A file download passes `timeoutMs: 0`.
+  const timeoutMs = opts.timeoutMs ?? (_isGet(init) && !init?.signal ? READ_TIMEOUT_MS : 0);
   for (let attempt = 0; ; attempt++) {
-    const resp = await globalThis.fetch(input, keyed);
+    let resp: Response;
+    try {
+      resp = await globalThis.fetch(input, _withTimeout(keyed, timeoutMs));
+    } catch (e) {
+      if (_isTimeout(e)) throw new ApiError(tStandalone("errors.timeout"), 0);
+      throw e;
+    }
     const retryable =
       resp.status === 429 || (allow5xx && _RETRYABLE_5XX.has(resp.status));
     if (!retryable || attempt >= retries) {
@@ -114,6 +126,19 @@ export async function safeFetch(
 
 /** Raised on a 401 from the API: `App` shows the access key screen. */
 export const ACCESS_KEY_REFUSED_EVENT = "literev:access-key-refused";
+
+/** How long a read waits for the API before the screen says it did not answer. */
+export const READ_TIMEOUT_MS = 30_000;
+
+/** The request with a timeout of its own, one per attempt: a retry gets its full time. */
+function _withTimeout(init: RequestInit | undefined, ms: number): RequestInit | undefined {
+  if (ms <= 0 || init?.signal || typeof AbortSignal?.timeout !== "function") return init;
+  return { ...(init ?? {}), signal: AbortSignal.timeout(ms) };
+}
+
+function _isTimeout(e: unknown): boolean {
+  return (e as { name?: string } | null)?.name === "TimeoutError";
+}
 
 function _urlOf(input: RequestInfo | URL): string {
   if (typeof input === "string") return input;
@@ -155,8 +180,8 @@ function _withAccessKey(input: RequestInfo | URL, init?: RequestInit): RequestIn
 /** A GET export, downloaded with the key: a plain link cannot send it, and the export routes
  *  need it like every other. The file keeps the name the server gives it. */
 export async function downloadUrl(url: string, fallback = "export"): Promise<void> {
-  const r = await safeFetch(url);
-  if (!r.ok) throw new Error(await apiError(r));
+  const r = await safeFetch(url, undefined, { timeoutMs: 0 });   // a file takes the time it takes
+  if (!r.ok) throw await fail(r);
   await downloadResponse(r, fallback);
 }
 
@@ -187,13 +212,59 @@ export function assistantErrorMessage(code: string): string {
   }
 }
 
-/** Why a call failed, in one readable sentence. The API answers JSON with a `detail`; a
- *  proxy that refuses the request answers its own HTML page, which carries nothing worth
- *  showing, so the status speaks instead. */
+/** A call the API refused, with its status: the message is the API's own reason, or our
+ *  sentence for the status. */
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+/** The API's own reason, or "" when it gave none worth showing. FastAPI answers JSON with a
+ *  `detail`: a sentence, a validation list (its first message says enough), or an object
+ *  with a `message`. A proxy that refuses the request answers its own HTML page, and a body
+ *  that is not JSON carries nothing worth showing: the status speaks instead. */
+async function _apiReason(response: Response): Promise<string> {
+  let body: unknown;
+  try {
+    // The body stays readable for a caller that wants it after the reason.
+    const source = typeof response.clone === "function" ? response.clone() : response;
+    body = await source.json();
+  } catch {
+    return "";
+  }
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string") return detail.trim();
+  if (Array.isArray(detail)) {
+    const first = detail[0] as { msg?: unknown } | undefined;
+    return typeof first?.msg === "string" ? first.msg : "";
+  }
+  const message = (detail as { message?: unknown } | null)?.message;
+  return typeof message === "string" ? message : "";
+}
+
+/** Why a call failed, in one readable sentence: the API's own reason, or the status in
+ *  words. Never a raw body. */
 export async function apiError(response: Response): Promise<string> {
-  let detail = "";
-  try { detail = (await response.clone().json()).detail ?? ""; } catch { /* not JSON */ }
-  return detail || httpMessage(response.status);
+  return (await _apiReason(response)) || httpMessage(response.status);
+}
+
+/** The error every failed call of this file throws, as `throw await fail(r)`: the screen
+ *  reads the API's own reason or a sentence for the status, never a raw body (a proxy's
+ *  HTML page, a stack trace, a status in English). One helper, so no call can forget it. */
+export async function fail(response: Response): Promise<ApiError> {
+  return new ApiError(await apiError(response), response.status);
+}
+
+/** What an error caught on the screen says: its message, or a sentence of ours when it has
+ *  none worth showing. */
+export function errorText(e: unknown): string {
+  if (e instanceof Error && e.message) return e.message;
+  if (typeof e === "string" && e) return e;
+  return tStandalone("common.unknownError");
 }
 
 export interface FilterOption {
@@ -347,7 +418,7 @@ function mapDocumentChunkFromApi(apiChunk: ApiDocumentChunk): DocumentChunk {
 
 export async function getYearBounds(): Promise<FilterOptions> {
   const response = await safeFetch(`${API_BASE_URL}/corpus/year-bounds`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   const apiData: ApiYearBounds = await response.json();
   return mapYearBoundsFromApi(apiData);
 }
@@ -358,10 +429,7 @@ export async function fetchDocumentDetail(
   const response = await safeFetch(`${API_BASE_URL}/documents/${documentId}`);
 
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(
-      text || `Document detail failed with status ${response.status}`,
-    );
+    throw await fail(response);
   }
 
   const apiData: ApiDocumentDetailResponse = await response.json();
@@ -516,7 +584,7 @@ export interface FulltextStats {
 }
 export async function fetchFulltextStats(): Promise<FulltextStats> {
   const response = await safeFetch(`${API_BASE_URL}/corpus/fulltext-stats`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -546,7 +614,7 @@ export async function corpusMaintenance(dryRun: boolean): Promise<CorpusMaintena
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ dry_run: dryRun }),
   });
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -565,7 +633,7 @@ export async function embedPending(limit = 200): Promise<EmbedPendingResult> {
     method: "POST",
     headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -593,8 +661,7 @@ export async function fetchEvidenceSummary(
 ): Promise<EvidenceSummaryResponse> {
   const response = await safeFetch(`${API_BASE_URL}/evidence-summary/${documentId}`);
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Evidence summary failed with status ${response.status}`);
+    throw await fail(response);
   }
   const apiData: ApiEvidenceSummaryResponse = await response.json();
   return {
@@ -627,7 +694,7 @@ export async function fetchEvidenceSummary(
 
 export async function fetchCorpusStats(): Promise<CorpusStats> {
   const response = await safeFetch(`${API_BASE_URL}/corpus/stats`);
-  if (!response.ok) throw new Error(`Corpus stats failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   const data = await response.json();
   return {
     totalDocuments: data.total_documents,
@@ -653,7 +720,7 @@ export interface CorpusStatsByYear {
 export async function fetchGesicaScenarios(): Promise<GesicaScenario[]> {
   // The built-in catalogue is stored in French; the server renders it in the UI language.
   const response = await safeFetch(`${API_BASE_URL}/gesica/scenarios?lang=${currentLang()}`);
-  if (!response.ok) throw new Error(`LiteRev scenarios failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   const data: Array<{
     id: string;
     title: string;
@@ -702,7 +769,7 @@ export async function getRecommendedActions(
 ): Promise<{ status: string; actions: string[]; generated_at?: string;
             stale?: boolean; corpus_moved_at?: string | null }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/recommended-actions?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -719,8 +786,7 @@ export async function askAssistant(req: AskRequest): Promise<AskResponse> {
   });
 
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Ask failed with status ${response.status}`);
+    throw await fail(response);
   }
 
   const data = await response.json();
@@ -803,7 +869,7 @@ export interface TerrainEpidemic {
 
 export async function fetchTerrainMeteo(lat = 46.2044, lon = 6.1432): Promise<TerrainMeteo> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/meteo?lat=${lat}&lon=${lon}`);
-  if (!response.ok) throw new Error(`Terrain meteo failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -813,13 +879,13 @@ export async function fetchTerrainGeo(
 ): Promise<TerrainGeo> {
   const url = `${API_BASE_URL}/terrain/geo?orig_lat=${origLat}&orig_lon=${origLon}&dest_lat=${destLat}&dest_lon=${destLon}`;
   const response = await safeFetch(url);
-  if (!response.ok) throw new Error(`Terrain geo failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 export async function fetchTerrainEpidemic(region = "transborder"): Promise<TerrainEpidemic> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/epidemic?region=${region}`);
-  if (!response.ok) throw new Error(`Terrain epidemic failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -886,19 +952,19 @@ export interface TerrainInformalSignals {
 
 export async function fetchTerrainDemographics(postalCode = "74100"): Promise<TerrainDemographics> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/demographics?postal_code=${postalCode}`);
-  if (!response.ok) throw new Error(`Terrain demographics failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 export async function fetchTerrainPharmacies(lat = 46.2044, lon = 6.1432): Promise<TerrainPharmacies> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/pharmacies?lat=${lat}&lon=${lon}`);
-  if (!response.ok) throw new Error(`Terrain pharmacies failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 export async function fetchTerrainInformalSignals(): Promise<TerrainInformalSignals> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/informal-signals`);
-  if (!response.ok) throw new Error(`Terrain informal signals failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -926,7 +992,7 @@ export interface TerrainClimate {
 
 export async function fetchTerrainClimate(lat = 46.2044, lon = 6.1432): Promise<TerrainClimate> {
   const response = await safeFetch(`${API_BASE_URL}/terrain/climate?lat=${lat}&lon=${lon}`);
-  if (!response.ok) throw new Error(`Terrain climate failed with status ${response.status}`);
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1459,7 +1525,7 @@ export interface PicoData {
 export async function fetchScenarioDetail(scenarioId: string): Promise<ScenarioDetail> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/detail?lang=${currentLang()}`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1512,7 +1578,7 @@ export async function fetchScenarioCorpus(
   const base = scenarioBase(scenarioId);
   const url = `${base}/${scenarioId}/corpus?${params}`;
   const response = await safeFetch(url);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1524,7 +1590,7 @@ export async function fetchScenarioClustering(
   const langParam = `${params ? '&' : '?'}lang=${currentLang()}`;
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/clustering${params}${langParam}`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1534,14 +1600,14 @@ export async function fetchScenarioClustering(
 export async function fetchScenarioClusteringStatus(scenarioId: string): Promise<ScenarioClustering & { error?: string }> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/clustering?poll=true&lang=${currentLang()}`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 export async function fetchScenarioPrisma(scenarioId: string): Promise<ScenarioPrisma> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/prisma`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1570,8 +1636,7 @@ export async function uploadScenarioDataset(
   });
   
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Upload failed with status ${response.status}`);
+    throw await fail(response);
   }
 
   return response.json();
@@ -1628,7 +1693,7 @@ export async function uploadScenarioPapers(
     headers: authHeaders(),
     body: formData,
   });
-  if (!response.ok) throw new Error(await apiError(response));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1687,7 +1752,7 @@ export async function previewDecisions(
   const r = await safeFetch(`${base}/${scenarioId}/decisions/preview`, {
     method: "POST", headers: authHeaders(), body,
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1707,7 +1772,7 @@ export async function importDecisions(
   const r = await safeFetch(`${base}/${scenarioId}/decisions/import?${q}`, {
     method: "POST", headers: authHeaders(), body,
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1719,7 +1784,7 @@ export async function undoDecisionImport(
   const r = await safeFetch(`${base}/${scenarioId}/decisions/undo`, {
     method: "POST", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1739,7 +1804,7 @@ export interface FailedSourcesState {
 export async function fetchFailedSources(scenarioId: string): Promise<FailedSourcesState> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/sources/failed`);
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1752,7 +1817,7 @@ export async function retryFailedSources(
     method: "POST",
     headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -1778,7 +1843,7 @@ export async function uploadModelData(scenarioId: string, file: File): Promise<M
     body: formData,
   });
   if (!response.ok) {
-    throw new Error((await _detail(response)) || httpMessage(response.status));
+    throw await fail(response);
   }
   return response.json();
 }
@@ -1798,14 +1863,14 @@ export async function screenArticle(
     `${base}/${scenarioId}/articles/${articleId}/screen?${params}`,
     { method: 'POST', headers: authHeaders() }
   );
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
 export async function fetchScreeningProgress(scenarioId: string): Promise<ScreeningProgress> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/screening-progress`);
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1817,7 +1882,7 @@ export async function fetchArticlePico(
   const response = await safeFetch(
     `${base}/${scenarioId}/articles/${articleId}/pico`
   );
-  if (!response.ok) throw new Error(httpMessage(response.status));
+  if (!response.ok) throw await fail(response);
   return response.json();
 }
 
@@ -1898,7 +1963,7 @@ export async function fetchScenarioPicoBulk(
 ): Promise<PicoBulkResponse> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/pico-bulk?limit=${limit}&offset=${offset}&scope=${scope}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2064,13 +2129,13 @@ export interface ArticleExtraction {
 
 export async function fetchExtractionStatus(scenarioId: string): Promise<ExtractionStatus> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchExtractionDigest(scenarioId: string): Promise<ExtractionDigest> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/coverage`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2082,7 +2147,7 @@ export async function fetchAllExtractionArticles(scenarioId: string, maxPages = 
   const all: ExtractionArticle[] = [];
   for (let page = 0; offset !== null && page < maxPages; page++) {
     const r = await safeFetch(`${base}?limit=5000&offset=${offset}`);
-    if (!r.ok) throw new Error(httpMessage(r.status));
+    if (!r.ok) throw await fail(r);
     const chunk: ExtractionArticlesResponse = await r.json();
     first = first ?? chunk;
     all.push(...chunk.articles);
@@ -2094,7 +2159,7 @@ export async function fetchAllExtractionArticles(scenarioId: string, maxPages = 
 
 export async function fetchArticleExtraction(scenarioId: string, articleId: number): Promise<ArticleExtraction> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/articles/${articleId}/extraction`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2109,7 +2174,7 @@ export async function startExtraction(scenarioId: string, retryGivenUp = false, 
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/run${q}`, {
     method: "POST", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2129,9 +2194,7 @@ export async function reverifyExtractionQuotes(scenarioId: string): Promise<Quot
     method: "POST", headers: authHeaders(),
   });
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2159,7 +2222,7 @@ export interface ReviewSummary {
 
 export async function fetchReviewSummary(scenarioId: string): Promise<ReviewSummary> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/review/summary`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2173,9 +2236,7 @@ export async function reviewObservation(
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
   });
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2187,7 +2248,7 @@ export async function reviewBulk(
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ reviewer, status, verified_only: true }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2220,7 +2281,7 @@ export interface TextWindow {
 export async function fetchTextWindow(scenarioId: string, articleId: number, quote: string, context = 700): Promise<TextWindow> {
   const q = `quote=${encodeURIComponent(quote.slice(0, 600))}&context=${context}`;
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/articles/${articleId}/text?${q}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2253,13 +2314,13 @@ export interface GeographyResponse {
 
 export async function fetchGeography(scenarioId: string): Promise<GeographyResponse> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/geography`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchNutsStatus(): Promise<{ source: "builtin" | "loaded"; n_regions: number; note: string }> {
   const r = await safeFetch(`${API_BASE_URL}/geo/nuts/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2268,9 +2329,7 @@ export async function importNutsCsv(csv: string): Promise<{ loaded: number; by_l
     method: "POST", headers: authHeaders({ "Content-Type": "text/csv" }), body: csv,
   });
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2385,7 +2444,7 @@ export async function fetchPooled(
 ): Promise<PooledResponse> {
   const q = `reviewed_only=${o.reviewedOnly}&verified_only=${o.verifiedOnly}&split_disease=${o.splitDisease}`;
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/pooled?${q}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2437,13 +2496,13 @@ export interface UnmappedResponse {
 
 export async function fetchCodebook(scenarioId: string): Promise<CodebookResponse> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchUnmappedLabels(scenarioId: string, top = 50, offset = 0): Promise<UnmappedResponse> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook/unmapped?top=${top}&offset=${offset}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2468,9 +2527,7 @@ export async function addCodebookSynonym(
   });
   if (!r.ok) {
     // A node full of synonyms refuses a new one and says why: the reason is shown, not a bare status.
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
 }
 
@@ -2479,9 +2536,7 @@ export async function importCodebookCsv(scenarioId: string, csv: string): Promis
     method: "POST", headers: authHeaders({ "Content-Type": "text/csv" }), body: csv,
   });
   if (!r.ok) {
-    let detail = "";
-    try { detail = (await r.json()).detail ?? ""; } catch { /* the body is not JSON */ }
-    throw new Error(detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -2490,7 +2545,7 @@ export async function resetCodebook(scenarioId: string): Promise<void> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook`, {
     method: "DELETE", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
 }
 
 export function codebookExportUrl(scenarioId: string): string {
@@ -2583,7 +2638,7 @@ export interface EvidenceBriefData {
 export async function fetchEvidenceBrief(scenarioId: string, opts: { refresh?: boolean } = {}): Promise<EvidenceBriefData> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/evidence-brief${opts.refresh ? "?refresh=true" : ""}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2719,7 +2774,7 @@ export interface ConceptGraphData {
 export async function fetchConceptGraph(scenarioId: string, refresh = false): Promise<ConceptGraphData> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/concept-graph${refresh ? "?refresh=true" : ""}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2734,7 +2789,7 @@ export async function startConceptAnnotation(
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concept-graph/annotate${q}`, {
     method: "POST", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2747,7 +2802,7 @@ export async function fetchKnowledgeGraph(
   const r = await safeFetch(
     `${base}/${scenarioId}/knowledge-graph?max_nodes=${maxNodes}&min_similarity=${minSimilarity}`,
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2845,7 +2900,7 @@ export async function submitDoubleBlindDecision(
       body: JSON.stringify(payload),
     },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2937,7 +2992,7 @@ export async function fetchMyDoubleBlindDecisions(
   const base = scenarioBase(scenarioId);
   const qs = new URLSearchParams({ reviewer_code: reviewerCode, limit: String(limit) });
   const r = await safeFetch(`${base}/${scenarioId}/double-blind/decisions?${qs}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2959,7 +3014,7 @@ export async function changeDoubleBlindDecision(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2971,7 +3026,7 @@ export async function fetchDoubleBlindQueue(
   const base = scenarioBase(scenarioId);
   const qs = new URLSearchParams({ reviewer_code: reviewerCode, limit: String(limit) });
   const r = await safeFetch(`${base}/${scenarioId}/double-blind/queue?${qs}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -2989,8 +3044,7 @@ export async function registerDoubleBlindReviewer(
     { method: "POST", headers: authHeaders() },
   );
   if (!r.ok) {
-    const body = await r.json().catch(() => null);
-    throw new Error(body?.detail || httpMessage(r.status));
+    throw await fail(r);
   }
   return r.json();
 }
@@ -3009,7 +3063,7 @@ export async function resolveDoubleBlindConflict(
   if (arbitratorNotes) qs.set("arbitrator_notes", arbitratorNotes);
   const r = await safeFetch(`${base}/${scenarioId}/double-blind/resolve?${qs}`,
                             { method: "POST", headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3018,7 +3072,7 @@ export async function fetchKappaStats(scenarioId: string): Promise<KappaStats> {
   const r = await safeFetch(
     `${base}/${scenarioId}/double-blind/kappa`,
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3029,7 +3083,7 @@ export async function fetchDoubleBlindConflicts(
   const r = await safeFetch(
     `${base}/${scenarioId}/double-blind/conflicts`,
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3318,7 +3372,7 @@ function _mapUserScenario(u: any): UserScenario {
 
 export async function fetchUserScenarios(): Promise<UserScenario[]> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   const data: any[] = await r.json();
   return data.map(_mapUserScenario);
 }
@@ -3331,13 +3385,13 @@ export async function createUserScenario(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return _mapUserScenario(await r.json());
 }
 
 export async function deleteUserScenario(scenarioId: string): Promise<{ deleted: boolean; id: string }> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}`, { method: 'DELETE', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3352,7 +3406,7 @@ export async function patchUserScenario(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(patch),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return _mapUserScenario(await r.json());
 }
 
@@ -3369,7 +3423,7 @@ export async function startUserScenarioPipeline(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/pipeline?${params}`,
     { method: 'POST', headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3377,7 +3431,7 @@ export async function fetchUserScenarioPipelineStatus(
   scenarioId: string,
 ): Promise<UserScenarioPipelineStatus> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/pipeline/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3449,7 +3503,7 @@ export interface ScenarioCounts {
 
 export async function fetchScenarioCounts(scenarioId: string): Promise<ScenarioCounts> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/counts`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3467,7 +3521,7 @@ export interface ActivityItem {
 
 export async function fetchActivity(): Promise<{ running: ActivityItem[]; count: number; checked_at: string }> {
   const r = await safeFetch(`${API_BASE_URL}/activity`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3523,7 +3577,7 @@ export async function populateUserScenario(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/populate?${params}`,
     { method: 'POST', headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3570,7 +3624,7 @@ export async function fetchUserScenarioPopulateStatus(
   cached_sources?: string[];
 }> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/populate/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3586,7 +3640,7 @@ export async function subscribeAlerts(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ email, scenario_id: scenarioId, frequency }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3599,7 +3653,7 @@ export async function triggerLivingReview(
   const params = new URLSearchParams({ dry_run: String(dryRun), lang: currentLang() });
   if (scenarioId) params.set("scenario_id", scenarioId);
   const r = await safeFetch(`${API_BASE_URL}/gesica/living-review/trigger?${params}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3680,7 +3734,7 @@ export async function startEnrichmentBatch(
   if (scenarioId) params.set('scenario_id', scenarioId);
   if (scope) params.set('scope', scope);
   const r = await safeFetch(`${API_BASE_URL}${ENRICHMENT_PATHS[kind]}?${params}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3692,7 +3746,7 @@ export async function fetchEnrichmentJobs(
   const params = new URLSearchParams();
   if (scenarioId) params.set('scenario_id', scenarioId);
   const r = await safeFetch(`${API_BASE_URL}/enrichment/jobs?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3704,7 +3758,7 @@ export async function fetchEnrichmentStatus(
   if (scenarioId) params.set('scenario_id', scenarioId);
   if (scope) params.set('scope', scope);
   const r = await safeFetch(`${API_BASE_URL}/enrichment/status?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3721,7 +3775,7 @@ export interface ScenarioFolder {
 
 export async function fetchFolders(): Promise<ScenarioFolder[]> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenario-folders`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3735,7 +3789,7 @@ export async function createFolder(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ name, color, sort_order }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3750,13 +3804,13 @@ export async function updateFolder(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ name, color, sort_order }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function deleteFolder(folderId: string): Promise<{ deleted: boolean; id: string }> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenario-folders/${folderId}`, { method: 'DELETE', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3800,7 +3854,7 @@ export interface ScenarioSettings {
 
 export async function getScenarioSettings(scenarioId: string): Promise<ScenarioSettings> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/settings`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3916,7 +3970,7 @@ export interface StudyDesignVocabulary {
 
 export async function fetchStudyDesignVocabulary(lang: string): Promise<StudyDesignVocabulary> {
   const r = await safeFetch(`${API_BASE_URL}/study-design-vocabulary?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3934,10 +3988,9 @@ export function evidenceReportUrl(scenarioId: string, lang?: string): string {
  *  report's name. The endpoint now answers 409; this reads it and throws the detail, so
  *  the page can say why. */
 export async function downloadEvidenceReport(scenarioId: string, lang?: string): Promise<void> {
-  const r = await safeFetch(evidenceReportUrl(scenarioId, lang));
+  const r = await safeFetch(evidenceReportUrl(scenarioId, lang), undefined, { timeoutMs: 0 });
   if (!r.ok) {
-    const body = await r.json().catch(() => null);
-    throw new Error(body?.detail || httpMessage(r.status));
+    throw await fail(r);
   }
   const blob = await r.blob();
   const name = (r.headers.get("Content-Disposition") || "")
@@ -3963,7 +4016,7 @@ export async function fetchEvidenceGaps(
   if (cols) qs.set('cols', cols);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/evidence-gaps${suffix}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3977,7 +4030,7 @@ export async function fetchThresholdCurve(
   if (score !== 'similarity') p.set('score', score);
   const qs = p.toString() ? `?${p.toString()}` : '';
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/threshold-curve${qs}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3990,7 +4043,7 @@ export async function patchScenarioSettings(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -3998,7 +4051,7 @@ export async function fetchUserScenarioEmbeddingStatus(
   scenarioId: string,
 ): Promise<EmbeddingStatus> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/embedding-status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4045,7 +4098,7 @@ export async function triggerRerank(
   if (missingOnly) p.set('missing_only', 'true');
   const params = p.toString() ? `?${p.toString()}` : '';
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/rerank${params}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4061,7 +4114,7 @@ export async function getRerankStatus(
   disabled?: boolean; missing_if_enabled?: number;
 }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/rerank/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4158,7 +4211,7 @@ export interface LlmEvidenceBrief {
 
 export async function getLlmEvidenceBrief(scenarioId: string): Promise<LlmEvidenceBrief> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/evidence-brief/llm?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4170,7 +4223,7 @@ export async function generateEvidenceBrief(
     `${API_BASE_URL}/scenarios/${scenarioId}/evidence-brief/generate?force=${force}&lang=${currentLang()}`,
     { method: 'POST', headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4178,7 +4231,7 @@ export async function getBriefGenerationStatus(
   scenarioId: string,
 ): Promise<{ status: string; generated_at?: string; error?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/evidence-brief/generate/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4285,7 +4338,7 @@ export async function fetchEpidemicParameterCandidates(
 ): Promise<EpidemicParameterCandidates> {
   const r = await safeFetch(
     `${API_BASE_URL}/scenarios/${scenarioId}/epidemic-parameters/candidates?limit=${limit}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4306,7 +4359,7 @@ export async function getEpidemicParameterExtractionStatus(
 ): Promise<EpidemicParameterExtractionJob> {
   const r = await safeFetch(
     `${API_BASE_URL}/scenarios/${scenarioId}/epidemic-parameters/extract/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4321,7 +4374,7 @@ export async function extractEpidemicParameters(
   const r = await safeFetch(
     `${API_BASE_URL}/scenarios/${scenarioId}/epidemic-parameters/extract`,
     { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   const started: EpidemicParameterExtractionJob = await r.json();
   // Un serveur qui aurait répondu avec le résultat lui-même (ou `wait=true`).
   if (started.status === "done" && started.result) return started.result;
@@ -4343,7 +4396,7 @@ export async function extractEpidemicParameters(
 
 export async function getScenarioVariables(scenarioId: string): Promise<ScenarioVariables> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/variables?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4351,7 +4404,7 @@ export async function generateScenarioVariables(
   scenarioId: string,
 ): Promise<{ status: string; scenario_id?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/variables/generate?lang=${currentLang()}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4359,7 +4412,7 @@ export async function getVariablesGenerationStatus(
   scenarioId: string,
 ): Promise<{ status: string; generated_at?: string; variables_count?: number; error?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/variables/generate/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4372,7 +4425,7 @@ export async function validateScenarioVariables(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4458,7 +4511,7 @@ export interface ChangeReport {
 
 export async function getChangeReport(scenarioId: string): Promise<ChangeReport> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/change-report`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4476,13 +4529,13 @@ export async function getModelRun(scenarioId: string): Promise<ModelRun> {
   // Authentifié, comme getModelDataset : le modèle est entraîné sur les données chargées,
   // et ses importances et son résumé en sont tirés.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/run`, { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function trainModel(scenarioId: string): Promise<{ status: string; scenario_id?: string; n_trials?: number }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/train`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4490,7 +4543,7 @@ export async function trainModel(scenarioId: string): Promise<{ status: string; 
 // meilleure. Partage le même job + endpoint de statut que trainModel.
 export async function compareModels(scenarioId: string): Promise<{ status: string; scenario_id?: string; n_trials?: number; mode?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/compare`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4499,7 +4552,7 @@ export async function generateSyntheticData(
   nRows = 400,
 ): Promise<{ status: string; n_rows?: number; n_cols?: number }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/data/synthetic?n_rows=${nRows}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4524,7 +4577,7 @@ export interface ModelDataset {
 export async function getModelDataset(scenarioId: string): Promise<ModelDataset> {
   // Authentifié : le schéma des données uploadées n'est pas public.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/data`, { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4539,7 +4592,7 @@ export interface DataConnector {
 /** List the public-data connectors the app can auto-fetch variables from. */
 export async function listDataConnectors(): Promise<DataConnector[]> {
   const r = await safeFetch(`${API_BASE_URL}/model/connectors`, { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return (await r.json()).connectors ?? [];
 }
 
@@ -4560,20 +4613,20 @@ export async function autoFetchModelData(scenarioId: string, payload: {
     method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function getModelTrainStatus(scenarioId: string): Promise<{ status: string; error?: string; metrics?: Record<string, number> }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/train/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function getModelMonitor(scenarioId: string): Promise<ModelMonitor> {
   // Authentifié : la valeur courante est calculée sur les dernières lignes des données chargées.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor?lang=${currentLang()}`, { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4674,7 +4727,7 @@ export async function fetchSeirProjection(
   // A projection other than the default one asks for the key: it is computed on demand.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/projection${qs ? `?${qs}` : ""}`,
     { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4703,8 +4756,8 @@ export async function exportModelBundle(
   const q = new URLSearchParams({ include_data: String(includeData) });
   if (lang) q.set("lang", lang);
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/export?${q}`,
-    { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+    { headers: authHeaders() }, { timeoutMs: 0 });
+  if (!r.ok) throw await fail(r);
   return { rows: datasetRowsOf(r.headers), bundle: await r.json() };
 }
 
@@ -4722,8 +4775,8 @@ export async function exportRelevantArticles(
   if (opts.includeAbstract === false) params.set("include_abstract", "false");
   // The threshold currently shown, so the file matches the count next to the button.
   if (typeof opts.threshold === "number") params.set("threshold", String(opts.threshold));
-  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/relevant/export?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/relevant/export?${params}`, undefined, { timeoutMs: 0 });
+  if (!r.ok) throw await fail(r);
   const disposition = r.headers.get("Content-Disposition") ?? "";
   const m = /filename="?([^";]+)"?/.exec(disposition);
   return { blob: await r.blob(), filename: m?.[1] ?? `relevant-articles.${format === "bibtex" ? "bib" : format}` };
@@ -4748,8 +4801,8 @@ async function _exportResponse(
   url: string, format: RelevantExportFormat, fallback: string, init?: RequestInit,
 ): Promise<{ blob: Blob; filename: string }> {
   // A read, even as a POST: a 502/503/504 is retried like a GET's.
-  const r = await safeFetch(url, init, init ? { retryOn5xx: true } : {});
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  const r = await safeFetch(url, init, { timeoutMs: 0, ...(init ? { retryOn5xx: true } : {}) });
+  if (!r.ok) throw await fail(r);
   const m = /filename="?([^";]+)"?/.exec(r.headers.get("Content-Disposition") ?? "");
   const ext = format === "bibtex" ? "bib" : format;
   return { blob: await r.blob(), filename: m?.[1] ?? `${fallback}.${ext}` };
@@ -4837,7 +4890,7 @@ export async function previewScenarioSubset(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(selection),
   });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4849,14 +4902,14 @@ export async function applyScenarioSubset(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(selection),
   });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 /** Un corps de réponse rendu à l'utilisateur comme fichier, sous le nom que le serveur
  *  donne : lui seul sait combien d'articles il a mis dedans et sous quel format. */
 async function downloadResponse(r: Response, fallback: string): Promise<void> {
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   const name = (r.headers.get("Content-Disposition") || "")
     .match(/filename="?([^"]+)"?/)?.[1] || fallback;
   const url = URL.createObjectURL(await r.blob());
@@ -4885,7 +4938,7 @@ export async function downloadScenarioSubset(
 
 export async function fetchScenarioSubsetState(scenarioId: string): Promise<SubsetState> {
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/subset`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -4896,20 +4949,10 @@ export async function undoScenarioSubset(
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/subset/undo${qs}`, {
     method: 'POST', headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
-/** The API's own `detail` when it has one: "cluster 42 unknown" is worth more to the
- *  reader than "404". */
-async function _detail(r: Response): Promise<string> {
-  try {
-    const body = await r.json();
-    return typeof body?.detail === "string" ? body.detail : "";
-  } catch {
-    return "";
-  }
-}
 
 /** One cluster's articles. Complete for that cluster; the clustering itself is a
  *  projection over the most relevant CLUSTER_MAX_DOCS, which the file states. */
@@ -4997,8 +5040,8 @@ export async function exportModelXlsx(
   const q = lang ? `?lang=${encodeURIComponent(lang)}` : "";
   const r = await safeFetch(
     `${API_BASE_URL}/scenarios/${scenarioId}/model/export.xlsx${q}`,
-    { headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+    { headers: authHeaders() }, { timeoutMs: 0 });
+  if (!r.ok) throw await fail(r);
   return { rows: datasetRowsOf(r.headers), blob: await r.blob() };
 }
 
@@ -5016,7 +5059,7 @@ export async function postSeirProjection(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5034,7 +5077,7 @@ export async function postSeirObserved(
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/observed`, {
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5042,7 +5085,7 @@ export async function deleteSeirObserved(scenarioId: string): Promise<{ ok: bool
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/observed`, {
     method: "DELETE", headers: authHeaders(),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5054,7 +5097,7 @@ export async function calibrateSeir(
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/seir/calibrate`, {
     method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5089,7 +5132,7 @@ export interface ModelSpecResponse {
 
 export async function getScenarioModelSpec(scenarioId: string): Promise<ModelSpecResponse> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/spec?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5121,7 +5164,7 @@ export async function editModelSpec(scenarioId: string, payload: EditSpecPayload
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5135,7 +5178,7 @@ export interface OutcomeTemplate {
 export async function listOutcomeTemplates(): Promise<OutcomeTemplate[]> {
   // Names and descriptions in the interface's language.
   const r = await safeFetch(`${API_BASE_URL}/model/outcome-templates?lang=${currentLang()}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return (await r.json()).templates ?? [];
 }
 export async function applyOutcomeTemplate(scenarioId: string, templateId: string): Promise<{ status: string; model_spec?: unknown }> {
@@ -5144,19 +5187,19 @@ export async function applyOutcomeTemplate(scenarioId: string, templateId: strin
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ template_id: templateId }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function proposeSpec(scenarioId: string): Promise<{ status: string; scenario_id?: string }> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/spec/propose?lang=${currentLang()}`, { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function getSpecProposal(scenarioId: string): Promise<SpecProposal> {
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/spec/proposal`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5169,7 +5212,7 @@ export async function validateSpecProposal(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ action }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5179,7 +5222,7 @@ export async function validateSpecProposal(
 
 export async function fetchCorpusStatsByYearNamed(): Promise<CorpusStatsByYear> {
   const r = await safeFetch(`${API_BASE_URL}/corpus/stats/by-year/named`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   const data = await r.json();
   return {
     byYear: data.by_year,
@@ -5214,8 +5257,8 @@ export function askScenarioRagStreamFiltered(
         signal: controller.signal,
       });
 
-      if (!resp.ok) throw new Error(httpMessage(resp.status));
-      if (!resp.body) throw new Error('No response body');
+      if (!resp.ok) throw await fail(resp);
+      if (!resp.body) throw new ApiError(httpMessage(502), 502);
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -5334,7 +5377,7 @@ export async function searchLive(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/search/live?max_per_source=${maxPerSource}`,
     { method: 'POST', headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5361,7 +5404,7 @@ export async function ingestLiveRecords(
     { method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ records, include }) },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5465,7 +5508,7 @@ export interface SavedSearchStrategy extends SourceQueryPlan {
 export async function fetchSourceQueryPlan(scenarioId: string): Promise<SourceQueryPlan> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/source-query-plan`,
                             { headers: authHeaders() });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5479,7 +5522,7 @@ export async function putSearchStrategy(scenarioId: string, general: string,
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(pubmed ? { general, pubmed } : { general }),
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5496,7 +5539,7 @@ export async function rerunScenarioSource(
     `${scenarioBase(scenarioId)}/${scenarioId}/sources/${encodeURIComponent(source)}/rerun`
     + (qs.toString() ? `?${qs}` : ""),
     { method: 'POST', headers: authHeaders() });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5508,7 +5551,7 @@ export async function fetchSourceQueryPlanFor(query: string): Promise<SourceQuer
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ query }),
   });
-  if (!r.ok) throw new Error(await apiError(r));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5522,7 +5565,7 @@ export async function fetchSearchStrategy(query: string): Promise<SearchStrategy
     // La langue de l'interface : celle de l'explication d'une correction proposée.
     body: JSON.stringify({ query, lang: currentLang() }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5539,7 +5582,7 @@ export async function fetchScoringQuestionFor(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ query }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5570,7 +5613,7 @@ export async function getSearchStrategy(scenarioId: string): Promise<SearchStrat
     `${API_BASE_URL}/user-scenarios/${scenarioId}/search-strategy`,
     { headers: authHeaders() },
   );
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5586,7 +5629,7 @@ export async function previewSearchFacets(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ sub_queries: subQueries, combinator, filters }),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5644,13 +5687,13 @@ export async function fetchSituationReports(
   if (options?.limit) params.set("limit", String(options.limit));
   if (options?.offset) params.set("offset", String(options.offset));
   const r = await safeFetch(`${API_BASE_URL}/reliefweb/reports?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchReliefWebStatus(): Promise<ReliefWebStatus> {
   const r = await safeFetch(`${API_BASE_URL}/reliefweb/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5661,7 +5704,7 @@ export async function ingestSituationReports(
     method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() },
     body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5730,7 +5773,7 @@ export async function saveScenarioQuestion(
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5742,7 +5785,7 @@ export async function fetchScenarioQuestions(
   if (options?.offset) params.set("offset", String(options.offset));
   const r = await safeFetch(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/questions?${params}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5763,7 +5806,7 @@ export async function deleteScenarioQuestion(scenarioId: string, questionId: num
   const r = await safeFetch(
     `${API_BASE_URL}/user-scenarios/${scenarioId}/questions/${questionId}`,
     { method: "DELETE", headers: authHeaders() });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
 }
 
 export async function decideQuestionProposal(
@@ -5777,7 +5820,7 @@ export async function decideQuestionProposal(
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ key, decision }),
     });
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5850,7 +5893,7 @@ export interface VoiRegister {
 export async function fetchVariablesOfInterest(scenarioId: string, lang: string): Promise<VoiRegister> {
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/variables-of-interest?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5881,7 +5924,7 @@ export async function fetchVariablesCrosstab(
   const qs = `rows=${encodeURIComponent(rows)}&cols=${encodeURIComponent(cols)}&lang=${encodeURIComponent(lang)}`;
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/variables-of-interest/crosstab?${qs}`);
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5912,7 +5955,7 @@ export async function fetchCodebookTemplates(lang: string): Promise<{
   templates: CodebookTemplate[]; default_for_new: string;
 }> {
   const r = await safeFetch(`${API_BASE_URL}/codebook/templates?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5923,7 +5966,7 @@ export async function loadCodebookTemplate(
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/codebook/template/${encodeURIComponent(key)}`,
     { method: "POST", headers: authHeaders() });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5945,7 +5988,7 @@ export interface VariableGap {
 export async function fetchVariableGap(scenarioId: string): Promise<VariableGap> {
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/extraction/variable-gap`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5957,7 +6000,7 @@ export async function runExtractionForNewVariables(
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/extraction/run?new_variables=true`,
     { method: "POST", headers: authHeaders() });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -5998,7 +6041,7 @@ export async function readCodebookAnnex(
     method: "POST", headers: authHeaders({ "Content-Type": "application/octet-stream" }),
     body: await file.arrayBuffer(),
   });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -6012,7 +6055,7 @@ export async function writeCodebook(
     method: "PUT", headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ nodes, mode }),
   });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -6056,7 +6099,7 @@ export interface ModelEvidence {
 export async function fetchModelEvidence(scenarioId: string, lang: string): Promise<ModelEvidence> {
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/variables-of-interest/model-evidence?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -6114,7 +6157,7 @@ export async function fetchScenarioOutputs(
 ): Promise<ScenarioOutputs> {
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/outputs?lang=${encodeURIComponent(lang)}`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
@@ -6143,12 +6186,12 @@ export async function rebuildScenarioOutputs(
   const r = await safeFetch(
     `${scenarioBase(scenarioId)}/${scenarioId}/outputs/rebuild?${qs}`,
     { method: "POST", headers: authHeaders() });
-  if (!r.ok) throw new Error((await _detail(r)) || httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }
 
 export async function fetchRebuildStatus(scenarioId: string): Promise<RebuildStatus> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/outputs/rebuild/status`);
-  if (!r.ok) throw new Error(httpMessage(r.status));
+  if (!r.ok) throw await fail(r);
   return r.json();
 }

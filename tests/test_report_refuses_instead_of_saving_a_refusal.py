@@ -44,7 +44,8 @@ def test_the_client_reads_the_response_before_saving_it():
               / "frontend" / "src" / "lib" / "api.ts").read_text(encoding="utf-8")
     assert "export async function downloadEvidenceReport" in api_ts
     _fn = api_ts[api_ts.index("export async function downloadEvidenceReport"):][:1200]
-    assert "if (!r.ok)" in _fn and "throw new Error" in _fn
+    # The refusal is thrown with the API's reason, through the one helper every call uses.
+    assert "if (!r.ok)" in _fn and "throw await fail(r)" in _fn
     assert "URL.createObjectURL" in _fn
 
     page = (pathlib.Path(__file__).resolve().parent.parent

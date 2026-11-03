@@ -320,6 +320,8 @@ export const fr = {
     recommendedActionsStillRunning:
       "Les actions recommandées étaient encore en cours de génération quand cette page a perdu le contact avec le serveur : rechargez-la dans un moment pour les voir.",
     unknownError: "Erreur inconnue",
+    copied: "Copié",
+    retry: "Réessayer",
     dailyCostCeiling:
       "budget LLM du jour épuisé : {spent} $ sur {budget} $ aujourd'hui, les appels reprennent à minuit, heure de Genève",
     adminPaused:
@@ -338,6 +340,7 @@ export const fr = {
     assistantOff: "L'assistant est désactivé sur ce serveur.",
     assistantModel: "Le modèle est momentanément indisponible : réessayez dans un instant.",
     assistantDeclined: "Le modèle a décliné cette question (filtre de sécurité du fournisseur) : reformulez-la.",
+    timeout: "Le serveur n'a pas répondu à temps : réessayez dans un instant.",
   },
   evidenceStrength: {
     strong: {
