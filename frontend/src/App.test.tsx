@@ -4,9 +4,9 @@ import App from "./App";
 import { LanguageProvider } from "./i18n/LanguageProvider";
 import { en } from "./i18n/locales/en";
 
-// The application shell (WP-21): a delete asks first and names what goes, a write on a
-// card answers on the card, the scenario list names the read that failed, and two Enters
-// start one search.
+// The application shell (WP-21, WP-22): a delete asks first and names what goes, a write
+// on a card answers on the card, the scenario list names the read that failed, two Enters
+// start one search, and the URL says where one is, no more.
 
 function answer(body: unknown, status = 200) {
   return {
@@ -162,5 +162,23 @@ describe("a search starts once", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(calls(fetchMock, "POST", "/user-scenarios?")).toHaveLength(1);
     expect(calls(fetchMock, "POST", "/search-strategy")).toHaveLength(1);
+  });
+});
+
+describe("the URL says where one is", () => {
+  it("drops the scenario when another tab is opened, so a reload opens that tab", async () => {
+    stubApi();
+    window.history.replaceState({}, "", `/?scenario=${SCENARIO.id}`);
+    const first = showApp();
+    // The scenario's page is open (here on its error, the detail read answering 404).
+    await screen.findByText(en.scenarioDetail.page.backToScenarios);
+    expect(new URLSearchParams(window.location.search).get("scenario")).toBe(SCENARIO.id);
+    fireEvent.click(tab(en.nav.search));
+    await waitFor(() => expect(new URLSearchParams(window.location.search).get("scenario")).toBeNull());
+    first.unmount();
+    // The reload.
+    showApp();
+    expect(await screen.findByPlaceholderText(QUERY_PLACEHOLDER)).toBeInTheDocument();
+    expect(screen.queryByText(en.scenarioDetail.page.backToScenarios)).not.toBeInTheDocument();
   });
 });

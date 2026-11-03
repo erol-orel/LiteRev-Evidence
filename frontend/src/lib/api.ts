@@ -1582,14 +1582,22 @@ export async function fetchScenarioCorpus(
   return response.json();
 }
 
+/** The scenario's clustering, from the cache when there is one. `forceRefresh` computes it
+ *  again (UMAP, HDBSCAN and the paid summaries): the server asks the key for it
+ *  (`require_api_key_if_forced`). The "Recompute" button sent nothing, and only read the
+ *  cache again. */
 export async function fetchScenarioClustering(
   scenarioId: string,
-  nClusters?: number
+  nClusters?: number,
+  opts: { forceRefresh?: boolean } = {},
 ): Promise<ScenarioClustering> {
-  const params = nClusters ? `?n_clusters=${nClusters}` : '';
-  const langParam = `${params ? '&' : '?'}lang=${currentLang()}`;
+  const params = new URLSearchParams();
+  if (nClusters) params.set("n_clusters", String(nClusters));
+  if (opts.forceRefresh) params.set("force_refresh", "true");
+  params.set("lang", currentLang());
   const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/clustering${params}${langParam}`);
+  const response = await safeFetch(`${base}/${scenarioId}/clustering?${params}`,
+    opts.forceRefresh ? { headers: authHeaders() } : undefined);
   if (!response.ok) throw await fail(response);
   return response.json();
 }

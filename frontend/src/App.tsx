@@ -1332,6 +1332,10 @@ function ScenariosView({
   useEffect(() => {
     writeUrlParam("scenario", detailScenarioId);
   }, [detailScenarioId]);
+  // The list leaves the screen (another tab of the application): the scenario it showed is
+  // no longer where one is. The parameter stayed in the URL, and a reload on the Search tab
+  // opened the scenario again, on the Scenarios tab (WP-22).
+  useEffect(() => () => writeUrlParam("scenario", null), []);
   // Demande d'ouverture venue de l'indicateur global (« Ouvrir le scénario »).
   useEffect(() => {
     if (openScenarioId) {
