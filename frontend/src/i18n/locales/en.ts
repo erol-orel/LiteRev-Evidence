@@ -161,6 +161,9 @@ export const en: Translations = {
       handIntro: "A scenario created before the keys is yours alone. Hand one to a user and it moves to their list.",
       masterOnly: "Only your key",
       empty: "No user yet.",
+      readOnly: "Read only",
+      readOnlyBadge: "read only",
+      readOnlyHint: "This key can open and read its scenarios and the shared library, never change anything: every other request is refused. For the public demo tour.",
     },
     limits: {
       title: "Limits",
@@ -310,6 +313,9 @@ export const en: Translations = {
     remember: "Remember it on this device",
     submit: "Open LiteRev",
     refused: "This key was refused: it is wrong, or it was revoked.",
+    // Who made a reviewer's write (WP-39), next to the labels the screens show.
+    byUser: "by {name}",
+    masterKey: "the master key",
   },
   common: {
     delete: "Delete",

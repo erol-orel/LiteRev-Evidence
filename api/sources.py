@@ -10,12 +10,12 @@ import re
 import threading as _threading_ncbi
 from typing import Any
 
-from fastapi import Depends, Query
+from fastapi import Depends, Query, Request
 from requests import HTTPError as _HTTPError
 from sqlalchemy import text
 
-from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, app,
-                   engine, logger, redact_keys, require_api_key)
+from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, actor_of,
+                   app, engine, logger, redact_keys, require_api_key)
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
@@ -1129,7 +1129,8 @@ def _live_record_source(source_name: str | None) -> str:
     return _LIVE_RECORD_SOURCES.get(s, "live")
 
 
-def ingest_live_records(scenario_id: str, records: list[dict], include: bool = False) -> dict[str, Any]:
+def ingest_live_records(scenario_id: str, records: list[dict], include: bool = False,
+                        by: str | None = None) -> dict[str, Any]:
     """Les notices d'un aperçu que la personne a choisi d'ajouter, et elles seules : en
     bibliothèque (`_ingest_doc_direct`, la même écriture que la recherche), liées au
     scénario sans score (le scoring automatique les note), incluses à la main si demandé.
@@ -1210,7 +1211,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                 if include and linked is not None:
                     change_here = max(change_here, _write_ars_screening(
                         c, scenario_id, doc_id, "included", None,
-                        "Added by hand from the live search panel", mark_moved=False))
+                        "Added by hand from the live search panel", mark_moved=False, by=by))
             # Compté une fois la transaction de la notice validée, pas avant.
             change = max(change, change_here)
             if linked is not None:
@@ -1236,7 +1237,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
 
 
 @app.post("/user-scenarios/{scenario_id}/search/live/ingest")
-def ingest_live_search_records(scenario_id: str, payload: dict,
+def ingest_live_search_records(scenario_id: str, payload: dict, request: Request = None,
                                _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Ajoute au corpus les notices de l'aperçu données dans `records` (celles de la réponse
     de `POST .../search/live`, telles quelles), et elles seules. `include: true` les inclut
@@ -1251,7 +1252,8 @@ def ingest_live_search_records(scenario_id: str, payload: dict,
     if len(records) > LIVE_INGEST_MAX_RECORDS:
         raise HTTPException(status_code=422,
                             detail=f"records: at most {LIVE_INGEST_MAX_RECORDS} records per call")
-    return ingest_live_records(scenario_id, records, include=bool((payload or {}).get("include")))
+    return ingest_live_records(scenario_id, records, include=bool((payload or {}).get("include")),
+                               by=actor_of(request))
 
 
 @app.get("/search/limits")

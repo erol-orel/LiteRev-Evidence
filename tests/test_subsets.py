@@ -251,6 +251,10 @@ def test_applying_excludes_exactly_what_the_preview_announced(seeded):
                     "AND screening_status = 'excluded' AND screening_reason LIKE %s "
                     "ORDER BY document_id", (SID, SUBSET_REASON_PREFIX + "%"))
         assert [r[0] for r in cur.fetchall()] == [9603, 9604]
+        # A narrowing is a reviewer's exclusion: it names its key (WP-39), the master's here.
+        cur.execute("SELECT DISTINCT screened_by FROM article_scenarios WHERE scenario_id = %s "
+                    "AND screening_reason LIKE %s", (SID, SUBSET_REASON_PREFIX + "%"))
+        assert cur.fetchall() == [("master",)]
 
 
 def test_narrowing_one_scenario_leaves_the_same_document_alone_in_another(seeded):

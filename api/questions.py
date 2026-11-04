@@ -20,12 +20,12 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key
 from .scenario_store import _get_scenario_threshold, _get_user_scenario_or_404
 
 # ── Table ────────────────────────────────────────────────────────────────────
@@ -377,11 +377,13 @@ class ProposalDecision(BaseModel):
 
 @app.post("/user-scenarios/{scenario_id}/questions/{question_id}/proposals")
 def decide_proposal(scenario_id: str, question_id: int, payload: ProposalDecision,
+                    request: Request = None,
                     _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Accepte ou rejette UNE proposition tirée d'une réponse.
 
     Accepter écrit la valeur dans les paramètres du scénario, en notant d'où elle
-    vient : la provenance est ce qui distingue un paramètre d'un nombre."""
+    vient : la provenance est ce qui distingue un paramètre d'un nombre. La décision garde
+    qui l'a prise (`decided_by`, et `adopted_by` sur la valeur adoptée : WP-39)."""
     question = get_scenario_question(scenario_id, question_id)
     proposals = question.get("proposals") or []
     target = next((p for p in proposals if p.get("key") == payload.key), None)
@@ -389,6 +391,7 @@ def decide_proposal(scenario_id: str, question_id: int, payload: ProposalDecisio
         raise HTTPException(status_code=404, detail=f"Proposition '{payload.key}' non trouvée")
     target["decision"] = payload.decision
     target["decided_at"] = datetime.now(timezone.utc).isoformat()
+    target["decided_by"] = actor_of(request)
 
     if payload.decision == "accepted":
         # On écrit DANS le model_spec, à l'endroit que la projection SEIR lit. La
@@ -408,6 +411,7 @@ def decide_proposal(scenario_id: str, question_id: int, payload: ProposalDecisio
             "source": "assistant_answer", "question_id": question_id,
             "quote": target.get("quote"),
             "adopted_at": target["decided_at"],
+            "adopted_by": target["decided_by"],
         }
         try:
             with engine.begin() as conn:

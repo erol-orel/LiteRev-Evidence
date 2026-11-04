@@ -162,7 +162,9 @@ _TITLE_DOI_INDEX_SQL = (
 #: lien de la notice gardée quand seul celui du doublon en avait une.
 _DECISION_COLUMNS = ("screening_status", "screening_reason", "screening_notes", "screened_at",
                      "reviewer_1_status", "reviewer_1_reason", "reviewer_2_status",
-                     "reviewer_2_reason", "kappa_resolved", "kappa_final_status")
+                     "reviewer_2_reason", "kappa_resolved", "kappa_final_status",
+                     # Qui a décidé suit la décision (WP-39).
+                     "screened_by", "reviewer_1_by", "reviewer_2_by")
 
 #: Le journal de chaque fusion : la notice marquée et celle qu'elle rejoint, puis chaque lien
 #: déplacé et chaque décision recopiée. Assez pour tout défaire, dans l'ordre inverse.
@@ -2376,7 +2378,17 @@ def _ensure_double_blind_columns():
             ADD COLUMN IF NOT EXISTS reviewer_1_decided_at TIMESTAMP,
             ADD COLUMN IF NOT EXISTS reviewer_2_decided_at TIMESTAMP,
             ADD COLUMN IF NOT EXISTS reviewer_1_changes INTEGER DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS reviewer_2_changes INTEGER DEFAULT 0
+            ADD COLUMN IF NOT EXISTS reviewer_2_changes INTEGER DEFAULT 0,
+            -- QUI a fait chaque écriture d'un relecteur (WP-39) : l'identifiant de la clé
+            -- d'utilisateur (api_users.id), ou 'master' pour la clé maîtresse
+            -- (core.actor_of). `screened_by` suit la décision de la revue (le bouton, un
+            -- import, un ajout inclus, l'accord des deux relecteurs, un arbitrage) ;
+            -- `reviewer_N_by`, le vote de chaque relecteur, derrière son code. NULL : écrit
+            -- avant, ou par un travail que personne n'a demandé. Sans valeur par défaut,
+            -- l'ajout ne réécrit aucune ligne.
+            ADD COLUMN IF NOT EXISTS screened_by   VARCHAR(40),
+            ADD COLUMN IF NOT EXISTS reviewer_1_by VARCHAR(40),
+            ADD COLUMN IF NOT EXISTS reviewer_2_by VARCHAR(40)
         """,
     ], "_ensure_double_blind_columns")
     logger.info("Colonnes double-aveugle (global + par scénario) vérifiées/créées.")
@@ -3091,6 +3103,11 @@ def _ensure_spec_proposal_columns():
         # le rapport narratif, dont la lecture refuse ensuite de dépenser. Le rapport
         # disparaissait donc à l'ouverture de l'onglet qui devait le montrer.
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS evidence_brief_llm_json JSONB",
+        # Qui a tranché le spec en dernier (WP-39) : accepté ou rejeté une proposition, validé
+        # ou édité le spec actif ; l'auteur comme `core.actor_of` le dit, la décision et sa date.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS spec_decided_by VARCHAR(40)",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS spec_decision VARCHAR(16)",
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS spec_decided_at TIMESTAMP",
     ], "_ensure_spec_proposal_columns")
     # Les rapports déjà écrits sont déménagés une fois, AVANT que le premier portrait ne
     # vienne écraser l'ancienne colonne. On les reconnaît à leur cachet
@@ -3109,7 +3126,10 @@ def _ensure_spec_proposal_columns():
 def _ensure_codebook_column() -> None:
     """Le codebook d'un scénario (api/codebook.py)."""
     _exec_ddl_isolated(
-        ["ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS codebook_json JSONB"],
+        ["ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS codebook_json JSONB",
+         # Qui l'a écrit en dernier (WP-39) : une approbation, un import, un modèle chargé,
+         # un synonyme, une remise à zéro (`core.actor_of`).
+         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS codebook_by VARCHAR(40)"],
         "_ensure_codebook_column")
 
 

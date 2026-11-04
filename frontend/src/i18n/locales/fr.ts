@@ -159,6 +159,9 @@ export const fr = {
       handIntro: "Un scénario créé avant les clés n'est qu'à vous. Confiez-le à un utilisateur et il passe dans sa liste.",
       masterOnly: "Votre clé seule",
       empty: "Aucun utilisateur pour l'instant.",
+      readOnly: "Lecture seule",
+      readOnlyBadge: "lecture seule",
+      readOnlyHint: "Cette clé ouvre et lit ses scénarios et la bibliothèque partagée, sans jamais rien changer : toute autre requête est refusée. Pour la visite publique de démonstration.",
     },
     limits: {
       title: "Limites",
@@ -308,6 +311,9 @@ export const fr = {
     remember: "La garder sur cet appareil",
     submit: "Ouvrir LiteRev",
     refused: "Cette clé a été refusée : elle est fausse, ou elle a été révoquée.",
+    // Qui a fait l'écriture d'un relecteur (WP-39), à côté des libellés que les écrans montrent.
+    byUser: "par {name}",
+    masterKey: "la clé maîtresse",
   },
   common: {
     delete: "Supprimer",

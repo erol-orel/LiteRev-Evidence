@@ -14,8 +14,9 @@ An observation's status over all its reviewers is `unreviewed`, `accepted`, `edi
 `rejected`, or `conflict` when one reviewer keeps it and another rejects it. A conflict is
 never resolved silently: the row is neither used nor dropped until a person decides.
 
-A reviewer is a name typed in the interface (the application has one write key, not user
-accounts), so the name is a label for attribution and agreement, not an identity check.
+A reviewer is a name typed in the interface, a label for attribution and agreement, not an
+identity check. Behind it, each row keeps the key that wrote it (`written_by`, WP-39): the id
+of a user key, or 'master' for the master key (`core.actor_of`).
 """
 from __future__ import annotations
 
@@ -26,11 +27,11 @@ from datetime import datetime, timezone
 from itertools import combinations
 from typing import Any
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy import text
 
 from .codebook import CODEBOOK_SHEETS, annotate, clean_label, get_index
-from .core import app, engine, logger, require_api_key
+from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
 from .schema_boot import _exec_ddl_isolated
@@ -54,6 +55,7 @@ _REVIEW_DDL = [
         UNIQUE (document_id, obs_key, reviewer)
     )""",
     "CREATE INDEX IF NOT EXISTS extraction_review_doc_idx ON extraction_review (document_id)",
+    "ALTER TABLE extraction_review ADD COLUMN IF NOT EXISTS written_by VARCHAR(40)",
 ]
 try:
     _exec_ddl_isolated(_REVIEW_DDL, "_ensure_extraction_review")
@@ -219,8 +221,9 @@ def load_reviews(doc_ids: list[int]) -> Reviews:
     if not doc_ids:
         return Reviews()
     with engine.connect() as conn:
-        rows = conn.execute(text("""
-            SELECT document_id, obs_key, reviewer, status, edits, note, updated_at
+        rows = conn.execute(text(f"""
+            SELECT document_id, obs_key, reviewer, status, edits, note, updated_at,
+                   {actor_name_sql('written_by')} AS by_name
             FROM extraction_review WHERE document_id = ANY(:ids)
         """), {"ids": list(doc_ids)}).mappings().all()
     out = Reviews()
@@ -246,7 +249,8 @@ def overlay(doc_id: int, observations: list[dict], reviews: dict | None = None) 
         c = combine(rs)
         out.append({**o, "obs_key": k, "review_status": c["status"],
                     "reviews": [{"reviewer": r["reviewer"], "status": r["status"], "edits": r.get("edits"),
-                                 "note": r.get("note"), "updated_at": r.get("updated_at")} for r in rs],
+                                 "note": r.get("note"), "updated_at": r.get("updated_at"),
+                                 "by_name": r.get("by_name")} for r in rs],
                     "effective": apply_edits(o, c["edits"])})
     live = set(keys)
     # The decisions of THIS document only, by its index: the same list, in the same order
@@ -285,9 +289,11 @@ def _observations_of(conn, scenario_id: str, article_id: int) -> list[dict] | No
 # ─────────────────────────────────────────────────────────────────────────────
 @app.post("/user-scenarios/{scenario_id}/articles/{article_id}/extraction/review")
 def review_observation(scenario_id: str, article_id: int, payload: dict[str, Any],
+                       request: Request = None,
                        _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Accept, edit or reject one observation as `reviewer`, or clear that reviewer's
-    decision with status `clear`. An edit carries the corrected fields."""
+    decision with status `clear`. An edit carries the corrected fields. The row keeps the
+    key that wrote it (`written_by`)."""
     _get_user_scenario_or_404(scenario_id)
     try:
         reviewer = clean_reviewer(payload.get("reviewer"))
@@ -311,11 +317,13 @@ def review_observation(scenario_id: str, article_id: int, payload: dict[str, Any
                          {"d": article_id, "k": key, "r": reviewer})
         else:
             conn.execute(text("""
-                INSERT INTO extraction_review (document_id, obs_key, reviewer, status, edits, note, updated_at)
-                VALUES (:d, :k, :r, :s, CAST(:e AS jsonb), :n, now())
+                INSERT INTO extraction_review (document_id, obs_key, reviewer, status, edits, note,
+                                               updated_at, written_by)
+                VALUES (:d, :k, :r, :s, CAST(:e AS jsonb), :n, now(), :by)
                 ON CONFLICT (document_id, obs_key, reviewer) DO UPDATE
-                SET status = :s, edits = CAST(:e AS jsonb), note = :n, updated_at = now()
-            """), {"d": article_id, "k": key, "r": reviewer, "s": status,
+                SET status = :s, edits = CAST(:e AS jsonb), note = :n, updated_at = now(),
+                    written_by = :by
+            """), {"d": article_id, "k": key, "r": reviewer, "s": status, "by": actor_of(request),
                    "e": json.dumps(edits, ensure_ascii=False) if edits else None, "n": note})
     ov, _stale = overlay_annotated(article_id, obs, get_index(scenario_id))
     return {"observation": next(o for o in ov if o["obs_key"] == key)}
@@ -323,6 +331,7 @@ def review_observation(scenario_id: str, article_id: int, payload: dict[str, Any
 
 @app.post("/user-scenarios/{scenario_id}/articles/{article_id}/extraction/review/bulk")
 def review_bulk(scenario_id: str, article_id: int, payload: dict[str, Any],
+                request: Request = None,
                 _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Accept (or reject) many observations of one article at once: the listed `obs_keys`, or
     every observation whose quote was found in the text (`verified_only`). Observations this
@@ -354,10 +363,10 @@ def review_bulk(scenario_id: str, article_id: int, payload: dict[str, Any],
             if any(r["reviewer"] == reviewer for r in reviews.get((article_id, k), [])):
                 continue
             conn.execute(text("""
-                INSERT INTO extraction_review (document_id, obs_key, reviewer, status, updated_at)
-                VALUES (:d, :k, :r, :s, now())
+                INSERT INTO extraction_review (document_id, obs_key, reviewer, status, updated_at, written_by)
+                VALUES (:d, :k, :r, :s, now(), :by)
                 ON CONFLICT (document_id, obs_key, reviewer) DO NOTHING
-            """), {"d": article_id, "k": k, "r": reviewer, "s": status})
+            """), {"d": article_id, "k": k, "r": reviewer, "s": status, "by": actor_of(request)})
             done += 1
     return {"article_id": article_id, "reviewer": reviewer, "status": status, "n_recorded": done,
             "n_skipped": len(chosen) - done}

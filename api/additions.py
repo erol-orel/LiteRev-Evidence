@@ -39,11 +39,11 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, File, HTTPException, UploadFile
+from fastapi import Depends, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key, register_job_registry
+from .core import actor_of, app, engine, logger, require_api_key, register_job_registry
 from .documents import _normalize_doi, sanitize_db_text
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
@@ -640,17 +640,20 @@ def records_from_file(kind: str, data: bytes) -> list[dict]:
 
 
 # ── Into the scenario ─────────────────────────────────────────────────────────
-def add_records(scenario_id: str, records: list[dict], filename: str, include: bool) -> list[dict]:
+def add_records(scenario_id: str, records: list[dict], filename: str, include: bool,
+                by: str | None = None) -> list[dict]:
     """Ingest each record (one row per work), link it to the scenario, remember the
     addition, include it by hand when asked, keep a PDF's text. Returns one report per
     record. What the records did to the relevant subset is marked once, after the loop, the
-    strongest of them (`corpus_change`: one upsert per record before, audit A4-34)."""
+    strongest of them (`corpus_change`: one upsert per record before, audit A4-34). `by`:
+    who adds (WP-39, `core.actor_of`), the author of each inclusion by hand."""
     digest = hashlib.sha1(f"{scenario_id}|{filename}".encode()).hexdigest()[:12]
     out = []
     change = CORPUS_KEPT
     try:
         for i, rec in enumerate(records):
-            change = max(change, _add_one_record(scenario_id, rec, i, digest, filename, include, out))
+            change = max(change, _add_one_record(scenario_id, rec, i, digest, filename, include, out,
+                                                 by=by))
     finally:
         if change:
             with engine.begin() as c:
@@ -659,7 +662,7 @@ def add_records(scenario_id: str, records: list[dict], filename: str, include: b
 
 
 def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: str,
-                    include: bool, out: list) -> int:
+                    include: bool, out: list, by: str | None = None) -> int:
     """One record of `add_records`, its report appended to `out`. Returns what its link or
     its inclusion did to the relevant subset (`corpus_change`): moved it (`in_gate_sql`),
     or only reordered it (a paper already above the threshold, included by hand, leads the
@@ -706,7 +709,7 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
             else:
                 change = max(change, _write_ars_screening(c, scenario_id, doc_id, "included", None,
                                                           f"Added by hand from {filename[:120]}",
-                                                          mark_moved=False))
+                                                          mark_moved=False, by=by))
                 included = True
     if rec.get("fulltext"):
         try:
@@ -739,18 +742,20 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
     return change
 
 
-def _process_upload(scenario_id: str, files: list[tuple[str, bytes]], include: bool) -> dict[str, Any]:
+def _process_upload(scenario_id: str, files: list[tuple[str, bytes]], include: bool,
+                    by: str | None = None) -> dict[str, Any]:
     """The whole upload from files already in memory, for a caller that holds them; the route
     reads and processes its files one at a time (`_process_one_file`, `_upload_summary`)."""
     reports, articles = [], []
     for name, data in files:
-        rep, done = _process_one_file(scenario_id, name, data, include)
+        rep, done = _process_one_file(scenario_id, name, data, include, by)
         reports.append(rep)
         articles.extend(done)
     return _upload_summary(scenario_id, include, reports, articles)
 
 
-def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool) -> tuple[dict, list[dict]]:
+def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool,
+                      by: str | None = None) -> tuple[dict, list[dict]]:
     """One uploaded file read and its records added: its report and the reports of its
     records."""
     kind = detect_kind(name, data[:4096])
@@ -774,7 +779,7 @@ def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool) -
         rep["skipped"] = 1 if kind == "pdf" else 0
         rep["error"] = "no record with a title found" if kind != "pdf" else "no title could be read from the text"
         return rep, []
-    done = add_records(scenario_id, records, name, include)
+    done = add_records(scenario_id, records, name, include, by=by)
     rep["added"] = sum(1 for d in done if d["status"] == "added")
     rep["already_in_corpus"] = sum(1 for d in done if d["status"] == "already_in_corpus")
     rep["skipped"] = sum(1 for d in done if d["status"] == "failed")
@@ -811,6 +816,7 @@ async def upload_scenario_articles(
     scenario_id: str,
     files: list[UploadFile] = File(...),
     include: bool = False,
+    request: Request = None,
     _: None = Depends(require_api_key),
 ) -> dict[str, Any]:
     """Add outside papers to a scenario's corpus from uploaded files: PDFs, or reference
@@ -838,7 +844,8 @@ async def upload_scenario_articles(
     for f in files:
         data = await f.read(MAX_FILE_BYTES + 1)
         name = os.path.basename(f.filename or "upload")
-        rep, done = await run_in_threadpool(_process_one_file, scenario_id, name, data, include)
+        rep, done = await run_in_threadpool(_process_one_file, scenario_id, name, data, include,
+                                            actor_of(request))
         del data
         await f.close()
         reports.append(rep)
