@@ -521,6 +521,46 @@ def _panel_record(rec: dict, source_name: str) -> dict:
     return {**{k: rec.get(k) for k in _PANEL_FIELDS}, "source_name": source_name}
 
 
+def stored_authors(names) -> str | None:
+    """A list of authors as the library stores it: the names joined by « ; », None when
+    there is none. The parsers give the list; the populate stores PubMed's this way."""
+    return "; ".join(names) if names else None
+
+
+def _pubmed_year(article_elem) -> int | None:
+    """L'année d'une notice PubMed (efetch XML) : PubDate/Year, sinon les quatre premiers
+    chiffres de PubDate/MedlineDate (« 1998 Spring », « 1998-1999 », « Winter 2017 »),
+    sinon ArticleDate/Year. Le MedlineDate n'était pas lu : ces notices entraient sans
+    année, et toute recherche bornée en années les perdait. PUR/testable."""
+    year_text = article_elem.findtext(".//PubDate/Year") or ""
+    if not year_text[:4].isdigit():
+        _m = re.search(r"(\d{4})", article_elem.findtext(".//PubDate/MedlineDate") or "")
+        year_text = _m.group(1) if _m else ""
+    if not year_text[:4].isdigit():
+        year_text = article_elem.findtext(".//ArticleDate/Year") or ""
+    return int(year_text[:4]) if year_text[:4].isdigit() else None
+
+
+def pubmed_author_names(article_elem) -> list[str]:
+    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom », dans l'ordre ; un
+    auteur sans nom de famille (un collectif) n'y est pas. PUR."""
+    names = []
+    for author in article_elem.findall(".//AuthorList/Author"):
+        last = author.findtext("LastName") or ""
+        first = author.findtext("ForeName") or ""
+        if last:
+            names.append(f"{last} {first}".strip())
+    return names
+
+
+def _pubmed_authors(article_elem) -> str | None:
+    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom » séparés par « ; ».
+    La liste était coupée aux six premiers, sans « et al. », si bien que les exports (RIS,
+    BibTeX) et les citations perdaient les autres. L'affichage abrégé (six puis « et al. »)
+    est celui du rapport (report.format_reference), pas celui du stockage. PUR/testable."""
+    return stored_authors(pubmed_author_names(article_elem))
+
+
 def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
     """Fetch from PubMed eSearch+eSummary.
 
@@ -713,33 +753,92 @@ def _live_fetch_openalex(query: str, max_results: int,
     return [_panel_record(r, "OpenAlex") for r in page.records], page.total
 
 
-def _live_fetch_crossref(query: str, max_results: int) -> list[dict]:
+def _crossref_year(item: dict) -> int | None:
+    """L'année de publication d'une notice Crossref : `issued` (la date de publication
+    que Crossref retient), puis `published-print`, `published-online`, `published`, et
+    `created` en dernier. `created` seul était lu : c'est la date du DÉPÔT du DOI, si
+    bien qu'un article de 1995 déposé en 2009 entrait daté de 2009 et que les filtres
+    d'années le plaçaient mal. PUR/testable."""
+    for key in ("issued", "published-print", "published-online", "published", "created"):
+        parts = ((item or {}).get(key) or {}).get("date-parts") or []
+        if parts and parts[0] and parts[0][0]:
+            try:
+                return int(parts[0][0])
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def crossref_abstract(abstract):
+    """A Crossref abstract read as text when it is markup that parses on its own; as given
+    otherwise (JATS with its `jats:` prefix undeclared does not, and is kept as given, as
+    the populate always kept it). PURE."""
+    if abstract and abstract.startswith("<"):
+        try:
+            import xml.etree.ElementTree as _ET
+            abstract = "".join(_ET.fromstring(abstract).itertext()).strip()
+        except Exception:                                    # noqa: BLE001 - kept as given
+            pass
+    return abstract
+
+
+def parse_crossref(payload: dict) -> list[dict]:
+    """Crossref /works → records. `external_id` is the DOI, normalised; a work without a DOI
+    or a title is left out, as the populate leaves it out (the panel listed it, with its
+    DOI as a URL written twice). `year` is the publication's (`_crossref_year`), not the
+    deposit's. `authors` (the first five) and `journal` are read for the live panel; the
+    populate does not store them. PURE."""
+    out: list[dict] = []
+    for item in payload.get("message", {}).get("items", []):
+        doi = _normalize_doi(item.get("DOI"))
+        titles = item.get("title", [])
+        title = titles[0] if titles else ""
+        if not doi or not title:
+            continue
+        out.append({
+            "title": title,
+            "abstract": crossref_abstract(item.get("abstract")) or None,
+            "year": _crossref_year(item),
+            "url": f"https://doi.org/{doi}",
+            "doi": doi,
+            "external_id": doi,
+            "source_type": "article",
+            "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
+            "journal": (item.get("container-title") or [None])[0],
+        })
+    return out
+
+
+def fetch_crossref(query: str, cursor: int = 0, size: int = 20, *, send=None, timeout: float = 20) -> SourcePage:
+    """One page of Crossref for `query`, free text (Crossref reads no boolean): `cursor` is
+    the offset, `size` the rows. No `sort`: Crossref's dates are unreliable, a sort by date
+    brings works dated "2121" first; its default is relevance. `next_cursor` is the next
+    offset while a page comes back full. Raises for an HTTP error."""
     import requests as _req
-    results = []
+    params = {"query": query, "rows": size, "offset": cursor, "mailto": "literev@gesica.ch"}
+    resp = _send(send, lambda: _req.get("https://api.crossref.org/works", params=params, timeout=timeout),
+                 "Crossref")
+    resp.raise_for_status()
+    return crossref_page(resp.json(), cursor, size)
+
+
+def crossref_page(payload: dict, cursor: int = 0, size: int = 20) -> SourcePage:
+    """One answer of Crossref, asked at offset `cursor` for `size` rows: its works,
+    `total-results`, and the next offset while the page comes back full. PURE."""
+    msg = payload.get("message", {})
+    items = msg.get("items", [])
+    return SourcePage(parse_crossref(payload), _as_total(msg.get("total-results")),
+                      int(cursor) + size if len(items) >= size else None, len(items))
+
+
+def _live_fetch_crossref(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of Crossref, and the total it announces."""
     try:
-        r = _req.get("https://api.crossref.org/works", params={
-            "query": query, "rows": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "select": "DOI,title,abstract,published,author,container-title"
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("message", {}).get("items", []):
-            pub = item.get("published", {}).get("date-parts", [[None]])[0]
-            year = pub[0] if pub else None
-            results.append({
-                "title": (item.get("title") or [""])[0],
-                "abstract": item.get("abstract"),
-                "doi": item.get("DOI"),
-                "year": year,
-                "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
-                "journal": (item.get("container-title") or [None])[0],
-                "url": f"https://doi.org/{item.get('DOI')}" if item.get("DOI") else None,
-                "external_id": item.get("DOI"),
-                "source_name": "Crossref",
-            })
+        page = fetch_crossref(query, 0, min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=10)
     except Exception as _e:
-        logger.warning(f"_live_fetch_crossref error: {_e}")
+        logger.warning(f"_live_fetch_crossref error: {redact_keys(_e)[:300]}")
         raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
+    return [_panel_record(r, "Crossref") for r in page.records], page.total
 
 
 def europepmc_abstract(abstract):

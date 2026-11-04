@@ -82,6 +82,9 @@ from .search import (
 from .sources import (
     NCBI_ESEARCH_CEILING,
     RefusedPage,
+    _pubmed_authors,
+    _pubmed_year,
+    fetch_crossref,
     fetch_europepmc,
     fetch_openalex,
     openalex_page,
@@ -242,50 +245,6 @@ def step_write_due(state: dict, step: str, status: str, now: float,
         state["key"], state["at"] = _key, float(now)
         return True
     return False
-
-
-def _pubmed_year(article_elem) -> int | None:
-    """L'année d'une notice PubMed (efetch XML) : PubDate/Year, sinon les quatre premiers
-    chiffres de PubDate/MedlineDate (« 1998 Spring », « 1998-1999 », « Winter 2017 »),
-    sinon ArticleDate/Year. Le MedlineDate n'était pas lu : ces notices entraient sans
-    année, et toute recherche bornée en années les perdait. PUR/testable."""
-    year_text = article_elem.findtext(".//PubDate/Year") or ""
-    if not year_text[:4].isdigit():
-        _m = re.search(r"(\d{4})", article_elem.findtext(".//PubDate/MedlineDate") or "")
-        year_text = _m.group(1) if _m else ""
-    if not year_text[:4].isdigit():
-        year_text = article_elem.findtext(".//ArticleDate/Year") or ""
-    return int(year_text[:4]) if year_text[:4].isdigit() else None
-
-
-def _pubmed_authors(article_elem) -> str | None:
-    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom » séparés par « ; ».
-    La liste était coupée aux six premiers, sans « et al. », si bien que les exports (RIS,
-    BibTeX) et les citations perdaient les autres. L'affichage abrégé (six puis « et al. »)
-    est celui du rapport (report.format_reference), pas celui du stockage. PUR/testable."""
-    names = []
-    for author in article_elem.findall(".//AuthorList/Author"):
-        last = author.findtext("LastName") or ""
-        first = author.findtext("ForeName") or ""
-        if last:
-            names.append(f"{last} {first}".strip())
-    return "; ".join(names) if names else None
-
-
-def _crossref_year(item: dict) -> int | None:
-    """L'année de publication d'une notice Crossref : `issued` (la date de publication
-    que Crossref retient), puis `published-print`, `published-online`, `published`, et
-    `created` en dernier. `created` seul était lu : c'est la date du DÉPÔT du DOI, si
-    bien qu'un article de 1995 déposé en 2009 entrait daté de 2009 et que les filtres
-    d'années le plaçaient mal. PUR/testable."""
-    for key in ("issued", "published-print", "published-online", "published", "created"):
-        parts = ((item or {}).get(key) or {}).get("date-parts") or []
-        if parts and parts[0] and parts[0][0]:
-            try:
-                return int(parts[0][0])
-            except (TypeError, ValueError):
-                continue
-    return None
 
 
 # ── Les appels NCBI de l'étape « texte intégral » ────────────────────────────────
@@ -3043,53 +3002,17 @@ def _run_user_scenario_populate(
             while _cr_fetched < _cr_limit:
                 if _budget_exhausted():
                     break  # budget fédération dépassé - on arrête de paginer
-                cr_resp = _with_retries(lambda _cr_offset=_cr_offset: _requests.get(
-                    "https://api.crossref.org/works",
-                    # NB : PAS de sort=published desc ici (contrairement aux autres
-                    # sources). Les dates Crossref sont peu fiables : un tri par date
-                    # remonte des enregistrements à dates erronées (ex. « 2121 ») en
-                    # tête. On garde donc le tri par pertinence (défaut), qui place les
-                    # articles les plus pertinents - pas les plus faussement récents.
-                    params={"query": _plain_q, "rows": _cr_rows, "offset": _cr_offset,
-                            "mailto": "literev@gesica.ch"},
-                    timeout=20,
-                ), "Crossref")
-                cr_resp.raise_for_status()
-                _cr_msg = cr_resp.json().get("message", {})
-                _note_total("crossref", _cr_msg.get("total-results"))
-                _cr_items = _cr_msg.get("items", [])
-                if not _cr_items:
+                # La requête et la lecture de la réponse sont celles du panneau en direct
+                # (`fetch_crossref`, api/sources.py) : mots-clés, par PERTINENCE (le défaut ;
+                # les dates de Crossref ne sont pas fiables, un tri par date remonte des
+                # notices datées « 2121 »).
+                _cr_got = fetch_crossref(_plain_q, _cr_offset, _cr_rows, send=_with_retries)
+                _note_total("crossref", _cr_got.total)
+                if not _cr_got.raw_count:
                     break
-                for item in _cr_items:
-                    doi = _normalize_doi(item.get("DOI"))
-                    titles = item.get("title", [])
-                    title = titles[0] if titles else ""
-                    if not doi or not title:
-                        continue
-                    abstract = item.get("abstract")
-                    if abstract and abstract.startswith("<"):
-                        try:
-                            import xml.etree.ElementTree as _ET
-                            abstract = "".join(_ET.fromstring(abstract).itertext()).strip()
-                        except Exception:
-                            pass
-                    year = _crossref_year(item)
-                    content_text = f"{title}\n\n{abstract or ''}".strip()
-                    if len(content_text) < 30:
-                        continue
-                    try:
-                        doc_id, _new = _ingest_doc_direct(
-                            source="crossref", title=title, abstract=abstract or None,
-                            year=year, url=f"https://doi.org/{doi}", external_id=doi, doi=doi,
-                        )
-                        _link_to_scenario(doc_id, source="crossref")
-                        if _new:
-                            count += 1
-                            _inc("crossref")
-                    except Exception:
-                        _inc("crossref", 0, 1)
-                _cr_fetched += len(_cr_items)
-                if len(_cr_items) < _cr_rows or _cr_fetched >= _cr_limit:
+                count += _ingest_parsed("crossref", _cr_got.records)
+                _cr_fetched += _cr_got.raw_count
+                if _cr_got.raw_count < _cr_rows or _cr_fetched >= _cr_limit:
                     break
                 _cr_offset += _cr_rows
                 _note_pos(_cr_offset, _cr_fetched)

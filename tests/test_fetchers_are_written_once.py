@@ -52,7 +52,7 @@ def _golden_stored(source: str) -> list[dict]:
 PANEL_NAMES = {"pubmed": "PubMed", "openalex": "OpenAlex", "crossref": "Crossref", "europepmc": "EuropePMC",
                "preprints": "Preprints"}
 #: The sources whose fetcher both callers now share.
-MOVED = ("openalex", "europepmc", "preprints")
+MOVED = ("openalex", "europepmc", "preprints", "crossref")
 
 
 @pytest.fixture()
@@ -167,6 +167,28 @@ def test_the_europepmc_cursor_turns_until_it_stops_moving(monkeypatch):
     assert [c[2]["cursorMark"] for c in wire.calls] == ["*", "m4"]
     assert all(c[2]["resultType"] == "core" and "sort" not in c[2] for c in wire.calls), (
         "core carries the abstract; Europe PMC ranks by relevance without a sort")
+
+
+# ── Crossref ─────────────────────────────────────────────────────────────────
+def test_the_crossref_parser_gives_what_the_populate_ingested():
+    """On the answers to the populate's own requests: only works with a DOI and a title,
+    the DOI normalised, the publication's year, an HTML abstract read as text, a JATS one
+    (its prefix undeclared) kept as given."""
+    def _page(resp):
+        return SRC.crossref_page(resp.json())
+    assert _replayed("crossref", _page) == _golden_stored("crossref")
+
+
+def test_the_crossref_offset_moves_while_pages_come_back_full(monkeypatch):
+    import requests
+    wire = RecordedSources()
+    monkeypatch.setattr(requests, "get", wire.get)
+    first = SRC.fetch_crossref("avian influenza workers", 0, 4)
+    assert first.raw_count == 4 and first.next_cursor == 4 and first.total == 5678
+    last = SRC.fetch_crossref("avian influenza workers", first.next_cursor, 4)
+    assert last.raw_count == 2 and last.next_cursor is None
+    assert [(c[2]["offset"], c[2]["rows"]) for c in wire.calls] == [(0, 4), (4, 4)]
+    assert all("sort" not in c[2] for c in wire.calls), "Crossref's dates are not to be sorted on"
 
 
 # ── Both callers, the same answers ───────────────────────────────────────────

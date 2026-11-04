@@ -35,7 +35,7 @@ SRC = inspect.getsource(_run_user_scenario_populate)
 TREE = ast.parse(textwrap.dedent(SRC))
 #: The sources whose page the populate reads through the fetcher it shares with the live
 #: panel (`api/sources.py`, WP-32), and the reader that takes the total out of the answer.
-SHARED_PAGE_READERS = {"openalex": "openalex_page", "europepmc": "europepmc_page"}
+SHARED_PAGE_READERS = {"openalex": "openalex_page", "europepmc": "europepmc_page", "crossref": "crossref_page"}
 
 
 # ── Les chiffres ─────────────────────────────────────────────────────────────
