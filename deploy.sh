@@ -151,6 +151,25 @@ cd "$REPO_DIR"
 # depuis et pas encore testé. Sans DEPLOY_SHA (la commande manuelle `deploy`, un lancement à
 # la main), c'est la tête de main. Un commit qui n'est pas sur main est refusé. Le commit
 # remplacé est noté dans $PREV_FILE (git clean ne touche pas .git), pour le retour arrière.
+# GitHub refuses a valid key now and then: on 4 November 2026 `ssh -T git@github.com` was
+# refused ("Permission denied (publickey)") and `git ls-remote` accepted a second later, and two
+# deploys stopped at their fetch. The fetch is tried DEPLOY_FETCH_TRIES times (4), waiting
+# DEPLOY_FETCH_WAIT seconds (10) then twice as long each time: 70 s at most.
+fetch_main() {
+  local tries=${DEPLOY_FETCH_TRIES:-4} wait=${DEPLOY_FETCH_WAIT:-10} i
+  for ((i = 1; i <= tries; i++)); do
+    if git fetch -q origin main; then
+      return 0
+    fi
+    if [ "$i" -lt "$tries" ]; then
+      echo "  NOTE - git fetch refusé (essai $i sur $tries) : nouvel essai dans ${wait} s"
+      sleep "$wait"
+      wait=$((wait * 2))
+    fi
+  done
+  echo "  ÉCHEC - git fetch refusé $tries fois : rien n'est déployé"
+  return 1
+}
 checkout_deploy_target() {
   local target=origin/main
   if [ -z "${DEPLOY_PREV_SHA:-}" ]; then
@@ -165,7 +184,7 @@ checkout_deploy_target() {
   fi
   git reset -q --hard HEAD       # discard any server-side manual edits
   git clean -fdq                 # remove untracked files
-  git fetch -q origin main
+  fetch_main || return 1
   if [ -n "${DEPLOY_SHA:-}" ]; then
     if ! printf '%s' "$DEPLOY_SHA" | grep -Eqx '[0-9a-f]{40}'; then
       echo "  ÉCHEC - DEPLOY_SHA n'est pas un identifiant de commit complet : rien n'est déployé"
