@@ -190,6 +190,40 @@ def _columns(conn, table: str) -> set[str]:
         "WHERE table_schema = current_schema() AND table_name = :t"), {"t": table})}
 
 
+def _keep_order(doc_cols: set[str]) -> str:
+    """L'ordre dans lequel un groupe de notices d'un même travail choisit celle qu'il garde :
+    la plus complète, c'est-à-dire un résumé, puis un texte intégral, puis la plus ancienne.
+    Le même pour toutes les fusions (`merge_title_doi_duplicates`,
+    `merge_external_source_duplicates`). Pur."""
+    return ("(NULLIF(btrim(COALESCE(abstract, '')), '') IS NOT NULL) DESC, "
+            + ("COALESCE(has_fulltext_chunk, FALSE) DESC, " if "has_fulltext_chunk" in doc_cols else "")
+            + "id")
+
+
+def _recount_touched_scenarios(touched: list[str], label: str) -> None:
+    """Après une fusion, hors de sa transaction et sans jamais lever : le nombre d'articles
+    stocké de chaque scénario touché est recompté sans les doublons, et son corpus daté comme
+    ayant bougé (`mark_corpus_moved`)."""
+    from .scenario_store import mark_corpus_moved   # lu à l'appel : les tests le remplacent
+    for sid in touched:
+        # Deux transactions : un scénario sans ligne de réglages ne perd pas son compte.
+        for step in ("article_count", "corpus_moved"):
+            try:
+                with engine.begin() as conn:
+                    if step == "article_count":
+                        conn.execute(text("""
+                            UPDATE user_scenarios SET article_count = (
+                                SELECT COUNT(DISTINCT a.document_id) FROM article_scenarios a
+                                JOIN literature_document d ON d.id = a.document_id
+                                WHERE a.scenario_id = :sid
+                                  AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE))
+                            WHERE id = :sid"""), {"sid": sid})
+                    else:
+                        mark_corpus_moved(conn, sid)
+            except Exception as e:                           # noqa: BLE001 - jamais bloquant
+                logger.warning(f"{label}, scénario {sid}, {step} : {e}")
+
+
 def merge_title_doi_duplicates() -> dict:
     """Les notices qui empêchent l'index unique (titre normalisé, DOI normalisé) de naître,
     rendues à la règle de l'ingestion, en UNE transaction.
@@ -220,9 +254,7 @@ def merge_title_doi_duplicates() -> dict:
     with engine.begin() as conn:
         conn.execute(text("SET LOCAL lock_timeout = '30s'"))
         doc_cols, link_cols = _columns(conn, "literature_document"), _columns(conn, "article_scenarios")
-        keep_order = ("(NULLIF(btrim(COALESCE(abstract, '')), '') IS NOT NULL) DESC, "
-                      + ("COALESCE(has_fulltext_chunk, FALSE) DESC, " if "has_fulltext_chunk" in doc_cols else "")
-                      + "id")
+        keep_order = _keep_order(doc_cols)
         conn.execute(text(f"""
             CREATE TEMP TABLE _tdc_dups ON COMMIT DROP AS
             SELECT id, keep_id FROM (
@@ -297,24 +329,7 @@ def merge_title_doi_duplicates() -> dict:
         f"(même titre, même DOI), {out['links_moved']} liens de scénario déplacés, "
         f"{out['decisions_copied']} décisions recopiées, {out['scenarios']} scénarios touchés ; "
         "journal : document_merge_log, document_merge_link_log")
-    from .scenario_store import mark_corpus_moved   # lu à l'appel : les tests le remplacent
-    for sid in touched:
-        # Deux transactions : un scénario sans ligne de réglages ne perd pas son compte.
-        for step in ("article_count", "corpus_moved"):
-            try:
-                with engine.begin() as conn:
-                    if step == "article_count":
-                        conn.execute(text("""
-                            UPDATE user_scenarios SET article_count = (
-                                SELECT COUNT(DISTINCT a.document_id) FROM article_scenarios a
-                                JOIN literature_document d ON d.id = a.document_id
-                                WHERE a.scenario_id = :sid
-                                  AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE))
-                            WHERE id = :sid"""), {"sid": sid})
-                    else:
-                        mark_corpus_moved(conn, sid)
-            except Exception as e:                           # noqa: BLE001 - jamais bloquant
-                logger.warning(f"merge_title_doi_duplicates, scénario {sid}, {step} : {e}")
+    _recount_touched_scenarios(touched, "merge_title_doi_duplicates")
     return out
 
 
@@ -361,6 +376,502 @@ def _ensure_title_doi_unique_index() -> str:
         return "ok"
     except Exception as e:                               # noqa: BLE001
         logger.warning(f"_ensure_title_doi_unique_index : {e}")
+        return "failed"
+
+
+#: L'index unique qui ferme la course entre recherches parallèles sur l'identifiant externe :
+#: une notice par (projet, identifiant externe, source). Il succède à uq_litdoc_external_source,
+#: (external_id, source) sur toute la table, qui n'a jamais existé en production : le
+#: 31 octobre 2026, 705 groupes de lignes partageaient sa clé, dont 57 entre notices non
+#: marquées doublons, et sa construction échouait à chaque démarrage. Deux différences :
+#:  - les doublons MARQUÉS en sont exclus, comme de uq_litdoc_title_norm_doi : une notice
+#:    marquée garde son identifiant (on ne l'efface jamais), elle partage donc la clé de
+#:    celle qu'elle rejoint, et c'était le cas de 648 des 705 groupes ;
+#:  - le projet en tête, comme la règle de l'ingestion (`_ingest_doc_direct` cherche par
+#:    `project_context = :ctx AND external_id = :eid`) et toute la dédup (« un literev et un
+#:    gesica ne sont PAS des doublons ») : sans lui, l'ingestion d'une notice 'literev' déjà
+#:    tenue en 'eva' était refusée par l'index, et sa reprise, qui cherche dans son projet,
+#:    ne retrouvait rien.
+#: Aucun INSERT ne le nomme : l'ingestion écrit `ON CONFLICT DO NOTHING` sans cible, qui
+#: couvre tout index unique, partiel compris, et `POST /documents` de même.
+EXTERNAL_SOURCE_INDEX = "uq_litdoc_ctx_external_source"
+_OLD_EXTERNAL_SOURCE_INDEX = "uq_litdoc_external_source"
+_EXTERNAL_SOURCE_INDEX_SQL = (
+    f"CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {EXTERNAL_SOURCE_INDEX} "
+    "ON literature_document (project_context, external_id, source) "
+    "WHERE external_id IS NOT NULL AND external_id <> '' "
+    "AND (is_duplicate IS NULL OR is_duplicate = FALSE)")
+
+#: Les bornes de la fusion qui précède sa construction. Elle passe dans le fil des index, après
+#: que l'API sert, mais elle verrouille des lignes que les recherches écrivent : par lots de
+#: groupes, chacun dans sa transaction, dont aucune attente de verrou ne dépasse
+#: `_MERGE_LOCK_TIMEOUT` et aucune instruction `_MERGE_STATEMENT_TIMEOUT` ; plus aucun lot ne
+#: commence après `EXTERNAL_SOURCE_MERGE_BUDGET_S` secondes, le démarrage suivant reprend.
+EXTERNAL_SOURCE_MERGE_BATCH = 100
+EXTERNAL_SOURCE_MERGE_BUDGET_S = 600.0
+_MERGE_LOCK_TIMEOUT = "5s"
+_MERGE_STATEMENT_TIMEOUT = "120s"
+#: La lecture des groupes et le rattachement des doublons plus anciens parcourent la table des
+#: notices (aucun index ne sert ni l'une ni l'autre) : en lecture, et une seule fois chacune.
+_MERGE_SCAN_TIMEOUT = "900s"
+
+#: Ce qu'une notice gardée prend d'un doublon quand elle ne l'a pas : (colonne, colonnes qui
+#: l'accompagnent). Jamais une valeur remplacée, seulement un vide comblé, la règle de
+#: `_ingest_doc_direct` qui retrouve une notice. Les faits payés par article y sont (PICO,
+#: concepts, extraction, paramètres) : sans eux, la notice gardée serait relue et repayée.
+#: Ni le résumé (la notice gardée en a un dès qu'un membre du groupe en a un, c'est le
+#: premier critère de `_keep_order`), ni le DOI (déplacé à part, son index unique interdit de
+#: le copier), ni le texte intégral (ses morceaux sont déplacés à part).
+_CARRIED_COLUMNS = (
+    ("year", ()), ("authors", ()), ("journal", ()), ("pmid", ()), ("url", ()),
+    ("keywords", ()), ("language", ()), ("study_design", ()), ("publication_type", ()),
+    ("country", ()), ("sample_size", ()), ("oa_url", ("oa_url_found_at",)),
+    ("pico_json", ("pico_extracted_at",)), ("concepts_json", ()),
+    ("extraction_json", ("extraction_at",)), ("epi_params_json", ("epi_params_at",)),
+)
+
+#: Les tables d'un lien (scénario, notice) autres que `article_scenarios` : un ajout à la main,
+#: un article servi comme échantillon d'audit, une suggestion du modèle. Chacune a pour clé
+#: (scenario_id, document_id) ; le geste du doublon passe sur la notice gardée quand elle n'en a
+#: pas dans ce scénario. (table, action inscrite au journal des liens)
+_SCENARIO_ROW_TABLES = (("scenario_additions", "addition_moved"),
+                        ("double_blind_audit", "audit_moved"),
+                        ("double_blind_suggested", "suggested_moved"))
+
+#: Le journal de ce qui n'est pas un lien de scénario : une colonne recopiée ('field', son nom),
+#: un morceau de texte intégral déplacé ('document_chunk', son id), une relecture d'extraction
+#: déplacée ('extraction_review', son id), un doublon plus ancien rattaché à la notice gardée
+#: ('canonical_id', son id). Avec `document_merge_log` et `document_merge_link_log`, assez pour
+#: tout défaire (docs/ops-runbook.md, section 26).
+_MERGE_REF_LOG_DDL = """CREATE TABLE IF NOT EXISTS document_merge_ref_log (
+        merged_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+        rule         TEXT   NOT NULL,
+        ref          TEXT   NOT NULL,
+        ref_id       TEXT   NOT NULL,
+        duplicate_id BIGINT NOT NULL,
+        canonical_id BIGINT NOT NULL
+    )"""
+
+
+def _lock_key(name: str) -> int:
+    import zlib
+    return zlib.crc32(name.encode())
+
+
+def _empty_sql(expr: str) -> str:
+    """« `expr` n'a pas de valeur » : NULL, ou un texte blanc. Pur."""
+    return f"NULLIF(btrim(CAST({expr} AS text)), '') IS NULL"
+
+
+def _external_source_groups() -> list[tuple[str, str, str]]:
+    """Les clés (projet, identifiant externe, source) que portent deux notices non marquées
+    ou plus : exactement ce que l'index refuserait. Une lecture de la table."""
+    with engine.begin() as conn:
+        conn.execute(text(f"SET LOCAL statement_timeout = '{_MERGE_SCAN_TIMEOUT}'"))
+        return [(r[0], r[1], r[2]) for r in conn.execute(text("""
+            SELECT project_context, external_id, source FROM literature_document
+            WHERE project_context IS NOT NULL AND source IS NOT NULL
+              AND external_id IS NOT NULL AND external_id <> ''
+              AND (is_duplicate IS NULL OR is_duplicate = FALSE)
+            GROUP BY project_context, external_id, source
+            HAVING count(*) > 1
+            ORDER BY project_context, external_id, source"""))]
+
+
+def _log_links(conn, rule: str, action: str, rows) -> None:
+    if rows:
+        conn.execute(text(
+            "INSERT INTO document_merge_link_log (rule, action, scenario_id, duplicate_id, canonical_id) "
+            "SELECT :rule, :action, s, d, k FROM unnest(CAST(:s AS text[]), CAST(:d AS bigint[]), "
+            "CAST(:k AS bigint[])) AS u(s, d, k)"),
+            {"rule": rule, "action": action, "s": [r[0] for r in rows],
+             "d": [r[1] for r in rows], "k": [r[2] for r in rows]})
+
+
+def _log_refs(conn, rule: str, ref: str, rows) -> None:
+    """`rows` : (ref_id, duplicate_id, canonical_id)."""
+    if rows:
+        conn.execute(text(
+            "INSERT INTO document_merge_ref_log (rule, ref, ref_id, duplicate_id, canonical_id) "
+            "SELECT :rule, :ref, r, d, k FROM unnest(CAST(:r AS text[]), CAST(:d AS bigint[]), "
+            "CAST(:k AS bigint[])) AS u(r, d, k)"),
+            {"rule": rule, "ref": ref, "r": [str(x[0]) for x in rows],
+             "d": [x[1] for x in rows], "k": [x[2] for x in rows]})
+
+
+def _merge_external_source_batch(conn, keys, rule: str, doc_cols: set[str],
+                                 link_cols: set[str], out: dict) -> tuple[list[str], dict[int, int]]:
+    """Un lot de groupes, dans la transaction de l'appelant. Renvoie les scénarios touchés et
+    {doublon marqué: notice gardée}.
+
+    Chaque instruction qui lit une grande table la lit par un index : la notice par son
+    identifiant externe ou sa clé primaire, les liens par `document_id`, les morceaux par
+    (document_id, chunk_type), les relectures par `document_id`. Les identifiants voyagent en
+    tableaux (`= ANY(...)`, `unnest(...)`), jamais par une table temporaire sans statistiques
+    que le planificateur pourrait parcourir en hachage contre la table entière."""
+    ctxs, eids, srcs = [k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys]
+    key_params = {"ctx": ctxs, "eid": eids, "src": srcs}
+    key_join = ("JOIN unnest(CAST(:ctx AS text[]), CAST(:eid AS text[]), CAST(:src AS text[])) "
+                "AS k(ctx, eid, src) ON d.project_context = k.ctx AND d.external_id = k.eid "
+                "AND d.source = k.src "
+                "WHERE d.external_id = ANY(CAST(:eid AS text[])) "
+                "AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)")
+    # Les notices du lot, verrouillées dans l'ordre des id, AVANT d'être lues : une ingestion
+    # qui comble un champ ou une étape qui range un texte attend la fin du lot (ou l'inverse,
+    # le lot attend au plus `_MERGE_LOCK_TIMEOUT`).
+    conn.execute(text(f"SELECT d.id FROM literature_document d {key_join} ORDER BY d.id "
+                      "FOR NO KEY UPDATE OF d"), key_params)
+    carried = [(c, comp) for c, comp in _CARRIED_COLUMNS
+               if c in doc_cols and all(x in doc_cols for x in comp)]
+    has_ft = "COALESCE(d.has_fulltext_chunk, FALSE)" if "has_fulltext_chunk" in doc_cols else "FALSE"
+    doi = ("NULLIF(btrim(d.doi), '') AS doi, d.doi AS doi_raw" if "doi" in doc_cols
+           else "CAST(NULL AS text) AS doi, CAST(NULL AS text) AS doi_raw")
+    flags = "".join(f", NOT ({_empty_sql('d.' + c)}) AS has_{c}" for c, _ in carried)
+    members = conn.execute(text(f"""
+        SELECT d.id, FIRST_VALUE(d.id) OVER w AS keep_id, ROW_NUMBER() OVER w AS rn,
+               {has_ft} AS has_ft, {doi}{flags}
+        FROM literature_document d {key_join}
+        WINDOW w AS (PARTITION BY d.project_context, d.external_id, d.source ORDER BY {_keep_order(doc_cols)})
+        ORDER BY keep_id, rn"""), key_params).mappings().all()
+    groups: dict[int, list] = {}
+    for m in members:
+        groups.setdefault(int(m["keep_id"]), []).append(m)
+    groups = {k: g for k, g in groups.items() if len(g) > 1}
+    if not groups:
+        return [], {}
+    dup_of ={int(m["id"]): k for k, g in groups.items() for m in g[1:]}
+    dups, keeps = list(dup_of), [dup_of[d] for d in dup_of]
+    pair = {"dups": dups, "keeps": keeps}
+    m_cte = ("m AS (SELECT * FROM unnest(CAST(:dups AS bigint[]), CAST(:keeps AS bigint[])) "
+             "AS m(dup_id, keep_id))")
+    out["groups"] += len(groups)
+    out["kept"] += len(groups)
+    out["marked"] += len(dups)
+
+    # Sans DISTINCT : il invite le planificateur à parcourir la clé primaire (scenario_id en
+    # tête) pour trier, au lieu de lire l'index sur document_id.
+    touched = sorted({r[0] for r in conn.execute(text(
+        "SELECT scenario_id FROM article_scenarios WHERE document_id = ANY(CAST(:dups AS bigint[]))"),
+        pair)})
+
+    # 1. Les liens de scénario, comme `merge_title_doi_duplicates` : celui d'un doublon vers un
+    #    scénario où la notice gardée n'est pas passe sur elle (le jugé d'abord, puis le mieux
+    #    noté), et la décision d'un doublon est recopiée sur le lien gardé qui n'en avait pas.
+    link_order = ", ".join(
+        [c for c, ok in (("(a.screening_status IS NOT NULL) DESC", "screening_status" in link_cols),
+                         ("a.similarity_score DESC NULLS LAST", "similarity_score" in link_cols)) if ok]
+        + ["a.document_id"])
+    moves = [tuple(r) for r in conn.execute(text(f"""
+        WITH {m_cte}
+        SELECT DISTINCT ON (a.scenario_id, m.keep_id) a.scenario_id, a.document_id, m.keep_id
+        FROM article_scenarios a JOIN m ON m.dup_id = a.document_id
+        WHERE a.document_id = ANY(CAST(:dups AS bigint[]))
+          AND NOT EXISTS (SELECT 1 FROM article_scenarios b
+                          WHERE b.scenario_id = a.scenario_id AND b.document_id = m.keep_id)
+        ORDER BY a.scenario_id, m.keep_id, {link_order}"""), pair)]
+    if moves:
+        # Une instruction par lien, par sa clé primaire : aucun plan ne peut lire plus.
+        conn.execute(text("UPDATE article_scenarios SET document_id = :k "
+                          "WHERE scenario_id = :s AND document_id = :d"),
+                     [{"s": s, "d": d, "k": k} for s, d, k in moves])
+        out["links_moved"] += len(moves)
+        _log_links(conn, rule, "moved", moves)
+    decisions = [c for c in _DECISION_COLUMNS if c in link_cols]
+    if "screening_status" in decisions:
+        newest = "a.screened_at DESC NULLS LAST, " if "screened_at" in link_cols else ""
+        copies = [tuple(r) for r in conn.execute(text(f"""
+            WITH {m_cte}
+            SELECT DISTINCT ON (a.scenario_id, m.keep_id) a.scenario_id, a.document_id, m.keep_id
+            FROM article_scenarios a JOIN m ON m.dup_id = a.document_id
+            JOIN article_scenarios b ON b.scenario_id = a.scenario_id AND b.document_id = m.keep_id
+            WHERE a.document_id = ANY(CAST(:dups AS bigint[]))
+              AND a.screening_status IS NOT NULL AND b.screening_status IS NULL
+            ORDER BY a.scenario_id, m.keep_id, {newest}a.document_id"""), pair)]
+        if copies:
+            conn.execute(text(f"""
+                UPDATE article_scenarios b SET {", ".join(f"{c} = a.{c}" for c in decisions)}
+                FROM article_scenarios a
+                WHERE b.scenario_id = :s AND b.document_id = :k
+                  AND a.scenario_id = :s AND a.document_id = :d"""),
+                [{"s": s, "d": d, "k": k} for s, d, k in copies])
+            out["decisions_copied"] += len(copies)
+            _log_links(conn, rule, "decision_copied", copies)
+
+    # 2. Les autres gestes d'un scénario sur une notice : l'ajout à la main, l'échantillon
+    #    d'audit, la suggestion. Celui d'un doublon passe sur la notice gardée qui n'en a pas.
+    for table, action in _SCENARIO_ROW_TABLES:
+        if not conn.execute(text("SELECT to_regclass(:t) IS NOT NULL"), {"t": table}).scalar():
+            continue
+        rows = [tuple(r) for r in conn.execute(text(f"""
+            WITH {m_cte}
+            SELECT DISTINCT ON (t.scenario_id, m.keep_id) t.scenario_id, t.document_id, m.keep_id
+            FROM {table} t JOIN m ON m.dup_id = t.document_id
+            WHERE t.document_id = ANY(CAST(:dups AS bigint[]))
+              AND NOT EXISTS (SELECT 1 FROM {table} b
+                              WHERE b.scenario_id = t.scenario_id AND b.document_id = m.keep_id)
+            ORDER BY t.scenario_id, m.keep_id, t.document_id"""), pair)]
+        if rows:
+            conn.execute(text(f"UPDATE {table} SET document_id = :k "
+                              "WHERE scenario_id = :s AND document_id = :d"),
+                         [{"s": s, "d": d, "k": k} for s, d, k in rows])
+            out["rows_moved"] += len(rows)
+            _log_links(conn, rule, action, rows)
+
+    # 3. Les relectures d'une extraction (document, observation, relecteur) : celle d'un doublon
+    #    passe sur la notice gardée qui n'a pas la même. La clé d'une observation tient à son
+    #    contenu, la même observation lue dans le même article garde la même clé.
+    if conn.execute(text("SELECT to_regclass('extraction_review') IS NOT NULL")).scalar():
+        rows = [tuple(r) for r in conn.execute(text(f"""
+            WITH {m_cte}
+            SELECT DISTINCT ON (m.keep_id, r.obs_key, r.reviewer) r.id, r.document_id, m.keep_id
+            FROM extraction_review r JOIN m ON m.dup_id = r.document_id
+            WHERE r.document_id = ANY(CAST(:dups AS bigint[]))
+              AND NOT EXISTS (SELECT 1 FROM extraction_review b WHERE b.document_id = m.keep_id
+                              AND b.obs_key = r.obs_key AND b.reviewer = r.reviewer)
+            ORDER BY m.keep_id, r.obs_key, r.reviewer, r.updated_at DESC, r.id"""), pair)]
+        if rows:
+            conn.execute(text("UPDATE extraction_review SET document_id = :k WHERE id = :i"),
+                         [{"i": i, "k": k} for i, _, k in rows])
+            out["rows_moved"] += len(rows)
+            _log_refs(conn, rule, "extraction_review", rows)
+
+    # 4. Les doublons marqués, jamais effacés : le contrat que suivent déjà les lectures.
+    conn.execute(text(
+        "INSERT INTO document_merge_log (rule, duplicate_id, canonical_id) "
+        "SELECT :rule, d, k FROM unnest(CAST(:dups AS bigint[]), CAST(:keeps AS bigint[])) AS u(d, k)"),
+        {"rule": rule, **pair})
+    canonical = ", canonical_id = :k" if "canonical_id" in doc_cols else ""
+    conn.execute(text(f"UPDATE literature_document SET is_duplicate = TRUE{canonical} WHERE id = :d"),
+                 [{"d": d, "k": k} for d, k in dup_of.items()])
+
+    # 5. Ce que la notice gardée n'a pas : chaque colonne vide prend la valeur du premier
+    #    doublon qui en a une, dans l'ordre de `_keep_order`, avec ses colonnes compagnes.
+    gifts: dict[tuple[int, int], list] = {}
+    for keep, g in groups.items():
+        for c, comp in carried:
+            if g[0][f"has_{c}"]:
+                continue
+            donor = next((m for m in g[1:] if m[f"has_{c}"]), None)
+            if donor is not None:
+                gifts.setdefault((keep, int(donor["id"])), []).append((c, comp))
+    for (keep, donor), cols in gifts.items():
+        sets = ", ".join(f"{x} = CASE WHEN {_empty_sql('k.' + c)} THEN d.{x} ELSE k.{x} END"
+                         for c, comp in cols for x in (c, *comp))
+        conn.execute(text(f"UPDATE literature_document k SET {sets} FROM literature_document d "
+                          "WHERE k.id = :k AND d.id = :d"), {"k": keep, "d": donor})
+        names = [x for c, comp in cols for x in (c, *comp)]
+        out["fields_carried"] += len(names)
+        _log_refs(conn, rule, "field", [(n, donor, keep) for n in names])
+
+    # 6. Le DOI : son index unique (uq_literature_document_doi) interdit de le copier, il est
+    #    DÉPLACÉ du premier doublon qui en a un sur la notice gardée qui n'en a pas. Après le
+    #    marquage : le doublon, sorti de l'index du titre, n'y heurte plus la notice gardée.
+    #    Un DOI que tient déjà une autre notice reste où il est (point de sauvegarde).
+    for keep, g in groups.items():
+        if g[0]["doi"]:
+            continue
+        donor = next((m for m in g[1:] if m["doi"]), None)
+        if donor is None:
+            continue
+        try:
+            with conn.begin_nested():
+                conn.execute(text("UPDATE literature_document SET doi = NULL WHERE id = :d"),
+                             {"d": int(donor["id"])})
+                conn.execute(text("UPDATE literature_document SET doi = :doi WHERE id = :k "
+                                  "AND NULLIF(btrim(COALESCE(doi, '')), '') IS NULL"),
+                             {"k": keep, "doi": donor["doi_raw"]})
+        except Exception as e:                                   # noqa: BLE001
+            logger.warning(f"{EXTERNAL_SOURCE_INDEX} : DOI de {donor['id']} laissé en place ({e.__class__.__name__})")
+            continue
+        out["dois_moved"] += 1
+        _log_refs(conn, rule, "field", [("doi", int(donor["id"]), keep)])
+
+    # 7. Le texte intégral : les morceaux du premier doublon qui en détient un passent sur la
+    #    notice gardée qui n'en a pas (ses embeddings avec eux). Les triggers du drapeau
+    #    `has_fulltext_chunk` recomptent les deux notices. Par l'index (document_id, chunk_type),
+    #    jamais un parcours de `document_chunk`.
+    ft_pairs = {}
+    for keep, g in groups.items():
+        if not g[0]["has_ft"]:
+            donor = next((m for m in g[1:] if m["has_ft"]), None)
+            if donor is not None:
+                ft_pairs[int(donor["id"])] = keep
+    if ft_pairs and conn.execute(text("SELECT to_regclass('document_chunk') IS NOT NULL")).scalar():
+        from .scenario_store import FULLTEXT_CHUNK_TYPES
+        moved = [tuple(r) for r in conn.execute(text("""
+            UPDATE document_chunk c SET document_id = u.k
+            FROM unnest(CAST(:d AS bigint[]), CAST(:k AS bigint[])) AS u(d, k)
+            WHERE c.document_id = ANY(CAST(:d AS bigint[])) AND c.document_id = u.d
+              AND c.chunk_type = ANY(CAST(:types AS text[]))
+            RETURNING c.id, u.d, u.k"""),
+            {"d": list(ft_pairs), "k": list(ft_pairs.values()), "types": list(FULLTEXT_CHUNK_TYPES)})]
+        out["chunks_moved"] += len(moved)
+        _log_refs(conn, rule, "document_chunk", moved)
+        if moved and conn.execute(text("SELECT to_regclass('document_search') IS NOT NULL")).scalar():
+            # Un document_id changé ne réveille pas le trigger de la recherche plein texte
+            # (UPDATE OF content) : les deux notices sont marquées à recalculer.
+            ids = sorted({r[1] for r in moved} | {r[2] for r in moved})
+            conn.execute(text("""
+                INSERT INTO document_search (document_id, tsv, stale)
+                SELECT i, NULL, TRUE FROM unnest(CAST(:ids AS bigint[])) AS i
+                ON CONFLICT (document_id) DO UPDATE SET stale = TRUE"""), {"ids": ids})
+    return touched, dup_of
+
+
+def merge_external_source_duplicates() -> dict:
+    """Les notices qui empêchent l'index unique (projet, identifiant externe, source) de
+    naître, rendues à la règle de l'ingestion, par lots bornés.
+
+    Les notices d'un groupe sont la même notice d'une même source, entrée deux fois : par
+    deux recherches parallèles avant que rien ne ferme la course, ou par l'ancien chemin
+    `POST /documents`, qui ne dédoublonnait que par DOI. Comme `merge_title_doi_duplicates`
+    (même ordre de choix, `_keep_order`), chaque groupe garde sa notice la plus complète ; les
+    autres sont MARQUÉES doublons (`is_duplicate`, `canonical_id`), jamais effacées, et dans
+    la même transaction, tout ce qui les désigne et que la notice gardée n'a pas passe sur elle :
+
+    - un lien de scénario (le jugé d'abord, puis le mieux noté), une décision de relecture ;
+    - un ajout à la main, un échantillon d'audit, une suggestion du double aveugle ;
+    - une relecture d'extraction (même observation, même relecteur : celle de la gardée reste) ;
+    - les colonnes vides de la notice gardée (`_CARRIED_COLUMNS`), son DOI s'il manque, son
+      texte intégral s'il manque (les morceaux, avec leurs embeddings).
+
+    Les morceaux de résumé (`title_abstract`), la recherche plein texte (`document_search`)
+    et le drapeau des paramètres (`document_param_terms`) ne passent pas : ils sont DÉRIVÉS
+    de chaque notice et la notice gardée a les siens, recalculés par leurs triggers.
+
+    Une seule à la fois (un verrou consultatif par lot : un second appel s'arrête) ; un lot
+    par transaction de `EXTERNAL_SOURCE_MERGE_BATCH` groupes, sous `_MERGE_LOCK_TIMEOUT` et
+    `_MERGE_STATEMENT_TIMEOUT`, et plus aucun lot après `EXTERNAL_SOURCE_MERGE_BUDGET_S`.
+    `left` dit combien de groupes restent : l'index ne peut naître qu'à zéro. Idempotente :
+    sans groupe, une lecture de la table et rien d'autre. Tout est inscrit dans
+    `document_merge_log`, `document_merge_link_log` et `document_merge_ref_log`. Ensuite,
+    hors transaction et sans jamais lever, les doublons plus anciens qui désignaient une
+    notice marquée désignent la gardée, et les scénarios touchés sont recomptés."""
+    import time as _time
+    rule = "external_source"
+    out = {"found": 0, "groups": 0, "kept": 0, "marked": 0, "links_moved": 0, "decisions_copied": 0,
+           "rows_moved": 0, "fields_carried": 0, "dois_moved": 0, "chunks_moved": 0,
+           "canonical_repointed": 0, "scenarios": 0, "batches": 0, "left": 0, "busy": False}
+    keys = _external_source_groups()
+    out["found"] = len(keys)
+    if not keys:
+        return out
+    with engine.begin() as conn:
+        for ddl in (*_MERGE_LOG_DDL, _MERGE_REF_LOG_DDL):
+            conn.execute(text(ddl))
+        doc_cols, link_cols = _columns(conn, "literature_document"), _columns(conn, "article_scenarios")
+    started, touched, merged = _time.monotonic(), set(), {}
+    batch = max(1, int(EXTERNAL_SOURCE_MERGE_BATCH))
+    for i in range(0, len(keys), batch):
+        if _time.monotonic() - started > EXTERNAL_SOURCE_MERGE_BUDGET_S:
+            out["left"] = len(keys) - i
+            break
+        counts = dict(out)
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(f"SET LOCAL lock_timeout = '{_MERGE_LOCK_TIMEOUT}'"))
+                conn.execute(text(f"SET LOCAL statement_timeout = '{_MERGE_STATEMENT_TIMEOUT}'"))
+                if not conn.execute(text("SELECT pg_try_advisory_xact_lock(:k)"),
+                                    {"k": _lock_key(f"merge:{rule}")}).scalar():
+                    out["busy"], out["left"] = True, len(keys) - i
+                    break
+                sids, dup_of = _merge_external_source_batch(conn, keys[i:i + batch], rule,
+                                                            doc_cols, link_cols, out)
+            touched.update(sids)
+            merged.update(dup_of)
+            out["batches"] += 1
+        except Exception as e:                                    # noqa: BLE001
+            # Le lot est annulé tout entier (un verrou attendu trop longtemps, une instruction
+            # trop longue) : rien de lui n'est écrit, ses comptes non plus, et le démarrage
+            # suivant le reprend.
+            out.update(counts)
+            logger.warning(f"{EXTERNAL_SOURCE_INDEX} : lot {out['batches'] + 1} annulé ({e})")
+            out["left"] = len(keys) - i
+            break
+    if merged:
+        _repoint_older_duplicates(merged, rule, out)
+    out["scenarios"] = len(touched)
+    logger.warning(
+        f"{EXTERNAL_SOURCE_INDEX} : {out['groups']} groupes (même projet, même identifiant externe, "
+        f"même source), {out['marked']} notices marquées doublons de {out['kept']} autres, "
+        f"{out['links_moved']} liens de scénario déplacés, {out['decisions_copied']} décisions "
+        f"recopiées, {out['rows_moved']} autres gestes déplacés, {out['fields_carried']} champs "
+        f"recopiés, {out['dois_moved']} DOI et {out['chunks_moved']} morceaux de texte intégral "
+        f"déplacés, {out['canonical_repointed']} doublons plus anciens rattachés, "
+        f"{out['scenarios']} scénarios touchés, en {out['batches']} lots ; "
+        f"{out['left']} groupes restent" + (" (une autre fusion tourne)" if out["busy"] else "")
+        + " ; journal : document_merge_log, document_merge_link_log, document_merge_ref_log")
+    _recount_touched_scenarios(sorted(touched), "merge_external_source_duplicates")
+    return out
+
+
+def _repoint_older_duplicates(merged: dict[int, int], rule: str, out: dict) -> None:
+    """Les notices déjà marquées doublons d'une notice que la fusion vient de marquer
+    désignent désormais la notice gardée : aucune chaîne. Aucun index ne sert `canonical_id`,
+    c'est un parcours de la table : une instruction, après les lots, sans jamais lever."""
+    try:
+        with engine.begin() as conn:
+            if "canonical_id" not in _columns(conn, "literature_document"):
+                return
+            conn.execute(text(f"SET LOCAL statement_timeout = '{_MERGE_SCAN_TIMEOUT}'"))
+            conn.execute(text(f"SET LOCAL lock_timeout = '{_MERGE_LOCK_TIMEOUT}'"))
+            rows = [tuple(r) for r in conn.execute(text("""
+                UPDATE literature_document d SET canonical_id = u.k
+                FROM unnest(CAST(:d AS bigint[]), CAST(:k AS bigint[])) AS u(d, k)
+                WHERE d.canonical_id = u.d AND d.is_duplicate IS TRUE AND d.id <> u.k
+                RETURNING d.id, u.d, u.k"""), {"d": list(merged), "k": list(merged.values())})]
+            _log_refs(conn, rule, "canonical_id", rows)
+            out["canonical_repointed"] = len(rows)
+    except Exception as e:                                        # noqa: BLE001
+        logger.warning(f"{EXTERNAL_SOURCE_INDEX} : doublons plus anciens non rattachés ({e})")
+
+
+def _ensure_external_source_unique_index() -> str:
+    """Bâtit uq_litdoc_ctx_external_source au démarrage, puis retire uq_litdoc_external_source.
+
+    Comme `_ensure_title_doi_unique_index` : CONCURRENTLY, hors transaction (AUTOCOMMIT), sans
+    bloquer les écritures ; tant que l'index manque, les notices qui l'empêcheraient de naître
+    sont d'abord fusionnées (`merge_external_source_duplicates`), et une notice arrivée entre
+    la fusion et la construction est rattrapée par une seconde fusion et un second essai.
+    L'ancien index n'est retiré qu'une fois le nouveau VALIDE. Un seul processus à la fois
+    (verrou consultatif de session) : un second démarrage concurrent passe son tour. Index
+    déjà valide : une lecture du catalogue et un DROP IF EXISTS. Renvoie « ok », « busy »
+    (un autre processus le bâtit), « deferred » (la fusion n'a pas fini, le démarrage
+    suivant reprend), « invalid » ou « failed »."""
+    def _state(conn):
+        return conn.execute(text("SELECT i.indisvalid FROM pg_index i "
+                                 "WHERE i.indexrelid = to_regclass(:n)"),
+                            {"n": EXTERNAL_SOURCE_INDEX}).scalar()
+    key = _lock_key(f"index:{EXTERNAL_SOURCE_INDEX}")
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            if _state(conn) is not True:
+                if not conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}).scalar():
+                    logger.info(f"{EXTERNAL_SOURCE_INDEX} : un autre processus le bâtit")
+                    return "busy"
+                try:
+                    for attempt in (1, 2):
+                        if _state(conn) is False:             # reste d'une construction interrompue
+                            conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {EXTERNAL_SOURCE_INDEX}"))
+                        if merge_external_source_duplicates()["left"]:
+                            return "deferred"
+                        try:
+                            conn.execute(text(_EXTERNAL_SOURCE_INDEX_SQL))
+                            break
+                        except Exception as e:                   # noqa: BLE001
+                            conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {EXTERNAL_SOURCE_INDEX}"))
+                            if attempt == 2:
+                                logger.warning(f"{EXTERNAL_SOURCE_INDEX} : construction impossible ({e})")
+                                return "failed"
+                    if not _state(conn):
+                        conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {EXTERNAL_SOURCE_INDEX}"))
+                        return "invalid"
+                finally:
+                    conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+            conn.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {_OLD_EXTERNAL_SOURCE_INDEX}"))
+        return "ok"
+    except Exception as e:                               # noqa: BLE001
+        logger.warning(f"_ensure_external_source_unique_index : {e}")
         return "failed"
 
 
@@ -628,15 +1139,10 @@ def _ensure_performance_indexes() -> None:
         "CREATE INDEX IF NOT EXISTS ix_litdoc_external_id ON literature_document (external_id) "
         "WHERE external_id IS NOT NULL",
         # `ix_litdoc_doi_lower` n'est PAS ici : cf. DOI_LOWER_INDEX, bâti sans bloquer.
-        # La cible que l'INSERT de la living review nomme : `ON CONFLICT (external_id,
-        # source)`. Aucun index unique n'y correspondait, donc Postgres rejetait CHAQUE
-        # insertion (« there is no unique or exclusion constraint matching the ON
-        # CONFLICT specification »), l'exception était avalée par un `except` qui
-        # journalise, et le compteur d'erreurs montait pendant que la tâche se déclarait
-        # réussie. La living review n'a jamais pu ingérer un article.
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_litdoc_external_source "
-        "ON literature_document (external_id, source) "
-        "WHERE external_id IS NOT NULL AND external_id <> ''",
+        # L'index unique sur l'identifiant externe n'est plus ici non plus : un CREATE
+        # UNIQUE INDEX qui échouait à chaque démarrage sur les doublons qu'il aurait
+        # refusés (uq_litdoc_external_source, jamais bâti en production). Cf.
+        # _ensure_external_source_unique_index, juste après celui du titre.
         "CREATE INDEX IF NOT EXISTS ix_litdoc_project_context ON literature_document (project_context)",
         "CREATE INDEX IF NOT EXISTS ix_doc_chunk_document ON document_chunk (document_id)",
         "CREATE INDEX IF NOT EXISTS ix_doc_chunk_type ON document_chunk (chunk_type)",
@@ -660,6 +1166,7 @@ def _ensure_performance_indexes() -> None:
         except Exception as e:
             logger.warning(f"_ensure_performance_indexes (btree) « {ddl[:60]}… » : {e}")
     _ensure_title_doi_unique_index()
+    _ensure_external_source_unique_index()
     _ensure_concurrent_index(DOI_LOWER_INDEX, _DOI_LOWER_INDEX_SQL)
     for _name, _ddl in PAGE_OPEN_INDEXES:
         _ensure_concurrent_index(_name, _ddl)
