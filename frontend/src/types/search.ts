@@ -1,6 +1,5 @@
 export type SearchMode = "semantic" | "boolean" | "lexical" | "hybrid";
 export type ProjectContext = "literev";
-export type RelevanceLabel = "pertinent" | "non-pertinent" | "incertain";
 
 // --- FRONTEND UI DOMAIN TYPES (camelCase) ---
 
