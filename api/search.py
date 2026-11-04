@@ -10,13 +10,14 @@ import os
 import re
 from typing import Any
 
-from fastapi import Depends, Header, HTTPException, Query
+from fastapi import Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 import lexical_search as _lex
 
-from .core import _norm_lang, app, engine, key_is_valid, logger, require_api_key
+from .core import (_norm_lang, app, engine, key_is_valid, logger, require_api_key,
+                   require_scenario_access)
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors
 from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move,
                              gate_rows_written, has_abstract_sql, relevant_ids_among,
@@ -1031,10 +1032,17 @@ except (TypeError, ValueError):
 # 10 000 résultats paginés par décalage ou par numéro de page), et le passage d'OpenAlex
 # versait au corpus des milliers d'articles qui ne répondent au booléen que dans leur
 # texte intégral. Jamais au-delà de 10 000, la borne de ces API.
-try:
-    RANKED_PASS_MAX = max(1, min(int(os.getenv("RANKED_PASS_MAX", "2000")), 10000))
-except (TypeError, ValueError):
-    RANKED_PASS_MAX = 2000
+def ranked_pass_max_from_env() -> int:
+    """RANKED_PASS_MAX tel que l'environnement le donne, lu à l'appel (2 000 par défaut ou
+    illisible, jamais au-delà de 10 000) : la constante ci-dessous le lit une fois, à
+    l'import, et un test le lit sans recharger le module."""
+    try:
+        return max(1, min(int(os.getenv("RANKED_PASS_MAX", "2000")), 10000))
+    except (TypeError, ValueError):
+        return 2000
+
+
+RANKED_PASS_MAX = ranked_pass_max_from_env()
 
 # Le plafond d'une recherche EXHAUSTIVE, par base appariant le booléen. Ce n'est pas un
 # échantillon : c'est un garde-fou, assez haut pour qu'aucune base ne soit coupée sur une
@@ -3436,7 +3444,8 @@ class FacetPreviewIn(BaseModel):
 
 
 @app.post("/search-facets")
-def post_search_facets(payload: FacetPreviewIn, _: None = Depends(require_api_key)) -> dict[str, Any]:
+def post_search_facets(payload: FacetPreviewIn, request: Request = None,
+                       _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Prévisualise l'appartenance au corpus AVANT de lancer la recherche.
 
     Pour chaque facette (requête principale + sous-requêtes) : détecte le type
@@ -3450,6 +3459,8 @@ def post_search_facets(payload: FacetPreviewIn, _: None = Depends(require_api_ke
     ajoute ensuite des articles des sources externes avant de refixer le corpus."""
     clean = _normalize_sub_queries(payload.sub_queries)
     filters = payload.filters if isinstance(payload.filters, dict) else {}
+    # A scenario named in the filters counts its articles: a user key, its own only.
+    require_scenario_access(request, filters.get("scenario_type"))
     facets: list[dict[str, Any]] = []
     id_sets: list[set] = []
     for sq in clean:

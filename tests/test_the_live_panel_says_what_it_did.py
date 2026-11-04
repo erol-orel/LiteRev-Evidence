@@ -29,10 +29,9 @@ from api import pipeline as P
 from api import schema_boot as SB
 from api import search as S
 from api import sources as SRC
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app, app_client as _client, WRITE_HEADERS as HDR
 
 SID = "usr-wp09-live-panel"
-HDR = {"X-API-Key": "test-write-key"}
 BOOLEAN = ('("Occupational Exposure"[mh] OR "poultry worker*"[tiab]) '
            'AND ("Influenza in Birds"[mh] OR "avian influenza"[tiab] OR "H5N1"[tiab])')
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -285,11 +284,9 @@ def test_the_new_doi_index_is_built_without_blocking_writes():
     assert 'isolation_level="AUTOCOMMIT"' in helper and "DROP INDEX CONCURRENTLY IF EXISTS" in helper
 
 
-def test_an_invalid_leftover_index_is_rebuilt(db_conn):
+def test_an_invalid_leftover_index_is_rebuilt(db_conn, engine):
     """A build cut by a restart leaves an INVALID index that `IF NOT EXISTS` would take for
     present forever. Built on a scratch table, marked invalid, then ensured again."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     table, name = "wp09_concurrent_index_probe", "ix_wp09_concurrent_index_probe"
     ddl = f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} (LOWER(doi)) WHERE doi IS NOT NULL"
     with db_conn.cursor() as cur:
@@ -338,12 +335,6 @@ def test_the_prisma_card_says_a_split_source_is_capped_per_part():
 
 
 # ── A2-05, A8-06: the preview launches nothing; the ingestion is an action ───
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
 
 
 #: The records the fixtures write, removed before and after.
@@ -352,30 +343,8 @@ _EIDS = "('10.1/wp09-new', '10.1/wp09-old', 'pmid:990901', 'PPR990902')"
 
 
 @pytest.fixture()
-def scenario(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def scenario(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("external_id", "TEXT"), ("title_norm", "TEXT"), ("source_type", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
-        # A suite-built table may have no sequence on `id`; the ingestion lets the base
-        # number the new row (the same completion tests/test_one_work_counts_once.py makes).
-        cur.execute("SELECT column_default FROM information_schema.columns "
-                    "WHERE table_name = 'literature_document' AND column_name = 'id'")
-        row = cur.fetchone()
-        if row is not None and row[0] is None:
-            cur.execute("CREATE SEQUENCE IF NOT EXISTS literature_document_onework_seq START 900000000")
-            cur.execute("ALTER TABLE literature_document ALTER COLUMN id "
-                        "SET DEFAULT nextval('literature_document_onework_seq')")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_additions WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -394,13 +363,6 @@ def scenario(db_conn):
         cur.execute("DELETE FROM scenario_additions WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE doi IN " + _DOIS + " OR external_id IN " + _EIDS)
-        if created:
-            cur.execute("DROP TABLE document_chunk")
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_a_preview_with_new_records_launches_no_search(scenario, monkeypatch):
@@ -534,7 +496,7 @@ def test_the_ingest_takes_everything_a_preview_can_show(scenario, monkeypatch):
                SRC._live_fetch_europepmc, SRC._live_fetch_preprints):
         assert "min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE)" in inspect.getsource(fn), fn.__name__
     seen: list = []
-    monkeypatch.setattr(SRC, "ingest_live_records", lambda sid, recs, include=False: seen.append(len(recs)) or {})
+    monkeypatch.setattr(SRC, "ingest_live_records", lambda sid, recs, include=False, by=None: seen.append(len(recs)) or {})
     r = _client().post(f"/user-scenarios/{scenario}/search/live/ingest",
                        json={"records": [{"title": f"t{i}"} for i in range(SRC.LIVE_INGEST_MAX_RECORDS)]},
                        headers=HDR)
@@ -644,14 +606,10 @@ class _Wire:
 
 
 @pytest.fixture()
-def populate(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def populate(db_conn, monkeypatch, engine):
     import requests as _real_requests
 
     import api.relevance as R
-    from search_tables import ensure_search_tables
-    created = ensure_search_tables(db_conn.cursor())
     wire = _Wire()
     monkeypatch.setattr(_real_requests, "get", wire.get)
     monkeypatch.setattr(_real_requests, "post", wire.post)
@@ -702,9 +660,6 @@ def populate(db_conn, monkeypatch):
     yield run, wire, preview
     _clean()
     P._user_scenario_populate_jobs.pop(POP_SID, None)
-    if created:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 @pytest.mark.parametrize("boolean, filters, how, facet", [

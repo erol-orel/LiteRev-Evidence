@@ -79,10 +79,16 @@ if not DB_URL:
 # Le volume reste borné par la fenêtre elle-même, et l'ingestion standard ne crée pas de
 # doublon : seul un article réellement nouveau devient un chunk à vectoriser.
 # Réglable sans redéploiement via LIVING_REVIEW_MAX_RESULTS.
-try:
-    MAX_RESULTS_PER_QUERY = max(1, int(os.environ.get("LIVING_REVIEW_MAX_RESULTS", "5000")))
-except (TypeError, ValueError):
-    MAX_RESULTS_PER_QUERY = 5000
+def max_results_from_env() -> int:
+    """LIVING_REVIEW_MAX_RESULTS tel que l'environnement le donne, lu à l'appel (5 000 par
+    défaut ou illisible) : la constante ci-dessous le lit une fois, à l'import."""
+    try:
+        return max(1, int(os.environ.get("LIVING_REVIEW_MAX_RESULTS", "5000")))
+    except (TypeError, ValueError):
+        return 5000
+
+
+MAX_RESULTS_PER_QUERY = max_results_from_env()
 
 #: La fenêtre, en jours, quand ni l'appelant ni le préréglage n'en donnent une.
 DEFAULT_LOOKBACK_DAYS = 30
@@ -592,12 +598,16 @@ def _known_pmids(pmids: list[str]) -> dict[str, int]:
         with core.engine.connect() as c:
             for i in range(0, len(pmids), 1000):
                 chunk = pmids[i:i + 1000]
+                # Une notice NON marquée doublon d'abord, puis la plus ancienne : un doublon
+                # fusionné garde son PMID, et `setdefault` prendrait la première ligne venue.
                 rows = c.execute(text("""
-                    SELECT id, pmid::text AS pmid, external_id FROM literature_document
-                     WHERE project_context = 'literev' AND pmid = ANY(:p)
-                    UNION
-                    SELECT id, pmid::text AS pmid, external_id FROM literature_document
-                     WHERE project_context = 'literev' AND external_id = ANY(:e)
+                    SELECT id, pmid, external_id FROM (
+                        SELECT id, pmid::text AS pmid, external_id, is_duplicate FROM literature_document
+                         WHERE project_context = 'literev' AND pmid = ANY(:p)
+                        UNION
+                        SELECT id, pmid::text AS pmid, external_id, is_duplicate FROM literature_document
+                         WHERE project_context = 'literev' AND external_id = ANY(:e)
+                    ) _k ORDER BY is_duplicate IS TRUE, id
                 """), {"p": chunk, "e": [f"pmid:{p}" for p in chunk]}).mappings().all()
                 for r in rows:
                     pm = str(r["pmid"] or "").strip()

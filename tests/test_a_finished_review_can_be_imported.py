@@ -18,10 +18,9 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 SID = "import-decisions"
-KEY = {"X-API-Key": "test-write-key"}
-
 # Their export: one included, one excluded with a reason, one maybe, one they included
 # that this corpus does not hold, and one row with nothing to decide.
 EXPORT = (
@@ -127,12 +126,6 @@ def test_the_decision_and_reason_columns_are_found_by_name():
 
 
 # ── With a database ──────────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
 
 
 DOCS = [
@@ -144,37 +137,15 @@ DOCS = [
 
 
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
+def seeded(db_conn, monkeypatch, engine):
     """The scenario, four of their five papers in its corpus, and no background work."""
     from conftest import patch_app
-    from search_tables import ensure_search_tables
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     retrained: list[str] = []
     patch_app(monkeypatch, "schedule_retrain", lambda sid: retrained.append(sid) or True)
     patch_app(monkeypatch, "score_new_links", lambda sid: True)
     # No model is ever asked in these tests: a mapping is given, or absent.
     patch_app(monkeypatch, "suggest_mapping", lambda header, rows, lang=None: {})
     with db_conn.cursor() as cur:
-        created_chunk_table = ensure_search_tables(cur)
-        for col, typ in (("reviewer_2_status", "VARCHAR(20)"), ("kappa_final_status", "VARCHAR(20)"),
-                         ("kappa_resolved", "BOOLEAN DEFAULT FALSE"), ("learned_score", "DOUBLE PRECISION"),
-                         ("rerank_score", "DOUBLE PRECISION")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("chunk_weight", "DOUBLE PRECISION DEFAULT 1.0"),
-                         ("metadata_json", "JSONB DEFAULT '{}'::jsonb"), ("token_count", "INTEGER")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("SELECT column_default FROM information_schema.columns"
-                    " WHERE table_name = 'literature_document' AND column_name = 'id'")
-        previous_default = (cur.fetchone() or [None])[0]
-        if not previous_default:
-            cur.execute("CREATE SEQUENCE IF NOT EXISTS import_decisions_id_seq")
-            cur.execute("SELECT setval('import_decisions_id_seq',"
-                        " GREATEST(1000000, COALESCE((SELECT MAX(id) FROM literature_document), 0) + 1))")
-            cur.execute("ALTER TABLE literature_document ALTER COLUMN id"
-                        " SET DEFAULT nextval('import_decisions_id_seq')")
-        main._ensure_import_tables()
-        main._ensure_additions_table()
         _clean(cur)
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Import', 'avian influenza', 'boolean', '{}')", (SID,))
@@ -187,11 +158,6 @@ def seeded(db_conn, monkeypatch):
     yield db_conn, retrained
     with db_conn.cursor() as cur:
         _clean(cur)
-        if not previous_default:
-            cur.execute("ALTER TABLE literature_document ALTER COLUMN id DROP DEFAULT")
-            cur.execute("DROP SEQUENCE IF EXISTS import_decisions_id_seq")
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _clean(cur) -> None:
@@ -204,11 +170,6 @@ def _clean(cur) -> None:
                 " WHERE source = 'upload' OR doi LIKE '10.5555/imp.%%')")
     cur.execute("DELETE FROM literature_document WHERE source = 'upload' OR doi LIKE '10.5555/imp.%%'")
     cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def _file(content: str, name: str = "rayyan.csv"):
@@ -461,7 +422,7 @@ def test_an_undo_entry_written_before_the_date_was_kept_still_undoes(seeded):
         cur.execute("SELECT undo FROM scenario_decision_import WHERE id = %s", (done["import_id"],))
         (undo,) = cur.fetchone()
         undo = undo if isinstance(undo, list) else json.loads(undo)
-        assert all(len(e) == 5 for e in undo)
+        assert all(len(e) == 6 for e in undo), "status, reason, notes, date and author (WP-39)"
         cur.execute("UPDATE scenario_decision_import SET undo = %s WHERE id = %s",
                     (json.dumps([e[:4] for e in undo]), done["import_id"]))
     assert c.post(f"/user-scenarios/{SID}/decisions/undo", headers=KEY).status_code == 200

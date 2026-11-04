@@ -958,6 +958,7 @@ def _user_row(r) -> dict[str, Any]:
     def _iso(v):
         return v.isoformat() if v else None
     return {"id": r["id"], "name": r["name"], "email": r["email"], "key_prefix": r["key_prefix"],
+            "read_only": bool(r.get("read_only")),
             "created_at": _iso(r["created_at"]), "last_used_at": _iso(r["last_used_at"]),
             "revoked_at": _iso(r["revoked_at"]), "scenarios": int(r.get("scenarios") or 0)}
 
@@ -968,7 +969,8 @@ def list_api_users() -> dict[str, Any]:
     last used, whether it is revoked, and how many scenarios it owns."""
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT u.id, u.name, u.email, u.key_prefix, u.created_at, u.last_used_at, u.revoked_at,
+            SELECT u.id, u.name, u.email, u.key_prefix, u.read_only, u.created_at, u.last_used_at,
+                   u.revoked_at,
                    (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = u.id) AS scenarios
             FROM api_users u ORDER BY u.created_at DESC
         """)).mappings().all()
@@ -978,13 +980,16 @@ def list_api_users() -> dict[str, Any]:
 @app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin_key)],
           include_in_schema=False)
 async def create_api_user(request: Request) -> dict[str, Any]:
-    """{name, email?} -> the user and its key, shown this once."""
+    """{name, email?, read_only?} -> the user and its key, shown this once. A read-only key
+    opens and reads its scenarios and the shared library, and every other request it sends is
+    refused 403 (api/core.py): the key of the public demo tour."""
     try:
         body = await request.json()
     except Exception:                                        # noqa: BLE001
         body = None
     name = " ".join(str((body or {}).get("name") or "").split())[:255]
     email = (str((body or {}).get("email") or "").strip().lower() or None)
+    read_only = (body or {}).get("read_only") is True
     if not name:
         raise HTTPException(status_code=422, detail="A name is required")
     if email and ("@" not in email or len(email) > 255):
@@ -996,14 +1001,15 @@ async def create_api_user(request: Request) -> dict[str, Any]:
     def _insert():
         with engine.begin() as conn:
             conn.execute(text(
-                "INSERT INTO api_users (id, name, email, key_hash, key_prefix) "
-                "VALUES (:id, :name, :email, :h, :p)"),
-                {"id": user_id, "name": name, "email": email, "h": hash_user_key(key), "p": key[:10]})
+                "INSERT INTO api_users (id, name, email, key_hash, key_prefix, read_only) "
+                "VALUES (:id, :name, :email, :h, :p, :ro)"),
+                {"id": user_id, "name": name, "email": email, "h": hash_user_key(key), "p": key[:10],
+                 "ro": read_only})
             return conn.execute(text("SELECT *, 0 AS scenarios FROM api_users WHERE id = :id"),
                                 {"id": user_id}).mappings().first()
     row = await run_in_threadpool(_insert)
     forget_access_cache()
-    logger.info(f"admin: user key issued for {user_id}")
+    logger.info(f"admin: {'read-only ' if read_only else ''}user key issued for {user_id}")
     return {"user": _user_row(row), "key": key}
 
 

@@ -18,17 +18,12 @@ pytest.importorskip("fastapi")
 
 import main
 from api.sources import _live_dedup_key
-from conftest import patch_app
-from search_tables import ensure_search_tables
+from conftest import patch_app, WRITE_HEADERS
 
 
 @pytest.fixture()
 def tables(db_conn):
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     yield db_conn
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_the_live_panel_merges_only_long_titles_or_equal_dois():
@@ -93,7 +88,7 @@ def test_the_facet_preview_says_when_its_match_was_capped(tables, monkeypatch):
                         "2024, 'crossref', 'literev', false)", (doc_id, f"Quollpox report {doc_id}"))
     try:
         body = TestClient(main.app).post(
-            "/search-facets", headers={"X-API-Key": "test-write-key"},
+            "/search-facets", headers=WRITE_HEADERS,
             json={"sub_queries": [{"kind": "boolean", "text": "quollpox"},
                                   {"kind": "boolean", "text": "quollpox AND wild", "op": "or"}],
                   "combinator": "union"}).json()

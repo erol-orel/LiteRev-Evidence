@@ -18,11 +18,10 @@ pytest.importorskip("psycopg")
 
 import main
 from api import learning
+from conftest import WRITE_HEADERS as KEY, app_client as _client, vector_literal
 
 SID = "queue-learns"
 R1, R2 = "R-4444", "R-5555"
-KEY = {"X-API-Key": "test-write-key"}
-
 EXPOSURE = ("Occupational exposure of poultry workers to avian influenza H5N1: a seroprevalence survey "
             "of farm workers, cullers and veterinarians with protective equipment use and risk factors.")
 VACCINE = ("A recombinant vaccine candidate protects mice against lethal influenza challenge: "
@@ -95,58 +94,14 @@ def test_a_pgvector_literal_is_read_as_floats():
 
 
 # ── With a database ──────────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     from conftest import patch_app
     scheduled: list[str] = []
     # The decision endpoints train in a background thread; here they only record the
     # call, and each test trains when it wants to, in the request.
     patch_app(monkeypatch, "schedule_retrain", lambda sid: scheduled.append(sid) or True)
     with db_conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS document_search")
-        cur.execute("DROP TABLE IF EXISTS document_chunk, article_scenarios, literature_document CASCADE")
-        cur.execute(
-            "CREATE TABLE literature_document ("
-            "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL,"
-            "abstract text, doi text, year int, citation_count int, journal text, external_id text,"
-            "title_norm text, is_duplicate boolean DEFAULT false, screening_status text,"
-            "project_context text DEFAULT 'literev')")
-        cur.execute(
-            "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
-            "similarity_score double precision, rerank_score double precision,"
-            "learned_score double precision,"
-            "screening_status text, screening_reason text, screening_notes text,"
-            "screened_at timestamp, reviewer_1_status varchar(20), reviewer_1_reason text,"
-            "reviewer_2_status varchar(20), reviewer_2_reason text,"
-            "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
-            # When each reviewer voted and how often they changed it: created at startup
-            # (schema_boot._ensure_double_blind_columns), no longer added by the vote (WP-17).
-            "reviewer_1_decided_at timestamp, reviewer_2_decided_at timestamp,"
-            "reviewer_1_changes integer DEFAULT 0, reviewer_2_changes integer DEFAULT 0,"
-            "cluster_id integer, cluster_label text,"
-            "PRIMARY KEY (scenario_id, document_id))")
-        # The embedding column is text here: CI's Postgres has no pgvector, and the
-        # loader reads the column as text whatever its type.
-        cur.execute(
-            "CREATE TABLE document_chunk (id serial PRIMARY KEY, document_id bigint,"
-            "chunk_index int, content text, chunk_type text, embedding text)")
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        main._ensure_learning_tables()
         cur.execute("DELETE FROM scenario_learning WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
@@ -163,7 +118,7 @@ def seeded(db_conn, monkeypatch):
         cur.executemany("INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index)"
                         " VALUES (%s, %s, %s)", [(SID, R1, 1), (SID, R2, 2)])
         cur.executemany(
-            "INSERT INTO literature_document (id, title, source, abstract, year) VALUES (%s, %s, 'pubmed', %s, 2024)",
+            "INSERT INTO literature_document (id, title, source, abstract, year, project_context) VALUES (%s, %s, 'pubmed', %s, 2024, 'literev')",
             [(d, t, a) for d, t, a, _, _ in _docs()])
         # The six decided articles were judged by both reviewers, who agreed: the review's
         # status is set and neither reviewer has them in the queue any more.
@@ -182,11 +137,6 @@ def seeded(db_conn, monkeypatch):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         db_conn.commit()
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def _scores(conn) -> dict[int, float | None]:
@@ -318,7 +268,7 @@ def test_embeddings_are_read_when_the_scenario_has_them(seeded):
         rows = []
         for i, (d, _, abstract, _, _) in enumerate(_docs()):
             v = [1.0, 0.05 * i, 0.0] if abstract == EXPOSURE else [0.05 * i, 1.0, 0.0]
-            rows.append((d, "[" + ",".join(str(x) for x in v) + "]"))
+            rows.append((d, vector_literal(*v)))
         cur.executemany("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, embedding)"
                         " VALUES (%s, 0, 'x', 'title_abstract', %s)", rows)
         conn.commit()

@@ -27,7 +27,6 @@ pytest.importorskip("fastapi")
 
 import main
 from api.scenario_store import relevant_gate_sql
-from conftest import ensure_document_columns
 
 SID = "usr-rag-corpus-test"
 IDS = (9501, 9502, 9503, 9504, 9505)
@@ -165,7 +164,6 @@ def test_the_stream_says_what_it_read_of_each_paper_and_how_many_passages(seeded
     import json
 
     with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding vector(1536)")
         # 9501 gains a full text (a second passage); 9505, included by hand, loses its
         # abstract and is therefore known by its title alone.
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
@@ -204,39 +202,12 @@ def test_the_stream_says_what_it_read_of_each_paper_and_how_many_passages(seeded
 
 
 # ── The gate, exercised end to end against a real database ───────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     # No key: the endpoint takes its lexical branch, which needs no pgvector, and returns
     # the sources in degraded mode. The gate under test is the same in both branches.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("journal", "TEXT"),
-                         ("authors", "TEXT"), ("doi", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS "
-                    "similarity_score DOUBLE PRECISION")
-        # production's document_chunk carries it (schema.sql); the suite's minimal one
-        # does not, and the RAG selects it.
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS "
-                    "metadata_json JSONB DEFAULT '{}'::jsonb")
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
@@ -268,8 +239,6 @@ def seeded(db_conn, monkeypatch):
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_the_scenario_rag_never_quotes_an_excluded_article_or_a_duplicate(seeded):
@@ -307,7 +276,6 @@ def test_the_streaming_rag_applies_the_same_gate_over_pgvector(seeded, monkeypat
     import json
 
     with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding vector(1536)")
         # Every chunk gets the SAME vector, so the ranking cannot be what keeps an
         # article out: only the gate can.
         cur.execute("UPDATE document_chunk SET embedding = %s WHERE document_id = ANY(%s)",
@@ -350,7 +318,6 @@ def test_the_streaming_rag_reports_the_two_counts_separately(seeded, monkeypatch
     import json
 
     with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding vector(1536)")
         cur.execute("UPDATE document_chunk SET embedding = %s WHERE document_id = ANY(%s)",
                     ("[" + ",".join(["0.01"] * 1536) + "]", list(IDS)))
 

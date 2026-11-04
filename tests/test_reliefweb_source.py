@@ -334,8 +334,20 @@ def test_endpoint_requires_an_appname():
     assert rw.endpoint("disasters", "my-approved-name").endswith("appname=my-approved-name")
 
 
-def test_module_makes_no_network_call_on_import():
-    """Everything above ran without a socket; guard against a future import-time fetch."""
-    import importlib
-    mod = importlib.reload(rw)
+def test_module_makes_no_network_call_on_import(monkeypatch):
+    """Guard against a future import-time fetch: a fresh copy of the module is executed with
+    sockets refused. A copy, not `importlib.reload`: a reload replaces the module the rest of
+    the session holds."""
+    import importlib.util
+    import socket
+
+    def _no_socket(*a, **k):
+        raise AssertionError("reliefweb_source opened a socket at import")
+    monkeypatch.setattr(socket, "socket", _no_socket)
+    monkeypatch.setattr(socket, "create_connection", _no_socket)
+    import sys
+    spec = importlib.util.spec_from_file_location("reliefweb_source_import_probe", rw.__file__)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)    # a dataclass looks its module up
+    spec.loader.exec_module(mod)
     assert mod.BASE_URL.startswith("https://api.reliefweb.int/v2")

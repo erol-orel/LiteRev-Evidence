@@ -10,11 +10,11 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from fastapi import Depends, Query
+from fastapi import Depends, Query, Request
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
-                   engine, logger, require_api_key, register_job_registry)
+                   engine, logger, may_spend, require_api_key, register_job_registry)
 from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
 from .gesica import _get_scenario_name
@@ -1854,6 +1854,9 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
         # la même réponse. L'original est servi, sans appel, jusqu'à un prompt nouveau ou
         # une régénération (qui remet variables_i18n à NULL).
         return base_variables
+    if not may_spend():
+        # A read-only key reads the stored language: a translation is a paid call and a write.
+        return base_variables
     translated, ok = _translate_variables(base_variables, req)
     if not ok:
         # Un échec n'est pas une traduction : servi tel quel, NON mis en cache, pour que le
@@ -2230,11 +2233,14 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
 
 
 @app.post("/scenarios/{scenario_id}/variables/validate")
-def validate_scenario_variables(scenario_id: str, payload: dict[str, Any], _: None = Depends(require_api_key)) -> dict[str, Any]:
+def validate_scenario_variables(scenario_id: str, payload: dict[str, Any], request: Request = None,
+                                _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
     Valide (ou modifie) les variables & modèle générés par LLM.
-    payload peut contenir les variables modifiées.
+    payload peut contenir les variables modifiées. La validation garde qui l'a faite
+    (`spec_decided_by`, WP-39).
     """
+    from .core import actor_of
     import json as _json
     from datetime import datetime, timezone
 
@@ -2253,15 +2259,17 @@ def validate_scenario_variables(scenario_id: str, payload: dict[str, Any], _: No
                     variables_i18n = NULL,
                     seir_projection_json = NULL,
                     seir_projection_generated_at = NULL,
-                    updated_at = NOW()
+                    updated_at = NOW(),
+                    spec_decided_by = :by, spec_decision = 'validated', spec_decided_at = NOW()
                 WHERE scenario_id = :sid
-            """), {"sid": scenario_id, "vars": _json.dumps(variables_json)})
+            """), {"sid": scenario_id, "vars": _json.dumps(variables_json), "by": actor_of(request)})
         else:
             conn.execute(text("""
                 UPDATE scenario_settings
-                SET variables_validated = TRUE, updated_at = NOW()
+                SET variables_validated = TRUE, updated_at = NOW(),
+                    spec_decided_by = :by, spec_decision = 'validated', spec_decided_at = NOW()
                 WHERE scenario_id = :sid
-            """), {"sid": scenario_id})
+            """), {"sid": scenario_id, "by": actor_of(request)})
 
     return {"status": "validated", "scenario_id": scenario_id, "validated_at": datetime.now(timezone.utc).isoformat()}
 

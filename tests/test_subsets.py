@@ -26,7 +26,7 @@ from api.subsets import (
     plan_subset,
     scope_threshold_of,
 )
-from conftest import ensure_document_columns
+from conftest import app_client as _client, WRITE_HEADERS as HDR
 
 SID = "usr-subset-test"
 OTHER = "usr-subset-other"
@@ -134,14 +134,6 @@ def test_a_reason_written_before_the_change_is_still_read():
 
 
 # ── Integration: the decision lands where the rest of the app reads ─────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 def _clustering_cache(groups: dict[int, list[int]], names: dict[int, str]) -> str:
     return json.dumps({
         "n_docs": sum(len(v) for v in groups.values()),
@@ -157,26 +149,8 @@ def _clustering_cache(groups: dict[int, list[int]], names: dict[int, str]) -> st
 
 
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        # PRISMA counts embedded chunks. Where pgvector is absent the column is missing
-        # entirely, and the query only tests it for NULL, so a plain text column does.
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         for sid in (SID, OTHER):
             cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
@@ -217,16 +191,6 @@ def seeded(db_conn):
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
-HDR = {"X-API-Key": "test-write-key"}
 
 
 def test_a_preview_writes_nothing(seeded):
@@ -251,6 +215,10 @@ def test_applying_excludes_exactly_what_the_preview_announced(seeded):
                     "AND screening_status = 'excluded' AND screening_reason LIKE %s "
                     "ORDER BY document_id", (SID, SUBSET_REASON_PREFIX + "%"))
         assert [r[0] for r in cur.fetchall()] == [9603, 9604]
+        # A narrowing is a reviewer's exclusion: it names its key (WP-39), the master's here.
+        cur.execute("SELECT DISTINCT screened_by FROM article_scenarios WHERE scenario_id = %s "
+                    "AND screening_reason LIKE %s", (SID, SUBSET_REASON_PREFIX + "%"))
+        assert cur.fetchall() == [("master",)]
 
 
 def test_narrowing_one_scenario_leaves_the_same_document_alone_in_another(seeded):

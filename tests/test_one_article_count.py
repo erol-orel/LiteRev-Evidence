@@ -15,7 +15,6 @@ A number computed anywhere else is free to drift again, and did.
 import re
 
 import main
-from conftest import ensure_document_columns
 
 from api.scenario_store import scenario_counts, scenario_counts_sql
 
@@ -57,16 +56,7 @@ def _seed(db_conn):
     """Six articles: two above the threshold, two below, one unscored, one duplicate.
     One of the ones below the threshold was included by a reviewer, one of the ones
     above was excluded: the relevant subset is therefore NOT "above the threshold"."""
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
-        # /embedding-status reads these two. Without pgvector the suite bootstraps a
-        # chunk table that has neither, and the type is irrelevant here: the counters
-        # only ask whether the column is NULL.
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT now()")
-        # The worker's refusal counter, which its "pending" rule reads (and /embedding-status
-        # with it): created by the boot DDL when the chunk table exists at import time.
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding_attempts INTEGER DEFAULT 0")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 8600 AND 8699")
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
@@ -300,7 +290,6 @@ def test_the_library_is_never_scanned_with_the_folded_text(db_conn):
 
 
 def _seed_searchable(db_conn):
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 8600 AND 8699")

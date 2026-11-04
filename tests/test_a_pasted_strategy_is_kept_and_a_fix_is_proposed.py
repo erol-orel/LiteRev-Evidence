@@ -34,9 +34,7 @@ from fastapi.testclient import TestClient
 
 import main
 from api import search as S
-
-KEY = {"X-API-Key": "test-write-key"}
-
+from conftest import WRITE_HEADERS as KEY
 
 def _long_strategy(target: int = 5000) -> str:
     """A PubMed strategy in the shape reviewers write: three concept groups, each a long OR
@@ -275,7 +273,6 @@ def test_a_strategy_is_cached_under_its_exact_text_and_a_long_one_under_its_dige
 
 
 def test_a_scenario_never_stores_a_pending_proposal(db_conn):
-    main._ensure_user_scenarios_table()
     strategy = {"general": "(a OR b) AND c", "pubmed": "(a OR b) AND c", "entered_query": "(a OR b) AND c",
                 "input_kind": "boolean", "proposed_query": "(a OR b) AND (c)",
                 "proposal_reason": "x", "proposal_reasons": {"en": "x", "fr": "x"},

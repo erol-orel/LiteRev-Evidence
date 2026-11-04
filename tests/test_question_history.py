@@ -12,7 +12,6 @@ import json
 import zipfile
 
 import main
-from conftest import ensure_document_columns
 
 from api.questions import (
     describe_scope,
@@ -189,7 +188,6 @@ def test_the_pdf_is_a_real_pdf():
 
 # ── contre une vraie base ────────────────────────────────────────────────────
 def _seed(db_conn):
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) "
@@ -262,12 +260,14 @@ def test_a_proposal_only_becomes_the_scenarios_when_a_reviewer_accepts_it(db_con
         # Rien n'a bougé tant que personne n'a décidé.
         assert main._current_parameters(SID)["r0"]["value"] == 2.1
 
-        main.decide_proposal(SID, saved["id"],
-                             main.ProposalDecision(key="r0", decision="accepted"))
+        decided = main.decide_proposal(SID, saved["id"],
+                                       main.ProposalDecision(key="r0", decision="accepted"))
         now = main._current_parameters(SID)["r0"]
         assert now["value"] == 3.6
         # La provenance accompagne la valeur, sinon ce n'est qu'un nombre.
         assert now["source"] == "assistant_answer" and now["question_id"] == saved["id"]
+        # Et qui l'a adoptée (WP-39) : la clé maîtresse ici, sans contrôle d'accès.
+        assert now["adopted_by"] == "master" and decided["proposals"][0]["decided_by"] == "master"
     finally:
         _cleanup(db_conn)
 

@@ -706,7 +706,7 @@ def create_document(
             :scenario_type, :geographic_scope, :evidence_category,
             :doi, :pmid, :authors, :journal, :open_access
         )
-        ON CONFLICT (doi) WHERE doi IS NOT NULL DO NOTHING
+        ON CONFLICT DO NOTHING
         RETURNING id
     """)
     params = doc.model_dump()
@@ -714,11 +714,19 @@ def create_document(
         new_id = conn.execute(sql, params).scalar()
         deduplicated = False
         if new_id is None:
-            # DOI already present (UNIQUE(doi) partial index) - return the existing row
-            new_id = conn.execute(
-                text("SELECT id FROM literature_document WHERE doi = :doi ORDER BY id LIMIT 1"),
-                {"doi": params.get("doi")},
-            ).scalar()
+            # A unique index refused the row: the DOI (uq_literature_document_doi) or the same
+            # notice of the same source in the same project (uq_litdoc_ctx_external_source,
+            # api/schema_boot.py). `ON CONFLICT (doi)` named the first only, so the second
+            # raised a 500. Return the row that holds the key, never a marked duplicate.
+            new_id = conn.execute(text("""
+                SELECT id FROM literature_document
+                WHERE (CAST(:doi AS text) IS NOT NULL AND doi = :doi)
+                   OR (NULLIF(CAST(:external_id AS text), '') IS NOT NULL
+                       AND external_id = :external_id AND source = :source
+                       AND project_context = :project_context
+                       AND (is_duplicate IS NULL OR is_duplicate = FALSE))
+                ORDER BY (doi = :doi) IS TRUE DESC, id LIMIT 1
+            """), params).scalar()
             deduplicated = True
     return {"id": new_id, "deduplicated": deduplicated}
 

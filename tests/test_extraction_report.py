@@ -11,15 +11,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
 from api import extraction_report as R
 from test_extraction import HDR, SID, extracted, seeded  # noqa: F401
 from test_pooling import composition_corpus, pool_corpus, spelt_split_corpus  # noqa: F401
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
+from conftest import app_client as _client
 
 
 def _get(fmt="md", lang="en"):

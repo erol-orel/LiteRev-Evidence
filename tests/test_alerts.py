@@ -109,8 +109,8 @@ class _FakeResult:
     def scalar(self):
         """Le digest compte aussi la population LIÉE au scénario, à part du total : les
         deux se confondaient dans la même phrase, et l'email écrivait « 0 of 12 clear
-        the relevance threshold » pour exactement les articles qu'une veille apporte
-        (elle ingère en posant `scenario_type`, sans créer de lien)."""
+        the relevance threshold » pour exactement les articles qu'une ancienne veille
+        apportait (elle ingérait en posant `scenario_type`, sans créer de lien)."""
         return len(self._rows)
 
 
@@ -374,31 +374,7 @@ IDS_LINK = (9701, 9702, 9703, 9704, 9705)
 
 @pytest.fixture
 def linked_corpus(db_conn):
-    from conftest import ensure_document_columns
 
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                    # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
-    with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("doi", "TEXT"),
-                         ("scenario_type", "VARCHAR(128)"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS "
-                    "similarity_score DOUBLE PRECISION")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-    # The boot DDL that gives the link its date (idempotent, safe to run again).
-    main._ensure_user_scenarios_table()
 
     def _clean(cur):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID_LINK,))
@@ -412,8 +388,8 @@ def linked_corpus(db_conn):
             (9701, "2025-01-01", None, "2026-10-01"),     # old paper, linked after: NEW
             (9702, "2026-09-20", None, "legacy"),         # new paper, legacy link: NEW
             (9703, "2025-01-01", None, "2026-08-01"),     # linked before: not new
-            (9704, "2025-01-01", SID_LINK, "2026-10-01"),  # in the scenario since 2025: not new
-            (9705, "2026-09-25", SID_LINK, None),         # typed, never linked: NEW, unlinked
+            (9704, "2025-01-01", SID_LINK, "2026-10-01"),  # typed in 2025, linked after: NEW
+            (9705, "2026-09-25", SID_LINK, None),         # typed, never linked: not in the corpus
         )
         for doc_id, created, stype, linked in rows:
             cur.execute("INSERT INTO literature_document (id, title, abstract, year, source, "
@@ -432,8 +408,6 @@ def linked_corpus(db_conn):
     yield db_conn
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE IF EXISTS document_chunk")
 
 
 def test_an_article_linked_after_the_last_digest_is_new(linked_corpus):
@@ -444,19 +418,35 @@ def test_an_article_linked_after_the_last_digest_is_new(linked_corpus):
         total = main._count_new_articles_for_scenario(conn, SID_LINK, since)
         n_linked = main._count_new_linked_articles(conn, SID_LINK, since)
         relevant = main._new_relevant_rows(conn, SID_LINK, since, 0.45)
-    # Ordered by the date each one joined the scenario, newest first.
-    assert [a["id"] for a in listed] == [9701, 9705, 9702]
+    # Ordered by the date each one joined the scenario, newest first (the id breaks a tie).
+    assert [a["id"] for a in listed] == [9704, 9701, 9702]
     assert total == 3
-    assert n_linked == 2, "the typed article without a link cannot be scored"
-    assert sorted(r["id"] for r in relevant) == [9701, 9702]
+    assert n_linked == total, "every article announced is one the corpus holds"
+    assert sorted(r["id"] for r in relevant) == [9701, 9702, 9704]
 
 
 def test_a_first_digest_still_lists_everything_by_arrival(linked_corpus):
     with main.engine.connect() as conn:
         listed = main._new_articles_for_scenario(conn, SID_LINK, None)
-        assert main._count_new_articles_for_scenario(conn, SID_LINK, None) == 5
-    assert [a["id"] for a in listed][:3] == [9701, 9705, 9702]
-    assert sorted(a["id"] for a in listed) == list(IDS_LINK)
+        assert main._count_new_articles_for_scenario(conn, SID_LINK, None) == 4
+    assert [a["id"] for a in listed] == [9704, 9701, 9702, 9703]
+
+
+def test_the_legacy_column_announces_nothing(linked_corpus):
+    """The corpus of a scenario is its links (Migration 1, docs/archive/
+    scenario-type-migration.md). The digest read a second membership, the legacy
+    `scenario_type` stamped at ingestion, and so announced as new for a scenario an article
+    its corpus, its counters and its threshold never show (9705), and dated a linked article
+    by its ingestion instead of the day it joined the corpus (9704). It was the last reader
+    of that column (audit A10-36)."""
+    from datetime import datetime
+    with main.engine.connect() as conn:
+        for since in (None, datetime(2026, 9, 1)):
+            listed = [a["id"] for a in main._new_articles_for_scenario(conn, SID_LINK, since)]
+            assert 9705 not in listed, "an article with no link is not in the scenario"
+            total = main._count_new_articles_for_scenario(conn, SID_LINK, since)
+            assert total == main._count_new_linked_articles(conn, SID_LINK, since) == len(listed)
+    assert "scenario_type" not in main._ARRIVALS_CTE
 
 
 def test_a_new_link_is_dated_by_default(linked_corpus):

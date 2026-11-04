@@ -22,45 +22,17 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
 from api import relevance as R
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app, vector_literal, app_client as _client, WRITE_HEADERS
 
 SID = "usr-probe-test"
 IDS = (9971, 9972, 9973)
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """Trois articles : deux tranchés par un relecteur, un non tranché."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS "
-                    "similarity_score DOUBLE PRECISION")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
@@ -77,13 +49,16 @@ def seeded(db_conn):
                     "rerank_score, screening_status) VALUES "
                     "(%s, 9971, 0.90, 0.80, 'included'), (%s, 9972, 0.80, 0.70, 'excluded'), "
                     "(%s, 9973, 0.10, 0.10, NULL)", (SID, SID, SID))
+        # Their summaries, embedded: where pgvector is installed the cosine half is computed.
+        for i, doc in enumerate(IDS):
+            cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, embedding) "
+                        "VALUES (%s, 0, 'title and abstract', 'title_abstract', %s)",
+                        (doc, vector_literal(0.01 * (i + 1), 0.02)))
     yield db_conn
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _stored(db_conn):
@@ -105,7 +80,7 @@ def test_the_probe_writes_nothing(seeded, monkeypatch):
     patch_app(monkeypatch, "_embed_query_vector", lambda q: "[" + ",".join(["0.01"] * 1536) + "]")
     r = _client().post(f"/scenarios/{SID}/relevance-probe",
                        json={"query": "human exposure to avian influenza"},
-                       headers={"X-API-Key": "test-write-key"})
+                       headers=WRITE_HEADERS)
     assert r.status_code == 200, r.text
     assert _stored(seeded) == before, "la sonde a écrit en base"
     # Sans pgvector (le cas de l'intégration continue), la moitié cosinus manque et se
@@ -123,7 +98,7 @@ def test_without_asking_for_it_the_cross_encoder_is_never_called(seeded, monkeyp
     patch_app(monkeypatch, "_cohere_rerank", _explode)
     patch_app(monkeypatch, "_embed_query_vector", lambda q: None)
     body = _client().post(f"/scenarios/{SID}/relevance-probe", json={"query": "exposure"},
-                          headers={"X-API-Key": "test-write-key"}).json()
+                          headers=WRITE_HEADERS).json()
     assert body["cross_encoder"]["asked"] is False
     assert body["cross_encoder"]["calls"] == 0
 
@@ -131,7 +106,7 @@ def test_without_asking_for_it_the_cross_encoder_is_never_called(seeded, monkeyp
 def test_the_decided_articles_are_the_default_set_and_carry_their_decision(seeded, monkeypatch):
     patch_app(monkeypatch, "_embed_query_vector", lambda q: None)
     body = _client().post(f"/scenarios/{SID}/relevance-probe", json={"query": "exposure"},
-                          headers={"X-API-Key": "test-write-key"}).json()
+                          headers=WRITE_HEADERS).json()
     assert body["n"] == 2, "l'article non tranché n'a pas de vérité terrain, il est hors du lot"
     got = {a["id"]: a["status"] for a in body["articles"]}
     assert got == {9971: "included", 9972: "excluded"}
@@ -150,7 +125,7 @@ def test_when_it_is_asked_the_cross_encoder_is_counted_in_batches(seeded, monkey
     patch_app(monkeypatch, "_embed_query_vector", lambda q: None)
     body = _client().post(f"/scenarios/{SID}/relevance-probe",
                           json={"query": "human exposure to avian influenza", "cross_encoder": True},
-                          headers={"X-API-Key": "test-write-key"}).json()
+                          headers=WRITE_HEADERS).json()
     assert body["cross_encoder"] == {"asked": True, "scored": 2, "calls": 1,
                                      "failed": 0, "last_error": None}
     assert len(calls) == 1 and calls[0][1] == 2
@@ -161,13 +136,13 @@ def test_when_it_is_asked_the_cross_encoder_is_counted_in_batches(seeded, monkey
 def test_too_many_articles_is_refused_by_number(seeded):
     r = _client().post(f"/scenarios/{SID}/relevance-probe",
                        json={"query": "x", "ids": list(range(R.PROBE_MAX_DOCS + 2))},
-                       headers={"X-API-Key": "test-write-key"})
+                       headers=WRITE_HEADERS)
     assert r.status_code == 400 and str(R.PROBE_MAX_DOCS) in r.text
 
 
 def test_an_empty_query_is_refused(seeded):
     r = _client().post(f"/scenarios/{SID}/relevance-probe", json={"query": "   "},
-                       headers={"X-API-Key": "test-write-key"})
+                       headers=WRITE_HEADERS)
     assert r.status_code == 400
 
 
@@ -180,6 +155,6 @@ def test_the_boolean_reaches_the_cross_encoder_as_the_scan_sends_it(seeded, monk
     patch_app(monkeypatch, "_embed_query_vector", lambda q: None)
     _client().post(f"/scenarios/{SID}/relevance-probe",
                    json={"query": '"avian influenza"[tiab] OR "H5N1"[mh]', "cross_encoder": True},
-                   headers={"X-API-Key": "test-write-key"})
+                   headers=WRITE_HEADERS)
     assert seen and "[tiab]" not in seen[0] and "[mh]" not in seen[0]
     assert "avian influenza" in seen[0]

@@ -1,8 +1,12 @@
 # LiteRev - Admin / Operations API
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
-enrichment, scoring, digests). Frontend-only read endpoints are omitted - see the route
-table in `main.py` for the full 136-route surface.
+enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
+259 routes (one per method and path), in the modules of the `api` package
+(docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
+schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
+**Auth** column matches the route's own dependency:
+`tests/test_the_docs_count_what_the_code_holds.py` checks both, and the count.
 
 ## Base URL
 
@@ -23,8 +27,13 @@ without one. The key goes in the **`X-API-Key`** header and is one of two kinds:
   else. A scenario of another user, or one created before the keys (no owner), answers 404 to
   it, by path, by query string (`scenario_id=`) and by request body; a route that acts on the
   whole server (`/admin/*`, `/llm-usage`, `/gesica/*`, `/alerts/subscriptions`, ingest,
-  living review, the dashboard's per-scenario figures) answers 403. Only the key's SHA-256 is
-  stored (`api_users`).
+  living review) answers 403. The lists and counts over several scenarios (the home page, the
+  Stats tab's matrices, the folders, `/activity`) keep its own. A **read-only** user key
+  (`read_only`, the public demo tour's) is refused 403 on every request but a GET, and on a GET
+  that asks a recomputation. A plain GET that would produce on a cache miss what it shows
+  (the recommended actions, the variables or the cluster summaries in the other language, the
+  clustering, a corpus page's scoring pass) serves what is stored to it and starts nothing
+  (`may_spend`, `api/core.py`). Only the key's SHA-256 is stored (`api_users`).
 
 In the tables below, **open** therefore means *any valid key*, and **key** means *the master
 key, or a user key on its own scenario*. Without a key, or with a wrong or revoked one: `401`.
@@ -32,32 +41,28 @@ key, or a user key on its own scenario*. Without a key, or with a wrong or revok
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | GET | `/admin/users` | admin | the users, their key's first characters, last use, revocation, scenarios owned |
-| POST | `/admin/users` | admin | `{name, email?}`: issues a key, returned **once** |
+| POST | `/admin/users` | admin | `{name, email?, read_only?}`: issues a key, returned **once**; a read-only key is refused 403 on every request but a read |
 | POST | `/admin/users/{id}/revoke` | admin | the key stops working at once; the scenarios stay |
 | GET | `/admin/scenario-owners` | admin | every user scenario and its owner (null: the master key's) |
 | PUT | `/admin/scenario-owners/{scenario_id}` | admin | `{user_id \| null}`: hands a scenario to a user, or back |
 
 *admin* = the `X-Admin-Key` header (`ADMIN_API_KEY`), as for `/admin/monitor`.
 
-Read the key from the **running process** - this is authoritative. systemd may inject
-`WRITE_API_KEY` via a drop-in `Environment=` **or a separate `EnvironmentFile=`** (find it with
-`systemctl show literev-api -p Environment -p EnvironmentFiles`), which can differ from
-`secrets.env`, and `main.py` does not override an env var that is already set. (Reading
-`secrets.env` directly can therefore give a stale key → `Invalid API key`.)
+Read the key from the **running process** - this is authoritative. Where each key lives
+(the canonical env file `/etc/literev-api.env`, the GitHub environments that write into it)
+and how to check one without seeing it are in docs/ops-runbook.md, section 10 ("Keys: where
+each one lives"); on the server, `sudo python3 scripts/env_audit.py --live` says which file
+each setting comes from, by fingerprint only.
 
 ```bash
 BASE=http://localhost:8000
 PID=$(systemctl show -p MainPID --value literev-api)
-KEY=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^WRITE_API_KEY=//p')
+KEY=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^WRITE_API_KEY=//p')   # as root
 [ -n "$KEY" ] && echo "key loaded (${#KEY} chars)"   # never echo the value itself into logs
+auth=(-H "X-API-Key: $KEY")                          # used by the examples below
 ```
 
 - `401 Invalid API key` - missing/wrong/stale key. `503 Server not configured…` - `WRITE_API_KEY` unset.
-
-> **Drift check.** If `grep '^WRITE_API_KEY=' /opt/literev-api/secrets.env` differs from the process
-> value above, `secrets.env` is stale. Pick one source of truth - either put the real key in
-> `secrets.env` and remove the systemd `Environment=` line (`systemctl edit literev-api`), or update
-> `secrets.env` to match - then `systemctl restart literev-api`. Rotate the key if it has leaked.
 
 ---
 
@@ -73,7 +78,7 @@ KEY=$(tr '\0' '\n' < /proc/$PID/environ | sed -n 's/^WRITE_API_KEY=//p')
 | GET | `/enrichment/status` | open | PICO / metadata / full-text backfill progress |
 
 ```bash
-curl -s -H "X-API-Key: $KEY" "$BASE/sources/health" | jq .
+curl -s "${auth[@]}" "$BASE/sources/health" | jq .
 ```
 
 ---
@@ -85,7 +90,8 @@ is exhaustive: each database returns every record it matches, up to the larger o
 `EXHAUSTIVE_MAX_PER_SOURCE` (20000) and `LIVE_MAX_PER_SOURCE` per database (Crossref, which only
 ranks keywords, keeps its `RANKED_PASS_MAX` most relevant), within the larger of
 `EXHAUSTIVE_FEDERATION_BUDGET` (2700 s) and `POPULATE_FEDERATION_BUDGET`. `GET /search/limits`
-returns these caps and the budget. This is the full federation (12 fetchers / 13 sources).
+returns these caps and the budget. This is the full federation: every database of
+`api.search.FEDERATION_SOURCES` (their limits: docs/SOURCE_LIMITS.md).
 
 | Method | Path | Auth | Key params |
 |--------|------|------|-----------|
@@ -104,7 +110,7 @@ returns these caps and the budget. This is the full federation (12 fetchers / 13
 ```bash
 # Build the full corpus, then watch it fill live:
 curl -s "${auth[@]}" -X POST "$BASE/user-scenarios/usr-XXXX/populate?max_results=2000&include_live=true"
-watch -n3 "curl -s $BASE/user-scenarios/usr-XXXX/populate/status | jq '{status,phase,ingested,sources}'"
+watch -n3 "curl -s -H 'X-API-Key: $KEY' $BASE/user-scenarios/usr-XXXX/populate/status | jq '{status,phase,ingested,sources}'"
 ```
 
 ---
@@ -144,8 +150,8 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| POST | `/scenarios/{id}/rerank` | ✅ | Cohere cross-encoder rerank of the relevant subset |
-| GET | `/scenarios/{id}/rerank/status` | ✅ | rerank progress |
+| POST | `/scenarios/{id}/rerank` | ✅ | the Cohere cross-encoder rerank of the relevant subset, **off by default**: with `COHERE_RERANK_ENABLED` unset it spends nothing and says `skipped_disabled` (docs/ops-runbook.md, section 16) |
+| GET | `/scenarios/{id}/rerank/status` | open | the rerank job, the coverage counted in the database (`scorable`, `missing`, `disabled`, `unscorable`) and the articles still waiting for a similarity score |
 | GET | `/user-scenarios/{id}/learned-ranking` | open | the model trained on this scenario's own screening decisions (`api/learning.py`): decisions counted, representation, cross-validated AUC, how many relevant articles it still expects among the undecided, and the below-threshold articles it would include |
 | POST | `/user-scenarios/{id}/learned-ranking/retrain` | ✅ | train now and score every article (`learned_score`); every decision endpoint already does it in the background, this is for decisions made before the feature existed or imported |
 
@@ -167,7 +173,8 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| GET | `/user-scenarios` · `/user-scenarios/by-owner?owner=<email>` | open | list |
+| GET | `/user-scenarios` | open | list |
+| GET | `/user-scenarios/by-owner?owner=<email>` | ✅ | the scenarios of one owner's address |
 | POST | `/user-scenarios` | ✅ | create (body: `{name, query, mode, filters, search_strategy, sub_queries, combinator}`) |
 | PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder |
 | DELETE | `/user-scenarios/{id}` | ✅ | delete |
@@ -175,16 +182,21 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 
 ---
 
-## Environment knobs (`/opt/literev-api/secrets.env`, then `systemctl restart literev-api`)
+## Environment knobs (`/etc/literev-api.env`, then `systemctl restart literev-api`)
+
+The canonical file, and where each key comes from: docs/ops-runbook.md, section 10. Every
+name the code reads, with its default, is in `.env.example`.
 
 | Var | Default | Effect |
 |-----|---------|--------|
-| `WRITE_API_KEY` | - | admin key (required) |
+| `WRITE_API_KEY` | - | the master key (required) |
+| `ADMIN_API_KEY` | - | the owner's monitor and `/admin/*` (`X-Admin-Key`), at least 32 characters |
 | `LIVE_MAX_PER_SOURCE` | 2000 | floor of the per-source cap of a search (the larger of it and `EXHAUSTIVE_MAX_PER_SOURCE`), and ceiling of the ranked passes |
 | `EXHAUSTIVE_MAX_PER_SOURCE` | 20000 | the per-source guard rail of a search |
 | `POPULATE_FEDERATION_BUDGET` / `EXHAUSTIVE_FEDERATION_BUDGET` | 600 / 2700 | seconds the live federation runs (the larger of the two) before slow sources are cut off |
 | `NCBI_API_KEY` / `SEMANTIC_SCHOLAR_API_KEY` / `CORE_API_KEY` | - | raise per-source rate limits / enable CORE |
 | `OPENAI_API_KEY` | - | embeddings + LLM extraction |
+| `COHERE_RERANK_ENABLED` / `COHERE_API_KEY` | off / - | the cross-encoder rerank: both are needed for it to spend anything |
 | `RAG_MIN_SIMILARITY` | 0.18 | RAG passage-match floor |
 
 > The **Server command (manual)** GitHub Action (`Actions → Server command`) runs `diagnose`

@@ -31,7 +31,6 @@ from fastapi.testclient import TestClient
 
 import main
 from api import core as C
-from search_tables import ensure_search_tables
 
 MASTER = "test-write-key"
 ADMIN = "a" * 48
@@ -43,8 +42,6 @@ SA, SB_, LEGACY = "usr-keytest-a", "usr-keytest-b", "usr-keytest-0"
 @pytest.fixture
 def gate(db_conn, monkeypatch):
     """Two users with a scenario each, a scenario from before the keys, the gate on."""
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
-    main._ensure_user_scenarios_table()
     monkeypatch.setenv("ACCESS_GATE", "1")
     monkeypatch.setattr(C, "WRITE_API_KEY", MASTER)
     monkeypatch.setattr(C, "ADMIN_API_KEY", ADMIN)
@@ -67,8 +64,6 @@ def gate(db_conn, monkeypatch):
         cur.execute("DELETE FROM user_scenarios WHERE id LIKE 'usr-keytest-%' OR owner_user_id LIKE 'usk-test-%'")
         cur.execute("DELETE FROM user_scenario_folders WHERE owner_user_id LIKE 'usk-test-%'")
         cur.execute("DELETE FROM api_users WHERE id LIKE 'usk-test-%' OR name = 'Carol (test)'")
-        if created_chunk_table:
-            cur.execute("DROP TABLE IF EXISTS document_chunk")
     C.forget_access_cache()
 
 
@@ -132,7 +127,9 @@ def test_a_scenario_in_a_query_string_or_a_body_is_checked_too(gate):
 
 def test_a_user_cannot_act_on_the_whole_server(gate):
     h = {"X-API-Key": A_KEY}
-    for method, path in (("GET", "/llm-usage"), ("GET", "/gesica/scenarios"), ("GET", "/enrichment/jobs"),
+    # The preset list (/gesica/scenarios) is read by the home page: a user key gets it, empty
+    # (tests/test_a_user_counts_only_its_own_scenarios.py); a preset's own routes stay 403.
+    for method, path in (("GET", "/llm-usage"), ("GET", "/gesica/scenarios/x/detail"), ("GET", "/enrichment/jobs"),
                          ("GET", "/alerts/subscriptions"), ("GET", "/corpus/fulltext-stats"),
                          ("POST", "/admin/corpus-maintenance"), ("POST", "/living-review/run"),
                          ("GET", "/openapi.json")):

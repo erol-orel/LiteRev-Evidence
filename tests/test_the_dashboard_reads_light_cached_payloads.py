@@ -27,12 +27,7 @@ pytest.importorskip("httpx")
 
 import main
 from api import corpus as C
-from conftest import ensure_document_columns
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
+from conftest import app_client as _client
 
 
 @contextmanager
@@ -265,30 +260,9 @@ SID_A, SID_B, SID_GONE = "usr-dash-a", "usr-dash-b", "usr-dash-gone"
 DOCS = range(9850, 9880)
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def library(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def library(db_conn, engine):
     cur = db_conn.cursor()
-    created_chunk_table = ensure_document_columns(cur)
-    # A suite-bootstrapped database has a minimal chunk table (no pgvector on CI): the two
-    # columns the indexing figures read, as production has them.
-    cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-    cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding_attempts INTEGER DEFAULT 0")
-    # And the identity key the duplicate count reads (`_count_corpus_duplicates`).
-    for col in ("doi", "external_id", "authors"):
-        cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} TEXT")
-    cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-    if cur.fetchone()[0]:
-        main._ensure_user_scenarios_table()
 
     def _clean():
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(DOCS),))
@@ -306,8 +280,8 @@ def library(db_conn):
     for i in DOCS:
         if i > 9866:
             break
-        cur.execute("INSERT INTO literature_document (id, title, source, year, is_duplicate, doi) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)",
+        cur.execute("INSERT INTO literature_document (id, title, source, year, is_duplicate, doi, project_context) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, 'literev')",
                     (i, f"Dashboard doc {i}", "openalex" if 9860 <= i <= 9864 else "pubmed",
                      2021 if 9860 <= i <= 9864 else 2020, i == 9865, f"10.9/dash.{i}"))
         sid = SID_GONE if i == 9866 else (SID_B if 9860 <= i <= 9864 else SID_A)
@@ -324,14 +298,12 @@ def library(db_conn):
     yield db_conn
     C.DASHBOARD_CACHE.invalidate()
     _clean()
-    if created_chunk_table:
-        cur.execute("DROP TABLE document_chunk")
 
 
 def _add_fulltext_docs(cur, ids):
     for i in ids:
-        cur.execute("INSERT INTO literature_document (id, title, source, year, doi, authors, url) "
-                    "VALUES (%s, %s, 'pubmed', 2019, %s, %s, %s)",
+        cur.execute("INSERT INTO literature_document (id, title, source, year, doi, authors, url, project_context) "
+                    "VALUES (%s, %s, 'pubmed', 2019, %s, %s, %s, 'literev')",
                     (i, f"A long title for document {i} " * 3, f"10.9/more.{i}",
                      "Somebody A, Somebody B, Somebody C", f"https://example.org/{i}"))
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "

@@ -15,12 +15,6 @@ pytest.importorskip("fastapi")
 @pytest.fixture()
 def chunks(db_conn):
     """The two tables the flag lives on, as the suite builds them."""
-    from conftest import ensure_document_columns
-    from search_tables import ensure_search_tables
-    with db_conn.cursor() as cur:
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        ensure_document_columns(cur)
-        ensure_search_tables(cur)
     return db_conn
 
 

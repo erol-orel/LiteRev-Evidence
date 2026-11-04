@@ -13,9 +13,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
 from api import extraction_review as rv
 from test_extraction import HDR, SID, extracted, seeded  # noqa: F401
+from conftest import app_client as _client
 
 
 def _o(sheet="human_susc", cov="Male", quote="3 of 10 were male"):
@@ -115,9 +115,6 @@ def test_agreement_is_computed_for_every_pair_over_what_both_reviewed():
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def _obs(c, aid=9701):
@@ -171,6 +168,11 @@ def test_accepting_editing_and_rejecting_never_touch_the_stored_extraction(clean
     r = _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "rejected", "note": "wrong group"}).json()
     o = r["observation"]
     assert o["review_status"] == "conflict" and {x["reviewer"] for x in o["reviews"]} == {"Ana", "Ben"}
+    # Behind each label, the key that wrote it (WP-39): here the master key, the gate off.
+    assert {x["by_name"] for x in o["reviews"]} == {"master"}
+    with clean_reviews.cursor() as cur:
+        cur.execute("SELECT DISTINCT written_by FROM extraction_review WHERE document_id = 9701")
+        assert cur.fetchall() == [("master",)]
     # Ben changes his mind, then clears: back to Ana's edit alone.
     assert _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "accepted"}).json()["observation"]["review_status"] == "edited"
     assert _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "clear"}).json()["observation"]["review_status"] == "edited"

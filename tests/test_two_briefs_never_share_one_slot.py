@@ -41,6 +41,7 @@ from api.evidence import (
     store_evidence_brief,
 )
 from api.scenario_store import FREE_CACHE_RESET
+from conftest import app_client as _client
 
 SID = "usr-two-briefs"
 IDS = (9901, 9902, 9903)
@@ -73,22 +74,9 @@ def test_the_two_payloads_are_told_apart_by_their_shape():
         assert not is_llm_brief(empty)
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def scenario(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def scenario(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -174,30 +162,13 @@ def test_the_settings_endpoint_does_not_ship_the_report_on_every_page(scenario):
 
 
 # ── Through the endpoint ────────────────────────────────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 @pytest.fixture()
 def seeded(scenario):
     """Two relevant papers, so the report endpoint has a corpus to compare against."""
-    from conftest import ensure_document_columns
 
     with scenario.cursor() as cur:
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
-                         # Les deux dates que lit le contrat de complétude : sans elles sa
-                         # moitié « couverture » ne se mesure pas, et ce fichier compare
-                         # justement ce qu'il annonce à ce que le rapport sait de lui-même.
-                         ("assigned_at", "TIMESTAMP"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
         cur.execute("""
             INSERT INTO literature_document (id, title, abstract, source, is_duplicate,
@@ -211,8 +182,6 @@ def seeded(scenario):
     yield scenario
     with scenario.cursor() as cur:
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_a_report_whose_corpus_moved_is_served_dated_not_dropped(seeded):

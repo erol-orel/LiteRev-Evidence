@@ -10,12 +10,12 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import text, bindparam
 
 from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
-                   require_api_key)
+                   require_api_key, visible_scenarios_sql)
 from .documents import EmbeddingStopped, _embed_chunks_resilient
 from .scenario_store import has_fulltext_chunk_sql
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
@@ -425,27 +425,47 @@ def build_scenario_matrices(rows: Iterable[Any], names: dict[str, str]
 
 
 def _compute_stats_by_year_named() -> dict[str, Any]:
+    """The master key's payload, and the rows it was built from (`rows`, per scenario),
+    from which a user key's own is built (`get_corpus_stats_by_year_named`)."""
     with engine.connect() as conn:
         rows_year = conn.execute(text(LIBRARY_BY_YEAR_SQL)).mappings().all()
-        rows = conn.execute(text(SCENARIO_MATRICES_SQL)).mappings().all()
+        rows = [dict(r) for r in conn.execute(text(SCENARIO_MATRICES_SQL)).mappings().all()]
         names = {str(r["id"]): r["name"] for r in conn.execute(
             text("SELECT id, name FROM user_scenarios")).mappings().all()}
     heatmap, scenario_year = build_scenario_matrices(rows, names)
     return {
-        "by_year": {str(r["year"]): int(r["n"] or 0) for r in rows_year},
-        "scenario_by_year": scenario_year,
-        "heatmap_scenario_source": heatmap,
-        "computed_at": _computed_at(),
+        "payload": {
+            "by_year": {str(r["year"]): int(r["n"] or 0) for r in rows_year},
+            "scenario_by_year": scenario_year,
+            "heatmap_scenario_source": heatmap,
+            "computed_at": _computed_at(),
+        },
+        "rows": rows,
     }
 
 
 @app.get("/corpus/stats/by-year/named")
-def get_corpus_stats_by_year_named() -> dict[str, Any]:
+def get_corpus_stats_by_year_named(request: Request = None) -> dict[str, Any]:
     """La bibliothèque par année, et deux matrices : scénario x source (avec le texte
     intégral) et scénario x année, sous les noms des scénarios. Les trois comptent sans les
     doublons. Elle a absorbé `/corpus/stats/by-year`, que l'interface n'appelait qu'en
-    repli de celle-ci. Servie depuis la mémoire (DASHBOARD_TTL_S)."""
-    return DASHBOARD_CACHE.get("by_year_named", _compute_stats_by_year_named)
+    repli de celle-ci. Servie depuis la mémoire (DASHBOARD_TTL_S).
+
+    The library series is the shared library, the same for every key. The two matrices are
+    per scenario: a user key receives its own scenarios' rows only, under their names read
+    now (`visible_scenarios_sql`), rebuilt from the cached rows; the scenarios of the other
+    users, and those of the master key, are not in its answer at all."""
+    cached = DASHBOARD_CACHE.get("by_year_named", _compute_stats_by_year_named)
+    visible, vparams = visible_scenarios_sql(request, owner="owner_user_id")
+    if visible == "TRUE":
+        return cached["payload"]
+    with engine.connect() as conn:
+        names = {str(r["id"]): r["name"] for r in conn.execute(
+            text(f"SELECT id, name FROM user_scenarios WHERE {visible}"), vparams).mappings().all()}
+    heatmap, scenario_year = build_scenario_matrices(
+        (r for r in cached["rows"] if str(r["scenario_id"]) in names), names)
+    return {**cached["payload"], "scenario_by_year": scenario_year,
+            "heatmap_scenario_source": heatmap}
 
 
 # ─── Endpoint : maintenance du corpus (purge doublons + normalisation chunks) ─

@@ -7,9 +7,10 @@ Findings of the 28 October audit pinned here:
   none had an index in steady state. Each now reads a PARTIAL index whose predicate is the
   selection's own text; an index built from a rule carries the digest of the rule in its
   name, so a changed rule builds a new index instead of silently missing the old one.
-- A7-29 and the index part of A2-06: the alert digests find a scenario's articles by the
-  legacy `scenario_type` (now a partial index), and the live panel asks whether its results
-  are already in the library by `LOWER(external_id)` (now an expression index).
+- A7-29 and the index part of A2-06: the alert digests found a scenario's articles by the
+  legacy `scenario_type` (a partial index; since A10-36 they read the links alone, and no
+  request reads that index), and the live panel asks whether its results are already in the
+  library by `LOWER(external_id)` (now an expression index).
 - A4-06: `ix_article_scenarios_scenario` (the head of the primary key) and
   `ix_litdoc_is_duplicate` (a boolean false on nearly every row) are dropped; the boot-time
   `title_norm` UPDATE runs only when a row lacks its key.
@@ -41,7 +42,6 @@ from api import alerts as A
 from api import enrichment as E
 from api import schema_boot as SB
 from api import sources as SRC
-from conftest import ensure_document_columns
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -225,7 +225,8 @@ def test_the_two_reads_have_their_indexes_and_the_stale_ones_go():
     lib = dict(SB.LIBRARY_INDEXES)
     assert lib["ix_litdoc_scenario_type"].endswith(
         "ON literature_document (scenario_type) WHERE scenario_type IS NOT NULL")
-    assert "WHERE d.scenario_type = :sid" in A._ARRIVALS_CTE
+    # The digests read the links alone (audit A10-36): the legacy column is read by no request.
+    assert "scenario_type" not in A._ARRIVALS_CTE
     assert "LOWER(external_id) = ANY(CAST(:eids AS text[]))" in SRC.library_check_sql()
     for ddl in lib.values():
         assert ddl.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
@@ -245,13 +246,6 @@ def test_the_two_reads_have_their_indexes_and_the_stale_ones_go():
 
 # ── Against a database: the planner reads the new indexes ────────────────────
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
 
 @contextmanager
 def _statements():
@@ -269,43 +263,23 @@ def _statements():
 
 
 @pytest.fixture()
-def indexed(db_conn):
-    """The worker's and the two reads' indexes, built on the suite's tables, dropped after."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
-    with db_conn.cursor() as cur:
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunks = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("doi", "TEXT"), ("external_id", "TEXT"),
-                         ("scenario_type", "VARCHAR(128)"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("abstract_backfill_attempted", "BOOLEAN DEFAULT FALSE"),
-                         ("pico_fulltext_attempted", "BOOLEAN DEFAULT FALSE"),
-                         ("pico_attempts", "INTEGER DEFAULT 0"), ("title_norm", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("assigned_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("embedding", "TEXT"), ("embedding_attempts", "INTEGER DEFAULT 0"),
-                         ("content", "TEXT"), ("chunk_type", "TEXT")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            SB._ensure_scenario_settings_table()
+def indexed(db_conn, engine):
+    """The worker's and the two reads' indexes, as the startup built them on the session's
+    tables: each one is there and valid (`_ensure_concurrent_index` finds it, "ok")."""
     built = [(n, d) for n, d, _p in SB.worker_indexes()] + list(SB.LIBRARY_INDEXES)
     built.append((SB.DOI_LOWER_INDEX, SB._DOI_LOWER_INDEX_SQL))
     for name, ddl in built:
         assert SB._ensure_concurrent_index(name, ddl) == "ok", name
     with db_conn.cursor() as cur:
+        # A library, not an empty table: on an empty one every index costs the same, and the
+        # planner may answer a read through any index its WHERE can use (the title index on
+        # `project_context`, say) instead of the one built for it.
+        cur.execute("INSERT INTO literature_document (id, title, source, project_context, external_id,"
+                    " doi, title_norm) SELECT g, 'Paper ' || g, 'pubmed', 'literev', 'pmid:' || g,"
+                    " '10.1/' || g, 'paper ' || g FROM generate_series(1000001, 1003000) g")
         cur.execute("ANALYZE literature_document")
         cur.execute("ANALYZE document_chunk")
-    yield db_conn
-    with db_conn.cursor() as cur:
-        for name, _ddl in built:
-            if name != SB.DOI_LOWER_INDEX:
-                cur.execute(f"DROP INDEX IF EXISTS {name}")
-        if created_chunks:
-            cur.execute("DROP TABLE document_chunk")
+    return db_conn
 
 
 def _plan(sql: str, params: dict) -> str:
@@ -327,9 +301,11 @@ def test_the_worker_selections_and_the_library_check_read_the_new_indexes(indexe
     assert by_prefix[SB.PICO_TODO_INDEX_PREFIX] in plan, plan
     plan = _plan(SRC.library_check_sql(), {"eids": ["pmid:1", "https://openalex.org/w1"], "dois": ["10.1/a"]})
     assert "ix_litdoc_external_id_lower" in plan and "ix_litdoc_doi_lower" in plan, plan
+    # The digests' arrivals read the links by their scenario, never the library by its legacy
+    # column (audit A10-36).
     plan = _plan(f"{A._ARRIVALS_CTE} SELECT COUNT(*) FROM first_arrival f WHERE {A._IS_NEW}",
                  {"sid": "usr-wp17-alerts", "since": None})
-    assert "ix_litdoc_scenario_type" in plan or "ix_literature_document_scenario_type" in plan, plan
+    assert "scenario_type" not in plan, plan
 
 
 def test_the_title_backfill_reads_one_index_when_there_is_nothing_to_fill(indexed):
@@ -355,8 +331,6 @@ def test_the_title_backfill_reads_one_index_when_there_is_nothing_to_fill(indexe
     finally:
         with main.engine.begin() as c:
             c.execute(text("DELETE FROM literature_document WHERE id = :d"), {"d": doc})
-        with indexed.cursor() as cur:
-            cur.execute("DROP INDEX IF EXISTS ix_litdoc_title_norm_missing")
 
 
 def test_a_stale_index_is_dropped_and_a_superseded_rule_index_too(indexed):

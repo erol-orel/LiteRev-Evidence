@@ -176,17 +176,12 @@ IDS = ("usr-dry-new", "usr-dry-old", "usr-dry-nopipe", "usr-dry-ranked", "usr-dr
 
 @pytest.fixture()
 def dry(db_conn, monkeypatch):
-    import main
     from api import scenarios as SC
     from api import schema_boot as SB
     with db_conn.cursor() as cur:
-        main._ensure_user_scenarios_table()
         SC._ensure_pipeline_done_at()
         for sid in IDS:
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
         for sid in IDS:
             cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
         # Searched unranked, then scored by its pipeline: the 100,675-article scenario the first

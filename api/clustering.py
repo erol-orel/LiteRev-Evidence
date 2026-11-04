@@ -18,7 +18,8 @@ from typing import Any
 from fastapi import Depends, Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger, require_api_key_if_forced, register_job_registry
+from .core import (_norm_lang, app, engine, logger, may_spend, require_api_key_if_forced,
+                   register_job_registry)
 from .documents import _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_tail_sql)
@@ -878,7 +879,8 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
             cached = _served_from_memory(_clustering_jobs.get(scenario_id))
         if cached:
             if (_clusters_have_lang(cached, want) or not cached.get("clusters")
-                    or not os.getenv("OPENAI_API_KEY") or _summaries_given_up(cached, want)):
+                    or not os.getenv("OPENAI_API_KEY") or _summaries_given_up(cached, want)
+                    or not may_spend()):
                 # Servi tel quel, y compris quand les résumés ont manqué trois passes de
                 # suite : l'affichage ne relance plus une passe payante (audit A7-15) ; le
                 # payload le dit, et un rafraîchissement forcé repart de zéro.
@@ -894,6 +896,10 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
                     threading.Thread(target=_relocalize_clustering_background,
                                      args=(scenario_id, cached, want), daemon=True).start()
             return _clustering_running_payload(scenario_id, want)
+    if not may_spend():
+        # Nothing stored, and a read-only key starts no computation (UMAP, HDBSCAN and the
+        # paid cluster summaries): it reads the status, "not started" or the one running.
+        return get_user_scenario_clustering_status(scenario_id, lang)
     # ── UN seul calcul à la fois, `force_refresh` compris ───────────────────
     # `or force_refresh` passait OUTRE le verrou : chaque appel avec
     # force_refresh=true démarrait un fil de plus, sans borne, chacun refaisant

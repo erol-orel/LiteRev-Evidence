@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import llm_usage
+from conftest import WRITE_HEADERS
 
 TEN = "daily OpenAI budget reached ($10.00 of $10.00 today); calls resume at midnight Geneva time"
 
@@ -465,7 +466,7 @@ def test_the_report_says_what_the_day_cost_and_when_it_resets(usage_table):
 def test_get_llm_usage_serves_the_cost_figures(usage_table):
     from fastapi.testclient import TestClient
     import main
-    body = TestClient(main.app).get("/llm-usage", headers={"X-API-Key": "test-write-key"}).json()
+    body = TestClient(main.app).get("/llm-usage", headers=WRITE_HEADERS).json()
     assert {"cost_today_usd", "daily_cost_budget_usd", "budget_resets_at",
             "chat_cost_today_usd", "embedding_cost_today_usd"} <= set(body)
     assert all("estimated_usd" in r for r in body["by_purpose"])
