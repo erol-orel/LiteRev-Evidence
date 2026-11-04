@@ -43,7 +43,7 @@ ALLOWED_DATES = {
 }
 #: A raw slice kept as the fallback of `formatDate`, for a value it cannot read.
 ALLOWED_SLICES = {
-    ("frontend/src/components/ScenarioDetailPage.tsx", "formatDate(r.published_at, lang, undefined, r.published_at.slice(0, 10))"),
+    ("frontend/src/components/scenario/SituationReportsSection.tsx", "formatDate(r.published_at, lang, undefined, r.published_at.slice(0, 10))"),
 }
 
 

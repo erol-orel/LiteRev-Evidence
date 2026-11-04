@@ -24,8 +24,12 @@ describe("the pollers of the interface", () => {
   });
 
   it("follow a job of the server with pollJob in every screen that waits for one", () => {
-    for (const name of ["App.tsx", "ExtractionSection.tsx", "ReadinessStrip.tsx", "ScenarioDetailPage.tsx",
-                        "RecommendedActions.tsx", "useEmbeddingStatus.ts"]) {
+    // The scenario page is a shell and one module per section since WP-37: each section that
+    // waits for a job is named here.
+    for (const name of ["App.tsx", "ExtractionSection.tsx", "ReadinessStrip.tsx", "CorpusSection.tsx",
+                        "ThresholdSection.tsx", "EvidencesSection.tsx", "ClusteringSection.tsx",
+                        "KnowledgeGraphSection.tsx", "VariablesSection.tsx", "ModelMonitorSection.tsx",
+                        "EnrichmentSection.tsx", "RecommendedActions.tsx", "useEmbeddingStatus.ts"]) {
       expect(source(name), name).toMatch(/\bpollJob\(/);
     }
     // The rebuild of the readiness strip: no loop of 120 reads of 4 s any more.

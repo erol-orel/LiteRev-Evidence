@@ -709,7 +709,7 @@ A lean React 19 + Vite + TypeScript + Tailwind SPA. Deliberately minimal: **no
 router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
 **hand-rolled i18n** (no i18n dependency). Most of the UI lives in two large files,
 `frontend/src/App.tsx` (about 3,700 lines) and
-`frontend/src/components/ScenarioDetailPage.tsx` (about 2,500 lines); the API client
+`frontend/src/components/ScenarioDetailPage.tsx` (about 500 lines); the API client
 `frontend/src/lib/api.ts` (about 6,200 lines) and the panels of `frontend/src/components/`
 hold the rest.
 

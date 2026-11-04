@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
+import { ScenarioDetailPage } from "./components/ScenarioDetailPage";
+import { EnrichmentSection } from "./components/scenario/EnrichmentSection";
 import { RecommendedActions } from "./components/RecommendedActions";
 import { TerrainView } from "./components/TerrainView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
