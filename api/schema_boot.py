@@ -1586,6 +1586,14 @@ def budget_pause_resumes_alone(scenario_id: str) -> bool:
         return False
 
 
+def interrupted_message(lang: str | None = None) -> str:
+    """What a pipeline or a search a restart cut, and that is not relaunched, says: the job
+    `_mark_orphan_stopped` leaves in memory, and the status the routes build from the
+    columns once that job is gone (`scenarios.pipeline_status_from_row`)."""
+    return _msg(lang, "Interrompu par un redémarrage du serveur : relancez-le depuis le scénario.",
+                "Interrupted by a restart of the server: relaunch it from the scenario.")
+
+
 def _mark_orphan_stopped(scenario_id: str, lang: str | None = None) -> None:
     """Un pipeline ou une recherche que le redémarrage a tués et qu'on ne relance pas : en
     base, failed (la recherche error), donc hors de GET /activity ; en mémoire, un job en
@@ -1625,8 +1633,7 @@ def _mark_orphan_stopped(scenario_id: str, lang: str | None = None) -> None:
                            {"sid": scenario_id})
         except Exception as _e:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"populate_interrupted_at {scenario_id}: {_e}")
-    _why = _msg(lang, "Interrompu par un redémarrage du serveur : relancez-le depuis le scénario.",
-                "Interrupted by a restart of the server: relaunch it from the scenario.")
+    _why = interrupted_message(lang)
     if _before["pipeline_status"] in ("running", "starting"):
         with _pipeline_jobs_lock:
             _user_scenario_pipeline_jobs[scenario_id] = {
