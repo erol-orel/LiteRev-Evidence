@@ -1,5 +1,15 @@
 # Migration 1 - `scenario_type` → `article_scenarios` (Way B)
 
+> **Status, 4 November 2026: finished, archived.** Every read of a scenario's membership goes
+> through `article_scenarios`. The plan's last box said that no reader depended on
+> `literature_document.scenario_type` any more; that was not true until 4 November 2026,
+> when the alert digests, the last reader, stopped reading it (`api/alerts.py`,
+> `_ARRIVALS_CTE`, audit A10-36). The column stays in the schema, written only when a caller
+> of `POST /documents` passes it; dropping it is a decision of its own. `POST /search`, named
+> below, is gone (the deploy's smoke test reads `/corpus/fulltext-stats`). The line numbers
+> below are those of the single `main.py` of June 2026: the code now lives in the `api/`
+> package (`docs/ARCHITECTURE.md`, section 5).
+
 **Decision:** the ~29 endpoints that scope by `d.scenario_type = :sid` ("ingestion
 membership") will switch to **scored membership via `article_scenarios`** ("Way B"),
 **gated on a before/after review against a real data copy.**

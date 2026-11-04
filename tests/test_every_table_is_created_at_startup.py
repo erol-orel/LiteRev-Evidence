@@ -7,9 +7,10 @@ Findings of the 28 October audit pinned here:
   none had an index in steady state. Each now reads a PARTIAL index whose predicate is the
   selection's own text; an index built from a rule carries the digest of the rule in its
   name, so a changed rule builds a new index instead of silently missing the old one.
-- A7-29 and the index part of A2-06: the alert digests find a scenario's articles by the
-  legacy `scenario_type` (now a partial index), and the live panel asks whether its results
-  are already in the library by `LOWER(external_id)` (now an expression index).
+- A7-29 and the index part of A2-06: the alert digests found a scenario's articles by the
+  legacy `scenario_type` (a partial index; since A10-36 they read the links alone, and no
+  request reads that index), and the live panel asks whether its results are already in the
+  library by `LOWER(external_id)` (now an expression index).
 - A4-06: `ix_article_scenarios_scenario` (the head of the primary key) and
   `ix_litdoc_is_duplicate` (a boolean false on nearly every row) are dropped; the boot-time
   `title_norm` UPDATE runs only when a row lacks its key.
@@ -225,7 +226,8 @@ def test_the_two_reads_have_their_indexes_and_the_stale_ones_go():
     lib = dict(SB.LIBRARY_INDEXES)
     assert lib["ix_litdoc_scenario_type"].endswith(
         "ON literature_document (scenario_type) WHERE scenario_type IS NOT NULL")
-    assert "WHERE d.scenario_type = :sid" in A._ARRIVALS_CTE
+    # The digests read the links alone (audit A10-36): the legacy column is read by no request.
+    assert "scenario_type" not in A._ARRIVALS_CTE
     assert "LOWER(external_id) = ANY(CAST(:eids AS text[]))" in SRC.library_check_sql()
     for ddl in lib.values():
         assert ddl.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
@@ -300,9 +302,11 @@ def test_the_worker_selections_and_the_library_check_read_the_new_indexes(indexe
     assert by_prefix[SB.PICO_TODO_INDEX_PREFIX] in plan, plan
     plan = _plan(SRC.library_check_sql(), {"eids": ["pmid:1", "https://openalex.org/w1"], "dois": ["10.1/a"]})
     assert "ix_litdoc_external_id_lower" in plan and "ix_litdoc_doi_lower" in plan, plan
+    # The digests' arrivals read the links by their scenario, never the library by its legacy
+    # column (audit A10-36).
     plan = _plan(f"{A._ARRIVALS_CTE} SELECT COUNT(*) FROM first_arrival f WHERE {A._IS_NEW}",
                  {"sid": "usr-wp17-alerts", "since": None})
-    assert "ix_litdoc_scenario_type" in plan or "ix_literature_document_scenario_type" in plan, plan
+    assert "scenario_type" not in plan, plan
 
 
 def test_the_title_backfill_reads_one_index_when_there_is_nothing_to_fill(indexed):

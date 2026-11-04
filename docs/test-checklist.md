@@ -1,5 +1,11 @@
 # What to test, 2026-10-08
 
+> **Status, 4 November 2026: a dated checklist, kept as it was written.** Two of its premises no
+> longer hold. Every route needs a key since 31 October 2026, reads and downloads included (items
+> 29 and 31 below; docs/ops-runbook.md, section 22). And its open items (section H, with items 16,
+> 26, 28 and 35) were checked against the code and moved to docs/ops-runbook.md, section 27
+> ("Known issues"), which says which of them are closed and which remain.
+
 Everything below is merged to `main` and deployed. Two bodies of work landed the same afternoon from
 two separate sessions, so this list covers both, plus the HPAI scenario specifically.
 
