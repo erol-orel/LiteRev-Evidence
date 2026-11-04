@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
-  errorText,  fetchModelEvidence, fetchVariableGap, fetchVariablesOfInterest, hasApiKey,
+  errorText, fetchModelEvidence, fetchVariableGap, fetchVariablesOfInterest, hasApiKey,
   runExtractionForNewVariables, variablesOfInterestExportUrl,
 } from "../lib/api";
 import type {

@@ -2,10 +2,13 @@ import React from "react";
 import { AlertTriangle, Check, Clock, HelpCircle, Loader2, Minus, RefreshCw } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
-  errorText,  fetchRebuildStatus, fetchScenarioOutputs, hasApiKey, rebuildScenarioOutputs,
+  errorText, fetchRebuildStatus, fetchScenarioOutputs, hasApiKey, rebuildScenarioOutputs,
 } from "../lib/api";
 import type { ScenarioOutput, ScenarioOutputs } from "../lib/api";
 import { outputsShown, useCrossEncoderOn } from "../lib/crossEncoder";
+import { pollJob, type PollHandle } from "../lib/poll";
+
+const REBUILD_POLL_MS = 4000;
 
 /** Ce que ce scénario devrait contenir, et ce qu'il contient.
  *
@@ -31,6 +34,9 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [note, setNote] = React.useState<string | null>(null);
+  // The rebuild being followed: it stops with the strip.
+  const follow = React.useRef<PollHandle<unknown> | null>(null);
+  React.useEffect(() => () => follow.current?.cancel(), []);
 
   const load = React.useCallback(() => (
     fetchScenarioOutputs(scenarioId, currentLang()).then(setData).catch(() => {})
@@ -59,18 +65,28 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
       }
       setNote(T("rebuild.started").replace("{n}", String((out.started || []).length)));
       // On suit le travail, puis on relit l'état DEPUIS LA BASE : c'est elle qui dit ce
-      // qui existe, et non le message de celui qui vient de le lancer.
-      for (let i = 0; i < 120; i++) {
-        await new Promise((r) => setTimeout(r, 4000));
-        const st = await fetchRebuildStatus(scenarioId).catch(() => null);
-        if (!st || st.status !== "running") {
-          const failed = Object.entries(st?.steps || {})
-            .filter(([, v]) => v.status === "error").map(([k]) => k);
-          setNote(failed.length ? T("rebuild.partly").replace("{what}", failed.join(", "))
-            : T("rebuild.done"));
-          break;
-        }
-        if (st.current) setNote(T("rebuild.running").replace("{what}", st.current));
+      // qui existe, et non le message de celui qui vient de le lancer. The rules of every
+      // poll (`pollJob`): no cap of eight minutes, and a status that could not be read is
+      // no longer taken for "done".
+      follow.current?.cancel();
+      const job = pollJob({
+        intervalMs: REBUILD_POLL_MS,
+        read: () => fetchRebuildStatus(scenarioId),
+        running: (st) => st.status === "running",
+        onStatus: (st) => {
+          if (st.status === "running" && st.current) setNote(T("rebuild.running").replace("{what}", st.current));
+        },
+      });
+      follow.current = job;
+      const end = await job.promise;
+      if (end.kind === "cancelled") return;
+      if (end.kind === "lost") {
+        setNote(t("jobs.lostContact"));
+      } else {
+        const failed = Object.entries(end.status.steps || {})
+          .filter(([, v]) => v.status === "error").map(([k]) => k);
+        setNote(failed.length ? T("rebuild.partly").replace("{what}", failed.join(", "))
+          : T("rebuild.done"));
       }
       await load();
     } catch (e) {

@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, ChevronDown, ChevronUp, Download, FileText, Upload } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
-  errorText,  addCodebookSynonym, codebookExportUrl, fetchCodebook, fetchCodebookTemplates,
+  errorText, addCodebookSynonym, codebookExportUrl, fetchCodebook, fetchCodebookTemplates,
   fetchUnmappedLabelsUpTo, hasApiKey, importCodebookCsv, loadCodebookTemplate,
   readCodebookAnnex, resetCodebook, writeCodebook,
 } from "../lib/api";

@@ -44,7 +44,6 @@ import {
   type CorpusMaintenanceReport,
   fetchSearchStrategy,
   type SearchStrategy,
-  fetchScoringQuestionFor,
   fetchSourceQueryPlanFor,
   type SourceQueryPlan,
   populateUserScenario,
@@ -83,8 +82,9 @@ import {
   type RelevantExportFormat,
   type ScenarioCorpus,
 } from "./lib/api";
-import { pollDelay, pollJob, POLL_MAX_ERRORS } from "./lib/poll";
+import { pollDelay, pollJob, POLL_MAX_ERRORS, type PollHandle } from "./lib/poll";
 import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
+import { QUESTION_MIN_CHARS, useScoringQuestion } from "./lib/useScoringQuestion";
 import { QueryProposal } from "./components/QueryProposal";
 import { SourcePlanPanel } from "./components/SourcePlanPanel";
 import { SearchRerankChip, SearchRerankNotice } from "./components/SearchRerank";
@@ -117,6 +117,14 @@ const PAGE_SIZE = 20;
 // filters (`_source_query_hash`, api/pipeline.py): the field stays, so that a search finds
 // the answers cached for the same search before.
 const SEARCH_FILTERS = { projectContext: "literev" } as const;
+// The header's activity is read every 5 s while something runs, every 30 s otherwise.
+const ACTIVITY_BUSY_MS = 5000;
+const ACTIVITY_IDLE_MS = 30_000;
+// A scenario card follows its pipeline every 5 s (every 15 s after five minutes, `pollJob`).
+const PIPELINE_POLL_MS = 5000;
+// After the search, the list waits this long for the cross-encoder's order before it shows
+// itself, and says the refined order is still coming (`followRerank`).
+const RERANK_WAIT_MS = 80_000;
 // Nombre d'articles téléchargés pour la page de résultats : les plus pertinents du
 // corpus (ordre serveur). Le corpus complet reste consultable dans le scénario.
 const SEARCH_TOP_N = 200;
@@ -1959,7 +1967,7 @@ export default function App() {
   const [saveSearchName, setSaveSearchName] = useState("");
   const [showSaveDialog, setShowSaveDialog] = useState(false);
   const [pipelineStatuses, setPipelineStatuses] = useState<Record<string, UserScenarioPipelineStatus>>({});
-  const pipelinePollRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const pipelinePollRef = useRef<Record<string, PollHandle<UserScenarioPipelineStatus>>>({});
 
   // ── Activité globale : recherches / pipelines en cours, visibles sur TOUTES les pages ──
   // Une recherche continue côté serveur quand on change d'onglet ; sans cet indicateur
@@ -1968,6 +1976,8 @@ export default function App() {
   // de l'activité, toutes les 30 s sinon, et immédiatement quand une recherche démarre
   // ici (currentSearchSid). Quand un élément disparaît de la liste, il vient de se
   // terminer : on le signale avec son compte final et on recharge la liste.
+  // Not while the tab is hidden: a tab left open in the background read /activity every
+  // 30 s for nobody (audit A9-25). It reads again as soon as it is shown.
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [finishedActivity, setFinishedActivity] = useState<ActivityItem[]>([]);
   const [currentSearchSid, setCurrentSearchSid] = useState<string | null>(null);
@@ -1976,35 +1986,36 @@ export default function App() {
   const activityRef = useRef<ActivityItem[]>([]);
   useEffect(() => {
     let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = () => {
-      fetchActivity()
-        .then((a) => {
-          if (!alive) return;
-          const now = a.running ?? [];
-          const nowIds = new Set(now.map((x) => x.scenario_id));
-          const ended = activityRef.current.filter((x) => !nowIds.has(x.scenario_id));
-          if (ended.length > 0) {
-            fetchUserScenarios()
-              .then((data) => {
-                if (!alive) return;
-                setUserScenarios(data);
-                const counts = new Map(data.map((u) => [u.id, u.articleCount]));
-                setFinishedActivity((prev) => [
-                  ...ended.map((e) => ({ ...e, article_count: counts.get(e.scenario_id) ?? e.article_count })),
-                  ...prev.filter((p) => !ended.some((e) => e.scenario_id === p.scenario_id)),
-                ].slice(0, 5));
-              })
-              .catch(() => { if (alive) setFinishedActivity((prev) => [...ended, ...prev].slice(0, 5)); });
-          }
-          activityRef.current = now;
-          setActivity(now);
-          timer = setTimeout(tick, now.length > 0 ? 5000 : 30000);
-        })
-        .catch(() => { if (alive) timer = setTimeout(tick, 30000); });
-    };
-    tick();
-    return () => { alive = false; if (timer) clearTimeout(timer); };
+    const job = pollJob({
+      intervalMs: ACTIVITY_IDLE_MS, firstDelayMs: 0, pauseWhileHidden: true,
+      // It follows the server for as long as the page is open: an API restarting during a
+      // deploy does not end it.
+      maxErrors: Infinity,
+      running: () => true,
+      delayAfter: (a) => ((a?.running ?? []).length > 0 ? ACTIVITY_BUSY_MS : ACTIVITY_IDLE_MS),
+      read: fetchActivity,
+      onStatus: (a) => {
+        const now = a.running ?? [];
+        const nowIds = new Set(now.map((x) => x.scenario_id));
+        const ended = activityRef.current.filter((x) => !nowIds.has(x.scenario_id));
+        if (ended.length > 0) {
+          fetchUserScenarios()
+            .then((data) => {
+              if (!alive) return;
+              setUserScenarios(data);
+              const counts = new Map(data.map((u) => [u.id, u.articleCount]));
+              setFinishedActivity((prev) => [
+                ...ended.map((e) => ({ ...e, article_count: counts.get(e.scenario_id) ?? e.article_count })),
+                ...prev.filter((p) => !ended.some((e) => e.scenario_id === p.scenario_id)),
+              ].slice(0, 5));
+            })
+            .catch(() => { if (alive) setFinishedActivity((prev) => [...ended, ...prev].slice(0, 5)); });
+        }
+        activityRef.current = now;
+        setActivity(now);
+      },
+    });
+    return () => { alive = false; job.cancel(); };
   }, [currentSearchSid]);
   const openActivity = (a: ActivityItem) => {
     // La recherche lancée depuis cette session a ses résultats sur l'onglet Recherche ;
@@ -2052,13 +2063,15 @@ export default function App() {
   // plongement ni le cross-encoder ne lisent une stratégie booléenne : ils comparent un
   // article à une QUESTION. Elle est donc PROPOSÉE ici, pendant que la stratégie est
   // encore modifiable, elle part avec le scénario, et l'onglet Stratégie la rouvre ensuite.
-  const [scoringQuestion, setScoringQuestion] = useState<string | null>(null);
-  const [scoringQuestionLoading, setScoringQuestionLoading] = useState(false);
+  // Asked when the reviewer leaves the query field, or at launch: once per text, never
+  // without a key (lib/useScoringQuestion.ts).
+  const {
+    question: scoringQuestion, loading: scoringQuestionLoading, byReviewer: questionByReviewer,
+    ask: askScoringQuestion, forLaunch: questionForLaunch, keep: keepScoringQuestion,
+    queryChanged: scoringQueryChanged,
+  } = useScoringQuestion();
   const [questionEditing, setQuestionEditing] = useState(false);
   const [questionDraft, setQuestionDraft] = useState("");
-  // La phrase vient-elle de l'utilisateur ? Un ref et non un état : la proposition
-  // automatique le LIT sans se relancer quand il change.
-  const questionIsReviewersRef = useRef(false);
   // Une correction PROPOSÉE pour la requête saisie (parenthèses ou guillemets déséquilibrés,
   // opérateurs sans sens...) : affichée, et la recherche attend le choix de l'utilisateur.
   // Rien ne change sans son accord ; « garder ma requête » la lance telle que saisie.
@@ -2080,25 +2093,18 @@ export default function App() {
   // requête booléenne à planifier, et le plan du scénario le dira après.
   useEffect(() => {
     const q = query.trim();
-    if (q.length < 60) { setSourcePlan(null); setScoringQuestion(null); return; }
+    // The scoring question of an older text is no longer asked; it is asked again when the
+    // field is left, or at launch.
+    scoringQueryChanged(q);
+    if (q.length < QUESTION_MIN_CHARS) { setSourcePlan(null); return; }
     let alive = true;
     const timer = window.setTimeout(() => {
       fetchSourceQueryPlanFor(q)
         .then(p => { if (alive) setSourcePlan(p); })
         .catch(() => { if (alive) setSourcePlan(null); });
-      // La question sur laquelle les deux scores jugeront, PROPOSÉE au même moment que le
-      // plan, pendant que tout est encore modifiable. Jamais par-dessus une phrase que
-      // l'utilisateur a réécrite : la sienne gagne, et seul le bouton en redemande une.
-      if (!questionIsReviewersRef.current) {
-        setScoringQuestionLoading(true);
-        fetchScoringQuestionFor(q)
-          .then(r => { if (alive) setScoringQuestion(r.question); })
-          .catch(() => { if (alive) setScoringQuestion(null); })
-          .finally(() => { if (alive) setScoringQuestionLoading(false); });
-      }
     }, 700);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [query]);
+  }, [query, scoringQueryChanged]);
   // Panneau de progression pendant la recherche (~30 s avec les APIs en direct) :
   // informe l'utilisateur de l'étape en cours pour qu'il patiente sereinement.
   const [searchPhase, setSearchPhase] = useState<'idle' | 'translating' | 'searching'>('idle');
@@ -2156,7 +2162,7 @@ export default function App() {
   // le cleanup à dessein, pour stopper les intervalles RÉELLEMENT en cours.
   useEffect(() => {
     return () => {
-      Object.values(pipelinePollRef.current).forEach((id) => clearInterval(id));
+      Object.values(pipelinePollRef.current).forEach((job) => job.cancel());
       pipelinePollRef.current = {};
     };
   }, []);
@@ -2407,6 +2413,9 @@ export default function App() {
       // utilisée est celle saisie, ou la correction proposée si l'utilisateur l'accepte.
       let usedQuery = query.trim();
       let strategy: SearchStrategy | null = null;
+      // The scoring question of this very text, asked now when it was not asked on leaving
+      // the field, while the strategy is translated: it travels with the scenario.
+      const launchQuestion = questionForLaunch(usedQuery);
       setSearchPhase('translating');
       setTranslatingQuery(true);
       try {
@@ -2438,6 +2447,8 @@ export default function App() {
       // helper booléen). On crée le scénario, on construit le corpus (requête
       // booléenne sur base locale ∪ sources live, toujours exhaustive), puis on lit le
       // corpus et on l'affiche. Plus de "preview" divergente.
+      const launched = await launchQuestion;
+      if (activeSearchRef.current !== mySearch) return;
       const _sub = buildSubQueries(usedQuery);
       const newScenario = await createUserScenario({
         // Nom par défaut = l'expression COMPLÈTE (facettes + ET/OU), pas seulement
@@ -2451,10 +2462,7 @@ export default function App() {
         search_strategy: strategy ?? undefined,
         // La question LUE à l'écran part avec le scénario : ce sur quoi les scores
         // jugeront est ce que l'utilisateur a vu, et a pu réécrire, avant de chercher.
-        ...(scoringQuestion
-            ? { scoring_question: scoringQuestion,
-                scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
-            : {}),
+        ...(launched ? { scoring_question: launched.question, scoring_question_by: launched.by } : {}),
         ...(_sub ? { sub_queries: _sub, combinator } : {}),
       });
       const sid = newScenario.id;
@@ -2595,16 +2603,17 @@ export default function App() {
       let rerankStill = false;
       if (reachedDone && refines) {
         setSearchFinalizing(true);
-        for (let j = 0; j < 40; j++) {
-          let rerank: string = 'done';
-          try {
-            const st = await fetchUserScenarioPopulateStatus(sid);
-            rerank = st.rerank_status ?? 'done';
-          } catch { rerank = 'done'; }
-          rerankStill = rerank === 'running';
-          if (!rerankStill) break;
-          await new Promise((r) => setTimeout(r, 2000));
-        }
+        // Read every 2 s (`pollJob`) for RERANK_WAIT_MS at most: still running then, the
+        // list shows and `followRerank` takes over. Contact lost: the list shows as well.
+        const wait = pollJob({
+          intervalMs: 2000, firstDelayMs: 0,
+          read: () => fetchUserScenarioPopulateStatus(sid),
+          running: (st) => st.rerank_status === 'running',
+        });
+        const cap = setTimeout(() => wait.cancel(), RERANK_WAIT_MS);
+        const out = await wait.promise;
+        clearTimeout(cap);
+        rerankStill = out.kind === "cancelled";
         setSearchFinalizing(false);
       }
       if (stopped) {
@@ -2676,42 +2685,43 @@ export default function App() {
   }
 
   function _pollPipelineStatus(scenarioId: string) {
-    // Polling de statut d'un pipeline en cours. Nettoyer un poll précédent pour ce
-    // scénario AVANT d'en assigner un nouveau, sinon l'ancien setInterval fuit
-    // (orphelin) et double les requêtes/setState. Partagé entre le lancement depuis
-    // cette session et les pipelines déjà en cours au chargement de la liste (sinon,
-    // après un rechargement de page, la carte affichait un article_count provisoire
-    // sans dire qu'un pipeline tournait).
-    if (pipelinePollRef.current[scenarioId]) {
-      clearInterval(pipelinePollRef.current[scenarioId]);
-    }
-    const pollInterval = setInterval(() => {
-      fetchUserScenarioPipelineStatus(scenarioId)
-        .then(status => {
-          setPipelineStatuses(prev => ({ ...prev, [scenarioId]: status }));
-          if (status.overall_status === 'done' || status.overall_status === 'error' || status.overall_status === 'not_started') {
-            clearInterval(pollInterval);
-            delete pipelinePollRef.current[scenarioId];
-            // Rafraîchir la liste des scénarios pour mettre à jour article_count
-            fetchUserScenarios().then(data => {
-              setUserScenarios(data);
-              setSavedSearches(data.map(u => ({
-                id: u.id, query: u.query, mode: u.mode,
-                timestamp: u.created_at ? new Date(u.created_at).getTime() : Date.now(),
-                // Afficher article_count (corpus réel) si disponible, sinon result_count (snapshot recherche)
-                resultCount: u.articleCount > 0 ? u.articleCount : (u.resultCount ?? u.result_count ?? 0),
-                name: u.title !== u.query ? u.title : undefined,
-                pinned: u.pinned,
-                subQueries: u.sub_queries ?? null,
-                combinator: u.combinator ?? null,
-                excludePreprints: u.filters?.exclude_preprints === true,
-              })));
-            }).catch(console.warn);
-          }
-        })
-        .catch(console.warn);
-    }, 5000);
-    pipelinePollRef.current[scenarioId] = pollInterval;
+    // Polling de statut d'un pipeline en cours. Arrêter un poll précédent pour ce
+    // scénario AVANT d'en assigner un nouveau, sinon l'ancien continue (orphelin) et
+    // double les requêtes/setState. Partagé entre le lancement depuis cette session et
+    // les pipelines déjà en cours au chargement de la liste (sinon, après un rechargement
+    // de page, la carte affichait un article_count provisoire sans dire qu'un pipeline
+    // tournait). The rules of every poll (`pollJob`): every 5 s, every 15 s after five
+    // minutes. It never gives up while the pipeline runs, as before: a read failing while
+    // the API restarts for a deploy would otherwise leave the card on its last step.
+    pipelinePollRef.current[scenarioId]?.cancel();
+    const job = pollJob({
+      intervalMs: PIPELINE_POLL_MS,
+      maxErrors: Infinity,
+      read: () => fetchUserScenarioPipelineStatus(scenarioId),
+      running: (status) => !(status.overall_status === 'done' || status.overall_status === 'error'
+                             || status.overall_status === 'not_started'),
+      onStatus: (status) => setPipelineStatuses(prev => ({ ...prev, [scenarioId]: status })),
+    });
+    pipelinePollRef.current[scenarioId] = job;
+    void job.promise.then((out) => {
+      if (pipelinePollRef.current[scenarioId] === job) delete pipelinePollRef.current[scenarioId];
+      if (out.kind !== "done") return;
+      // Rafraîchir la liste des scénarios pour mettre à jour article_count
+      fetchUserScenarios().then(data => {
+        setUserScenarios(data);
+        setSavedSearches(data.map(u => ({
+          id: u.id, query: u.query, mode: u.mode,
+          timestamp: u.created_at ? new Date(u.created_at).getTime() : Date.now(),
+          // Afficher article_count (corpus réel) si disponible, sinon result_count (snapshot recherche)
+          resultCount: u.articleCount > 0 ? u.articleCount : (u.resultCount ?? u.result_count ?? 0),
+          name: u.title !== u.query ? u.title : undefined,
+          pinned: u.pinned,
+          subQueries: u.sub_queries ?? null,
+          combinator: u.combinator ?? null,
+          excludePreprints: u.filters?.exclude_preprints === true,
+        })));
+      }).catch(console.warn);
+    });
   }
 
   function _launchPipelineForScenario(scenarioId: string): Promise<void> {
@@ -2739,6 +2749,7 @@ export default function App() {
     // par query/mode : la même requête principale peut porter des sous-requêtes/un
     // combinateur différents).
     const existing = _sub ? undefined : userScenarios.find(s => s.query === query && s.mode === "boolean" && !s.pinned);
+    const launched = existing ? null : await questionForLaunch(query);
     if (existing) {
       // Mettre à jour : renommer + épingler + lancer pipeline
       const updated = await patchUserScenario(existing.id, { name, pinned: true });
@@ -2755,10 +2766,7 @@ export default function App() {
         result_count: searchTotalMatching ?? results.length,
         pinned: true,
         search_strategy: booleanStrategy ?? undefined,
-        ...(scoringQuestion
-            ? { scoring_question: scoringQuestion,
-                scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
-            : {}),
+        ...(launched ? { scoring_question: launched.question, scoring_question_by: launched.by } : {}),
         ...(_sub ? { sub_queries: _sub, combinator } : {}),
       });
       setUserScenarios(prev => [newScenario, ...prev]);
@@ -3191,6 +3199,7 @@ export default function App() {
                   <input
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
+                    onBlur={() => { void askScoringQuestion(query); }}
                     onKeyDown={(e) => e.key === "Enter" && handleSearch()}
                     placeholder={t("search.queryPlaceholder")}
                     className="min-h-14 flex-1 rounded-2xl border border-white/10 bg-forest-950/80 px-4 text-white outline-none placeholder:text-forest-500 focus:border-brand-400"
@@ -3492,7 +3501,7 @@ export default function App() {
                       )}
                       {scoringQuestion && !scoringQuestionLoading && (
                         <span className="text-[10px] text-white/35">
-                          {questionIsReviewersRef.current
+                          {questionByReviewer
                             ? t("search.scoringQuestionByReviewer")
                             : t("search.scoringQuestionByModel")}
                         </span>
@@ -3512,12 +3521,7 @@ export default function App() {
                             onClick={() => {
                               // Une autre proposition : la phrase redevient celle du modèle,
                               // donc la proposition automatique reprend la main.
-                              questionIsReviewersRef.current = false;
-                              setScoringQuestionLoading(true);
-                              fetchScoringQuestionFor(query.trim())
-                                .then(r => setScoringQuestion(r.question))
-                                .catch(() => {})
-                                .finally(() => setScoringQuestionLoading(false));
+                              void askScoringQuestion(query, true);
                             }}
                             className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition disabled:opacity-40"
                           >
@@ -3541,8 +3545,7 @@ export default function App() {
                             onClick={() => {
                               const next = questionDraft.trim();
                               if (!next) return;
-                              questionIsReviewersRef.current = true;
-                              setScoringQuestion(next);
+                              keepScoringQuestion(next);
                               setQuestionEditing(false);
                             }}
                             className="rounded-lg border border-brand-400/40 bg-brand-500/15 px-2.5 py-1 text-[11px] text-brand-200 hover:bg-brand-500/25 transition"

@@ -50,8 +50,21 @@ export interface PollOptions<T> extends PollSchedule {
   firstDelayMs?: number;
   /** Échecs consécutifs tolérés (POLL_MAX_ERRORS par défaut). */
   maxErrors?: number;
+  /** The wait before the next read when it depends on the last answer (`null` after a
+   *  failed read): it replaces `intervalMs` and the slow-down, for a poll that never ends
+   *  and keeps its own pace (the activity of the header, say). */
+  delayAfter?: (status: T | null) => number;
+  /** No read while the browser tab is hidden (another tab, a minimised window), where
+   *  nobody sees the answer: a read that falls due then waits, and happens as soon as the
+   *  tab is shown again. */
+  pauseWhileHidden?: boolean;
   /** Horloge, remplaçable par les tests. */
   now?: () => number;
+}
+
+/** Whether the browser tab is hidden. False where the document cannot say. */
+export function pageHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 
 export interface PollHandle<T> {
@@ -66,21 +79,41 @@ export function pollJob<T>(o: PollOptions<T>): PollHandle<T> {
   let finished = false;
   let errors = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  // Set while a due read waits for the tab to be shown (`pauseWhileHidden`).
+  let onShown: (() => void) | null = null;
   let settle: (v: PollOutcome<T>) => void = () => {};
   const promise = new Promise<PollOutcome<T>>((resolve) => { settle = resolve; });
 
+  const stopWaiting = () => {
+    if (onShown) document.removeEventListener("visibilitychange", onShown);
+    onShown = null;
+  };
   const finish = (v: PollOutcome<T>) => {
     if (finished) return;
     finished = true;
     if (timer) clearTimeout(timer);
     timer = null;
+    stopWaiting();
     settle(v);
   };
-  const next = () => { timer = setTimeout(tick, pollDelay(now() - start, o)); };
+  const next = (status: T | null) => {
+    timer = setTimeout(tick, o.delayAfter ? o.delayAfter(status) : pollDelay(now() - start, o));
+  };
 
   async function tick() {
     timer = null;
     if (finished) return;
+    if (o.pauseWhileHidden && pageHidden()) {
+      if (!onShown) {
+        onShown = () => {
+          if (pageHidden()) return;
+          stopWaiting();
+          void tick();
+        };
+        document.addEventListener("visibilitychange", onShown);
+      }
+      return;
+    }
     let status: T;
     try {
       status = await o.read();
@@ -88,7 +121,7 @@ export function pollJob<T>(o: PollOptions<T>): PollHandle<T> {
       if (finished) return;
       errors += 1;
       if (errors >= maxErrors) finish({ kind: "lost", error });
-      else next();
+      else next(null);
       return;
     }
     if (finished) return;
@@ -98,7 +131,7 @@ export function pollJob<T>(o: PollOptions<T>): PollHandle<T> {
     } catch (e) {
       console.warn("pollJob onStatus", e);
     }
-    if (o.running(status)) next();
+    if (o.running(status)) next(status);
     else finish({ kind: "done", status });
   }
 

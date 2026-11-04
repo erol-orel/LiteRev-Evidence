@@ -11,7 +11,7 @@ import { PooledPanel } from "./PooledPanel";
 import type { Detail } from "./ObservationPanel";
 import { ReviewSummaryCard } from "./ReviewSummaryCard";
 import {
-  errorText,  extractionExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction, fetchExtractionDigest,
+  errorText, extractionExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction, fetchExtractionDigest,
   fetchExtractionStatus, hasApiKey, reverifyExtractionQuotes, startExtraction,
 } from "../lib/api";
 import type {
@@ -21,6 +21,7 @@ import { COVERAGE_KEYS, SHEET_KEYS, filterArticles, listProgressKey, quotesToChe
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import type { CoverageKey, ExtractionFilter, ExtractionSort, ItemMode } from "../lib/extraction";
 import { KeyedDownloadLink } from "./KeyedDownloadLink";
+import { pollJob } from "../lib/poll";
 
 const PAGE = 100;
 const POLL_MS = 4000;
@@ -98,22 +99,27 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
   React.useEffect(() => {
     if (status && !status.running) listKey.current = listProgressKey(status);
   }, [status]);
+  // The rules of every poll (`pollJob`): every 4 s, every 15 s after five minutes, and
+  // several failed reads in a row say that the contact was lost rather than polling for ever.
   React.useEffect(() => {
     if (!running) return;
     let tick = 0;
-    const id = window.setInterval(() => {
-      tick += 1;
-      fetchExtractionStatus(scenarioId)
-        .then((st) => {
-          setStatus(st);
-          if (shouldReloadList(listKey.current, st, tick)) {
-            listKey.current = listProgressKey(st);
-            reload().catch(() => undefined);
-          }
-        })
-        .catch(() => undefined);
-    }, POLL_MS);
-    return () => window.clearInterval(id);
+    const job = pollJob({
+      intervalMs: POLL_MS,
+      read: () => fetchExtractionStatus(scenarioId),
+      running: (st) => !!st.running,
+      onStatus: (st) => {
+        tick += 1;
+        setStatus(st);
+        if (shouldReloadList(listKey.current, st, tick)) {
+          listKey.current = listProgressKey(st);
+          reload().catch(() => undefined);
+        }
+      },
+    });
+    void job.promise.then((end) => { if (end.kind === "lost") setNotice(t("jobs.lostContact")); });
+    return () => job.cancel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- t: the notice reads the language of the moment; a change of language does not restart the poll
   }, [running, scenarioId, reload]);
 
   const run = async (retryGivenUp = false, rereadFulltext = false) => {

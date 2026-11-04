@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, Loader2, Upload } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
-  errorText,  applyScenarioSubset, fetchGeography, fetchNutsStatus, hasApiKey, importNutsCsv,
+  errorText, applyScenarioSubset, fetchGeography, fetchNutsStatus, hasApiKey, importNutsCsv,
   previewScenarioSubset,
 } from "../lib/api";
 import type { GeographyResponse, GeoUnresolvedReason, SubsetPlan } from "../lib/api";

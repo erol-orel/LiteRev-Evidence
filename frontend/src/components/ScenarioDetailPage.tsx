@@ -209,6 +209,8 @@ import {
   type SavedScoringQuestion,
 } from "../lib/api";
 import { pollJob, type PollHandle } from "../lib/poll";
+import { picoRows, type PicoFilter, type PicoSort } from "../lib/picoRows";
+import { scoresWrittenMark } from "../lib/scoresWritten";
 import { actorLabel } from "../lib/actor";
 import {
   CONCEPTS_DRAWN_PER_TYPE, composeConceptMap, composedConceptCount, composedFilter,
@@ -796,7 +798,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
               disabled={strategyLoading}
               className="ml-auto rounded-xl border border-violet-500/30 bg-violet-500/10 px-2.5 py-1 text-[10px] text-violet-300 hover:bg-violet-500/20 transition disabled:opacity-50"
             >
-              {strategyLoading ? <Loader2 size={10} className="animate-spin inline" /> : t("scenarioDetail.queries.generateRefresh")}
+              {strategyLoading ? <Loader2 size={10} className="animate-spin inline" /> : t("scenarioDetail.queries.reloadStrategy")}
             </button>
           </div>
           {strategyError && <p className="text-xs text-rose-400">{strategyError}</p>}
@@ -2782,6 +2784,12 @@ const CORPUS_PAGE_MAX = 1000;
 // à chaque ouverture de la page, pour un texte que personne ne lisait replié.
 const ABSTRACT_EXCERPT_CHARS = 600;
 const pageOf = (shownRows: number) => Math.min(CORPUS_PAGE_MAX, Math.max(CORPUS_PAGE_SIZE, shownRows));
+// While a scoring pass runs, its light status is read this often (`pollJob`).
+const CORPUS_SCORING_POLL_MS = 4000;
+// The page's counts, while a search or a pipeline runs.
+const COUNTS_POLL_MS = 5000;
+// The trained model's live status, while its tab is open.
+const MODEL_MONITOR_POLL_MS = 30_000;
 
 /** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md. */
 /** Le MÊME sélecteur de format partout où l'on peut sortir une liste d'articles :
@@ -3291,20 +3299,41 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
     onCorpusChanged?.();
   };
 
-  // Tant qu'un scoring (rerank Cohere) tourne en arrière-plan, on rafraîchit le
-  // corpus toutes les 4 s pour que les badges de pertinence (⊕ Cohere) et le
-  // compteur "auto-sélectionnés" apparaissent en direct, sans refresh manuel.
-  // On recharge exactement les pages déjà affichées (même longueur de liste).
+  // Tant qu'un scoring (rerank Cohere) tourne en arrière-plan, les badges de pertinence
+  // (⊕ Cohere) et le compteur "auto-sélectionnés" apparaissent en direct, sans refresh
+  // manuel. On recharge exactement les pages déjà affichées (même longueur de liste).
+  // The pages shown were downloaded again every 4 s whether or not a score had been
+  // written, and the first failed read ended it (audit A8-10). The pass's light status is
+  // read every 4 s instead (`pollJob`), and the pages only when it has written scores
+  // since, then once more at its end.
+  const scoringMark = useRef<string | null>(null);
   useEffect(() => {
-    if (!data?.rerank_running) return;
+    if (!data?.rerank_running) { scoringMark.current = null; return; }
     const shown = pageOf(data.articles.length);
-    const id = setTimeout(() => {
+    let alive = true;
+    let reading = false;
+    const reread = () => {
+      if (reading) return;
+      reading = true;
       fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
                                         ...(threshold != null ? { threshold } : {}), ...search })
-        .then(setData)
-        .catch(() => {});
-    }, 4000);
-    return () => clearTimeout(id);
+        .then((d) => { if (alive) setData(d); })
+        .catch(() => {})
+        .finally(() => { reading = false; });
+    };
+    const job = pollJob({
+      intervalMs: CORPUS_SCORING_POLL_MS,
+      read: () => getRerankStatus(scenarioId),
+      running: (s) => s.status === "running",
+      onStatus: (s) => {
+        const mark = scoresWrittenMark(s);
+        const moved = scoringMark.current !== null && scoringMark.current !== mark;
+        scoringMark.current = mark;
+        if (moved) reread();
+      },
+    });
+    void job.promise.then((end) => { if (alive && end.kind !== "cancelled") reread(); });
+    return () => { alive = false; job.cancel(); };
   }, [data, scenarioId, threshold, search]);
 
   // Un recalcul de scores vient de finir : relire exactement les pages affichées (le
@@ -6115,9 +6144,9 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
   const [data, setData] = React.useState<PicoBulkResponse | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
-  const [filter, setFilter] = React.useState<'all'|'with_pico'|'without_pico'>('all');
+  const [filter, setFilter] = React.useState<PicoFilter>('all');
   const [search, setSearch] = React.useState('');
-  const [sortBy, setSortBy] = React.useState<'year'|'confidence'|'design'>('year');
+  const [sortBy, setSortBy] = React.useState<PicoSort>('year');
   // Ce que la table couvre : le sous-ensemble pertinent, ou tout le corpus. Le second
   // est un choix explicite, parce qu'il coûte des dizaines de mégaoctets.
   const [picoScope, setPicoScope] = React.useState<PicoScope>('relevant');
@@ -6158,17 +6187,13 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
   const exportPico = (format: RelevantExportFormat) =>
     exportArticleIds(scenarioId, (data?.articles ?? []).filter(a => a.has_pico).map(a => a.id), format, { label: "pico" });
 
+  // Filtered and sorted once per change of the rows or of the view (lib/picoRows.ts).
+  const filtered = React.useMemo(
+    () => (data ? picoRows(data.articles, filter, search, sortBy) : []),
+    [data, filter, search, sortBy]);
+
   if (loading) return <LoadingSpinner text={t("scenarioDetail.pico.loadingData")} />;
   if (error || !data) return <ErrorBox message={error ?? t("scenarioDetail.common.errorPico")} />;
-
-  const filtered = data.articles
-    .filter(a => filter === 'all' || (filter === 'with_pico' ? a.has_pico : !a.has_pico))
-    .filter(a => !search || a.title.toLowerCase().includes(search.toLowerCase()))
-    .sort((a,b) => {
-      if (sortBy === 'year') return (b.year||0)-(a.year||0);
-      if (sortBy === 'confidence') return (b.pico_confidence||0)-(a.pico_confidence||0);
-      return (a.study_design||'').localeCompare(b.study_design||'');
-    });
 
   const coverage = data.total > 0 ? Math.round(data.with_pico/data.total*100) : 0;
 
@@ -6246,7 +6271,7 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
             </button>
           ))}
         </div>
-        <select value={sortBy} onChange={e=>setSortBy(e.target.value as any)}
+        <select value={sortBy} onChange={e=>setSortBy(e.target.value as PicoSort)}
           className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-[10px] text-white/70 focus:outline-none"
         >
           <option value="year">{t("scenarioDetail.pico.sortByYear")}</option>
@@ -8897,11 +8922,11 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
   // curve was on its way let the earlier one land last. Closing the panel ends it.
   const seq = React.useRef(0);
   React.useEffect(() => () => { seq.current += 1; }, []);
-  const load = React.useCallback((want?: number, which: CurveScore = score) => {
+  const load = React.useCallback((want?: number) => {
     const mine = ++seq.current;
     setLoading(true);
     setError(null);
-    fetchThresholdCurve(scenarioId, want, which)
+    fetchThresholdCurve(scenarioId, want, score)
       .then(d => { if (seq.current === mine) setData(d); })
       .catch(e => { if (seq.current === mine) setError(errorText(e, t("scenarioDetail.seuil.curve.error"))); })
       .finally(() => { if (seq.current === mine) setLoading(false); });
@@ -8929,7 +8954,9 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
         <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 p-0.5">
           {(["similarity", "rerank"] as CurveScore[]).map(k => (
             <button key={k}
-              onClick={() => { setScore(k); load(askedFor > 0 ? askedFor : undefined, k); }}
+              // One read per switch: the curve follows `score` (the effect above). Reading it
+              // here as well asked for every curve twice (audit A8-22).
+              onClick={() => setScore(k)}
               className={`rounded-md px-2 py-0.5 text-[10px] transition ${
                 score === k ? "bg-pill text-onpill font-semibold" : "text-white/45 hover:text-white"
               }`}>
@@ -10303,14 +10330,23 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
 
   useEffect(() => { load(); }, [load]);
 
-  // Rafraîchissement live : le statut se met à jour seul (sans spinner).
+  // Rafraîchissement live : le statut se met à jour seul (sans spinner). Every 30 s while
+  // the tab is open (`pollJob`), and not while the browser tab is hidden.
   useEffect(() => {
-    const id = setInterval(() => {
-      if (!hasApiKey()) return;
-      getModelMonitor(scenarioId).then(setMonitor).catch(() => {});
-      getModelRun(scenarioId).then(setRun).catch(() => {});
-    }, 30000);
-    return () => clearInterval(id);
+    const job = pollJob({
+      intervalMs: MODEL_MONITOR_POLL_MS, maxErrors: Infinity, pauseWhileHidden: true,
+      delayAfter: () => MODEL_MONITOR_POLL_MS,
+      running: () => true,
+      // Each read on its own: one failing leaves the other's answer on screen.
+      read: () => (hasApiKey()
+        ? Promise.all([getModelMonitor(scenarioId).catch(() => undefined), getModelRun(scenarioId).catch(() => undefined)])
+        : Promise.resolve<[ModelMonitor | undefined, ModelRun | undefined]>([undefined, undefined])),
+      onStatus: ([m, r]) => {
+        if (m !== undefined) setMonitor(m);
+        if (r !== undefined) setRun(r);
+      },
+    });
+    return () => job.cancel();
   }, [scenarioId]);
 
   // Anti-setState-après-démontage : le suivi ci-dessous appelle done()
@@ -10948,31 +10984,30 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
     setDetail(await fetchScenarioDetail(scenarioId));
   });
   const savingKind = kindAction.busy;
+  // Read at once, then every 5 s while a search or a pipeline runs (`pollJob`: every 15 s
+  // after five minutes). A read that failed was tried again every 15 s for as long as the
+  // page stayed open (audit A8-40): several failures in a row now end it.
   useEffect(() => {
     if (!isUserScenario(scenarioId)) return;
     let alive = true;
     let sawRunning = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = () => {
-      fetchScenarioCounts(scenarioId)
-        .then((c) => {
-          if (!alive) return;
-          setCounts(c);
-          if (c.in_progress) {
-            sawRunning = true;
-            timer = setTimeout(tick, 5000);
-          } else if (sawRunning) {
-            sawRunning = false;
-            setJustFinished(true);
-            fetchScenarioDetail(scenarioId).then((d) => { if (alive) setDetail(d); }).catch(() => {});
-            setRefreshKey((k) => k + 1);
-          }
-        })
-        .catch(() => { if (alive) timer = setTimeout(tick, 15000); });
-    };
     setJustFinished(false);
-    tick();
-    return () => { alive = false; if (timer) clearTimeout(timer); };
+    const job = pollJob({
+      intervalMs: COUNTS_POLL_MS, firstDelayMs: 0,
+      read: () => fetchScenarioCounts(scenarioId),
+      running: (c) => c.in_progress,
+      onStatus: (c) => {
+        setCounts(c);
+        if (c.in_progress) sawRunning = true;
+      },
+    });
+    void job.promise.then((end) => {
+      if (!alive || end.kind !== "done" || !sawRunning) return;
+      setJustFinished(true);
+      fetchScenarioDetail(scenarioId).then((d) => { if (alive) setDetail(d); }).catch(() => {});
+      setRefreshKey((k) => k + 1);
+    });
+    return () => { alive = false; job.cancel(); };
   }, [scenarioId]);
   const countFieldLabel = (field: string) =>
     field === "article_count" ? t("scenarioDetail.page.countsFieldList")

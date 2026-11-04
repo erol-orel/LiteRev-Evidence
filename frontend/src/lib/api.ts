@@ -5341,15 +5341,18 @@ export async function fetchSearchStrategy(query: string): Promise<SearchStrategy
 /** What a strategy would give as a question, before any scenario exists: the search screen
  *  proposes it while the strategy is still editable, and whatever is on screen then travels
  *  with the scenario. `question` is null when there is nothing to propose: a query that is
- *  already a sentence IS the question, and an unavailable model invents none. */
+ *  already a sentence IS the question, and an unavailable model invents none. `signal`
+ *  aborts it, when the text it was asked for has changed (lib/useScoringQuestion.ts). */
 export async function fetchScoringQuestionFor(
   query: string,
+  signal?: AbortSignal,
 ): Promise<{ question: string | null; chars: number; strategy_chars: number;
             input_kind: "boolean" | "natural" }> {
   const r = await safeFetch(`${API_BASE_URL}/scoring-question`, {
     method: 'POST',
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ query }),
+    ...(signal ? { signal } : {}),
   });
   if (!r.ok) throw await fail(r);
   return r.json();
