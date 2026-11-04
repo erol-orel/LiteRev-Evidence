@@ -13,7 +13,6 @@ report never generates a brief of its own.
 import json
 
 import main
-from conftest import ensure_document_columns
 
 from api.report import build_report, cited_ids, format_reference, renumber
 
@@ -263,7 +262,6 @@ def test_a_reference_that_left_the_relevant_set_is_kept_and_says_so():
 
 # ── against a real database ──────────────────────────────────────────────────
 def _seed(db_conn, with_brief=True):
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 8400 AND 8499")

@@ -374,31 +374,7 @@ IDS_LINK = (9701, 9702, 9703, 9704, 9705)
 
 @pytest.fixture
 def linked_corpus(db_conn):
-    from conftest import ensure_document_columns
 
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                    # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
-    with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("doi", "TEXT"),
-                         ("scenario_type", "VARCHAR(128)"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS "
-                    "similarity_score DOUBLE PRECISION")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-    # The boot DDL that gives the link its date (idempotent, safe to run again).
-    main._ensure_user_scenarios_table()
 
     def _clean(cur):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID_LINK,))
@@ -432,8 +408,6 @@ def linked_corpus(db_conn):
     yield db_conn
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE IF EXISTS document_chunk")
 
 
 def test_an_article_linked_after_the_last_digest_is_new(linked_corpus):

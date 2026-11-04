@@ -22,6 +22,7 @@ import pytest
 
 import llm_usage
 import runtime_settings
+from conftest import WRITE_HEADERS
 
 TEN = "daily OpenAI budget reached ($10.50 of $10.00 today); calls resume at midnight Geneva time"
 
@@ -323,7 +324,7 @@ def test_get_llm_usage_keeps_its_fields_and_adds_the_split(usage_table):
     with usage_table.cursor() as cur:
         _row(cur, "pico:chat", "gpt-5.6-luna", 500_000, 100_000)                             # $0.22
         _row(cur, "pipeline_embed:embeddings", "text-embedding-3-small", 25_000_000, 0)      # $0.50
-    body = TestClient(main.app).get("/llm-usage", headers={"X-API-Key": "test-write-key"}).json()
+    body = TestClient(main.app).get("/llm-usage", headers=WRITE_HEADERS).json()
     for key in ("hours", "enabled", "daily_token_budget", "tokens_today", "total_tokens", "total_calls",
                 "by_purpose", "daily_cost_budget_usd", "cost_today_usd", "budget_timezone",
                 "budget_resets_at", "total_estimated_usd"):

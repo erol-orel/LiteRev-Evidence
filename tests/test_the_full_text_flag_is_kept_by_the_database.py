@@ -20,32 +20,15 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
-from conftest import ensure_document_columns
+from conftest import vector_literal
 
 IDS = list(range(98101, 98109))
 SID = "usr-ft-flag-test"
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def docs(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def docs(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (IDS,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
         for i in IDS:
@@ -55,8 +38,6 @@ def docs(db_conn):
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (IDS,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _flags(conn) -> dict[int, bool]:
@@ -105,7 +86,7 @@ def test_the_flag_follows_every_write_on_the_chunks(docs):
     with docs.cursor() as cur:
         cur.execute("SELECT xmin::text FROM literature_document WHERE id = %s", (f,))
         before = cur.fetchone()[0]
-        cur.execute("UPDATE document_chunk SET embedding = '[0.1]' WHERE id = %s", (echunk,))
+        cur.execute("UPDATE document_chunk SET embedding = %s WHERE id = %s", (vector_literal(0.1), echunk))
         cur.execute("SELECT xmin::text, has_fulltext_chunk FROM literature_document WHERE id = %s", (f,))
         after, flag = cur.fetchone()
     assert after == before and flag is True
@@ -121,21 +102,16 @@ def test_the_flag_follows_every_write_on_the_chunks(docs):
 
 
 def test_a_document_deleted_with_its_chunks_raises_nothing(docs):
-    """The cascade of a document delete runs the delete trigger on rows whose parent is gone."""
+    """The cascade of a document delete runs the delete trigger on rows whose parent is gone
+    (schema.sql's `document_chunk.document_id ... ON DELETE CASCADE`)."""
     g, h = IDS[6], IDS[7]
     with docs.cursor() as cur:
-        cur.execute("ALTER TABLE document_chunk DROP CONSTRAINT IF EXISTS ftflag_test_fk")
-        cur.execute("ALTER TABLE document_chunk ADD CONSTRAINT ftflag_test_fk FOREIGN KEY (document_id) "
-                    "REFERENCES literature_document (id) ON DELETE CASCADE NOT VALID")
-        try:
-            _chunk(cur, g)
-            _chunk(cur, h)
-            cur.execute("DELETE FROM literature_document WHERE id = %s", (g,))
-            cur.execute("SELECT COUNT(*) FROM document_chunk WHERE document_id = %s", (g,))
-            assert cur.fetchone()[0] == 0
-            assert _flags(docs)[h] is True
-        finally:
-            cur.execute("ALTER TABLE document_chunk DROP CONSTRAINT IF EXISTS ftflag_test_fk")
+        _chunk(cur, g)
+        _chunk(cur, h)
+        cur.execute("DELETE FROM literature_document WHERE id = %s", (g,))
+        cur.execute("SELECT COUNT(*) FROM document_chunk WHERE document_id = %s", (g,))
+        assert cur.fetchone()[0] == 0
+        assert _flags(docs)[h] is True
 
 
 def test_a_concurrent_insert_is_never_lost_behind_a_delete(docs):
@@ -209,11 +185,13 @@ def test_a_reconcile_never_unsets_the_flag_behind_a_concurrent_insert(docs):
 def test_a_reconcile_fixes_what_was_written_without_triggers_then_changes_nothing(docs):
     a, b = IDS[0], IDS[1]
     with docs.cursor() as cur:
-        cur.execute("ALTER TABLE document_chunk DISABLE TRIGGER trg_fulltext_flag_ins")
+        # Written without the triggers firing, as a replica or a bulk load writes, for this
+        # session only: the shared table keeps its triggers.
+        cur.execute("SET session_replication_role = replica")
         try:
             _chunk(cur, a)
         finally:
-            cur.execute("ALTER TABLE document_chunk ENABLE TRIGGER trg_fulltext_flag_ins")
+            cur.execute("SET session_replication_role = DEFAULT")
         cur.execute("UPDATE literature_document SET has_fulltext_chunk = TRUE WHERE id = %s", (b,))
     got = _flags(docs)
     assert got[a] is False and got[b] is True, "the drift the reconcile is for"

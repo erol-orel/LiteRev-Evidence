@@ -8,7 +8,7 @@ These cover the exact helpers behind recent production bugs:
 import time
 
 import main
-from conftest import patch_app
+from conftest import patch_app, WRITE_HEADERS
 
 
 # ── _job_is_active (stale-job guard) ─────────────────────────────────────────
@@ -770,7 +770,7 @@ def test_health_exposes_a_degraded_schema():
         cl = TestClient(main.app)
         # /health opens a connection, so with no database it RAISES rather than
         # returning a body - this file also runs in the conftest's no-database mode.
-        key = {"X-API-Key": "test-write-key"}       # the DDL text is served with the key
+        key = WRITE_HEADERS       # the DDL text is served with the key
         try:
             body = cl.get("/health", headers=key).json()
         except Exception:

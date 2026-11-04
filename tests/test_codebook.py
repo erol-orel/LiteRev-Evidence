@@ -10,9 +10,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
 from api import codebook, extraction
-from conftest import patch_app
+from conftest import patch_app, app_client as _client
 from test_extraction import SID, HDR, PAPER, _fake_client, extracted, seeded  # noqa: F401
 
 IDX = codebook.Index(codebook.DEFAULT_NODES)
@@ -139,9 +138,6 @@ def test_the_extraction_prompt_carries_the_vocabulary():
 
 
 # ── Endpoints and the effect on stored extractions ──────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_codebook_endpoints_round_trip(extracted):

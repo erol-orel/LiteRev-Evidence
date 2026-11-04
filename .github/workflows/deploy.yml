@@ -20,9 +20,9 @@ jobs:
     timeout-minutes: 60
     services:
       # PostgreSQL 14, the version production runs, with pgvector available as on the server:
-      # the tests that build a database or a transaction with the extension run here (the
-      # fresh-database bootstrap, the vector reads), and so does the smoke test's schema.sql.
-      # A test that still skips must give a reason tests/skip_reasons.txt holds (see below).
+      # the suite builds its own database next to DB_URL's with the real schema, extension
+      # included (tests/conftest.py), and so does the smoke test's schema.sql. A test that
+      # still skips must give a reason tests/skip_reasons.txt holds (see below).
       postgres:
         image: pgvector/pgvector:pg14
         env:
@@ -65,7 +65,8 @@ jobs:
       # report feeds the skip check below.
       - name: Backend tests (pytest)
         env:
-          # Integration tests use the Postgres service above; pure tests need no DB.
+          # The server the suite creates its throwaway database on (`postgres_t<hex>`, dropped
+          # at the end, tests/conftest.py); pure tests need no DB.
           DB_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
           WRITE_API_KEY: test-write-key
           OPENAI_API_KEY: ""

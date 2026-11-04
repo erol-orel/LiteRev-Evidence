@@ -33,8 +33,6 @@ BUILD = _load("build_recall_references")
 
 
 # ── The reference files ─────────────────────────────────────────────────────────────────
-
-
 def test_the_benchmark_has_its_eight_reviews():
     assert [p.stem for p in REFS] == sorted(BUILD.DEFAULT_TOPICS)
 
@@ -118,8 +116,6 @@ def test_the_question_is_the_title_and_the_objective():
 
 
 # ── Matching and stages ─────────────────────────────────────────────────────────────────
-
-
 def test_a_study_is_found_by_pmid_doi_or_title_and_a_duplicate_brings_its_canonical():
     title = "Diagnostic accuracy of a point-of-care urine test for tuberculosis"
     docs = [
@@ -177,25 +173,7 @@ BASE = 8_810_000
 @pytest.fixture()
 def seeded(db_conn):
     pytest.importorskip("fastapi")
-    import main
-    from conftest import ensure_document_columns
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        main._ensure_scenario_settings_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("title_norm", "TEXT"), ("doi", "TEXT"), ("pmid", "TEXT"),
-                         ("external_id", "TEXT"), ("abstract", "TEXT"), ("source", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE"), ("canonical_id", "BIGINT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("rerank_score", "DOUBLE PRECISION"),
-                         ("screening_status", "TEXT"), ("reviewer_1_status", "VARCHAR(20)"),
-                         ("reviewer_2_status", "VARCHAR(20)"), ("kappa_final_status", "VARCHAR(20)")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         abstract = "A prospective study of the diagnostic accuracy of the assay in adults. " * 3
         title = "Value of urine lipoarabinomannan grade for clinic-based screening"
         docs = [  # id, pmid, external_id, doi, title, abstract, is_duplicate, canonical_id
@@ -212,7 +190,7 @@ def seeded(db_conn):
         for i, pmid, ext, doi, t, ab, dup, can in docs:
             cur.execute(
                 "INSERT INTO literature_document (id, pmid, external_id, doi, title, title_norm, abstract,"
-                " source, is_duplicate, canonical_id) VALUES (%s,%s,%s,%s,%s,%s,%s,'test',%s,%s)",
+                " source, is_duplicate, canonical_id, project_context) VALUES (%s,%s,%s,%s,%s,%s,%s,'test',%s,%s, 'literev')",
                 (BASE + i, pmid, ext, doi, t, RB.norm_title(t), ab, dup, can))
         for i, sim, status in ((1, 0.9, "included"), (2, 0.8, None), (3, 0.2, None), (5, 0.7, None),
                                (7, 0.9, None), (8, 0.9, "excluded"), (9, 0.95, None)):
@@ -239,8 +217,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN %s AND %s", (BASE, BASE + 99))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        if created:
-            cur.execute("DROP TABLE IF EXISTS document_chunk")
 
 
 def test_the_scenario_is_read_to_the_furthest_stage_of_each_study(seeded, monkeypatch):

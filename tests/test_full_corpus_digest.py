@@ -11,7 +11,7 @@ generators' prompts actually carry it (the LLM client is stubbed)."""
 import json
 
 import main
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app
 
 SID = "usr-digest-test"
 
@@ -19,7 +19,6 @@ SID = "usr-digest-test"
 def _seed(db_conn, n_relevant=6):
     """A corpus with every case: above threshold, below, excluded, and a below-threshold
     article included by hand (which must count as relevant)."""
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 8100 AND 8199")

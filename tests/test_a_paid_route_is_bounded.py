@@ -25,15 +25,10 @@ import main
 import llm_usage
 from api import assistant
 from api.core import EXPENSIVE_PATHS, _EXPENSIVE_PATTERNS
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 SID = "usr-paid-route-test"
-KEY = {"X-API-Key": "test-write-key"}
 LONG_QUESTION = "avian influenza " * 200          # 3,200 characters
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 class _NeverBuilt:
@@ -51,15 +46,7 @@ def no_model(monkeypatch):
 
 @pytest.fixture()
 def scenario(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters) "
                     "VALUES (%s, 'Paid route', 'avian influenza', 'boolean', '{}')", (SID,))

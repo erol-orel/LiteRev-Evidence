@@ -28,19 +28,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
-from conftest import ensure_document_columns
+from conftest import app_client as _client
 
 SID = "usr-register-export"
 IDS = (9731, 9732, 9733)
-
-
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
 
 
 def _extraction(place: str, occupation: str) -> str:
@@ -52,27 +43,10 @@ def _extraction(place: str, occupation: str) -> str:
 
 
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """Three papers, two of them relevant, with a country and an occupation each, so the
     grid has something to cross and the selection something to keep."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("year", "INTEGER"),
-                         ("journal", "TEXT"), ("doi", "TEXT"), ("country", "TEXT"),
-                         ("pico_json", "JSONB"), ("extraction_json", "JSONB"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
-                         ("screening_reason", "TEXT"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -109,14 +83,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
-
-
-def _client():
-    from fastapi.testclient import TestClient
-
-    return TestClient(main.app)
 
 
 # ── The register's own map ──────────────────────────────────────────────────

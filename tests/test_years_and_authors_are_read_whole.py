@@ -18,7 +18,6 @@ pytest.importorskip("fastapi")
 
 import main
 from api.pipeline import _crossref_year, _pubmed_authors, _pubmed_year
-from search_tables import ensure_search_tables
 
 
 def _article(pubdate: str = "", article_date: str = "", authors: int = 0):
@@ -79,7 +78,6 @@ def test_a_year_filter_keeps_an_unknown_year():
 
 def test_the_library_match_keeps_an_unknown_year_and_the_corpus_counts_it(db_conn, monkeypatch):
     from api.scenario_store import scenario_counts
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     monkeypatch.setenv("LEXICAL_SEARCH_ENGINE", "like")
     sid = "usr-yearunknown01"
     abstract = "Wallaroopox outbreaks among zoo staff, a long enough abstract."
@@ -105,5 +103,3 @@ def test_the_library_match_keeps_an_unknown_year_and_the_corpus_counts_it(db_con
             cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9860 AND 9869")
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
-            if created_chunk_table:
-                cur.execute("DROP TABLE document_chunk")

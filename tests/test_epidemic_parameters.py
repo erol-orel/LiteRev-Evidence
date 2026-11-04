@@ -8,7 +8,7 @@ searched for the articles that MEASURE a parameter, and only those are extracted
 The term matching and the merge are pure; the candidate query and the endpoints run
 against the test database (skipped when none is reachable)."""
 import main
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app
 
 SID = "usr-epi-test"
 
@@ -93,7 +93,6 @@ def test_without_an_openai_key_the_candidates_are_still_counted(monkeypatch):
 
 
 def _seed(db_conn):
-    ensure_document_columns(db_conn.cursor())
     rows = [
         # Des résumés d'au moins 30 caractères : sans résumé, un article n'est pertinent que
         # si un relecteur l'inclut (scenario_store.has_abstract_sql).

@@ -22,6 +22,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
+from conftest import app_client as _client
 
 
 # ── A4-31: a cell decides only when it says a decision ───────────────────────
@@ -140,32 +141,10 @@ DOCS = {                         # id: (pico_json, similarity, global reviewer_1
 }
 
 
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
 @pytest.fixture()
 def seeded(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
-    from conftest import ensure_document_columns
     ids = tuple(DOCS)
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("reviewer_1_status", "VARCHAR(20)")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ids),))
@@ -183,8 +162,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ids),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_pico_stats_count_every_row_once_and_never_500(seeded):
@@ -217,16 +194,9 @@ def test_the_corpus_listing_shows_this_reviews_vote_only(seeded):
 # ── A4-02: a one-shot data migration runs once per database ──────────────────
 
 def test_a_migration_runs_once_and_a_failed_one_runs_again(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     name = "test-wp11-run-once"
     calls: list[int] = []
     with db_conn.cursor() as cur:
-        cur.execute("CREATE TABLE IF NOT EXISTS schema_migration (name TEXT PRIMARY KEY,"
-                    " applied_at TIMESTAMP NOT NULL DEFAULT NOW(), detail TEXT)")
         cur.execute("DELETE FROM schema_migration WHERE name = %s", (name,))
 
     def _fails(conn):
@@ -269,39 +239,13 @@ LEDGER_SID, LEDGER_DOC = "usr-wp11-ledger-birth", 9989
 
 
 @pytest.fixture()
-def no_ledger(db_conn):
+def no_ledger(scratch_database):
     """The database as production is before the ledger: links, and no `schema_migration`.
-    The ledger's rows are put back afterwards."""
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
-    from conftest import ensure_document_columns
-    saved: list = []
-    with db_conn.cursor() as cur:
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS title TEXT")
-        for col in ("screening_status", "screening_reason"):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} TEXT")
-        cur.execute("SELECT to_regclass('schema_migration') IS NOT NULL")
-        if cur.fetchone()[0]:
-            cur.execute("SELECT name, applied_at, detail FROM schema_migration")
-            saved = cur.fetchall()
-        cur.execute("DROP TABLE IF EXISTS schema_migration")
-    yield db_conn
-    with db_conn.cursor() as cur:
-        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (LEDGER_SID,))
-        cur.execute("DELETE FROM literature_document WHERE id = %s", (LEDGER_DOC,))
-        cur.execute("DROP TABLE IF EXISTS schema_migration")
-        cur.execute(main.SCHEMA_MIGRATION_DDL)
-        for row in saved:
-            cur.execute("INSERT INTO schema_migration (name, applied_at, detail) VALUES (%s, %s, %s)", row)
-        if created:
-            cur.execute("DROP TABLE document_chunk")
+    A database of the test's own, built as the session's is, then its ledger dropped; the
+    shared one keeps its own."""
+    with scratch_database.cursor() as cur:
+        cur.execute("DROP TABLE schema_migration")
+    return scratch_database
 
 
 def _ledger(conn) -> dict:
@@ -353,13 +297,7 @@ def test_a_tombstone_written_before_the_ledger_lets_the_ledger_be_born_whole(no_
 
 def test_a_ledger_born_on_a_database_without_links_runs_the_copy(no_ledger):
     with no_ledger.cursor() as cur:
-        cur.execute("ALTER TABLE article_scenarios RENAME TO article_scenarios_wp11_aside")
-        cur.execute("CREATE TABLE article_scenarios (scenario_id TEXT, document_id BIGINT,"
-                    " screening_status TEXT, screening_reason TEXT, PRIMARY KEY (scenario_id, document_id))")
-    try:
-        assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is True
-        assert _ledger(no_ledger) == {main.ARS_SCREENING_MIGRATION: "0"}, "the copy did not run"
-    finally:
-        with no_ledger.cursor() as cur:
-            cur.execute("DROP TABLE article_scenarios")
-            cur.execute("ALTER TABLE article_scenarios_wp11_aside RENAME TO article_scenarios")
+        cur.execute("SELECT COUNT(*) FROM article_scenarios")
+        assert cur.fetchone() == (0,), "a database without links"
+    assert main.run_once(main.ARS_SCREENING_MIGRATION, main._backfill_ars_screening_from_document) is True
+    assert _ledger(no_ledger) == {main.ARS_SCREENING_MIGRATION: "0"}, "the copy did not run"

@@ -64,26 +64,9 @@ def test_neither_half_of_the_cache_ever_raises():
 
 @pytest.fixture()
 def scenario(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        # The stamp reads these, and a stamp it cannot compute forbids serving the cache.
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
         # ... and, since WP-13 (A5-25), the PICO and full-text arrivals: the documents and
         # their chunks, as production has them.
-        from conftest import ensure_document_columns
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        created_chunks = ensure_document_columns(cur)
-        for col, typ in (("screening_status", "TEXT"), ("screened_at", "TIMESTAMP"),
-                         ("reviewer_1_status", "VARCHAR(20)"), ("reviewer_2_status", "VARCHAR(20)")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -96,8 +79,6 @@ def scenario(db_conn):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        if created_chunks:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_what_is_stored_comes_back(scenario):

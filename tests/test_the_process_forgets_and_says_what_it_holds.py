@@ -21,6 +21,7 @@ pytest.importorskip("fastapi")
 import main
 from api import admin as AD
 from api import core as C
+from conftest import app_client as _client
 
 KEY = secrets.token_hex(32)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -151,11 +152,6 @@ def admin_key(monkeypatch):
     if tracemalloc.is_tracing():
         tracemalloc.stop()
     AD._trace.update(baseline=None, started_at=None)
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 HELD: list = []

@@ -19,6 +19,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
 import main
+from conftest import WRITE_HEADERS
 from api.core import client_ip
 
 
@@ -71,23 +72,10 @@ def test_an_ipv6_address_passes_through_whole():
 
 # ── recording it (database) ──────────────────────────────────────────────────
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
 
 @pytest.fixture()
-def client(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def client(db_conn, engine):
     from fastapi.testclient import TestClient
-    with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
     created: list[str] = []
     yield TestClient(main.app), created
     with db_conn.cursor() as cur:
@@ -99,7 +87,7 @@ def _create(tc, created, **headers):
     r = tc.post("/user-scenarios",
                 json={"name": "Provenance", "query": "rsv AND geneva", "mode": "boolean",
                       "filters": {}, "result_count": 0, "pinned": False},
-                headers={"X-API-Key": "test-write-key", **headers})
+                headers={**WRITE_HEADERS, **headers})
     assert r.status_code == 201, r.text
     body = r.json()
     created.append(body["id"])

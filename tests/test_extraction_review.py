@@ -13,9 +13,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
 from api import extraction_review as rv
 from test_extraction import HDR, SID, extracted, seeded  # noqa: F401
+from conftest import app_client as _client
 
 
 def _o(sheet="human_susc", cov="Male", quote="3 of 10 were male"):
@@ -115,9 +115,6 @@ def test_agreement_is_computed_for_every_pair_over_what_both_reviewed():
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def _obs(c, aid=9701):
