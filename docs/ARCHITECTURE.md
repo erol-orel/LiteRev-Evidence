@@ -688,6 +688,14 @@ helpers that exist today:
   `FREE_CACHE_RESET`) and what a deleted scenario leaves behind
   (`SCENARIO_CHILD_TABLES`, `delete_scenario_children`);
 - `api.search.FEDERATION_SOURCES`: the databases a search federates, in one tuple;
+- `api.search.LIVE_PANEL_SOURCES`: the live panel's sources and the federation source each
+  previews, in one tuple;
+- `api.sources`: the request and the reading of each source the live panel shares with the
+  populate, one page at a time, its retries passed in by the populate (`fetch_pubmed`,
+  `fetch_openalex`, `fetch_crossref`, `fetch_europepmc`, `parse_pubmed`, `parse_openalex`,
+  `parse_crossref`, `parse_europepmc`, `openalex_abstract`), PubMed's two halves that the
+  populate calls apart to fetch only what the library lacks (`pubmed_esearch`,
+  `pubmed_efetch`), and how authors are stored (`stored_authors`);
 - `api.core`: `EXPENSIVE_PATHS` (the paths of the expensive rate limit), `redact_keys`
   (every logged or stored error text), `register_job_registry` (the expiry of job
   records), `access_refusal` (the key gate);
