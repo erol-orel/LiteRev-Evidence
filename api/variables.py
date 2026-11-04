@@ -14,7 +14,7 @@ from fastapi import Depends, Query, Request
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
-                   engine, logger, require_api_key, register_job_registry)
+                   engine, logger, may_spend, require_api_key, register_job_registry)
 from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
 from .gesica import _get_scenario_name
@@ -1853,6 +1853,9 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
         # Le modèle n'a pas su traduire ce spec avec ce prompt : la même demande redonnerait
         # la même réponse. L'original est servi, sans appel, jusqu'à un prompt nouveau ou
         # une régénération (qui remet variables_i18n à NULL).
+        return base_variables
+    if not may_spend():
+        # A read-only key reads the stored language: a translation is a paid call and a write.
         return base_variables
     translated, ok = _translate_variables(base_variables, req)
     if not ok:
