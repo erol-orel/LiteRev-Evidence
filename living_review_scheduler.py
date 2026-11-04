@@ -598,12 +598,16 @@ def _known_pmids(pmids: list[str]) -> dict[str, int]:
         with core.engine.connect() as c:
             for i in range(0, len(pmids), 1000):
                 chunk = pmids[i:i + 1000]
+                # Une notice NON marquée doublon d'abord, puis la plus ancienne : un doublon
+                # fusionné garde son PMID, et `setdefault` prendrait la première ligne venue.
                 rows = c.execute(text("""
-                    SELECT id, pmid::text AS pmid, external_id FROM literature_document
-                     WHERE project_context = 'literev' AND pmid = ANY(:p)
-                    UNION
-                    SELECT id, pmid::text AS pmid, external_id FROM literature_document
-                     WHERE project_context = 'literev' AND external_id = ANY(:e)
+                    SELECT id, pmid, external_id FROM (
+                        SELECT id, pmid::text AS pmid, external_id, is_duplicate FROM literature_document
+                         WHERE project_context = 'literev' AND pmid = ANY(:p)
+                        UNION
+                        SELECT id, pmid::text AS pmid, external_id, is_duplicate FROM literature_document
+                         WHERE project_context = 'literev' AND external_id = ANY(:e)
+                    ) _k ORDER BY is_duplicate IS TRUE, id
                 """), {"p": chunk, "e": [f"pmid:{p}" for p in chunk]}).mappings().all()
                 for r in rows:
                     pm = str(r["pmid"] or "").strip()
