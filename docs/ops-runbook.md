@@ -1652,6 +1652,15 @@ on the server as before (`NOTE - pas de frontend construit par CI`). The stamp n
 nginx: step 6 copies `dist/*`, without hidden files. The `frontend_build` block is pinned by
 `tests/test_the_deploy_installs_the_frontend_ci_built.py`.
 
+**A fetch GitHub refuses is tried again.** On 4 November 2026 GitHub refused the server's
+valid key now and then (`ssh -T git@github.com` denied, `git ls-remote` accepted a second
+later), and two deploys stopped at step 1 with `Permission denied (publickey)`, before any
+restart: the API kept running the version before, with the new files on disk. `fetch_main`
+(`deploy.sh`, block `deploy_commit`) tries the fetch `DEPLOY_FETCH_TRIES` times (4), waiting
+`DEPLOY_FETCH_WAIT` seconds (10) then twice as long each time, 70 s at most, and says so in the
+log (`NOTE - git fetch refusé`). When every try fails, nothing is deployed: rerun the failed
+deploy job later, from the run's page or with the API's `rerun_failed_jobs`.
+
 **What stays.** The server command's free `custom` option, run by the repository owner only: a
 private repository on the current GitHub plan offers no required reviewer on an environment.
 Node stays installed on the server for the manual `deploy` command and a fallback build.
