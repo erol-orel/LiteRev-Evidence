@@ -1,0 +1,357 @@
+{
+ "ingested": {
+  "crossref": [
+   {
+    "abstract": "<jats:p>We studied <jats:italic>handlers</jats:italic> in 2015.</jats:p>",
+    "authors": null,
+    "doi": "10.1093/CID/CIX123",
+    "external_id": "10.1093/CID/CIX123",
+    "journal": null,
+    "project_context": "literev",
+    "source": "crossref",
+    "source_type": "article",
+    "title": "Risk factors for H5N1 among poultry handlers",
+    "url": "https://doi.org/10.1093/CID/CIX123",
+    "year": 2016
+   },
+   {
+    "abstract": null,
+    "authors": null,
+    "doi": "10.2000/abc",
+    "external_id": "10.2000/abc",
+    "journal": null,
+    "project_context": "literev",
+    "source": "crossref",
+    "source_type": "article",
+    "title": "Live bird market workers and zoonotic influenza: a review",
+    "url": "https://doi.org/10.2000/abc",
+    "year": 2012
+   }
+  ],
+  "europepmc": [
+   {
+    "abstract": "BackgroundPoultry workers are at risk.MethodsA survey.",
+    "authors": null,
+    "doi": "10.1186/S12889-021-11111-1",
+    "external_id": "PMC8123456",
+    "journal": null,
+    "project_context": "literev",
+    "source": "europepmc",
+    "source_type": "article",
+    "title": "Knowledge, attitudes and practices on avian influenza among poultry workers.",
+    "url": "https://europepmc.org/article/PMC8123456",
+    "year": 2021
+   },
+   {
+    "abstract": "Vendors were tested.",
+    "authors": null,
+    "doi": null,
+    "external_id": "33333333",
+    "journal": null,
+    "project_context": "literev",
+    "source": "europepmc",
+    "source_type": "article",
+    "title": "H5N1 seropositivity in live bird market vendors.",
+    "url": "https://europepmc.org/article/33333333",
+    "year": 2020
+   },
+   {
+    "abstract": null,
+    "authors": null,
+    "doi": "10.5555/agr.1",
+    "external_id": "10.5555/agr.1",
+    "journal": null,
+    "project_context": "literev",
+    "source": "europepmc",
+    "source_type": "article",
+    "title": "Biosecurity on smallholder farms and avian influenza",
+    "url": "https://doi.org/10.5555/agr.1",
+    "year": null
+   },
+   {
+    "abstract": "<p>Unclosed tag about H5N1 vaccination",
+    "authors": null,
+    "doi": "10.1016/j.vaccine.2017.01.001",
+    "external_id": "55555555",
+    "journal": null,
+    "project_context": "literev",
+    "source": "europepmc",
+    "source_type": "article",
+    "title": "Vaccination of poultry workers against seasonal influenza",
+    "url": "https://europepmc.org/article/55555555",
+    "year": 2017
+   }
+  ],
+  "openalex": [
+   {
+    "abstract": "Poultry workers face an occupational risk of H5N1 infection.",
+    "authors": null,
+    "doi": "10.1371/journal.pone.0012345",
+    "external_id": "W2741809807",
+    "journal": null,
+    "project_context": "literev",
+    "source": "openalex",
+    "source_type": "article",
+    "title": "Avian influenza A(H5N1) infection among poultry workers in Egypt",
+    "url": "10.1371/journal.pone.0012345",
+    "year": 2017
+   },
+   {
+    "abstract": null,
+    "authors": null,
+    "doi": null,
+    "external_id": "W3001",
+    "journal": null,
+    "project_context": "literev",
+    "source": "openalex",
+    "source_type": "article",
+    "title": "Seroprevalence of H5N1 antibodies in backyard farmers",
+    "url": "https://openalex.org/W3001",
+    "year": 2019
+   },
+   {
+    "abstract": "The cohort followed workers; the cohort was large.",
+    "authors": null,
+    "doi": "10.1016/J.IJID.2020.01.001",
+    "external_id": "W3004",
+    "journal": null,
+    "project_context": "literev",
+    "source": "openalex",
+    "source_type": "article",
+    "title": "Occupational exposure to highly pathogenic avian influenza viruses: a cohort study",
+    "url": "10.1016/J.IJID.2020.01.001",
+    "year": 2020
+   },
+   {
+    "abstract": null,
+    "authors": null,
+    "doi": null,
+    "external_id": "W3005",
+    "journal": null,
+    "project_context": "literev",
+    "source": "openalex",
+    "source_type": "article",
+    "title": "Full-text match: H5N1 surveillance in live bird markets",
+    "url": "https://openalex.org/W3005",
+    "year": 2021
+   },
+   {
+    "abstract": "Closures cut cases.",
+    "authors": null,
+    "doi": "10.1038/nature13000",
+    "external_id": "W3006",
+    "journal": null,
+    "project_context": "literev",
+    "source": "openalex",
+    "source_type": "article",
+    "title": "Live bird market closures and human H7N9 cases",
+    "url": "10.1038/nature13000",
+    "year": 2014
+   }
+  ],
+  "preprints": [
+   {
+    "abstract": "We report <i>three</i> cases.",
+    "authors": null,
+    "doi": "10.1101/2023.01.01.23284000",
+    "external_id": "PPR123456",
+    "journal": null,
+    "project_context": "literev",
+    "source": "preprint",
+    "source_type": "preprint",
+    "title": "Asymptomatic H5N1 infection in dairy workers: a preprint",
+    "url": "https://europepmc.org/article/PPR/PPR123456",
+    "year": 2023
+   },
+   {
+    "abstract": null,
+    "authors": null,
+    "doi": "10.21203/rs.3.rs-111/v1",
+    "external_id": "10.21203/rs.3.rs-111/v1",
+    "journal": null,
+    "project_context": "literev",
+    "source": "preprint",
+    "source_type": "preprint",
+    "title": "Research Square preprint on HPAI exposure in cullers",
+    "url": "https://doi.org/10.21203/rs.3.rs-111/v1",
+    "year": 2022
+   }
+  ],
+  "pubmed": [
+   {
+    "abstract": "Poultry workers are exposed to infected birds. Seroprevalence was 2.1%.",
+    "authors": "Kandeel Amr; Gomaa Mokhtar R",
+    "doi": "10.3201/eid2801.210001",
+    "external_id": "pmid:38000001",
+    "journal": "Emerging infectious diseases",
+    "project_context": "literev",
+    "source": "pubmed",
+    "source_type": "article",
+    "title": "Avian influenza A(H5N1) in poultry workers, Egypt.",
+    "url": "https://pubmed.ncbi.nlm.nih.gov/38000001/",
+    "year": 2022
+   },
+   {
+    "abstract": null,
+    "authors": "Koopmans Marion",
+    "doi": null,
+    "external_id": "pmid:38000002",
+    "journal": "J Infect",
+    "project_context": "literev",
+    "source": "pubmed",
+    "source_type": "article",
+    "title": "Influenza surveillance among farm workers in the Netherlands.",
+    "url": "https://pubmed.ncbi.nlm.nih.gov/38000002/",
+    "year": 1998
+   },
+   {
+    "abstract": "Three farmers developed conjunctivitis.",
+    "authors": null,
+    "doi": "10.1093/occmed/kqae001",
+    "external_id": "pmid:38000005",
+    "journal": "Occupational medicine",
+    "project_context": "literev",
+    "source": "pubmed",
+    "source_type": "article",
+    "title": "Occupational exposure to H5N1 on dairy farms: a case series.",
+    "url": "https://pubmed.ncbi.nlm.nih.gov/38000005/",
+    "year": 2024
+   }
+  ]
+ },
+ "outcomes": {
+  "arxiv": "empty",
+  "clinicaltrials": "empty",
+  "core": "skipped",
+  "crossref": "ok",
+  "doaj": "empty",
+  "europepmc": "ok",
+  "openaire": "empty",
+  "openalex": "ok",
+  "preprints": "ok",
+  "pubmed": "ok",
+  "semantic_scholar": "empty"
+ },
+ "records_by_source": {
+  "arxiv": 0,
+  "clinicaltrials": 0,
+  "core": 0,
+  "crossref": 2,
+  "doaj": 0,
+  "europepmc": 4,
+  "openaire": 0,
+  "openalex": 5,
+  "preprints": 2,
+  "pubmed": 3,
+  "semantic_scholar": 0
+ },
+ "requests": {
+  "crossref": [
+   [
+    "GET",
+    "https://api.crossref.org/works",
+    {
+     "mailto": "literev@gesica.ch",
+     "offset": 0,
+     "query": "avian influenza poultry worker h5n1 farmer",
+     "rows": 5
+    }
+   ]
+  ],
+  "europepmc": [
+   [
+    "GET",
+    "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+    {
+     "cursorMark": "*",
+     "format": "json",
+     "pageSize": 1000,
+     "query": "(\"avian influenza\" OR h5n1) AND (\"poultry worker\" OR farmer)",
+     "resultType": "core"
+    }
+   ]
+  ],
+  "openalex": [
+   [
+    "GET",
+    "https://api.openalex.org/works",
+    {
+     "cursor": "*",
+     "filter": "title_and_abstract.search:(h5n1 OR \"avian influenza\") AND (farmer OR \"poultry worker\")",
+     "mailto": "literev@gesica.ch",
+     "per-page": 5
+    }
+   ],
+   [
+    "GET",
+    "https://api.openalex.org/works",
+    {
+     "cursor": "o3",
+     "filter": "title_and_abstract.search:(h5n1 OR \"avian influenza\") AND (farmer OR \"poultry worker\")",
+     "mailto": "literev@gesica.ch",
+     "per-page": 2
+    }
+   ],
+   [
+    "GET",
+    "https://api.openalex.org/works",
+    {
+     "mailto": "literev@gesica.ch",
+     "page": 1,
+     "per-page": 5,
+     "search": "(h5n1 OR \"avian influenza\") AND (farmer OR \"poultry worker\")",
+     "sort": "relevance_score:desc"
+    }
+   ]
+  ],
+  "preprints": [
+   [
+    "GET",
+    "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+    {
+     "cursorMark": "*",
+     "format": "json",
+     "pageSize": 100,
+     "query": "((\"avian influenza\" OR h5n1) AND (\"poultry worker\" OR farmer)) AND (SRC:PPR)",
+     "resultType": "core"
+    }
+   ]
+  ],
+  "pubmed": [
+   [
+    "GET",
+    "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+    {
+     "db": "pubmed",
+     "email": "literev@example.com",
+     "retmax": 5,
+     "retmode": "json",
+     "retstart": 0,
+     "sort": "relevance",
+     "term": "(\"avian influenza\" OR h5n1) AND (\"poultry worker\" OR farmer)"
+    }
+   ],
+   [
+    "POST",
+    "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+    {
+     "db": "pubmed",
+     "email": "literev@example.com",
+     "id": "38000001,38000002,38000003,38000004,38000005",
+     "retmode": "xml",
+     "rettype": "xml"
+    }
+   ]
+  ]
+ },
+ "status": "unranked",
+ "totals": {
+  "clinicaltrials": 0,
+  "crossref": 5678,
+  "europepmc": 321,
+  "openalex": 1234,
+  "preprints": 45,
+  "pubmed": 306,
+  "semantic_scholar": 0
+ }
+}
