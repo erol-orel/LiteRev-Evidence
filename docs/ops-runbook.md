@@ -1617,10 +1617,19 @@ saw. A rebuilt server has a new key: update `DEPLOY_HOST_KEY` with it, or every 
 `timeout-minutes` 60 for CI, 45 for the deploy and the server command. The server command's
 `migrate` runs Alembic with the API's venv; its `set-s2-key` option is gone.
 
-**Still to do (WP-34).** The frontend is still built on the server (`npm ci`, `vite build`):
-building it in CI and copying `dist/` is the next step. The server command's free `custom`
-option stays, run by the repository owner only: a private repository on the current GitHub
-plan offers no required reviewer on an environment.
+**The frontend built by CI (WP-34).** The CI job keeps the `dist/` it built and tested on a
+push to `main`, stamped with its commit (`dist/.literev-build-sha`, artifact `frontend-dist`,
+kept 7 days); the deploy job copies it to `/opt/literev-frontend-ci` on the server and passes
+`PREBUILT_FRONTEND=/opt/literev-frontend-ci` to `deploy.sh`. Step 4 takes it as it is, with no
+`npm` on the server, when its stamp is the commit just checked out (log line `OK - le frontend
+construit par CI pour <sha>`); otherwise, and always for the manual `deploy` command, it builds
+on the server as before (`NOTE - pas de frontend construit par CI`). The stamp never reaches
+nginx: step 6 copies `dist/*`, without hidden files. The `frontend_build` block is pinned by
+`tests/test_the_deploy_installs_the_frontend_ci_built.py`.
+
+**What stays.** The server command's free `custom` option, run by the repository owner only: a
+private repository on the current GitHub plan offers no required reviewer on an environment.
+Node stays installed on the server for the manual `deploy` command and a fallback build.
 
 ## 25. The server is closed to passwords, behind a firewall, and backed up every night (3 November 2026)
 
@@ -1709,3 +1718,62 @@ dumps. And it leaves the 110 GB of chunks out. The Hetzner backup of `literev-db
 image of the whole server, kept 7 days, enabled in the Hetzner console) covers both, and a
 copy of the nightly dump to another place (a Hetzner Storage Box, by `rsync` after the dump)
 covers the app server.
+
+## 26. The unique index on (project, external id, source), and the duplicates folded to build it
+
+`uq_litdoc_ctx_external_source` closes the race between parallel searches on the same notice:
+one row per project, external identifier and source, among the rows not marked duplicates.
+Its predecessor, `uq_litdoc_external_source` on (external_id, source) over the whole table,
+never existed in production: on 31 October 2026, 705 groups of rows shared its key (57 among
+unmarked rows), and the plain `CREATE UNIQUE INDEX` of every start failed on them. The new
+key differs on two points. The project comes first, as in the ingest (`_ingest_doc_direct`
+looks a notice up by `project_context` and `external_id`) and in every deduplication rule: a
+`literev` row and an `eva` row are two notices. The marked duplicates are left out, as in the
+title index: a marked row keeps its identifier, so it shares the key of the row it joined.
+
+While the index is missing, each start (in the background index thread, after the title
+index) first runs `merge_external_source_duplicates` (api/schema_boot.py):
+
+- one read of `literature_document` finds the groups; then, in batches of 100 groups, each in
+  its own transaction (`lock_timeout` 5 s, `statement_timeout` 120 s, no new batch after
+  600 s, one merge at a time under an advisory lock), each group keeps its most complete
+  notice (an abstract, then a full text, then the oldest, the order of section 21) and the
+  others are marked `is_duplicate = TRUE`, `canonical_id = <kept id>`, never deleted;
+- whatever names a duplicate and the kept notice lacks moves onto it: a scenario link (the
+  screened one first), a screening decision (onto the kept link that had none), a hand
+  addition, an audit sample and a suggestion of the double-blind review, an extraction
+  review (same observation, same reviewer: the kept one stays), the full-text chunks with
+  their embeddings (only when the kept notice has none), the empty fields of the kept notice
+  (year, authors, journal, PMID, URL, design, country, PICO, concepts, extraction, parameters),
+  and the DOI, moved rather than copied since its own unique index forbids two holders (left
+  in place when another notice holds it under the same title);
+- the older duplicates that named a marked notice name the kept one; the touched scenarios
+  are recounted and their corpus dated as moved.
+
+Then the index is built CONCURRENTLY, and `uq_litdoc_external_source` dropped if a test or a
+rebuilt database has it. A notice that arrives between the merge and the build makes the build
+fail; a second merge and a second build follow at once. A batch that times out is rolled back
+whole and the next start takes it up again (`deferred`). Once the index is valid, a start reads
+the catalogue and does nothing else.
+
+Every step is logged, with `rule = 'external_source'` (one `merged_at` per batch):
+
+```sql
+SELECT merged_at, count(*) FROM document_merge_log WHERE rule = 'external_source' GROUP BY 1;
+SELECT action, count(*) FROM document_merge_link_log WHERE rule = 'external_source' GROUP BY 1;
+SELECT ref, count(*) FROM document_merge_ref_log WHERE rule = 'external_source' GROUP BY 1;
+```
+
+`document_merge_link_log` holds the scenario rows (`moved`, `decision_copied`,
+`addition_moved`, `audit_moved`, `suggested_moved`), `document_merge_ref_log` the rest:
+`field` (`ref_id` = the column copied onto the kept notice, `doi` = moved), `document_chunk`,
+`extraction_review` and `canonical_id` (`ref_id` = the id of the row moved). To undo the
+batches of a run, in reverse order: `DROP INDEX uq_litdoc_ctx_external_source`; move each
+logged chunk, review and `canonical_id` back onto `duplicate_id` (`UPDATE document_chunk c SET
+document_id = l.duplicate_id FROM document_merge_ref_log l WHERE l.rule = 'external_source' AND
+l.ref = 'document_chunk' AND c.id = l.ref_id::bigint`, the same for `extraction_review`, and
+`canonical_id = l.duplicate_id` on `literature_document` for `ref = 'canonical_id'`); give each
+moved DOI back (clear it on `canonical_id` first, then set it on `duplicate_id`: its unique
+index allows one holder); set each other logged `field` back to NULL on `canonical_id` (it was
+empty); move the scenario rows back and clear the copied decisions as in section 21; then
+unmark the notices listed in `document_merge_log`.
