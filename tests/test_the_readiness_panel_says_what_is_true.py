@@ -57,6 +57,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
+from conftest import WRITE_HEADERS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -95,29 +96,7 @@ IDS = list(range(99701, 99708))
 
 @pytest.fixture()
 def designs(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
-    from conftest import ensure_document_columns
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("citation_count", "INTEGER"), ("journal", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        # The link columns the portrait's fingerprint reads (`evidence_brief_stamp`): a file
-        # that ran before this one may have rebuilt the table without the reviewer columns.
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_status", "TEXT"),
-                         ("screened_at", "TIMESTAMP"), ("reviewer_1_status", "VARCHAR(20)"),
-                         ("reviewer_2_status", "VARCHAR(20)")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
@@ -140,8 +119,6 @@ def designs(db_conn):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_the_digest_groups_free_text_designs_into_the_vocabulary(designs):
@@ -182,7 +159,7 @@ def test_the_recompute_pages_and_can_target_the_syntheses():
 def test_the_recompute_refuses_an_unknown_design_filter():
     from fastapi.testclient import TestClient
     r = TestClient(main.app).post("/admin/recompute-quality-scores?designs=cohort",
-                                  headers={"X-API-Key": "test-write-key"})
+                                  headers=WRITE_HEADERS)
     assert r.status_code == 422
 
 
@@ -285,42 +262,11 @@ def _by_key(out: dict) -> dict:
 def arrivals(db_conn, monkeypatch):
     """Two relevant papers, a clustering built an hour ago, and a paper in the library
     that a reviewer is about to add from the live search."""
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     import threading
 
     from api import relevance as R
-    from conftest import ensure_document_columns, patch_app
+    from conftest import patch_app
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        main._ensure_scoring_tables()
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("country", "TEXT"),
-                         ("has_fulltext", "BOOLEAN"), ("pico_json", "JSONB"),
-                         ("extraction_json", "JSONB"), ("concepts_json", "JSONB"),
-                         ("epi_params_json", "JSONB"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("rerank_score", "DOUBLE PRECISION"),
-                         ("assigned_at", "TIMESTAMP DEFAULT now()"), ("screened_at", "TIMESTAMP"),
-                         ("screening_status", "TEXT"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("reviewer_1_status", "VARCHAR(20)"),
-                         ("reviewer_2_status", "VARCHAR(20)"), ("kappa_final_status", "VARCHAR(20)"),
-                         ("score_attempts", "INTEGER DEFAULT 0"), ("score_failed_reason", "TEXT")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("embedding", "TEXT"), ("created_at", "TIMESTAMP DEFAULT now()"),
-                         ("chunk_index", "INTEGER DEFAULT 0"), ("content", "TEXT"), ("chunk_type", "TEXT")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
         for t, col in (("article_scenarios", "scenario_id"), ("scenario_settings", "scenario_id"),
                        ("scenario_score_pass", "scenario_id"), ("user_scenarios", "id")):
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (ARR_SID,))
@@ -353,8 +299,6 @@ def arrivals(db_conn, monkeypatch):
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (ARR_SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(ARR_IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ARR_IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _moved_at(conn):
@@ -433,8 +377,6 @@ def test_a_move_another_writer_dated_during_the_search_is_not_dated_again(arriva
     from api import double_blind as DB
     from api.outputs import READY, scenario_outputs
     with arrivals.cursor() as cur:
-        for col in ("doi", "title_norm", "external_id"):     # what the dedup reads
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} TEXT")
         cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
                     " VALUES (%s, %s, 0.1)", (ARR_SID, NEW_ID))
         cur.execute("DELETE FROM literature_document WHERE id = 99714")
@@ -510,21 +452,18 @@ def test_the_dedup_dates_the_relevant_link_it_merges_away(arrivals):
     the other link, so a relevant article left the subset. Dated in the dedup's own
     transaction, like the freeze. A copy merged away from outside the gate dates nothing."""
     with arrivals.cursor() as cur:
-        for col in ("doi", "title_norm", "external_id"):     # what the dedup reads
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} TEXT")
-        for col, typ in (("reviewer_1_reason", "TEXT"), ("reviewer_2_reason", "TEXT"),
-                         ("cluster_id", "INTEGER"), ("cluster_label", "TEXT")):   # what it merges
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
                     " VALUES (%s, %s, 0.1)", (ARR_SID, NEW_ID))
-        cur.execute("UPDATE literature_document SET doi = '10.5555/wp13.same.work'"
-                    " WHERE id IN (99712, %s)", (NEW_ID,))
+        # The same DOI as two sources write it: the unique index on the DOI is exact, the
+        # work's key is not (`doi_work_key`), so both rows can exist, as in production.
+        cur.execute("UPDATE literature_document SET doi = '10.5555/wp13.same.work' WHERE id = 99712")
+        cur.execute("UPDATE literature_document SET doi = '10.5555/WP13.SAME.WORK' WHERE id = %s", (NEW_ID,))
     undated = [False]
     # 99712 (relevant) survives its copy 99713 (below the threshold): nothing crossed.
     assert main._dedup_scenario_links(ARR_SID, undated=undated) == 1
     assert _moved_at(arrivals) is None, "a copy merged away from outside the gate dated the corpus"
     with arrivals.cursor() as cur:
-        cur.execute("UPDATE literature_document SET doi = '10.5555/wp13.same.work' WHERE id = 99711")
+        cur.execute("UPDATE literature_document SET doi = '10.5555/Wp13.Same.Work' WHERE id = 99711")
     # 99711 survives 99712, both relevant: one relevant article left the subset.
     assert main._dedup_scenario_links(ARR_SID, undated=undated) == 1
     assert _moved_at(arrivals) is not None and undated == [False]
@@ -665,7 +604,6 @@ def test_the_targeted_recompute_reaches_a_design_that_left_the_old_tier(designs,
     and it kept its old score, and its pooling weight, beside the same design scored anew."""
     from fastapi.testclient import TestClient
     with db_conn.cursor() as cur:
-        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS citation_count INTEGER")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (Q_SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(Q_IDS),))
         cur.executemany(
@@ -680,7 +618,7 @@ def test_the_targeted_recompute_reaches_a_design_that_left_the_old_tier(designs,
         r = TestClient(main.app).post(
             "/admin/recompute-quality-scores",
             params={"only_missing": "false", "designs": "synthesis", "scenario_id": Q_SID},
-            headers={"X-API-Key": "test-write-key"})
+            headers=WRITE_HEADERS)
         assert r.status_code == 200, r.text
         assert r.json()["scanned"] == 2, r.json()
         with db_conn.cursor() as cur:

@@ -54,6 +54,7 @@ from api.outputs import (
     scenario_outputs,
 )
 from api.scenario_store import CAP_MODEL
+from conftest import WRITE_HEADERS as HDR
 
 SID = "usr-outputs-test"
 IDS = (9951, 9952, 9953)
@@ -159,40 +160,12 @@ def test_the_costly_outputs_are_the_ones_that_read_every_paper():
 
 
 # ── Over the database ───────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """Three papers: two relevant, one below the threshold. One of the relevant two has
     been extracted and has a country; neither has a PICO. No artefact at all."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
-    from conftest import ensure_document_columns
 
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("country", "TEXT"),
-                         ("has_fulltext", "BOOLEAN"), ("pico_json", "JSONB"),
-                         ("extraction_json", "JSONB"), ("concepts_json", "JSONB"),
-                         ("epi_params_json", "JSONB"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
-                         ("rerank_score", "DOUBLE PRECISION"),
-                         ("assigned_at", "TIMESTAMP"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -234,8 +207,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _by_key(out: dict) -> dict:
@@ -622,9 +593,6 @@ def test_an_unknown_scenario_is_a_404():
 
 
 # ── Rebuilding what is missing ──────────────────────────────────────────────
-HDR = {"X-API-Key": "test-write-key"}
-
-
 @pytest.fixture(autouse=True)
 def _no_job_left_behind():
     """Les travaux de rebuild vivent en mémoire : un test qui en laisse un « en cours »

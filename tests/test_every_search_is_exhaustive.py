@@ -21,17 +21,13 @@ pytest.importorskip("sqlalchemy")
 from sqlalchemy import text
 
 import main
-from conftest import patch_app
+from conftest import patch_app, app_client as _client, WRITE_HEADERS as HDR
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SID = "usr-depthscreen01"
-HDR = {"X-API-Key": "test-write-key"}
-
-
 @pytest.fixture()
 def scenario(db_conn):
     try:
-        main._ensure_user_scenarios_table()
         with main.engine.begin() as c:
             c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
             c.execute(text("INSERT INTO user_scenarios (id, name, query, mode, filters, article_count) "
@@ -41,11 +37,6 @@ def scenario(db_conn):
     yield SID
     with main.engine.begin() as c:
         c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_populate_endpoint_launches_an_exhaustive_search_whatever_it_is_sent(scenario, monkeypatch):

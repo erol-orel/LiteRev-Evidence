@@ -16,9 +16,9 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
+from conftest import vector_literal, WRITE_HEADERS
 from api import fulltext_check as F
 from api import pipeline as P
-from conftest import ensure_document_columns
 
 TITLE = "Seroprevalence of avian influenza A(H5N1) antibodies among poultry workers in the Nile Delta"
 ABSTRACT = (
@@ -261,22 +261,7 @@ IDS = list(range(98301, 98307))
 
 @pytest.fixture()
 def docs(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("external_id", "TEXT"), ("doi", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("embedding", "TEXT"), ("metadata_json", "JSONB"), ("chunk_weight", "FLOAT DEFAULT 1.0")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        main._ensure_extraction_columns()
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (IDS,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
         for i in IDS:
@@ -286,8 +271,6 @@ def docs(db_conn):
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (IDS,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (IDS,))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _state(conn, i):
@@ -400,8 +383,8 @@ def test_refused_everywhere_is_refused_and_a_silent_service_is_an_error(docs, mo
 def _store(cur, doc, body, source):
     import json
     cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, metadata_json, embedding) "
-                "VALUES (%s, 0, %s, 'fulltext_section', %s::jsonb, '[0.1]')",
-                (doc, body, json.dumps({"source": source, "chunk_index": 0})))
+                "VALUES (%s, 0, %s, 'fulltext_section', %s::jsonb, %s)",
+                (doc, body, json.dumps({"source": source, "chunk_index": 0}), vector_literal(0.1)))
 
 
 def test_the_cleanup_counts_first_then_flags_only_the_junk_and_deletes_nothing(docs):
@@ -465,5 +448,5 @@ def test_the_route_is_a_dry_run_by_default_and_needs_the_key(docs):
     from fastapi.testclient import TestClient
     c = TestClient(main.app)
     assert c.post("/admin/fulltext/flag-refused").status_code in (401, 403)
-    body = c.post("/admin/fulltext/flag-refused", headers={"X-API-Key": "test-write-key"}).json()
+    body = c.post("/admin/fulltext/flag-refused", headers=WRITE_HEADERS).json()
     assert body["dry_run"] is True and body["applied"] == 0

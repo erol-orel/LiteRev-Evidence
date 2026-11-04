@@ -26,7 +26,6 @@ from api.search import (
     _split_boolean,
     _url_encoded_len,
 )
-from search_tables import ensure_search_tables
 from test_a_long_query_is_split_not_cut import _EmptySources, _Resp
 
 #: Sixty exposures and a virus block: about 63 operators, short enough for one URL.
@@ -88,7 +87,6 @@ def picky(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     monkeypatch.setenv("CORE_API_KEY", "test-core-key")
     monkeypatch.setattr(R, "_run_semantic_rerank_inline", lambda *a, **k: 0)
     monkeypatch.setattr(R, "_run_cross_encoder_rerank", lambda *a, **k: {})
@@ -116,9 +114,6 @@ def picky(db_conn, monkeypatch):
         c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": SID})
         c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
         c.execute(text("DELETE FROM source_query_cache"))
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_a_query_that_fits_the_url_but_has_too_many_operators_is_split(picky):

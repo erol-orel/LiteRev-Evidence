@@ -15,19 +15,11 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
-from conftest import ensure_document_columns
+from conftest import vector_literal
 from sqlalchemy import text
 
 SID = "usr-wp18-heavy-reads"
 DOCS = range(9610, 9660)
-
-
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
 
 
 @contextmanager
@@ -86,26 +78,8 @@ def _seed(cur) -> None:
 
 
 @pytest.fixture()
-def corpus(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def corpus(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col in ("similarity_score", "rerank_score"):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} DOUBLE PRECISION")
-        # What the register reads of a link, whatever shape an earlier test left the table in.
-        for col, typ in (("screening_status", "TEXT"), ("screening_reason", "TEXT"),
-                         ("kappa_final_status", "VARCHAR(20)"), ("reviewer_1_status", "VARCHAR(20)"),
-                         ("reviewer_2_status", "VARCHAR(20)")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         # The side table and its triggers, now that the documents table exists (a fresh CI
         # database has none when `main` is imported).
         main._ensure_param_terms()
@@ -117,8 +91,6 @@ def corpus(db_conn):
         cur.execute("DELETE FROM document_param_terms WHERE document_id = ANY(%s)", (list(DOCS),))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 # ── A3-28: the threshold curve, one read instead of three ────────────────────
@@ -233,8 +205,8 @@ def test_the_flag_is_written_at_ingest_and_follows_the_text(corpus):
     doc = DOCS[-1] + 1
     with main.engine.begin() as c:
         c.execute(text("DELETE FROM literature_document WHERE id = :i"), {"i": doc})
-        c.execute(text("INSERT INTO literature_document (id, title, abstract, source) "
-                       "VALUES (:i, 'Mpox', 'the serial interval was 9 days', 'pubmed')"), {"i": doc})
+        c.execute(text("INSERT INTO literature_document (id, title, abstract, source, project_context) "
+                       "VALUES (:i, 'Mpox', 'the serial interval was 9 days', 'pubmed', 'literev')"), {"i": doc})
     try:
         assert tuple(_flag(doc)) == (True, PARAM_RX_VERSION)
         with main.engine.begin() as c:
@@ -583,16 +555,13 @@ def _vector_available(cur) -> bool:
     return bool(cur.fetchone()[0])
 
 
-def test_the_vector_scan_returns_what_the_wide_scan_returned(db_conn):
+def test_the_vector_scan_returns_what_the_wide_scan_returned(db_conn, engine):
     """Against the scan it replaces, on passages with vectors: the same paper, passage and
     distance per row, in the same order, with the floor off; with the floor on, the papers
     whose closest passage is above it. On temporary tables of one transaction, which shadow
-    the shared ones (the test database keeps `embedding` as text), all rolled back; needs
-    pgvector on the server, and is skipped without it."""
+    the shared ones, all rolled back; needs pgvector on the server, and is skipped without it."""
     from api.assistant import _nearest_per_paper_sql
     from api.scenario_store import relevant_gate_sql, screening_status_sql
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
         if not _vector_available(cur):
             pytest.skip("pgvector is not installed on this server")
@@ -754,7 +723,6 @@ def test_the_knowledge_graph_reads_one_vector_per_node_and_the_same_nodes(corpus
     from api.knowledge_graph import _kg_node_sql
     from api.scenario_store import _get_scenario_threshold
     with corpus.cursor() as cur:
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(DOCS),))
         rng = random.Random(9)
         for i in DOCS:
@@ -762,7 +730,7 @@ def test_the_knowledge_graph_reads_one_vector_per_node_and_the_same_nodes(corpus
             if i % 10 == 3:
                 kinds.append((None, True))
             for k, (kind, has_vec) in enumerate(kinds):
-                vec = "[" + ",".join(f"{rng.uniform(-1, 1):.6g}" for _ in range(4)) + "]" if has_vec else None
+                vec = vector_literal(*(rng.uniform(-1, 1) for _ in range(4))) if has_vec else None
                 cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, embedding) "
                             "VALUES (%s, %s, %s, %s, %s)", (i, k, f"passage {k}", kind, vec))
     ref = _old_kg_rows(SID)
@@ -890,7 +858,6 @@ def test_the_queue_takes_its_counts_from_the_rows_query(corpus):
     statement computed, and the page is unchanged."""
     from api.double_blind import get_user_scenario_double_blind_queue
     with corpus.cursor() as cur:
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS learned_score DOUBLE PRECISION")
         for t in ("scenario_reviewer", "double_blind_audit", "double_blind_suggested"):
             cur.execute(f"DELETE FROM {t} WHERE scenario_id = %s", (SID,))
         cur.execute("INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index) "

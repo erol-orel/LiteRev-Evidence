@@ -13,56 +13,17 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 SID = "usr-dbaudit-0001"
 R1, R2 = "R-6101", "R-6102"
-KEY = {"X-API-Key": "test-write-key"}
 RELEVANT = [800, 801, 802, 803]
 BELOW = list(range(810, 817))           # seven articles below the threshold, with an abstract
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS document_search")
-        cur.execute("DROP TABLE IF EXISTS document_chunk, article_scenarios, literature_document CASCADE")
-        cur.execute(
-            "CREATE TABLE literature_document ("
-            "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL DEFAULT 'pubmed',"
-            "abstract text, doi text, year int, citation_count int, journal text, is_duplicate boolean DEFAULT false,"
-            "screening_status text, project_context text DEFAULT 'literev')")
-        cur.execute(
-            "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
-            "similarity_score double precision, rerank_score double precision,"
-            "learned_score double precision,"
-            "screening_status text, screening_reason text, screening_notes text,"
-            "screened_at timestamp, reviewer_1_status varchar(20), reviewer_1_reason text,"
-            "reviewer_2_status varchar(20), reviewer_2_reason text,"
-            "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
-            # When each reviewer voted and how often they changed it: created at startup
-            # (schema_boot._ensure_double_blind_columns), no longer added by the vote (WP-17).
-            "reviewer_1_decided_at timestamp, reviewer_2_decided_at timestamp,"
-            "reviewer_1_changes integer DEFAULT 0, reviewer_2_changes integer DEFAULT 0,"
-            # Who made each write (WP-39), created at startup like the columns above.
-            "screened_by varchar(40), reviewer_1_by varchar(40), reviewer_2_by varchar(40),"
-            "PRIMARY KEY (scenario_id, document_id))")
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         for t, col in (("user_scenarios", "id"), ("scenario_settings", "scenario_id"),
                        ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id"),
                        ("double_blind_suggested", "scenario_id")):
@@ -81,8 +42,8 @@ def seeded(db_conn):
                    (830, abstract, 0.2, "excluded", False),  # below, excluded by a reviewer
                    (840, abstract, 0.2, None, True)])      # below, a duplicate
         for i, abs_, sim, status, dup in rows:
-            cur.execute("INSERT INTO literature_document (id, title, abstract, is_duplicate)"
-                        " VALUES (%s, %s, %s, %s)", (i, f"Paper {i}", abs_, dup))
+            cur.execute("INSERT INTO literature_document (id, title, abstract, is_duplicate, source, project_context)"
+                        " VALUES (%s, %s, %s, %s, 'pubmed', 'literev')", (i, f"Paper {i}", abs_, dup))
             cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score,"
                         " screening_status) VALUES (%s, %s, %s, %s)", (SID, i, sim, status))
     yield db_conn
@@ -91,11 +52,6 @@ def seeded(db_conn):
                        ("scenario_reviewer", "scenario_id"), ("double_blind_audit", "scenario_id"),
                        ("double_blind_suggested", "scenario_id")):
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (SID,))
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def _queue(c, code, limit=200):

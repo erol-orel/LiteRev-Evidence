@@ -28,7 +28,7 @@ pytest.importorskip("fastapi")
 
 import main
 from api import extraction as X
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app, WRITE_HEADERS
 
 S1, S2 = "usr-one-call-a", "usr-one-call-b"
 IDS = list(range(9501, 9507))
@@ -36,34 +36,9 @@ ABSTRACT = ("Outbreak of avian influenza A(H5N1) in a poultry holding. Seventeen
             "identified; none seroconverted. Among the staff, 7 of 7 were not vaccinated.")
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("authors", "TEXT"), ("doi", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        main._ensure_extraction_columns()
         _clean(cur)
         for sid in (S1, S2):
             cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "
@@ -91,8 +66,6 @@ def seeded(db_conn, monkeypatch):
         X._jobs.pop(sid, None)
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _clean(cur):
@@ -481,7 +454,7 @@ def test_a_scoring_question_saved_mid_run_stops_the_paid_calls_until_the_rescan(
         if not saved:
             r = TestClient(main.app).put(f"/user-scenarios/{S1}/scoring-question",
                                          json={"question": QUESTION, "confirm": True},
-                                         headers={"X-API-Key": "test-write-key"})
+                                         headers=WRITE_HEADERS)
             saved.append(r.json())
     patch_app(monkeypatch, "_llm_client", lambda: _client(calls, save_question))
     monkeypatch.setattr(X, "_EXTRACTION_WORKERS", 1)

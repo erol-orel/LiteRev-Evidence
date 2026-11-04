@@ -21,7 +21,6 @@ import pytest
 pytest.importorskip("fastapi")
 
 import llm_usage
-import main
 from api import core as C
 from api import pipeline as P
 from api import scenarios as SC
@@ -42,19 +41,6 @@ class _NoThread:
 
 
 def _ensure_tables(cur):
-    from conftest import ensure_document_columns
-    main._ensure_user_scenarios_table()      # idempotent: a column added since is there too
-    cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-    cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-    ensure_document_columns(cur)
-    cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS title TEXT")
-    cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-    if cur.fetchone()[0]:
-        main._ensure_scenario_settings_table()
-    for col in ("clustering_json JSONB", "recommended_actions_json JSONB", "evidence_brief_llm_json JSONB",
-                "extraction_started_at TIMESTAMP", "extraction_finished_at TIMESTAMP"):
-        cur.execute(f"ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS {col}")
     SC._ensure_pipeline_done_at()
 
 
@@ -220,10 +206,12 @@ def test_a_new_scenario_is_young_and_has_never_finished_a_pipeline(scenarios, la
 
 # ── pipeline_done_at: written by a pipeline that finishes, backfilled once ───
 
-def test_the_backfill_runs_once_from_the_status_or_an_artefact(scenarios, launches):
+def test_the_backfill_runs_once_from_the_status_or_an_artefact(scenarios, launches, scratch_schema):
     done, art, none, failed, young, young_done, young_rerun = BACKFILL
+    # The scenarios as they were before the column: copies, in a schema of the test's own.
+    scenarios = scratch_schema("user_scenarios", "scenario_settings")
     with scenarios.cursor() as cur:
-        cur.execute("ALTER TABLE user_scenarios DROP COLUMN IF EXISTS pipeline_done_at")
+        cur.execute("ALTER TABLE user_scenarios DROP COLUMN pipeline_done_at")
         for sid, status in ((done, "done"), (art, None), (none, None), (failed, "failed")):
             cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pipeline_status, updated_at, "
                         "created_at) VALUES (%s, 'bf', 'q', 'boolean', '{}', %s, TIMESTAMP '2026-09-01 10:00', "
@@ -770,14 +758,16 @@ def test_the_decision_is_written_at_the_refusal_and_a_change_of_the_age_moves_no
     assert _listed(NEW)["pipeline_budget_resume"] == "manual"
 
 
-def test_the_decision_of_the_pipelines_waiting_already_is_backfilled_once(scenarios, monkeypatch):
+def test_the_decision_of_the_pipelines_waiting_already_is_backfilled_once(scenarios, monkeypatch, scratch_schema):
     """At the deploy that adds the column, the waiting pipelines' decision is written with the age
     in force then: what their cards said. Once: a later run of the backfill would move it."""
     _set(scenarios, OLD, "pipeline_done_at = NULL, created_at = LOCALTIMESTAMP - interval '100 hours', "
                          "pipeline_budget_paused_at = NOW() - interval '30 hours'")
     _set(scenarios, NEW, "pipeline_budget_paused_at = NOW() - interval '30 hours'")
+    # The scenarios as they were before the column: copies, in a schema of the test's own.
+    scenarios = scratch_schema("user_scenarios", "scenario_settings")
     with scenarios.cursor() as cur:
-        cur.execute("ALTER TABLE user_scenarios DROP COLUMN IF EXISTS pipeline_budget_resumes_alone")
+        cur.execute("ALTER TABLE user_scenarios DROP COLUMN pipeline_budget_resumes_alone")
     assert SC._ensure_budget_resumes_alone() == "backfilled"
     assert _row(scenarios, OLD, "pipeline_budget_resumes_alone")[0] is False
     assert _row(scenarios, NEW, "pipeline_budget_resumes_alone")[0] is True

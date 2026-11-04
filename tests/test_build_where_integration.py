@@ -12,24 +12,16 @@ import main
 
 def _seed(conn):
     with conn.cursor() as c:
-        c.execute("DROP TABLE IF EXISTS article_scenarios, literature_document CASCADE")
         c.execute(
-            "CREATE TABLE literature_document ("
-            "id int PRIMARY KEY, scenario_type text, is_duplicate boolean, project_context text)"
-        )
-        c.execute(
-            "CREATE TABLE article_scenarios ("
-            "scenario_id text, document_id int, rerank_score double precision,"
-            " PRIMARY KEY (scenario_id, document_id))"
-        )
-        c.execute(
-            "INSERT INTO literature_document VALUES "
-            "(1,'sc-a',false,'literev'),(2,'sc-a',false,'literev'),(3,'sc-b',false,'literev')"
+            "INSERT INTO literature_document (id, title, source, scenario_type, is_duplicate, project_context) "
+            "VALUES (1, 'D1', 'pubmed', 'sc-a', false, 'literev'), (2, 'D2', 'pubmed', 'sc-a', false, 'literev'),"
+            " (3, 'D3', 'pubmed', 'sc-b', false, 'literev')"
         )
         # Migration-1 backfill: membership mirrors scenario_type…
-        c.execute("INSERT INTO article_scenarios SELECT scenario_type, id FROM literature_document")
+        c.execute("INSERT INTO article_scenarios (scenario_id, document_id) "
+                  "SELECT scenario_type, id FROM literature_document")
         # …then doc 3 (ingested under sc-b) is ALSO scored into sc-a.
-        c.execute("INSERT INTO article_scenarios VALUES ('sc-a', 3)")
+        c.execute("INSERT INTO article_scenarios (scenario_id, document_id) VALUES ('sc-a', 3)")
 
 
 def _ids_for(conn, filters):

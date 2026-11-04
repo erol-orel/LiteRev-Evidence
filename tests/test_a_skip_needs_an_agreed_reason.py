@@ -58,8 +58,10 @@ def test_an_accepted_reason_says_why(tmp_path):
 
 
 def test_the_list_ci_reads_is_valid_and_the_job_reads_it():
+    # Valid: every pattern compiles and says why. Empty since WP-36, which is the aim: no test
+    # skips in CI, and a new skip fails the job until its reason is agreed here.
     patterns = check_skips.allowed_patterns(ROOT / "tests" / "skip_reasons.txt")
-    assert patterns, "the allow-list is empty: every skip would fail CI"
+    assert isinstance(patterns, list)
     ci = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
     assert re.search(r"pytest -q -rs --durations=25 --junitxml=pytest-report\.xml", ci)
     assert "python scripts/check_skips.py pytest-report.xml tests/skip_reasons.txt" in ci

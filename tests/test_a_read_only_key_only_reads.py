@@ -27,7 +27,6 @@ from fastapi.testclient import TestClient
 
 import main
 from api import core as C
-from search_tables import ensure_search_tables
 
 MASTER = "test-write-key"
 ADMIN = "a" * 48
@@ -51,9 +50,6 @@ def keys(db_conn, monkeypatch):
         cur.execute("DELETE FROM user_scenarios WHERE id LIKE 'usr-rotest-%' OR owner_user_id LIKE 'usk-test-ro-%'")
         cur.execute("DELETE FROM api_users WHERE id LIKE 'usk-test-ro-%' OR name = 'Demo tour (test)'")
     with db_conn.cursor() as cur:
-        # This file runs early in the alphabet, on a database no test has served yet: the
-        # counts read `document_chunk` and the documents' columns.
-        created_chunk_table = ensure_search_tables(cur)
         purge(cur)
         for uid, name, key, ro in ((R, "Tour", R_KEY, True), (A, "Alice", A_KEY, False)):
             cur.execute("INSERT INTO api_users (id, name, key_hash, key_prefix, read_only) "
@@ -65,8 +61,6 @@ def keys(db_conn, monkeypatch):
     yield TestClient(main.app)
     with db_conn.cursor() as cur:
         purge(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
     C.forget_access_cache()
 
 

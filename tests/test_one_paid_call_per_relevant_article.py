@@ -34,7 +34,7 @@ pytest.importorskip("fastapi")
 
 import main
 from api import extraction as X
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app
 
 S1, S2 = "usr-sim-one-call-a", "usr-sim-one-call-b"
 A, B, C, D, E, F, XS, H = range(9401, 9409)
@@ -42,14 +42,6 @@ IDS = [A, B, C, D, E, F, XS, H]
 ABSTRACT = ("Outbreak of avian influenza A(H5N1) in a poultry holding. Seventeen exposed persons were "
             "identified; none seroconverted. Among the staff, 7 of 7 were not vaccinated.")
 TEXT = " Methods. We followed 17 exposed persons. Results. 7 of 7 were not vaccinated. " + "z" * 900
-
-
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
 
 
 def _sql(sql, *args):
@@ -65,24 +57,8 @@ def _store_text(doc, body=None):
 
 
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        main._ensure_extraction_columns()
         _clean(cur)
         for sid in (S1, S2):
             cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "
@@ -116,8 +92,6 @@ def seeded(db_conn, monkeypatch):
         X._jobs.pop(sid, None)
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _clean(cur):

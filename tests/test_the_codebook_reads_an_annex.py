@@ -31,7 +31,6 @@ import pytest
 pytest.importorskip("fastapi")
 
 import llm_usage
-import main
 from api.codebook import codebook_template, merge_nodes, validate_nodes
 from api.codebook_reader import (
     ANNEX_MAX_CHARS,
@@ -44,6 +43,7 @@ from api.codebook_reader import (
     existing_vocabulary,
     read_annex,
 )
+from conftest import app_client as _client, WRITE_HEADERS as HDR
 
 
 # ── Pure: turning a file into text ──────────────────────────────────────────
@@ -360,31 +360,12 @@ def test_a_merge_that_would_pass_the_synonym_ceiling_is_refused_with_the_node_na
 
 
 # ── Over the database: the endpoint stores nothing ──────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
 
 
 SID = "usr-annex-test"
-HDR = {"X-API-Key": "test-write-key"}
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
 @pytest.fixture()
-def scenario(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def scenario(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "

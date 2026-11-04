@@ -25,6 +25,7 @@ pytest.importorskip("psycopg")
 np = pytest.importorskip("numpy")
 
 import main
+from conftest import EMBEDDING_DIMS, has_pgvector
 from api import learning
 
 SID = "learns-fast"
@@ -52,6 +53,11 @@ def _docs():
 def _literal(v) -> str:
     """A vector as pgvector writes it: the shortest decimal of each float4."""
     return "[" + ",".join(str(np.float32(x)) for x in v) + "]"
+
+
+def _stored(v) -> str:
+    """`v` as the embedding column takes it: padded with zeros to its dimensions."""
+    return _literal(list(v) + [0.0] * (EMBEDDING_DIMS - len(v)))
 
 
 # ── Pure ─────────────────────────────────────────────────────────────────────
@@ -157,44 +163,16 @@ def test_retrains_start_at_most_once_per_interval(monkeypatch):
 
 
 # ── With a database ──────────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                    # noqa: BLE001 - no database here
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     pytest.importorskip("sklearn")
     # Each test starts with nothing kept in memory, and leaves nothing behind.
     monkeypatch.setattr(learning, "_kept", {})
     monkeypatch.setattr(learning, "_trained", {})
     with db_conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS document_search")
-        cur.execute("DROP TABLE IF EXISTS document_chunk, article_scenarios, literature_document CASCADE")
-        cur.execute(
-            "CREATE TABLE literature_document (id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL,"
-            "abstract text, doi text, year int, journal text, is_duplicate boolean DEFAULT false,"
-            "screening_status text, project_context text DEFAULT 'literev')")
-        cur.execute(
-            "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
-            "similarity_score double precision, rerank_score double precision,"
-            "learned_score double precision, screening_status text,"
-            "reviewer_1_status varchar(20), reviewer_2_status varchar(20),"
-            "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
-            "PRIMARY KEY (scenario_id, document_id))")
-        # Text, as in CI, whose Postgres has no pgvector: the binary read hands its literal.
-        cur.execute(
-            "CREATE TABLE document_chunk (id serial PRIMARY KEY, document_id bigint,"
-            "chunk_index int, content text, chunk_type text, embedding text)")
-        main._ensure_learning_tables()
         cur.execute("DELETE FROM scenario_learning WHERE scenario_id = %s", (SID,))
         cur.executemany(
-            "INSERT INTO literature_document (id, title, source, abstract, year) VALUES (%s, %s, 'pubmed', %s, 2024)",
+            "INSERT INTO literature_document (id, title, source, abstract, year, project_context) VALUES (%s, %s, 'pubmed', %s, 2024, 'literev')",
             [(d, t, a) for d, t, a, _, _ in _docs()])
         cur.executemany(
             "INSERT INTO article_scenarios (scenario_id, document_id, similarity_score, screening_status,"
@@ -214,7 +192,7 @@ def _embed(conn, skip: tuple = ()):
             if d in skip:
                 continue
             v = [1.0, 0.05 * i, 0.0] if abstract == EXPOSURE else [0.05 * i, 1.0, 0.0]
-            rows.append((d, _literal(v)))
+            rows.append((d, _stored(v)))
         cur.executemany("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, embedding)"
                         " VALUES (%s, 0, 'x', 'title_abstract', %s)", rows)
 
@@ -292,7 +270,7 @@ def test_a_second_retraining_reads_no_vector_and_a_rewritten_one_reads_that_one(
     # One vector written again in place, under the same chunk id, as api/sources.py does
     # when a late abstract arrives: that one is read, and only that one.
     with seeded.cursor() as cur:
-        cur.execute("UPDATE document_chunk SET embedding = %s WHERE document_id = 909", (_literal([0.9, 0.2, 0.1]),))
+        cur.execute("UPDATE document_chunk SET embedding = %s WHERE document_id = 909", (_stored([0.9, 0.2, 0.1]),))
         cur.execute("SELECT id FROM document_chunk WHERE document_id = 909")
         chunk_909 = cur.fetchone()[0]
     statements.clear()
@@ -305,12 +283,12 @@ def test_a_second_retraining_reads_no_vector_and_a_rewritten_one_reads_that_one(
     assert _scores(seeded) == warm, "the matrix patched in place scores as a cold read"
     # A new article with its embedding: read alone as well, and scored.
     with seeded.cursor() as cur:
-        cur.execute("INSERT INTO literature_document (id, title, source, abstract) VALUES (910, 't', 'pubmed', %s)",
+        cur.execute("INSERT INTO literature_document (id, title, source, abstract, project_context) VALUES (910, 't', 'pubmed', %s, 'literev')",
                     (EXPOSURE,))
         cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) VALUES (%s, 910, 0.5)",
                     (SID,))
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, embedding)"
-                    " VALUES (910, 0, 'x', 'title_abstract', %s) RETURNING id", (_literal([1.0, 0.1, 0.0]),))
+                    " VALUES (910, 0, 'x', 'title_abstract', %s) RETURNING id", (_stored([1.0, 0.1, 0.0]),))
         chunk_910 = cur.fetchone()[0]
     statements.clear()
     status = learning.retrain(SID)
@@ -358,14 +336,11 @@ def test_the_worker_skips_what_changed_nothing_and_retrains_what_did(seeded, sta
 
 
 def test_a_pgvector_column_is_read_in_binary_as_its_literal_reads(seeded):
-    """Production's column is a pgvector `vector`, whose binary form the decoder reads. CI's
-    Postgres has no pgvector, so this runs only where the extension is installed: the
-    binary read and the text literal of the same rows must agree within 1e-6."""
-    with seeded.cursor() as cur:
-        cur.execute("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
-        if cur.fetchone() is None:
-            pytest.skip("pgvector is not installed in this database")
-        cur.execute("ALTER TABLE document_chunk ALTER COLUMN embedding TYPE vector(3) USING embedding::vector")
+    """Production's column is a pgvector `vector`, whose binary form the decoder reads. The
+    test database has it wherever the server has pgvector (CI's has): the binary read and the
+    text literal of the same rows must agree within 1e-6."""
+    if not has_pgvector():
+        pytest.skip("pgvector is not installed in this database")
     _embed(seeded)
     from sqlalchemy import text
     with main.engine.connect() as conn:

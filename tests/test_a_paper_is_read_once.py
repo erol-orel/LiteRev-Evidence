@@ -31,47 +31,19 @@ pytest.importorskip("fastapi")
 import main
 from api import extraction as X
 from api import pipeline as P
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app, WRITE_HEADERS as HDR
 
 SID = "usr-read-once-test"
 IDS = list(range(9601, 9607))
 MATRIX_FROM = 96000
-HDR = {"X-API-Key": "test-write-key"}
 ABSTRACT = ("Outbreak of avian influenza A(H5N1) in a poultry holding. Seventeen exposed persons were "
             "identified; none seroconverted. Among the staff, 7 of 7 were not vaccinated.")
 FULL = "Methods. We followed 17 exposed persons. Results. 7 of 7 were not vaccinated. " + "z" * 900
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("authors", "TEXT"), ("doi", "TEXT"), ("external_id", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS metadata_json JSONB")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS chunk_weight FLOAT DEFAULT 1.0")
-        main._ensure_extraction_columns()
         _clean(cur)
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "
                     "VALUES (%s, 'Avian influenza', 'h5n1', 'boolean', '{}', TRUE)", (SID,))
@@ -88,8 +60,6 @@ def seeded(db_conn):
     X._jobs.pop(SID, None)
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _clean(cur):
@@ -631,15 +601,13 @@ def test_the_sql_twin_says_what_the_rule_says_for_every_state(seeded, monkeypatc
 
 # ── What a re-read costs, on the model that would make it ────────────────────
 
-def test_the_re_read_is_priced_on_the_bulk_model_in_force(db_conn, monkeypatch):
+def test_the_re_read_is_priced_on_the_bulk_model_in_force(db_conn, monkeypatch, engine):
     """The re-read's price averaged every model of the last 30 days at one price per token,
     and fell back to a constant measured on OpenAI: after the switch to Claude, the button
     priced Haiku's calls at a mix of both providers, its cache reads at the full input price
     (third review of Cost PR C). It reads the bulk model in force alone, its cache at the
     cache's rate, and falls back to the measured call at that model's price."""
     import llm_usage
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     haiku, luna = "claude-haiku-5-5", "gpt-5.6-luna"
     monkeypatch.delenv("LLM_PRICES_JSON", raising=False)
     with db_conn.cursor() as cur:

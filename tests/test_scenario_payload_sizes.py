@@ -14,32 +14,18 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
 import main
-from conftest import ensure_document_columns
 
 SID = "usr-payload-size-test"
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
         for tbl, ensure in (("user_scenarios", main._ensure_user_scenarios_table),
                             ("scenario_settings", getattr(main, "_ensure_scenario_settings_table", None))):
             cur.execute("SELECT to_regclass(%s) IS NULL", (tbl,))
             if cur.fetchone()[0] and ensure:
                 ensure()
-        # Columns the corpus endpoint reads but a suite-bootstrapped database lacks
-        # (CI has no pgvector, so schema.sql is not applied there): see conftest.
-        created_chunk_table = ensure_document_columns(cur)
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -48,8 +34,8 @@ def seeded(db_conn):
             "INSERT INTO user_scenarios (id, name, query, mode, filters, pinned, article_count, populate_status, pipeline_status) "
             "VALUES (%s, 'Payload size', 'influenza', 'boolean', '{}', TRUE, 2, 'done', 'done')", (SID,))
         long_abstract = "word " * 400                       # 2,000 characters
-        cur.execute("INSERT INTO literature_document (id, title, source, abstract, is_duplicate) VALUES "
-                    "(9101, 'A', 'pubmed', %s, false), (9102, 'B', 'pubmed', %s, false)", (long_abstract, long_abstract))
+        cur.execute("INSERT INTO literature_document (id, title, source, abstract, is_duplicate, project_context) VALUES "
+                    "(9101, 'A', 'pubmed', %s, false, 'literev'), (9102, 'B', 'pubmed', %s, false, 'literev')", (long_abstract, long_abstract))
         cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) VALUES "
                     "(%s, 9101, 0.9), (%s, 9102, 0.8)", (SID, SID))
         big_blob = json.dumps({"clusters": [{"points": [{"x": i, "y": i} for i in range(20000)]}]})
@@ -62,8 +48,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id IN (9101, 9102)")
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_settings_do_not_ship_the_cached_artifacts(seeded):
@@ -77,9 +61,7 @@ def test_settings_do_not_ship_the_cached_artifacts(seeded):
     assert len(r.content) < 2_000, len(r.content)            # was ~2.5 MB with the blob
 
 
-def test_settings_default_when_no_row():
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def test_settings_default_when_no_row(engine):
     from fastapi.testclient import TestClient
     body = TestClient(main.app).get("/scenarios/usr-does-not-exist/settings").json()
     assert body["similarity_threshold"] == main.DEFAULT_SIMILARITY_THRESHOLD
@@ -98,10 +80,8 @@ def test_settings_default_when_no_row():
         "codebook": False, "recommended_actions": False}
 
 
-def test_every_json_column_of_the_settings_table_is_declared_a_blob():
+def test_every_json_column_of_the_settings_table_is_declared_a_blob(engine):
     """Une colonne JSON ajoutée sans être listée repart dans chaque ouverture de page."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     from sqlalchemy import text
     with main.engine.connect() as conn:
         cols = {r[0] for r in conn.execute(text(

@@ -13,6 +13,7 @@ import glob
 import logging
 import os
 import secrets
+import time
 
 import pytest
 
@@ -21,6 +22,7 @@ pytest.importorskip("fastapi")
 import main
 from api import admin as AD
 from api import core as C
+from conftest import app_client as _client
 
 KEY = secrets.token_hex(32)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -114,7 +116,10 @@ def test_every_job_registry_of_the_api_is_registered():
 def test_the_sweep_runs_from_the_request_path_at_most_every_few_minutes(monkeypatch):
     calls = []
     monkeypatch.setattr(C, "prune_finished_jobs", lambda *a, **k: calls.append(1) or 0)
-    monkeypatch.setattr(C, "_job_sweep_at", [0.0])
+    # The last sweep, longer ago than the interval. Not 0.0: the monotonic clock counts from
+    # the machine's boot, and a runner up for less than JOB_SWEEP_EVERY_S would find a sweep
+    # at 0.0 recent, and sweep nothing.
+    monkeypatch.setattr(C, "_job_sweep_at", [time.monotonic() - C.JOB_SWEEP_EVERY_S - 1])
     from fastapi.testclient import TestClient
     client = TestClient(main.app)
     client.get("/version")
@@ -151,11 +156,6 @@ def admin_key(monkeypatch):
     if tracemalloc.is_tracing():
         tracemalloc.stop()
     AD._trace.update(baseline=None, started_at=None)
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 HELD: list = []

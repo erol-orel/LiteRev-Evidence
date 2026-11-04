@@ -9,23 +9,13 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
 import main
-from conftest import patch_app
+from conftest import patch_app, WRITE_HEADERS
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
-def test_health_reports_process_stats():
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def test_health_reports_process_stats(engine):
     from fastapi.testclient import TestClient
     # The process block is served with the key: it describes the server's insides.
-    body = TestClient(main.app).get("/health", headers={"X-API-Key": "test-write-key"}).json()
+    body = TestClient(main.app).get("/health", headers=WRITE_HEADERS).json()
     proc = body["process"]
     assert proc["uptime_s"] >= 0
     assert proc["rss_mb"] > 0 and proc["rss_peak_mb"] >= proc["rss_mb"]
@@ -46,9 +36,7 @@ def test_process_stats_never_raises_without_procfs(monkeypatch):
     assert "uptime_s" in out and "rss_mb" not in out
 
 
-def test_slow_requests_are_logged_with_route_and_duration(monkeypatch, caplog):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def test_slow_requests_are_logged_with_route_and_duration(monkeypatch, caplog, engine):
     from fastapi.testclient import TestClient
     client = TestClient(main.app)
     patch_app(monkeypatch, "_SLOW_REQUEST_MS", 0)          # everything is "slow"

@@ -35,7 +35,6 @@ from api.search import (
     _widen_boolean_for_or_facets,
 )
 
-from search_tables import ensure_search_tables
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -167,7 +166,6 @@ def federation(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     fake = _EmptySources()
     monkeypatch.setattr(_real_requests, "get", fake.get)
     monkeypatch.setattr(_real_requests, "post", fake.post)
@@ -200,9 +198,6 @@ def federation(db_conn, monkeypatch):
         c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": SID})
         c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
         c.execute(text("DELETE FROM source_query_cache"))
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_an_exhaustive_search_splits_the_strategy_for_every_url_limited_database(federation):

@@ -15,7 +15,6 @@ replaced.
 import json
 
 import main
-from conftest import ensure_document_columns
 
 from api.digest import build_matrix
 
@@ -95,7 +94,6 @@ def test_an_empty_corpus_produces_an_empty_grid_not_a_grid_of_gaps():
 def _seed(db_conn):
     """Four articles: three relevant with concepts, one excluded, one relevant without
     concepts (which the matrix cannot read and must therefore declare)."""
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 8300 AND 8399")

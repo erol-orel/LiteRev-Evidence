@@ -18,14 +18,11 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
-from conftest import patch_app
+from conftest import patch_app, app_client as _client, WRITE_HEADERS as KEY
 
 SID = "usr-thrchoice-0001"
 LEGACY = "usr-thrchoice-0002"
 CHOSEN = "usr-thrchoice-0003"
-KEY = {"X-API-Key": "test-write-key"}
-
-
 # ── What a document prints (pure) ────────────────────────────────────────────
 def _report(**kw):
     from api.report import build_report
@@ -87,36 +84,9 @@ def test_no_reader_of_the_threshold_falls_back_on_a_literal_any_more():
 
 
 # ── Against a real database ──────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def settings(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
-    from conftest import ensure_document_columns
+def settings(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        # The counters and the threshold curve read the corpus tables, whatever shape the
-        # previous test left them in.
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("journal", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
-        # The boot DDL is what drops the default and adds the dating column: run it, as a
-        # deployment does on start.
-        main._ensure_scenario_settings_table()
         for sid in (SID, LEGACY, CHOSEN):
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
@@ -130,11 +100,6 @@ def settings(db_conn):
         for sid in (SID, LEGACY, CHOSEN):
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_column_no_longer_writes_a_value_nobody_chose(settings):
