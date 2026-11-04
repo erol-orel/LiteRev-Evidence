@@ -89,10 +89,15 @@ def routes() -> dict[tuple[str, str], set[str]]:
 
 @pytest.fixture(scope="module")
 def route_count() -> int:
+    """The application's routes, one per method and path. Counted as distinct pairs of the
+    `api` package's handlers: a test that reloads a module registers its routes a second
+    time, and a test may add a route of its own to the app."""
     import main
     from fastapi.routing import APIRoute
 
-    return sum(len(r.methods) for r in main.app.routes if isinstance(r, APIRoute))
+    return len({(m, r.path) for r in main.app.routes
+                if isinstance(r, APIRoute) and r.endpoint.__module__.startswith("api.")
+                for m in r.methods})
 
 
 # ── Routes ───────────────────────────────────────────────────────────────────

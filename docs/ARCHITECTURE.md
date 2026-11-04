@@ -621,8 +621,9 @@ delegator: e.g. `POST /gesica/.../rag` is literally
 `return user_scenario_rag_assistant(...)`, and `/gesica/.../prisma` →
 `get_user_scenario_prisma(...)`. GESICA scenarios are just `user_scenarios` rows
 with `is_system = TRUE`, so there is **one** pipeline behind both URL families.
-(A few `/gesica/*` routes with genuinely GESICA-specific logic - dedup status,
-dataset upload - are not forwarders.)
+(Not every `/gesica/*` route is a forwarder: the catalogue's list, detail and corpus
+live in `api/gesica.py`, its exports in `api/exports.py`, and the living review trigger
+in `api/living_review.py`.)
 
 **The background-job pattern.** Expensive work runs in daemon threads tracked by
 in-memory dicts keyed by `scenario_id`: `_RERANK_JOBS`, `_BRIEF_GENERATION_JOBS`,
