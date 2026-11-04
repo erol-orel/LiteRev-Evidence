@@ -2825,10 +2825,10 @@ def get_scenario_extraction_coverage(scenario_id: str) -> dict[str, Any]:
     return extraction_digest(scenario_id)
 
 
-def _review_counts(doc_ids: list[int]) -> dict[int, dict[str, int]]:
-    """Per article: observations with a decision, rejected, and in conflict. Only the
-    articles that have any decision are read."""
-    reviews = load_reviews(doc_ids)
+def _review_counts(doc_ids: list[int], scenario_id: str) -> dict[int, dict[str, int]]:
+    """Per article: observations with a decision, rejected, and in conflict, in this
+    scenario. Only the articles that have any decision are read."""
+    reviews = load_reviews(doc_ids, scenario_id)
     with_reviews = sorted({d for d, _k in reviews})
     if not with_reviews:
         return {}
@@ -2894,7 +2894,7 @@ def list_scenario_extraction_articles(scenario_id: str, limit: int = EXTRACTION_
             FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id
             WHERE ars.scenario_id = :sid AND {gate}
         """), {"sid": scenario_id, "thr": thr}).mappings().first()
-    counts = _review_counts([int(r["id"]) for r in rows if int(r["n_observations"] or 0) > 0])
+    counts = _review_counts([int(r["id"]) for r in rows if int(r["n_observations"] or 0) > 0], scenario_id)
     for r in rows:
         r.update(counts.get(int(r["id"]), {"n_reviewed": 0, "n_rejected": 0, "n_conflict": 0}))
         r["n_observations"] = int(r["n_observations"] or 0)
@@ -2927,7 +2927,8 @@ def get_article_extraction(scenario_id: str, article_id: int) -> dict[str, Any]:
     if isinstance(ex, dict) and isinstance(ex.get("observations"), list):
         index = get_index(scenario_id)
         stored = [o for o in ex["observations"] if isinstance(o, dict)]
-        obs, stale = overlay_annotated(int(row["id"]), stored, index)
+        obs, stale = overlay_annotated(int(row["id"]), stored, index,
+                                       load_reviews([int(row["id"])], scenario_id))
         ex = {**ex, "observations": obs}
     return {"id": row["id"], "title": row["title"], "extracted_at": row["extraction_at"],
             "extraction": ex, "stale_reviews": stale}
@@ -2942,7 +2943,7 @@ def export_extraction_dataset(scenario_id: str, include_unreviewed: bool = Query
     unreviewed ones only with `include_unreviewed`."""
     _get_user_scenario_or_404(scenario_id)
     rows = [r for r in _relevant_rows(scenario_id) if isinstance(r.get("extraction_json"), dict)]
-    reviews = load_reviews([int(r["id"]) for r in rows])
+    reviews = load_reviews([int(r["id"]) for r in rows], scenario_id)
     index = get_index(scenario_id)
     lines = []
     for a in rows:
@@ -2995,7 +2996,7 @@ def export_scenario_extraction(scenario_id: str, format: str = Query("xlsx"),
             f"({len(rows) - len(done)} not yet); {from_abs} of them from the abstract only; "
             f"{n_cut} read from a text cut at the size limit; {n_condensed} condensed.")
     prefix = re.sub(r"[^A-Za-z0-9_-]", "", id_prefix) or "LR"
-    reviews = load_reviews([int(r["id"]) for r in done])
+    reviews = load_reviews([int(r["id"]) for r in done], scenario_id)
     if fmt == "csv":
         body, media, ext = (build_long_csv(done, prefix, get_index(scenario_id), reviews, include_rejected)
                             .encode("utf-8-sig"), "text/csv; charset=utf-8", "csv")

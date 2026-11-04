@@ -619,18 +619,21 @@ def _merge_external_source_batch(conn, keys, rule: str, doc_cols: set[str],
             out["rows_moved"] += len(rows)
             _log_links(conn, rule, action, rows)
 
-    # 3. Les relectures d'une extraction (document, observation, relecteur) : celle d'un doublon
-    #    passe sur la notice gardée qui n'a pas la même. La clé d'une observation tient à son
-    #    contenu, la même observation lue dans le même article garde la même clé.
+    # 3. Les relectures d'une extraction (scénario, document, observation, relecteur) : celle
+    #    d'un doublon passe sur la notice gardée qui n'a pas la même DANS LE MÊME SCÉNARIO (la
+    #    relecture appartient au scénario où elle a été faite). La clé d'une observation tient
+    #    à son contenu, la même observation lue dans le même article garde la même clé.
     if conn.execute(text("SELECT to_regclass('extraction_review') IS NOT NULL")).scalar():
         rows = [tuple(r) for r in conn.execute(text(f"""
             WITH {m_cte}
-            SELECT DISTINCT ON (m.keep_id, r.obs_key, r.reviewer) r.id, r.document_id, m.keep_id
+            SELECT DISTINCT ON (r.scenario_id, m.keep_id, r.obs_key, r.reviewer)
+                   r.id, r.document_id, m.keep_id
             FROM extraction_review r JOIN m ON m.dup_id = r.document_id
             WHERE r.document_id = ANY(CAST(:dups AS bigint[]))
               AND NOT EXISTS (SELECT 1 FROM extraction_review b WHERE b.document_id = m.keep_id
+                              AND b.scenario_id IS NOT DISTINCT FROM r.scenario_id
                               AND b.obs_key = r.obs_key AND b.reviewer = r.reviewer)
-            ORDER BY m.keep_id, r.obs_key, r.reviewer, r.updated_at DESC, r.id"""), pair)]
+            ORDER BY r.scenario_id, m.keep_id, r.obs_key, r.reviewer, r.updated_at DESC, r.id"""), pair)]
         if rows:
             conn.execute(text("UPDATE extraction_review SET document_id = :k WHERE id = :i"),
                          [{"i": i, "k": k} for i, _, k in rows])

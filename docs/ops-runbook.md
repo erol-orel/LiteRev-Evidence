@@ -1495,6 +1495,11 @@ The owner asked for a key on everything and one key per user, the scenarios not 
 - Every list or count over several scenarios (the list, the folders and their counts,
   `/activity`, `/gesica/scenarios`, the Stats tab's matrices) keeps a user key's own scenarios
   through one condition, `visible_scenarios_sql` (`api/core.py`).
+- A decision on an extracted observation (`extraction_review`) belongs to the scenario it was
+  made in, keyed (scenario, article, observation, reviewer) since 4 November 2026: an article
+  in two users' scenarios shows each only its own decisions. The rows keyed per article before
+  were moved at the first start to the user scenarios holding their article (4 rows, one owner
+  each; `tests/test_a_review_decision_belongs_to_its_scenario.py`).
 - Without a key, or with a wrong or revoked one, every route but `/health` answers 401, and the
   interface shows its access key screen.
 
