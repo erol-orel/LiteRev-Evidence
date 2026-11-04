@@ -2,6 +2,7 @@ import React, {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useState,
 } from "react";
@@ -63,12 +64,19 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
     } catch {
       /* ignore persistence errors (private mode, etc.) */
     }
+  }, []);
+
+  // The page's language is the interface's from the first render: it was set only when the
+  // language was switched, so a visitor who chose English kept `lang="fr"` on every visit
+  // after (screen readers read the English text with French rules, the browser offered to
+  // translate it from French).
+  useEffect(() => {
     try {
-      document.documentElement.lang = l;
+      document.documentElement.lang = lang;
     } catch {
       /* ignore */
     }
-  }, []);
+  }, [lang]);
 
   const t = useCallback(
     (path: string) => {

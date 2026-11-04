@@ -333,10 +333,10 @@ erDiagram
   too. PICO fields are extracted once per article in the article's language and
   are not translated per toggle.
 
-> **Schema note (real, worth knowing):** the code creates 35 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 36 tables, and no single file
 > holds them all. A fresh database gets 33 of them from `schema.sql` plus the startup DDL;
-> the two merge journals are created by the first title and DOI merge
-> (docs/ops-runbook.md, section 21). Every one of these runs before the first request: no
+> the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
+> sections 21 and 26). Every one of these runs before the first request: no
 > route writes DDL (WP-17). `article_scenarios` was long created by no file of the repo
 > (it was hand-applied on the production DB, see `archive/AUDIT_REPORT.md`); `schema.sql`
 > and `api/schema_boot.py` both create it now, and the startup DDL adds to each table the
@@ -352,6 +352,7 @@ erDiagram
 > | `document_chunk` | `schema.sql` |
 > | `document_merge_link_log` | `api/schema_boot.py`, at the first merge |
 > | `document_merge_log` | `api/schema_boot.py`, at the first merge |
+> | `document_merge_ref_log` | `api/schema_boot.py`, at the first merge |
 > | `document_param_terms` | `api/param_terms.py` |
 > | `document_search` | `schema.sql`, `lexical_search.py` |
 > | `double_blind_audit` | `api/double_blind.py` |

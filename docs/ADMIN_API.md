@@ -27,8 +27,13 @@ without one. The key goes in the **`X-API-Key`** header and is one of two kinds:
   else. A scenario of another user, or one created before the keys (no owner), answers 404 to
   it, by path, by query string (`scenario_id=`) and by request body; a route that acts on the
   whole server (`/admin/*`, `/llm-usage`, `/gesica/*`, `/alerts/subscriptions`, ingest,
-  living review, the dashboard's per-scenario figures) answers 403. Only the key's SHA-256 is
-  stored (`api_users`).
+  living review) answers 403. The lists and counts over several scenarios (the home page, the
+  Stats tab's matrices, the folders, `/activity`) keep its own. A **read-only** user key
+  (`read_only`, the public demo tour's) is refused 403 on every request but a GET, and on a GET
+  that asks a recomputation. A plain GET that would produce on a cache miss what it shows
+  (the recommended actions, the variables or the cluster summaries in the other language, the
+  clustering, a corpus page's scoring pass) serves what is stored to it and starts nothing
+  (`may_spend`, `api/core.py`). Only the key's SHA-256 is stored (`api_users`).
 
 In the tables below, **open** therefore means *any valid key*, and **key** means *the master
 key, or a user key on its own scenario*. Without a key, or with a wrong or revoked one: `401`.
@@ -36,7 +41,7 @@ key, or a user key on its own scenario*. Without a key, or with a wrong or revok
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | GET | `/admin/users` | admin | the users, their key's first characters, last use, revocation, scenarios owned |
-| POST | `/admin/users` | admin | `{name, email?}`: issues a key, returned **once** |
+| POST | `/admin/users` | admin | `{name, email?, read_only?}`: issues a key, returned **once**; a read-only key is refused 403 on every request but a read |
 | POST | `/admin/users/{id}/revoke` | admin | the key stops working at once; the scenarios stay |
 | GET | `/admin/scenario-owners` | admin | every user scenario and its owner (null: the master key's) |
 | PUT | `/admin/scenario-owners/{scenario_id}` | admin | `{user_id \| null}`: hands a scenario to a user, or back |

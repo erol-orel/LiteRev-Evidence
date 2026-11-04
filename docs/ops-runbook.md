@@ -49,6 +49,11 @@ systemctl list-timers | grep certbot                  # renewal timer present
 
 ## 2. Rotate `WRITE_API_KEY`
 
+A master key shorter than 32 characters is not refused: the API starts, and logs at each
+start a line beginning `SECURITY: WRITE_API_KEY is shorter than 32 characters`
+(`api/core.py`, `warn_write_key_length`; `journalctl -u literev-api | grep SECURITY`). Rotate
+it then, as below.
+
 ```bash
 sudo cp /etc/literev-api.env /etc/literev-api.env.bak
 NEW=$(openssl rand -hex 32)
@@ -1484,8 +1489,30 @@ The owner asked for a key on everything and one key per user, the scenarios not 
   before the keys, answers 404 to it, as if it did not exist; a route that acts on the whole
   server answers 403 (the list is `_USER_ROUTES` in `api/core.py`: what is not there and is not
   a scenario's own route stays the master key's).
+- A **read-only** user key (the box "Read only" when issuing it, `api_users.read_only`) sees
+  the same, and can only read: every request but a GET is refused 403 before the router, and so
+  is a GET that asks a recomputation (`?refresh=true`, `?force_refresh=true`). A plain GET that
+  would produce on a cache miss what it shows, and pay for it (the recommended actions, the
+  variables or the cluster summaries in the other language, the clustering, a corpus page's
+  scoring pass), serves it what is stored and starts nothing (`may_spend` in `api/core.py`,
+  pinned by `tests/test_a_read_only_key_spends_nothing.py`). The key of the public demo tour.
+- Every list or count over several scenarios (the list, the folders and their counts,
+  `/activity`, `/gesica/scenarios`, the Stats tab's matrices) keeps a user key's own scenarios
+  through one condition, `visible_scenarios_sql` (`api/core.py`).
+- A decision on an extracted observation (`extraction_review`) belongs to the scenario it was
+  made in, keyed (scenario, article, observation, reviewer) since 4 November 2026: an article
+  in two users' scenarios shows each only its own decisions. The rows keyed per article before
+  were moved at the first start to the user scenarios holding their article (4 rows, one owner
+  each; `tests/test_a_review_decision_belongs_to_its_scenario.py`).
 - Without a key, or with a wrong or revoked one, every route but `/health` answers 401, and the
   interface shows its access key screen.
+
+**Who decided.** Every write a reviewer makes records the key behind it (WP-39): the user's id,
+or `master` (`api/core.py`, `actor_of`): `article_scenarios.screened_by`, `reviewer_1_by`,
+`reviewer_2_by`; `scenario_decision_import.imported_by`, `undone_by`;
+`extraction_review.written_by`; `scenario_settings.codebook_by`, `spec_decided_by` (with
+`spec_decision`, `spec_decided_at`); the assistant's proposals carry `decided_by`. NULL is a
+write from before. The conflicts panel and the extraction review show the name.
 
 **Issuing a key.** Open the app with `#admin` (the admin key), section "Users and keys": a name
 and an optional email, then "Issue a key". The key is shown **once**: copy it and send it to the
@@ -1505,14 +1532,14 @@ nobody else's: the master key keeps seeing everything).
 reads the master key from `/etc/literev-api.env`, without printing it. The local demo tour puts
 its key in the browser; the remote tour of the live site runs without one, so that it can only
 read (`tests/test_demo_video.py`), and it now meets the access key screen: filming the live site
-waits for a read-only key.
+takes a read-only key, issued for it and handed the scenarios it shows.
 
 **Known limits.**
 
 - The library is shared: an article a user's search brings in is an article of the library, and
   another user's search can find it. A PDF added by hand to a scenario becomes such an article.
-- The dashboard's per-scenario figures (`/corpus/fulltext-stats`, `/corpus/stats/by-year/named`)
-  name every scenario: they stay the master key's until they are filtered per user.
+- `/corpus/fulltext-stats` (the library's full-text coverage, no scenario in it) stays the
+  master key's; the Stats tab shows its other panels to a user key.
 - `ACCESS_GATE=0` turns the gate off, for the test suite only (`tests/conftest.py`); a user key
   then opens nothing, since nothing would bound it.
 
@@ -1700,6 +1727,65 @@ dumps. And it leaves the 110 GB of chunks out. The Hetzner backup of `literev-db
 image of the whole server, kept 7 days, enabled in the Hetzner console) covers both, and a
 copy of the nightly dump to another place (a Hetzner Storage Box, by `rsync` after the dump)
 covers the app server.
+
+## 26. The unique index on (project, external id, source), and the duplicates folded to build it
+
+`uq_litdoc_ctx_external_source` closes the race between parallel searches on the same notice:
+one row per project, external identifier and source, among the rows not marked duplicates.
+Its predecessor, `uq_litdoc_external_source` on (external_id, source) over the whole table,
+never existed in production: on 31 October 2026, 705 groups of rows shared its key (57 among
+unmarked rows), and the plain `CREATE UNIQUE INDEX` of every start failed on them. The new
+key differs on two points. The project comes first, as in the ingest (`_ingest_doc_direct`
+looks a notice up by `project_context` and `external_id`) and in every deduplication rule: a
+`literev` row and an `eva` row are two notices. The marked duplicates are left out, as in the
+title index: a marked row keeps its identifier, so it shares the key of the row it joined.
+
+While the index is missing, each start (in the background index thread, after the title
+index) first runs `merge_external_source_duplicates` (api/schema_boot.py):
+
+- one read of `literature_document` finds the groups; then, in batches of 100 groups, each in
+  its own transaction (`lock_timeout` 5 s, `statement_timeout` 120 s, no new batch after
+  600 s, one merge at a time under an advisory lock), each group keeps its most complete
+  notice (an abstract, then a full text, then the oldest, the order of section 21) and the
+  others are marked `is_duplicate = TRUE`, `canonical_id = <kept id>`, never deleted;
+- whatever names a duplicate and the kept notice lacks moves onto it: a scenario link (the
+  screened one first), a screening decision (onto the kept link that had none), a hand
+  addition, an audit sample and a suggestion of the double-blind review, an extraction
+  review (same observation, same reviewer: the kept one stays), the full-text chunks with
+  their embeddings (only when the kept notice has none), the empty fields of the kept notice
+  (year, authors, journal, PMID, URL, design, country, PICO, concepts, extraction, parameters),
+  and the DOI, moved rather than copied since its own unique index forbids two holders (left
+  in place when another notice holds it under the same title);
+- the older duplicates that named a marked notice name the kept one; the touched scenarios
+  are recounted and their corpus dated as moved.
+
+Then the index is built CONCURRENTLY, and `uq_litdoc_external_source` dropped if a test or a
+rebuilt database has it. A notice that arrives between the merge and the build makes the build
+fail; a second merge and a second build follow at once. A batch that times out is rolled back
+whole and the next start takes it up again (`deferred`). Once the index is valid, a start reads
+the catalogue and does nothing else.
+
+Every step is logged, with `rule = 'external_source'` (one `merged_at` per batch):
+
+```sql
+SELECT merged_at, count(*) FROM document_merge_log WHERE rule = 'external_source' GROUP BY 1;
+SELECT action, count(*) FROM document_merge_link_log WHERE rule = 'external_source' GROUP BY 1;
+SELECT ref, count(*) FROM document_merge_ref_log WHERE rule = 'external_source' GROUP BY 1;
+```
+
+`document_merge_link_log` holds the scenario rows (`moved`, `decision_copied`,
+`addition_moved`, `audit_moved`, `suggested_moved`), `document_merge_ref_log` the rest:
+`field` (`ref_id` = the column copied onto the kept notice, `doi` = moved), `document_chunk`,
+`extraction_review` and `canonical_id` (`ref_id` = the id of the row moved). To undo the
+batches of a run, in reverse order: `DROP INDEX uq_litdoc_ctx_external_source`; move each
+logged chunk, review and `canonical_id` back onto `duplicate_id` (`UPDATE document_chunk c SET
+document_id = l.duplicate_id FROM document_merge_ref_log l WHERE l.rule = 'external_source' AND
+l.ref = 'document_chunk' AND c.id = l.ref_id::bigint`, the same for `extraction_review`, and
+`canonical_id = l.duplicate_id` on `literature_document` for `ref = 'canonical_id'`); give each
+moved DOI back (clear it on `canonical_id` first, then set it on `duplicate_id`: its unique
+index allows one holder); set each other logged `field` back to NULL on `canonical_id` (it was
+empty); move the scenario rows back and clear the copied decisions as in section 21; then
+unmark the notices listed in `document_merge_log`.
 
 ## 27. Where things are written down, and the known issues (WP-35, 4 November 2026)
 

@@ -194,7 +194,10 @@ def _error_text(e: BaseException, lang: str | None) -> str:
 # RAG Assistant /ask
 # ─────────────────────────────────────────────────────────────────────────────
 @app.post("/ask")
-def ask_assistant(payload: AskIn) -> dict[str, Any]:
+def ask_assistant(payload: AskIn, request: Request = None) -> dict[str, Any]:
+    # A scenario named in the filters (`scenario_type`, its articles only): a user key reads
+    # its own scenarios' membership, never another user's (api/core.py).
+    require_scenario_access(request, (payload.filters or {}).get("scenario_type"))
     # 1. Rechercher les chunks pertinents dans la DB
     # On réutilise la logique de recherche textuelle mais avec un filtre projet si spécifié
     filters = payload.filters or {}

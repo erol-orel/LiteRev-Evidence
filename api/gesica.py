@@ -7,12 +7,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import HTTPException, Query
+from fastapi import HTTPException, Query, Request
 from sqlalchemy import text
 
 from gesica_i18n import localize_gesica as _localize_gesica
 
-from .core import _msg, app, engine
+from .core import _msg, app, engine, visible_scenarios_sql
 from .scenario_store import (CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, cross_encoder_enabled, has_fulltext_chunk_sql,
                              screening_status_sql)
 
@@ -409,29 +409,38 @@ def _without_creator_address(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _list_db_gesica_scenarios(conn) -> list[dict[str, Any]]:
-    rows = conn.execute(text("""
+def _list_db_gesica_scenarios(conn, who: Any = None) -> list[dict[str, Any]]:
+    """The preset scenarios, those `who` may see (`visible_scenarios_sql`): all of them for
+    the master key and the jobs (`who` None), none for a user key, since they belong to no
+    user, unless the admin panel handed one over."""
+    visible, vparams = visible_scenarios_sql(who, owner="owner_user_id")
+    rows = conn.execute(text(f"""
         SELECT *
         FROM user_scenarios
         WHERE is_system = TRUE
           AND folder_id = :folder_id
           AND id <> 'unassigned'
           AND COALESCE(hidden, FALSE) = FALSE
+          AND {visible}
         ORDER BY COALESCE(title, name, id) ASC
-    """), {"folder_id": GESICA_FOLDER_ID}).mappings().all()
+    """), {"folder_id": GESICA_FOLDER_ID, **vparams}).mappings().all()
     return [_without_creator_address(dict(r)) for r in rows]
 
 
 @app.get("/gesica/scenarios")
-def get_gesica_scenarios(lang: str | None = Query(None)) -> list[dict[str, Any]]:
+def get_gesica_scenarios(lang: str | None = Query(None), request: Request = None) -> list[dict[str, Any]]:
     """
     Scénarios GESICA dynamiques : retourne les scénarios système stockés en base,
     enrichis avec les articles scientifiques associés depuis la DB (living evidence review).
     Les scénarios sont triés par nombre d'articles décroissant, puis alphabétiquement.
     `lang=en` rend le catalogue (titre, description, actions) en anglais.
+
+    Une clé d'utilisateur n'en reçoit aucun : ils sont à la clé maîtresse (api/core.py,
+    `visible_scenarios_sql`), et leurs comptes avec eux. La page d'accueil lit cette liste
+    avec celle des scénarios de l'utilisateur : refusée (403), elle faisait échouer les deux.
     """
     with engine.connect() as conn:
-        scenario_rows = _list_db_gesica_scenarios(conn)
+        scenario_rows = _list_db_gesica_scenarios(conn, request)
         # Compteurs limités AUX scénarios listés : article_scenarios contient aussi les
         # liens de tous les scénarios utilisateur (des centaines de milliers de lignes
         # quand une recherche a « matché » large), qui n'ont rien à faire ici.

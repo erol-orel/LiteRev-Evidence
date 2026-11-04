@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import contextvars as _contextvars
 import hashlib as _hashlib
 import secrets as _secrets
 import threading
@@ -630,6 +631,10 @@ async def rate_limit_middleware(request: Request, call_next):
         if refused is not None:
             status, detail = refused
             return _JSONResponse(status_code=status, content={"detail": detail})
+        # Set on every request the gate passes, so that nothing carries over: the route runs
+        # in a copy of this context (the thread pool included), and `may_spend` reads it.
+        _caller = getattr(request.state, "caller", None)
+        _read_only_request.set(bool(_caller is not None and _caller.read_only))
 
     # Le plafond du processus sur les routes coûteuses : une adresse qui change ne le remet
     # pas à zéro. La clé d'écriture en dispense (le travail de l'exploitant n'attend pas
@@ -797,9 +802,11 @@ def require_api_key_if_forced(force_refresh: bool = False,
 
     Une route de lecture qui accepte `?force_refresh=true` n'est plus une lecture : le
     rafraîchissement forcé du clustering recalculait UMAP/HDBSCAN et payait les résumés,
-    sans clé et sans borne. Le GET simple reste ouvert, le recalcul demande la clé."""
+    sans clé et sans borne. Le GET simple reste ouvert, le recalcul demande la clé.
+    Une clé en lecture seule ne le demande pas : un recalcul écrit et se paie."""
     if force_refresh:
         require_api_key(x_api_key)
+        refuse_read_only(x_api_key)
 
 
 def require_api_key_if_refresh(refresh: bool = False,
@@ -808,9 +815,20 @@ def require_api_key_if_refresh(refresh: bool = False,
 
     Même règle que ci-dessus pour la carte des concepts : le rafraîchissement recalcule la
     carte sur toute la base et ÉCRASE le cache servi à tout le monde, ce qui n'est plus une
-    lecture. Le GET simple reste ouvert."""
+    lecture. Le GET simple reste ouvert. Une clé en lecture seule ne le demande pas."""
     if refresh:
         require_api_key(x_api_key)
+        refuse_read_only(x_api_key)
+
+
+def refuse_read_only(x_api_key: str | None) -> None:
+    """403 for a read-only user key (`Caller.read_only`), on a READ that writes: the gate
+    refuses its other methods before the router, and a GET that recomputes and stores a
+    paid result (`?refresh=true`, `?force_refresh=true`) is a write all the same."""
+    if access_gate_enabled() and not key_is_valid(x_api_key):
+        caller = resolve_caller(x_api_key)
+        if caller is not None and caller.read_only:
+            raise HTTPException(status_code=403, detail=READ_ONLY_REFUSAL)
 
 
 def key_is_valid(x_api_key: str | None) -> bool:
@@ -852,6 +870,30 @@ def warn_admin_key_state() -> str:
 
 
 warn_admin_key_state()
+
+
+#: The shortest master key (WRITE_API_KEY) the startup takes without a warning (WP-39): the
+#: admin key's floor. It opens everything, every user's scenarios included, since the keys
+#: became per user (`access_refusal`).
+WRITE_KEY_MIN_CHARS = ADMIN_KEY_MIN_CHARS
+
+
+def warn_write_key_length() -> bool:
+    """Says LOUDLY at startup when the master key is shorter than WRITE_KEY_MIN_CHARS, never
+    its value nor its length, and returns True then. The API still starts: refusing would
+    take production down at the next deploy over a key the owner set, and every page with
+    it; the warning, in the journal at each start, asks for a longer one instead."""
+    if len((WRITE_API_KEY or "").strip()) >= WRITE_KEY_MIN_CHARS:
+        return False
+    logger.error(
+        f"SECURITY: WRITE_API_KEY is shorter than {WRITE_KEY_MIN_CHARS} characters. It is the "
+        "master key: it opens every route and every user's scenarios. The API starts anyway; "
+        "rotate it in /etc/literev-api.env (docs/ops-runbook.md, \"Rotate WRITE_API_KEY\"): "
+        "openssl rand -hex 32")
+    return True
+
+
+warn_write_key_length()
 
 
 def admin_key_is_valid(x_admin_key: str | None) -> bool:
@@ -980,6 +1022,10 @@ class Caller:
     kind: str                     # "master" | "user"
     user_id: str | None = None
     name: str | None = None
+    #: A user key that may only look (`api_users.read_only`): the public demo tour's. Every
+    #: request but a read is refused 403 (`access_refusal`), and so is a read that asks for
+    #: a recomputation (`require_api_key_if_forced`, `require_api_key_if_refresh`).
+    read_only: bool = False
 
 
 MASTER_CALLER = Caller("master")
@@ -1024,16 +1070,32 @@ def resolve_caller(x_api_key: str | None) -> Caller | None:
     try:
         with engine.begin() as conn:
             row = conn.execute(text(
-                "SELECT id, name FROM api_users WHERE key_hash = :h AND revoked_at IS NULL"),
+                "SELECT id, name, read_only FROM api_users WHERE key_hash = :h AND revoked_at IS NULL"),
                 {"h": digest}).first()
             if row:
-                caller = Caller("user", row[0], row[1])
+                caller = Caller("user", row[0], row[1], bool(row[2]))
                 conn.execute(text("UPDATE api_users SET last_used_at = NOW() WHERE id = :id"), {"id": row[0]})
     except Exception as e:                                   # noqa: BLE001 - no table yet: no user
         logger.debug(f"resolve_caller: {e}")
+        caller = _resolve_caller_without_flag(digest)
     with _access_lock:
         _user_keys[digest] = (now + _ACCESS_CACHE_TTL_S, caller)
     return caller
+
+
+def _resolve_caller_without_flag(digest: str) -> Caller | None:
+    """The user a key names on a database whose `api_users` has no `read_only` yet (the
+    startup's ADD COLUMN failed): then no key can have been issued read-only, since the
+    admin panel writes that column, so every key there is a full user key. Without this,
+    one failed ALTER would refuse every user key with a 401."""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT id, name FROM api_users WHERE key_hash = :h AND revoked_at IS NULL"),
+                {"h": digest}).first()
+    except Exception:                                        # noqa: BLE001 - no table: no user
+        return None
+    return Caller("user", row[0], row[1]) if row else None
 
 
 def scenario_owner(scenario_id: str) -> tuple[bool, str | None]:
@@ -1063,6 +1125,27 @@ def caller_of(request: Request | None) -> Caller:
     return caller if isinstance(caller, Caller) else MASTER_CALLER
 
 
+#: What a write records as its author when the master key made it (`actor_of`).
+MASTER_ACTOR = "master"
+
+
+def actor_of(request: Request | None) -> str:
+    """Who makes this write, as the columns that record it keep it (WP-39, the identity half):
+    the id of the user key (`api_users.id`), or "master" for the master key, and for a write
+    made with the gate turned off (tests, ACCESS_GATE=0), where only the master key writes.
+    A reviewer's decision names its author: `screened_by`, `reviewer_N_by`, `imported_by`...
+    A column left NULL is a write made before this, or by a job no one asked for."""
+    caller = caller_of(request)
+    return caller.user_id if caller.kind == "user" and caller.user_id else MASTER_ACTOR
+
+
+def actor_name_sql(column: str) -> str:
+    """The name to show for the author `column` holds: the user's name, "master" for the
+    master key (the interface translates it), NULL when no one is recorded."""
+    return (f"CASE WHEN {column} = '{MASTER_ACTOR}' THEN '{MASTER_ACTOR}' "
+            f"ELSE (SELECT u.name FROM api_users u WHERE u.id = {column}) END")
+
+
 def caller_owns(caller: Caller, scenario_id: str | None) -> bool:
     if caller.kind == "master" or not scenario_id:
         return caller.kind == "master" or not scenario_id
@@ -1075,6 +1158,46 @@ def require_scenario_access(request: Request | None, scenario_id: str | None) ->
     404 for a user that does not own it, as if it did not exist."""
     if scenario_id and not caller_owns(caller_of(request), str(scenario_id)):
         raise HTTPException(status_code=404, detail="Scenario not found")
+
+
+def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = None,
+                          scenario_id: str | None = None, param: str = "visible_uid",
+                          ) -> tuple[str, dict[str, Any]]:
+    """The one condition that keeps, of what a list or a count reads over SEVERAL scenarios,
+    the scenarios this caller may see: (SQL to AND into a WHERE or a JOIN, its parameters).
+
+    Name the column that says whose a row is: `owner` for a row that carries its owner
+    (`user_scenarios.owner_user_id`, `user_scenario_folders.owner_user_id`), or `scenario_id`
+    for a row keyed by a scenario (`article_scenarios.scenario_id`). The master key, and the
+    gate turned off, see every scenario ("TRUE"); a user key sees those it owns, and none of
+    another user's, nor those made before the keys (no owner). The shared library is the
+    documents, which this condition never touches.
+
+    Every route that counts or lists over several scenarios at once goes through here, so
+    that the rule is written once (`tests/test_a_user_counts_only_its_own_scenarios.py`)."""
+    caller = who if isinstance(who, Caller) else caller_of(who)
+    if caller.kind != "user":
+        return "TRUE", {}
+    if (owner is None) == (scenario_id is None):
+        raise ValueError("visible_scenarios_sql: name exactly one of owner= or scenario_id=")
+    if owner is not None:
+        return f"{owner} = :{param}", {param: caller.user_id}
+    return (f"{scenario_id} IN (SELECT id FROM user_scenarios WHERE owner_user_id = :{param})",
+            {param: caller.user_id})
+
+
+def visible_scenario_ids(who: Request | Caller | None) -> set[str] | None:
+    """The ids of the scenarios this caller may see, or None for "all of them" (the master
+    key). For a payload computed once for everyone and cached, which a user's answer then
+    filters in Python (`/corpus/stats/by-year/named`): read live, never cached, so that a
+    scenario handed to another user leaves this one's figures at once."""
+    caller = who if isinstance(who, Caller) else caller_of(who)
+    if caller.kind != "user":
+        return None
+    cond, params = visible_scenarios_sql(caller, owner="owner_user_id")
+    with engine.connect() as conn:
+        return {str(r[0]) for r in conn.execute(
+            text(f"SELECT id FROM user_scenarios WHERE {cond}"), params)}
 
 
 #: A scenario's own routes, under either prefix; `by-owner` is a list, not a scenario.
@@ -1099,6 +1222,10 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("GET", r"^/model/connectors$"), ("GET", r"^/model/outcome-templates$"),
     ("GET", r"^/search/limits$"), ("GET", r"^/sources/health$"), ("GET", r"^/terrain/[^/]+$"),
     ("GET", r"^/enrichment/status$"), ("GET", r"^/reliefweb/status$"), ("GET", r"^/reliefweb/reports$"),
+    # The home page and the Stats tab read these two lists over every scenario: their
+    # handlers keep a user key's own (`visible_scenarios_sql`). Refused, the home page's
+    # list of scenarios failed as a whole for every user key.
+    ("GET", r"^/gesica/scenarios$"), ("GET", r"^/corpus/stats/by-year/named$"),
 ))
 #: Global routes a user key may call only for one of its scenarios, named in the query string
 #: (`scenario_id=`, checked above): without it they list the whole server's.
@@ -1108,6 +1235,25 @@ _USER_ROUTES_FOR_A_SCENARIO = tuple((m, re.compile(p)) for m, p in (
 #: Wrong keys per client address: past this many in the window, 429 (a key is 32 random
 #: bytes, so this only spares the database a flood).
 user_key_failures = _FailedAttempts(50, 600)
+#: What a read-only key may send: reads. Everything else is refused before the router.
+_READ_METHODS = frozenset({"GET", "HEAD"})
+READ_ONLY_REFUSAL = "This key is read-only: it can open and read, not change anything."
+#: True while the request being served carries a read-only key (set by the gate in
+#: `rate_limit_middleware`). Read through `may_spend`.
+_read_only_request: _contextvars.ContextVar[bool] = _contextvars.ContextVar(
+    "literev_read_only_request", default=False)
+
+
+def may_spend() -> bool:
+    """False while a read-only key's request is served.
+
+    A few reads produce on a cache miss what they show, and pay for it: the recommended
+    actions, the variables in the other language, the cluster summaries in the other
+    language, the automatic scoring of a corpus page. A read-only key (the public demo tour's)
+    opens and reads, and changes nothing: those reads serve what is stored, as they do when
+    the model is unavailable, and start nothing. A background job never sees a request's
+    context, so it is never refused here."""
+    return not _read_only_request.get()
 
 
 def access_refusal(request: Request) -> tuple[int, str] | None:
@@ -1126,6 +1272,8 @@ def access_refusal(request: Request) -> tuple[int, str] | None:
     if caller.kind == "master":
         return None
     path, method = _route_path(request), request.method.upper()
+    if caller.read_only and method not in _READ_METHODS:
+        return 403, READ_ONLY_REFUSAL
     query = request.query_params
     for name in ("scenario_id", "sid"):
         if query.get(name) and not caller_owns(caller, query.get(name)):

@@ -10,12 +10,12 @@ import re
 import threading as _threading_ncbi
 from typing import Any
 
-from fastapi import Depends, Query
+from fastapi import Depends, Query, Request
 from requests import HTTPError as _HTTPError
 from sqlalchemy import text
 
-from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, app,
-                   engine, logger, redact_keys, require_api_key)
+from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, actor_of,
+                   app, engine, logger, redact_keys, require_api_key)
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
@@ -1129,7 +1129,8 @@ def _live_record_source(source_name: str | None) -> str:
     return _LIVE_RECORD_SOURCES.get(s, "live")
 
 
-def ingest_live_records(scenario_id: str, records: list[dict], include: bool = False) -> dict[str, Any]:
+def ingest_live_records(scenario_id: str, records: list[dict], include: bool = False,
+                        by: str | None = None) -> dict[str, Any]:
     """Les notices d'un aperçu que la personne a choisi d'ajouter, et elles seules : en
     bibliothèque (`_ingest_doc_direct`, la même écriture que la recherche), liées au
     scénario sans score (le scoring automatique les note), incluses à la main si demandé.
@@ -1210,7 +1211,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
                 if include and linked is not None:
                     change_here = max(change_here, _write_ars_screening(
                         c, scenario_id, doc_id, "included", None,
-                        "Added by hand from the live search panel", mark_moved=False))
+                        "Added by hand from the live search panel", mark_moved=False, by=by))
             # Compté une fois la transaction de la notice validée, pas avant.
             change = max(change, change_here)
             if linked is not None:
@@ -1236,7 +1237,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
 
 
 @app.post("/user-scenarios/{scenario_id}/search/live/ingest")
-def ingest_live_search_records(scenario_id: str, payload: dict,
+def ingest_live_search_records(scenario_id: str, payload: dict, request: Request = None,
                                _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Ajoute au corpus les notices de l'aperçu données dans `records` (celles de la réponse
     de `POST .../search/live`, telles quelles), et elles seules. `include: true` les inclut
@@ -1251,7 +1252,8 @@ def ingest_live_search_records(scenario_id: str, payload: dict,
     if len(records) > LIVE_INGEST_MAX_RECORDS:
         raise HTTPException(status_code=422,
                             detail=f"records: at most {LIVE_INGEST_MAX_RECORDS} records per call")
-    return ingest_live_records(scenario_id, records, include=bool((payload or {}).get("include")))
+    return ingest_live_records(scenario_id, records, include=bool((payload or {}).get("include")),
+                               by=actor_of(request))
 
 
 @app.get("/search/limits")
@@ -1691,6 +1693,16 @@ _TITLE_MATCH_SQL = ("(:has_tn AND title_norm = :tn AND (NOT :has_doi"
                     " OR NULLIF(btrim(doi), '') IS NULL"
                     " OR lower(btrim(doi)) = lower(CAST(:doi AS text))))")
 
+#: Parmi les notices qui répondent aux clés de l'ingestion, celle qu'elle renvoie : une
+#: notice NON marquée doublon d'abord, puis par l'identifiant externe, puis par le DOI, puis
+#: la plus ancienne. Une notice marquée garde son identifiant et son titre (on ne l'efface
+#: jamais) : sans le premier critère, une notice déjà fusionnée pouvait être renvoyée au
+#: hasard de la table, liée au scénario, et cachée par toutes les lectures, qui écartent les
+#: doublons. `IS TRUE` : une comparaison à NULL (une notice sans identifiant ou sans DOI) trie
+#: comme FALSE, et non en tête, où DESC range NULL. Paramètres liés : eid, has_doi, doi.
+_MATCH_ORDER_SQL = ("is_duplicate IS TRUE, (external_id = :eid) IS TRUE DESC, "
+                    "(:has_doi AND doi = :doi) IS TRUE DESC")
+
 
 def _refresh_title_abstract_chunks(conn, doc_ids) -> list[int]:
     """Reconstruit le chunk `title_abstract` des documents dont le résumé est arrivé APRÈS
@@ -1801,7 +1813,7 @@ def _ingest_doc_direct(
                     external_id = :eid
                     OR {_TITLE_MATCH_SQL}
                     OR (:has_doi AND doi = :doi))
-                ORDER BY (external_id = :eid) DESC, (:has_doi AND doi = :doi) DESC
+                ORDER BY {_MATCH_ORDER_SQL}, id
                 LIMIT 1
             """), _match_params).scalar()
     except Exception:
@@ -1871,10 +1883,11 @@ def _ingest_doc_direct(
     # l'origine des documents orphelins observés en production.
     with engine.begin() as _c:
         # ON CONFLICT DO NOTHING SANS cible : capte un conflit sur N'IMPORTE quel
-        # index unique - uq_literature_document_doi (DOI) ET uq_litdoc_title_norm_doi
-        # (titre normalisé len≥20, et DOI). Ferme la course entre fetchers parallèles qui,
-        # avant l'index unique sur le titre, pouvaient tous deux passer le pré-SELECT
-        # puis INSÉRER deux lignes pour le même article sans DOI (préprint, essai).
+        # index unique - uq_literature_document_doi (DOI), uq_litdoc_title_norm_doi
+        # (titre normalisé len≥20, et DOI) ET uq_litdoc_ctx_external_source (projet,
+        # identifiant externe, source ; schema_boot). Ferme la course entre fetchers
+        # parallèles qui pouvaient tous deux passer le pré-SELECT puis INSÉRER deux lignes
+        # pour le même article sans DOI (préprint, essai), ou la même notice deux fois.
         doc_id = _c.execute(text("""
             INSERT INTO literature_document (
                 source, title, abstract, year, url, external_id,
@@ -1906,8 +1919,7 @@ def _ingest_doc_direct(
                     external_id = :eid
                     OR (:has_tn AND title_norm = :tn)
                     OR (:has_doi AND doi = :doi))
-                ORDER BY (external_id = :eid) DESC, (:has_doi AND doi = :doi) DESC,
-                         ({_TITLE_MATCH_SQL}) DESC
+                ORDER BY {_MATCH_ORDER_SQL}, ({_TITLE_MATCH_SQL}) IS TRUE DESC, id
                 LIMIT 1
             """), _match_params).scalar()
 

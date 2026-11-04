@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger, register_job_registry
+from .core import _norm_lang, app, engine, logger, may_spend, register_job_registry
 from .documents import _llm_lang_directive
 from .gesica import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
@@ -234,6 +234,9 @@ def _maybe_generate_actions(scenario_id: str, lang: str | None = None) -> bool:
     La clé de job inclut la langue : un changement de langue relance la génération
     (au lieu du garde-fou « une seule fois » qui figeait la 1re langue)."""
     import threading
+    if not may_spend():
+        # A read-only key reads what is stored: the card says "empty", nothing is paid.
+        return False
     _job_key = f"{scenario_id}:{_norm_lang(lang) or 'fr'}"
     # ── Le verrou ne retient que ce qui TOURNE ───────────────────────────────
     # Il retenait aussi « fait », et « fait » était écrit même quand la génération
