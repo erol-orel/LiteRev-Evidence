@@ -1780,8 +1780,9 @@ the code on 4 November 2026, and the ones the audit left to other packages. Clos
 checklist: the assistant's streams need a key (section 22); a paper stopped at the three-attempt
 ceiling is read again by `POST .../extraction/run?retry_given_up=true`; the pooled panel says
 when it lists only the first 120 groups (`groups_truncated`); the report says how many countries
-its table leaves out; the report's limitations count the papers read from a text cut at the
-size limit, which is 300,000 characters now and a setting of the admin panel. Still open:
+its table leaves out; the report's limitations and the workbook count the papers read from a
+text cut at the size limit, which is 300,000 characters now and a setting of the admin panel.
+Still open:
 
 - **Two PICO counts disagree, by definition.** The brief and the digest count every article that
   has a PICO (`digest.py`, `n_with_pico`); the enrichment panel counts as done only a PICO whose

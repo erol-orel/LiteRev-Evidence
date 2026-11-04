@@ -48,9 +48,9 @@ Trois workflows GitHub Actions :
    | `DEPLOY_SSH_KEY` | clé privée correspondant à `claude-code-session` (bloc complet `-----BEGIN...END-----`) |
    | `DEPLOY_HOST` | `62.238.39.50` |
    | `DEPLOY_USER` | `root` |
-   | `DEPLOY_HOST_KEY` | (secret ou variable, recommandé) la clé d'hôte du serveur, que `scripts/ssh_to_server.sh` exige : `docs/ops-runbook.md`, section 24 |
+   | `DEPLOY_HOST_KEY` | (secret ou variable, recommandé) la clé d'hôte du serveur : posée, `scripts/ssh_to_server.sh` refuse un serveur qui en présente une autre ; absente, la première rencontrée est acceptée (`docs/ops-runbook.md`, section 24) |
 
-   > La clé n'est volontairement PAS restreinte à `deploy.sh` (pas de `command=`) car le workflow manuel a besoin d'exécuter `migrate`/`logs`/`custom`. Toute commande passe donc par GitHub Actions et y est journalisée.
+   > La clé n'est volontairement PAS restreinte à `deploy.sh` (pas de `command=`) car le workflow manuel a besoin d'exécuter `migrate`/`custom`. Toute commande passe donc par GitHub Actions et y est journalisée.
 
 #### Configuration et clés du serveur
 
@@ -326,7 +326,7 @@ chemin d'un fichier `.py` dans le dépôt = son chemin sur le serveur.
 Déplacer ces fichiers casserait une invocation *invisible depuis le code applicatif* :
 
 - **`living_review_scheduler.py`** - (1) importé par `api/living_review.py` (l'état de la revue vivante) et lancé par lui en processus détaché, au chemin `Path(__file__).resolve().parent.parent / "living_review_scheduler.py"` (la racine du dépôt) ; (2) tâche **cron** quotidienne de minuit, avec l'interpréteur du venv (`docs/GESICA_User_Guide.md`, section 13, et `docs/ops-runbook.md`, section 25).
-- **`embed_corpus.py`** - la même ligne de cron, après la revue vivante. Il embarque tous les morceaux qui n'ont pas encore de vecteur, quel que soit le projet : l'option `--project gesica` qu'il reçoit n'est pas lue. Le worker de l'API fait déjà ce travail toutes les 30 s (audit A7-41).
+- **`embed_corpus.py`** - la même ligne de cron, après la revue vivante. Il calcule l'embedding de tous les morceaux qui n'ont pas encore de vecteur, quel que soit le projet : l'option `--project gesica` qu'il reçoit n'est pas lue. Le worker de l'API fait déjà ce travail toutes les 30 s (audit A7-41).
 - **`ingest_pubmed.py`** - n'est lancé que par `scripts/ingest_gesica.py` (en `subprocess`), et vise la route `POST /search`, retirée : ce couple ne marche plus (audit A7-40). L'API ne lance aucun `subprocess` de ce script.
 
 > Pour déplacer l'un d'eux plus tard : mettre à jour **en même temps** le `crontab` du serveur et/ou le chemin dans `api/living_review.py`, sinon la fonction concernée échoue silencieusement.

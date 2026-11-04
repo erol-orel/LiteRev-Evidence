@@ -231,9 +231,9 @@ connect timeout or a gateway's 504 costs the article nothing.
   and the run endpoint has no force flag, this cannot be backfilled without a code change and a paid
   re-run.
 - **14 papers had their text cut**, at 150 000 characters (192 at 60 000 on the earlier scenario).
-  Fixed in part: the report's limitations now count the papers read from a cut text, and a paper cut
-  under a smaller limit than the one in force is read again at the next run; the workbook, the CSV
-  and the JSONL still do not say it.
+  Fixed since: the report's limitations count the papers read from a cut text, the workbook's REF
+  sheet says it per paper (`Text cut at the size limit (Y/N)`), and a paper cut under a smaller limit
+  than the one in force is read again at the next run.
 - **The labelled dataset download returns 0 bytes** because nothing is reviewed and the interface does
   not pass the flag for unreviewed rows.
 - **`ref.first_author` was filled on 115 of 601 rows (19.1%)**, so some report citations read "? 2013".

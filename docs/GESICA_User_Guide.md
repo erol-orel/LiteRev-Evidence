@@ -60,7 +60,7 @@ La plateforme **LiteRev-Evidence** unifie la recherche bibliographique et la sim
 Le script `living_review_scheduler.py` s'exécute chaque nuit par la tâche cron de la section 13 (ou à la demande, `POST /living-review/run`). Il traite les 10 scénarios préréglés qu'il connaît (`--all-scenarios` ; `--list-scenarios` les liste) et, avec `--user-scenarios`, les scénarios utilisateur qui ont l'adresse d'un propriétaire.
 1. **Recherche** : les publications de la fenêtre du scénario (celle du préréglage, 30 jours, ou `--days`) sur PubMed (eutils) et, avec les mêmes requêtes, les préprints d'Europe PMC (`SRC:PPR`, qui couvre bioRxiv et medRxiv).
 2. **Ingestion** : les articles absents de la bibliothèque y entrent avec leurs métadonnées (auteurs, DOI, revue, année, lien), et chaque nouvel article est **lié** au scénario (`article_scenarios`), sans score encore.
-3. **Vectorisation** : le worker de fond de l'API embarque toutes les 30 s les morceaux qui n'ont pas de vecteur (`text-embedding-3-small`, 1536 dimensions) ; `embed_corpus.py`, lancé après la revue par la même ligne de cron, fait le même travail en un passage.
+3. **Vectorisation** : le worker de fond de l'API calcule toutes les 30 s l'embedding des morceaux qui n'ont pas de vecteur (`text-embedding-3-small`, 1536 dimensions) ; `embed_corpus.py`, lancé après la revue par la même ligne de cron, fait le même travail en un passage.
 4. **Score** : le passage de score suivant du scénario calcule la similarité des nouveaux liens, et ceux qui franchissent le seuil entrent dans le sous-ensemble pertinent. La recherche lexicale est la recherche plein texte de PostgreSQL (`document_search`), pas BM25.
 
 ---
@@ -329,7 +329,7 @@ Ajouter la ligne suivante à la fin du fichier :
 Cette tâche planifiée :
 1. Recherche chaque nuit les articles publiés les 7 derniers jours pour les 10 scénarios préréglés et pour les scénarios utilisateur qui ont un propriétaire (`--user-scenarios`, sans quoi aucun abonné aux alertes ne reçoit d'article nouveau).
 2. Ingère les nouveaux résumés et métadonnées (auteurs, DOI, etc.) et les lie à leur scénario.
-3. Embarque les morceaux encore sans vecteur (`embed_corpus.py` ; il ignore l'option `--project gesica` et traite toute la bibliothèque, ce que le worker de l'API fait aussi toutes les 30 s).
+3. Calcule l'embedding des morceaux encore sans vecteur (`embed_corpus.py` ; il ignore l'option `--project gesica` et traite toute la bibliothèque, ce que le worker de l'API fait aussi toutes les 30 s).
 
 L'interpréteur est celui du venv de l'API : avec le `python3` du système, la ligne échouait chaque nuit (`No module named 'fastapi'`, `docs/ops-runbook.md`, section 25). Une seule ligne de cron, sans retour à la ligne au milieu : cron ne connaît pas la continuation par barre oblique.
 

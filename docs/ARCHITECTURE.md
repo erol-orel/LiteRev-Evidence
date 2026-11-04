@@ -339,8 +339,8 @@ erDiagram
 > (docs/ops-runbook.md, section 21). Every one of these runs before the first request: no
 > route writes DDL (WP-17). `article_scenarios` was long created by no file of the repo
 > (it was hand-applied on the production DB, see `archive/AUDIT_REPORT.md`); `schema.sql`
-> and `api/schema_boot.py` both create it now, and the startup DDL adds the columns of the
-> other modules to every table. Alembic (`alembic/versions/`) still carries the historical
+> and `api/schema_boot.py` both create it now, and the startup DDL adds to each table the
+> columns the other modules read. Alembic (`alembic/versions/`) still carries the historical
 > migrations; the startup DDL is what guarantees the schema.
 >
 > | Table | Created by |
@@ -796,10 +796,12 @@ graph TD
   (`scripts/check_skips.py`), prints a `pip-audit` report (report only), then builds the
   frontend (`npm ci`, `npm run build`), lints it (`npm run lint`), runs its unit tests
   (`npm test`) and the browser smoke test (`scripts/smoke_e2e.py`, Playwright, on a
-  throwaway database).
+  throwaway database). On a push to `main` it keeps the `dist/` it built and tested,
+  stamped with its commit.
 - On push to `main` only: a **deploy** job writes the keys kept in the GitHub environment
-  "production" into the server's env file, SSHes to the server and runs `deploy.sh` on the
-  commit CI tested (`DEPLOY_SHA`), then a smoke test: `/health` read by
+  "production" into the server's env file, copies the frontend CI built to the server,
+  SSHes to it and runs `deploy.sh` on the commit CI tested (`DEPLOY_SHA`), then a smoke
+  test: `/health` read by
   `scripts/check_health.py` (status, database and `schema.ok`), and
   `/corpus/fulltext-stats` with the master key. When that smoke test fails, the job runs
   `deploy.sh --rollback`.
@@ -815,7 +817,7 @@ graph LR
     D --> D1[git: the tested commit]
     D1 --> D2[compileall]
     D2 --> D3[pip install -c constraints.txt]
-    D3 --> D4[frontend build]
+    D3 --> D4[frontend: CI's build, else built here]
     D4 --> D5[alembic upgrade - non-blocking]
     D5 --> D6[atomic frontend switch]
     D6 --> D7[nginx snippets]
