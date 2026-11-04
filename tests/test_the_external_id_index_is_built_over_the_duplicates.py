@@ -133,10 +133,11 @@ def corpus(db_conn):
                         (sid, doc_id, fn))
         cur.execute("INSERT INTO double_blind_audit (scenario_id, document_id) VALUES (%s, 9705)", (s3,))
         cur.execute("INSERT INTO double_blind_suggested (scenario_id, document_id) VALUES (%s, 9703)", (s1,))
+        # In s2, which holds both: a decision belongs to the scenario it was made in.
         for doc_id, key, status in ((9703, f"k1{tag}", "accepted"), (9702, f"k2{tag}", "edited"),
                                     (9703, f"k2{tag}", "rejected")):
-            cur.execute("INSERT INTO extraction_review (document_id, obs_key, reviewer, status) "
-                        "VALUES (%s, %s, 'R1', %s)", (doc_id, key, status))
+            cur.execute("INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status) "
+                        "VALUES (%s, %s, %s, 'R1', %s)", (s2, doc_id, key, status))
     yield {"s": (s1, s2, s3), "eid_a": eid_a, "doi_a": doi_a, "doi_c": doi_c, "tag": tag}
     with db_conn.cursor() as cur:
         _cleanup(cur, (s1, s2, s3))
@@ -274,6 +275,22 @@ def test_every_reference_moves_and_none_is_lost(corpus, db_conn):
     assert counts == {s1: 1, s2: 2, s3: 1}, "recounted without the duplicates"
 
 
+def test_a_review_moves_within_its_own_scenario(corpus, db_conn):
+    """A decision belongs to the scenario it was made in: the duplicate's decision made in s1
+    moves to the kept notice even though R1 decided the same observation of the kept notice in
+    s2; in s2, where the kept notice has it, the duplicate's stays where it is."""
+    from api import schema_boot as SB
+    s1, s2, _s3 = corpus["s"]
+    key = f"k2{corpus['tag']}"
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status) "
+                    "VALUES (%s, 9703, %s, 'R1', 'accepted')", (s1, key))
+    SB.merge_external_source_duplicates()
+    rows = sorted(_q(db_conn, "SELECT scenario_id, document_id, status FROM extraction_review "
+                              "WHERE obs_key = %s AND reviewer = 'R1'", (key,)))
+    assert rows == sorted([(s1, KEPT_A, "accepted"), (s2, KEPT_A, "edited"), (s2, 9703, "rejected")]), rows
+
+
 def test_the_kept_notice_gets_what_it_lacked(corpus, db_conn):
     from api import schema_boot as SB
     SB.merge_external_source_duplicates()
@@ -395,8 +412,8 @@ def big_tables(db_conn):
         cur.execute(f"""INSERT INTO article_scenarios (scenario_id, document_id)
                         SELECT 'xsd-filler-' || (g / 100), {lo} + (g % {hi - lo + 1})
                         FROM generate_series(1, 30000) g ON CONFLICT DO NOTHING""")
-        cur.execute(f"""INSERT INTO extraction_review (document_id, obs_key, reviewer, status)
-                        SELECT {lo} + (g % {hi - lo + 1}), 'k' || g, 'R', 'accepted'
+        cur.execute(f"""INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status)
+                        SELECT 'xsd-filler-0', {lo} + (g % {hi - lo + 1}), 'k' || g, 'R', 'accepted'
                         FROM generate_series(1, 10000) g""")
         for t in ("literature_document", "document_chunk", "article_scenarios", "extraction_review"):
             cur.execute(f"ANALYZE {t}")
