@@ -99,11 +99,16 @@ ROW_BUDGET_BYTES = 900
 
 @contextmanager
 def _statements():
-    """Every SQL statement `main.engine` sends while the block runs."""
+    """Every SQL statement `main.engine` sends while the block runs, but the refresh of the
+    owner's runtime settings: that cache (runtime_settings.CACHE_TTL_S, 5 s) is reread by
+    whichever request comes after it expires, whatever the request, so on a fast suite it fell
+    inside one measured block and not the other."""
     from sqlalchemy import event
     seen: list[str] = []
 
     def _on(conn, cursor, statement, parameters, context, executemany):
+        if "FROM runtime_setting" in statement:
+            return
         seen.append(statement)
     event.listen(main.engine, "before_cursor_execute", _on)
     try:
