@@ -5059,21 +5059,29 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _thr_at_start = scenario_threshold_info(scenario_id)["threshold"]
     except Exception:                                        # noqa: BLE001
         _thr_at_start = None
-    # L'heure de départ du lanceur est gardée (comme pour la recherche) : le moniteur
-    # d'administration dit depuis quand ce passage tourne, et le garde « already_running »
-    # lit le signe de vie.
+    # L'entrée que le lanceur vient de poser est COMPLÉTÉE, jamais remplacée (audit A1-16) :
+    # son heure de départ (le moniteur d'administration dit depuis quand ce passage tourne,
+    # et le garde « already_running » lit le signe de vie), et ce que la relance au
+    # démarrage y écrit, `auto_restarted` et `restarts`, que ce passage effaçait à son
+    # premier pas. Une entrée d'un passage fini (un appel sans lanceur) est remplacée :
+    # son message, son erreur ou ses marques d'attente ne sont pas ceux de ce passage-ci.
     import time as _start_clock
-    _launcher = _user_scenario_pipeline_jobs.get(scenario_id) or {}
-    _started = (_launcher.get("started_at") if _launcher.get("overall_status") in ("starting", "running")
-                else None) or _start_clock.time()
-    _user_scenario_pipeline_jobs[scenario_id] = {
+    _now = _start_clock.time()
+    _this_run = {
         "overall_status": "running",
         "current_step": "ingest",
         "lang": lang or "fr",
         "threshold_at_start": _thr_at_start,
-        "started_at": _started, "heartbeat": _start_clock.time(),
+        "started_at": _now, "heartbeat": _now,
         "steps": pending_steps(),
     }
+    with _pipeline_jobs_lock:
+        _launcher = _user_scenario_pipeline_jobs.get(scenario_id)
+        if _launcher is not None and _launcher.get("overall_status") in ("starting", "running"):
+            _this_run["started_at"] = _launcher.get("started_at") or _now
+            _launcher.update(_this_run)
+        else:
+            _user_scenario_pipeline_jobs[scenario_id] = _this_run
 
     # La portée de CE passage, dans son fil : un refus du plafond quotidien de dépense
     # qu'elle entend est un refus de ses étapes payantes, et de rien d'autre (cf.
