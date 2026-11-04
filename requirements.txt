@@ -23,7 +23,7 @@ openai>=1.99.0
 # `output_config` (effort and format), `cache_control` and `transform_schema`. It requires Python
 # 3.10 or later, the server's version (docs/INFRASTRUCTURE.md, and the version CI tests with).
 anthropic>=2.3.0
-tiktoken>=0.5.0
+tiktoken>=0.14.0
 # ── Données & ML ─────────────────────────────────────────────────────────────
 numpy>=1.24.0
 scikit-learn>=1.2.0
