@@ -3943,7 +3943,7 @@ export function ArticleRow({
         </div>
         <button type="button" className="text-faint hover:text-white shrink-0 mt-1"
           aria-expanded={isExpanded} aria-controls={isExpanded ? detailsId : undefined}
-          aria-label={`${t(isExpanded ? "a11y.collapseArticle" : "a11y.expandArticle")}: ${article.title}`}>
+          aria-label={t(isExpanded ? "a11y.collapseArticle" : "a11y.expandArticle").replace("{title}", article.title)}>
           {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
         </button>
       </div>

@@ -1447,7 +1447,7 @@ function ScenariosView({
                 className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>
             )}
             <button type="button" aria-expanded={isExpanded}
-              aria-label={t(isExpanded ? "a11y.collapseScenario" : "a11y.expandScenario")}
+              aria-label={t(isExpanded ? "a11y.collapseScenario" : "a11y.expandScenario").replace("{title}", scenario.title)}
               onClick={(e) => { e.stopPropagation(); setExpandedId(isExpanded ? null : scenario.id); }}
               className="rounded-lg text-forest-500 hover:text-white">
               {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}

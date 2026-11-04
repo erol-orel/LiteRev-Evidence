@@ -285,9 +285,10 @@ for (const [theme, width] of [["dark", 1440], ["light", 1440], ["dark", 390]] as
     await seededCard(page).getByRole("button", { name: en.scenarios.detailPage, exact: true }).click();
     await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
     // One row open: its decision, its fields and its PICO block are on the page too.
-    const first = page.getByRole("button", { name: new RegExp(`^${en.a11y.expandArticle}: `) }).first();
-    await first.click();
-    await expect(page.getByRole("button", { name: new RegExp(`^${en.a11y.collapseArticle}: `) }).first())
+    const opener = (key: "expandArticle" | "collapseArticle") =>
+      page.getByRole("button", { name: new RegExp(`^${en.a11y[key].replace("{title}", "")}`) }).first();
+    await opener("expandArticle").click();
+    await expect(opener("collapseArticle"))
       .toHaveAttribute("aria-expanded", "true");
     await expectWalkClean(page, `the scenario page (${theme}, ${width})`);
     await expectNoSeriousViolation(page, `the scenario page (${theme}, ${width})`);

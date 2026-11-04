@@ -41,7 +41,7 @@ describe("the article row's accessible names", () => {
     const onToggle = vi.fn();
     row("en", { isExpanded: false, onToggle });
     const chevron = screen.getByRole("button", {
-      name: `${en.a11y.expandArticle}: ${ARTICLE.title}`,
+      name: en.a11y.expandArticle.replace("{title}", ARTICLE.title),
     });
     expect(chevron).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(chevron);
@@ -51,7 +51,7 @@ describe("the article row's accessible names", () => {
   it("says it is open, and points at the details it opened", () => {
     row("en", { isExpanded: true });
     const chevron = screen.getByRole("button", {
-      name: `${en.a11y.collapseArticle}: ${ARTICLE.title}`,
+      name: en.a11y.collapseArticle.replace("{title}", ARTICLE.title),
     });
     expect(chevron).toHaveAttribute("aria-expanded", "true");
     const details = document.getElementById(chevron.getAttribute("aria-controls") ?? "");
@@ -78,7 +78,7 @@ describe("the article row's accessible names", () => {
 
   it("reads its names in the interface's language", () => {
     row("fr", { isExpanded: false });
-    expect(screen.getByRole("button", { name: `${fr.a11y.expandArticle}: ${ARTICLE.title}` }))
+    expect(screen.getByRole("button", { name: fr.a11y.expandArticle.replace("{title}", ARTICLE.title) }))
       .toBeInTheDocument();
   });
 });
