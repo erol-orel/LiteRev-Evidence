@@ -850,11 +850,10 @@ def run_due_alert_digests(dry_run: bool = False, _: None = Depends(require_api_k
 # and the subscription would vanish unseen. Mail clients that offer their own button use the
 # List-Unsubscribe headers (RFC 2369, RFC 8058: a POST to the same address).
 
-#: The environment variable holding the secret, at least UNSUBSCRIBE_SECRET_MIN_CHARS long
+#: The secret is ALERT_UNSUBSCRIBE_SECRET, at least UNSUBSCRIBE_SECRET_MIN_CHARS long
 #: (`openssl rand -hex 32`, docs/ops-runbook.md, section 10). Unset or shorter, a digest
 #: carries no link and says how to unsubscribe from the app, and the route answers 404.
 #: Changing it voids every link already sent: they answer 400, and the app's way remains.
-UNSUBSCRIBE_SECRET_ENV = "ALERT_UNSUBSCRIBE_SECRET"
 UNSUBSCRIBE_SECRET_MIN_CHARS = 32
 #: An id, a dot, and the 43 characters of an unpadded base64url SHA-256.
 _TOKEN_RE = re.compile(r"^([1-9][0-9]{0,9})\.([A-Za-z0-9_-]{43})$")
@@ -868,7 +867,7 @@ unsubscribe_failures = _FailedAttempts(20, 600)
 
 def _unsubscribe_secret() -> bytes | None:
     """The secret, read at each call (never kept, never logged), or None when unset or too short."""
-    value = (os.getenv(UNSUBSCRIBE_SECRET_ENV) or "").strip()
+    value = (os.getenv("ALERT_UNSUBSCRIBE_SECRET") or "").strip()
     return value.encode("utf-8") if len(value) >= UNSUBSCRIBE_SECRET_MIN_CHARS else None
 
 
