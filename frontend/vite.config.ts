@@ -70,6 +70,13 @@ export default defineConfig({
             // Everything else from node_modules (e.g. clsx) in a shared vendor chunk.
             return 'vendor'
           }
+          // The two dictionaries of the interface, French and English: some 300 kB of words
+          // the entry chunk carried with its code (WP-37). Both are still read at start, as
+          // the language switch and the French fallback of `t` need them at once; in a chunk
+          // of their own, they are fetched beside the code and cached apart from it.
+          if (id.includes('/src/i18n/locales/')) {
+            return 'locales'
+          }
         },
       },
     },

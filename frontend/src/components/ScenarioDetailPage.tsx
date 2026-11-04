@@ -1,4 +1,7 @@
-import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react";
+// The page of a scenario: its header, the counts of its pipeline, the tab bar and the tabs kept
+// alive. Each tab, with its sections, is a module under scenario/ (WP-37); what the tabs
+// share is in scenario/shared.tsx, scenario/palettes.ts and scenario/sharedValues.ts.
+import React, { Suspense, lazy, useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { ReadinessStrip } from "./ReadinessStrip";
 import { HoldLanguage, useI18n } from "../i18n/LanguageProvider";
@@ -16,16 +19,20 @@ import {
 } from "../lib/api";
 import { GLOBAL_KEY, ResourceCache, ScenarioResourceContext } from "../lib/scenarioResource";
 import { ScenarioCountsContext, useCountsPoll, useScenarioCounts } from "../lib/scenarioCounts";
-import { ErrorBox, MoreList } from "./scenario/shared";
+import { ErrorBox, LoadingSpinner, MoreList } from "./scenario/shared";
 import { ReviewTab } from "./scenario/review/ReviewTab";
 import { EvidenceTab } from "./scenario/evidence/EvidenceTab";
 import { VizTab } from "./scenario/viz/VizTab";
-import { VariablesModelTab } from "./scenario/model/VariablesModelTab";
 import { AlertsSection } from "./scenario/AlertsSection";
 import { EnrichmentSection } from "./scenario/EnrichmentSection";
 import { QueriesSection } from "./scenario/QueriesSection";
 import { RagSection } from "./scenario/RagSection";
 import { SituationReportsSection } from "./scenario/SituationReportsSection";
+
+// The predictive half (variables, SEIR projection, model) is loaded when its tab is first
+// opened: a review scenario never shows it, and never loads it.
+const VariablesModelTab = lazy(() =>
+  import("./scenario/model/VariablesModelTab").then((m) => ({ default: m.VariablesModelTab })));
 
 type SectionKey = "review" | "evidence" | "reports" | "assistant" | "viz" | "variables" | "queries" | "enrichment" | "alerts";
 
@@ -306,7 +313,11 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
       case "reports": return <SituationReportsSection scenarioId={scenarioId} />;
       case "assistant": return <RagSection scenarioId={scenarioId} detail={detail} />;
       case "viz": return <VizTab scenarioId={scenarioId} />;
-      case "variables": return <VariablesModelTab detail={detail} scenarioId={scenarioId} initialSub={initialTab === "model" ? "monitor" : undefined} />;
+      case "variables": return (
+        <Suspense fallback={<LoadingSpinner />}>
+          <VariablesModelTab detail={detail} scenarioId={scenarioId} initialSub={initialTab === "model" ? "monitor" : undefined} />
+        </Suspense>
+      );
       case "queries": return <QueriesSection detail={detail} scenarioId={scenarioId} />;
       case "enrichment": return <EnrichmentSection scenarioId={scenarioId} />;
       case "alerts": return <AlertsSection scenarioId={scenarioId} />;
