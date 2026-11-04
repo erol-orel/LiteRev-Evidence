@@ -121,6 +121,24 @@ jobs:
         working-directory: frontend
         run: npm run lint
 
+      # The deploy installs this very build (WP-34): stamped with the commit it was built from,
+      # kept for the deploy job, and taken by deploy.sh only when the commit matches.
+      - name: Keep the built frontend for the deploy
+        # the same condition as the deploy job, which downloads it
+        if: github.event_name != 'pull_request'
+        run: printf '%s\n' "$GITHUB_SHA" > frontend/dist/.literev-build-sha
+
+      - name: Upload the built frontend
+        # the same condition as the deploy job, which downloads it
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Frontend unit tests (vitest)
         working-directory: frontend
         run: npm test
@@ -279,6 +297,23 @@ jobs:
           REMOTE
           } | ssh literev bash
 
+      # The frontend CI built and tested for this commit goes to the server as it is: no npm
+      # there (WP-34). deploy.sh takes it only when its stamp is the commit it installs, and
+      # builds on the server otherwise (and on the manual `deploy` command, which passes none).
+      - name: Download the frontend built by CI
+        uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist
+          path: frontend-dist
+
+      - name: Copy the built frontend to the server
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          test -f frontend-dist/index.html
+          test "$(tr -d '[:space:]' < frontend-dist/.literev-build-sha)" = "$DEPLOY_SHA"
+          tar -C frontend-dist -czf - . | ssh literev 'set -e; d=/opt/literev-frontend-ci; rm -rf "$d.tmp"; mkdir -p "$d.tmp"; tar -C "$d.tmp" -xzf -; rm -rf "$d"; mv "$d.tmp" "$d"; echo "frontend built by CI: $(cat "$d/.literev-build-sha")"'
+
       # The commit this run tested, never the head of main of the minute: a merge that landed
       # since is deployed by its own run, after this one (the concurrency group).
       - name: Deploy via SSH (runs deploy.sh on the server)
@@ -287,7 +322,7 @@ jobs:
           DEPLOY_SHA: ${{ github.sha }}
         run: |
           printf '%s' "$DEPLOY_SHA" | grep -Eqx '[0-9a-f]{40}'
-          ssh literev "cd /opt/literev-api && git reset --hard HEAD && DEPLOY_SHA=$DEPLOY_SHA bash deploy.sh"
+          ssh literev "cd /opt/literev-api && git reset --hard HEAD && DEPLOY_SHA=$DEPLOY_SHA PREBUILT_FRONTEND=/opt/literev-frontend-ci bash deploy.sh"
 
       - name: Smoke test (health + corpus stats)
         id: smoke

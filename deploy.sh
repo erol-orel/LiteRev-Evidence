@@ -220,18 +220,36 @@ echo "  OK"
 
 # ── 4. Build frontend (dans un répertoire temporaire) ─────────
 echo "[4/8] Build frontend..."
+# >>> frontend_build : le frontend que CI a construit, sinon un build ici
+# Le job de déploiement copie le dist/ que CI a construit et testé pour ce commit (le fichier
+# .literev-build-sha porte le commit) dans $PREBUILT_FRONTEND : quand ce commit est celui que le
+# disque porte maintenant, le serveur le prend tel quel, sans npm (WP-34, A10-16). Sinon (la
+# commande manuelle `deploy`, une copie absente, un autre commit), il construit ici comme avant.
+# Le fichier du commit ne part pas vers nginx : la copie de l'étape 6 prend `dist/*`, sans les
+# fichiers cachés.
+PREBUILT="${PREBUILT_FRONTEND:-}"
+HEAD_SHA=$(git -C "$REPO_DIR" rev-parse HEAD)
 cd "$FRONTEND_DIR"
-npm ci --silent
-rm -rf "$FRONTEND_DIR/dist"
-# SÉCURITÉ : on n'injecte PLUS la clé d'écriture dans le build. Vite « inline » les
-# variables VITE_* dans le bundle JS *public* - y placer WRITE_API_KEY exposait le
-# secret à tout visiteur du site. Les mutations sont désormais signées côté navigateur
-# par une clé que l'admin saisit une seule fois dans l'UI (bouton « Clé admin »,
-# stockée en localStorage sur son appareil, jamais embarquée dans le bundle).
-# On neutralise toute VITE_API_KEY résiduelle de l'environnement pour qu'elle ne
-# soit pas embarquée par mégarde.
-unset VITE_API_KEY || true
-npm run build            # set -e fait échouer le deploy si le build casse
+if [ -n "$PREBUILT" ] && [ -f "$PREBUILT/index.html" ] \
+   && [ "$(tr -d '[:space:]' < "$PREBUILT/.literev-build-sha" 2>/dev/null)" = "$HEAD_SHA" ]; then
+  rm -rf "$FRONTEND_DIR/dist"
+  cp -r "$PREBUILT" "$FRONTEND_DIR/dist"
+  echo "  OK - le frontend construit par CI pour ${HEAD_SHA:0:7}, sans npm sur le serveur"
+else
+  [ -n "$PREBUILT" ] && echo "  NOTE - pas de frontend construit par CI pour ${HEAD_SHA:0:7} ($PREBUILT) : build ici"
+  npm ci --silent
+  rm -rf "$FRONTEND_DIR/dist"
+  # SÉCURITÉ : on n'injecte PLUS la clé d'écriture dans le build. Vite « inline » les
+  # variables VITE_* dans le bundle JS *public* - y placer WRITE_API_KEY exposait le
+  # secret à tout visiteur du site. Les mutations sont désormais signées côté navigateur
+  # par une clé que l'admin saisit une seule fois dans l'UI (bouton « Clé admin »,
+  # stockée en localStorage sur son appareil, jamais embarquée dans le bundle).
+  # On neutralise toute VITE_API_KEY résiduelle de l'environnement pour qu'elle ne
+  # soit pas embarquée par mégarde.
+  unset VITE_API_KEY || true
+  npm run build            # set -e fait échouer le deploy si le build casse
+fi
+# <<< frontend_build
 TITLE=$(grep -o '<title>.*</title>' "$FRONTEND_DIR/dist/index.html")
 # `| head -1` closes the pipe early; with multiple JS chunks (code-splitting)
 # that sends SIGPIPE to xargs, which under `set -o pipefail` aborted the whole
