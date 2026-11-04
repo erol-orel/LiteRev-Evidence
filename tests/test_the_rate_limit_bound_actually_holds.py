@@ -87,6 +87,7 @@ def federation(monkeypatch, request):
     from api import sources as S
 
     calls: collections.Counter = collections.Counter()
+    waits: list[float] = []
     retry_after = getattr(request, "param", None)
 
     def _fake_get(url, **kw):
@@ -104,6 +105,11 @@ def federation(monkeypatch, request):
     monkeypatch.setattr(_real_requests, "post", _fake_post)
     monkeypatch.setattr(S, "_ncbi_get", lambda url, params, timeout=30: _fake_get(url))
     monkeypatch.setattr(P, "_ncbi_get", lambda url, params, timeout=30: _fake_get(url))
+    # A fake clock: each wait the federation asks for is recorded and returns at once. The
+    # backoff of a 429 (2 + 4 + 6 + 8 s) made each of these tests sleep twenty seconds for real
+    # (audit A10-05); what they count is the requests, and the waits are still asked for.
+    import time as _real_time
+    monkeypatch.setattr(_real_time, "sleep", waits.append)
 
     sid = "usr-ratelimit0001"
     with engine.begin() as c:
@@ -118,6 +124,7 @@ def federation(monkeypatch, request):
                                       include_live=True, force_live=True)
         return P._user_scenario_populate_jobs.get(sid) or {}
 
+    _run.waits = waits            # what the fake clock was asked to wait, in seconds
     yield _run, calls, sid
     with engine.begin() as c:
         c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": sid})
@@ -203,6 +210,8 @@ def test_a_retry_after_header_is_honoured_without_breaking_the_bound(federation)
     n = calls[S2_BULK] + calls[S2_PLAIN]
     assert n <= _attempts() * 2, f"{n} requêtes avec un Retry-After de 1 s"
     assert (job.get("source_outcomes") or {}).get("semantic_scholar") == "error"
+    # Les attentes du 429 sont toujours demandées, d'au moins la seconde que dit l'en-tête.
+    assert any(w >= 1 for w in run.waits), run.waits
 
 
 @pytest.mark.parametrize("federation", ["Wed, 21 Oct 2026 07:28:00 GMT"], indirect=True)

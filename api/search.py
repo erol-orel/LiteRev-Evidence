@@ -1031,10 +1031,17 @@ except (TypeError, ValueError):
 # 10 000 résultats paginés par décalage ou par numéro de page), et le passage d'OpenAlex
 # versait au corpus des milliers d'articles qui ne répondent au booléen que dans leur
 # texte intégral. Jamais au-delà de 10 000, la borne de ces API.
-try:
-    RANKED_PASS_MAX = max(1, min(int(os.getenv("RANKED_PASS_MAX", "2000")), 10000))
-except (TypeError, ValueError):
-    RANKED_PASS_MAX = 2000
+def ranked_pass_max_from_env() -> int:
+    """RANKED_PASS_MAX tel que l'environnement le donne, lu à l'appel (2 000 par défaut ou
+    illisible, jamais au-delà de 10 000) : la constante ci-dessous le lit une fois, à
+    l'import, et un test le lit sans recharger le module."""
+    try:
+        return max(1, min(int(os.getenv("RANKED_PASS_MAX", "2000")), 10000))
+    except (TypeError, ValueError):
+        return 2000
+
+
+RANKED_PASS_MAX = ranked_pass_max_from_env()
 
 # Le plafond d'une recherche EXHAUSTIVE, par base appariant le booléen. Ce n'est pas un
 # échantillon : c'est un garde-fou, assez haut pour qu'aucune base ne soit coupée sur une

@@ -13,7 +13,6 @@ Deux garanties sont pinées ici :
 2. un article que l'API ne parvient pas à scorer sort de la sélection automatique au bout
    de SCORE_MAX_ATTEMPTS essais, et l'interface le dit au lieu d'afficher « en cours ».
 """
-import os
 
 import pytest
 
@@ -21,10 +20,6 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
 from api import relevance as R
-
-pytestmark = pytest.mark.skipif(not (os.getenv("DB_URL") or os.getenv("DATABASE_URL")),
-                                reason="pas de base")
-
 
 def test_an_article_with_a_score_is_not_picked_up_again():
     """La sélection d'un passage automatique porte sur `similarity_score IS NULL` : un
