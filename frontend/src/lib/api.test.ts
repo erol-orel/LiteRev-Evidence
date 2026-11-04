@@ -669,7 +669,7 @@ describe("the upload calls never show a proxy's HTML page (WP-21)", () => {
 describe("a read that hangs gives up and says so (WP-22)", () => {
   it("gives every read a timeout of its own, and leaves writes, streams and files without one", async () => {
     const { READ_TIMEOUT_MS } = await import("./api");
-    expect(READ_TIMEOUT_MS).toBe(30_000);
+    expect(READ_TIMEOUT_MS).toBe(120_000);
     const fetchMock = stubFetch(reply(200), reply(200), reply(200), reply(200));
     await safeFetch("/api/user-scenarios");
     expect((fetchMock.mock.calls[0][1] as RequestInit | undefined)?.signal).toBeInstanceOf(AbortSignal);

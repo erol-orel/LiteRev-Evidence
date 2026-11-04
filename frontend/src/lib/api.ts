@@ -127,8 +127,11 @@ export async function safeFetch(
 /** Raised on a 401 from the API: `App` shows the access key screen. */
 export const ACCESS_KEY_REFUSED_EVENT = "literev:access-key-refused";
 
-/** How long a read waits for the API before the screen says it did not answer. */
-export const READ_TIMEOUT_MS = 30_000;
+/** How long a read waits for the API before the screen says it did not answer. Two minutes:
+ * the heavy reads of a 41,000-article scenario (the corpus overview, PRISMA, the clustering)
+ * have taken tens of seconds and still answered, and the point is to tell a hung read from a
+ * slow one, not to cut the slow ones. A timed-out read is not retried. */
+export const READ_TIMEOUT_MS = 120_000;
 
 /** The request with a timeout of its own, one per attempt: a retry gets its full time. */
 function _withTimeout(init: RequestInit | undefined, ms: number): RequestInit | undefined {
