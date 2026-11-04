@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, Check, Clock, HelpCircle, Loader2, Minus, RefreshCw } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
-  fetchRebuildStatus, fetchScenarioOutputs, hasApiKey, rebuildScenarioOutputs,
+  errorText,  fetchRebuildStatus, fetchScenarioOutputs, hasApiKey, rebuildScenarioOutputs,
 } from "../lib/api";
 import type { ScenarioOutput, ScenarioOutputs } from "../lib/api";
 import { outputsShown, useCrossEncoderOn } from "../lib/crossEncoder";
@@ -74,7 +74,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
       }
       await load();
     } catch (e) {
-      setNote((e as Error).message);
+      setNote(errorText(e));
     } finally {
       setBusy(false);
     }

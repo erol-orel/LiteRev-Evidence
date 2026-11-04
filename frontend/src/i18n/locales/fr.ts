@@ -349,23 +349,6 @@ export const fr = {
     assistantDeclined: "Le modèle a décliné cette question (filtre de sécurité du fournisseur) : reformulez-la.",
     timeout: "Le serveur n'a pas répondu à temps : réessayez dans un instant.",
   },
-  evidenceStrength: {
-    strong: {
-      label: "Forte",
-      tooltip:
-        "Preuve forte : méta-analyse, revue systématique ou ECR de haute qualité. Score qualité ≥ 0.7.",
-    },
-    moderate: {
-      label: "Modérée",
-      tooltip:
-        "Preuve modérée : étude de cohorte, étude cas-témoins ou ECR de qualité moyenne. Score qualité 0.4–0.7.",
-    },
-    weak: {
-      label: "Faible",
-      tooltip:
-        "Preuve faible : étude transversale, série de cas, rapport d'expert ou qualité insuffisante. Score qualité < 0.4.",
-    },
-  },
   errorBoundary: {
     title: "Une erreur est survenue lors de l'affichage",
     ofSection: "de",
@@ -612,9 +595,6 @@ export const fr = {
     openScenario: "Ouvrir le scénario",
   },
   search: {
-    forecastHorizon: "Horizon prévisionnel :",
-    scenariosDetected: "Scénarios détectés",
-    reportedMetrics: "Métriques rapportées",
     corpusBuildFailed: "La construction du corpus a échoué.",
     corpusUnranked: "Corpus construit, mais non classé : le scoring sémantique n'a produit aucun score, car {cause}. Les articles ci-dessous sont bien ceux que votre requête sélectionne, mais dans aucun ordre de pertinence, et le seuil de similarité ne s'applique pas.",
     unrankedCause: {
@@ -672,7 +652,6 @@ export const fr = {
     subQueryKindNatural: "Naturel",
     subQueryKindHint: "Type détecté automatiquement - cliquer pour forcer (auto → Booléen → Naturel)",
     subQueryAuto: "auto",
-    demandSignals: "Signaux de demande",
     translatedTo: "→ booléen :",
     matchesInLibrary: "articles (base locale)",
     facetBreakdown: "Correspondances par facette",

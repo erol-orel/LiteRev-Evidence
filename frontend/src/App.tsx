@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any -- the untyped API payloads read in this file; typing them comes with TypeScript strict mode */
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
 import { RecommendedActions } from "./components/RecommendedActions";
@@ -12,7 +11,6 @@ import { Activity, BarChart2, BookOpen, Cloud, Download, ExternalLink, FolderOpe
 
 import {
   fetchDocumentDetail,
-  fetchEvidenceSummary,
   fetchGesicaScenarios,
   fetchCorpusStats,
   getYearBounds,
@@ -32,7 +30,6 @@ import {
   type CorpusStats,
   type CorpusStatsByYear,
   type DocumentDetailResponse,
-  type EvidenceSummaryResponse,
   type FilterOptions,
   type GesicaScenario,
 
@@ -68,6 +65,7 @@ import {
   deleteFolder,
   assignScenarioToFolder,
   hasApiKey,
+  isUserScenarioCard,
   setApiKey,
   clearApiKey,
   ACCESS_KEY_REFUSED_EVENT,
@@ -104,11 +102,7 @@ import {
   yearRangeOf,
   yearSliderBounds,
 } from "./lib/searchText";
-import type {
-  ProjectContext,
-  SearchMode,
-  SearchResult,
-} from "./types/search";
+import type { SearchResult } from "./types/search";
 import { AccessKeyScreen } from "./components/AccessKeyScreen";
 
 // Les cinq listes de filtres GESICA (type de source, maladie, type de scénario, zone,
@@ -118,6 +112,11 @@ import { AccessKeyScreen } from "./components/AccessKeyScreen";
 // et partent désormais avec la recherche (yearBoundsFilter).
 
 const PAGE_SIZE = 20;
+// Every search has sent `projectContext: "literev"` in its filters, the only value the screen
+// could hold. The server reads no such key, but it builds the key of its source cache over the
+// filters (`_source_query_hash`, api/pipeline.py): the field stays, so that a search finds
+// the answers cached for the same search before.
+const SEARCH_FILTERS = { projectContext: "literev" } as const;
 // Nombre d'articles téléchargés pour la page de résultats : les plus pertinents du
 // corpus (ordre serveur). Le corpus complet reste consultable dans le scénario.
 const SEARCH_TOP_N = 200;
@@ -234,8 +233,7 @@ function writeUrlParam(key: string, value: string | null): void {
 interface SavedSearch {
   id: string;
   query: string;
-  mode: SearchMode;
-  projectContext: ProjectContext;
+  mode: string;
   timestamp: number;
   resultCount: number;
   name?: string;
@@ -282,11 +280,6 @@ type DetailView = {
   doi: string;
   country: string;
 };
-
-// Panneau « Signaux santé » (GESICA) désactivé : orienté réponse d'urgence / EMS,
-// hors cadre santé publique de la page recherche. Typé `boolean` (et non le littéral
-// `false`) pour que le `&&` garde bien le narrowing non-null de `evidenceSummary`.
-const SHOW_GESICA_SIGNALS: boolean = false;
 
 // ─── TerrainView ─────────────────────────────────────────────────────────────
 function TerrainView() {
@@ -710,100 +703,6 @@ function TerrainView() {
   );
 }
 
-function EvidenceStrengthBadge({ strength, showTooltip = false }: { strength: "weak" | "moderate" | "strong" | null; showTooltip?: boolean }) {
-  const { t } = useI18n();
-  if (!strength) return null;
-  const config = {
-    strong: { label: t("evidenceStrength.strong.label"), className: "bg-brand-500/20 text-brand-300 border-brand-500/30", tooltip: t("evidenceStrength.strong.tooltip") },
-    moderate: { label: t("evidenceStrength.moderate.label"), className: "bg-gold-500/20 text-gold-300 border-gold-500/30", tooltip: t("evidenceStrength.moderate.tooltip") },
-    weak: { label: t("evidenceStrength.weak.label"), className: "bg-rose-500/20 text-rose-300 border-rose-500/30", tooltip: t("evidenceStrength.weak.tooltip") },
-  };
-  const { label, className, tooltip } = config[strength];
-  return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${className} ${showTooltip ? 'cursor-help' : ''}`}
-      title={showTooltip ? tooltip : undefined}
-    >
-      <Zap size={10} />
-      {label}
-    </span>
-  );
-}
-
-function SignalBadge({ label }: { label: string }) {
-  return (
-    <span className="rounded-full bg-brand-500/10 border border-brand-500/20 px-2 py-0.5 text-xs text-brand-300">
-      {label}
-    </span>
-  );
-}
-
-function GesicaSignalsPanel({ summary }: { summary: EvidenceSummaryResponse }) {
-  const { t } = useI18n();
-  const s = summary.gesicaSignals;
-  return (
-    <section className="space-y-3">
-      <div className="flex items-center justify-between">
-        <h3 className="font-medium text-white flex items-center gap-2">
-          <Zap size={14} className="text-brand-400" />
-          Signaux santé
-        </h3>
-        <EvidenceStrengthBadge strength={s.evidenceStrength} showTooltip={true} />
-      </div>
-
-      {s.forecastHorizon && (
-        <div className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-forest-300">
-          <span className="text-forest-400">{t("search.forecastHorizon")}</span>{" "}
-          <span className="font-mono text-brand-300">{s.forecastHorizon}</span>
-        </div>
-      )}
-
-      {s.demandSignals.length > 0 && (
-        <div>
-          <p className="mb-1 text-xs text-forest-400">{t("search.demandSignals")}</p>
-          <div className="flex flex-wrap gap-1">
-            {s.demandSignals.slice(0, 8).map((sig) => (
-              <SignalBadge key={sig} label={sig} />
-            ))}
-          </div>
-        </div>
-      )}
-
-      {s.scenarioTags.length > 0 && (
-        <div>
-          <p className="mb-1 text-xs text-forest-400">{t("search.scenariosDetected")}</p>
-          <div className="flex flex-wrap gap-1">
-            {s.scenarioTags.map((tag) => (
-              <span key={tag} className="rounded-full bg-violet-500/10 border border-violet-500/20 px-2 py-0.5 text-xs text-violet-300">
-                {tag}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {s.reportedMetrics.length > 0 && (
-        <div>
-          <p className="mb-1 text-xs text-forest-400">{t("search.reportedMetrics")}</p>
-          <div className="flex flex-wrap gap-1">
-            {s.reportedMetrics.map((m) => (
-              <span key={m} className="rounded-full bg-forest-700/60 border border-white/10 px-2 py-0.5 text-xs text-forest-300 font-mono uppercase">
-                {m}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {s.crossBorder && (
-        <div className="rounded-xl border border-gold-500/20 bg-gold-500/5 px-3 py-2 text-xs text-gold-300">
-          Pertinence transfrontalière détectée (France / Suisse)
-        </div>
-      )}
-    </section>
-  );
-}
-
 function ForceIndexButton({ onDone }: { onDone?: () => void }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
@@ -827,7 +726,7 @@ function ForceIndexButton({ onDone }: { onDone?: () => void }) {
       onDone?.();
     } catch (e) {
       setWarn(true);
-      setMsg(e instanceof Error ? e.message : String(e));
+      setMsg(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -868,7 +767,7 @@ function CorpusMaintenancePanel({ onRefresh }: { onRefresh?: () => void }) {
       setApplied(!dryRun);
       if (!dryRun) onRefresh?.();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -1380,7 +1279,7 @@ function ScenariosView({
   const confirmFolderDelete = (f: ScenarioFolder) => window.confirm(
     t("scenarios.deleteFolderConfirm")
       .replace("{name}", f.name)
-      .replace("{n}", userScenarios.filter((s) => (s as { folder_id?: string | null }).folder_id === f.id).length.toLocaleString()));
+      .replace("{n}", userScenarios.filter((s) => s.folder_id === f.id).length.toLocaleString()));
   const deleteFromCard = (s: GesicaScenario) => {
     if (!onDeleteSearch || !confirmScenarioDelete(s)) return;
     void cardAction.runOn(s.id, () => onDeleteSearch(s.id));
@@ -1430,17 +1329,6 @@ function ScenariosView({
     );
   }
 
-  // Extraire les clusters uniques
-
-  const clusterColors: Record<string, string> = {
-    "Prévention & Risques": "border-violet-500/30 bg-violet-500/10 text-violet-300",
-    "Opérations EMS": "border-brand-500/30 bg-brand-500/10 text-brand-300",
-    "Triage & Clinique": "border-brand-500/30 bg-brand-500/10 text-brand-300",
-    "Soins Centrés Patient": "border-rose-500/30 bg-rose-500/10 text-rose-300",
-    "Surveillance & Crise": "border-gold-500/30 bg-gold-500/10 text-gold-300",
-    "Systèmes & IA": "border-brand-500/30 bg-brand-500/10 text-brand-300",
-  };
-
   // Rendue comme FONCTION inline (et non composant imbriqué) : ainsi elle n'est pas
   // remontée à chaque rendu de ScenariosView - ce remont permanent faisait « perdre »
   // le 1er clic du bouton dossier (il fallait cliquer deux fois). Les hooks vivent
@@ -1448,7 +1336,9 @@ function ScenariosView({
   const renderScenarioCard = (scenario: GesicaScenario) => {
     const isExpanded = expandedId === scenario.id;
     const hasArticles = scenario.articleCount > 0;
-    const isUser = (scenario as any).is_user_scenario === true || scenario.cluster === "user";
+    // The fields of a user scenario, read through the guard; null on a built-in scenario.
+    const user = isUserScenarioCard(scenario) ? scenario : null;
+    const isUser = user !== null;
 
     return (
       <div key={scenario.id} data-testid="scenario-card" data-scenario-id={scenario.id} className={`rounded-3xl border p-5 shadow-xl transition ${
@@ -1464,9 +1354,11 @@ function ScenariosView({
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-base font-semibold text-white">{scenario.title}</h3>
-              <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
-                clusterColors[scenario.cluster] ?? "border-white/10 bg-white/5 text-forest-400"
-              }`}>{scenario.cluster}</span>
+              {/* One style for every cluster: the colours were keyed on French names that no
+                  cluster the server sends has ever carried. */}
+              <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs font-medium text-forest-400">
+                {scenario.cluster}
+              </span>
               {hasArticles ? (
                 <span className="rounded-full bg-brand-500/10 border border-brand-500/20 px-2 py-0.5 text-xs text-brand-300 font-mono">
                   {scenario.articleCount} {t("scenarios.articles")}
@@ -1479,15 +1371,15 @@ function ScenariosView({
               {/* La nature de la question. Seule la revue porte une pastille : le
                   scénario prédictif est le cas par défaut, et marquer les deux
                   ferait du bruit sur chaque carte. */}
-              {(scenario as any).kind === "review" && (
+              {user?.kind === "review" && (
                 <span className="rounded-full border border-gold-500/25 bg-gold-500/10 px-2 py-0.5 text-xs text-gold-300">
                   {t("scenarioDetail.page.kindReview")}
                 </span>
               )}
             </div>
             <p className="mt-1 text-sm leading-5 text-forest-400 line-clamp-2">
-              {isUser && scenario.query
-                ? `${t("scenarios.savedSearchPrefix")}${scenarioQueryText(scenario as UserScenario)}`
+              {user && user.query
+                ? `${t("scenarios.savedSearchPrefix")}${scenarioQueryText(user)}`
                 : scenario.description}
             </p>
           </div>
@@ -1523,8 +1415,8 @@ function ScenariosView({
                 {onTogglePin && (
                   <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onTogglePin(scenario.id)); }}
                     disabled={cardAction.busyOn(scenario.id)}
-                    className={`rounded-xl border px-2 py-1 text-[10px] transition disabled:opacity-50 ${(scenario as any).pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-white/30 hover:text-gold-300 hover:bg-white/10"}`}
-                    title={(scenario as any).pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
+                    className={`rounded-xl border px-2 py-1 text-[10px] transition disabled:opacity-50 ${user?.pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-white/30 hover:text-gold-300 hover:bg-white/10"}`}
+                    title={user?.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
                 )}
                 {onDeleteSearch && (
                   <button type="button" onClick={(e) => { e.stopPropagation(); deleteFromCard(scenario); }}
@@ -1572,7 +1464,7 @@ function ScenariosView({
                     if (nf && onAssignFolder) await onAssignFolder(scenario.id, nf.id);
                     setNewFolderName(''); setFolderError(null); setAssigningScenarioId(null);
                   } catch (err) {
-                    setFolderError(err instanceof Error ? err.message : t("scenarios.folderCreateError"));
+                    setFolderError(errorText(err, t("scenarios.folderCreateError")));
                   }
                 }}
                 className="rounded-xl bg-brand-500/20 border border-brand-500/30 px-3 py-1.5 text-xs text-brand-300 hover:bg-brand-500/30 transition disabled:opacity-40 shrink-0">{t("scenarios.createAndAssign")}</button>
@@ -1620,12 +1512,12 @@ function ScenariosView({
             qu'on le relance. Le frein d'urgence du panneau d'administration de même, mais la
             reprise vient quand il est desserré, pas à minuit. Lu dans le statut suivi pendant
             cette session, sinon dans la liste. */}
-        {isUser && (() => {
+        {user && (() => {
           const live = pipelineStatuses[scenario.id];
           const resume = live
             ? (live.overall_status === 'done' ? live.waiting_budget : null)
-            : ((scenario as any).pipeline_budget_paused_at ? ((scenario as any).pipeline_budget_resume ?? 'manual') : null);
-          const brake = (live ? live.waiting_for : (scenario as any).pipeline_budget_paused_by) === 'brake';
+            : (user.pipeline_budget_paused_at ? (user.pipeline_budget_resume ?? 'manual') : null);
+          const brake = (live ? live.waiting_for : user.pipeline_budget_paused_by) === 'brake';
           const key = brake
             ? (resume === 'auto' ? "scenarios.pipelineWaitingBrakeAuto" : "scenarios.pipelineWaitingBrakeManual")
             : (resume === 'auto' ? "scenarios.pipelineWaitingBudgetAuto" : "scenarios.pipelineWaitingBudgetManual");
@@ -1639,16 +1531,16 @@ function ScenariosView({
             dans le statut suivi pendant cette session (une page restée ouverte pendant le
             déploiement suivait ce pipeline, et le serveur lui répond `interrupted`), sinon
             dans la liste. */}
-        {isUser && (pipelineStatuses[scenario.id]
+        {user && (pipelineStatuses[scenario.id]
           ? pipelineStatuses[scenario.id].interrupted === true
-          : (scenario as any).pipeline_interrupted) && (
+          : user.pipeline_interrupted) && (
           <div className="mt-2 pl-12 text-[11px] text-amber-300/90">{t("scenarios.pipelineInterrupted")}</div>
         )}
 
         {/* Recherche en cours (populate lancé depuis la page Recherche, pas un pipeline) :
             l'état est persisté par le serveur, la carte le montre même après un
             changement de page ou un rechargement. */}
-        {isUser && !pipelineStatuses[scenario.id] && (scenario as any).populate_status === 'running' && (
+        {user && !pipelineStatuses[scenario.id] && user.populate_status === 'running' && (
           <div className="mt-2 flex items-center gap-2 pl-12">
             <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
             <span className="text-xs text-brand-300">{t("scenarios.searchRunning")}</span>
@@ -1661,10 +1553,10 @@ function ScenariosView({
             {/* Provenance : quand la recherche a été créée. Posée en tête du dépliant
                 plutôt que sur la carte fermée. L'adresse du poste qui l'a créée ne s'affiche
                 plus ici : elle ne se lit que par la clé d'administration, dans le moniteur. */}
-            {isUser && (scenario as any).created_at && (
+            {user?.created_at && (
               <p className="text-[11px] text-white/35 font-mono">
                 {t("scenarios.createdOn")
-                  .replace("{date}", new Date((scenario as any).created_at).toLocaleString())}
+                  .replace("{date}", new Date(user.created_at).toLocaleString())}
               </p>
             )}
 
@@ -1674,7 +1566,7 @@ function ScenariosView({
             {/* Modèle Prédictif - carte générique (scénarios utilisateur). Pas sur
                 une revue de littérature : son bouton « Entraîner & prédire » ouvrait
                 un onglet que la revue n'a pas, et la page retombait sur le corpus. */}
-            {isUser && (scenario as any).kind !== "review" && (
+            {user && user.kind !== "review" && (
               <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 p-4">
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
@@ -1717,14 +1609,13 @@ function ScenariosView({
     // La nature de la question d'abord : c'est la coupe la plus large, et c'est
     // celle que l'on vient chercher quand on veut « mes revues ».
     if (kindFilter !== "all") {
-      const kind = (s as any).kind === "review" ? "review" : "predictive";
+      const kind = isUserScenarioCard(s) && s.kind === "review" ? "review" : "predictive";
       if (kind !== kindFilter) return false;
     }
     if (!scenarioTerms.length) return true;
+    // A user scenario's title is its name (`_mapUserScenario`).
     const hay = [
-      (s as GesicaScenario).title, (s as any).name, (s as any).query,
-      scenarioQueryText(s as UserScenario), (s as GesicaScenario).description,
-      (s as GesicaScenario).cluster,
+      s.title, s.query, isUserScenarioCard(s) ? scenarioQueryText(s) : "", s.description, s.cluster,
     ].filter(Boolean).join(" ").toLowerCase();
     return scenarioTerms.every(term => hay.includes(term));
   };
@@ -1737,10 +1628,10 @@ function ScenariosView({
   // identique disparaît immédiatement, sans attendre la purge backend à la prochaine liste.
   // Clé = expression COMPLÈTE (« (A) AND (B) ») + mode : « A » et « (A) AND (B) »
   // partagent la même `query` (facette principale) mais sont deux recherches.
-  const _scenKey = (s: UserScenario) => `${scenarioQueryText(s)}\u0000${(s as any).mode ?? ''}`;
+  const _scenKey = (s: UserScenario) => `${scenarioQueryText(s)}\u0000${s.mode ?? ''}`;
   const _pinnedKeys = new Set(userScenarios.filter(s => s.pinned).map(_scenKey));
   const recentScenarios = allRecent.filter(
-    s => !s.pinned && !(s as any).folder_id && !_pinnedKeys.has(_scenKey(s)),
+    s => !s.pinned && !s.folder_id && !_pinnedKeys.has(_scenKey(s)),
   );
 
   return (
@@ -1877,7 +1768,7 @@ function ScenariosView({
                       setFolderError(null);
                       setShowNewFolderDialog(false);
                     } catch (e) {
-                      setFolderError(e instanceof Error ? e.message : t("scenarios.folderCreateError"));
+                      setFolderError(errorText(e, t("scenarios.folderCreateError")));
                     }
                   }}
                   className="rounded-xl bg-brand-500/20 border border-brand-500/30 px-3 py-1.5 text-xs text-brand-300 hover:bg-brand-500/30 transition"
@@ -1893,7 +1784,7 @@ function ScenariosView({
 
           {/* Dossiers */}
           {folders.map(folder => {
-            const folderScenarios = userScenarios.filter(s => (s as any).folder_id === folder.id && scenarioMatches(s));
+            const folderScenarios = userScenarios.filter(s => s.folder_id === folder.id && scenarioMatches(s));
             if (scenarioTerms.length && folderScenarios.length === 0) return null;
             return (
               <div key={folder.id} className="rounded-2xl border p-4 space-y-2" style={{ borderColor: folder.color + '40', backgroundColor: folder.color + '08' }}>
@@ -1935,10 +1826,10 @@ function ScenariosView({
           })}
 
           {/* Épinglés (hors dossier) */}
-          {userScenarios.filter(s => s.pinned && !(s as any).folder_id && scenarioMatches(s)).length > 0 && (
+          {userScenarios.filter(s => s.pinned && !s.folder_id && scenarioMatches(s)).length > 0 && (
             <div className="space-y-2">
               <h3 className="text-xs font-semibold text-gold-400 uppercase tracking-widest">{t("scenarios.pinned")}</h3>
-              {userScenarios.filter(s => s.pinned && !(s as any).folder_id && scenarioMatches(s)).map(s => (
+              {userScenarios.filter(s => s.pinned && !s.folder_id && scenarioMatches(s)).map(s => (
                 renderScenarioCard(s)
               ))}
             </div>
@@ -1960,7 +1851,6 @@ function ScenariosView({
 }
 
 export default function App() {
-  const [projectContext, setProjectContext] = useState<ProjectContext>("literev");
   const { t, lang, setLang } = useI18n();
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     // Un `?scenario=` entrant (email, lien partagé) implique l'onglet Scénarios : c'est
@@ -2006,7 +1896,6 @@ export default function App() {
     setApiKey(entered);
     setApiKeySet(hasApiKey());
   };
-  const [mode, setMode] = useState<SearchMode>("boolean");
   const [includeLive, setIncludeLive] = useState(false);
   // Recherche sans préprints : enregistrée dans les filtres du scénario par le serveur.
   const [excludePreprints, setExcludePreprints] = useState(false);
@@ -2054,7 +1943,6 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [selectedResult, setSelectedResult] = useState<SearchResult | null>(null);
   const [selectedDocument, setSelectedDocument] = useState<DocumentDetailResponse | null>(null);
-  const [evidenceSummary, setEvidenceSummary] = useState<EvidenceSummaryResponse | null>(null);
   const [filterOptions, setFilterOptions] = useState<FilterOptions | null>(null);
   const [page, setPage] = useState(1);
   const [corpusStats, setCorpusStats] = useState<CorpusStats | null>(null);
@@ -2192,7 +2080,7 @@ export default function App() {
   // requête booléenne à planifier, et le plan du scénario le dira après.
   useEffect(() => {
     const q = query.trim();
-    if (mode !== "boolean" || q.length < 60) { setSourcePlan(null); setScoringQuestion(null); return; }
+    if (q.length < 60) { setSourcePlan(null); setScoringQuestion(null); return; }
     let alive = true;
     const timer = window.setTimeout(() => {
       fetchSourceQueryPlanFor(q)
@@ -2210,7 +2098,7 @@ export default function App() {
       }
     }, 700);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [query, mode]);
+  }, [query]);
   // Panneau de progression pendant la recherche (~30 s avec les APIs en direct) :
   // informe l'utilisateur de l'étape en cours pour qu'il patiente sereinement.
   const [searchPhase, setSearchPhase] = useState<'idle' | 'translating' | 'searching'>('idle');
@@ -2317,13 +2205,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sortBy, currentSearchSid, loading]);
 
-  useEffect(() => {
-    setPage(1);
-    setSelectedResult(null);
-    setSelectedDocument(null);
-    setEvidenceSummary(null);
-  }, [projectContext]);
-
   // Compteur de secondes écoulées pendant une recherche (panneau de progression).
   useEffect(() => {
     if (searchPhase === 'idle') return;
@@ -2377,8 +2258,7 @@ export default function App() {
           setSavedSearches(user.map(u => ({
             id: u.id,
             query: u.query,
-            mode: u.mode as SearchMode,
-            projectContext: (u.filters?.projectContext ?? "literev") as ProjectContext,
+            mode: u.mode,
             timestamp: u.created_at ? new Date(u.created_at).getTime() : Date.now(),
             resultCount: u.result_count ?? 0,
             name: u.title !== u.query ? u.title : undefined,
@@ -2440,15 +2320,9 @@ export default function App() {
   async function loadDocumentDetail(result: SearchResult) {
     setSelectedResult(result);
     setSelectedDocument(null);
-    setEvidenceSummary(null);
     setDetailLoading(true);
     try {
-      const [detail, summary] = await Promise.all([
-        fetchDocumentDetail(result.documentId),
-        fetchEvidenceSummary(result.documentId).catch(() => null),
-      ]);
-      setSelectedDocument(detail);
-      setEvidenceSummary(summary);
+      setSelectedDocument(await fetchDocumentDetail(result.documentId));
     } catch (err) {
       console.error(err);
     } finally {
@@ -2489,14 +2363,14 @@ export default function App() {
     setFacetPreviewLoading(true);
     const handle = setTimeout(() => {
       // Les bornes d'années aussi : la recherche les applique à la même correspondance.
-      previewSearchFacets(sub, combinator, { projectContext, ...yearBoundsFilter(yearRange, filterOptions?.year) })
+      previewSearchFacets(sub, combinator, { ...SEARCH_FILTERS, ...yearBoundsFilter(yearRange, filterOptions?.year) })
         .then((res) => { if (!cancelled) setFacetPreview(res); })
         .catch(() => { if (!cancelled) setFacetPreview(null); })
         .finally(() => { if (!cancelled) setFacetPreviewLoading(false); });
     }, 700);
     return () => { cancelled = true; clearTimeout(handle); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, extraQueries, combinator, mode, projectContext, yearRange, filterOptions]);
+  }, [query, extraQueries, combinator, yearRange, filterOptions]);
 
   // A replayed search runs on the render that holds its query (handleReplaySearch).
   useEffect(() => {
@@ -2524,7 +2398,6 @@ export default function App() {
     setPage(1);
     setSelectedResult(null);
     setSelectedDocument(null);
-    setEvidenceSummary(null);
     try {
       // Mode booléen : on traduit d'abord la requête en langage naturel en une
       // requête booléenne. C'est CETTE requête qui définit le corpus, donc on la
@@ -2534,34 +2407,30 @@ export default function App() {
       // utilisée est celle saisie, ou la correction proposée si l'utilisateur l'accepte.
       let usedQuery = query.trim();
       let strategy: SearchStrategy | null = null;
-      if (mode === "boolean") {
-        setSearchPhase('translating');
-        setTranslatingQuery(true);
-        try {
-          strategy = await fetchSearchStrategy(usedQuery);
-          setBooleanStrategy(strategy);
-        } catch (e) {
-          console.warn("Boolean translation failed, using raw query:", e);
-          setBooleanStrategy(null);
-        } finally {
-          setTranslatingQuery(false);
-        }
-        // Une erreur réelle dans la requête : une correction PROPOSÉE, et la recherche
-        // attend le choix. Jamais de réécriture silencieuse.
-        if (strategy?.proposed_query) {
-          const choice = await askAboutProposal(strategy);
-          if (choice === "superseded" || activeSearchRef.current !== mySearch) return;
-          if (choice === "accept") {
-            strategy = acceptProposal(strategy);
-            usedQuery = strategy.general;
-            setQuery(usedQuery);
-          } else {
-            strategy = keepEnteredQuery(strategy);
-          }
-          setBooleanStrategy(strategy);
-        }
-      } else {
+      setSearchPhase('translating');
+      setTranslatingQuery(true);
+      try {
+        strategy = await fetchSearchStrategy(usedQuery);
+        setBooleanStrategy(strategy);
+      } catch (e) {
+        console.warn("Boolean translation failed, using raw query:", e);
         setBooleanStrategy(null);
+      } finally {
+        setTranslatingQuery(false);
+      }
+      // Une erreur réelle dans la requête : une correction PROPOSÉE, et la recherche
+      // attend le choix. Jamais de réécriture silencieuse.
+      if (strategy?.proposed_query) {
+        const choice = await askAboutProposal(strategy);
+        if (choice === "superseded" || activeSearchRef.current !== mySearch) return;
+        if (choice === "accept") {
+          strategy = acceptProposal(strategy);
+          usedQuery = strategy.general;
+          setQuery(usedQuery);
+        } else {
+          strategy = keepEnteredQuery(strategy);
+        }
+        setBooleanStrategy(strategy);
       }
       setSearchPhase('searching');
       // ── LA recherche CONSTRUIT le corpus, puis l'affiche ─────────────────────
@@ -2575,14 +2444,14 @@ export default function App() {
         // la requête principale.
         name: scenarioDisplayName(_sub ? combinedQueryText(_sub, combinator) : usedQuery),
         query: usedQuery,
-        mode,
-        filters: { projectContext, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
+        mode: "boolean",
+        filters: { ...SEARCH_FILTERS, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
         result_count: 0,
         pinned: false,
         search_strategy: strategy ?? undefined,
         // La question LUE à l'écran part avec le scénario : ce sur quoi les scores
         // jugeront est ce que l'utilisateur a vu, et a pu réécrire, avant de chercher.
-        ...(mode === "boolean" && scoringQuestion
+        ...(scoringQuestion
             ? { scoring_question: scoringQuestion,
                 scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
             : {}),
@@ -2767,12 +2636,11 @@ export default function App() {
       setSavedSearches(prev => {
         const filtered = prev.filter(s => !(
           (s.subQueries && s.subQueries.length >= 2 ? combinedQueryText(s.subQueries, s.combinator ?? "union") : s.query) === _newKey
-          && s.mode === mode && !s.pinned));
+          && s.mode === "boolean" && !s.pinned));
         return [{
           id: sid,
           query: newScenario.query,
-          mode: newScenario.mode as SearchMode,
-          projectContext: (newScenario.filters?.projectContext ?? projectContext) as ProjectContext,
+          mode: newScenario.mode,
           timestamp: newScenario.created_at ? new Date(newScenario.created_at).getTime() : Date.now(),
           resultCount: corpus.total,
           name: undefined,
@@ -2828,8 +2696,7 @@ export default function App() {
             fetchUserScenarios().then(data => {
               setUserScenarios(data);
               setSavedSearches(data.map(u => ({
-                id: u.id, query: u.query, mode: u.mode as SearchMode,
-                projectContext: (u.filters?.projectContext ?? 'literev') as ProjectContext,
+                id: u.id, query: u.query, mode: u.mode,
                 timestamp: u.created_at ? new Date(u.created_at).getTime() : Date.now(),
                 // Afficher article_count (corpus réel) si disponible, sinon result_count (snapshot recherche)
                 resultCount: u.articleCount > 0 ? u.articleCount : (u.resultCount ?? u.result_count ?? 0),
@@ -2871,7 +2738,7 @@ export default function App() {
     // recherches multi-sous-requêtes créent toujours une entrée neuve (pas de dédup
     // par query/mode : la même requête principale peut porter des sous-requêtes/un
     // combinateur différents).
-    const existing = _sub ? undefined : userScenarios.find(s => s.query === query && s.mode === mode && !s.pinned);
+    const existing = _sub ? undefined : userScenarios.find(s => s.query === query && s.mode === "boolean" && !s.pinned);
     if (existing) {
       // Mettre à jour : renommer + épingler + lancer pipeline
       const updated = await patchUserScenario(existing.id, { name, pinned: true });
@@ -2883,12 +2750,12 @@ export default function App() {
       const newScenario = await createUserScenario({
         name,
         query: query.trim(),
-        mode,
-        filters: { projectContext, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
+        mode: "boolean",
+        filters: { ...SEARCH_FILTERS, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
         result_count: searchTotalMatching ?? results.length,
         pinned: true,
-        search_strategy: (mode === "boolean" ? booleanStrategy : null) ?? undefined,
-        ...(mode === "boolean" && scoringQuestion
+        search_strategy: booleanStrategy ?? undefined,
+        ...(scoringQuestion
             ? { scoring_question: scoringQuestion,
                 scoring_question_by: questionIsReviewersRef.current ? "reviewer" as const : "model" as const }
             : {}),
@@ -2898,8 +2765,7 @@ export default function App() {
       setSavedSearches(prev => [{
         id: newScenario.id,
         query: newScenario.query,
-        mode: newScenario.mode as SearchMode,
-        projectContext: (newScenario.filters?.projectContext ?? projectContext) as ProjectContext,
+        mode: newScenario.mode,
         timestamp: newScenario.created_at ? new Date(newScenario.created_at).getTime() : Date.now(),
         // result_count = snapshot de la recherche (sera remplacé par article_count après pipeline)
         resultCount: newScenario.result_count ?? results.length,
@@ -2925,11 +2791,8 @@ export default function App() {
       ? sub.slice(1).map((q) => ({ kind: q.kind, text: q.text, ...(q.op ? { op: q.op } : {}) }))
       : []);
     setCombinator(sub ? (s.combinator ?? "union") : "union");
-    // Recherche unifiée : toujours en mode booléen (traduction automatique si besoin).
-    setMode("boolean");
     // Les mêmes bornes d'années, lues dans les filtres du scénario.
     setYearRange(yearRangeOf(userScenarios.find((u) => u.id === s.id)?.filters, filterOptions?.year));
-    setProjectContext(s.projectContext);
     // La même recherche : avec ou sans préprints, comme elle a été faite.
     setExcludePreprints(!!s.excludePreprints);
     setActiveTab("search");
@@ -2966,7 +2829,6 @@ export default function App() {
     setPage(1);
     setSelectedResult(null);
     setSelectedDocument(null);
-    setEvidenceSummary(null);
     const b = yearSliderBounds(filterOptions?.year);
     setYearRange([b.min, b.max]);
   }
@@ -3592,13 +3454,13 @@ export default function App() {
                     et non après coup dans les notes PRISMA, qu'il faut dire qu'OpenAlex
                     recevra la requête en neuf morceaux et que DOAJ n'en prendra qu'une
                     forme réduite. Affiché seulement quand une base doit l'adapter. */}
-                {mode === "boolean" && sourcePlan && (sourcePlan.body.length > 0
+                {sourcePlan && (sourcePlan.body.length > 0
                   || Object.keys(sourcePlan.parts).length > 0
                   || sourcePlan.reduced.length > 0) && (
                   <SourcePlanPanel plan={sourcePlan} className="mt-3" />
                 )}
 
-                {mode === "boolean" && (translatingQuery || booleanStrategy?.general) && (
+                {(translatingQuery || booleanStrategy?.general) && (
                   <div className="mt-3 rounded-2xl border border-brand-400/20 bg-brand-400/5 p-3">
                     <div className="flex items-center gap-2 text-xs text-brand-300/80">
                       <span>{t("search.booleanQuery")}</span>
@@ -3621,7 +3483,7 @@ export default function App() {
                     recherche. La stratégie dit quels articles entrent ; cette phrase dit
                     comment ils sont ordonnés et où tombe le seuil. Modifiable ici, et
                     ensuite dans l'onglet Stratégie du scénario. */}
-                {mode === "boolean" && (scoringQuestionLoading || scoringQuestion) && (
+                {(scoringQuestionLoading || scoringQuestion) && (
                   <div className="mt-3 rounded-2xl border border-white/10 bg-white/[0.03] p-3">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-brand-300/80">
                       <span>{t("search.scoringQuestion")}</span>
@@ -4207,15 +4069,6 @@ export default function App() {
                                 {detailView?.abstract || "-"}
                               </p>
                             </section>
-
-                            {/* Panneau « Signaux santé » (GESICA) retiré de la vue article :
-                                orienté réponse d'urgence / EMS (signaux de demande, horizon de
-                                prévision, scénarios détectés, transfrontalier FR-CH) - hors du
-                                cadre santé publique de cette page. Masqué comme les autres blocs
-                                désactivés du fichier ; la mécanique reste pour un usage futur. */}
-                            {SHOW_GESICA_SIGNALS && evidenceSummary && (
-                              <GesicaSignalsPanel summary={evidenceSummary} />
-                            )}
 
                             <section>
                               <h3 className="mb-2 font-medium text-white">{t("search.metadata")}</h3>

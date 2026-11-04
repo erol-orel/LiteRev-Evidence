@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, BookOpen, Check, CheckCheck, CheckCircle2, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import { SourceTextDrawer } from "./SourceTextDrawer";
 import { useI18n } from "../i18n/LanguageProvider";
-import { hasApiKey, reviewBulk, reviewObservation } from "../lib/api";
+import { errorText, hasApiKey, reviewBulk, reviewObservation } from "../lib/api";
 import type { ArticleExtraction, ExtractionObservation, ReviewStatus } from "../lib/api";
 import { editIsValid, editPayload } from "../lib/extraction";
 import { actorLabel } from "../lib/actor";
@@ -53,7 +53,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
       onUpdated(out.observation);
       setEditing(null);
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -65,7 +65,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
       await reviewBulk(scenarioId, articleId, reviewer.trim(), "accepted");
       onUpdated(null);                                              // the list and the row states are re-read
     } catch (e) {
-      setMsg((e as Error).message);
+      setMsg(errorText(e));
     } finally {
       setBusy(false);
     }

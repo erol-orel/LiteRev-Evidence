@@ -11,7 +11,7 @@ import { PooledPanel } from "./PooledPanel";
 import type { Detail } from "./ObservationPanel";
 import { ReviewSummaryCard } from "./ReviewSummaryCard";
 import {
-  extractionExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction, fetchExtractionDigest,
+  errorText,  extractionExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction, fetchExtractionDigest,
   fetchExtractionStatus, hasApiKey, reverifyExtractionQuotes, startExtraction,
 } from "../lib/api";
 import type {
@@ -134,7 +134,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
       // `scores_stale` included: the refreshed status carries the date, and the panel says it.
       else setStatus(await fetchExtractionStatus(scenarioId));
     } catch (e) {
-      setNotice(`${T("runFailed")} ${(e as Error).message}`);
+      setNotice(`${T("runFailed")} ${errorText(e)}`);
     }
   };
 
@@ -150,7 +150,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
       setReviewTick((n) => n + 1);
       reload().catch(() => undefined);
     } catch (e) {
-      setRecheck({ busy: false, text: `${T("recheckFailed")} ${(e as Error).message}` });
+      setRecheck({ busy: false, text: `${T("recheckFailed")} ${errorText(e)}` });
     }
   };
 

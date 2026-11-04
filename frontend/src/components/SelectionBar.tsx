@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, Loader2, X } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
-  applyScenarioSubset, downloadScenarioSubset, fetchScenarioSubsetState, hasApiKey,
+  errorText,  applyScenarioSubset, downloadScenarioSubset, fetchScenarioSubsetState, hasApiKey,
   previewScenarioSubset, undoScenarioSubset,
 } from "../lib/api";
 import type { SubsetCondition, SubsetPlan, SubsetState } from "../lib/api";
@@ -71,7 +71,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
       loadState();
       onApplied();
     } catch (e) {
-      setNote((e as Error).message);
+      setNote(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -86,7 +86,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
       loadState();
       onApplied();
     } catch (e) {
-      setNote((e as Error).message);
+      setNote(errorText(e));
     } finally {
       setBusy(false);
     }

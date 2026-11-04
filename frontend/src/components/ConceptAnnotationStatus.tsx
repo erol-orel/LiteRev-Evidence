@@ -1,7 +1,7 @@
 import React from "react";
 import { Loader2, Sparkles } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
-import { hasApiKey, startConceptAnnotation } from "../lib/api";
+import { errorText, hasApiKey, startConceptAnnotation } from "../lib/api";
 import type { ConceptGraphData } from "../lib/api";
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 
@@ -33,7 +33,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
       else if (r.status === "paused") setMsg(T("paused").replace("{reason}", pauseReasonText(r.reason, t)));
       else onStarted();
     } catch (e) {
-      setMsg(`${T("failed")} ${(e as Error).message}`);
+      setMsg(`${T("failed")} ${errorText(e)}`);
     } finally {
       setBusy(false);
     }

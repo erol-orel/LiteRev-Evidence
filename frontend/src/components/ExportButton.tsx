@@ -1,6 +1,6 @@
 import React from "react";
 import { Download, Loader2 } from "lucide-react";
-import { downloadUrl } from "../lib/api";
+import { errorText, downloadUrl } from "../lib/api";
 
 /** Le bouton d'export, LE MÊME PARTOUT.
  *
@@ -40,7 +40,7 @@ export function ExportButton({ href, onClick, label, title, disabled, className 
     try {
       await action();
     } catch (e) {
-      setError((e as Error).message);
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }

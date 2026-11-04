@@ -346,7 +346,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
           results: liveData.results.map((r) => (ids.has(r.title) ? { ...r, in_local_db: true } : r)),
         });
       })
-      .catch((e) => setLiveIngestNote(e.message))
+      .catch((e) => setLiveIngestNote(errorText(e)))
       .finally(() => setLiveIngesting(false));
   }
 
@@ -375,7 +375,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
     setStrategyError(null);
     getSearchStrategy(scenarioId)
       .then(setStrategy)
-      .catch(e => setStrategyError(e.message))
+      .catch(e => setStrategyError(errorText(e)))
       .finally(() => setStrategyLoading(false));
   }, [scenarioId]);
 
@@ -398,7 +398,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
         // Ce que l'écran doit désormais montrer, c'est la stratégie enregistrée.
         setStrategy(s => (s ? { ...s, general: next, pubmed: res.pubmed_query || next } : s));
       })
-      .catch(e => setSaveError(e.message))
+      .catch(e => setSaveError(errorText(e)))
       .finally(() => setSaving(false));
   }, [draft, scenarioId]);
 
@@ -419,7 +419,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                                 scoring_question_by: res.scoring_question_by } : s));
       })
       .catch(e => {
-        setQError(e.message);
+        setQError(errorText(e));
         if (e.needsConfirm) setQConfirm({ question: next });
       })
       .finally(() => setQSaving(false));
@@ -457,7 +457,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
     setLiveError(null);
     searchLive(scenarioId, LIVE_PANEL_PER_SOURCE)
       .then(setLiveData)
-      .catch(e => setLiveError(e.message))
+      .catch(e => setLiveError(errorText(e)))
       .finally(() => setLiveLoading(false));
   }
 
@@ -1172,7 +1172,7 @@ function SpecEditor({ scenarioId, spec, onApplied }: { scenarioId: string; spec:
       setWarnings(res.warnings ?? []);
       setRemoved(new Set()); setAdded([]);
       onApplied();
-    } catch (e: any) { setErr(e.message); }
+    } catch (e) { setErr(errorText(e)); }
     finally { setBusy(false); }
   };
 
@@ -1577,7 +1577,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
     setLoadError("");
     Promise.all([
       fetchSeirProjection(scenarioId).catch((e: unknown) => {
-        if (alive) setLoadError(e instanceof Error ? e.message : String(e));
+        if (alive) setLoadError(errorText(e));
         return null;
       }),
       getScenarioModelSpec(scenarioId).catch(() => null),
@@ -1608,7 +1608,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
     setLoadError("");
     postSeirProjection(scenarioId, body)
       .then(p => { if (p?.applicable) { setProj(p); onDone?.(true); } else { setLoadError(seirReasonText(p, t)); onDone?.(false); } })
-      .catch((e: unknown) => { setLoadError(e instanceof Error ? e.message : String(e)); onDone?.(false); })
+      .catch((e: unknown) => { setLoadError(errorText(e)); onDone?.(false); })
       .finally(() => setBusy(false));
   };
 
@@ -1684,7 +1684,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
     setEdits({}); setPopEdit(""); setI0Edit(""); setBusy(true); setLoadError("");
     fetchSeirProjection(scenarioId)
       .then(p => setProj(p))
-      .catch((e: unknown) => setLoadError(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) => setLoadError(errorText(e)))
       .finally(() => setBusy(false));
   };
 
@@ -1713,20 +1713,20 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
     postSeirObserved(scenarioId, body)
       .then(refetchProj)
       .then(() => { setObsText(""); setCalib(null); })
-      .catch(e => setObsError(String(e?.message ?? e)))
+      .catch(e => setObsError(errorText(e)))
       .finally(() => setObsBusy(false));
   };
   const clearObserved = () => {
     setObsBusy(true); setObsError("");
     deleteSeirObserved(scenarioId).then(refetchProj).then(() => setCalib(null))
-      .catch(e => setObsError(String(e?.message ?? e))).finally(() => setObsBusy(false));
+      .catch(e => setObsError(errorText(e))).finally(() => setObsBusy(false));
   };
   const runCalibrate = () => {
     setObsBusy(true); setObsError("");
     const overrides: Record<string, SeirOverride> = {};
     Object.entries(edits).forEach(([k, v]) => { const n = parseFloat(v); if (v.trim() !== "" && isFinite(n)) overrides[k] = { value: n }; });
     calibrateSeir(scenarioId, { column: proj.observed?.column, overrides })
-      .then(setCalib).catch(e => setObsError(String(e?.message ?? e))).finally(() => setObsBusy(false));
+      .then(setCalib).catch(e => setObsError(errorText(e))).finally(() => setObsBusy(false));
   };
   const applyFitted = () => {
     if (calib?.fitted_r0 == null) return;
@@ -1741,7 +1741,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
     setLoadError("");
     postSeirProjection(scenarioId, body)
       .then(p => { if (p?.applicable) setProj(p); else setLoadError(seirReasonText(p, t)); })
-      .catch((e: unknown) => setLoadError(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) => setLoadError(errorText(e)))
       .finally(() => setBusy(false));
   };
 
@@ -2229,10 +2229,10 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
     try {
       await generateScenarioVariables(scenarioId);
       followGeneration();
-    } catch (e: any) {
+    } catch (e) {
       setLlmGenerating(false);
       setLlmGenStatus(null);
-      setLlmError(e.message);
+      setLlmError(errorText(e));
     }
   };
 
@@ -2242,8 +2242,8 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
       await validateScenarioVariables(scenarioId, {});
       loadLlmVars();
       reloadModelState();   // garder le spec (et « Ajuster le modèle ») synchrone après validation
-    } catch (e: any) {
-      setLlmError(e.message);
+    } catch (e) {
+      setLlmError(errorText(e));
     } finally {
       setLlmValidating(false);
     }
@@ -2302,8 +2302,8 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
           getModelRun(scenarioId).then(r => { if (mountedRef.current) setModelRun(r); }).catch(() => {});
         });
       }
-    } catch (err: any) {
-      setUploadError(err.message || t("scenarioDetail.variables.uploadError"));
+    } catch (err) {
+      setUploadError(errorText(err, t("scenarioDetail.variables.uploadError")));
     } finally {
       setLoading(false);
     }
@@ -2955,7 +2955,7 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
       if (inputRef.current) inputRef.current.value = "";
       if (r.totals.added + r.totals.already_in_corpus > 0) onAdded();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -3095,7 +3095,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
         if (r.applied + r.added > 0) onApplied();
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setBusy(null);
     }
@@ -3106,7 +3106,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
       const r = await undoDecisionImport(scenarioId);
       setUndone(r.restored); setResult(null); onApplied();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setBusy(null);
     }
@@ -3204,7 +3204,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
 }
 
 function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorpusChanged, refreshNonce }:
-  { scenarioId: string; detail: ScenarioDetail; threshold?: number; counts?: CorpusCounts;
+  { scenarioId: string; threshold?: number; counts?: CorpusCounts;
     /** Change quand des scores ont été recalculés : la liste se relit sur place, sans
         remonter la section (ce qui perdait la recherche, la page et l'article déplié). */
     refreshNonce?: number;
@@ -3332,7 +3332,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
       // Une page suivante demandée avec `pageOnly` ne porte que ses articles : les
       // compteurs et les répartitions de la première restent.
       .then((next) => setData((prev) => (prev ? appendCorpusPage(prev, next) : next)))
-      .catch((e) => setError(e.message))
+      .catch((e) => setError(errorText(e)))
       .finally(() => setLoadingMore(false));
   };
 
@@ -4134,8 +4134,8 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
         handleResult(result);
         setLoading(false);
       }
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError(errorText(e));
       setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- lang: a change of language reads the clusters again, in that language (lib/api.ts sends it)
@@ -4396,7 +4396,7 @@ function SubsetNarrowPanel({ scenarioId, selection, enabled, onApplied }: {
     setError(null);
     previewScenarioSubset(scenarioId, { ...selection, unassigned: dropUnjudged ? "exclude" : "keep" })
       .then(p => { if (live) setPlan(p); })
-      .catch(e => { if (live) { setPlan(null); setError(e?.message || t("scenarioDetail.subset.error")); } });
+      .catch(e => { if (live) { setPlan(null); setError(errorText(e, t("scenarioDetail.subset.error"))); } });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scenarioId, key, dropUnjudged, enabled, t]);
@@ -4410,8 +4410,8 @@ function SubsetNarrowPanel({ scenarioId, selection, enabled, onApplied }: {
       setPlan(null);
       refreshState();
       onApplied();
-    } catch (e: any) {
-      setError(e?.message || t("scenarioDetail.subset.error"));
+    } catch (e) {
+      setError(errorText(e, t("scenarioDetail.subset.error")));
     }
     setBusy(false);
   };
@@ -4423,8 +4423,8 @@ function SubsetNarrowPanel({ scenarioId, selection, enabled, onApplied }: {
       await undoScenarioSubset(scenarioId);
       refreshState();
       onApplied();
-    } catch (e: any) {
-      setError(e?.message || t("scenarioDetail.subset.error"));
+    } catch (e) {
+      setError(errorText(e, t("scenarioDetail.subset.error")));
     }
     setBusy(false);
   };
@@ -5223,7 +5223,7 @@ function AutoFetchPanel({ scenarioId, spec, onFetched }: {
     try {
       const res = await autoFetchModelData(scenarioId, { region, start_date: startDate, end_date: endDate, frequency: freq, mappings, auto_train: autoTrain });
       setResult(res); onFetched();
-    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    } catch (e) { setErr(errorText(e)); }
     finally { setFetching(false); }
   };
 
@@ -5766,7 +5766,7 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
                         .then((r) => setRetry({ busy: false, error: false,
                           msg: t("scenarioDetail.prisma.retryStarted")
                             .replace("{sources}", r.retrying.map((s) => SOURCE_LABELS_MAP[s] ?? s).join(", ")) }))
-                        .catch((e: Error) => setRetry({ busy: false, msg: e.message, error: true }));
+                        .catch((e: Error) => setRetry({ busy: false, msg: errorText(e), error: true }));
                     }}
                     className="flex items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/20 transition disabled:opacity-50"
                   >
@@ -6461,7 +6461,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
         });
         poll.promise.then(out => { if (!cancelled && out.kind === "lost") setPollLost(true); });
       })
-      .catch((e: Error) => { if (!cancelled) { setError(e.message); setLoading(false); } });
+      .catch((e: Error) => { if (!cancelled) { setError(errorText(e)); setLoading(false); } });
     return () => { cancelled = true; poll?.cancel(); };
   }, [scenarioId, reloadKey]);
 
@@ -7237,8 +7237,8 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
       setReviewerCode(normalized);
       setReviewerRole(res.reviewer);
       setCodeError('');
-    } catch (e: any) {
-      setCodeError(e?.message || t("scenarioDetail.doubleBlind.invalidCodeFormat"));
+    } catch (e) {
+      setCodeError(errorText(e, t("scenarioDetail.doubleBlind.invalidCodeFormat")));
     }
   };
 
@@ -7991,8 +7991,8 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
       setJobs(prev => ({ ...prev, [type]: out.job }));
       lastStatusRef.current[type] = "running";
       follow();
-    } catch (e: any) {
-      setLastResult({ type, msg: `${t("scenarioDetail.enrichment.errorPrefix")} ${e.message}`, error: true });
+    } catch (e) {
+      setLastResult({ type, msg: `${t("scenarioDetail.enrichment.errorPrefix")} ${errorText(e)}`, error: true });
     } finally {
       setStarting(null);
     }
@@ -8439,12 +8439,12 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
       // section rechargeait la liste, et perdait au passage la recherche en cours, la
       // page atteinte et l'article déplié.
       onSaved?.("threshold");
-    } catch (e: any) {
+    } catch (e) {
       // L'erreur était AVALÉE : un 401 sans clé, un 422 sur une valeur hors de [0, 1]
       // ou une coupure réseau laissaient l'interface sur un seuil que le serveur n'a
       // jamais enregistré, et le prochain rechargement le faisait reculer sans
       // explication. L'échec s'affiche à côté du bouton.
-      setSaveError(e?.message || t("scenarioDetail.seuil.saveFailed"));
+      setSaveError(errorText(e, t("scenarioDetail.seuil.saveFailed")));
     }
     setSaving(false);
   };
@@ -8468,8 +8468,8 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
       // relevance (Cohere) badges live, instead of only on a manual page reload.
       onSaved?.("scores");
       startPolling();
-    } catch (e: any) {
-      setRerankStatus(t("scenarioDetail.seuil.errorPrefix") + e.message);
+    } catch (e) {
+      setRerankStatus(t("scenarioDetail.seuil.errorPrefix") + errorText(e));
     }
   };
 
@@ -8765,7 +8765,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
     setError(null);
     fetchEvidenceGaps(scenarioId, rows, cols)
       .then(setData)
-      .catch(e => setError(e?.message || t("scenarioDetail.evidences.gaps.error")))
+      .catch(e => setError(errorText(e, t("scenarioDetail.evidences.gaps.error"))))
       .finally(() => setLoading(false));
   }, [scenarioId, t]);
 
@@ -8903,7 +8903,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
     setError(null);
     fetchThresholdCurve(scenarioId, want, which)
       .then(d => { if (seq.current === mine) setData(d); })
-      .catch(e => { if (seq.current === mine) setError(e?.message || t("scenarioDetail.seuil.curve.error")); })
+      .catch(e => { if (seq.current === mine) setError(errorText(e, t("scenarioDetail.seuil.curve.error"))); })
       .finally(() => { if (seq.current === mine) setLoading(false); });
   }, [scenarioId, t, score]);
 
@@ -9076,7 +9076,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
 }
 
 /** ReviewTab : Corpus + PRISMA + Double-Aveugle (sous-tabs). Exporté pour ses tests. */
-export function ReviewTab({ scenarioId, detail, counts, onRefreshCounts }: { scenarioId: string; detail: ScenarioDetail; counts?: CorpusCounts; onRefreshCounts?: () => void }) {
+export function ReviewTab({ scenarioId, counts, onRefreshCounts }: { scenarioId: string; counts?: CorpusCounts; onRefreshCounts?: () => void }) {
   const { t } = useI18n();
   const [sub, setSub] = React.useState<"corpus" | "prisma" | "screening">("corpus");
   const [corpusRefreshKey, setCorpusRefreshKey] = React.useState(0);
@@ -9121,7 +9121,7 @@ export function ReviewTab({ scenarioId, detail, counts, onRefreshCounts }: { sce
             onThresholdChange={setLiveThreshold}
             incoming={askedThreshold} />
           <CorpusSection
-            refreshNonce={corpusRefreshKey} scenarioId={scenarioId} detail={detail}
+            refreshNonce={corpusRefreshKey} scenarioId={scenarioId}
             threshold={liveThreshold} counts={counts}
             onCorpusChanged={() => onRefreshCounts?.()}
             onUseAsThreshold={(kind, value) =>
@@ -9250,10 +9250,10 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
     try {
       await generateEvidenceBrief(scenarioId, true);
       followBrief("scenarioDetail.evidences.regenError", true);
-    } catch (e: any) {
+    } catch (e) {
       setRegenerating(false);
       setGenStatus(null);
-      setLlmError(e.message);
+      setLlmError(errorText(e));
     }
   };
 
@@ -9343,7 +9343,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
               onClick={async () => {
                 setReportError(null);
                 try { await downloadEvidenceReport(scenarioId, lang); }
-                catch (e: any) { setReportError(e?.message || t("common.unknownError")); }
+                catch (e) { setReportError(errorText(e)); }
               }}
               className="flex items-center gap-2 rounded-2xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-semibold px-4 py-2 text-xs transition"
               title={t("scenarioDetail.evidences.exportReportHint")}>
@@ -9881,8 +9881,8 @@ function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) {
       const out = await extractEpidemicParameters(scenarioId);
       if (out.parameters && Object.keys(out.parameters).length) setPooled(out.parameters);
       else setNote(out.message ?? t("scenarioDetail.epiParams.none"));
-    } catch (e: any) {
-      setNote(e.message);
+    } catch (e) {
+      setNote(errorText(e));
     } finally {
       setRunning(false);
     }
@@ -10095,7 +10095,7 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
     a.click();
     setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 0);
   };
-  const _exportErr = (e: unknown) => setExportError(e instanceof Error ? e.message : String(e));
+  const _exportErr = (e: unknown) => setExportError(errorText(e));
   const doExport = async () => {
     setExporting(true);
     setExportError("");
@@ -10297,7 +10297,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
       getModelTrainStatus(scenarioId).catch(() => null),
     ]).then(([r, m, p, s, ts]) => {
       setRun(r); setMonitor(m); setProposal(p); setSpec(s); setTrainState(ts);
-    }).catch((e) => setError(e.message)).finally(() => setLoading(false));
+    }).catch((e) => setError(errorText(e))).finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- lang: a change of language reads the monitor again, in that language
   }, [scenarioId, lang]);   // les libellés du moniteur sont rendus dans la langue de l'interface
 
@@ -10343,7 +10343,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
     try {
       await trainModel(scenarioId);
       poll(() => getModelTrainStatus(scenarioId), () => { setBusy(null); load(); });
-    } catch (e: any) { setError(e.message); setBusy(null); }
+    } catch (e) { setError(errorText(e)); setBusy(null); }
   };
 
   const doCompare = async () => {
@@ -10351,7 +10351,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
     try {
       await compareModels(scenarioId);
       poll(() => getModelTrainStatus(scenarioId), () => { setBusy(null); load(); });
-    } catch (e: any) { setError(e.message); setBusy(null); }
+    } catch (e) { setError(errorText(e)); setBusy(null); }
   };
 
   const doSynthetic = async () => {
@@ -10361,7 +10361,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
       // on se contente de suivre le job.
       await generateSyntheticData(scenarioId);
       poll(() => getModelTrainStatus(scenarioId), () => { setBusy(null); load(); });
-    } catch (e: any) { setError(e.message); setBusy(null); }
+    } catch (e) { setError(errorText(e)); setBusy(null); }
   };
 
   const doPropose = async () => {
@@ -10370,7 +10370,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
       await proposeSpec(scenarioId);
       poll(async () => { const p = await getSpecProposal(scenarioId); return { status: p.status === "generating" ? "running" : "done" }; },
         () => { setBusy(null); load(); });
-    } catch (e: any) { setError(e.message); setBusy(null); }
+    } catch (e) { setError(errorText(e)); setBusy(null); }
   };
 
   const doValidate = async (action: 'accept' | 'reject') => {
@@ -10380,7 +10380,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
       if (action === 'accept') {
         poll(() => getModelTrainStatus(scenarioId), () => { setBusy(null); load(); });
       } else { setBusy(null); load(); }
-    } catch (e: any) { setError(e.message); setBusy(null); }
+    } catch (e) { setError(errorText(e)); setBusy(null); }
   };
 
   if (loading) return <LoadingSpinner text={t("scenarioDetail.model.loadingTrained")} />;
@@ -10757,7 +10757,7 @@ function SituationReportsSection({ scenarioId }: { scenarioId: string }) {
       fetchSituationReports({ scenarioId, q: search || undefined, limit: SITREP_PAGE }),
       fetchReliefWebStatus().catch(() => null),
     ]).then(([p, s]) => { setPage(p); setStatus(s); })
-      .catch((e: unknown) => setErr(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) => setErr(errorText(e)))
       .finally(() => setLoading(false));
   }, [scenarioId]);
 
@@ -10770,7 +10770,7 @@ function SituationReportsSection({ scenarioId }: { scenarioId: string }) {
     setLoadingMore(true);
     fetchSituationReports({ scenarioId, q: shownQ || undefined, limit: SITREP_PAGE, offset: page.reports.length })
       .then(next => setPage(prev => (prev ? { ...next, reports: [...prev.reports, ...next.reports] } : next)))
-      .catch((e: unknown) => setErr(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) => setErr(errorText(e)))
       .finally(() => setLoadingMore(false));
   };
 
@@ -11218,7 +11218,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
         <div key={`section-${refreshKey}`} className="contents">
         {activeSection === "review" && (
           <ReviewTab
-            scenarioId={scenarioId} detail={detail} counts={counts?.counts}
+            scenarioId={scenarioId} counts={counts?.counts}
             onRefreshCounts={() => { fetchScenarioCounts(scenarioId).then(setCounts).catch(() => {}); }} />
         )}
         {activeSection === "evidence" && <EvidenceTab scenarioId={scenarioId} detail={detail} />}

@@ -205,7 +205,7 @@ export function httpMessage(status: number): string {
 
 /** A failed model call reaches the assistant's stream as a fixed code, never as the
  *  provider's text (it carried request ids and the budget line): the sentence is ours. */
-export function assistantErrorMessage(code: string): string {
+function assistantErrorMessage(code: string): string {
   switch (code) {
     case "embedding_unavailable": return tStandalone("errors.assistantEmbedding");
     case "budget_exhausted": return tStandalone("errors.assistantBudget");
@@ -252,7 +252,7 @@ async function _apiReason(response: Response): Promise<string> {
 
 /** Why a call failed, in one readable sentence: the API's own reason, or the status in
  *  words. Never a raw body. */
-export async function apiError(response: Response): Promise<string> {
+async function apiError(response: Response): Promise<string> {
   return (await _apiReason(response)) || httpMessage(response.status);
 }
 
@@ -264,11 +264,12 @@ export async function fail(response: Response): Promise<ApiError> {
 }
 
 /** What an error caught on the screen says: its message, or a sentence of ours when it has
- *  none worth showing. */
-export function errorText(e: unknown): string {
+ *  none worth showing (`fallback`, the screen's own, else "unknown error"). The one way a
+ *  screen reads a caught error: `catch (e)` keeps `e` as `unknown`, never `any`. */
+export function errorText(e: unknown, fallback?: string): string {
   if (e instanceof Error && e.message) return e.message;
   if (typeof e === "string" && e) return e;
-  return tStandalone("common.unknownError");
+  return fallback || tStandalone("common.unknownError");
 }
 
 export interface FilterOption {
@@ -443,63 +444,7 @@ export async function fetchDocumentDetail(
   };
 }
 
-// --- SIGNALS / STATS TYPES ---
-
-export interface GesicaSignals {
-  demandSignals: string[];
-  resourceTypes: string[];
-  interventionTypes: string[];
-  operationalSettings: string[];
-  scenarioTags: string[];
-  forecastHorizon: string | null;
-  crossBorder: boolean;
-  crossBorderSignals: string[];
-  crisisSignals: string[];
-  evidenceStrength: "weak" | "moderate" | "strong";
-  uncertaintyHandling: string[];
-  reportedMetrics: string[];
-  isEmsOrCrisisRelevant: boolean;
-}
-
-export interface EvidenceSummaryResponse {
-  document: DocumentDetail;
-  summary: {
-    projectContext: string | null;
-    scenarioType: string | null;
-    evidenceCategory: string | null;
-    geographicScope: string | null;
-    diseaseOrCondition: string | null;
-  };
-  gesicaSignals: GesicaSignals;
-  chunkCount: number;
-}
-
-export interface ApiEvidenceSummaryResponse {
-  document: ApiDocumentDetail;
-  summary: {
-    project_context: string | null;
-    scenario_type: string | null;
-    evidence_category: string | null;
-    geographic_scope: string | null;
-    disease_or_condition: string | null;
-  };
-  gesica_signals: {
-    demand_signals: string[];
-    resource_types: string[];
-    intervention_types: string[];
-    operational_settings: string[];
-    scenario_tags: string[];
-    forecast_horizon: string | null;
-    cross_border: boolean;
-    cross_border_signals: string[];
-    crisis_signals: string[];
-    evidence_strength: "weak" | "moderate" | "strong";
-    uncertainty_handling: string[];
-    reported_metrics: string[];
-    is_ems_or_crisis_relevant: boolean;
-  };
-  chunk_count: number;
-}
+// --- STATS TYPES ---
 
 export interface CorpusStats {
   totalDocuments: number;
@@ -641,61 +586,6 @@ export async function embedPending(limit = 200): Promise<EmbedPendingResult> {
   return r.json();
 }
 
-export interface AskRequest {
-  question: string;
-  projectContext?: string;
-  filters?: Record<string, any>;
-}
-
-export interface AskResponse {
-  answer: string;
-  sources: {
-    documentId: number;
-    title: string;
-    year: number | null;
-    url: string | null;
-    source: string;
-    projectContext: string;
-    evidenceStrength: string;
-  }[];
-}
-
-export async function fetchEvidenceSummary(
-  documentId: number,
-): Promise<EvidenceSummaryResponse> {
-  const response = await safeFetch(`${API_BASE_URL}/evidence-summary/${documentId}`);
-  if (!response.ok) {
-    throw await fail(response);
-  }
-  const apiData: ApiEvidenceSummaryResponse = await response.json();
-  return {
-    document: mapDocumentDetailFromApi(apiData.document),
-    summary: {
-      projectContext: apiData.summary.project_context,
-      scenarioType: apiData.summary.scenario_type,
-      evidenceCategory: apiData.summary.evidence_category,
-      geographicScope: apiData.summary.geographic_scope,
-      diseaseOrCondition: apiData.summary.disease_or_condition,
-    },
-    gesicaSignals: {
-      demandSignals: apiData.gesica_signals.demand_signals,
-      resourceTypes: apiData.gesica_signals.resource_types,
-      interventionTypes: apiData.gesica_signals.intervention_types,
-      operationalSettings: apiData.gesica_signals.operational_settings,
-      scenarioTags: apiData.gesica_signals.scenario_tags,
-      forecastHorizon: apiData.gesica_signals.forecast_horizon,
-      crossBorder: apiData.gesica_signals.cross_border,
-      crossBorderSignals: apiData.gesica_signals.cross_border_signals,
-      crisisSignals: apiData.gesica_signals.crisis_signals,
-      evidenceStrength: apiData.gesica_signals.evidence_strength,
-      uncertaintyHandling: apiData.gesica_signals.uncertainty_handling,
-      reportedMetrics: apiData.gesica_signals.reported_metrics,
-      isEmsOrCrisisRelevant: apiData.gesica_signals.is_ems_or_crisis_relevant,
-    },
-    chunkCount: apiData.chunk_count,
-  };
-}
-
 export async function fetchCorpusStats(): Promise<CorpusStats> {
   const response = await safeFetch(`${API_BASE_URL}/corpus/stats`);
   if (!response.ok) throw await fail(response);
@@ -775,37 +665,6 @@ export async function getRecommendedActions(
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/recommended-actions?lang=${currentLang()}`);
   if (!r.ok) throw await fail(r);
   return r.json();
-}
-
-export async function askAssistant(req: AskRequest): Promise<AskResponse> {
-  const response = await safeFetch(`${API_BASE_URL}/ask`, {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      question: req.question,
-      project_context: req.projectContext || null,
-      filters: req.filters || null,
-      lang: currentLang(),
-    }),
-  });
-
-  if (!response.ok) {
-    throw await fail(response);
-  }
-
-  const data = await response.json();
-  return {
-    answer: data.answer,
-    sources: (data.sources || []).map((s: any) => ({
-      documentId: s.document_id,
-      title: s.title,
-      year: s.year,
-      url: s.url,
-      source: s.source,
-      projectContext: s.project_context,
-      evidenceStrength: s.evidence_strength,
-    })),
-  };
 }
 
 export function getReadableExcerpt(
@@ -1503,19 +1362,6 @@ export interface ScenarioPrisma {
   };
 }
 
-export interface ScreeningProgress {
-  scenario_id: string;
-  total_in_db: number;
-  duplicates: number;
-  unique_articles: number;
-  screened: number;
-  included: number;
-  excluded: number;
-  awaiting: number;
-  progress_pct: number;
-  screening_complete: boolean;
-}
-
 export interface PicoData {
   P: string | null;
   I: string | null;
@@ -1620,37 +1466,6 @@ export async function fetchScenarioPrisma(scenarioId: string): Promise<ScenarioP
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/prisma`);
   if (!response.ok) throw await fail(response);
-  return response.json();
-}
-
-export interface UploadDatasetResponse {
-  message: string;
-  filename: string;
-  size_bytes: number;
-  detected_rows: number;
-  detected_columns: string[];
-  status: string;
-  instructions: string;
-}
-
-export async function uploadScenarioDataset(
-  scenarioId: string,
-  file: File
-): Promise<UploadDatasetResponse> {
-  const formData = new FormData();
-  formData.append('file', file);
-  
-  const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/upload-dataset`, {
-    method: 'POST',
-    headers: authHeaders(),
-    body: formData,
-  });
-  
-  if (!response.ok) {
-    throw await fail(response);
-  }
-
   return response.json();
 }
 
@@ -1800,27 +1615,8 @@ export async function undoDecisionImport(
   return r.json();
 }
 
-/** The sources of the last search that did not answer, and what a retry would do
- *  (api/scenarios.py). The ones that answered are replayed from the cache, so a retry
- *  queries only the failing ones. */
-export interface FailedSourcesState {
-  scenario_id: string;
-  failed: string[];
-  reasons: Record<string, string>;
-  replayed_from_cache: string[];
-  cache_ttl_hours: number;
-  retryable: boolean;
-  search_running: boolean;
-}
-
-export async function fetchFailedSources(scenarioId: string): Promise<FailedSourcesState> {
-  const base = scenarioBase(scenarioId);
-  const r = await safeFetch(`${base}/${scenarioId}/sources/failed`);
-  if (!r.ok) throw await fail(r);
-  return r.json();
-}
-
-/** Query the failing sources again, and only those. */
+/** Query the failing sources of the last search again, and only those: the ones that
+ *  answered are replayed from the cache (api/scenarios.py). */
 export async function retryFailedSources(
   scenarioId: string,
 ): Promise<{ status: string; retrying: string[]; replayed_from_cache: string[]; message: string }> {
@@ -1875,13 +1671,6 @@ export async function screenArticle(
     `${base}/${scenarioId}/articles/${articleId}/screen?${params}`,
     { method: 'POST', headers: authHeaders() }
   );
-  if (!response.ok) throw await fail(response);
-  return response.json();
-}
-
-export async function fetchScreeningProgress(scenarioId: string): Promise<ScreeningProgress> {
-  const base = scenarioBase(scenarioId);
-  const response = await safeFetch(`${base}/${scenarioId}/screening-progress`);
   if (!response.ok) throw await fail(response);
   return response.json();
 }
@@ -1967,7 +1756,7 @@ export async function fetchAllScenarioPico(
            truncated: next !== null, next_offset: next };
 }
 
-export async function fetchScenarioPicoBulk(
+async function fetchScenarioPicoBulk(
   scenarioId: string,
   limit = 100000,
   offset = 0,
@@ -2514,7 +2303,7 @@ export async function fetchCodebook(scenarioId: string): Promise<CodebookRespons
   return r.json();
 }
 
-export async function fetchUnmappedLabels(scenarioId: string, top = 50, offset = 0): Promise<UnmappedResponse> {
+async function fetchUnmappedLabels(scenarioId: string, top = 50, offset = 0): Promise<UnmappedResponse> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook/unmapped?top=${top}&offset=${offset}`);
   if (!r.ok) throw await fail(r);
   return r.json();
@@ -3101,16 +2890,6 @@ export async function fetchDoubleBlindConflicts(
   return r.json();
 }
 
-// ─── Evidence Brief PDF côté serveur ─────────────────────────────────────────
-
-/** The server's brief PDF, in the interface's language and dated in UTC: the counts over every
- *  relevant article, then the 50 most relevant, with a note on where the complete list is (the
- *  export of the relevant articles). */
-export function getEvidenceBriefPdfUrl(scenarioId: string, lang?: string): string {
-  const base = scenarioBase(scenarioId);
-  return `${base}/${scenarioId}/evidence-brief/pdf${lang ? `?lang=${encodeURIComponent(lang)}` : ""}`;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // USER SCENARIOS : Helpers de routage et CRUD
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3128,7 +2907,7 @@ export function isUserScenario(scenarioId: string): boolean {
  * - Scénario GESICA : /gesica/scenarios
  * - Scénario utilisateur : /user-scenarios
  */
-export function scenarioBase(scenarioId: string): string {
+function scenarioBase(scenarioId: string): string {
   return isUserScenario(scenarioId)
     ? `${API_BASE_URL}/user-scenarios`
     : `${API_BASE_URL}/gesica/scenarios`;
@@ -3165,6 +2944,14 @@ export interface UserScenario extends GesicaScenario {
   pipeline_budget_paused_at?: string | null;
   pipeline_budget_paused_by?: "ceiling" | "brake" | null;
   pipeline_budget_resume?: "auto" | "manual" | null;
+  /** The folder it is filed in on the dashboard; absent or null outside any folder. */
+  folder_id?: string | null;
+}
+
+/** Is this card of the dashboard a user scenario (a search saved as a scenario), rather
+ *  than a built-in one? The card reads the fields of a user scenario through this guard. */
+export function isUserScenarioCard(s: GesicaScenario): s is UserScenario {
+  return ("is_user_scenario" in s && s.is_user_scenario === true) || s.cluster === "user";
 }
 
 /** One facet of a multi-query search: a boolean or natural-language sub-query. */
@@ -3277,13 +3064,6 @@ export interface UserScenarioPipelineStatus {
     metadata?: PipelineStepStatus;
     clustering?: PipelineStepStatus;
   };
-}
-
-export interface EmbeddingChunkType {
-  type: string;
-  total: number;
-  embedded: number;
-  pct: number;
 }
 
 export interface EmbeddingStatus {
@@ -3990,7 +3770,7 @@ export async function fetchStudyDesignVocabulary(lang: string): Promise<StudyDes
 
 /** The report is written in the interface's language (its headings, notes and claim
  *  strengths); the brief's own prose stays in the language it was generated in. */
-export function evidenceReportUrl(scenarioId: string, lang?: string): string {
+function evidenceReportUrl(scenarioId: string, lang?: string): string {
   const qs = lang ? `&lang=${encodeURIComponent(lang)}` : "";
   return `${API_BASE_URL}/user-scenarios/${scenarioId}/evidence-report?download=true${qs}`;
 }
@@ -4368,7 +4148,7 @@ export interface EpidemicParameterExtractionJob {
   batches?: number;
 }
 
-export async function getEpidemicParameterExtractionStatus(
+async function getEpidemicParameterExtractionStatus(
   scenarioId: string,
 ): Promise<EpidemicParameterExtractionJob> {
   const r = await safeFetch(
@@ -4502,31 +4282,6 @@ export interface SpecDiff {
     outcome_changed: boolean; algorithm_changed: boolean;
     epidemic_parameters_changed?: boolean;
   };
-}
-
-/** What a regeneration would change, and by how much: the full answer to "does this
- *  change the evidence or the model". Unlike the digest's cheap signals it compares two
- *  specs that were really generated. It applies nothing. */
-export interface ChangeReport {
-  status: "ready" | "empty" | "generating" | "error";
-  scenario_id: string;
-  has_changes?: boolean;
-  /** What moved, in plain language, most consequential first. */
-  changes?: string[];
-  diff?: SpecDiff;
-  corpus?: { active_articles: number | null; proposal_articles: number | null; delta?: number };
-  active_generated_at?: string | null;
-  proposal_generated_at?: string | null;
-  applied?: boolean;
-  apply_endpoint?: string;
-  message?: string;
-  error?: string;
-}
-
-export async function getChangeReport(scenarioId: string): Promise<ChangeReport> {
-  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/change-report`);
-  if (!r.ok) throw await fail(r);
-  return r.json();
 }
 
 export interface SpecProposal {
@@ -5319,8 +5074,8 @@ export function askScenarioRagStreamFiltered(
         }
       }
       callbacks.onDone();
-    } catch (e: any) {
-      if (!aborted) callbacks.onError(e.message ?? 'Erreur streaming');
+    } catch (e) {
+      if (!aborted) callbacks.onError(errorText(e));
     }
   })();
 
@@ -5711,17 +5466,6 @@ export async function fetchReliefWebStatus(): Promise<ReliefWebStatus> {
   return r.json();
 }
 
-export async function ingestSituationReports(
-  body: { scenario_id?: string; pathogens?: string[]; countries?: string[]; date_from?: string; limit?: number; max_calls?: number },
-): Promise<Record<string, unknown>> {
-  const r = await safeFetch(`${API_BASE_URL}/reliefweb/ingest`, {
-    method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) throw await fail(r);
-  return r.json();
-}
-
 // ─── Questions asked of a scenario ───────────────────────────────────────────
 // Une réponse de l'assistant n'est pas un tour de discussion qui défile : elle a
 // une PORTÉE (quel scénario, quel seuil, quel resserrement), une DATE et des
@@ -6019,18 +5763,10 @@ export async function runExtractionForNewVariables(
 }
 
 // ─── Lire l'annexe d'un partenaire ────────────────────────────────────────────
-export interface CodebookNodeIn {
-  sheet: string;
-  l1: string;
-  l2: string | null;
-  l3: string | null;
-  synonyms: string[];
-  label_en: string | null;
-  label_fr: string | null;
-}
-
+// A node read from an annex has the shape of a stored one (`CodebookNode`), and is written
+// back as such.
 export interface CodebookProposal {
-  nodes: CodebookNodeIn[];
+  nodes: CodebookNode[];
   n_nodes: number;
   n_groups: number;
   groups: Array<{ sheet: string; group: string }>;
@@ -6063,7 +5799,7 @@ export async function readCodebookAnnex(
  *  annexe : elle nomme les covariables d'une revue, à côté du vocabulaire de départ et non
  *  par-dessus) ; sans lui, l'écriture REMPLACE, comme un import. */
 export async function writeCodebook(
-  scenarioId: string, nodes: CodebookNodeIn[], mode: "add" | "replace",
+  scenarioId: string, nodes: CodebookNode[], mode: "add" | "replace",
 ): Promise<{ n_nodes: number; mode: string; n_added: number; n_merged: number }> {
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/codebook`, {
     method: "PUT", headers: authHeaders({ "Content-Type": "application/json" }),

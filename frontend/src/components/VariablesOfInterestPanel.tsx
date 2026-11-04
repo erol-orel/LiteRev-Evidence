@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
-  fetchModelEvidence, fetchVariableGap, fetchVariablesOfInterest, hasApiKey,
+  errorText,  fetchModelEvidence, fetchVariableGap, fetchVariablesOfInterest, hasApiKey,
   runExtractionForNewVariables, variablesOfInterestExportUrl,
 } from "../lib/api";
 import type {
@@ -95,7 +95,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
         : out.status === "paused" ? (out.reason ? pauseReasonText(out.reason, t) : T("gapPaused"))
         : out.status === "no_llm" ? T("gapNoLlm") : T("gapStarted"));
     } catch (e) {
-      setAskNote((e as Error).message);
+      setAskNote(errorText(e));
     } finally {
       setAsking(false);
     }

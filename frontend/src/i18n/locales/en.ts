@@ -351,23 +351,6 @@ export const en: Translations = {
     assistantDeclined: "The model declined this question (the provider's safety filter): rephrase it.",
     timeout: "The server did not answer in time: try again in a moment.",
   },
-  evidenceStrength: {
-    strong: {
-      label: "Strong",
-      tooltip:
-        "Strong evidence: meta-analysis, systematic review or high-quality RCT. Quality score ≥ 0.7.",
-    },
-    moderate: {
-      label: "Moderate",
-      tooltip:
-        "Moderate evidence: cohort study, case-control study or medium-quality RCT. Quality score 0.4–0.7.",
-    },
-    weak: {
-      label: "Weak",
-      tooltip:
-        "Weak evidence: cross-sectional study, case series, expert report or insufficient quality. Quality score < 0.4.",
-    },
-  },
   errorBoundary: {
     title: "An error occurred while rendering",
     ofSection: "of",
@@ -612,9 +595,6 @@ export const en: Translations = {
     openScenario: "Open scenario",
   },
   search: {
-    forecastHorizon: "Forecast horizon:",
-    scenariosDetected: "Detected scenarios",
-    reportedMetrics: "Reported metrics",
     corpusBuildFailed: "Corpus build failed.",
     corpusUnranked: "Corpus built, but not ranked: the semantic scoring produced no score, because {cause}. The articles below are the ones your query matched, in no particular order of relevance, and the similarity threshold does not apply to them.",
     unrankedCause: {
@@ -672,7 +652,6 @@ export const en: Translations = {
     subQueryKindNatural: "Natural",
     subQueryKindHint: "Type auto-detected - click to force (auto → Boolean → Natural)",
     subQueryAuto: "auto",
-    demandSignals: "Demand signals",
     translatedTo: "→ boolean:",
     matchesInLibrary: "articles (local library)",
     facetBreakdown: "Matches per facet",

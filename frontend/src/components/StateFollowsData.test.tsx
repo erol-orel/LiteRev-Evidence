@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArticleRow, ArticleSimilarityGraph, ReviewTab } from "./ScenarioDetailPage";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
-import type { CorpusArticle, ScenarioDetail } from "../lib/api";
+import type { CorpusArticle } from "../lib/api";
 
 // The scenario page shows what the data says (WP-22) and every write answers (WP-21): the
 // article row's badge, a refused decision, the threshold panel that never writes over
@@ -125,7 +125,7 @@ describe("the threshold panel", () => {
   it("keeps Apply off and says so when the saved thresholds could not be read, and writes nothing", async () => {
     let down = true;
     const fetchMock = stubServer(() => down);
-    render(inEnglish(<ReviewTab scenarioId={SID} detail={{ id: SID } as unknown as ScenarioDetail} />));
+    render(inEnglish(<ReviewTab scenarioId={SID} />));
     const alert = await screen.findByText(S.settingsReadFailed.replace("{reason}", "Failed to fetch"), { exact: false });
     expect(alert).toBeInTheDocument();
     const apply = screen.getByRole("button", { name: S.save });
@@ -157,7 +157,7 @@ describe("the threshold panel", () => {
       if (url.includes("/corpus")) return answer(CORPUS);
       return answer({});
     }));
-    render(inEnglish(<ReviewTab scenarioId={SID} detail={{ id: SID } as unknown as ScenarioDetail} />));
+    render(inEnglish(<ReviewTab scenarioId={SID} />));
     await screen.findByText(ARTICLE.title);
     expect(screen.getByRole("button", { name: S.save })).toBeDisabled();
     expect(screen.getByRole("button", { name: S.save })).toHaveAttribute("title", S.settingsNotRead);
@@ -168,7 +168,7 @@ describe("the threshold panel", () => {
   it("asks before recomputing every score, and launches nothing when the answer is no", async () => {
     const fetchMock = stubServer(() => false);
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    render(inEnglish(<ReviewTab scenarioId={SID} detail={{ id: SID } as unknown as ScenarioDetail} />));
+    render(inEnglish(<ReviewTab scenarioId={SID} />));
     await screen.findByText(ARTICLE.title);
     fireEvent.click(screen.getByRole("button", { name: S.recalculateScores }));
     expect(confirm).toHaveBeenCalledWith(S.rescoreAllConfirmSemantic);

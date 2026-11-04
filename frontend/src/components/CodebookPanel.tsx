@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, ChevronDown, ChevronUp, Download, FileText, Upload } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
-  addCodebookSynonym, codebookExportUrl, fetchCodebook, fetchCodebookTemplates,
+  errorText,  addCodebookSynonym, codebookExportUrl, fetchCodebook, fetchCodebookTemplates,
   fetchUnmappedLabelsUpTo, hasApiKey, importCodebookCsv, loadCodebookTemplate,
   readCodebookAnnex, resetCodebook, writeCodebook,
 } from "../lib/api";
@@ -55,7 +55,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
     setLoadingMore(true);
     wanted.current += UNMAPPED_PAGE;
     try { setUn(await fetchUnmappedLabelsUpTo(scenarioId, wanted.current)); }
-    catch (e) { setMsg((e as Error).message); }
+    catch (e) { setMsg(errorText(e)); }
     finally { setLoadingMore(false); }
   };
 
@@ -74,7 +74,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
   };
   const guard = async (fn: () => Promise<void>) => {
     setMsg(null);
-    try { await fn(); } catch (e) { setMsg((e as Error).message); }
+    try { await fn(); } catch (e) { setMsg(errorText(e)); }
   };
 
   const map = (key: string, sheet: string, label: string | null) => guard(async () => {
