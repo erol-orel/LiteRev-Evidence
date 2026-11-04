@@ -18,7 +18,6 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient
 
 import llm_usage
 import main
@@ -26,6 +25,7 @@ import runtime_settings as RS
 from api import admin as AD
 from api import core as C
 from api import schema_boot as SB
+from conftest import app_client as _client, WRITE_HEADERS
 
 ROOT = Path(__file__).resolve().parent.parent
 KEY = secrets.token_hex(32)
@@ -63,10 +63,6 @@ def admin(monkeypatch, db_conn):
         cur.execute("DELETE FROM runtime_setting_change")
         cur.execute("DELETE FROM llm_usage WHERE purpose LIKE 'switch-test%'")
     _reset()
-
-
-def _client() -> TestClient:
-    return TestClient(main.app)
 
 
 def _put(changes):
@@ -184,7 +180,7 @@ def test_health_says_the_provider_only_with_the_key():
     if anonymous.status_code != 200 or anonymous.json().get("database") != "ok":
         pytest.skip("the database is not reachable")
     assert "llm_provider" not in anonymous.json()
-    full = client.get("/health", headers={"X-API-Key": "test-write-key"}).json()
+    full = client.get("/health", headers=WRITE_HEADERS).json()
     assert full["llm_provider"] in llm_usage.PROVIDERS
 
 

@@ -10,13 +10,16 @@ publiait le dict vivant lui-même. Le statut servi après « done » affichait a
 continuait de monter après la publication.
 
 Ce test pilote la vraie fédération contre un `requests` simulé : Crossref sert une première
-page pleine, puis sa seconde page arrive APRÈS l'échéance du budget ; le scoring est
-ralenti pour que la publication finale vienne après cette page. On lit le statut publié,
-puis on le relit plus tard.
+page pleine, puis sa seconde page n'est servie qu'APRÈS le gel du corpus ; le scoring attend
+que cette page soit ingérée, pour que la publication finale vienne après elle. On lit le
+statut publié, puis on le relit. L'ordre est tenu par des événements, non par l'horloge : le
+test dormait deux secondes, et se sautait quand la machine servait la page avant le gel
+(audit A10-10).
 """
 from __future__ import annotations
 
 import collections
+import threading
 import time
 
 import pytest
@@ -26,11 +29,10 @@ pytest.importorskip("sqlalchemy")
 
 from sqlalchemy import text
 
-from api.core import engine
 
-BUDGET_S = 3.0
-LATE_S = 1.0
-SCORING_S = 3.0
+BUDGET_S = 1.0
+#: The longest any of the events below is waited for: a bound against a hang, never a pace.
+WAIT_S = 30.0
 P1_TITLED = 40
 P2_ROWS = 25
 
@@ -86,32 +88,8 @@ def _crossref_page(tag: str, page: int, size: int, titled: int) -> _Resp:
     return _Resp(200, {"message": {"items": items, "total-results": 1_000_000}})
 
 
-def _ingestion_works() -> bool:
-    """La base de CI n'a pas toutes les colonnes de la production : rien ne s'y ingère, et
-    les compteurs y restent à zéro quoi qu'il arrive. On essaie une ingestion sonde."""
-    from api.sources import _ingest_doc_direct
-    probe = "crossref:probe-freeze-0001"
-    try:
-        did, _new = _ingest_doc_direct(
-            source="crossref", title="Ingestion probe for the corpus freeze test",
-            abstract="A probe document, inserted then deleted by the test.", year=2021,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with engine.begin() as c:
-            if did is not None:
-                c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
-
-
 @pytest.fixture
-def late_crossref(monkeypatch):
-    if not _ingestion_works():
-        pytest.skip("l'ingestion ne marche pas sur ce schéma : les compteurs ne sont pas mesurables ici")
+def late_crossref(monkeypatch, engine):
     import requests as _real_requests
 
     from api import pipeline as P
@@ -120,21 +98,34 @@ def late_crossref(monkeypatch):
 
     tag = str(int(time.time() * 1000))[-8:]
     calls: collections.Counter = collections.Counter()
-    t0: list[float | None] = [None]
-    page2_served: list[float | None] = [None]
+    frozen = threading.Event()             # the corpus is frozen
+    page2_served = threading.Event()       # the late page has left the source
+    page2_ingested = threading.Event()     # and its records are in the library
+    late = [0]
 
     def _fake_get(url, **kw):
         key = str(url).split("?")[0]
         calls[key] += 1
         if "crossref" in str(url):
-            if t0[0] is None:
-                t0[0] = time.time()
             if calls[key] == 1:
                 return _crossref_page(tag, 1, 1000, P1_TITLED)
-            time.sleep(max(0.0, t0[0] + BUDGET_S + LATE_S - time.time()))
-            page2_served[0] = time.time()
+            # The second page waits for the freeze: it arrives after it, on any machine.
+            assert frozen.wait(WAIT_S), "the corpus never froze"
+            page2_served.set()
             return _crossref_page(tag, 2, P2_ROWS, P2_ROWS)
         return _empty_for(str(url))
+
+    real_ingest = P._ingest_doc_direct
+
+    def _ingest_counted(*a, **k):
+        out = real_ingest(*a, **k)
+        if f".{tag}.p2." in str(k.get("doi") or ""):
+            late[0] += 1
+            if late[0] == P2_ROWS:
+                page2_ingested.set()
+        return out
+
+    monkeypatch.setattr(P, "_ingest_doc_direct", _ingest_counted)
 
     def _fake_post(url, **kw):
         calls[str(url).split("?")[0]] += 1
@@ -144,19 +135,26 @@ def late_crossref(monkeypatch):
     monkeypatch.setattr(_real_requests, "post", _fake_post)
     monkeypatch.setattr(S, "_ncbi_get", lambda url, params, timeout=30: _fake_get(url))
     monkeypatch.setattr(P, "_ncbi_get", lambda url, params, timeout=30: _fake_get(url))
+    # The federation's budget is the larger of the two (an exhaustive search's is 45 min).
     monkeypatch.setattr(P, "POPULATE_FEDERATION_BUDGET", BUDGET_S)
+    monkeypatch.setattr(P, "EXHAUSTIVE_FEDERATION_BUDGET", BUDGET_S)
 
-    frozen_at: list[float | None] = [None]
     real_corpus_ids = P._boolean_corpus_ids
+    corpus_reads = [0]
 
-    def _corpus_ids_timed(*a, **k):
-        frozen_at[0] = frozen_at[0] or time.time()        # le gel a lieu juste avant
+    def _corpus_ids_frozen(*a, **k):
+        # The first read is the local library's, at the start; the second is the assembly,
+        # and the freeze comes just before it.
+        corpus_reads[0] += 1
+        if corpus_reads[0] >= 2:
+            frozen.set()
         return real_corpus_ids(*a, **k)
 
-    monkeypatch.setattr(P, "_boolean_corpus_ids", _corpus_ids_timed)
+    monkeypatch.setattr(P, "_boolean_corpus_ids", _corpus_ids_frozen)
 
     def _slow_scoring(*a, **k):
-        time.sleep(SCORING_S)
+        # The final publication comes after the late page's records are in the library.
+        assert page2_ingested.wait(WAIT_S), "the late page was never ingested"
         return 0
 
     monkeypatch.setattr(R, "_run_semantic_rerank_inline", _slow_scoring)
@@ -174,7 +172,7 @@ def late_crossref(monkeypatch):
                                       max_results=2000, include_live=True, force_live=True)
         return P._user_scenario_populate_jobs.get(sid) or {}
 
-    yield _run, sid, page2_served, frozen_at
+    yield _run, sid, page2_served, page2_ingested
     with engine.begin() as c:
         c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": sid})
         c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": sid})
@@ -185,17 +183,14 @@ def late_crossref(monkeypatch):
 
 def test_the_published_counters_do_not_move_after_the_freeze(late_crossref):
     import copy
-    run, sid, page2_served, frozen_at = late_crossref
+    run, sid, page2_served, page2_ingested = late_crossref
     job = run()
     published = copy.deepcopy(job)
-    # Laisser la page tardive finir ses insertions, puis relire le statut.
-    time.sleep(2.0)
     from api import pipeline as P
     later = P._user_scenario_populate_jobs.get(sid) or {}
 
-    assert page2_served[0] is not None, "la seconde page n'a jamais été servie : le scénario n'est pas joué"
-    if frozen_at[0] is None or page2_served[0] <= frozen_at[0]:
-        pytest.skip("la page tardive est arrivée avant le gel sur cette machine : rien à mesurer")
+    assert page2_served.is_set(), "la seconde page n'a jamais été servie : le scénario n'est pas joué"
+    assert page2_ingested.is_set(), "la page tardive n'a pas été ingérée avant la publication"
 
     figures = published.get("prisma_identification") or {}
     frozen_crossref = int((figures.get("records_by_source") or {}).get("crossref") or 0)

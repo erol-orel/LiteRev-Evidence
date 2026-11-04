@@ -139,35 +139,11 @@ def test_ingestion_never_folds_a_published_article_into_a_preprint_or_an_edition
 # ── Contre la base ────────────────────────────────────────────────────────────
 
 @pytest.fixture
-def library(db_conn):
-    import main
-    from search_tables import ensure_search_tables
-
+def library(db_conn, engine):
     from api.schema_boot import _ensure_title_doi_unique_index
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
-    # Un test antérieur de la session peut avoir remplacé la table par une version minimale
-    # (sans les colonnes de l'ingestion, sans défaut sur l'id) : l'ingestion y échouait et
-    # son test se sautait. On complète ce qui manque, sans rien retirer.
-    with db_conn.cursor() as cur:
-        for col, typ in (("year", "integer"), ("url", "text"), ("source_type", "text"),
-                         ("authors", "text"), ("journal", "text"), ("pmid", "text")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("token_count", "integer"), ("chunk_weight", "double precision"),
-                         ("metadata_json", "jsonb")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("SELECT column_default FROM information_schema.columns "
-                    "WHERE table_name = 'literature_document' AND column_name = 'id'")
-        row = cur.fetchone()
-        if row is not None and row[0] is None:
-            cur.execute("CREATE SEQUENCE IF NOT EXISTS literature_document_onework_seq START 900000000")
-            cur.execute("ALTER TABLE literature_document ALTER COLUMN id "
-                        "SET DEFAULT nextval('literature_document_onework_seq')")
-    db_conn.commit()
-    try:
-        assert _ensure_title_doi_unique_index() == "ok"
-        main._ensure_user_scenarios_table()
-    except Exception as e:                               # noqa: BLE001
-        pytest.skip(f"main.engine cannot reach the database ({type(e).__name__})")
+
+    # The session's database has the index the startup builds; this says so.
+    assert _ensure_title_doi_unique_index() == "ok"
     tag = str(int(time.time() * 1000))[-8:]
     yield tag
     with db_conn.cursor() as cur:
@@ -176,8 +152,6 @@ def library(db_conn):
         cur.execute("DELETE FROM document_chunk WHERE document_id IN (SELECT id FROM literature_document "
                     "WHERE title LIKE %s)", (f"%{tag}%",))
         cur.execute("DELETE FROM literature_document WHERE title LIKE %s", (f"%{tag}%",))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
     db_conn.commit()
 
 
@@ -230,13 +204,8 @@ def test_ingestion_adds_no_record_for_another_version_of_a_published_article(lib
                                   external_id=ext, doi=doi)
 
     title = f"Occupational exposure of poultry workers to avian influenza {tag}"
-    try:
-        first, new = ingest(title, f"10.5555/jrn.{tag}", f"crossref:{tag}")
-    except Exception as e:                               # noqa: BLE001
-        pytest.skip(f"l'ingestion ne marche pas sur ce schéma ({type(e).__name__})")
-    if first is None:
-        pytest.skip("l'ingestion ne marche pas sur ce schéma")
-    assert new
+    first, new = ingest(title, f"10.5555/jrn.{tag}", f"crossref:{tag}")
+    assert first is not None and new
     assert ingest(title, f"https://doi.org/10.5555/JRN.{tag}.", f"core:{tag}") == (first, False)
     assert ingest(title, f"10.21203/rs.3.rs-{tag}/v1", f"preprint:{tag}") == (first, False)
     assert ingest(title, f"10.6084/m9.figshare.{tag}.v1", f"core:fig{tag}") == (first, False)

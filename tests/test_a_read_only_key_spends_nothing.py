@@ -28,7 +28,6 @@ from api import clustering as CL
 from api import core as C
 from api import relevance as REL
 from api import variables as V
-from search_tables import ensure_search_tables
 
 MASTER = "test-write-key"
 R_KEY, A_KEY = "lrk_" + "S" * 43, "lrk_" + "T" * 43
@@ -50,7 +49,6 @@ def client(db_conn, monkeypatch):
         cur.execute("DELETE FROM user_scenarios WHERE id LIKE 'usr-spendtest-%'")
         cur.execute("DELETE FROM api_users WHERE id LIKE 'usk-test-spend-%'")
     with db_conn.cursor() as cur:
-        created_chunk_table = ensure_search_tables(cur)
         purge(cur)
         for uid, name, key, ro in ((R, "Tour", R_KEY, True), (A, "Alice", A_KEY, False)):
             cur.execute("INSERT INTO api_users (id, name, key_hash, key_prefix, read_only) "
@@ -70,8 +68,6 @@ def client(db_conn, monkeypatch):
         CL._clustering_jobs.pop(sid, None)
     with db_conn.cursor() as cur:
         purge(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
     C.forget_access_cache()
 
 

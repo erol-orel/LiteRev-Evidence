@@ -61,16 +61,13 @@ from fastapi.testclient import TestClient
 
 import main
 from api import core
+from conftest import app_client as _client
 
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy.sh"
 SITE_TOOL = ROOT / "scripts" / "nginx_site_headers.py"
 #: A route of the real API that reads no database and answers about 4 KB of JSON.
 BIG_ROUTE = "/study-design-vocabulary"
-
-
-def _client() -> TestClient:
-    return TestClient(main.app)
 
 
 # ── compression ──────────────────────────────────────────────────────────────────────

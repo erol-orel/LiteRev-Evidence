@@ -36,7 +36,6 @@ from api.scenario_store import (
     is_stale,
     mark_corpus_moved,
 )
-from conftest import ensure_document_columns
 
 SID = "usr-corpus-moves"
 IDS = (9771, 9772)
@@ -46,40 +45,10 @@ PAID = ("clustering_json", "concept_graph_json", "recommended_actions_json")
 FREE = ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json")
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """Un scénario dont les six artefacts sont là, datés d'hier."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        # Toutes les colonnes que le panneau de complétude lit : sans elles sa lecture
-        # échoue et il répond « non mesuré », ce qui ferait passer ce fichier pour vert
-        # ou rouge selon l'ordre des tests.
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("country", "TEXT"),
-                         ("has_fulltext", "BOOLEAN"), ("pico_json", "JSONB"),
-                         ("extraction_json", "JSONB"), ("concepts_json", "JSONB"),
-                         ("epi_params_json", "JSONB"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"),
-                         ("rerank_score", "DOUBLE PRECISION"),
-                         ("assigned_at", "TIMESTAMP"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -112,8 +81,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _columns(conn, *names):

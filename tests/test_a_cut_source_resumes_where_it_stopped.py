@@ -13,7 +13,6 @@ scénario, par source et par requête.
 Ces tests pinent les deux moitiés : la décision (garder ou oublier la position, selon
 l'issue de la source) est pure ; le stockage a besoin d'une base.
 """
-import os
 
 import pytest
 
@@ -21,7 +20,6 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
 from api import pipeline as P
-from api import schema_boot as SB
 
 SID = "usr-test-resume-0001"
 OTHER = "usr-test-resume-0002"
@@ -61,18 +59,8 @@ def test_a_source_that_was_not_queried_changes_nothing(outcome):
 
 
 # ── Le stockage, avec une base ───────────────────────────────────────────────────
-_DB = os.getenv("DB_URL") or os.getenv("DATABASE_URL")
-pytestmark_db = pytest.mark.skipif(not _DB, reason="pas de base")
-
-
 @pytest.fixture()
-def clean_cursors():
-    if not _DB:
-        pytest.skip("pas de base")
-    try:
-        SB._ensure_source_fetch_cursor()      # created at startup (WP-17)
-    except Exception as e:                                   # noqa: BLE001
-        pytest.skip(f"base injoignable : {e}")
+def clean_cursors(engine):
     for sid in (SID, OTHER):
         P._clear_fetch_cursor(sid)
     yield

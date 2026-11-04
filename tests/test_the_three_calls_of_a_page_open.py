@@ -29,23 +29,18 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
 import main
+from conftest import vector_literal, app_client as _client, WRITE_HEADERS
 from api import corpus as C
 from api import relevance as R
 from api import scenarios as SC
 from api import schema_boot as SB
 from api.scenario_store import DEFAULT_RERANK_THRESHOLD, rerank_threshold_view
-from conftest import ensure_document_columns
 
 SID = "usr-page-open-test"
 DOCS = range(9700, 9720)
 
-
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
+#: An embedding of the column's dimensions: what is read is whether a chunk has one.
+EMB = vector_literal(1.0)
 
 
 @contextmanager
@@ -63,26 +58,18 @@ def _statements():
         event.remove(main.engine, "before_cursor_execute", _on)
 
 
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
 # ── /corpus/year-bounds ──────────────────────────────────────────────────────
 
 @pytest.fixture()
-def years(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
-    ensure_document_columns(db_conn.cursor())
+def years(db_conn, engine):
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9690 AND 9699")
         # Two implausible years (a parsing accident) and one without a year: none of them
         # may frame the slider.
-        cur.execute("INSERT INTO literature_document (id, title, source, year) VALUES "
-                    "(9690, 'Too old', 'pubmed', 1500), (9691, 'Too new', 'pubmed', 2999), "
-                    "(9692, 'No year', 'pubmed', NULL), (9693, 'Old', 'pubmed', 1801), "
-                    "(9694, 'Recent', 'pubmed', 2024)")
+        cur.execute("INSERT INTO literature_document (id, title, source, year, project_context) VALUES "
+                    "(9690, 'Too old', 'pubmed', 1500, 'literev'), (9691, 'Too new', 'pubmed', 2999, 'literev'), "
+                    "(9692, 'No year', 'pubmed', NULL, 'literev'), (9693, 'Old', 'pubmed', 1801, 'literev'), "
+                    "(9694, 'Recent', 'pubmed', 2024, 'literev')")
     C._YEAR_BOUNDS_CACHE.update(at=None, value=None)
     yield db_conn
     C._YEAR_BOUNDS_CACHE.update(at=None, value=None)
@@ -159,13 +146,8 @@ def test_the_chunk_index_is_built_without_blocking_writes():
 
 
 @pytest.fixture()
-def chunks(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
-    created_chunk_table = ensure_document_columns(db_conn.cursor())
+def chunks(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding_attempts INTEGER DEFAULT 0")
         cur.execute("DELETE FROM document_chunk WHERE document_id BETWEEN 9700 AND 9719")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9700 AND 9719")
@@ -174,8 +156,8 @@ def chunks(db_conn):
                     "VALUES (%s, 'Page open', 'dengue', 'boolean', '{}')", (SID,))
         long_text = "A summary long enough for the worker to embed it."
         for doc in (9700, 9701, 9702, 9703):
-            cur.execute("INSERT INTO literature_document (id, title, source, abstract) "
-                        "VALUES (%s, %s, 'pubmed', %s)", (doc, f"Doc {doc}", long_text))
+            cur.execute("INSERT INTO literature_document (id, title, source, abstract, project_context) "
+                        "VALUES (%s, %s, 'pubmed', %s, 'literev')", (doc, f"Doc {doc}", long_text))
             cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) "
                         "VALUES (%s, %s, 0.9)", (SID, doc))
         # 9700: abstract-only, embedded.  9701: abstract-only, pending.
@@ -183,10 +165,10 @@ def chunks(db_conn):
         #       one pending, one refused three times (given up).
         # 9703: abstract-only, its summary refused three times: given up, not pending.
         rows = [
-            (9700, "title_abstract", long_text, "[1]", 0),
+            (9700, "title_abstract", long_text, EMB, 0),
             (9701, "title_abstract", long_text, None, 0),
             (9702, "title_abstract", long_text, None, 0),
-            (9702, "fulltext_section", long_text, "[1]", 0),
+            (9702, "fulltext_section", long_text, EMB, 0),
             (9702, "fulltext_section", long_text, None, 0),
             (9702, "fulltext_section", long_text, None, 3),
             (9703, "title_abstract", long_text, None, 3),
@@ -196,8 +178,8 @@ def chunks(db_conn):
                         "embedding, embedding_attempts) VALUES (%s, %s, %s, %s, %s, %s)",
                         (doc, i, content, kind, emb, attempts))
         # A full-text chunk of ANOTHER scenario's document: never read here.
-        cur.execute("INSERT INTO literature_document (id, title, source, abstract) "
-                    "VALUES (9719, 'Elsewhere', 'pubmed', 'x')")
+        cur.execute("INSERT INTO literature_document (id, title, source, abstract, project_context) "
+                    "VALUES (9719, 'Elsewhere', 'pubmed', 'x', 'literev')")
         cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type) "
                     "VALUES (9719, 0, %s, 'fulltext_section')", (long_text,))
     yield db_conn
@@ -206,8 +188,6 @@ def chunks(db_conn):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9700 AND 9719")
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_the_embedding_status_counts_what_the_worker_will_do(chunks):
@@ -233,11 +213,11 @@ def test_the_embedding_status_counts_what_the_worker_will_do(chunks):
     # not complete in full text (it was, by "nothing pending" alone), and it stays
     # indexed by its summary.
     with chunks.cursor() as cur:
-        cur.execute("INSERT INTO literature_document (id, title, source, abstract) "
-                    "VALUES (9704, 'Doc 9704', 'pubmed', 'A summary long enough for the worker.')")
+        cur.execute("INSERT INTO literature_document (id, title, source, abstract, project_context) "
+                    "VALUES (9704, 'Doc 9704', 'pubmed', 'A summary long enough for the worker.', 'literev')")
         cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score) "
                     "VALUES (%s, 9704, 0.9)", (SID,))
-        for i, (kind, emb, attempts) in enumerate((("title_abstract", "[1]", 0),
+        for i, (kind, emb, attempts) in enumerate((("title_abstract", EMB, 0),
                                                    ("fulltext_section", None, 3),
                                                    ("fulltext_section", None, 3))):
             cur.execute("INSERT INTO document_chunk (document_id, chunk_index, content, chunk_type, "
@@ -252,8 +232,8 @@ def test_the_embedding_status_counts_what_the_worker_will_do(chunks):
 
 def test_a_corpus_whose_only_leftovers_were_given_up_is_complete(chunks):
     with chunks.cursor() as cur:
-        cur.execute("UPDATE document_chunk SET embedding = '[1]' WHERE document_id BETWEEN 9700 AND 9703 "
-                    "AND COALESCE(embedding_attempts, 0) < 3")
+        cur.execute("UPDATE document_chunk SET embedding = %s WHERE document_id BETWEEN 9700 AND 9703 "
+                    "AND COALESCE(embedding_attempts, 0) < 3", (EMB,))
     st = main.get_user_scenario_embedding_status(SID)
     assert st["total_pending_chunks"] == 0 and st["status"] == "complete", st["status_label"]
     # Complete, since nothing is left for the worker, but 9703 is not counted as indexed:
@@ -272,10 +252,8 @@ def test_a_document_the_chunker_cannot_cut_is_not_pending(chunks):
     get a chunk (`_backfill_title_abstract_chunks`): counted as pending, they held the
     indexing card in progress, read every 15 s, for good."""
     with chunks.cursor() as cur:
-        # The chunker writes created_at, which a table built by an older test may lack.
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT now()")
-        cur.execute("UPDATE document_chunk SET embedding = '[1]' WHERE document_id BETWEEN 9700 AND 9703 "
-                    "AND COALESCE(embedding_attempts, 0) < 3")
+        cur.execute("UPDATE document_chunk SET embedding = %s WHERE document_id BETWEEN 9700 AND 9703 "
+                    "AND COALESCE(embedding_attempts, 0) < 3", (EMB,))
         for doc, title, abstract, ctx in (
                 (9705, "Erratum.", None, "literev"),
                 (9706, "A record long enough to be cut", "An abstract of its own.", "literev"),
@@ -302,7 +280,7 @@ def test_a_document_the_chunker_cannot_cut_is_not_pending(chunks):
     assert st["total_pending_chunks"] == 1                      # 9706's new summary
 
     with chunks.cursor() as cur:
-        cur.execute("UPDATE document_chunk SET embedding = '[1]' WHERE document_id = 9706")
+        cur.execute("UPDATE document_chunk SET embedding = %s WHERE document_id = 9706", (EMB,))
     st = main.get_user_scenario_embedding_status(SID)
     # Nothing left for the worker nor the chunker: complete, the two uncut documents
     # neither indexed nor in progress (the card shows them apart).
@@ -417,13 +395,8 @@ def test_a_later_page_without_the_flag_is_answered_whole(chunks):
 # ── GET /settings ────────────────────────────────────────────────────────────
 
 @pytest.fixture()
-def settings_row(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def settings_row(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         for ensure in ("_ensure_variables_columns", "_ensure_model_spec_columns"):
             if hasattr(main, ensure):
                 getattr(main, ensure)()
@@ -483,7 +456,7 @@ def test_get_and_patch_agree_on_a_dormant_threshold(settings_row, monkeypatch):
         c = _client()
         got = c.get(f"/scenarios/{SID}/settings").json()
         patched = c.patch(f"/scenarios/{SID}/settings", json={"rerank_threshold": 0.64},
-                          headers={"X-API-Key": "test-write-key"}).json()
+                          headers=WRITE_HEADERS).json()
         keys = ("rerank_threshold", "rerank_threshold_stored", "rerank_threshold_dormant")
         assert {k: got[k] for k in keys} == {k: patched[k] for k in keys} == {
             "rerank_threshold": 0.0, "rerank_threshold_stored": 0.64, "rerank_threshold_dormant": True}

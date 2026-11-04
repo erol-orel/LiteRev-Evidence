@@ -1,8 +1,11 @@
 """Reviewing the extraction: accept, edit or reject each observation, per reviewer.
 
 The extraction is a model's reading, and the protocol wants two reviewers to check it. A
-decision is stored on its own, in `extraction_review`, one row per (article, observation,
-reviewer), and NEVER written into the extraction itself. That keeps three things true:
+decision is stored on its own, in `extraction_review`, one row per (scenario, article,
+observation, reviewer), and NEVER written into the extraction itself. The scenario is part of
+the key: an article can sit in the scenarios of several users, and one user's decisions are
+neither shown to another nor overwritten by another's (they were keyed per article until
+4 November 2026). That keeps three things true:
 
   - the model's output stays as it was made (nothing a reviewer did can be mistaken for it);
   - a re-extraction does not erase the reviewers' work (a decision follows its observation by
@@ -45,20 +48,63 @@ _REVIEWER_MIN, _REVIEWER_MAX = 2, 40
 _REVIEW_DDL = [
     """CREATE TABLE IF NOT EXISTS extraction_review (
         id BIGSERIAL PRIMARY KEY,
+        scenario_id TEXT NOT NULL,
         document_id BIGINT NOT NULL,
         obs_key TEXT NOT NULL,
         reviewer TEXT NOT NULL,
         status TEXT NOT NULL,
         edits JSONB,
         note TEXT,
-        updated_at TIMESTAMP NOT NULL DEFAULT now(),
-        UNIQUE (document_id, obs_key, reviewer)
+        updated_at TIMESTAMP NOT NULL DEFAULT now()
     )""",
     "CREATE INDEX IF NOT EXISTS extraction_review_doc_idx ON extraction_review (document_id)",
     "ALTER TABLE extraction_review ADD COLUMN IF NOT EXISTS written_by VARCHAR(40)",
+    "ALTER TABLE extraction_review ADD COLUMN IF NOT EXISTS scenario_id TEXT",
+    # The key: one decision per (scenario, article, observation, reviewer).
+    """CREATE UNIQUE INDEX IF NOT EXISTS extraction_review_scenario_key
+       ON extraction_review (scenario_id, document_id, obs_key, reviewer)""",
 ]
-try:
+
+#: The table keyed per article (before 4 November 2026) becomes keyed per scenario, in one
+#: transaction: each decision goes to every user scenario that holds its article (in
+#: production all of them belonged to one owner, so nobody gains a decision they could not
+#: see), a decision whose article sits in no user scenario is dropped (no route could show
+#: it), then the old key gives way to the new one. Run again, it finds nothing to move.
+_PER_SCENARIO_MIGRATION = [
+    "SELECT pg_advisory_xact_lock(hashtext('extraction_review_per_scenario'))",
+    "ALTER TABLE extraction_review DROP CONSTRAINT IF EXISTS extraction_review_document_id_obs_key_reviewer_key",
+    """INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status, edits, note,
+                                      updated_at, written_by)
+       SELECT a.scenario_id, er.document_id, er.obs_key, er.reviewer, er.status, er.edits, er.note,
+              er.updated_at, er.written_by
+       FROM extraction_review er
+       JOIN article_scenarios a ON a.document_id = er.document_id AND a.scenario_id LIKE 'usr-%'
+       WHERE er.scenario_id IS NULL""",
+    "DELETE FROM extraction_review WHERE scenario_id IS NULL",
+    "ALTER TABLE extraction_review ALTER COLUMN scenario_id SET NOT NULL",
+]
+
+
+def _ensure_extraction_review() -> None:
     _exec_ddl_isolated(_REVIEW_DDL, "_ensure_extraction_review")
+    with engine.connect() as conn:
+        pending = conn.execute(text(
+            "SELECT EXISTS (SELECT 1 FROM extraction_review WHERE scenario_id IS NULL) "
+            "OR EXISTS (SELECT 1 FROM pg_constraint "
+            "           WHERE conname = 'extraction_review_document_id_obs_key_reviewer_key') "
+            "OR EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'extraction_review' "
+            "           AND column_name = 'scenario_id' AND is_nullable = 'YES')"
+        )).scalar()
+    if not pending:
+        return
+    with engine.begin() as conn:
+        for sql in _PER_SCENARIO_MIGRATION:
+            conn.execute(text(sql))
+    logger.info("extraction_review: decisions keyed per scenario")
+
+
+try:
+    _ensure_extraction_review()
 except Exception as _e:                                       # noqa: BLE001 - never blocks startup
     logger.warning(f"_ensure_extraction_review: {_e}")
 
@@ -217,15 +263,16 @@ def _keys_of(reviews: dict, doc_id: int) -> list[str]:
     return [k for (d, k) in reviews if d == doc_id]
 
 
-def load_reviews(doc_ids: list[int]) -> Reviews:
+def load_reviews(doc_ids: list[int], scenario_id: str) -> Reviews:
+    """The decisions made in THIS scenario on these articles."""
     if not doc_ids:
         return Reviews()
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT document_id, obs_key, reviewer, status, edits, note, updated_at,
                    {actor_name_sql('written_by')} AS by_name
-            FROM extraction_review WHERE document_id = ANY(:ids)
-        """), {"ids": list(doc_ids)}).mappings().all()
+            FROM extraction_review WHERE scenario_id = :sid AND document_id = ANY(:ids)
+        """), {"sid": scenario_id, "ids": list(doc_ids)}).mappings().all()
     out = Reviews()
     for r in rows:
         d = dict(r)
@@ -234,14 +281,12 @@ def load_reviews(doc_ids: list[int]) -> Reviews:
     return out
 
 
-def overlay(doc_id: int, observations: list[dict], reviews: dict | None = None) -> tuple[list[dict], list[dict]]:
+def overlay(doc_id: int, observations: list[dict], reviews: dict) -> tuple[list[dict], list[dict]]:
     """The observations with their review state, and the stale decisions (a reviewer's
     decision whose observation no longer exists in the extraction).
 
     Each observation gains `obs_key`, `review_status`, `reviews` and `effective`, the fields
     after the reviewers' edits. The stored fields are left as the model wrote them."""
-    if reviews is None:
-        reviews = load_reviews([doc_id])
     keys = observation_keys(observations)
     out = []
     for o, k in zip(observations, keys, strict=True):
@@ -260,7 +305,7 @@ def overlay(doc_id: int, observations: list[dict], reviews: dict | None = None) 
     return out, stale
 
 
-def overlay_annotated(doc_id: int, stored: list[dict], index, reviews: dict | None = None) -> tuple[list[dict], list[dict]]:
+def overlay_annotated(doc_id: int, stored: list[dict], index, reviews: dict) -> tuple[list[dict], list[dict]]:
     """`overlay`, then each observation and its corrected (`effective`) values read through the
     codebook. The key comes from the STORED fields; the codebook position of the corrected values
     is recomputed, since a reviewer's edit may move a label."""
@@ -313,19 +358,22 @@ def review_observation(scenario_id: str, article_id: int, payload: dict[str, Any
         raise HTTPException(status_code=404, detail="No such observation in this extraction.")
     with engine.begin() as conn:
         if status == "clear":
-            conn.execute(text("DELETE FROM extraction_review WHERE document_id = :d AND obs_key = :k AND reviewer = :r"),
-                         {"d": article_id, "k": key, "r": reviewer})
+            conn.execute(text("DELETE FROM extraction_review WHERE scenario_id = :sid AND document_id = :d "
+                              "AND obs_key = :k AND reviewer = :r"),
+                         {"sid": scenario_id, "d": article_id, "k": key, "r": reviewer})
         else:
             conn.execute(text("""
-                INSERT INTO extraction_review (document_id, obs_key, reviewer, status, edits, note,
-                                               updated_at, written_by)
-                VALUES (:d, :k, :r, :s, CAST(:e AS jsonb), :n, now(), :by)
-                ON CONFLICT (document_id, obs_key, reviewer) DO UPDATE
+                INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status, edits,
+                                               note, updated_at, written_by)
+                VALUES (:sid, :d, :k, :r, :s, CAST(:e AS jsonb), :n, now(), :by)
+                ON CONFLICT (scenario_id, document_id, obs_key, reviewer) DO UPDATE
                 SET status = :s, edits = CAST(:e AS jsonb), note = :n, updated_at = now(),
                     written_by = :by
-            """), {"d": article_id, "k": key, "r": reviewer, "s": status, "by": actor_of(request),
+            """), {"sid": scenario_id, "d": article_id, "k": key, "r": reviewer, "s": status,
+                   "by": actor_of(request),
                    "e": json.dumps(edits, ensure_ascii=False) if edits else None, "n": note})
-    ov, _stale = overlay_annotated(article_id, obs, get_index(scenario_id))
+    ov, _stale = overlay_annotated(article_id, obs, get_index(scenario_id),
+                                   load_reviews([article_id], scenario_id))
     return {"observation": next(o for o in ov if o["obs_key"] == key)}
 
 
@@ -356,17 +404,19 @@ def review_bulk(scenario_id: str, article_id: int, payload: dict[str, Any],
         chosen = [k for o, k in zip(obs, keys, strict=True) if o.get("quote_verified") is True]
     else:
         raise HTTPException(status_code=422, detail="give obs_keys or verified_only")
-    reviews = load_reviews([article_id])
+    reviews = load_reviews([article_id], scenario_id)
     done = 0
     with engine.begin() as conn:
         for k in chosen:
             if any(r["reviewer"] == reviewer for r in reviews.get((article_id, k), [])):
                 continue
             conn.execute(text("""
-                INSERT INTO extraction_review (document_id, obs_key, reviewer, status, updated_at, written_by)
-                VALUES (:d, :k, :r, :s, now(), :by)
-                ON CONFLICT (document_id, obs_key, reviewer) DO NOTHING
-            """), {"d": article_id, "k": k, "r": reviewer, "s": status, "by": actor_of(request)})
+                INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status,
+                                               updated_at, written_by)
+                VALUES (:sid, :d, :k, :r, :s, now(), :by)
+                ON CONFLICT (scenario_id, document_id, obs_key, reviewer) DO NOTHING
+            """), {"sid": scenario_id, "d": article_id, "k": k, "r": reviewer, "s": status,
+                   "by": actor_of(request)})
             done += 1
     return {"article_id": article_id, "reviewer": reviewer, "status": status, "n_recorded": done,
             "n_skipped": len(chosen) - done}
@@ -384,7 +434,7 @@ def review_summary(scenario_id: str) -> dict[str, Any]:
             WHERE ars.scenario_id = :sid AND {gate} AND jsonb_typeof(d.extraction_json->'observations') = 'array'
         """), {"sid": scenario_id, "thr": thr}).mappings().all()
     docs = {int(r["id"]): [o for o in (r["obs"] or []) if isinstance(o, dict)] for r in rows}
-    reviews = load_reviews(list(docs))
+    reviews = load_reviews(list(docs), scenario_id)
     counts = {"unreviewed": 0, "accepted": 0, "edited": 0, "rejected": 0, "conflict": 0}
     by_reviewer: dict[str, int] = {}
     by_obs: dict[Any, list[dict]] = {}

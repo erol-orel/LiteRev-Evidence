@@ -439,9 +439,25 @@ job "Build & checks") before anything reaches production:
 
 | Layer | Command | What it covers |
 |---|---|---|
-| Backend | `pytest -q` (repo root) | pure logic + integration tests on the Postgres named by `DB_URL` (skipped without one). **The integration tests truncate and rewrite the tables of that database: point `DB_URL` at a scratch database, never at production or at a database whose data you want to keep** |
+| Backend | `pytest -q` (repo root) | pure logic + integration tests on the Postgres server named by `DB_URL` (skipped without one). The session creates a throwaway database next to the one `DB_URL` names (`<name>_t<hex>`, so the role needs the right to create databases), builds it with the real schema and drops it at the end. **Still point `DB_URL` at a scratch server, never at production** |
 | Frontend unit | `npm test` (in `frontend/`) | vitest + Testing Library: search-text helpers, API client (retries, URLs, admin key, error messages), locale files (same keys and placeholders in French and English), language provider, error boundary |
 | Browser smoke | `python3 scripts/smoke_e2e.py` (repo root) | Playwright drives the **built** interface against a **real API on a throwaway database**: scenario list and language toggle, scenario page (header, corpus, PRISMA, clustering), a two-facet local search that creates a scenario named with its AND |
+
+### The backend suite's database (`tests/conftest.py`, `tests/throwaway_db.py`)
+
+Before collection, the session creates `<DB_URL's database>_t<hex>` on the same server, applies
+`schema.sql`, runs the startup DDL (`import main`) and builds the indexes the app's startup
+builds, then points `DB_URL` at it: every test runs on the schema production has, which
+`tests/test_fresh_db_bootstrap.py` pins against a brand-new database. After each test, one
+`TRUNCATE ... RESTART IDENTITY CASCADE` empties the tables it wrote to, and a test that changed
+the schema (a table, column, index or trigger) fails at its teardown, naming what changed. A
+test that needs another schema takes `scratch_schema` (copies of tables in a schema of its own)
+or `scratch_database` (a database of its own, as a deploy finds it before its first start).
+`LITEREV_KEEP_TEST_DB=1` keeps the database after the run, to look at a failure.
+
+The suite does not depend on the order of its files: `LITEREV_TEST_ORDER=reverse pytest -q`
+runs them in reverse order (the tests of each file in their own), and passes as the forward run
+does. Run it after a change to a fixture or to what a test leaves behind.
 
 ### Running the browser smoke test locally
 ```bash
@@ -1495,6 +1511,11 @@ The owner asked for a key on everything and one key per user, the scenarios not 
 - Every list or count over several scenarios (the list, the folders and their counts,
   `/activity`, `/gesica/scenarios`, the Stats tab's matrices) keeps a user key's own scenarios
   through one condition, `visible_scenarios_sql` (`api/core.py`).
+- A decision on an extracted observation (`extraction_review`) belongs to the scenario it was
+  made in, keyed (scenario, article, observation, reviewer) since 4 November 2026: an article
+  in two users' scenarios shows each only its own decisions. The rows keyed per article before
+  were moved at the first start to the user scenarios holding their article (4 rows, one owner
+  each; `tests/test_a_review_decision_belongs_to_its_scenario.py`).
 - Without a key, or with a wrong or revoked one, every route but `/health` answers 401, and the
   interface shows its access key screen.
 

@@ -11,13 +11,14 @@ gone. Silent, and wrong in the direction that hides itself.
 Needs Postgres; skips cleanly without it.
 """
 import json
-import os
 import uuid
 
 import pytest
 
 pytest.importorskip("pandas")
 pytest.importorskip("fastapi")
+
+from conftest import WRITE_HEADERS
 
 
 def _spec():
@@ -92,7 +93,7 @@ def test_auto_fetch_preserves_the_users_uploaded_outcome(client_and_scenario, mo
     import data_connectors
 
     cl, sid, main = client_and_scenario
-    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    key = WRITE_HEADERS
 
     # The user uploads their own outcome - no connector can produce this column.
     csv = "date,ed_visits\n" + "\n".join(f"2024-01-{d:02d},{100 + d}" for d in range(1, 29))
@@ -131,7 +132,7 @@ def test_all_seir_scenario_needs_no_explicit_mappings(client_and_scenario, monke
     from sqlalchemy import text
 
     cl, sid, main = client_and_scenario
-    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    key = WRITE_HEADERS
 
     spec = _spec()
     spec["data_template"]["columns"] = [
@@ -161,7 +162,7 @@ def test_nothing_to_fetch_is_an_explicit_error(client_and_scenario):
     from sqlalchemy import text
 
     cl, sid, main = client_and_scenario
-    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    key = WRITE_HEADERS
 
     spec = _spec()
     spec["data_template"]["columns"] = [
@@ -187,7 +188,7 @@ def test_an_unknown_frequency_is_refused_by_name(client_and_scenario, monkeypatc
     import data_connectors
 
     cl, sid, main = client_and_scenario
-    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    key = WRITE_HEADERS
     monkeypatch.setattr(data_connectors, "fetch_series",
                         lambda cid, params: pytest.fail("fetched with a frequency it cannot use"))
     r = cl.post(f"/scenarios/{sid}/model/data/auto-fetch", headers=key, json={
@@ -206,7 +207,7 @@ def test_the_outcome_is_kept_when_the_template_has_no_date_column(client_and_sce
     from sqlalchemy import text
 
     cl, sid, main = client_and_scenario
-    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    key = WRITE_HEADERS
     spec = _spec()
     spec["data_template"]["datetime_column"] = None
     spec["data_template"]["columns"] = [c for c in spec["data_template"]["columns"] if c["name"] != "date"]
@@ -232,7 +233,7 @@ def test_an_upload_refusal_speaks_the_interface_language(client_and_scenario):
     """A6-26: the upload's refusals were French whatever the interface; the screen shows
     them as they come."""
     cl, sid, main = client_and_scenario
-    key = {"x-api-key": os.getenv("WRITE_API_KEY", "test-write-key")}
+    key = WRITE_HEADERS
     r = cl.post(f"/scenarios/{sid}/model/data?lang=en", headers=key,
                 files={"file": ("notes.txt", "x", "text/plain")})
     assert r.status_code == 400 and r.json()["detail"].startswith("Only CSV and Excel")

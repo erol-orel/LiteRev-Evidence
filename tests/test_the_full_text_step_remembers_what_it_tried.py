@@ -24,7 +24,7 @@ pytest.importorskip("sqlalchemy")
 import main
 from api import additions as A
 from api import pipeline as P
-from conftest import ensure_document_columns
+from conftest import WRITE_HEADERS
 
 SID = "usr-wp10-fulltext-memory"
 IDS = (9861, 9862, 9863)
@@ -32,45 +32,12 @@ _LONG = ("Seroprevalence of H5N1 antibodies among exposed poultry workers was me
          "followed for two seasons, long enough to be scored.")
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
+def seeded(db_conn, monkeypatch, engine):
     """Three papers linked to a scenario, none with a full-text chunk; two without an
     abstract but with a DOI, each carrying a title-only chunk and a score."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     from api import relevance as R
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("doi", "TEXT"), ("external_id", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE"), ("fulltext_checked_at", "TIMESTAMP"),
-                         ("has_fulltext", "BOOLEAN DEFAULT FALSE"), ("open_access", "BOOLEAN"),
-                         # What the enrichment panel's counts read beside the full text.
-                         ("pico_attempts", "INTEGER DEFAULT 0"), ("pico_fulltext_attempted", "BOOLEAN DEFAULT FALSE"),
-                         ("metadata_attempts", "INTEGER DEFAULT 0")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        for col, typ in (("created_at", "TIMESTAMP DEFAULT now()"), ("chunk_index", "INTEGER DEFAULT 0"),
-                         ("content", "TEXT"), ("chunk_type", "TEXT"), ("chunk_weight", "DOUBLE PRECISION"),
-                         ("metadata_json", "JSONB")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -103,8 +70,6 @@ def seeded(db_conn, monkeypatch):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _checked(conn) -> dict:
@@ -353,7 +318,7 @@ def test_retry_recent_is_offered_on_the_endpoint_behind_the_key(monkeypatch):
         seen.append(kw)
         return {"fetched": 0, "not_available": 0, "errors": 0, "message": "0"}
     patch_app(monkeypatch, "fetch_fulltext_batch", _batch)
-    client, hdr = TestClient(main.app), {"X-API-Key": "test-write-key"}
+    client, hdr = TestClient(main.app), WRITE_HEADERS
     asked = {"scenario_id": SID, "wait": "true", "retry_recent": "true"}
     assert client.post("/fulltext/fetch", params=asked, headers=hdr).status_code == 200
     assert client.post("/fulltext/fetch", params={"scenario_id": SID, "wait": "true"}, headers=hdr).status_code == 200

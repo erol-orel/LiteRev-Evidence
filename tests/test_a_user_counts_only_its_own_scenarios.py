@@ -35,7 +35,6 @@ from api import core as C
 from api import corpus as CO
 from api import gesica as G
 from api import scenarios as SC
-from search_tables import ensure_search_tables
 
 MASTER = "test-write-key"
 A_KEY, B_KEY = "lrk_" + "C" * 43, "lrk_" + "D" * 43
@@ -62,8 +61,6 @@ def _purge(cur) -> None:
 def two_users(db_conn, monkeypatch):
     """Alice owns SA and folder FA, Bob owns SB and folder FB, the master key owns SM and a
     preset scenario; every scenario is running and has articles."""
-    with db_conn.cursor() as cur:
-        created_chunk_table = ensure_search_tables(cur)
     main._ensure_user_scenarios_table()
     monkeypatch.setenv("ACCESS_GATE", "1")
     monkeypatch.setattr(C, "WRITE_API_KEY", MASTER)
@@ -96,8 +93,6 @@ def two_users(db_conn, monkeypatch):
     yield TestClient(main.app)
     with db_conn.cursor() as cur:
         _purge(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE IF EXISTS document_chunk")
     C.forget_access_cache()
     CO.invalidate_dashboard()
 

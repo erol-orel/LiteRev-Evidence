@@ -36,12 +36,11 @@ from api import relevance as R
 from api import scenarios as S
 from api import schema_boot as SB
 from api import variables as V
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app, WRITE_HEADERS as HDR
 
 SID = "usr-wp08-one-pass"
 IDS = (9901, 9902, 9903)
 QUERY = "rsv AND wastewater"
-HDR = {"X-API-Key": "test-write-key"}
 #: The deployment's dimension (schema.sql, `vector(1536)`): on a database with pgvector the
 #: fallback writes these vectors back into a vector column, which takes no other length.
 DIM = 1536
@@ -88,46 +87,9 @@ class _ChatClient:
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, monkeypatch, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        main._ensure_scoring_tables()
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("score_attempts", "INTEGER DEFAULT 0"),
-                         ("score_last_error", "TEXT")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        # Without pgvector the chunk's vector is kept as text; a deployment's column is a
-        # vector and the write-back casts to it (`_chunk_embedding_is_vector`). The other
-        # columns the backfill writes, whatever fixture built the table before this one.
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        for col, typ in (("created_at", "TIMESTAMP DEFAULT now()"), ("chunk_index", "INTEGER DEFAULT 0"),
-                         ("content", "TEXT"), ("chunk_type", "TEXT")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("pipeline_done_at", "TIMESTAMP"), ("pipeline_done_sha", "VARCHAR(40)"),
-                         ("pipeline_done_read_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS variables_confirmed_at TIMESTAMP")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_score_pass WHERE scenario_id = %s", (SID,))
@@ -160,8 +122,6 @@ def seeded(db_conn, monkeypatch):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _chunk_state(conn) -> dict:
@@ -970,8 +930,6 @@ def test_one_column_dates_the_last_run_that_completed_and_the_sha_goes_with_it(s
     the extraction writes both; a move of the corpus after the run began reading withholds
     the sha, as at the end of the run."""
     from api.scenario_store import mark_corpus_moved
-    with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ")
     sha = S.pipeline_run_sha(SID, QUERY, "fr")
 
     def _state():
@@ -1058,8 +1016,6 @@ def test_a_pin_while_the_runs_extraction_still_runs_does_not_relaunch_it(seeded,
     reading, or an extraction stopped by the ceiling still relaunch."""
     import api.extraction as EX
     from api.scenario_store import mark_corpus_moved
-    with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_budget_paused_at TIMESTAMPTZ")
     _choose_threshold(seeded)
 
     def _the_extraction_is_still_running():
@@ -1294,9 +1250,6 @@ def test_a_question_or_a_kind_changed_during_the_run_is_not_recorded_as_read(see
     pin answered `up_to_date` on scores that answer the old question and on a run that
     never generated the variables (review of WP-08). The sha is taken before the scores
     and again at the end, and written only when both agree."""
-    with seeded.cursor() as cur:
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question TEXT")
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS scoring_question_by VARCHAR(16)")
     _choose_threshold(seeded)
     change = {"during_evidence": None, "during_actions": None}
 
