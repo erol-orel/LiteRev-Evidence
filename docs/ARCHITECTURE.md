@@ -708,7 +708,9 @@ helpers that exist today:
 A lean React 19 + Vite + TypeScript + Tailwind SPA. Deliberately minimal: **no
 router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
 **hand-rolled i18n** (no i18n dependency). The shell, its header and the search page are
-`frontend/src/App.tsx` (about 2,500 lines); the Scenarios and Corpus pages have a module each.
+`frontend/src/App.tsx` (about 1,800 lines), with the search page's results, progress and
+sub-queries in `frontend/src/components/search/`; the Scenarios and Corpus pages have a module
+each.
 The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 500
 lines), over one module per tab and section under `frontend/src/components/scenario/`, the
 largest `frontend/src/components/scenario/review/CorpusSection.tsx` (about 1,050 lines), with

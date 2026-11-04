@@ -33,7 +33,7 @@ from sqlalchemy import text
 import main
 from api.search import (_build_where, _prisma_identification_figures,
                         _reconcile_prisma_identification, excludes_preprints, preprint_sql)
-from frontend_sources import scenario_page_source
+from frontend_sources import scenario_page_source, search_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -138,7 +138,7 @@ def test_the_preprint_facet_ranks_by_relevance_and_says_its_total():
 # ── the interface (source pinned) ────────────────────────────────────────────
 
 def test_the_search_form_has_the_toggle_and_sends_it():
-    app = (ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+    app = search_page_source()
     assert "checked={excludePreprints}" in app
     # Plus aucun plafond ni mode : la recherche est exhaustive, et le serveur applique son
     # plafond.

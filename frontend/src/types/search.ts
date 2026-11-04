@@ -32,3 +32,33 @@ export interface SearchResult {
   inLocalDb?: boolean | null;
   [key: string]: unknown;
 }
+
+// The sort of the search page's list; those by year are the server's (`serverSortOf`,
+// App.tsx).
+export type SearchSort = "relevance" | "semantic" | "lexical" | "year_desc" | "year_asc";
+
+// The article opened beside the search page's list.
+export type DetailView = {
+  id: number | null;
+  title: string;
+  abstract: string;
+  excerpt: string;
+  source: string;
+  year: string;
+  url: string;
+  externalId: string;
+  projectContext: string;
+  sourceType: string;
+  disease: string;
+  scenario: string;
+  geography: string;
+  evidence: string;
+  chunkCount: number;
+  // Métadonnées « santé publique » + types normalisés (backend, vocabulaire contrôlé).
+  articleType: string;
+  studyDesign: string;
+  authors: string;
+  journal: string;
+  doi: string;
+  country: string;
+};

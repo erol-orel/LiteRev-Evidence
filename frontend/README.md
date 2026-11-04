@@ -39,7 +39,8 @@ repository root. Its captions and narration are in `demo/storyboard.json`; see
 
 ## Layout
 
-- `src/App.tsx` - shell, navigation, search page
+- `src/App.tsx` - shell, navigation, search page; `src/components/search/` - the search
+  page's results, progress and sub-queries, cut from it
 - `src/components/ScenariosView.tsx` - the scenario list; `src/components/StatsView.tsx` - the
   Corpus page (loaded on demand)
 - `src/components/ScenarioDetailPage.tsx` - the scenario page (loaded on demand): header, tab

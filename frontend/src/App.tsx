@@ -1,14 +1,12 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { ActionError } from "./components/ActionError";
 import { useAction } from "./lib/useAction";
 import { fetchActivity } from "./lib/api";
 import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
 import { stillKept, type Kept } from "./lib/keptFor";
 import {
-  Activity, BarChart2, BookOpen, Cloud, Download, ExternalLink, AlertTriangle, RefreshCw,
-  RotateCcw, Lock, KeyRound, PlayCircle, X,
+  Activity, BarChart2, BookOpen, Cloud, AlertTriangle, RotateCcw, Lock, KeyRound, PlayCircle, X,
 } from "lucide-react";
 import {
   fetchDocumentDetail, fetchGesicaScenarios, fetchCorpusStats, getYearBounds, getReadableExcerpt,
@@ -21,32 +19,31 @@ import {
   fetchUserScenarioPipelineStatus, fetchFolders, createFolder, updateFolder, deleteFolder,
   assignScenarioToFolder, hasApiKey, setApiKey, clearApiKey, ACCESS_KEY_REFUSED_EVENT, errorText,
   type UserScenario, type UserScenarioPipelineStatus, type ScenarioFolder, type SubQuery,
-  previewSearchFacets, type FacetPreviewResponse, exportRelevantArticles, exportScenarioCorpus,
-  downloadBlob, RELEVANT_EXPORT_FORMATS, type RelevantExportFormat, type ScenarioCorpus,
+  previewSearchFacets, type FacetPreviewResponse, type ScenarioCorpus,
 } from "./lib/api";
 import { pollDelay, pollJob, POLL_MAX_ERRORS, type PollHandle } from "./lib/poll";
 import { acceptProposal, keepEnteredQuery } from "./lib/queryProposal";
 import { QUESTION_MIN_CHARS, useScoringQuestion } from "./lib/useScoringQuestion";
 import { QueryProposal } from "./components/QueryProposal";
 import { SourcePlanPanel } from "./components/SourcePlanPanel";
-import { SearchRerankChip, SearchRerankNotice } from "./components/SearchRerank";
-import {
-  crossEncoderOnIn, scoringSteps, searchScoreTooltip, waitsForRefinedRanking,
-} from "./lib/crossEncoder";
+import { crossEncoderOnIn, waitsForRefinedRanking } from "./lib/crossEncoder";
 import { unrankedWarning } from "./lib/unranked";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { AdminMonitor } from "./components/AdminMonitor";
 import {
-  combinedQueryText, effectiveKind, looksBoolean, scenarioDisplayName, scenarioQueryText,
+  combinedQueryText, looksBoolean, scenarioDisplayName, scenarioQueryText,
   yearBoundsFilter, yearRangeOf, yearSliderBounds,
 } from "./lib/searchText";
-import type { SearchResult } from "./types/search";
+import type { DetailView, SearchResult, SearchSort } from "./types/search";
 import { AccessKeyScreen } from "./components/AccessKeyScreen";
 import { Backdrop } from "./components/Backdrop";
 import { moveFocusAmongTabs } from "./lib/a11y";
 import { useEscape } from "./lib/useEscape";
 import { type SavedSearch, type ScenarioListError, ScenariosView } from "./components/ScenariosView";
 import { readUrlParam, writeUrlParam } from "./lib/urlParams";
+import { SearchProgress } from "./components/search/SearchProgress";
+import { SearchResults } from "./components/search/SearchResults";
+import { SubQueriesPanel } from "./components/search/SubQueriesPanel";
 
 // Les cinq listes de filtres GESICA (type de source, maladie, type de scénario, zone,
 // catégorie de preuve) ont été retirées de la page de recherche : elles filtraient des
@@ -82,7 +79,6 @@ const SEARCH_TOP_N = 200;
 // Le tri de la liste. Ceux par année sont faits par le SERVEUR, sur le corpus entier :
 // trier dans le navigateur ne rangeait que les 200 articles téléchargés, les plus
 // pertinents, si bien que « Année ↓ » montrait les plus récents de ces 200-là.
-type SearchSort = "relevance" | "semantic" | "lexical" | "year_desc" | "year_asc";
 const serverSortOf = (s: SearchSort): "relevance" | "year_desc" | "year_asc" =>
   s === "year_desc" || s === "year_asc" ? s : "relevance";
 
@@ -108,82 +104,8 @@ function corpusToResults(corpus: ScenarioCorpus): SearchResult[] {
   }));
 }
 
-/** L'export de la page de recherche, fait par le SERVEUR : le jeu entier, pas les 200
- *  lignes de l'aperçu (l'ancien CSV/JSON n'exportait qu'elles, avec cinq colonnes héritées
- *  toujours vides). Deux jeux : les pertinents, que lisent les analyses, ou tout le
- *  corpus trouvé. Les six formats et les colonnes des exports du scénario. */
-function SearchExportMenu({ scenarioId, relevant, total }: {
-  scenarioId: string | null; relevant: number | null; total: number;
-}) {
-  const { t } = useI18n();
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const go = async (choice: string) => {
-    const [scope, format] = choice.split(":") as ["relevant" | "corpus", RelevantExportFormat];
-    if (!scenarioId || !format) return;
-    setBusy(true); setFailed(false);
-    try {
-      const { blob, filename } = scope === "corpus"
-        ? await exportScenarioCorpus(scenarioId, format)
-        : await exportRelevantArticles(scenarioId, format);
-      downloadBlob(blob, filename);
-    } catch {
-      setFailed(true);
-    } finally {
-      setBusy(false);
-    }
-  };
-  const fmt = (n: number | null) => (n == null ? "?" : n.toLocaleString());
-  return (
-    <span className="flex items-center gap-1.5" title={t("search.exportTitle")}>
-      {busy ? <RefreshCw size={12} className="animate-spin text-forest-300" /> : <Download size={12} className="text-forest-300" />}
-      <select value="" disabled={busy || !scenarioId} aria-label={t("search.exportTitle")}
-        onChange={(e) => { if (e.target.value) void go(e.target.value); }}
-        className="rounded-xl border border-white/10 bg-forest-950/80 px-2 py-1.5 text-xs text-forest-300 transition hover:border-white/20 focus:outline-none disabled:opacity-40">
-        <option value="">{busy ? t("scenarioDetail.corpus.exporting") : t("search.exportPlaceholder")}</option>
-        <optgroup label={t("search.exportRelevantGroup").replace("{n}", fmt(relevant))}>
-          {RELEVANT_EXPORT_FORMATS.map((f) => (
-            <option key={`relevant-${f}`} value={`relevant:${f}`}>{t(`scenarioDetail.corpus.exportFormats.${f}`)}</option>
-          ))}
-        </optgroup>
-        <optgroup label={t("search.exportCorpusGroup").replace("{n}", fmt(total))}>
-          {RELEVANT_EXPORT_FORMATS.map((f) => (
-            <option key={`corpus-${f}`} value={`corpus:${f}`}>{t(`scenarioDetail.corpus.exportFormats.${f}`)}</option>
-          ))}
-        </optgroup>
-      </select>
-      {failed && <span className="text-[10px] text-rose-300">{t("scenarioDetail.corpus.exportFailed")}</span>}
-    </span>
-  );
-}
-
 type AppTab = "search" | "scenarios" | "stats" | "terrain";
 const APP_TABS: readonly AppTab[] = ["search", "scenarios", "stats", "terrain"];
-
-type DetailView = {
-  id: number | null;
-  title: string;
-  abstract: string;
-  excerpt: string;
-  source: string;
-  year: string;
-  url: string;
-  externalId: string;
-  projectContext: string;
-  sourceType: string;
-  disease: string;
-  scenario: string;
-  geography: string;
-  evidence: string;
-  chunkCount: number;
-  // Métadonnées « santé publique » + types normalisés (backend, vocabulaire contrôlé).
-  articleType: string;
-  studyDesign: string;
-  authors: string;
-  journal: string;
-  doi: string;
-  country: string;
-};
 
 export default function App() {
   const { t, lang, setLang } = useI18n();
@@ -1680,141 +1602,9 @@ export default function App() {
                 {/* Recherche multi-sous-requêtes (avancé) : combine la requête
                     principale ci-dessus avec des sous-requêtes additionnelles, par
                     union (OU) ou intersection (ET). */}
-                <div className="mt-3">
-                  {extraQueries.length === 0 ? (
-                    <button
-                      type="button"
-                      onClick={() => setExtraQueries([{ kind: "auto", text: "" }])}
-                      className="text-xs text-brand-300 hover:text-brand-200 transition"
-                    >
-                      + {t("search.addSubQuery")}
-                    </button>
-                  ) : (
-                    <div className="rounded-2xl border border-white/10 bg-forest-950/40 p-3 space-y-2.5">
-                      <p className="text-xs text-forest-300">{t("search.combineHint")}</p>
-                      <div className="flex items-center gap-1.5 text-[11px]">
-                        <span className="text-forest-500">{t("search.combinator")}</span>
-                        {(["union", "intersection"] as const).map((c) => (
-                          <button
-                            key={c}
-                            type="button"
-                            onClick={() => setCombinator(c)}
-                            aria-pressed={combinator === c}
-                            className={`rounded-full border px-2 py-0.5 transition ${
-                              combinator === c
-                                ? "border-brand-400/60 bg-brand-500/20 text-brand-300"
-                                : "border-white/10 bg-white/5 text-forest-400 hover:text-white"
-                            }`}
-                          >
-                            {c === "union" ? t("search.combinatorUnion") : t("search.combinatorIntersection")}
-                          </button>
-                        ))}
-                      </div>
-                      {extraQueries.map((sq, i) => {
-                        const eff = effectiveKind(sq);
-                        const isAuto = sq.kind !== "boolean" && sq.kind !== "natural";
-                        // Apparier par TEXTE, pas par index : les facettes vides sont filtrées
-                        // côté requête, donc extraQueries[i] ≠ facets[i+1] s'il y a un trou.
-                        const fp = facetPreview?.facets?.find((f) => f.text === sq.text.trim());
-                        return (
-                          <div key={i} className="space-y-1">
-                            <div className="flex items-center gap-2">
-                              {/* Opérateur de CETTE facette vs le résultat courant (fold gauche→droite) :
-                                  OU (union) / ET (intersection). Défaut = combinateur global ; clic = bascule. */}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExtraQueries((prev) =>
-                                    prev.map((r, j) =>
-                                      j === i
-                                        ? { ...r, op: ((r.op ?? (combinator === "intersection" ? "and" : "or")) === "and" ? "or" : "and") }
-                                        : r,
-                                    ),
-                                  )
-                                }
-                                title={t("search.combinator")}
-                                className={`shrink-0 rounded-lg border px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wide transition ${
-                                  (sq.op ?? (combinator === "intersection" ? "and" : "or")) === "and"
-                                    ? "border-gold-400/40 bg-gold-500/15 text-gold-300"
-                                    : "border-brand-400/40 bg-brand-500/15 text-brand-300"
-                                }`}
-                              >
-                                {(sq.op ?? (combinator === "intersection" ? "and" : "or")) === "and" ? t("search.interShort") : t("search.unionShort")}
-                              </button>
-                              {/* Type détecté automatiquement ; clic = auto → Booléen → Naturel → auto */}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExtraQueries((prev) =>
-                                    prev.map((r, j) =>
-                                      j === i
-                                        ? { ...r, kind: r.kind === "auto" ? "boolean" : r.kind === "boolean" ? "natural" : "auto" }
-                                        : r,
-                                    ),
-                                  )
-                                }
-                                title={t("search.subQueryKindHint")}
-                                className={`shrink-0 rounded-lg border px-2 py-1.5 text-[10px] transition ${
-                                  eff === "boolean"
-                                    ? "border-brand-400/40 bg-brand-500/15 text-brand-300"
-                                    : "border-white/10 bg-white/5 text-forest-300 hover:text-white"
-                                }`}
-                              >
-                                {eff === "boolean" ? t("search.subQueryKindBoolean") : t("search.subQueryKindNatural")}
-                                <span className="ml-1 opacity-50">{isAuto ? t("search.subQueryAuto") : "✎"}</span>
-                              </button>
-                              <input
-                                value={sq.text}
-                                onChange={(e) =>
-                                  setExtraQueries((prev) =>
-                                    prev.map((r, j) => (j === i ? { ...r, text: e.target.value } : r)),
-                                  )
-                                }
-                                onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-                                placeholder={t("search.subQueryPlaceholder")}
-                                aria-label={t("search.subQueryPlaceholder")}
-                                className="min-w-0 flex-1 rounded-xl border border-white/10 bg-forest-950/80 px-3 py-2 text-sm text-white outline-none placeholder:text-forest-500 focus:border-brand-400"
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExtraQueries((prev) => prev.filter((_, j) => j !== i))
-                                }
-                                title={t("search.subQueryRemove")}
-                                aria-label={t("search.subQueryRemove")}
-                                className="shrink-0 px-1 text-sm text-forest-500 hover:text-rose-300 transition"
-                              >
-                                ✕
-                              </button>
-                            </div>
-                            {/* Traduction booléenne (si naturel) + compte lexical local */}
-                            {(eff === "natural" && fp?.boolean) || fp ? (
-                              <div className="pl-1 text-[10px] text-forest-400">
-                                {eff === "natural" && fp?.boolean && (
-                                  <span className="break-words">
-                                    <span className="opacity-60">{t("search.translatedTo")} </span>
-                                    <code className="font-mono text-brand-300/80">{fp.boolean}</code>
-                                    {fp ? "  ·  " : ""}
-                                  </span>
-                                )}
-                                {fp && <span className="opacity-70">{fp.count} {t("search.matchesInLibrary")}</span>}
-                              </div>
-                            ) : null}
-                          </div>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExtraQueries((prev) => [...prev, { kind: "auto", text: "" }])
-                        }
-                        className="text-xs text-brand-300 hover:text-brand-200 transition"
-                      >
-                        + {t("search.addSubQuery")}
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <SubQueriesPanel
+                  extraQueries={extraQueries} setExtraQueries={setExtraQueries} combinator={combinator}
+                  setCombinator={setCombinator} facetPreview={facetPreview} handleSearch={handleSearch} />
 
                 {/* Répartition lexicale : compte par facette + total union/intersection */}
                 {facetPreview && facetPreview.facets.length > 0 && (
@@ -1999,91 +1789,14 @@ export default function App() {
                 </div>
               )}
 
-              {loading && searchPhase !== 'idle' && (() => {
-                // Étapes de la recherche pilotées par la PHASE RÉELLE du backend
-                // (/populate/status), pas par un minuteur : le libellé affiché
-                // correspond donc à ce que fait réellement le serveur.
-                const liveSources = ["PubMed", "OpenAlex", "Crossref", "EuropePMC",
-                  ...(excludePreprints ? [] : ["Preprints (Europe PMC)"]),
-                  "Semantic Scholar", "DOAJ", "ClinicalTrials.gov", "CORE",
-                  ...(excludePreprints ? [] : ["arXiv"]), "OpenAIRE"];
-                const translating = searchPhase === 'translating';
-                const rankOf: Record<string, number> = { local: 1, federation: 2, scoring: 3, done: 4 };
-                const rank = searchBackendPhase ? rankOf[searchBackendPhase] : 0;
-                // Compteurs live par source (depuis /populate/status) pour rendre
-                // l'attente concrète : on voit les références arriver source par source.
-                const srcEntries = Object.entries(searchSourceProgress ?? {})
-                  .filter(([, n]) => (n as number) > 0)
-                  .sort((a, b) => (b[1] as number) - (a[1] as number));
-                const fetchedSoFar = srcEntries.reduce((a, [, n]) => a + (n as number), 0);
-                const steps: { label: string; done: boolean; active: boolean; hint?: string }[] = [
-                  { label: t("search.stepTranslate"), done: !translating, active: translating,
-                    hint: pendingProposal ? t("search.proposal.waiting") : undefined },
-                  { label: t("search.stepLocal"), done: !translating && rank > 1, active: !translating && rank <= 1 },
-                  ...(includeLive ? [{
-                    label: t("search.stepLive"),
-                    done: rank > 2,
-                    active: rank === 2,
-                    hint: rank === 2
-                      ? (fetchedSoFar > 0 ? `${fetchedSoFar} ${t("search.referencesFetched")}` : liveSources[searchElapsed % liveSources.length])
-                      : undefined,
-                  }] : []),
-                  // Le scoring, puis l'affinage par le cross-encoder : une étape tant qu'il est
-                  // allumé, aucune sinon, et le scoring garde alors sa coche (scoringSteps).
-                  ...scoringSteps(crossEncoderOn, rank, searchFinalizing, {
-                    scoring: t("search.stepScoring"), refine: () => t("search.stepRerank"),
-                  }),
-                ];
-                return (
-                  <div className="rounded-3xl border border-brand-400/20 bg-white/5 p-6">
-                    <div className="flex items-center justify-between">
-                      <p className="text-sm font-semibold text-white">{t("search.buildingCorpus")}</p>
-                      <span className="font-mono text-xs text-muted">{searchElapsed}s</span>
-                    </div>
-                    <ul className="mt-4 space-y-2.5">
-                      {steps.map((s, i) => (
-                        <li key={i} className="flex items-center gap-3 text-sm">
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                            {s.done ? (
-                              <span className="text-brand-300">✓</span>
-                            ) : s.active ? (
-                              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-brand-300/30 border-t-brand-300" />
-                            ) : (
-                              <span className="h-1.5 w-1.5 rounded-full bg-white/20" />
-                            )}
-                          </span>
-                          <span className={s.done ? "text-muted line-through decoration-white/20" : s.active ? "text-white" : "text-muted"}>
-                            {s.label}
-                            {s.hint && <span className="ml-1.5 text-emerald-300/70 tabular-nums">· {s.hint}</span>}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                    {/* Sources rejouées depuis le cache : dit pourquoi c'est rapide. */}
-                    {includeLive && (searchCachedSources?.length ?? 0) > 0 && (
-                      <p className="mt-3 text-[11px] text-brand-300/80">
-                        {t("search.sourcesFromCache").replace("{n}", String(searchCachedSources!.length))}
-                        <span className="text-faint"> · {searchCachedSources!.join(", ")}</span>
-                      </p>
-                    )}
-                    {/* Détail live par source pendant la fédération */}
-                    {includeLive && rank === 2 && srcEntries.length > 0 && (
-                      <div className="mt-3 flex flex-wrap gap-1.5">
-                        {srcEntries.map(([src, n]) => (
-                          <span key={src} className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2 py-0.5 text-[10px] text-emerald-300/80">
-                            {/* Figures of one width: the counts climb while the sources answer,
-                                and proportional digits made every chip jitter. */}
-                            {src}: <span className="font-semibold tabular-nums">{n as number}</span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    <p className="mt-4 text-[11px] leading-snug text-faint">
-                      {t("search.resultsWillAppear")}
-                    </p>
-                  </div>
-                );
-              })()}
+              {loading && searchPhase !== 'idle' && (
+                <SearchProgress
+                  includeLive={includeLive} excludePreprints={excludePreprints}
+                  crossEncoderOn={crossEncoderOn} pendingProposal={pendingProposal}
+                  searchPhase={searchPhase} searchElapsed={searchElapsed}
+                  searchBackendPhase={searchBackendPhase} searchSourceProgress={searchSourceProgress}
+                  searchCachedSources={searchCachedSources} searchFinalizing={searchFinalizing} />
+              )}
 
               {!loading && !error && !hasResults && !searchStillRunning && (
                 <div className="rounded-3xl border border-dashed border-white/10 bg-white/5 p-10 text-center text-forest-300">
@@ -2092,424 +1805,22 @@ export default function App() {
               )}
 
               {hasResults && (
-                <>
-                  <div className="flex items-center justify-between">
-                    <div className="space-y-1">
-                      <p className="text-sm text-forest-400">
-                        {(() => {
-                          // corpus.total inclut déjà les références live : pas d'addition.
-                          const total = searchTotalMatching ?? uniqueDocCount;
-                          return (
-                            <>
-                              {/* Le corpus ENTIER, sans « pertinents » : ce mot comptait
-                                  tout ce que la recherche a trouvé. Les pertinents ont leur
-                                  propre ligne, juste dessous. */}
-                              <span className="font-semibold text-white">{total.toLocaleString()}</span>{" "}
-                              {total > 1 ? t("search.documents") : t("search.document")}
-                              {" "}· {totalPages > 1 ? `${t("search.page")} ${page}/${totalPages}` : t("search.onePage")}
-                              {/* La liste est un aperçu : les premiers dans l'ordre choisi.
-                                  Elle disait aussi que « toutes les analyses » utilisent
-                                  les {total} : elles lisent les pertinents (ligne suivante). */}
-                              {total > dedupedResults.length && (
-                                <span className="text-forest-500"> · {t("search.topShown")
-                                  .replace("{n}", dedupedResults.length.toLocaleString())
-                                  .replace("{total}", total.toLocaleString())}</span>
-                              )}
-                            </>
-                          );
-                        })()}
-                      </p>
-                      {searchRelevantCount != null && !searchUnranked && (
-                        <p className="text-xs text-forest-400">
-                          {t("search.relevantCount").replace("{n}", searchRelevantCount.toLocaleString())}
-                        </p>
-                      )}
-                      {/* Le rerank tournait encore à l'affichage : l'ordre est provisoire,
-                          et le classement affiné est proposé quand il est prêt. Rien
-                          tant que le cross-encoder est éteint. */}
-                      <SearchRerankNotice
-                        on={crossEncoderOn} state={searchRerank}
-                        onReload={currentSearchSid ? () => {
-                          reloadSearchTop(currentSearchSid)
-                            .then(() => { setSearchRerank(null); setPage(1); })
-                            .catch(() => { /* le bouton reste, on peut réessayer */ });
-                        } : undefined} />
-                      {liveRefreshing && (
-                        <p className="flex items-center gap-2 text-xs text-emerald-300/80">
-                          <span className="h-3 w-3 animate-spin rounded-full border-2 border-emerald-300/30 border-t-emerald-300" />
-                          {refreshLabel ?? t("search.refreshingResults")}
-                        </p>
-                      )}
-                      {/* Corpus construit mais NON classé : dire que l'ordre affiché n'est
-                          pas un ordre de pertinence vaut mieux que le laisser croire. */}
-                      {searchUnranked && (
-                        <p className="flex items-start gap-2 rounded-lg border border-gold-500/30 bg-gold-500/10 px-3 py-2 text-xs text-gold-200">
-                          <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                          <span>{searchUnranked}</span>
-                        </p>
-                      )}
-                      {searchSourceBreakdown && Object.keys(searchSourceBreakdown).length > 0 && (() => {
-                        const localEntries = Object.entries(searchSourceBreakdown).filter(([k]) => !k.endsWith(" (live)"));
-                        const liveEntries = Object.entries(searchSourceBreakdown).filter(([k]) => k.endsWith(" (live)"));
-                        return (
-                          <>
-                            {localEntries.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10px] text-faint uppercase tracking-wider">{t("search.localBase")}</span>
-                                {localEntries.map(([src, count]) => (
-                                  <span key={src} className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-white/50">
-                                    {src}: <span className="font-semibold text-white/70">{count}</span>
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                            {liveEntries.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10px] text-emerald-500/60 uppercase tracking-wider">{t("search.liveApi")}</span>
-                                {liveEntries.map(([src, count]) => (
-                                  <span key={src} className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2 py-0.5 text-xs text-emerald-400/70">
-                                    {src.replace(" (live)", "")}: <span className="font-semibold text-emerald-300">{count}</span>
-                                  </span>
-                                ))}
-                                {searchLiveNewCount != null && searchLiveNewCount > 0 && (
-                                  <span className="text-[10px] text-emerald-500/50">+{searchLiveNewCount} {t("search.newReferences")}</span>
-                                )}
-                              </div>
-                            )}
-                          </>
-                        );
-                      })()}
-                      {(searchFulltextDocs != null || searchAbstractDocs != null) && (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[10px] text-faint uppercase tracking-wider">{t("search.content")}</span>
-                          <span className="rounded-lg border border-brand-500/20 bg-brand-500/10 px-2 py-0.5 text-xs text-brand-300">
-                            {t("search.fulltext")} <span className="font-semibold">{(searchFulltextDocs ?? 0).toLocaleString()}</span>
-                          </span>
-                          <span className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-white/50">
-                            {t("search.abstractOnly")} <span className="font-semibold text-white/70">{(searchAbstractDocs ?? 0).toLocaleString()}</span>
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowSaveDialog(true)}
-                        className="flex items-center gap-1.5 rounded-xl border border-gold-400/40 bg-gold-500/10 px-3 py-1.5 text-xs text-gold-300 transition hover:border-gold-400/70 hover:bg-gold-500/20"
-                        title={t("search.saveAsScenarioTooltip")}
-                      >
-                        <BookOpen size={12} />
-                        {t("search.saveAsScenario")}
-                      </button>
-                      <SearchExportMenu scenarioId={currentSearchSid} relevant={searchUnranked ? null : searchRelevantCount}
-                        total={searchTotalMatching ?? uniqueDocCount} />
-                    </div>
-                  </div>
-
-                  {/* Modal de sauvegarde comme scénario */}
-                  {showSaveDialog && (
-                    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-                      <div role="dialog" aria-modal="true" aria-labelledby="save-dialog-title" aria-describedby="save-dialog-desc"
-                        className="w-full max-w-md rounded-3xl border border-gold-400/30 bg-[rgb(var(--surface))] p-6 shadow-2xl">
-                        <h3 id="save-dialog-title" className="text-lg font-bold text-white mb-1">{t("search.saveAsScenario")}</h3>
-                        <p id="save-dialog-desc" className="text-sm text-white/60 mb-4">{t("search.saveDialogDesc")}</p>
-                        <input
-                          type="text"
-                          value={saveSearchName}
-                          onChange={e => setSaveSearchName(e.target.value)}
-                          onKeyDown={e => { if (e.key === "Enter") void saveAction.run(); }}
-                          placeholder={query}
-                          aria-labelledby="save-dialog-title"
-                          className="w-full rounded-2xl border border-white/10 bg-forest-950/80 px-4 py-3 text-white outline-none placeholder:text-forest-500 focus:border-gold-400 mb-4"
-                          // The dialog was just opened to type this name: the focus goes there.
-                          // eslint-disable-next-line jsx-a11y/no-autofocus
-                          autoFocus
-                        />
-                        <ActionError error={saveAction.error} className="mb-3 block" />
-                        <div className="flex gap-3 justify-end">
-                          <button
-                            type="button"
-                            onClick={closeSaveDialog}
-                            className="rounded-xl border border-white/10 px-4 py-2 text-sm text-white/60 hover:text-white transition"
-                          >
-                            {t("common.cancel")}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void saveAction.run()}
-                            disabled={saveAction.busy}
-                            className="rounded-xl bg-gold-400 px-4 py-2 text-sm font-semibold text-forest-950 hover:bg-gold-300 transition disabled:opacity-60"
-                          >
-                            {t("search.save")}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Sort controls */}
-                  <div className="flex flex-wrap items-center gap-2 mb-2 mt-1">
-                    <span className="text-xs text-forest-500">{t("search.sortBy")}</span>
-                    {([
-                      ["relevance", t("search.sortRelevance")],
-                      ["year_desc", t("search.sortYearDesc")],
-                      ["year_asc", t("search.sortYearAsc")],
-                    ] as [typeof sortBy, string][]).map(([val, label]) => (
-                      <button
-                        key={val}
-                        type="button"
-                        onClick={() => { setSortBy(val); setPage(1); }}
-                        aria-pressed={sortBy === val}
-                        className={`rounded-full border px-2.5 py-1 text-xs transition ${
-                          sortBy === val
-                            ? "border-brand-400/60 bg-brand-500/20 text-brand-300"
-                            : "border-white/10 bg-white/5 text-forest-400 hover:border-white/20 hover:text-white"
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* The list of results behind a boundary of its own: one malformed result
-                      leaves the search form, the filters and the sort above it in place. */}
-                  <ErrorBoundary resetKey={`${currentSearchSid ?? ""}:${page}:${sortBy}`} label="errorBoundary.resultsLabel">
-                  <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_380px]">
-                    <div className="space-y-4">
-                      {pagedResults.map((result) => (
-                        <article
-                          key={`${result.documentId}-${result.chunkIndex}-${result.content}`}
-                          className={`rounded-3xl border bg-white/5 p-5 shadow-2xl transition ${
-                            selectedResult?.id === result.id
-                              ? "border-brand-400/60"
-                              : "border-white/10 hover:border-brand-400/40"
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-4">
-                            <button
-                              type="button"
-                              onClick={() => loadDocumentDetail(result)}
-                              className="text-left"
-                            >
-                              <h3 className="text-xl font-semibold text-white hover:text-brand-300">
-                                {result.title}
-                              </h3>
-                            </button>
-                            {result.url && (
-                              <a
-                                href={result.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-sm text-white/80 hover:bg-white/10"
-                              >
-                                {t("search.source")}
-                                <ExternalLink size={14} />
-                              </a>
-                            )}
-                          </div>
-
-                          <div className="mt-3 flex flex-wrap gap-2 text-xs text-forest-400">
-                            {/* Score sémantique (cosinus) - calculé pour TOUS les documents
-                                affichés (la recherche attend la fin du scoring). */}
-                            {searchScoreType && searchScoreType !== 'none' && (
-                              <span className={`rounded-full px-2 py-1 ${
-                                searchScoreType === 'hybrid' ? 'bg-violet-500/20 text-violet-300' :
-                                searchScoreType === 'semantic' ? 'bg-blue-500/20 text-blue-300' :
-                                'bg-white/5'
-                              }`} title={searchScoreTooltip(crossEncoderOn, t)}>
-                                {searchScoreType === 'hybrid' ? '⊕' :
-                                 searchScoreType === 'semantic' ? '◎' :
-                                 '≡'} {(result.score ?? 0).toFixed(3)}
-                              </span>
-                            )}
-                            {/* Score de reranking (cross-encoder Cohere) quand présent - c'est
-                                LUI qui ordonne le sous-ensemble pertinent en tête de liste
-                                (échelle distincte du cosinus, d'où l'affichage des deux).
-                                Rien tant que le cross-encoder est éteint. */}
-                            <SearchRerankChip on={crossEncoderOn} score={result.rerankScore} />
-                            {/* Décomposition (hybride uniquement : sinon redondant avec le score global) */}
-                            {searchScoreType === 'hybrid' && result.semanticScore != null && (
-                              <span className="rounded-full bg-blue-500/10 px-2 py-1 text-blue-300 border border-blue-500/20" title={t("search.semanticTooltip")}>
-                                {t("search.semanticShort")} {(result.semanticScore).toFixed(2)}
-                              </span>
-                            )}
-                            {searchScoreType === 'hybrid' && result.lexicalScore != null && (
-                              <span className="rounded-full bg-amber-500/10 px-2 py-1 text-amber-300 border border-amber-500/20" title={t("search.lexicalTooltip")}>
-                                {t("search.lexicalShort")} {(result.lexicalScore).toFixed(2)}
-                              </span>
-                            )}
-                            {result.source && (
-                              <span className="rounded-full bg-white/5 px-2 py-1">
-                                {result.source}
-                              </span>
-                            )}
-                            {result.year && (
-                              <span className="rounded-full bg-white/5 px-2 py-1">
-                                {result.year}
-                              </span>
-                            )}
-
-                            {result.scenarioType && (
-                              <span className="rounded-full bg-violet-500/10 px-2 py-1 text-violet-200">
-                                {result.scenarioType}
-                              </span>
-                            )}
-                            {result.evidenceCategory && (
-                              <span className="rounded-full bg-forest-700/60 px-2 py-1 text-forest-300">
-                                {result.evidenceCategory}
-                              </span>
-                            )}
-                            {/* Badge couverture textuelle - basé sur hasFulltext
-                                (présence d'un chunk plein texte), pas sur chunkType
-                                qui n'est pas renseigné pour les résultats du corpus. */}
-                            <span className={`rounded-full px-2 py-1 border text-[11px] font-semibold ${
-                              result.hasFulltext
-                                ? 'bg-brand-500/10 border-brand-500/20 text-brand-400'
-                                : 'bg-forest-800/50 border-white/5 text-forest-500'
-                            }`} title={result.hasFulltext ? t("search.fulltextIndexed") : t("search.titleAbstractOnly")}>
-                              {result.hasFulltext ? t("search.fullTextBadge") : t("search.abstractBadge")}
-                            </span>
-                            {/* Provenance : récupéré en direct / nouvel ajout à ce corpus / déjà en base */}
-                            {result.isLive ? (
-                              <span className="rounded-full px-2 py-1 border text-[11px] bg-amber-500/10 border-amber-500/30 text-amber-300"
-                                    title={t("search.liveApiBadgeTooltip")}>
-                                {t("search.liveApiBadge")}
-                              </span>
-                            ) : result.isNew ? (
-                              <span className="rounded-full px-2 py-1 border text-[11px] bg-brand-500/10 border-brand-500/30 text-brand-300"
-                                    title={t("search.newBadgeTooltip")}>
-                                {t("search.newBadge")}
-                              </span>
-                            ) : (
-                              <span className="rounded-full px-2 py-1 border text-[11px] bg-emerald-500/10 border-emerald-500/20 text-emerald-300"
-                                    title={t("search.localBaseBadgeTooltip")}>
-                                {t("search.localBaseBadge")}
-                              </span>
-                            )}
-                            {/* Statut d'embedding (vectorisation) */}
-                            {result.isEmbedded != null && (
-                              <span className={`rounded-full px-2 py-1 border text-[11px] ${
-                                result.isEmbedded
-                                  ? 'bg-violet-500/10 border-violet-500/20 text-violet-300'
-                                  : 'bg-forest-800/50 border-white/5 text-forest-500'
-                              }`} title={result.isEmbedded ? t("search.embeddedTooltip") : t("search.notEmbeddedTooltip")}>
-                                {result.isEmbedded ? t("search.embedded") : t("search.notEmbedded")}
-                              </span>
-                            )}
-                          </div>
-
-                          <p className="mt-4 text-sm leading-6 text-white/80">
-                            {result.highlight || result.content}
-                          </p>
-                          {/* The "Relevant / Not relevant / Uncertain" tags that stood here saved
-                              nothing: a choice held in this page's memory, gone on reload, read
-                              by no analysis. An article is judged on the scenario's Review tab,
-                              where the decision is saved with its reason (WP-21). */}
-                        </article>
-                      ))}
-
-                      {totalPages > 1 && (
-                        <div className="flex items-center justify-center gap-2 pt-2">
-                          <button
-                            type="button"
-                            disabled={page === 1}
-                            onClick={() => setPage((p) => p - 1)}
-                            className="rounded-xl border border-white/10 px-4 py-2 text-sm text-forest-300 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            {t("search.previous")}
-                          </button>
-                          <span className="text-sm text-forest-400">
-                            {page} / {totalPages}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={page === totalPages}
-                            onClick={() => setPage((p) => p + 1)}
-                            className="rounded-xl border border-white/10 px-4 py-2 text-sm text-forest-300 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            {t("search.next")}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    <aside className="2xl:sticky 2xl:top-8 2xl:self-start">
-                      <div className="min-h-[220px] rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-                        {!selectedResult ? (
-                          <div className="text-sm leading-6 text-forest-300">
-                            {t("search.clickResult")}
-                          </div>
-                        ) : detailLoading ? (
-                          <div className="text-sm leading-6 text-forest-300">
-                            {t("search.loadingFullDocument")}
-                          </div>
-                        ) : (
-                          <div className="space-y-5 text-sm text-white/80">
-                            <div>
-                              <p className="text-xs uppercase tracking-[0.2em] text-brand-300">
-                                {t("search.selectedArticleDetail")}
-                              </p>
-                              <h2 className="mt-2 text-xl font-semibold text-white">
-                                {detailView?.title}
-                              </h2>
-                            </div>
-
-                            {detailView?.url && (
-                              <div>
-                                <a
-                                  href={detailView.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-sm text-white/80 hover:bg-white/10"
-                                >
-                                  {t("search.openSource")}
-                                  <ExternalLink size={16} />
-                                </a>
-                              </div>
-                            )}
-
-                            <section>
-                              <h3 className="mb-2 font-medium text-white">{t("search.excerpt")}</h3>
-                              <p className="rounded-2xl border border-white/10 bg-white/5 p-4 leading-6">
-                                {detailView?.excerpt || "-"}
-                              </p>
-                            </section>
-
-                            <section>
-                              <h3 className="mb-2 font-medium text-white">{t("search.abstract")}</h3>
-                              <p className="rounded-2xl border border-white/10 bg-white/5 p-4 leading-6">
-                                {detailView?.abstract || "-"}
-                              </p>
-                            </section>
-
-                            <section>
-                              <h3 className="mb-2 font-medium text-white">{t("search.metadata")}</h3>
-                              <dl className="grid grid-cols-1 gap-3 rounded-2xl border border-white/10 bg-white/5 p-4">
-                                {/* Recentré « santé publique » : type d'article + devis
-                                    normalisés, condition, zone/pays, niveau de preuve, puis
-                                    bibliographie (auteurs, revue, année, source, DOI). Retirés :
-                                    ids internes (ID, external id, projet, chunks) et le champ
-                                    Scénario (orienté urgence/EMS). */}
-                                <div><dt className="text-forest-400">{t("search.metaType")}</dt><dd>{detailView?.articleType}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaStudyDesign")}</dt><dd>{detailView?.studyDesign}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaDisease")}</dt><dd>{detailView?.disease}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaGeography")}</dt><dd>{detailView?.geography}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaCountry")}</dt><dd>{detailView?.country}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaEvidence")}</dt><dd>{detailView?.evidence}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaAuthors")}</dt><dd>{detailView?.authors}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaJournal")}</dt><dd>{detailView?.journal}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaYear")}</dt><dd>{detailView?.year}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaSource")}</dt><dd>{detailView?.source}</dd></div>
-                                <div><dt className="text-forest-400">{t("search.metaDoi")}</dt><dd>{detailView?.doi && detailView.doi !== "-" ? <a href={`https://doi.org/${detailView.doi}`} target="_blank" rel="noopener noreferrer" className="text-brand-300 hover:underline">{detailView.doi}</a> : "-"}</dd></div>
-                              </dl>
-                            </section>
-                          </div>
-                        )}
-                      </div>
-                    </aside>
-                  </div>
-                  </ErrorBoundary>
-                </>
+                <SearchResults
+                  crossEncoderOn={crossEncoderOn} query={query} detailLoading={detailLoading}
+                  selectedResult={selectedResult} page={page} setPage={setPage}
+                  saveSearchName={saveSearchName} setSaveSearchName={setSaveSearchName}
+                  setShowSaveDialog={setShowSaveDialog} showSaveDialog={showSaveDialog}
+                  currentSearchSid={currentSearchSid} searchSourceBreakdown={searchSourceBreakdown}
+                  searchTotalMatching={searchTotalMatching} searchRelevantCount={searchRelevantCount}
+                  searchRerank={searchRerank} setSearchRerank={setSearchRerank}
+                  searchFulltextDocs={searchFulltextDocs} searchAbstractDocs={searchAbstractDocs}
+                  searchLiveNewCount={searchLiveNewCount} searchScoreType={searchScoreType}
+                  liveRefreshing={liveRefreshing} refreshLabel={refreshLabel}
+                  searchUnranked={searchUnranked} sortBy={sortBy} setSortBy={setSortBy}
+                  reloadSearchTop={reloadSearchTop} dedupedResults={dedupedResults}
+                  uniqueDocCount={uniqueDocCount} totalPages={totalPages} pagedResults={pagedResults}
+                  loadDocumentDetail={loadDocumentDetail} saveAction={saveAction}
+                  closeSaveDialog={closeSaveDialog} detailView={detailView} />
               )}
             </section>
           </div>
