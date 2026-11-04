@@ -15,8 +15,8 @@ render them inline.
 > - **RAG** (Retrieval-Augmented Generation) - answer a question by first
 >   *retrieving* the most relevant chunks, then asking an LLM to answer *using
 >   only those chunks*.
-> - **Rerank** - a second, more precise model that re-orders an already-shortlisted
->   set of results (here: Cohere).
+> - **Rerank** - a second model that re-orders an already-shortlisted set of results
+>   (here: Cohere's cross-encoder, off by default, see §2).
 > - **PRISMA** - the standard reporting flow for a systematic literature review
 >   (how many papers were found → screened → included).
 > - **PICO** - a way to summarize a clinical study: Population, Intervention,
@@ -49,9 +49,10 @@ and the **data + external services** it depends on.
 graph TD
     U[Browser: React SPA] -->|HTTPS, calls /api/*| N[nginx: TLS + reverse proxy]
     N -->|strips /api, proxies to localhost:8000| A[FastAPI app - api package, main:app on uvicorn]
-    A -->|SQL + vector search| DB[(PostgreSQL 15 + pgvector)]
+    A -->|SQL + vector search| DB[(PostgreSQL 14 + pgvector)]
     A -->|embeddings + chat| OAI[OpenAI API]
-    A -->|rerank| CO[Cohere API]
+    A -->|chat, when the admin panel chooses it| ANT[Anthropic API]
+    A -.->|rerank, off by default| CO[Cohere API]
     A -->|fetch papers| LIT[Literature sources: PubMed, OpenAlex, Crossref, EuropePMC, preprints]
     A -->|live context| TER[Terrain feeds: Open-Meteo, geo, epidemic, ...]
 ```
@@ -62,9 +63,12 @@ graph TD
   frontend, and reverse-proxies `/api/*` to the backend, removing the `/api`
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
-- **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: ~21k
-  lines in 32 domain modules (§5), 157 routes, no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
-  `localhost:8000`.
+- **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
+  60,000 lines of Python in the `api` package, 53 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 261 routes (one per method and path of `main.app.routes`),
+  no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
+  `127.0.0.1:8000`. These figures are counted from the code by
+  `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
 - **PostgreSQL + pgvector** - the single source of truth (papers, chunks,
   embeddings, scenarios, screening, settings). Lives on a *separate* host.
   Lexical corpus membership (which papers a boolean query matches) runs on
@@ -80,10 +84,18 @@ graph TD
   gpt-5 generation refuses the `max_tokens` and the free `temperature` that the gpt-4
   generation required; `POST /llm-selftest` (write key) proves the resolved models
   answer.
-- **Cohere** - reranking (`rerank-v3.5`), optional (no-op without the key).
+- **Anthropic** - the chat roles (bulk, write, chat) when the admin panel switches
+  `LLM_PROVIDER` to it; the embeddings always stay on OpenAI (docs/ops-runbook.md,
+  section 10b).
+- **Cohere** - the cross-encoder rerank (`rerank-v3.5`), **off by default**
+  (`COHERE_RERANK_ENABLED`): measured on a partner's screening decisions it ranked worse
+  than the free cosine, so it spends nothing while off, key or no key
+  (docs/ops-runbook.md, section 16).
 - **Literature sources** - public APIs queried live when building a corpus.
-- **Terrain feeds** - live situational data (weather, geo, epidemic signals…)
-  for the "Terrain" dashboard.
+- **Terrain feeds** - public services asked for the "Terrain" tab, a demonstration under an
+  "illustrative data, no live feed" banner (or hidden: `TERRAIN_TAB`, docs/ops-runbook.md,
+  section 28): Open-Meteo, OSRM, Overpass and the Sentinelles network, each answer kept ten
+  minutes per rounded point.
 
 ---
 
@@ -106,8 +118,8 @@ erDiagram
         text abstract
         int year
         text source
-        text scenario_type "legacy single-scenario (Way A)"
-        text screening_status "global; being moved per-scenario"
+        text scenario_type "legacy (Way A), read by no request"
+        text screening_status "legacy global, written by nothing"
         bool is_duplicate
         bigint canonical_id FK
     }
@@ -120,11 +132,11 @@ erDiagram
         tsvector search_vector "full-text index"
     }
     article_scenarios {
-        bigint document_id PK
         text scenario_id PK "= user_scenarios.id (soft)"
+        bigint document_id PK
         float similarity_score "cosine; NULL = unscored"
         float rerank_score
-        text screening_status "per-scenario (new home)"
+        text screening_status "the review's decision, the only one read"
         int cluster_id
     }
     user_scenarios {
@@ -145,8 +157,10 @@ erDiagram
 
 - **`literature_document`** - one row per paper (title, abstract, year, source,
   DOI, quality score, dedup fields). `scenario_type` is a *legacy* single-scenario
-  tag stamped at ingestion (see §8). `screening_status` here is the *global*
-  include/exclude decision, currently being migrated to per-scenario.
+  tag, written only when a caller of `POST /documents` passes it and read by no request
+  since 4 November 2026 (§8). `screening_status` here is the *legacy global* decision:
+  written by nothing since Migration 2, read only by `/ask`, and by `/ask/stream` when it
+  is given no scenario.
 - **`document_chunk`** - the searchable pieces of each paper. **Chunk model:**
   exactly **one `title_abstract` chunk per document** (chunk_index 0, inserted
   idempotently) plus **N `fulltext_section` chunks** (one per section, re-created
@@ -188,9 +202,9 @@ erDiagram
 - **`article_scenarios`** - the heart of the model: the **many-to-many** join that
   says "this document belongs to this scenario, with this relevance score." One
   document can be scored into many scenarios. Composite primary key
-  `(document_id, scenario_id)`. It carries the *scored membership*
-  (`similarity_score`, `rerank_score`), the **per-scenario screening decision**
-  (`screening_status`/`reason`/`notes`/`screened_at`), and clustering
+  `(scenario_id, document_id)`. It carries the *scored membership*
+  (`similarity_score`, `rerank_score`), the **screening decision of that review**, the
+  only one any screen reads (`screening_status`/`reason`/`notes`/`screened_at`), and clustering
   (`cluster_id`, `cluster_label`). The link to `user_scenarios` is by convention
   (`scenario_id = user_scenarios.id`), not a hard DB foreign key.
 - **`user_scenarios`** - one row per scenario: its `query`, search `mode`,
@@ -208,7 +222,7 @@ erDiagram
   language keeps the UMAP/HDBSCAN structure and regenerates only the summaries.
   The **language of the interface that starts the work is forwarded** (`?lang=`)
   by the search (`/populate`), the pin (`PATCH pinned`, `POST /user-scenarios`)
-  and the rebuild (`POST /pipeline`) to the launchers and down to every pipeline
+  and the rebuild (`POST /user-scenarios/{id}/pipeline`) to the launchers and down to every pipeline
   step: cluster summaries, evidence brief, variables and model specification,
   recommended actions (a pipeline step of its own) are all produced in that
   language, so no tab generates anything at its first opening. The clustering and
@@ -321,19 +335,54 @@ erDiagram
   too. PICO fields are extracted once per article in the article's language and
   are not translated per toggle.
 
-> **Schema note (real, worth knowing):** the DDL is split across `schema.sql`
-> (`literature_document`, `document_chunk`, `article_scenarios`, `llm_usage`,
-> `document_search`, `alembic_version`), the startup DDL of `api/schema_boot.py`
-> (`STARTUP_SCHEMA`, run when the module is imported: `article_scenarios` again for a
-> database built without `schema.sql`, `scenario_settings`, the tables of the source
-> cache, the resume cursor, the alerts, the questions, the NUTS regions, ReliefWeb and
-> the predictive half, and the columns of the other modules), a few modules that still
-> create their own tables at import (`user_scenarios` and its folders in `scenarios`,
-> `learning`, `additions`, `review_import`, `extraction_review`, the double-blind
-> registry), and Alembic. Every one of them runs before the first request: no route
-> writes DDL (WP-17). `article_scenarios` was long created by no file of the repo (it was
-> hand-applied on the production DB, see `archive/AUDIT_REPORT.md`): treat the *live*
-> DB as the source of truth for the columns it carries.
+> **Schema note (real, worth knowing):** the code creates 36 tables, and no single file
+> holds them all. A fresh database gets 33 of them from `schema.sql` plus the startup DDL;
+> the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
+> sections 21 and 26). Every one of these runs before the first request: no
+> route writes DDL (WP-17). `article_scenarios` was long created by no file of the repo
+> (it was hand-applied on the production DB, see `archive/AUDIT_REPORT.md`); `schema.sql`
+> and `api/schema_boot.py` both create it now, and the startup DDL adds to each table the
+> columns the other modules read. Alembic (`alembic/versions/`) still carries the historical
+> migrations; the startup DDL is what guarantees the schema.
+>
+> | Table | Created by |
+> |---|---|
+> | `alembic_version` | `schema.sql` |
+> | `alert_subscriptions` | `api/schema_boot.py` |
+> | `api_users` | `api/scenarios.py` |
+> | `article_scenarios` | `schema.sql`, `api/schema_boot.py` |
+> | `document_chunk` | `schema.sql` |
+> | `document_merge_link_log` | `api/schema_boot.py`, at the first merge |
+> | `document_merge_log` | `api/schema_boot.py`, at the first merge |
+> | `document_merge_ref_log` | `api/schema_boot.py`, at the first merge |
+> | `document_param_terms` | `api/param_terms.py` |
+> | `document_search` | `schema.sql`, `lexical_search.py` |
+> | `double_blind_audit` | `api/double_blind.py` |
+> | `double_blind_suggested` | `api/double_blind.py` |
+> | `extraction_review` | `api/extraction_review.py` |
+> | `geo_nuts` | `api/schema_boot.py` |
+> | `literature_document` | `schema.sql` |
+> | `llm_usage` | `schema.sql`, `llm_usage.py` |
+> | `reliefweb_quota` | `api/schema_boot.py` |
+> | `runtime_setting` | `runtime_settings.py` |
+> | `runtime_setting_change` | `runtime_settings.py` |
+> | `scenario_additions` | `api/additions.py` |
+> | `scenario_decision_import` | `api/review_import.py` |
+> | `scenario_learning` | `api/learning.py` |
+> | `scenario_model_dataset` | `api/schema_boot.py` |
+> | `scenario_model_run` | `api/schema_boot.py` |
+> | `scenario_question` | `api/schema_boot.py` |
+> | `scenario_reviewer` | `api/double_blind.py` |
+> | `scenario_score_pass` | `api/schema_boot.py` |
+> | `scenario_settings` | `api/schema_boot.py` |
+> | `schema_migration` | `api/schema_boot.py` |
+> | `search_strategy_cache` | `api/scenarios.py` |
+> | `situation_report` | `api/schema_boot.py` |
+> | `situation_report_scenarios` | `api/schema_boot.py` |
+> | `source_fetch_cursor` | `api/schema_boot.py` |
+> | `source_query_cache` | `api/schema_boot.py` |
+> | `user_scenario_folders` | `api/scenarios.py` |
+> | `user_scenarios` | `api/scenarios.py` |
 
 ---
 
@@ -343,11 +392,11 @@ Three concrete journeys.
 
 ### 4a. A search (which really creates a scenario)
 
-Counter-intuitively, the "Search" tab does **not** call a one-shot `/search`
+Counter-intuitively, the "Search" tab does **not** call a one-shot search
 endpoint. In the UI, running a search **creates a scenario and populates its
-corpus** - so every search becomes a reusable, screenable corpus. (The raw
-`POST /search` endpoint still exists - hybrid keyword+vector over the whole
-corpus - and is used internally / by the deploy smoke test.)
+corpus** - so every search becomes a reusable, screenable corpus. (There is no
+one-shot route any more: the raw `POST /search` was retired, and the deploy's smoke
+test reads `/corpus/fulltext-stats` instead.)
 
 ```mermaid
 sequenceDiagram
@@ -390,9 +439,9 @@ those only (`ingest_live_records`), then starts the scoring of the new links.
 
 Once a corpus exists, you screen papers in/out. The write is **per-scenario**:
 it records the decision on the `(scenario_id, document_id)` row in
-`article_scenarios` (via `_write_ars_screening`) and, for now, also keeps the
-global `literature_document.screening_status` in sync (a transitional dual-write,
-see §8). PRISMA counts and the "relevant" subset then reflect that decision.
+`article_scenarios` (via `_write_ars_screening`), and nowhere else: the global
+`literature_document.screening_status` is no longer written (§8). PRISMA counts and
+the "relevant" subset then reflect that decision, in that review only.
 
 ```mermaid
 sequenceDiagram
@@ -401,11 +450,10 @@ sequenceDiagram
     participant DB as Postgres
 
     B->>API: GET /user-scenarios/{id}/corpus
-    API->>DB: JOIN article_scenarios, COALESCE(per-scenario, global) screening
+    API->>DB: JOIN article_scenarios, the link's screening_status
     API-->>B: corpus with similarity_score + screening badges
     B->>API: POST /user-scenarios/{id}/articles/{aid}/screen (included/excluded)
     API->>DB: UPDATE article_scenarios (screening_status, reason, notes)
-    API->>DB: UPDATE literature_document (global, transitional)
     API-->>B: ok
     B->>API: GET /user-scenarios/{id}/prisma
     API->>DB: count identification / above-threshold / included / excluded
@@ -457,47 +505,64 @@ for the scripts, tools and tests.
 
 | Module | What it holds |
 |---|---|
-| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), `require_api_key`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
+| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), the key gate of every route (`access_refusal`: the master key, a user key on its own scenarios), `require_api_key`, `require_admin_key`, `redact_keys`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
+| `study_design` | one controlled vocabulary of study designs and one GRADE scale for the whole app, the legacy free text still parsed |
+| `pico_map` | the per-article map of the house rule: what each article is asked for its PICO and main finding, what is kept, which text the model reads |
+| `param_terms` | the terms that measure an epidemiological parameter, and the per-article flag (`document_param_terms`) the threshold curve and the candidate scan join |
 | `documents` | `DocumentIn`/`ChunkIn`, resilient embeddings, `sanitize_db_text`, quality score, document detail and evidence summary, quality recompute |
-| `scenario_store` | `_get_user_scenario_or_404`, `_get_scenario_threshold` (the lookups every domain needs) |
+| `scenario_store` | `_get_user_scenario_or_404`, `_get_scenario_threshold`, and the predicates written once that every domain reads (below, "Written once") |
 | `schema_boot` | the startup DDL (`STARTUP_SCHEMA`, every table and column a request reads), the performance indexes, `startup_event` (run by the app's lifespan) and the background enrichment worker |
-| `system` | `/health`, `/llm-usage` |
-| `search` | Boolean parsing and SQL, lexical matching, multi-facet corpus membership, PRISMA identification figures, duplicate SQL, search strategy and facet preview |
-| `sources` | live fetchers and parsers of the literature sources, federated search, `_ingest_doc_direct`, `/sources/health` |
+| `system` | `/health`, `/llm-usage`, `/llm-selftest` |
+| `search` | Boolean parsing and SQL, lexical matching, multi-facet corpus membership, PRISMA identification figures, duplicate SQL, search strategy, scoring question and facet preview, `FEDERATION_SOURCES` |
+| `sources` | live fetchers and parsers of the literature sources, federated search, the live panel, `_ingest_doc_direct`, `/sources/health`, `/search/limits`, `openalex_params` |
 | `corpus` | corpus and full-text statistics, the year bounds of the library (`/corpus/year-bounds`), maintenance, embed-pending, deduplication status |
-| `enrichment` | batch PICO / metadata / full-text enrichment and its status |
-| `gesica` | catalogue metadata, stats, listing, detail and corpus of built-in scenarios, `_get_scenario_name` |
+| `fulltext_check` | is a downloaded text the paper: the checks run before any text is stored, and the relabelling of the landing pages stored before (`/admin/fulltext/flag-refused`) |
+| `enrichment` | batch PICO / metadata / full-text enrichment, the main-finding pass, and their status |
+| `gesica` | catalogue metadata, listing, detail and corpus of built-in scenarios, `_get_scenario_name` |
 | `terrain` | `/terrain/*` field data |
 | `living_review` | living review status, run and trigger |
 | `clustering` | clustering jobs, UMAP/HDBSCAN core (UMAP in a process of its own, `api/umap_projection.py`, outside `api.MODULES`), visualisation cache, per-language summaries, endpoints |
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
-| `double_blind` | double-blind decisions, conflicts, Cohen's kappa; the queue follows `learned_score` once a model is trained |
-| `learning` | the queue learns from the decisions: after them, a logistic regression on the scenario's decided articles (stored embeddings, read in binary, else TF-IDF) scores every article (`article_scenarios.learned_score`), `scenario_learning` keeps its state, `/learned-ranking` reports what it still expects and the below-threshold articles it would include. In the background a scenario retrains at most once per 30 s, not at all when nothing it reads changed, and its matrix is kept in memory between two retrainings |
-| `review_import` | the decisions of a review screened elsewhere: a screening export read BY COLUMN NAME (a model is asked only which column is which, and its proposal is confirmed by a person before anything is applied), matched to the corpus by DOI, PMID then normalised title, applied with their reasons, never overwriting a decision made here unless asked, and undoable (`scenario_decision_import` keeps what each row was before) |
-| `additions` | papers added by hand from uploaded files (PDF read with pdftotext and completed from Crossref; RIS, BibTeX, nbib, CSV, Excel parsed here): the same ingestion as a search result, a link to the scenario remembered in `scenario_additions` (a later search keeps it, `_set_scenario_corpus`; the PRISMA card counts it, `kept_added_links`), optional inclusion by hand, the cosine scoring started at once |
-| `alerts` | alert subscriptions, digests, SMTP |
-| `scenarios` | `user_scenarios` DDL, CRUD, folders, detail, corpus endpoint, populate/pipeline launchers and job dicts, counts, activity, embedding status, model status |
-| `pipeline` | `_run_user_scenario_populate`, `_run_user_scenario_full_pipeline`, the full-pipeline endpoint |
-| `relevance` | semantic scoring, Cohere cross-encoder rerank, `scenario_settings`, `_get_above_threshold_articles`, rerank and settings endpoints, corpus rebuild, chunk backfill |
-| `exports` | the relevant articles of a scenario, or a subset, as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export` and the subset exports; pure generator formatters, rows streamed from one snapshot, the workbook written to a spooled file) |
-| `variables` | variables and model spec from the evidence, per-language localisation, and the **targeted extraction of the epidemiological parameters** (`params_mentioned`, `_parameter_candidate_articles`, `extract_epidemic_observations`, `merge_epidemic_observations`, `/epidemic-parameters/{candidates,extract}`) |
-| `review` | screening progress, PRISMA flow, PICO stats / bulk / per article, per-article screening |
-| `evidence` | evidence brief (structured, LLM, PDF) |
-| `assistant` | `/ask`, `/ask/stream`, `/ask/stream/filtered`, scenario RAG |
+| `double_blind` | double-blind decisions, conflicts, Cohen's kappa, `_write_ars_screening` (every screening decision goes through it); the queue follows `learned_score` once a model is trained |
+| `alerts` | alert subscriptions, digests (the articles a scenario's links gained since the last one), SMTP |
+| `scenarios` | `user_scenarios` DDL, CRUD, folders, owners and user keys, detail, corpus endpoint, populate/pipeline launchers and job dicts, counts, activity, embedding status, model status, the failed sources and their reruns |
+| `pipeline` | `_run_user_scenario_populate`, `_run_user_scenario_full_pipeline`, the full-text download, the full-pipeline endpoint |
+| `relevance` | semantic scoring, the Cohere cross-encoder rerank (off by default), `scenario_settings`, `_get_above_threshold_articles`, the threshold curve, rerank and settings endpoints, corpus rebuild, chunk backfill |
 | `digest` | `corpus_digest`: the whole-corpus aggregation in SQL (no LLM, no sampling) that every generator writes over, plus `digest_to_prompt` and `digest_coverage_note` |
-| `model_spec` | spec proposals, validation, outcome templates, edits |
+| `exports` | the relevant articles of a scenario, or a subset, as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export` and the subset exports; pure generator formatters, rows streamed from one snapshot, the workbook written to a spooled file) |
+| `review` | screening progress, PRISMA flow, PICO stats / bulk / per article, per-article screening |
+| `learning` | the queue learns from the decisions: after them, a logistic regression on the scenario's decided articles (stored embeddings, read in binary, else TF-IDF) scores every article (`article_scenarios.learned_score`), `scenario_learning` keeps its state, `/learned-ranking` reports what it still expects and the below-threshold articles it would include. In the background a scenario retrains at most once per 30 s, not at all when nothing it reads changed, and its matrix is kept in memory between two retrainings |
+| `additions` | papers added by hand from uploaded files (PDF read with pdftotext and completed from Crossref; RIS, BibTeX, nbib, CSV, Excel parsed here): the same ingestion as a search result, a link to the scenario remembered in `scenario_additions` (a later search keeps it, `_set_scenario_corpus`; the PRISMA card counts it, `kept_added_links`), optional inclusion by hand, the cosine scoring started at once; the abstracts a title-only record lacks |
+| `review_import` | the decisions of a review screened elsewhere: a screening export read BY COLUMN NAME (a model is asked only which column is which, and its proposal is confirmed by a person before anything is applied), matched to the corpus by DOI, PMID then normalised title, applied with their reasons, never overwriting a decision made here unless asked, and undoable (`scenario_decision_import` keeps what each row was before) |
+| `subsets` | narrowing a corpus by cluster or by concept, written as exclusions on the scenario's own links (so PRISMA and every extraction see it), previewed, exported and undoable |
+| `evidence` | evidence brief (structured, LLM, PDF), evidence gaps |
+| `report` | the evidence brief as a citable document: inline citations, numbered references, figures, no LLM call of its own |
+| `assistant` | `/ask`, `/ask/stream`, `/ask/stream/filtered`, scenario RAG |
+| `questions` | the questions asked of a scenario, kept with their scope, date and sources, exportable, and able to propose a change to the scenario |
+| `variables` | variables and model spec from the evidence, per-language localisation, and the **targeted extraction of the epidemiological parameters** (`params_mentioned`, `_parameter_candidate_articles`, `extract_epidemic_observations`, `merge_epidemic_observations`, `/epidemic-parameters/{candidates,extract}`) |
+| `model_spec` | spec proposals, validation, outcome templates, edits, the change report |
 | `actions` | recommended actions |
 | `model_data` | dataset table, validation against the template, public data connectors, upload, auto-fetch, synthetic data |
 | `seir` | SEIR projection, observed data, calibration |
 | `situation_reports` | ReliefWeb tables, budget, ingestion and listing |
 | `model_training` | training jobs, demo seed, training, comparison, run, prediction, export, monitoring |
 | `gesica_routes` | the `/gesica/*` forwarders and the URL aliases |
-| `admin` | the owner's monitor, limits and memory snapshot (`/admin/monitor`, `/admin/limits`, `/admin/memory/tracemalloc`), behind the admin key |
+| `diseases` | one key per disease, decided when the extraction is read, so one infection worded six ways pools once |
+| `codebook` | the label codebook of the extraction (up to three levels per sheet), applied at read time, never rewritten into the stored extraction |
+| `extraction_review` | accept, edit or reject each extracted observation, per reviewer, stored apart from the extraction |
+| `geography` | a study's place resolved to a country and a NUTS region; the Eurostat NUTS list (`/geo/nuts/*`) |
+| `extraction` | the structured extraction in the shape of the partners' data extraction template: one row per observation, each with its quote, read once per paper |
+| `pooling` | pooled estimates across the relevant corpus: random-effects proportions per codebook label, odds ratios, heterogeneity |
+| `extraction_report` | the report of the structured extraction, as Markdown, Word or PDF, from one document model |
+| `variables_of_interest` | the register of variables of interest: one list of what a review asks of every paper, with its coverage, crosstabs and exports |
+| `codebook_reader` | reading a partner's codebook annex as they wrote it (Word, PDF, spreadsheet), and showing what was understood before anything is applied |
+| `outputs` | the completeness contract: what a finished scenario should hold, and whether it does (`/outputs`) |
+| `admin` | the owner's monitor, limits and memory snapshot (`/admin/monitor`, `/admin/limits`, `/admin/memory/tracemalloc`), the users and their keys, the owners of the scenarios, behind the admin key |
 
 Two rules keep the package cycle-free: a module only imports **from the modules
 before it** at module level, and a reference to a later module is a lazy
-`from .later import name` at the top of the function that needs it (13 functions;
-the comment says which). The startup DDL of each module runs when it is imported,
+`from .later import name` inside the function that needs it. The startup DDL of each
+module runs when it is imported,
 so the order of `api.MODULES` is also the DDL order, unchanged from the single
 file. Tests patch a helper with `patch_app(monkeypatch, name, value)`
 (tests/conftest.py), which sets it on every module that binds the name - patching
@@ -508,7 +573,7 @@ Think of the routes as functional modules:
 ```mermaid
 graph LR
     subgraph Ingest_Search[Corpus and Search]
-        S1[/search hybrid/]
+        S1[/search-strategy, scoring question, facet preview/]
         S2[/user-scenarios CRUD + folders/]
         S3[/populate + /pipeline live ingest & scoring/]
         S4[/corpus/stats, fulltext-stats, by-year/named/]
@@ -559,8 +624,9 @@ delegator: e.g. `POST /gesica/.../rag` is literally
 `return user_scenario_rag_assistant(...)`, and `/gesica/.../prisma` →
 `get_user_scenario_prisma(...)`. GESICA scenarios are just `user_scenarios` rows
 with `is_system = TRUE`, so there is **one** pipeline behind both URL families.
-(A few `/gesica/*` routes with genuinely GESICA-specific logic - dedup status,
-dataset upload - are not forwarders.)
+(Not every `/gesica/*` route is a forwarder: the catalogue's list, detail and corpus
+live in `api/gesica.py`, its exports in `api/exports.py`, and the living review trigger
+in `api/living_review.py`.)
 
 **The background-job pattern.** Expensive work runs in daemon threads tracked by
 in-memory dicts keyed by `scenario_id`: `_RERANK_JOBS`, `_BRIEF_GENERATION_JOBS`,
@@ -579,21 +645,25 @@ on restart - which is exactly why startup re-launches orphans.
   SQL `WHERE` fragment for `literature_document`. Normalizes legacy
   `project_context` values to `literev`, and (post-migration) rewrites a
   `scenario_type` filter into an `EXISTS (… article_scenarios …)` membership check
-  instead of a plain column match. Shared by `/search` and `/ask`.
+  instead of a plain column match. Shared by `/ask` and the local half of a scenario's
+  search (`_search_local_doc_ids`).
 - **`_get_above_threshold_articles(scenario_id, threshold)`** (`api.relevance`) - the
   canonical "relevant subset" query. Joins `article_scenarios`, drops excluded
   papers, and keeps rows that are `included` **or** whose
   `COALESCE(similarity_score, 0) >= threshold`. Feeds the briefs and the model.
 - **`_llm_lang_directive(lang)`** (`api.documents`) - appends "respond entirely in
   FR/EN" to LLM prompts. **French is the default.**
-- **Per-scenario screening via COALESCE** - reads everywhere use
-  `COALESCE(ars.screening_status, d.screening_status)`: the per-scenario value
-  wins, falling back to the global column when NULL. Writes go through
-  `_write_ars_screening()` (dual-write to both, transitional). This is the read
-  side of Migration 2 (§8).
-- **`require_api_key`** (`api.core`) - the write-auth dependency. Reads the `X-API-Key`
-  header, constant-time-compares it to `WRITE_API_KEY`, and is attached to every
-  mutating endpoint via `Depends(...)`. Reads are open; writes require the key.
+- **The screening status of a review** - every read goes through
+  `scenario_store.screening_status_sql`, which reads the link
+  (`article_scenarios.screening_status`) and nothing else: the `COALESCE` with the global
+  column let a decision taken in one review move the corpus of every other. Every write
+  goes through `_write_ars_screening()`, on the link only (Migration 2, §8).
+- **The key gate** (`api.core.access_refusal`, before the router) - since 31 October 2026
+  every route but `/health` needs a key in the `X-API-Key` header: the master key
+  (`WRITE_API_KEY`) sees everything, a user key (`lrk_...`, issued from `#admin`) sees the
+  shared library and its own scenarios (docs/ops-runbook.md, section 22).
+  `require_api_key`, attached to the mutating endpoints via `Depends(...)`, then asks for
+  a valid key again; `require_admin_key` guards `/admin/*` with `X-Admin-Key`.
 
 **Other cross-cutting facts:** in-memory **rate limiting** (600/min per IP in
 general; 30/min per IP on the expensive paths in `EXPENSIVE_PATHS`: `/ask*`, the two
@@ -603,8 +673,33 @@ parameter candidates (cached per corpus fingerprint, a cold scan costs seconds);
 for the whole process on those same paths, `RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN`, 120/min
 by default, which a request carrying the write key is not counted in. `/search` is
 deliberately NOT one of them, since the search page fires several per keystroke);
-Pydantic models are used sparingly (~10: `SearchIn`, `AskIn`, `DocumentIn`,
-`UserScenarioIn`, …) since most endpoints take path/query params.
+Pydantic models are used for the request bodies only (`AskIn`, `DocumentIn`,
+`UserScenarioIn`, …), since most endpoints take path/query params.
+
+**Written once.** A rule that several modules need lives in one place, and the others
+import it rather than copy it (a copy is how two counters come to disagree). The shared
+helpers that exist today:
+
+- `api.scenario_store`: the relevance gate (`relevant_gate_sql`, `relevant_gate_tail_sql`,
+  `in_gate_sql`), the relevance order (`relevance_order_sql`), the review's screening
+  status (`screening_status_sql`, `reviewer_decision_sql`), the text held
+  (`has_abstract_sql`, `has_fulltext_chunk_sql`, `FULLTEXT_CHUNK_TYPES`,
+  `fulltext_settled_sql`), the threshold (`_get_scenario_threshold`,
+  `threshold_chosen_sql`), the stale scores (`scores_stale_sql`), the card counts
+  (`scenario_counts_sql`), the corpus that moved (`mark_corpus_moved`,
+  `FREE_CACHE_RESET`) and what a deleted scenario leaves behind
+  (`SCENARIO_CHILD_TABLES`, `delete_scenario_children`);
+- `api.search.FEDERATION_SOURCES`: the databases a search federates, in one tuple;
+- `api.core`: `EXPENSIVE_PATHS` (the paths of the expensive rate limit), `redact_keys`
+  (every logged or stored error text), `register_job_registry` (the expiry of job
+  records), `access_refusal` (the key gate);
+- `api.sources.openalex_params`: every OpenAlex call's parameters, the key included;
+- `api.extraction.needs_extraction_sql`: the SQL twin of `_needs_extraction`;
+- `api.digest.corpus_digest`: the whole relevant subset, aggregated for every generator;
+- `llm_usage.model_for`: which model does which job;
+- `env_files.load_env`: the one loader of the env files.
+
+`tests/test_the_docs_count_what_the_code_holds.py` checks that each name above exists.
 
 ---
 
@@ -612,8 +707,11 @@ Pydantic models are used sparingly (~10: `SearchIn`, `AskIn`, `DocumentIn`,
 
 A lean React 19 + Vite + TypeScript + Tailwind SPA. Deliberately minimal: **no
 router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
-**hand-rolled i18n** (no i18n dependency). Almost the entire UI lives in two large
-files.
+**hand-rolled i18n** (no i18n dependency). Most of the UI lives in two large files,
+`frontend/src/App.tsx` (about 3,700 lines) and
+`frontend/src/components/ScenarioDetailPage.tsx` (about 11,000 lines); the API client
+`frontend/src/lib/api.ts` (about 6,200 lines) and the panels of `frontend/src/components/`
+hold the rest.
 
 ```mermaid
 graph TD
@@ -622,11 +720,12 @@ graph TD
     EB --> App[App.tsx - shell + tab state]
     App --> Search[Search view - inline]
     App --> Scenarios[ScenariosView - list + folders]
-    App --> Terrain[TerrainView - 7 live feeds]
+    App --> Terrain[TerrainView.tsx - banner + 7 feeds]
     App --> Stats[StatsView]
     Scenarios --> SDP[ScenarioDetailPage.tsx]
     SDP --> Rev[review: corpus / PRISMA / screening]
-    SDP --> Evi[evidence: brief + PICO table]
+    SDP --> Evi[evidence: brief + PICO table + extraction]
+    SDP --> Rep[reports]
     SDP --> Asst[assistant: RAG - streaming]
     SDP --> Viz[viz: clustering + knowledge graph]
     SDP --> Var[variables: data + predictive model]
@@ -635,12 +734,15 @@ graph TD
 
 - **Shell (`App.tsx`).** Holds the four main views via a plain
   `activeTab` state (`"search" | "scenarios" | "stats" | "terrain"`) and a
-  header tab bar - no URL routing. The **"Clé admin"** button in the header
-  captures the write key with a `prompt()` and stores it in
-  local/sessionStorage (never in the bundle); without it the UI is read-only.
-- **`ScenarioDetailPage.tsx`.** The scenario workspace: eight sections
-  (`review`, `evidence`, `assistant`, `viz`, `variables`, `queries`,
-  `enrichment`, `alerts`) chosen by an `activeSection` state, each wrapped in its
+  header tab bar - no URL routing. Without a stored key, or with a refused one, it
+  shows only the **access key screen** (`AccessKeyScreen.tsx`): every route needs a key
+  since 31 October 2026. The key, the master key or a user key, is kept in
+  local/sessionStorage (never in the bundle). The owner's monitor opens with `#admin`
+  and its own key.
+- **`ScenarioDetailPage.tsx`.** The scenario workspace: nine sections
+  (`review`, `evidence`, `reports`, `assistant`, `viz`, `variables`, `queries`,
+  `enrichment`, `alerts`; `variables` only for a predictive scenario) chosen by an
+  `activeSection` state, each wrapped in its
   own `ErrorBoundary` so one crashing panel can't take down the page. Several
   sections have nested sub-tabs (e.g. review → corpus / PRISMA / screening;
   evidence → brief / PICO table; viz → clustering / knowledge graph).
@@ -689,56 +791,73 @@ graph TD
 ## 7. Deploy & ops
 
 **Pipeline (GitHub Actions → SSH → `deploy.sh`).** `.github/workflows/deploy.yml`:
-- On every PR **and** push to `main`: a **CI** job (`Build & checks`) runs
-  `python -m compileall` on the backend, verifies `requirements.txt` resolves to
-  the versions frozen in `constraints.txt`, runs the tests in the environment of
-  `requirements-dev.txt` at those same versions, and does a frontend
-  `npm ci && npm run build`. `deploy.sh` installs with the same constraints.
-- On push to `main` only: a **deploy** job SSHes to the server and runs
-  `deploy.sh`, then a smoke test (`/health` returns `ok` and `/search` returns
-  results).
+- On every PR **and** push to `main`: a **CI** job (`Build & checks`, Ubuntu 24.04, a
+  PostgreSQL 14 service with pgvector, the version production runs) compiles the backend,
+  scripts and tools (`python -m compileall`), lints them (`ruff check api tests scripts`),
+  checks that `requirements.txt` resolves to the versions frozen in `constraints.txt`,
+  runs the whole `pytest` suite in the environment of `requirements-dev.txt` at those
+  versions, fails on a skip whose reason `tests/skip_reasons.txt` does not hold
+  (`scripts/check_skips.py`), prints a `pip-audit` report (report only), then builds the
+  frontend (`npm ci`, `npm run build`), lints it (`npm run lint`), runs its unit tests
+  (`npm test`) and the browser smoke test (`scripts/smoke_e2e.py`, Playwright, on a
+  throwaway database). On a push to `main` it keeps the `dist/` it built and tested,
+  stamped with its commit.
+- On push to `main` only: a **deploy** job writes the keys kept in the GitHub environment
+  "production" into the server's env file, copies the frontend CI built to the server,
+  SSHes to it and runs `deploy.sh` on the commit CI tested (`DEPLOY_SHA`), then a smoke
+  test: `/health` read by
+  `scripts/check_health.py` (status, database and `schema.ok`), and
+  `/corpus/fulltext-stats` with the master key. When that smoke test fails, the job runs
+  `deploy.sh --rollback`.
+- Two other workflows: `server-command.yml` (manual: a logged one-off command on the
+  server, in the environment "production-admin") and `demo-video.yml` (the demo video,
+  docs/demo-video.md).
 
 ```mermaid
 graph LR
-    PR[push to main] --> CI[CI: py compile + reqs + npm build]
+    PR[push to main] --> CI[CI: compile, lint, tests, frontend, browser smoke]
     CI --> SSH[SSH to app-01]
-    SSH --> D[deploy.sh]
-    D --> D1[git pull + re-exec]
+    SSH --> D[deploy.sh DEPLOY_SHA]
+    D --> D1[git: the tested commit]
     D1 --> D2[compileall]
-    D2 --> D3[pip install]
-    D3 --> D4[alembic upgrade - non-blocking]
-    D4 --> D5[npm ci + build]
-    D5 --> D6[atomic nginx swap]
-    D6 --> D7[systemctl restart + /health check]
-    D7 --> SMOKE[smoke test: health + search]
+    D2 --> D3[pip install -c constraints.txt]
+    D3 --> D4[frontend: CI's build, else built here]
+    D4 --> D5[alembic upgrade - non-blocking]
+    D5 --> D6[atomic frontend switch]
+    D6 --> D7[nginx snippets]
+    D7 --> D8[systemctl restart + /health wait]
+    D8 --> SMOKE[smoke test: health + corpus stats]
+    SMOKE -->|fails| RB[deploy.sh --rollback]
 ```
 
-`deploy.sh` (7 steps) is written to be safe: a failed frontend build **aborts**
-the deploy (the live site stays intact), the frontend swap is **atomic** (the old
-build is kept as `.prev` for rollback and moved into place in one `mv`), and a
-failing `/health` after restart triggers an automatic frontend rollback and a
-non-zero exit. Alembic is best-effort (the `_ensure_*()` boot DDL guarantees the
-schema even if a migration is skipped). The build deliberately does **not** inject
-any API key into the bundle.
+`deploy.sh` is written to be safe: a step that fails before the restart puts back the code
+and dependencies the running API was started on; the frontend switch is **atomic** (the
+old build is kept as `.prev` for rollback and moved into place in one `mv`); an API that
+falls, or stays silent for 10 minutes after the restart, brings the version before back.
+Alembic is best-effort (the boot DDL guarantees the schema even if a migration is
+skipped). The build deliberately does **not** inject any API key into the bundle. The
+details, and the steps in order, are in the header of `deploy.sh` and in
+docs/ops-runbook.md, section 24.
 
 **Infrastructure - two Hetzner hosts on a private network:**
 
 | Host | Role |
 |------|------|
 | `literev-app-01` (62.238.39.50) | FastAPI (`literev-api` systemd on `:8000`) + nginx + static frontend (`/var/www/literev-frontend`) |
-| `literev-db-01` (private `10.10.1.10`) | PostgreSQL 15 + pgvector |
+| `literev-db-01` (private `10.10.1.10`) | PostgreSQL 14 + pgvector |
 
 The app reaches the DB over the **private** network (`10.10.1.10:5432`); the DB is
 not on the public internet. Repo source lives at `/opt/literev-api`.
 
 - **TLS / nginx** - nginx terminates HTTPS for `literev-scenario.com` (certbot
   auto-renew), serves the static frontend, and reverse-proxies `/api/*` to
-  `localhost:8000` (stripping the prefix). The nginx site config lives on the
-  server, not in the repo.
-- **Env file `/etc/literev-api.env`** - holds `DB_URL`, `OPENAI_API_KEY`,
-  `WRITE_API_KEY` (and optional `COHERE_API_KEY`, `CDS_API_KEY`). Loaded by the
-  systemd unit; always `cp` a backup before editing, then
-  `systemctl restart literev-api`.
+  `127.0.0.1:8000` (stripping the prefix). The nginx site config lives on the
+  server, not in the repo; `deploy.sh` writes the upload limit, the compression and the
+  security-header snippets beside it (docs/INFRASTRUCTURE.md).
+- **Configuration and keys** - which file the service reads, which key lives where
+  (the server's env file, the GitHub environments) and how to check one without seeing
+  it: docs/ops-runbook.md, section 10 ("Keys: where each one lives"). Every name the
+  code reads is in `.env.example`.
 - **Ops runbook** - server-side procedures (issue/renew TLS, rotate
   `WRITE_API_KEY` and the OpenAI key, cap the OpenAI budget, list empty scenarios,
   verify a deploy) live in **`docs/ops-runbook.md`**. Infra/CI details are in
@@ -746,38 +865,33 @@ not on the public internet. Repo source lives at `/opt/literev-api`.
 
 ---
 
-## 8. Recent migrations & state
+## 8. Two finished migrations
 
-Two related migrations are moving membership and screening from *per-document* to
-*per-(scenario, document)*. Read paths are done; the final column drops are
-intentionally deferred until a soak period confirms nothing else reads the old
-columns.
+Membership and screening moved from *per-document* to *per-(scenario, document)*. Both
+plans are finished and archived; only the two legacy columns remain in the schema.
 
-- **Migration 1 - `scenario_type` → `article_scenarios` membership.** Historically
-  a document's scenario was a single value, `literature_document.scenario_type`
-  ("Way A", ingestion membership). It's being replaced by the scored many-to-many
-  `article_scenarios` ("Way B"), so a paper can belong to every scenario it's
-  relevant to. A backfill (Alembic `a7c3e1b9d2f4`) inserted the missing
-  `article_scenarios` rows from `scenario_type` (with `similarity_score = NULL`,
-  which never counts as "relevant"), making Way B a strict superset - verified in
-  production (0 emptied scenarios). All read paths and `/search`'s filter mapping
-  now use `article_scenarios`. **Still pending:** document inserts still *write*
-  `scenario_type` as provenance, and `DROP COLUMN scenario_type` awaits a soak.
-  Details: `docs/scenario-type-migration.md`.
+- **Migration 1 - `scenario_type` → `article_scenarios` membership.** A document's
+  scenario used to be a single value, `literature_document.scenario_type` ("Way A",
+  ingestion membership). The scored many-to-many `article_scenarios` ("Way B") replaced
+  it, so a paper belongs to every scenario it is relevant to. A backfill (Alembic
+  `a7c3e1b9d2f4`) inserted the missing `article_scenarios` rows from `scenario_type`
+  (with `similarity_score = NULL`, which never counts as "relevant"), making Way B a
+  strict superset, verified in production (0 emptied scenarios). Every read path uses
+  `article_scenarios`; the last reader of `scenario_type`, the alert digests, stopped
+  reading it on 4 November 2026. The column is written only when a caller of
+  `POST /documents` passes it. Details: `docs/archive/scenario-type-migration.md`.
 
-- **Migration 2 - per-scenario `screening_status`.** A screening decision used to
-  be a single global value on `literature_document`, so excluding a paper in
-  scenario A excluded it everywhere. New columns on `article_scenarios`
-  (`screening_status`/`reason`/`notes`/`screened_at`, Alembic `c8d4e2f1a9b3`) hold
-  the decision per scenario. Phases 1–4 shipped: writes **dual-write** (per-scenario
-  + global) via `_write_ars_screening`, and reads use
-  `COALESCE(ars.screening_status, d.screening_status)` (per-scenario wins, global
-  fallback) across corpus, PRISMA, briefs, PICO-bulk, and the scenario RAG paths.
-  **Still pending (Phase 5):** stop writing the global column and eventually
-  `DROP COLUMN literature_document.screening_status`, after a soak. This migration
-  was gated on Migration 1. Details:
-  `docs/screening-status-per-scenario-migration.md`.
+- **Migration 2 - per-scenario `screening_status`.** A screening decision used to be a
+  single global value on `literature_document`, so excluding a paper in scenario A
+  excluded it everywhere. Columns on `article_scenarios`
+  (`screening_status`/`reason`/`notes`/`screened_at`, Alembic `c8d4e2f1a9b3`) hold the
+  decision per scenario. Every write goes to the link only (`_write_ars_screening`),
+  every read reads the link only (`screening_status_sql`), and the decisions that lived
+  only on the global column were copied onto the links once per database
+  (`schema_boot._backfill_ars_screening_from_document`). The global column is written by
+  nothing and read only by `/ask`, and by `/ask/stream` when it is given no scenario.
+  Details: `docs/archive/screening-status-per-scenario-migration.md`.
 
-> **Net state:** the app already behaves per-scenario for both membership and
-> screening; the two legacy columns are still written for safety and will be
-> dropped in a later release once the soak confirms no reader depends on them.
+> **Net state:** the app behaves per-scenario for both membership and screening. Dropping
+> `literature_document.scenario_type` and `literature_document.screening_status` is a
+> decision of its own, once `/ask` takes a scenario or keeps no screening filter.

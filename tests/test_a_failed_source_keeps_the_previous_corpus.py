@@ -364,8 +364,12 @@ def test_under_a_zero_threshold_a_link_laid_during_the_federation_dates_itself(s
         cur.execute("INSERT INTO literature_document (id, title, abstract, year, source, project_context,"
                     " is_duplicate) VALUES (98909, 'Wombat fever among zookeeper apprentices', %s,"
                     " 2022, 'pubmed', 'literev', false)", ("Wombat fever" + LONG,))
+        # An upsert: a thread of the scenario's earlier runs may have written its settings
+        # row already (CI met the duplicate key once on the faster suite).
         cur.execute("INSERT INTO scenario_settings (scenario_id, similarity_threshold,"
-                    " similarity_threshold_set_at) VALUES (%s, 0, NOW())", (SID,))
+                    " similarity_threshold_set_at) VALUES (%s, 0, NOW())"
+                    " ON CONFLICT (scenario_id) DO UPDATE SET similarity_threshold = 0,"
+                    " similarity_threshold_set_at = NOW()", (SID,))
     run()
     assert 98909 in _linked(conn)
     assert _moved_at(conn) is not None, "a link laid inside the gate left the corpus undated"

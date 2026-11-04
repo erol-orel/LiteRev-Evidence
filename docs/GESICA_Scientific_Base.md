@@ -4,6 +4,14 @@
 **Auteur :** LiteRev-Evidence (génération automatique)  
 **Objectif :** Pour chaque scénario GESICA, définir les queries d'exhaustivité, les données disponibles, les algorithmes optimaux, les outcomes clés et la feuille de route d'implémentation.
 
+> **Statut (4 novembre 2026) : document de conception.** Les algorithmes, les données et les
+> feuilles de route ci-dessous sont des propositions tirées de la littérature, pas l'état de
+> l'application : aucun de ces modèles n'est entraîné d'office, et les sources opérationnelles
+> nommées (SAMU, registres, OSRM...) ne sont pas câblées. Les requêtes que la revue vivante lance
+> réellement sont dans `living_review_scheduler.py` (`SCENARIO_QUERIES`) ; ce que fait
+> l'application est décrit dans `docs/ARCHITECTURE.md`, et les sources réellement interrogées,
+> avec leurs limites, dans `docs/SOURCE_LIMITS.md`.
+
 ---
 
 ## Priorité clinique des scénarios
