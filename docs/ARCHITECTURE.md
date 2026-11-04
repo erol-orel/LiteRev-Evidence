@@ -477,7 +477,7 @@ for the scripts, tools and tests.
 | `additions` | papers added by hand from uploaded files (PDF read with pdftotext and completed from Crossref; RIS, BibTeX, nbib, CSV, Excel parsed here): the same ingestion as a search result, a link to the scenario remembered in `scenario_additions` (a later search keeps it, `_set_scenario_corpus`; the PRISMA card counts it, `kept_added_links`), optional inclusion by hand, the cosine scoring started at once |
 | `alerts` | alert subscriptions, digests, SMTP |
 | `scenarios` | `user_scenarios` DDL, CRUD, folders, detail, corpus endpoint, populate/pipeline launchers and job dicts, counts, activity, embedding status, model status |
-| `pipeline` | `_run_user_scenario_populate`, `_run_user_scenario_full_pipeline`, the full-pipeline endpoint |
+| `pipeline` | `_run_user_scenario_populate`, `_run_user_scenario_full_pipeline` (launched by `POST /user-scenarios/{id}/pipeline`) |
 | `relevance` | semantic scoring, Cohere cross-encoder rerank, `scenario_settings`, `_get_above_threshold_articles`, rerank and settings endpoints, corpus rebuild, chunk backfill |
 | `exports` | the relevant articles of a scenario, or a subset, as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export` and the subset exports; pure generator formatters, rows streamed from one snapshot, the workbook written to a spooled file) |
 | `variables` | variables and model spec from the evidence, per-language localisation, and the **targeted extraction of the epidemiological parameters** (`params_mentioned`, `_parameter_candidate_articles`, `extract_epidemic_observations`, `merge_epidemic_observations`, `/epidemic-parameters/{candidates,extract}`) |
@@ -597,7 +597,7 @@ on restart - which is exactly why startup re-launches orphans.
 
 **Other cross-cutting facts:** in-memory **rate limiting** (600/min per IP in
 general; 30/min per IP on the expensive paths in `EXPENSIVE_PATHS`: `/ask*`, the two
-`/rag`, `/full-pipeline`, the SEIR projection, the strategy and scoring-question
+`/rag`, the SEIR projection, the strategy and scoring-question
 translations, the recommended actions, the three article exports and the epidemiological
 parameter candidates (cached per corpus fingerprint, a cold scan costs seconds); plus one ceiling
 for the whole process on those same paths, `RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN`, 120/min

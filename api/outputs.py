@@ -558,7 +558,7 @@ def _rebuild_steps(scenario_id: str, lang: str) -> dict[str, Any]:
 
     def _clustering() -> None:
         from .clustering import _run_clustering_background
-        _run_clustering_background(scenario_id, True, lang)
+        _run_clustering_background(scenario_id, lang)
 
     def _kg() -> None:
         from .knowledge_graph import _precompute_user_kg

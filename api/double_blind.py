@@ -24,11 +24,11 @@ def _learning():
 
 
 class DoubleBlindDecisionIn(BaseModel):
+    """A vote. No `reviewer` field: the role is derived from the reviewer's code, server
+    side (`_reviewer_index_for_code`); letting the client choose it was the cause of the
+    one-reviewer double blind. The field stayed for compatibility, ignored, after the
+    interface stopped sending it; a body that still carries one is read without it."""
     article_id: int
-    # Conservé pour compatibilité ascendante, mais IGNORÉ : le rôle est déduit du code
-    # du relecteur, côté serveur. Le laisser décider par le client était la cause du
-    # « double aveugle à un seul relecteur » (cf. _reviewer_index_for_code).
-    reviewer: int | None = None
     status: str    # 'included' | 'excluded' | 'pending'
     reason: str | None = None
     reviewer_code: str | None = None  # Code reviewer (ex: R-2847)
@@ -393,9 +393,9 @@ def submit_double_blind_decision(
         if not exists:
             raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
 
-        # Le rôle vient du REGISTRE du serveur, jamais du client : `payload.reviewer`
-        # est ignoré. Un client qui se donne son propre rôle finit par se le donner deux
-        # fois, et le deuxième relecteur écrase le premier.
+        # Le rôle vient du REGISTRE du serveur, jamais du client. Un client qui se donne
+        # son propre rôle finit par se le donner deux fois, et le deuxième relecteur
+        # écrase le premier.
         reviewer = _reviewer_index_for_code(conn, scenario_id, code)
         col_status = f"reviewer_{reviewer}_status"
         col_reason = f"reviewer_{reviewer}_reason"

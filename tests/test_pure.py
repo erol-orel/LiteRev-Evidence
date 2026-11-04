@@ -444,30 +444,6 @@ def test_openaire_text_helper():
     assert main._openaire_text(None) is None
 
 
-def test_parse_openaire_nested_and_malformed():
-    payload = {"response": {"results": {"result": [
-        {"header": {"dri:objIdentifier": {"$": "oai:xxx"}},
-         "metadata": {"oaf:entity": {"oaf:result": {
-             "title": [{"$": "Respiratory  forecasting"}, {"$": "alt"}],
-             "description": {"$": "abstract text"},
-             "dateofacceptance": {"$": "2023-06-01"},
-             "pid": [{"@classid": "doi", "$": "10.5/oa"}]}}}},
-        {"metadata": {"oaf:entity": {"oaf:result": {"title": None}}}},   # dropped (no title)
-    ]}}}
-    docs = main._parse_openaire(payload)
-    assert len(docs) == 1
-    d = docs[0]
-    assert d["external_id"] == "doi:10.5/oa" and d["doi"] == "10.5/oa"
-    assert d["title"] == "Respiratory forecasting" and d["year"] == 2023
-    # no DOI → falls back to objIdentifier
-    p2 = {"response": {"results": {"result": [
-        {"header": {"dri:objIdentifier": {"$": "oai:zzz"}},
-         "metadata": {"oaf:entity": {"oaf:result": {"title": {"$": "No DOI paper"}}}}}]}}}
-    assert main._parse_openaire(p2)[0]["external_id"] == "openaire:oai:zzz"
-    for bad in ({}, {"response": None}, {"response": {"results": None}}):
-        assert main._parse_openaire(bad) == []
-
-
 # ── Slice 2: _assemble_connector_frames (resample + align + join) ─────────────
 def test_assemble_connector_frames_resamples_aligns_and_joins():
     import pandas as pd

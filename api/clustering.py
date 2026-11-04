@@ -773,7 +773,7 @@ def _build_clusters_payload(scenario_id: str, docs: list, cc: dict, *,
     }
 
 
-def _run_clustering_background(scenario_id: str, force_refresh: bool = False, lang: str | None = None) -> None:
+def _run_clustering_background(scenario_id: str, lang: str | None = None) -> None:
     """Calcule le clustering dans un thread séparé et stocke le résultat en cache DB."""
     want = _norm_lang(lang) or "fr"
 
@@ -912,7 +912,7 @@ def get_user_scenario_clustering(scenario_id: str, force_refresh: bool = False,
             return _clustering_running_payload(scenario_id, want)
         _clustering_jobs[scenario_id] = {"status": "running"}
     threading.Thread(target=_run_clustering_background,
-                     args=(scenario_id, force_refresh, want), daemon=True).start()
+                     args=(scenario_id, want), daemon=True).start()
     return _clustering_running_payload(scenario_id, want)
 
 

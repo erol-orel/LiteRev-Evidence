@@ -253,10 +253,6 @@ def title_abstract_cuttable_sql(doc: str = "d") -> str:
             f" AND length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30)")
 
 
-def _fulltext_types_sql() -> str:
-    return ", ".join(f"'{t}'" for t in FULLTEXT_CHUNK_TYPES)
-
-
 #: Les erreurs du téléchargement (un service sans réponse, le serveur en panne) après
 #: lesquelles l'issue du texte intégral est tenue pour DÉFINITIVE : l'article est lu, une
 #: fois, depuis son résumé. Une seule erreur ne suffit pas, elle se lève souvent au passage
@@ -893,17 +889,6 @@ def _corpus_haystack_sql(doc: str = "d") -> str:
               f"{doc}.keywords", f"{doc}.doi", f"{doc}.pmid")
     folded = " || ' ' || ".join(f"COALESCE({f}, '')" for f in fields)
     return f"translate(lower({folded}), '{_ACCENT_FROM}', '{_ACCENT_TO}')"
-
-
-def corpus_search_sql(param: str, doc: str = "d") -> str:
-    """Le prédicat SQL d'UN terme de recherche dans le corpus, pour un WHERE.
-
-    `param` est le nom du paramètre lié qui porte le motif (déjà en minuscules, accents
-    repliés, encadré de %). Pur : aucune connexion, testable hors base.
-
-    À ne pas poser tel quel dans une jointure avec la bibliothèque entière : voir
-    `corpus_search_ids_sql`, que l'onglet Corpus emploie."""
-    return f"{_corpus_haystack_sql(doc)} LIKE :{param}"
 
 
 def corpus_search_ids_sql(params: list[str], scope_where: str) -> str:

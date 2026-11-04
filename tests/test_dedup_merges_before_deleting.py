@@ -2,7 +2,7 @@
 
 `_dedup_scenario_links` garde, pour chaque clé (DOI, external_id normalisé, titre long),
 le lien de plus PETIT `document_id`. Ce choix est voulu : il doit rester celui de
-`scripts/_softdedup.py`, sinon la dédup globale marquera d'autres lignes que celles déjà
+`scripts/archive/_softdedup.py`, sinon la dédup globale marquera d'autres lignes que celles déjà
 retirées ici.
 
 Mais le plus petit id n'a aucun rapport avec ce que le lien PORTE. Les deux lignes

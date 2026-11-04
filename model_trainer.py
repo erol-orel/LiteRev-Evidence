@@ -986,52 +986,6 @@ def distribution_shift(X, used: list[dict]) -> dict:
     return check
 
 
-def explain_background(Xtr, used: list[dict]) -> dict:
-    """Valeurs de « fond » par variable (médiane si numérique, mode sinon), pour
-    l'explication locale par ablation. JSON-sérialisable (persisté dans le résumé)."""
-    import pandas as pd
-    bg = {}
-    for u in used:
-        mn = u["machine_name"]
-        if mn not in Xtr.columns:
-            continue
-        col = Xtr[mn]
-        num = pd.to_numeric(col, errors="coerce")
-        if num.notna().mean() > 0.5:
-            bg[mn] = float(num.median())
-        else:
-            m = col.mode()
-            bg[mn] = (str(m.iloc[0]) if len(m) else None)
-    return bg
-
-
-def explain_prediction(pipe, X_row, used: list[dict], task_type: str, background: dict) -> dict:
-    """Explication LOCALE d'une prédiction, SANS dépendance externe : contribution de
-    chaque variable estimée par ABLATION vers la valeur de fond (on remplace la
-    variable par son fond et on mesure la variation de sortie). Trié par |contribution|."""
-    import numpy as np
-
-    def _out(dfrow):
-        if task_type == "classification" and hasattr(pipe, "predict_proba"):
-            return float(pipe.predict_proba(dfrow)[0, -1])
-        return float(np.asarray(pipe.predict(dfrow), dtype=float)[0])
-
-    base = _out(X_row)
-    contribs = []
-    for u in used:
-        mn = u["machine_name"]
-        if mn not in X_row.columns or mn not in background:
-            continue
-        row2 = X_row.copy()
-        row2[mn] = background.get(mn)
-        try:
-            contribs.append({"feature": mn, "contribution": round(float(base - _out(row2)), 5)})
-        except Exception:
-            continue
-    contribs.sort(key=lambda c: abs(c["contribution"]), reverse=True)
-    return {"base_output": round(base, 5), "contributions": contribs}
-
-
 def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test_size: float = 0.2) -> dict:
     """
     Entraîne un modèle réel à partir du dataset et du model_spec.
@@ -1254,8 +1208,8 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
     if task_type in ("regression", "count"):
         # Diagnostics des hypothèses de régression (Gauss-Markov / OLS) - informatif.
         result["assumptions"] = regression_diagnostics(final, Xtr, ytr, used)
-    # Garde-fous (fuite de cible, déséquilibre, stabilité CV, IC bootstrap) +
-    # fond d'explication locale (pour /model/predict). Informatif, best-effort.
+    # Garde-fous (fuite de cible, déséquilibre, stabilité CV, IC bootstrap). Informatif,
+    # best-effort.
     try:
         # Le NOM du scorer, pas l'objet (audit A6-03) : il sert d'étiquette et de signe.
         result["guardrails"] = model_guardrails(final, Xtr, ytr, Xte, yte, task_type,
@@ -1269,10 +1223,6 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
         result["guardrails"].setdefault("checks", []).append(_ds)
     except Exception as _de:
         logger.warning(f"distribution_shift: {_de}")
-    try:
-        result["explain_background"] = explain_background(Xtr, used)
-    except Exception:
-        pass
     return result
 
 

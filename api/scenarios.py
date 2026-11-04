@@ -2852,8 +2852,3 @@ def get_user_scenario_model_status(scenario_id: str, lang: str | None = Query(No
         "recent_articles_30d": int(recent_count or 0),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-
-@app.post("/user-scenarios/{scenario_id}/model-run")
-def run_user_scenario_model(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Re-run du modèle pour un scénario utilisateur (retourne le statut neutre)."""
-    return get_user_scenario_model_status(scenario_id)

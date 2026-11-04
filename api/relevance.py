@@ -1224,13 +1224,18 @@ def _cohere_rerank(query: str, docs: list[str], model: str = "rerank-v3.5",
     l'interrupteur est à zéro."""
     if not CROSS_ENCODER_ENABLED:
         if failure is not None:
-            failure.update({"status": None, "permanent": True,
+            failure.update({"status": None, "permanent": True, "unsent": True,
                             "message": "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
                                        "Mesuré sur les décisions de l'ISS, il classe moins "
                                        "bien que le score sémantique, qui est gratuit."})
         return None
     key = os.getenv("COHERE_API_KEY")
-    if not key or not docs:
+    if not key:
+        if failure is not None:
+            failure.update({"status": None, "permanent": True, "unsent": True,
+                            "message": "Aucune clé Cohere (COHERE_API_KEY) : rien n'a été envoyé."})
+        return None
+    if not docs:
         return None
     import time as _t
 
@@ -1609,6 +1614,17 @@ def _rerank_final_entry(n_cosine: int, ce: dict, cos: dict | None = None) -> dic
 
 # `scenario_settings` naît au démarrage, avant les colonnes que d'autres modules lui
 # ajoutent : schema_boot._ensure_scenario_settings_table.
+
+
+def _query_embedding_refusal() -> str:
+    """Pourquoi le plongement d'une requête n'a rien rendu, en une phrase : pas de clé, une
+    pause OpenAI en cours, ou un échec que le journal de l'API détaille."""
+    if not os.getenv("OPENAI_API_KEY"):
+        return "Aucune clé OpenAI (OPENAI_API_KEY) : la requête n'a pas pu être plongée."
+    paused = _openai_pause_reason("embedding")
+    if paused is not None:
+        return redact_keys(f"Plongements OpenAI en pause : {paused}")[:200]
+    return "Le plongement de la requête a échoué (le journal de l'API dit pourquoi)."
 
 
 def _embed_query_vector(query: str) -> str | None:
@@ -1999,7 +2015,11 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
     # les scores du cross-encoder, et DIT ce qui lui a manqué.
     qv = _embed_query_vector(query)
     cosine_error: str | None = None
-    if qv:
+    if not qv:
+        # Sans plongement de la requête, la moitié cosinus est vide AVANT tout SQL : la
+        # sonde le taisait, et rendait des cosinus à None sans dire pourquoi (audit A3-13).
+        cosine_error = _query_embedding_refusal()
+    else:
         try:
             with engine.connect() as conn:
                 for r in conn.execute(text("""
@@ -2028,6 +2048,11 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
             failure: dict[str, Any] = {}
             scores = _cohere_rerank(ce_query, [rerank_document_text(b["title"], b["abstract"]) for b in batch],
                                     failure=failure)
+            if failure.get("unsent"):
+                # Éteint ou sans clé : rien n'est parti, rien n'est compté, et la sonde dit
+                # pourquoi. Elle comptait un appel par lot qu'elle n'avait pas fait (A3-13).
+                ce["last_error"] = redact_keys(str(failure.get("message") or ""))[:200] or None
+                break
             ce["calls"] += 1
             if scores is None or len(scores) != len(batch):
                 ce["failed"] += 1
@@ -2121,13 +2146,21 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
 
     Pourquoi : /rerank ne SCORE que les liens article_scenarios EXISTANTS ; il ne
     peut donc rien faire pour un scénario dont le corpus est vide (jamais peuplé,
-    ou seulement via l'ancien champ scenario_type). C'est le cas des scénarios
-    « ⚠ VIDÉ » repérés par scripts/migration1_scenario_type_diff.py. Cette route
-    reconstruit leur appartenance puis les score.
+    ou seulement via l'ancien champ scenario_type). Cette route reconstruit leur
+    appartenance puis les score.
 
-    Coût OpenAI minime : ~1 embedding de requête par scénario (la sélection des
-    documents se fait en base locale ; pas d'appel aux sources live). GESICA et
-    user_scenarios partagent la table user_scenarios, donc le traitement est
+    Ce que cela coûte (la sélection se fait en base locale, aucune source n'est
+    interrogée), tout dans la tâche de fond, rien dans la requête :
+      - un appel au modèle de chat quand le scénario n'a ni stratégie enregistrée ni
+        requête booléenne : la stratégie est alors générée depuis sa requête ;
+      - l'embedding de la requête, PLUS celui de chaque article du corpus dont le résumé
+        n'est pas encore vectorisé (le repli du cosinus, `_run_semantic_rerank_inline`) :
+        sur un corpus reconstruit, ce peut être tout le corpus ;
+      - le cross-encoder (Cohere, un appel par lot de candidats) quand il est allumé.
+    La docstring annonçait « ~1 embedding de requête », et la stratégie était générée
+    dans la requête HTTP, avant même de savoir si une reconstruction tournait déjà :
+    un second clic payait l'appel pour répondre `already_running` (audit A3-12).
+    GESICA et user_scenarios partagent la table user_scenarios, donc le traitement est
     identique. Suivi via /scenarios/{id}/rerank/status."""
     import threading
     with engine.connect() as _conn:
@@ -2146,21 +2179,18 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
     filters = row.get("filters") or {}
 
     # Requête BOOLÉENNE (définit l'appartenance, sur la base locale). Priorité :
-    # stratégie stockée → boolean_queries (GESICA) → génération depuis la requête.
+    # stratégie stockée → boolean_queries (GESICA) → génération depuis la requête, qui
+    # appelle le modèle et se fait donc DANS la tâche, une fois le job réservé.
     _strat = row.get("search_strategy")
     _bq = row.get("boolean_queries")
+    boolean: str | None = None
     if isinstance(_strat, dict) and _strat.get("general"):
         boolean = _strat["general"]
     elif isinstance(_bq, list) and _bq:
         boolean = _bq[0]
     elif isinstance(_bq, str) and _bq.strip():
         boolean = _bq
-    elif query:
-        try:
-            boolean = _generate_search_strategy(query).get("general") or query
-        except Exception:
-            boolean = query
-    else:
+    elif not query:
         raise HTTPException(status_code=422,
                             detail="Scénario sans requête exploitable : reconstruction impossible.")
 
@@ -2172,7 +2202,13 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
 
     def _run():
         try:
-            ids = _boolean_corpus_ids(boolean, filters)        # base LOCALE uniquement
+            _boolean = boolean
+            if _boolean is None:                               # un appel au modèle, ici
+                try:
+                    _boolean = _generate_search_strategy(query).get("general") or query
+                except Exception:                              # noqa: BLE001 - la requête suffit
+                    _boolean = query
+            ids = _boolean_corpus_ids(_boolean, filters)       # base LOCALE uniquement
             # Le gel et la dédup datent chacun LEUR mouvement DANS leur transaction
             # (`date_own_move`), lu sur leurs propres lignes : une reconstruction coupée
             # entre l'écriture et la date gardait l'une sans l'autre, et une empreinte du
@@ -2221,7 +2257,7 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             _backfill_title_abstract_chunks(scenario_id)       # chunks résumé manquants
             _cos: dict[str, Any] = {}
             n = _run_semantic_rerank_inline(
-                scenario_id, query or boolean, report=_cos,
+                scenario_id, query or _boolean, report=_cos,
                 progress=lambda p: _rerank_job_update(scenario_id, job_id, phase="cosine", **p))
             _rerank_job_update(scenario_id, job_id, phase="rerank", updated=n, **_cosine_entry(_cos))
             _ce: dict[str, Any] = {}
@@ -2230,7 +2266,7 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             else:
                 try:
                     _ce = _run_cross_encoder_rerank(                         # Cohere (si clé)
-                        scenario_id, query or boolean,
+                        scenario_id, query or _boolean,
                         progress=lambda p: _rerank_job_update(
                             scenario_id, job_id, reranked=p.get("scored", 0),
                             rerank_candidates=p.get("candidates", 0),
@@ -2248,7 +2284,10 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             logger.error(f"Rebuild corpus {scenario_id}: {_e}", exc_info=True)
 
     threading.Thread(target=_run, daemon=True).start()
-    return {"status": "started", "scenario_id": scenario_id, "boolean": str(boolean)[:200]}
+    # `boolean` : la requête de l'appartenance quand elle était déjà écrite ; None quand la
+    # tâche la génère.
+    return {"status": "started", "scenario_id": scenario_id,
+            "boolean": str(boolean)[:200] if boolean is not None else None}
 
 
 def _backfill_title_abstract_chunks(scenario_id: str | None = None) -> int:

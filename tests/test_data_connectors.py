@@ -139,15 +139,6 @@ def test_fetch_eawag_region_alias(monkeypatch):
     assert [r["date"] for r in filtered] == ["2024-01-12"]
 
 
-def test_parse_generic_csv_picks_date_and_numeric():
-    csv_text = "week,ili_incidence,ari_incidence,region\n2024-01,120.5,80.2,CH\n2024-02,,90.0,CH\n"
-    rows = dc._parse_generic_csv(csv_text)
-    assert rows[0]["date"] == "2024-01" and rows[0]["ili_incidence"] == 120.5
-    assert "region" not in rows[0]                     # non-numeric column dropped
-    assert "ili_incidence" not in rows[1] and rows[1]["ari_incidence"] == 90.0  # empty cell skipped
-    assert dc._parse_generic_csv("") == []
-
-
 def test_new_connectors_registered():
     ids = {m["id"] for m in dc.list_connectors()}
     assert {"eawag-wastewater", "foph-wastewater", "foph-sentinella-ili"} <= ids

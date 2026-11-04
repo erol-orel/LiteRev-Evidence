@@ -2890,12 +2890,10 @@ export interface KappaStats {
   audit_sample_size?: number;
 }
 
+/** A vote. No `reviewer`: the API derives the role from the reviewer code, server side (a
+ *  client that picks its own role ends up giving the same one to two people). */
 export interface DoubleBlindDecision {
   article_id: number;
-  /** Kept for backward compatibility and ignored by the API: the role is derived from
-   *  the reviewer code, server side. A client that picks its own role ends up giving
-   *  the same one to two people. */
-  reviewer?: 1 | 2;
   status: "included" | "excluded" | "pending";
   reason?: string;
   reviewer_code: string;

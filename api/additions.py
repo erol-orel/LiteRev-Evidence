@@ -742,18 +742,6 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
     return change
 
 
-def _process_upload(scenario_id: str, files: list[tuple[str, bytes]], include: bool,
-                    by: str | None = None) -> dict[str, Any]:
-    """The whole upload from files already in memory, for a caller that holds them; the route
-    reads and processes its files one at a time (`_process_one_file`, `_upload_summary`)."""
-    reports, articles = [], []
-    for name, data in files:
-        rep, done = _process_one_file(scenario_id, name, data, include, by)
-        reports.append(rep)
-        articles.extend(done)
-    return _upload_summary(scenario_id, include, reports, articles)
-
-
 def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool,
                       by: str | None = None) -> tuple[dict, list[dict]]:
     """One uploaded file read and its records added: its report and the reports of its

@@ -167,13 +167,3 @@ def test_the_export_carries_the_first_rows_and_says_it_was_cut(db_conn, tmp_path
         assert client.get(f"/scenarios/{SID}/model/export?include_data=false", headers=key).json()["dataset"].get("rows") is None
     finally:
         _cleanup(db_conn)
-
-
-def test_a_prediction_request_is_bounded():
-    from fastapi.testclient import TestClient
-
-    import main
-    from api import model_training as M
-    r = TestClient(main.app).post(f"/scenarios/{SID}/model/predict", headers=WRITE_HEADERS,
-                                  json={"rows": [{"x": 1}] * (M.MODEL_PREDICT_MAX_ROWS + 1)})
-    assert r.status_code == 413 and str(M.MODEL_PREDICT_MAX_ROWS) in r.json()["detail"]

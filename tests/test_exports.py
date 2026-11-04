@@ -364,7 +364,7 @@ def test_the_generic_id_export_is_scoped_to_the_scenario(monkeypatch):
 
 
 # ── The REAL path: no stubs on the cache loader or the article query ─────────
-# The tests above stub `_load_viz_cache` and `articles_by_ids`, so they proved the
+# The tests above stub `_load_viz_cache` and `open_rows_by_ids`, so they proved the
 # formatters and the plumbing but NOT that the endpoint talks to the database correctly.
 # It did not: `_load_viz_cache` takes the cache KEY ("clustering"), and the endpoint
 # passed the column name ("clustering_json"), so every cluster export raised KeyError in
@@ -428,7 +428,7 @@ def test_the_real_cluster_export_states_its_projection_bound(db_conn):
 
 
 def test_the_real_id_export_is_bounded_by_the_scenario(db_conn):
-    """`articles_by_ids` against the database: an id from another scenario is dropped."""
+    """`open_rows_by_ids` against the database: an id from another scenario is dropped."""
     from fastapi.testclient import TestClient
 
     _seed_clustered_scenario(db_conn)

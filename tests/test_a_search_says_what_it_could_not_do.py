@@ -98,13 +98,14 @@ def test_the_facet_preview_says_when_its_match_was_capped(tables, monkeypatch):
             cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9895 AND 9899")
 
 
-def test_the_federation_budget_defaults_to_ten_minutes():
+def test_the_federation_budget_defaults_to_ten_minutes(monkeypatch):
     from api import core
-    src = inspect.getsource(core)
-    assert 'os.getenv("POPULATE_FEDERATION_BUDGET", "600")' in src
-    assert "POPULATE_FEDERATION_BUDGET = 600.0" in src
     if os.getenv("POPULATE_FEDERATION_BUDGET") is None:
         assert core.POPULATE_FEDERATION_BUDGET == 600.0
+    assert 'POPULATE_FEDERATION_BUDGET = _env_float("POPULATE_FEDERATION_BUDGET", 600.0)' \
+        in inspect.getsource(core)
+    monkeypatch.delenv("POPULATE_FEDERATION_BUDGET", raising=False)
+    assert core._env_float("POPULATE_FEDERATION_BUDGET", 600.0) == 600.0
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = open(os.path.join(root, ".env.example"), encoding="utf-8").read()
     assert "POPULATE_FEDERATION_BUDGET=600" in env and "POPULATE_FEDERATION_BUDGET=180" not in env

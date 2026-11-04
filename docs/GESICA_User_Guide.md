@@ -324,8 +324,9 @@ Pour remplir la base de données avec les articles scientifiques, récupérer le
 ```bash
 cd /opt/literev-api
 
-# 1. Lancer l'ingestion initiale des articles PubMed/OpenAlex
-python3 scripts/ingest_pipeline.py --project gesica
+# 1. L'ingestion des articles se fait par la recherche de chaque scénario (page Recherche,
+#    ou POST /user-scenarios/{id}/populate) : scripts/ingest_pipeline.py, qui dédoublonnait
+#    par une route disparue et créait des doublons, est supprimé (audit A10-26).
 
 # 2. Récupérer massivement les full-texts (Unpaywall + PMC)
 python3 fetch_fulltext_bulk.py --project gesica --workers 4 --email erol.orel@unige.ch

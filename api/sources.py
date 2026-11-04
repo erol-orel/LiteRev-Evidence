@@ -692,42 +692,6 @@ def _live_fetch_preprints(query: str, max_results: int) -> list[dict]:
     return results
 
 
-def _live_fetch_pubmed_term(term: str, source_name: str, id_prefix: str, max_results: int) -> list[dict]:
-    """Helper PubMed générique (esearch+esummary) avec un terme/filtre arbitraire.
-    Sert de proxy pour les sources sans API libre (PROSPERO, Cochrane)."""
-    results = []
-    try:
-        base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-        r = _ncbi_get(f"{base}/esearch.fcgi", {
-            "db": "pubmed", "term": term, "retmax": max_results,
-            "retmode": "json", "tool": "literev", "email": "api@literev.app"
-        })
-        ids = r.json().get("esearchresult", {}).get("idlist", [])
-        if not ids:
-            return []
-        r2 = _ncbi_get(f"{base}/esummary.fcgi", {
-            "db": "pubmed", "id": ",".join(ids), "retmode": "json",
-            "tool": "literev", "email": "api@literev.app"
-        })
-        res = r2.json().get("result", {})
-        for uid in res.get("uids", []):
-            item = res.get(uid, {})
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": next((a["value"] for a in item.get("articleids", []) if a.get("idtype") == "doi"), None),
-                "year": int(item.get("pubdate", "")[:4]) if item.get("pubdate", "")[:4].isdigit() else None,
-                "authors": [a.get("name", "") for a in item.get("authors", [])],
-                "journal": item.get("source", None),
-                "url": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/",
-                "external_id": f"{id_prefix}:{uid}",
-                "source_name": source_name,
-            })
-    except Exception as _e:
-        logger.warning(f"_live_fetch_pubmed_term({source_name}) error: {_e}")
-    return results
-
-
 def _live_dedup_key(result: dict) -> str | None:
     """La clé de dédup du panneau de recherche en direct : le DOI, sinon le titre normalisé
     quand il fait au moins 20 caractères, comme la dédup de l'ingestion. None : la notice
@@ -1644,44 +1608,6 @@ def _parse_openaire_graph(payload: dict) -> list[dict]:
             "title": title, "abstract": abstract, "year": year,
             "url": (f"https://doi.org/{doi}" if doi else None),
             "doi": doi, "external_id": f"openaire:{oid}", "source_type": "article",
-        })
-    return out
-
-
-def _parse_openaire(payload: dict) -> list[dict]:
-    """OpenAIRE search/publications (format=json) → docs. BEST-EFFORT : structure
-    profondément imbriquée et variable ($-wrapped, dict-ou-liste). external_id = doi:<…>
-    ou openaire:<objIdentifier>."""
-    out: list[dict] = []
-    results = (((payload or {}).get("response") or {}).get("results") or {}).get("result") if isinstance(payload, dict) else None
-    if isinstance(results, dict):
-        results = [results]
-    for r in (results or []):
-        if not isinstance(r, dict):
-            continue
-        res = ((r.get("metadata") or {}).get("oaf:entity") or {}).get("oaf:result")
-        if not isinstance(res, dict):
-            continue
-        title = _openaire_text(res.get("title"))
-        if not title:
-            continue
-        doi = None
-        pids = res.get("pid")
-        if isinstance(pids, dict):
-            pids = [pids]
-        for p in (pids or []):
-            if isinstance(p, dict) and str(p.get("@classid", "")).lower() == "doi":
-                doi = p.get("$"); break
-        oid = _openaire_text((r.get("header") or {}).get("dri:objIdentifier")) or _openaire_text(res.get("objIdentifier"))
-        eid = (f"doi:{doi}" if doi else (f"openaire:{oid}" if oid else None))
-        if not eid:
-            continue
-        date = _openaire_text(res.get("dateofacceptance")) or ""
-        out.append({
-            "title": " ".join(title.split()), "abstract": _openaire_text(res.get("description")),
-            "year": int(date[:4]) if date[:4].isdigit() else None,
-            "url": (f"https://doi.org/{doi}" if doi else None), "doi": doi,
-            "external_id": eid, "source_type": "article",
         })
     return out
 

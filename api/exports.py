@@ -775,14 +775,6 @@ def open_rows_by_ids(scenario_id: str, ids: list[int], include_abstract: bool = 
                         want_ids=want_ids)
 
 
-def articles_by_ids(scenario_id: str, ids: list[int]) -> list[dict]:
-    """`open_rows_by_ids` as a list, for a caller that wants the rows themselves."""
-    ids = [int(i) for i in ids if str(i).strip()]
-    if not ids:
-        return []
-    return list(open_rows_by_ids(scenario_id, ids))
-
-
 def articles_export_response(scenario_id: str, fmt: str, articles: Iterable[dict],
                              include_abstract: bool, *, subset: str, subset_label: str,
                              coverage: str = "", extra_meta: dict | None = None,

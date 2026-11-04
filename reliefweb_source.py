@@ -78,6 +78,11 @@ CREDIBILITY_TIERS: dict[str, float] = {
 }
 DEFAULT_CREDIBILITY = 0.20        # unknown NGO / press release
 MAX_CREDIBILITY = 0.45            # nothing from ReliefWeb may exceed this
+#: Each tier name as a whole word or phrase of the source's name. A substring match gave
+#: "Whole Child International" the WHO tier ("who" in "whole") and "Mocha Relief" OCHA's
+#: (audit A7-43).
+_TIER_PATTERNS: dict[str, re.Pattern] = {
+    key: re.compile(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])") for key in CREDIBILITY_TIERS}
 
 
 def credibility(source_names, format_name: str | None = None) -> float:
@@ -92,8 +97,9 @@ def credibility(source_names, format_name: str | None = None) -> float:
         if not s:
             continue
         for key, val in CREDIBILITY_TIERS.items():
-            # substring match: "WHO Regional Office for Africa" must score as WHO
-            if key in s and val > best:
+            # a whole word or phrase: "WHO Regional Office for Africa" scores as WHO,
+            # "Whole Child International" does not
+            if val > best and _TIER_PATTERNS[key].search(s):
                 best = val
     if _norm(format_name) == "news and press release":
         best = min(best, 0.25)

@@ -10,12 +10,11 @@ import os
 import re
 from typing import Any
 
-from fastapi import Depends, Query
 from sqlalchemy import text
 
-from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, _norm_lang,
-                   _openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
-                   require_api_key, register_job_registry, log_rss)
+from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET,
+                   _openai_pause_reason, _pause_after_llm_error, engine, logger, redact_keys,
+                   register_job_registry, log_rss)
 from .documents import (
     _llm_lang_directive,
     _normalize_doi,
@@ -99,7 +98,6 @@ from .sources import (
     _parse_openaire_graph,
     _parse_semantic_scholar,
 )
-from .gesica import _gesica_title, _get_db_gesica_scenario_or_404
 from .clustering import (
     _build_clusters_payload,
     _cluster_core,
@@ -4290,29 +4288,23 @@ def _run_user_scenario_populate(
                 "local_match_capped": bool(_local_capped[0]),
             }
 
-        # Arrière-plan : cross-encoder (réordonne le sous-ensemble pertinent) puis
-        # clustering UMAP/HDBSCAN + knowledge graph (cache DB). Réservé au chemin
-        # /populate (le pipeline complet a ses propres étapes).
-        # Le garde `if _pipeline_callback is None` réservait ce bloc au chemin /populate,
-        # donc le cross-encoder n'était JAMAIS appelé quand le pipeline complet tournait,
-        # c'est-à-dire sur le chemin normal. Huit scénarios de production n'ont aucun
-        # score de rerank pour cette seule raison, et l'étape 4 du pipeline, qui s'appelle
-        # « rerank », est un cosinus qui n'écrit jamais rerank_score : l'utilisateur
-        # voyait donc une étape de rerank réussir sans qu'un seul score soit produit.
-        if True:
-            # Enrichissement COMPLET automatique (embeddings, PICO, métadonnées, résumés,
-            # brief, variables et modèle, actions, carte des concepts) dès que le corpus
-            # est construit et scoré : un scénario est prêt sans qu'on ait à l'épingler.
-            # AUTO_PIPELINE_AFTER_SEARCH=0 pour s'en tenir à la recherche seule ;
-            # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
-            # enrichit soi-même le sous-ensemble pertinent, par exemple).
-            _follow = bool(_auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline)
-            try:
-                import threading as _vth
-                _vth.Thread(target=_post_search_background, args=(scenario_id, query, lang, _follow),
-                            daemon=True).start()
-            except Exception as _e_viz:
-                logger.warning(f"Tâches arrière-plan {scenario_id}: {_e_viz}")
+        # Arrière-plan, sur TOUS les chemins, /populate comme le pipeline complet : le
+        # cross-encoder, puis le pipeline s'il suit, puis les cartes qu'aucun pipeline ne
+        # calculera (`_post_search_background`). Un garde le réservait autrefois à /populate,
+        # et le cross-encoder n'était alors jamais appelé sur le chemin normal.
+        # Enrichissement COMPLET automatique (embeddings, PICO, métadonnées, résumés,
+        # brief, variables et modèle, actions, carte des concepts) dès que le corpus
+        # est construit et scoré : un scénario est prêt sans qu'on ait à l'épingler.
+        # AUTO_PIPELINE_AFTER_SEARCH=0 pour s'en tenir à la recherche seule ;
+        # `auto_pipeline=False` pour cette recherche-ci (une recherche dont on
+        # enrichit soi-même le sous-ensemble pertinent, par exemple).
+        _follow = bool(_auto_ok[0] and _auto_pipeline_after_search() and auto_pipeline)
+        try:
+            import threading as _vth
+            _vth.Thread(target=_post_search_background, args=(scenario_id, query, lang, _follow),
+                        daemon=True).start()
+        except Exception as _e_viz:
+            logger.warning(f"Tâches arrière-plan {scenario_id}: {_e_viz}")
 
         logger.info(f"Populate user_scenario {scenario_id}: {ingested} articles ingérés "
                     f"({len(source_funcs)} sources, parallèle).")
@@ -4478,7 +4470,7 @@ def _post_search_background(scenario_id: str, query: str, lang: str | None,
             try:
                 # clustering → cache DB, résumés dans la langue de l'interface qui a lancé la
                 # recherche (sinon la première ouverture attendait le LLM)
-                _run_clustering_background(scenario_id, True, lang)
+                _run_clustering_background(scenario_id, lang)
             except Exception as _e1:
                 logger.warning(f"Précalcul clustering {scenario_id}: {_e1}")
         if plan["knowledge_graph"]:
@@ -5736,7 +5728,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                         })
 
                 # Cache de visualisation : MÊME helper que le calcul en arrière-plan
-                # (plus de duplication) → DB durable (+ /tmp pour compat). AVEC les résumés,
+                # (plus de duplication) → le cache DB, et lui seul. AVEC les résumés,
                 # dans la langue de l'interface qui a lancé le pipeline : la première
                 # ouverture de l'onglet ne doit rien attendre (avant : « sans résumés, générés
                 # à la première ouverture » - soit 12 appels LLM sous les yeux de l'utilisateur).
@@ -6053,51 +6045,3 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                           error=redact_keys(e)[:500])
     finally:
         _llm_usage.leave_ceiling_scope(_ceiling_scope_before)
-
-
-# ─── PIPELINE COMPLET AVEC BRIEF LLM ─────────────────────────────────────────
-
-@app.post("/scenarios/{scenario_id}/full-pipeline")
-def trigger_full_pipeline_with_brief(scenario_id: str, lang: str | None = Query(None),
-                                     _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """
-    Déclenche le pipeline complet incluant :
-    1. Reranking sémantique
-    2. Génération Evidence Brief LLM
-    3. Génération Variables & Modèle
-    Fonctionne pour GESICA et user_scenarios.
-
-    `lang` : langue de production, comme tous les autres déclencheurs. Sans elle, cet
-    endpoint régénérait en français (et, comme il force la régénération du brief,
-    REMPLAÇAIT un brief anglais existant par sa version française).
-    """
-    from .relevance import _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
-    from .evidence import _generate_evidence_brief_llm  # lazy: evidence is loaded after this module
-    from .variables import _generate_variables_from_pico  # lazy: variables is loaded after this module
-    import threading
-
-    if scenario_id.startswith("usr-"):
-        row = _get_user_scenario_or_404(scenario_id)
-        query = row["query"]
-    else:
-        meta = _get_db_gesica_scenario_or_404(scenario_id)
-        nl = meta.get("nl_queries") or []
-        query = nl[0] if nl else _gesica_title(meta)
-
-    _lang = _norm_lang(lang) or "fr"
-
-    def _run():
-        logger.info(f"Full pipeline with brief: {scenario_id} (lang={_lang})")
-        # 1. Reranking
-        _run_semantic_rerank_inline(scenario_id, query)
-        # 2. Evidence Brief LLM
-        _generate_evidence_brief_llm(scenario_id, force=True, lang=_lang)
-        # 3. Variables & Modèle - sautées pour une revue de littérature, comme dans
-        #    le pipeline complet : la même question, la même réponse.
-        from .scenario_store import CAP_MODEL, scenario_can  # lazy: ordre de chargement
-        if scenario_can(scenario_id, CAP_MODEL):
-            _generate_variables_from_pico(scenario_id, lang=_lang)
-        logger.info(f"Full pipeline with brief done: {scenario_id}")
-
-    threading.Thread(target=_run, daemon=True).start()
-    return {"status": "started", "scenario_id": scenario_id, "steps": ["rerank", "evidence_brief", "variables"]}
