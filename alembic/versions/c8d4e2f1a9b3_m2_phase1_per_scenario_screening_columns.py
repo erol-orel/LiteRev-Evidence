@@ -4,7 +4,7 @@ Revision ID: c8d4e2f1a9b3
 Revises: a7c3e1b9d2f4
 Create Date: 2026-06-30
 
-Migration 2 (docs/screening-status-per-scenario-migration.md) moves PRISMA
+Migration 2 (docs/archive/screening-status-per-scenario-migration.md) moves PRISMA
 screening decisions from global per-document to per-(scenario, document).
 
 Phase 1 is additive and behaviour-preserving: it adds the screening columns to
