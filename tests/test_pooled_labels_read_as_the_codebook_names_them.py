@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.codebook import DEFAULT_NODES, Index  # noqa: E402
-from api.pooling import display_names, display_path  # noqa: E402
+from api.codebook import DEFAULT_NODES, Index
+from api.pooling import display_names, display_path
 
 
 @pytest.fixture()

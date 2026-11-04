@@ -18,12 +18,11 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
 
-import main  # noqa: E402
-from api.scenario_store import has_abstract_sql, relevant_gate_sql, scenario_counts  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from api.scenario_store import has_abstract_sql, relevant_gate_sql, scenario_counts
+from conftest import patch_app
+from search_tables import ensure_search_tables
 
 SID = "usr-noabstract001"
 LONG = "Seroprevalence of H5N1 antibodies among exposed poultry workers in two provinces."
@@ -245,7 +244,7 @@ def test_the_lookup_answers_only_what_the_page_holds():
     assert sent[0]["pageSize"] == _EPMC_ABSTRACT_PAGE >= 1000, "la page à la taille du lot poussait des notices dehors"
     assert 'DOI:"10.1/a"' in sent[0]["query"] and 'DOI:"10.1/b"' in sent[0]["query"]
     # La page complète : un DOI absent est un vrai « pas de notice ».
-    full = lambda *a, **k: _Resp(200, {"hitCount": 1, "resultList": {"result": [  # noqa: E731
+    full = lambda *a, **k: _Resp(200, {"hitCount": 1, "resultList": {"result": [
         {"doi": "10.1/a", "abstractText": LONG}]}})
     assert _epmc_abstract_lookup("doi", ["10.1/a", "10.1/b"], full) == ({"10.1/a": LONG, "10.1/b": None}, True)
 

@@ -22,9 +22,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.scenario_store import relevant_gate_sql  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api.scenario_store import relevant_gate_sql
+from conftest import ensure_document_columns
 
 SID = "usr-rag-corpus-test"
 IDS = (9501, 9502, 9503, 9504, 9505)

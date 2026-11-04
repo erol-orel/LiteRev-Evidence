@@ -43,8 +43,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import data_connectors as dc          # noqa: E402
-import model_trainer                  # noqa: E402
+import data_connectors as dc
+import model_trainer
 
 
 def _agg_for_column(col: str) -> str:

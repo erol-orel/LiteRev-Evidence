@@ -8,7 +8,7 @@ These cover the exact helpers behind recent production bugs:
 import time
 
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app
 
 
 # ── _job_is_active (stale-job guard) ─────────────────────────────────────────

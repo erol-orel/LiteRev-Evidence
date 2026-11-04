@@ -24,7 +24,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import clustering as C  # noqa: E402
+from api import clustering as C
 
 
 def _code_only(fn) -> str:

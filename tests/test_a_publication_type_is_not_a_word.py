@@ -23,15 +23,15 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import relevance as R  # noqa: E402
-from api.search import (  # noqa: E402
+from api import relevance as R
+from api.search import (
     _build_boolean_match_sql_from_query,
     _parse_boolean_ast,
     _plain_keywords,
     _strip_field_tags,
     _tokenize_boolean,
 )
-from api.sources import epmc_query  # noqa: E402
+from api.sources import epmc_query
 
 #: La forme de la requête de production : deux blocs, une vraie exclusion, puis
 #: l'exclusion des types de publication.

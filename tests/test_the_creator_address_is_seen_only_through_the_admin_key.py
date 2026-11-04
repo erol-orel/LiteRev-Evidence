@@ -20,13 +20,13 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-import main  # noqa: E402
-from api import admin as AD  # noqa: E402
-from api import core as C  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+import main
+from api import admin as AD
+from api import core as C
+from api import scenarios as SC
+from api import schema_boot as SB
 
 KEY = secrets.token_hex(32)
 SID = "usr-creator-address"

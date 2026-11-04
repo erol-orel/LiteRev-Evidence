@@ -66,7 +66,7 @@ class Rect:
 
     def lerp(self, other: "Rect", t: float) -> "Rect":
         return Rect(*(a + (b - a) * t for a, b in zip((self.x, self.y, self.w, self.h),
-                                                       (other.x, other.y, other.w, other.h))))
+                                                       (other.x, other.y, other.w, other.h), strict=True)))
 
     @staticmethod
     def of(d: dict | None) -> "Rect | None":

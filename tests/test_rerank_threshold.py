@@ -23,9 +23,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as _R  # noqa: E402
-from api.scenario_store import (  # noqa: E402
+import main
+from api import relevance as _R
+from api.scenario_store import (
     DEFAULT_RERANK_THRESHOLD,
     relevant_gate_sql,
     scenario_rerank_threshold_sql,

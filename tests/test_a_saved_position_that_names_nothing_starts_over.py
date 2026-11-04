@@ -22,10 +22,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from search_tables import ensure_search_tables
 
 QUERY = ('("poultry worker" OR veterinarian OR "farm worker" OR "abattoir worker") '
          'AND ("avian influenza" OR h5n1 OR hpai OR "highly pathogenic")')

@@ -23,20 +23,20 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.codebook import (  # noqa: E402
+import main
+from api.codebook import (
     DEFAULT_NODES,
     asked_variable_keys,
     asked_variables_prompt,
     codebook_template,
 )
-from api.extraction import (  # noqa: E402
+from api.extraction import (
     _missing_variables,
     _needs_extraction,
     _vars_asked_of,
     variable_gap,
 )
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 SID = "usr-asked-test"
 IDS = (9901, 9902, 9903, 9904)

@@ -577,7 +577,7 @@ def _summarize_clusters_in_lang(scenario_id: str, payload: dict, lang: str) -> d
     # synthèse de groupe restait vide définitivement, sans un mot. On ne POSE la clé que
     # si le résumé existe, et on compte les échecs.
     _failed = 0
-    for c, s in zip(dense, texts):
+    for c, s in zip(dense, texts, strict=True):
         summaries = dict(c.get("summaries") or {})
         if s:
             summaries[want] = s

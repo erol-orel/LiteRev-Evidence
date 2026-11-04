@@ -12,11 +12,11 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api import knowledge_graph as KG  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from test_extraction import HDR, SID, seeded  # noqa: E402,F401
+import llm_usage
+import main
+from api import knowledge_graph as KG
+from conftest import patch_app
+from test_extraction import HDR, SID, seeded  # noqa: F401
 
 RELEVANT = (9701, 9702, 9703, 9706)
 H5N1 = {"t": "pathogen", "en": "H5N1 virus", "fr": "virus H5N1"}

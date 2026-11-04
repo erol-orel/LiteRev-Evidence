@@ -16,10 +16,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+import main
+from api import pipeline as P
+from api import scenarios as SC
+from api import schema_boot as SB
 
 SID = "usr-wp06-ends"
 

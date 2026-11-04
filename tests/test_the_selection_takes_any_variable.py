@@ -30,14 +30,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.subsets import SUBSET_REASON_PREFIX, describe_selection, plan_subset  # noqa: E402
-from api.variables_of_interest import (  # noqa: E402
+import main
+from api.subsets import SUBSET_REASON_PREFIX, describe_selection, plan_subset
+from api.variables_of_interest import (
     ROUTED_TO_SUBSETS,
     condition_verdict,
     filterable_keys,
 )
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 SID = "usr-selection-test"
 IDS = (9801, 9802, 9803, 9804)

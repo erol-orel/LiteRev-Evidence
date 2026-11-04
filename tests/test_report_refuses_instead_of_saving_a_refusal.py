@@ -14,7 +14,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import report as R  # noqa: E402
+from api import report as R
 
 
 def test_the_module_can_actually_raise_an_http_error():

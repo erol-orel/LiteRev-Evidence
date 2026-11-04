@@ -30,10 +30,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-import main  # noqa: E402
-from api import search as S  # noqa: E402
+import main
+from api import search as S
 
 KEY = {"X-API-Key": "test-write-key"}
 

@@ -16,12 +16,12 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import text  # noqa: E402
+from fastapi.testclient import TestClient
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.core import engine  # noqa: E402
-from api.search import _prisma_identification_figures, _store_prisma_identification  # noqa: E402
+import main
+from api.core import engine
+from api.search import _prisma_identification_figures, _store_prisma_identification
 
 SID = "usr-prismapass0001"
 

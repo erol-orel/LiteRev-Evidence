@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- the untyped API payloads read in this file; typing them comes with TypeScript strict mode */
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { ExtractionSection } from "./ExtractionSection";
@@ -3807,6 +3808,7 @@ export function ArticleRow({
 
   React.useEffect(() => {
     if (isExpanded && !picoLoaded) loadPico();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- on opening only: picoLoaded guards a second read, and loadPico is a new function at every render
   }, [isExpanded]);
 
   const statusBadge = {
@@ -4135,6 +4137,7 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
       setError(e.message);
       setLoading(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- lang: a change of language reads the clusters again, in that language (lib/api.ts sends it)
   }, [scenarioId, lang, stopPolling, handleResult, t]);
 
   useEffect(() => {
@@ -5296,7 +5299,7 @@ function AutoFetchPanel({ scenarioId, spec, onFetched }: {
 /** Porte SEIR fermée → phrase dans la langue choisie. Le backend renvoie un `reason_code`
  *  stable (et un texte français pour l'API / les logs) ; sans code connu, on montre ce
  *  texte plutôt que rien. */
-export function seirReasonText(
+function seirReasonText(
   p: {
     reason?: string; reason_code?: string; available_parameters?: string[];
     articles_reporting_parameters?: number;
@@ -6530,7 +6533,8 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
     + (filtersActive ? ` · ${t("scenarioDetail.knowledgeGraph.filtered")
         .replace("{total}", String(data.nodes.length))}` : "");
   const nameOf = (id: number) => { const n = nodeById.get(id); return n ? label(n) : "?"; };
-  const Badge = ({ ty }: { ty: ConceptType }) => (
+  // A render helper, not a component: one declared here would be a new type at every render.
+  const badge = (ty: ConceptType) => (
     <span className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider"
       style={{ background: `${CONCEPT_TYPE_COLORS[ty]}22`, color: CONCEPT_TYPE_COLORS[ty] }}>
       {typeName(ty)}
@@ -6723,7 +6727,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
             <div className="rounded-2xl border border-white/10 bg-white/3 p-4 space-y-3">
               <div className="flex items-start justify-between gap-2">
                 <div className="space-y-1 min-w-0">
-                  <Badge ty={sel.type} />
+                  {badge(sel.type)}
                   <p className="text-sm font-bold text-white leading-5 break-words">{label(sel)}</p>
                   <p className="text-[10px] text-white/50">
                     {sel.count} {t("scenarioDetail.knowledgeGraph.subtitleArticles")}
@@ -9154,7 +9158,8 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
   const [keptLevels, setKeptLevels] = React.useState<Set<string>>(new Set());
   const toggle = (set: Set<string>, setter: (s: Set<string>) => void, value: string) => {
     const next = new Set(set);
-    next.has(value) ? next.delete(value) : next.add(value);
+    if (next.has(value)) next.delete(value);
+    else next.add(value);
     setter(next);
   };
 
@@ -9197,6 +9202,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
       .catch(e => { if (llmSeq.current === mine) { setLlmError(errorText(e)); setLlmLoading(false); } });
     // `lang` in deps: switching the UI language re-requests the brief in that
     // language (the backend regenerates it when the cached language differs).
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- lang: see the comment above
   }, [scenarioId, lang]);
 
   React.useEffect(() => {
@@ -10291,6 +10297,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
     ]).then(([r, m, p, s, ts]) => {
       setRun(r); setMonitor(m); setProposal(p); setSpec(s); setTrainState(ts);
     }).catch((e) => setError(e.message)).finally(() => setLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- lang: a change of language reads the monitor again, in that language
   }, [scenarioId, lang]);   // les libellés du moniteur sont rendus dans la langue de l'interface
 
   useEffect(() => { load(); }, [load]);

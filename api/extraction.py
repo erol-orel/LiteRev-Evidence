@@ -1576,7 +1576,7 @@ def _extract_scenario(scenario_id: str, disease_hint: str | None, max_articles: 
         client = clients[0]
         claimed_before = claimed[0]
 
-        def _work(row: dict) -> str:
+        def _work(row: dict, client=client) -> str:
             if watch.stopped():
                 return "skipped"
             if stale_scores.is_set():

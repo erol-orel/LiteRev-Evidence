@@ -26,9 +26,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import extraction as X  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import main
+from api import extraction as X
+from conftest import ensure_document_columns, patch_app
 
 S1, S2 = "usr-one-call-a", "usr-one-call-b"
 IDS = list(range(9501, 9507))

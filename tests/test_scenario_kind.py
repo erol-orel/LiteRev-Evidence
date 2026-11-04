@@ -22,9 +22,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from api.scenario_store import (  # noqa: E402
+import main
+from conftest import patch_app
+from api.scenario_store import (
     CAP_MODEL,
     CAPABILITIES,
     DEFAULT_KIND,

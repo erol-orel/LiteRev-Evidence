@@ -47,8 +47,8 @@ from llm_usage import provenance as _provenance
 # pour toute l'application. Ils vivaient ici, et une seconde copie en SQL vivait dans
 # `api/documents.py` : les deux ont divergé, et l'interface a fini par afficher une
 # distribution de niveaux à laquelle la notation des affirmations ne croyait pas.
-from .study_design import (LEVEL_HIGH, LEVEL_NA, LEVEL_ORDER, LEVEL_UNKNOWN,  # noqa: E402
-                           LEVEL_VERY_LOW, classify, design_case, design_label, grade_level,
+from .study_design import (LEVEL_HIGH, LEVEL_NA, LEVEL_ORDER, LEVEL_UNKNOWN,
+                           LEVEL_VERY_LOW, design_case, design_label, grade_level,
                            level_label, raw_design_sql, strongest, weaken)
 
 #: Le devis brut d'un article, écrit UNE fois (cf. api/study_design.raw_design_sql).
@@ -1255,7 +1255,8 @@ def generate_evidence_brief(scenario_id: str, force: bool = False, lang: str | N
     Déclenche la génération asynchrone de l'Evidence Brief LLM.
     Fonctionne pour GESICA et user_scenarios.
     """
-    import threading, time
+    import threading
+    import time
 
     # Le job bat entre ses phases et n'est tenu pour mort qu'après GENERATION_JOB_STALE_S de
     # silence : avec les 180 s communes comptées depuis le départ, un brief de trois minutes

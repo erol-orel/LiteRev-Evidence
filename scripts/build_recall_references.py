@@ -181,7 +181,7 @@ def build(clef: str, topic: str, do_resolve: bool = True) -> dict:
                                 text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         commit = None
-    rel = lambda p: os.path.relpath(p, clef)  # noqa: E731
+    rel = lambda p: os.path.relpath(p, clef)
     files = [rel(topic_file), rel(abs_path), rel(content_path)]
     if protocol:
         files.append(rel(proto_path))

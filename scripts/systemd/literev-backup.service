@@ -1,0 +1,9 @@
+[Unit]
+Description=LiteRev nightly database backup (docs/ops-runbook.md)
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/literev-backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

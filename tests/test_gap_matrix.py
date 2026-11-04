@@ -15,7 +15,7 @@ replaced.
 import json
 
 import main
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 from api.digest import build_matrix
 

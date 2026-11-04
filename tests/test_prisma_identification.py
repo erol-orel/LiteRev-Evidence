@@ -19,7 +19,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
+import main
 
 
 # ── arithmetic (pure) ────────────────────────────────────────────────────────

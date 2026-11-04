@@ -9,8 +9,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402,F401
-from api import extraction as E  # noqa: E402
+import main  # noqa: F401
+from api import extraction as E
 
 
 def _raw(quote: str, descr: str) -> dict:

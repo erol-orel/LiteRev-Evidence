@@ -19,14 +19,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.subsets import (  # noqa: E402
+import main
+from api.subsets import (
     SUBSET_REASON_PREFIX,
     describe_selection,
     plan_subset,
     scope_threshold_of,
 )
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 SID = "usr-subset-test"
 OTHER = "usr-subset-other"
@@ -650,7 +650,6 @@ def test_applying_dates_the_caches_computed_on_the_old_corpus(seeded):
 # The dimension the user asked for, with the same semantics as the clusters: it EXCLUDES
 # from the corpus, so every extraction afterwards reads the narrowed set and the PRISMA
 # records it as a reviewer decision rather than a display filter.
-from api.subsets import describe_selection, plan_subset  # noqa: E402
 
 _DESIGNS = {1: "Essai contrôlé randomisé", 2: "Cohorte", 3: "Essai contrôlé randomisé",
             4: "Devis non précisé"}

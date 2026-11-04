@@ -20,13 +20,13 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.enrichment import (PICO_MAX_ATTEMPTS, PICO_MIN_ABSTRACT_CHARS,  # noqa: E402
+import main
+from api.enrichment import (PICO_MAX_ATTEMPTS, PICO_MIN_ABSTRACT_CHARS,
                             pico_extractable_sql)
-from api.extraction import extraction_possible_sql  # noqa: E402
-from api.knowledge_graph import (CONCEPTS_MAX_ATTEMPTS, CONCEPTS_MIN_ABSTRACT_CHARS,  # noqa: E402
+from api.extraction import extraction_possible_sql
+from api.knowledge_graph import (CONCEPTS_MAX_ATTEMPTS, CONCEPTS_MIN_ABSTRACT_CHARS,
                                  _concepts_annotatable, concepts_annotatable_sql)
-from api.scenario_store import ABSTRACT_MIN_CHARS  # noqa: E402
+from api.scenario_store import ABSTRACT_MIN_CHARS
 
 SID = "usr-nothing-to-read"
 KEY = {"X-API-Key": "test-write-key"}

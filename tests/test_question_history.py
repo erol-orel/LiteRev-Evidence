@@ -12,7 +12,7 @@ import json
 import zipfile
 
 import main
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 from api.questions import (
     describe_scope,

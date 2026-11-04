@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import pipeline as P  # noqa: E402
+from api import pipeline as P
 
 
 class _Resp:
