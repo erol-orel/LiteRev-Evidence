@@ -144,7 +144,9 @@ def test_the_stats_matrices_name_only_the_callers_scenarios(two_users):
 
 def test_a_scenario_in_the_filters_is_checked(two_users):
     c = two_users
-    r = c.post("/ask", json={"question": "what works?", "filters": {"scenario_type": SB_}}, headers=HA)
+    # The assistant's one route over a scenario (/ask, which took one in its filters, is gone:
+    # WP-31).
+    r = c.post("/ask/stream/filtered", json={"question": "what works?", "scenario_id": SB_}, headers=HA)
     assert r.status_code == 404 and r.json()["detail"] == "Scenario not found"
     r = c.post("/search-facets", json={"filters": {"scenario_type": SB_}}, headers=HA)
     assert r.status_code == 404 and r.json()["detail"] == "Scenario not found"
