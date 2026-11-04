@@ -47,6 +47,7 @@ from api.search import (
     _strip_field_tags,
     _terms_in_order,
 )
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -196,7 +197,7 @@ def test_the_populate_computes_the_fallback_list_from_the_two_gates():
 
 
 def test_the_panel_shows_the_degraded_strategy_in_both_languages():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "keyword_fallback_sources" in page and "prisma.keywordFallback" in page
     for loc in ("fr", "en"):
         txt = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")

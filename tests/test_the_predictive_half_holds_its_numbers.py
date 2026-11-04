@@ -40,6 +40,7 @@ import main
 import model_trainer as mt
 import seir_model as sm
 from conftest import app_client as _client, WRITE_HEADERS as KEY
+from frontend_sources import scenario_page_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -511,8 +512,7 @@ def test_an_ensemble_that_fails_is_a_422(db_conn, monkeypatch, engine):
 # ── A8-20, A8-33: one status table; the spec editor follows the spec ─────────
 
 def _page() -> str:
-    return open(os.path.join(ROOT, "frontend", "src", "components", "ScenarioDetailPage.tsx"),
-                encoding="utf-8").read()
+    return scenario_page_source()
 
 
 def test_one_status_table_and_an_unknown_status_is_never_green():

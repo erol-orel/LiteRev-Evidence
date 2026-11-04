@@ -28,6 +28,7 @@ pytest.importorskip("fastapi")
 
 from api.pipeline import _run_user_scenario_populate
 from api.search import _prisma_identification_figures
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = inspect.getsource(_run_user_scenario_populate)
@@ -162,7 +163,7 @@ def test_the_totals_snapshot_is_taken_beside_the_records_snapshot():
 # ── La carte le dit, dans les deux langues ───────────────────────────────────
 
 def test_the_card_shows_n_of_total_and_the_cap_note():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "source_totals" in page and "sources_capped" in page
     assert "prisma.cappedNote" in page and "prisma.capped" in page
     for loc in ("fr", "en"):

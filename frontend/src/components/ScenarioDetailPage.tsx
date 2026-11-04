@@ -12,7 +12,7 @@ import { SourcePlanPanel } from "./SourcePlanPanel";
 import { SourceQueryTable } from "./SourceQueryTable";
 import { formatEpiInterval, formatEpiNumber } from "../lib/epiFormat";
 import { levelBadge, levelText } from "../lib/gradeLevels";
-import { HoldLanguage, currentLang, useI18n } from "../i18n/LanguageProvider";
+import { HoldLanguage, useI18n } from "../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../theme/ThemeProvider";
 import { DATE_TIME, LONG_DATE, SHORT_DAY, formatDate, localeOf } from "../lib/formatDate";
 import { tOr } from "../i18n/tOr";
@@ -22,197 +22,57 @@ import { useAction } from "../lib/useAction";
 import { isActivationKey, moveFocusAmongTabs } from "../lib/a11y";
 import { ActionError } from "./ActionError";
 import {
-  ArrowLeft, Brain,
-  ChevronDown, ChevronUp, Database, ExternalLink, FileText,
-  Layers, MessageSquare, Clock, RefreshCw, RotateCcw, Search,
-  Shield, Terminal, Zap, AlertTriangle, Radio,
-  Globe, Upload, CheckCircle2, AlertCircle, Info,
-  Microscope, Loader2, Download, Table2, BookOpen,
-  Network, Bell, Users, Rss, Sparkles, ClipboardList,
-  TrendingUp, X, Plus, Sliders, Activity, Target, ListTree
+  ArrowLeft, Brain, ChevronDown, ChevronUp, Database, ExternalLink, FileText, Layers,
+  MessageSquare, Clock, RefreshCw, RotateCcw, Search, Shield, Terminal, Zap, AlertTriangle, Radio,
+  Globe, Upload, CheckCircle2, AlertCircle, Info, Microscope, Loader2, Download, Table2, BookOpen,
+  Network, Bell, Users, Rss, Sparkles, ClipboardList, TrendingUp, X, Plus, Sliders, Activity,
+  Target, ListTree,
 } from "lucide-react";
 import {
-  fetchScenarioDetail,
-  errorText,
-  patchUserScenario,
-  fetchScenarioCorpus,
-  appendCorpusPage,
-  fetchDocumentDetail,
-  fetchScenarioClustering,
-  fetchScenarioClusteringStatus,
-  askScenarioRagStreamFiltered,
-  type RagMeta,
-  projectionNote,
-  fetchScenarioPrisma,
-  uploadModelData,
-  importDecisions,
-  previewDecisions,
-  retryFailedSources,
-  undoDecisionImport,
-  uploadScenarioPapers,
-  type ImportDecisionsReport,
-  type ImportDecisionsResult,
-  type UploadPapersReport,
-  screenArticle,
-  fetchArticlePico,
-  fetchAllScenarioPico,
-  fetchEvidenceBrief,
-  getLlmEvidenceBrief,
-  generateEvidenceBrief,
-  getBriefGenerationStatus,
-  getScenarioVariables,
-  fetchModelEvidence,
-  generateScenarioVariables,
-  getVariablesGenerationStatus,
-  validateScenarioVariables,
-  getModelRun,
-  getModelDataset,
-  listDataConnectors,
-  autoFetchModelData,
-  type DataConnector,
-  type AutoFetchResponse,
-  getScenarioModelSpec,
-  trainModel,
-  compareModels,
-  generateSyntheticData,
-  getModelTrainStatus,
-  getModelMonitor,
-  datasetCut,
-  type DatasetRows,
-  exportModelBundle,
-  exportModelXlsx,
-  listOutcomeTemplates,
-  applyOutcomeTemplate,
-  type OutcomeTemplate,
-  fetchSeirProjection,
-  postSeirProjection,
-  postSeirObserved,
-  deleteSeirObserved,
-  calibrateSeir,
-  type SeirProjection,
-  type SeirBand,
-  type SeirParamValue,
-  type SeirOverride,
-  type SeirCalibration,
-  proposeSpec,
-  getSpecProposal,
-  validateSpecProposal,
-  getScenarioSettings,
-  patchScenarioSettings,
-  fetchThresholdCurve,
-  type ThresholdCurve,
-  type CurveScore,
-  fetchEvidenceGaps,
-  type EvidenceGaps,
-  fetchStudyDesignVocabulary,
-  type StudyDesignVocabulary,
-  downloadEvidenceReport,
-  previewScenarioSubset,
-  applyScenarioSubset,
-  fetchScenarioSubsetState,
-  undoScenarioSubset,
-  type SubsetSelection,
-  type SubsetPlan,
-  type SubsetState,
-  triggerRerank,
-  getRerankStatus,
-  fetchKnowledgeGraph,
-  fetchConceptGraph,
-  exportRelevantArticles,
-  exportClusterArticles,
-  exportConceptArticles,
-  exportArticleIds,
-  downloadBlob,
-  RELEVANT_EXPORT_FORMATS,
-  type RelevantExportFormat,
-  type ConceptGraphData,
-  type ConceptNode,
-  type ConceptType,
-  fetchKappaStats,
-  fetchDoubleBlindConflicts,
-  fetchDoubleBlindQueue,
-  learnedSuggestionsExportUrl,
-  type DoubleBlindQueue,
-  registerDoubleBlindReviewer,
-  resolveDoubleBlindConflict,
-  submitDoubleBlindDecision,
-  changeDoubleBlindDecision,
-  fetchMyDoubleBlindDecisions,
-  subscribeAlerts,
-  triggerLivingReview,
-  startEnrichmentBatch,
-  fetchEnrichmentJobs,
-  type EnrichmentJob,
-  type EnrichmentKind,
-  fetchEnrichmentStatus,
-  fetchEpidemicParameterCandidates,
-  extractEpidemicParameters,
-  hasApiKey,
-  searchLive,
-  ingestLiveRecords,
-  getSearchStrategy,
-  type LiveSearchResult,
-  type LiveSearchResponse,
-  type SearchStrategy,
-  type EnrichmentStatus,
-  type EnrichmentScope,
-  type EpidemicParameterCandidates,
-  type PooledEpidemicParameter,
-  type ScenarioCapability,
-  type ScenarioKind,
-  type ScenarioDetail,
-  type ScenarioCorpus,
-  type ScenarioClustering,
-  type ScenarioRagResponse,
-  type ScenarioPrisma,
-  type CorpusArticle,
-  type ClusterResult,
-  type ClusterPoint,
-  type PicoData,
-  type PicoBulkResponse,
-  type PicoScope,
-  type EvidenceBriefData,
-  type LlmEvidenceBrief,
-  type ModelEvidence,
-  type ScenarioVariables,
-  type KnowledgeGraphData,
-  type KGNode,
-  type KappaStats,
-  type MyDecisions,
-  editModelSpec,
-  type EditSpecPayload,
-  type ModelRun,
-  type ModelDataset,
-  type ModelSpecResponse,
-  type ProvArticle,
-  type ModelMonitor,
-  type SpecProposal,
-  isUserScenario,
-  fetchSituationReports,
-  fetchReliefWebStatus,
-  type SituationReport,
-  type SituationReportsPage,
-  type ReliefWebStatus,
-  type CorpusCounts,
-  fetchScenarioQuestions,
-  fetchScenarioQuestionsUpTo,
-  saveScenarioQuestion,
-  deleteScenarioQuestion,
-  decideQuestionProposal,
-  questionExportUrl,
-  type ScenarioQuestionsPage,
-  type RerankJob,
-  fetchSourceQueryPlan,
-  putSearchStrategy,
-  putScoringQuestion,
-  rerunScenarioSource,
-  type SourceQueryPlan,
-  type SavedSearchStrategy,
-  type SavedScoringQuestion,
+  fetchScenarioDetail, errorText, patchUserScenario, fetchScenarioCorpus, appendCorpusPage,
+  fetchDocumentDetail, fetchScenarioClustering, fetchScenarioClusteringStatus,
+  askScenarioRagStreamFiltered, type RagMeta, projectionNote, fetchScenarioPrisma, uploadModelData,
+  importDecisions, previewDecisions, retryFailedSources, undoDecisionImport, uploadScenarioPapers,
+  type ImportDecisionsReport, type ImportDecisionsResult, type UploadPapersReport, screenArticle,
+  fetchArticlePico, fetchAllScenarioPico, fetchEvidenceBrief, getLlmEvidenceBrief,
+  generateEvidenceBrief, getBriefGenerationStatus, getScenarioVariables, fetchModelEvidence,
+  generateScenarioVariables, getVariablesGenerationStatus, validateScenarioVariables, getModelRun,
+  getModelDataset, autoFetchModelData, type DataConnector, type AutoFetchResponse,
+  getScenarioModelSpec, trainModel, compareModels, generateSyntheticData, getModelTrainStatus,
+  getModelMonitor, datasetCut, type DatasetRows, exportModelBundle, exportModelXlsx,
+  listOutcomeTemplates, applyOutcomeTemplate, type OutcomeTemplate, fetchSeirProjection,
+  postSeirProjection, postSeirObserved, deleteSeirObserved, calibrateSeir, type SeirProjection,
+  type SeirBand, type SeirParamValue, type SeirOverride, type SeirCalibration, proposeSpec,
+  getSpecProposal, validateSpecProposal, getScenarioSettings, patchScenarioSettings,
+  fetchThresholdCurve, type ThresholdCurve, type CurveScore, fetchEvidenceGaps, type EvidenceGaps,
+  fetchStudyDesignVocabulary, type StudyDesignVocabulary, downloadEvidenceReport, triggerRerank,
+  getRerankStatus, fetchKnowledgeGraph, fetchConceptGraph, exportRelevantArticles,
+  exportClusterArticles, exportConceptArticles, exportArticleIds, type RelevantExportFormat,
+  type ConceptGraphData, type ConceptNode, type ConceptType, fetchKappaStats,
+  fetchDoubleBlindConflicts, fetchDoubleBlindQueue, learnedSuggestionsExportUrl,
+  type DoubleBlindQueue, registerDoubleBlindReviewer, resolveDoubleBlindConflict,
+  submitDoubleBlindDecision, changeDoubleBlindDecision, fetchMyDoubleBlindDecisions,
+  subscribeAlerts, triggerLivingReview, startEnrichmentBatch, fetchEnrichmentJobs,
+  type EnrichmentJob, type EnrichmentKind, fetchEnrichmentStatus, fetchEpidemicParameterCandidates,
+  extractEpidemicParameters, hasApiKey, searchLive, ingestLiveRecords, getSearchStrategy,
+  type LiveSearchResult, type LiveSearchResponse, type SearchStrategy, type EnrichmentStatus,
+  type EnrichmentScope, type EpidemicParameterCandidates, type PooledEpidemicParameter,
+  type ScenarioCapability, type ScenarioKind, type ScenarioDetail, type ScenarioCorpus,
+  type ScenarioClustering, type ScenarioRagResponse, type ScenarioPrisma, type CorpusArticle,
+  type ClusterResult, type ClusterPoint, type PicoData, type PicoBulkResponse, type PicoScope,
+  type EvidenceBriefData, type LlmEvidenceBrief, type ModelEvidence, type ScenarioVariables,
+  type KnowledgeGraphData, type KGNode, type KappaStats, type MyDecisions, editModelSpec,
+  type EditSpecPayload, type ModelRun, type ModelDataset, type ModelSpecResponse, type ProvArticle,
+  type ModelMonitor, type SpecProposal, isUserScenario, fetchSituationReports,
+  fetchReliefWebStatus, type SituationReport, type SituationReportsPage, type ReliefWebStatus,
+  type CorpusCounts, fetchScenarioQuestions, fetchScenarioQuestionsUpTo, saveScenarioQuestion,
+  deleteScenarioQuestion, decideQuestionProposal, questionExportUrl, type ScenarioQuestionsPage,
+  type RerankJob, fetchSourceQueryPlan, putSearchStrategy, putScoringQuestion, rerunScenarioSource,
+  type SourceQueryPlan, type SavedSearchStrategy, type SavedScoringQuestion,
 } from "../lib/api";
 import { pollJob, type PollHandle } from "../lib/poll";
 import {
-  GLOBAL_KEY, ResourceCache, ScenarioResourceContext, useResourceCache, useScenarioResource,
+  GLOBAL_KEY, ResourceCache, ScenarioResourceContext, useResourceCache,
 } from "../lib/scenarioResource";
 import { ScenarioCountsContext, useCountsPoll, useScenarioCounts } from "../lib/scenarioCounts";
 import { withQueued, withoutQueued } from "../lib/doubleBlindQueue";
@@ -223,66 +83,18 @@ import {
   CONCEPTS_DRAWN_PER_TYPE, composeConceptMap, composedConceptCount, composedFilter,
 } from "../lib/conceptMap";
 import { KeyedDownloadLink } from "./KeyedDownloadLink";
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/** Seuil de similarité par défaut, MIROIR de `DEFAULT_SIMILARITY_THRESHOLD` dans
- *  api/scenario_store.py. Repli uniquement : dès que le scénario a répondu, c'est SON
- *  seuil qui compte. À éparpiller la valeur en littéraux, un scénario passé à 0.60
- *  affichait encore ses articles comme « pertinents » à partir de 0.45. */
-const DEFAULT_SIMILARITY_THRESHOLD = 0.45;
-
-function SectionHeader({ icon, title, subtitle }: { icon: React.ReactNode; title: string; subtitle?: string }) {
-  return (
-    <div className="flex items-center gap-3 mb-4">
-      <div className="rounded-xl border border-white/10 bg-white/5 p-2 shrink-0">{icon}</div>
-      <div>
-        <h3 className="text-sm font-semibold text-white uppercase tracking-wider">{title}</h3>
-        {subtitle && <p className="text-xs text-white/50 mt-0.5">{subtitle}</p>}
-      </div>
-    </div>
-  );
-}
-
-function LoadingSpinner({ text }: { text?: string }) {
-  const { t } = useI18n();
-  return (
-    <div className="flex items-center justify-center py-8 text-white/50 gap-2">
-      <RotateCcw size={16} className="animate-spin" />
-      <span className="text-sm">{text ?? t("scenarioDetail.common.loading")}</span>
-    </div>
-  );
-}
-
-function ErrorBox({ message }: { message: string }) {
-  return (
-    <div className="rounded-2xl border border-rose-500/20 bg-rose-500/5 px-4 py-3 text-sm text-rose-300">
-      <AlertTriangle size={14} className="inline mr-2" />
-      {message}
-    </div>
-  );
-}
-
-/** Une liste coupée pour la place dit ce qu'elle coupe (« +N ») et se déplie. `items` est
- *  la liste ENTIÈRE, `initial` ce qu'on en montre replié. */
-function MoreList<T>({ items, initial, render, buttonClassName }: {
-  items: T[]; initial: number; render: (item: T, i: number) => React.ReactNode; buttonClassName?: string;
-}) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const rest = items.length - initial;
-  return (
-    <>
-      {(open ? items : items.slice(0, initial)).map(render)}
-      {rest > 0 && (
-        <button type="button" onClick={() => setOpen(o => !o)}
-          className={buttonClassName ?? "text-[10px] text-brand-300/80 hover:text-brand-300 underline underline-offset-2"}>
-          {open ? t("lists.showLess") : t("lists.more").replace("{n}", String(rest))}
-        </button>
-      )}
-    </>
-  );
-}
+import {
+  _SEIR_COLOR, _SEIR_SERIES, _SEIR_SERIES_OPT, CONCEPT_TYPE_COLORS, CONCEPT_TYPE_HUE,
+  getClusterColor, LEVEL_TONE, MODEL_STATUS, type ModelStatus, modelStatus, type SeirSeriesKey,
+  themedHue,
+} from "./scenario/palettes";
+import {
+  ArticleSourceLink, ErrorBox, LoadingSpinner, MoreList, SectionHeader, SubsetExportMenu,
+  SubsetNarrowPanel, SubTabs,
+} from "./scenario/shared";
+import {
+  CORPUS_KEY, corpusKey, DEFAULT_SIMILARITY_THRESHOLD, specKey, unitLabel, useDataConnectors,
+} from "./scenario/sharedValues";
 
 // ─── Section: Queries ─────────────────────────────────────────────────────────
 
@@ -1104,27 +916,6 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
   );
 }
 
-// ─── Section: Variables & Databases (NOUVEAU) ──────────────────────────────────
-
-// Lien vers l'article source (le plus récent / le plus cité) d'un élément du spec.
-function ArticleSourceLink({ a, label }: { a?: ProvArticle | null; label?: string }) {
-  const { t } = useI18n();
-  if (!a) return null;
-  const resolvedLabel = label ?? t("scenarioDetail.common.source");
-  const text = `${(a.title ?? 'article').slice(0, 70)}${a.year ? ` (${a.year})` : ''}`;
-  const inner = (
-    <span className="inline-flex items-center gap-1 text-[10px] text-brand-300/80 hover:text-brand-300">
-      <FileText size={9} /> {resolvedLabel} : {text}
-      {typeof a.citation_count === 'number' && a.citation_count > 0 && (
-        <span className="text-faint">· {a.citation_count} {t("scenarioDetail.articleSourceLink.citations")}</span>
-      )}
-    </span>
-  );
-  return a.url
-    ? <a href={a.url} target="_blank" rel="noreferrer" title={a.title} className="block mt-0.5">{inner}</a>
-    : <span title={a.title} className="block mt-0.5">{inner}</span>;
-}
-
 // Familles sélectionnables (alignées sur model_trainer + _ALGO_FAMILIES côté API).
 // prophet/sarimax = prévision de série temporelle (nécessite une colonne date).
 const ALGO_FAMILY_OPTIONS = [
@@ -1361,19 +1152,6 @@ function ForecastPanel({ run }: { run: ModelRun }) {
     </div>
   );
 }
-
-// ── SEIR projection (modèle compartimental paramétré par la littérature) ─────
-// `r_eff` est renvoyé par le backend et typé depuis toujours, mais ne figurait dans
-// aucune liste sélectionnable : la série la plus parlante (R passant sous 1) était
-// transportée puis jetée. C'est un RATIO, pas un effectif - d'où son unité propre.
-const _SEIR_SERIES = ["incidence", "prevalence", "cumulative", "deaths", "r_eff"] as const;
-// Séries optionnelles n'apparaissant que si le modèle a le compartiment (V / Q).
-const _SEIR_SERIES_OPT = ["vaccinated", "quarantined"] as const;
-type SeirSeriesKey = typeof _SEIR_SERIES[number] | typeof _SEIR_SERIES_OPT[number];
-const _SEIR_COLOR: Record<SeirSeriesKey, string> = {
-  incidence: "#38bdf8", prevalence: "#a78bfa", cumulative: "#34d399", deaths: "#f87171",
-  vaccinated: "#2dd4bf", quarantined: "#fbbf24", r_eff: "#f0abfc",
-};
 // The parameter table's names, symbols and units are in the locale files
 // (`scenarioDetail.seir.params`, `.symbols`): they were English constants here, and the French
 // interface showed "Infectious (d)" and "Vaccination rate" (audit A9-18).
@@ -1384,10 +1162,6 @@ function seirParamLabel(t: (k: string) => string, key: string): string {
 /** Its symbol in the equations ("σ = 1/incub."), or "" when it has none. */
 function seirSymbol(t: (k: string) => string, key: string): string {
   return tOr(t, `scenarioDetail.seir.symbols.${key}`, "");
-}
-/** A unit the API writes in English ("days", "ratio"), in the interface language. */
-function unitLabel(t: (k: string) => string, unit: string): string {
-  return tOr(t, `scenarioDetail.epiParams.units.${unit}`, unit);
 }
 
 // ─── Onglet SEIR : modèle · formule · paramètres éditables (liés aux articles) ─
@@ -1543,22 +1317,6 @@ function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColo
       )}
     </svg>
   );
-}
-
-/** The key of the model spec in the page's cache: it is read in the interface's language. */
-const specKey = (scenarioId: string) => `spec:${scenarioId}:${currentLang()}`;
-
-/** The public-data connectors do not depend on the scenario: kept for ten minutes. */
-const CONNECTORS_FRESH_MS = 10 * 60_000;
-const NO_CONNECTORS: DataConnector[] = [];
-
-/** The list of public-data connectors, read once for the page and shared by the SEIR tab and
- *  the auto-fetch panel, which read it on their own at every visit (audit A8-13). An empty
- *  list until read, and when it cannot be read. */
-function useDataConnectors(): DataConnector[] {
-  const { data } = useScenarioResource(`${GLOBAL_KEY}connectors`, listDataConnectors,
-    { maxAgeMs: CONNECTORS_FRESH_MS });
-  return data ?? NO_CONNECTORS;
 }
 
 function SeirModelView({ scenarioId }: { scenarioId: string }) {
@@ -2839,57 +2597,10 @@ const pageOf = (shownRows: number) => Math.min(CORPUS_PAGE_MAX, Math.max(CORPUS_
 const CORPUS_SCORING_POLL_MS = 4000;
 // The pause in typing (or in moving the threshold slider) after which the list is read.
 const CORPUS_SEARCH_DEBOUNCE_MS = 300;
-// The first page of the corpus kept by the page (lib/scenarioResource.ts), per threshold
-// tried ("saved" for the scenario's own).
-const CORPUS_KEY = "corpus:";
-const corpusKey = (threshold?: number) => `${CORPUS_KEY}${threshold ?? "saved"}`;
 // The trained model's live status, while its tab is open.
 const MODEL_MONITOR_POLL_MS = 30_000;
 
 /** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md. */
-/** Le MÊME sélecteur de format partout où l'on peut sortir une liste d'articles :
- *  corpus pertinent, cluster, concept, réponse du RAG. Seul `run` change, parce que
- *  seule la SÉLECTION des lignes change : le serveur rend les six mêmes formats avec
- *  les mêmes colonnes. `title` et `disabled` adaptent l'intitulé au sous-ensemble. */
-function SubsetExportMenu({
-  run, title, disabled = false, compact = false,
-}: {
-  run: (format: RelevantExportFormat) => Promise<{ blob: Blob; filename: string }>;
-  title: string;
-  disabled?: boolean;
-  compact?: boolean;
-}) {
-  const { t } = useI18n();
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const go = async (format: RelevantExportFormat) => {
-    setBusy(true); setFailed(false);
-    try {
-      const { blob, filename } = await run(format);
-      downloadBlob(blob, filename);
-    } catch {
-      setFailed(true);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <span className="flex items-center gap-1.5" title={title}>
-      {busy ? <Loader2 size={11} className="animate-spin text-brand-300" /> : <Download size={11} className="text-brand-300" />}
-      <select value="" disabled={busy || disabled} aria-label={title}
-        onChange={e => { const f = e.target.value as RelevantExportFormat; if (f) void go(f); }}
-        className={`rounded-lg border border-brand-500/30 bg-brand-500/10 px-2 text-brand-300 focus:outline-none disabled:opacity-40 ${
-          compact ? "py-0.5 text-[9px]" : "py-1 text-[10px]"}`}>
-        <option value="">{busy ? t("scenarioDetail.corpus.exporting") : t("scenarioDetail.corpus.exportPlaceholder")}</option>
-        {RELEVANT_EXPORT_FORMATS.map(f => (
-          <option key={f} value={f}>{t(`scenarioDetail.corpus.exportFormats.${f}`)}</option>
-        ))}
-      </select>
-      {failed && <span className="text-[10px] text-rose-300">{t("scenarioDetail.corpus.exportFailed")}</span>}
-    </span>
-  );
-}
-
 function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; threshold?: number }) {
   const { t } = useI18n();
   return (
@@ -4548,138 +4259,6 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
     </div>
   );
 }
-
-// Palette de couleurs pour les clusters
-const CLUSTER_VIVID = [
-  "#34d399","#38bdf8","#a78bfa","#fbbf24","#f472b6","#60a5fa","#2dd4bf","#c084fc","#fb7185",
-];
-/** Restreindre le corpus à une sélection de groupes ou de concepts.
- *
- * Trois choses doivent être dites avant qu'on clique, et aucune n'est cosmétique :
- * combien d'articles restent, combien sortent, et combien la sélection ne sait PAS juger.
- * Ce dernier nombre est celui qui trompe : le clustering est plafonné et la carte des
- * concepts ne couvre que les articles dont les concepts ont été extraits, donc sur un gros
- * corpus une sélection « garder ces deux groupes » ne dit rien de milliers d'articles. Ils
- * sont gardés par défaut ; les exclure est une case à cocher, jamais un effet de bord. */
-function SubsetNarrowPanel({ scenarioId, selection, enabled, onApplied }: {
-  scenarioId: string;
-  selection: SubsetSelection;
-  enabled: boolean;
-  onApplied: () => void;
-}) {
-  const { t } = useI18n();
-  const [plan, setPlan] = React.useState<SubsetPlan | null>(null);
-  const [state, setState] = React.useState<SubsetState | null>(null);
-  const [dropUnjudged, setDropUnjudged] = React.useState(false);
-  const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-  const key = JSON.stringify(selection);
-
-  const refreshState = React.useCallback(() => {
-    fetchScenarioSubsetState(scenarioId).then(setState).catch(() => {});
-  }, [scenarioId]);
-  React.useEffect(() => { refreshState(); }, [refreshState]);
-
-  React.useEffect(() => {
-    if (!enabled) { setPlan(null); setError(null); return; }
-    let live = true;
-    setError(null);
-    previewScenarioSubset(scenarioId, { ...selection, unassigned: dropUnjudged ? "exclude" : "keep" })
-      .then(p => { if (live) setPlan(p); })
-      .catch(e => { if (live) { setPlan(null); setError(errorText(e, t("scenarioDetail.subset.error"))); } });
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scenarioId, key, dropUnjudged, enabled, t]);
-
-  const apply = async () => {
-    if (!plan || plan.exclude === 0) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await applyScenarioSubset(scenarioId, { ...selection, unassigned: dropUnjudged ? "exclude" : "keep" });
-      setPlan(null);
-      refreshState();
-      onApplied();
-    } catch (e) {
-      setError(errorText(e, t("scenarioDetail.subset.error")));
-    }
-    setBusy(false);
-  };
-
-  const undo = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await undoScenarioSubset(scenarioId);
-      refreshState();
-      onApplied();
-    } catch (e) {
-      setError(errorText(e, t("scenarioDetail.subset.error")));
-    }
-    setBusy(false);
-  };
-
-  return (
-    <div className="rounded-xl border border-white/8 bg-white/5 px-3 py-2.5 space-y-2 text-[11px]">
-      <div className="flex items-center gap-1.5 font-medium text-white/70">
-        <Sliders size={11} className="text-brand-400" />
-        {t("scenarioDetail.subset.title")}
-      </div>
-
-      {state?.narrowed && (
-        <div className="rounded-lg border border-gold-400/20 bg-gold-400/5 px-2 py-1.5 space-y-1">
-          <p className="text-gold-300/90">
-            {t("scenarioDetail.subset.inForce").replace("{n}", state.excluded_by_scope.toLocaleString())}
-          </p>
-          {state.steps.map(s => (
-            <p key={s.reason} className="text-[10px] text-muted truncate" title={s.reason}>
-              {s.articles.toLocaleString()} · {s.reason}
-            </p>
-          ))}
-          <button onClick={undo} disabled={busy}
-            className="rounded-md border border-white/10 bg-white/5 hover:bg-white/10 px-2 py-0.5 text-white/60 hover:text-white/90 transition disabled:opacity-50">
-            {t("scenarioDetail.subset.undo")}
-          </button>
-        </div>
-      )}
-
-      {!enabled && <p className="text-faint">{t("scenarioDetail.subset.pickSome")}</p>}
-      {error && <p className="text-red-300">{error}</p>}
-
-      {enabled && plan && !error && (
-        <>
-          <p className="text-white/60">
-            {t("scenarioDetail.subset.summary")
-              .replace("{keep}", plan.keep.toLocaleString())
-              .replace("{relevant}", plan.relevant.toLocaleString())
-              .replace("{exclude}", plan.exclude.toLocaleString())}
-          </p>
-          {plan.undecided > 0 && (
-            <label className="flex items-start gap-1.5 text-gold-400/80 cursor-pointer">
-              <input type="checkbox" checked={dropUnjudged}
-                onChange={e => setDropUnjudged(e.target.checked)}
-                className="accent-gold-400 mt-0.5 shrink-0" />
-              <span>{t("scenarioDetail.subset.unjudged").replace("{n}", plan.undecided.toLocaleString())}</span>
-            </label>
-          )}
-          <p className="text-[10px] text-faint">{t("scenarioDetail.subset.caveat")}</p>
-          <button onClick={apply} disabled={busy || plan.exclude === 0}
-            className="flex items-center gap-1 rounded-lg bg-brand-500/15 hover:bg-brand-500/25 border border-brand-500/20 text-brand-300 px-2.5 py-1 font-medium transition disabled:opacity-40">
-            {busy ? <Loader2 size={10} className="animate-spin" /> : <Sliders size={10} />}
-            {plan.exclude === 0
-              ? t("scenarioDetail.subset.nothingToDo")
-              : t("scenarioDetail.subset.apply").replace("{n}", plan.exclude.toLocaleString())}
-          </button>
-        </>
-      )}
-    </div>
-  );
-}
-
-function getClusterColor(clusterId: number, isNoise: boolean, noise = "#94a3b8"): string {
-  if (isNoise) return noise;
-  return CLUSTER_VIVID[clusterId % CLUSTER_VIVID.length];
-}
 // Convex hull (gift wrapping)
 function convexHull(pts: Array<{x:number;y:number}>): Array<{x:number;y:number}> {
   if (pts.length < 3) return pts;
@@ -5326,17 +4905,6 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
   );
 }
 
-// ─── Section: PRISMA ──────────────────────────────────────────────────────────
-
-// ─── PRISMA 2020 SVG Diagram ──────────────────────────────────────────────────
-// Layout PRISMA 2020 officiel :
-//   Phase 1 : Identification par source (noeuds en haut, un par base)
-//   Phase 2 : Regroupement (total) + deduplication
-//   Phase 3 : Screening titre/résumé
-//   Phase 4 : Eligibilité (texte intégral)
-//   Phase 5 : Inclus
-// Inspiré du template officiel PRISMA 2020 (Page, McKenzie et al. 2021)
-
 // Heuristic default: map a public variable's machine_name to a likely connector+variable.
 function _guessConnector(mn: string, connectors: DataConnector[]): { id: string; var: string } | null {
   const n = (mn || "").toLowerCase();
@@ -5530,6 +5098,17 @@ function seirReasonText(
       return p?.reason ?? t("scenarioDetail.seirTab.notApplicable");
   }
 }
+
+// ─── Section: PRISMA ──────────────────────────────────────────────────────────
+
+// ─── PRISMA 2020 SVG Diagram ──────────────────────────────────────────────────
+// Layout PRISMA 2020 officiel :
+//   Phase 1 : Identification par source (noeuds en haut, un par base)
+//   Phase 2 : Regroupement (total) + deduplication
+//   Phase 3 : Screening titre/résumé
+//   Phase 4 : Eligibilité (texte intégral)
+//   Phase 5 : Inclus
+// Inspiré du template officiel PRISMA 2020 (Page, McKenzie et al. 2021)
 
 const SOURCE_LABELS_MAP: Record<string, string> = {
   pubmed: "PubMed",
@@ -6538,24 +6117,6 @@ const CONCEPT_TYPE_ORDER: ConceptType[] = [
   "pathogen", "vector", "host", "population", "exposure", "intervention",
   "outcome", "method", "place", "setting", "design", "topic",
 ];
-const CONCEPT_TYPE_COLORS: Record<ConceptType, string> = {
-  pathogen: "#f472b6", vector: "#fb923c", host: "#fbbf24", population: "#34d399",
-  exposure: "#a78bfa", intervention: "#60a5fa", outcome: "#22c55e", method: "#e879f9",
-  place: "#38bdf8", setting: "#c084fc", design: "#94a3b8", topic: "#4ade80",
-};
-/** The theme hue of each type, the same colours as above as Tailwind names them. The node
- *  and its legend dot keep the fixed mid tone (a series colour, legible on both surfaces);
- *  the type's badge is text on a tint of it, so it reads the theme's variables: its 400 tint
- *  was 1.7:1 on the white surface of the light theme (audit A8-07). */
-const CONCEPT_TYPE_HUE: Record<ConceptType, string> = {
-  pathogen: "pink", vector: "orange", host: "amber", population: "emerald",
-  exposure: "violet", intervention: "blue", outcome: "green", method: "fuchsia",
-  place: "sky", setting: "purple", design: "slate", topic: "green",
-};
-/** A shade of a theme hue as a CSS colour: the light theme gives it the opposite shade. */
-function themedHue(hue: string, shade: number, alpha = 1): string {
-  return `rgb(var(--c-${hue}-${shade}) / ${alpha})`;
-}
 
 /** Label of a concept in the interface language; a place is an ISO2 code localised by the browser. */
 function conceptLabel(n: ConceptNode, lang: string): string {
@@ -8880,34 +8441,11 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   );
 }
 
-/** Choisir le seuil par le NOMBRE d'articles gardés, sur les scores déjà en base.
- *
- * Le curseur seul demande de deviner : 0.45 ne dit pas s'il reste 80 articles ou 4 000,
- * ni ce qu'on écarte en descendant. Ce tableau répond dans l'autre sens (« je veux ~100
- * articles, quel seuil ? ») et montre, pour chaque seuil, combien d'articles rapportant
- * un paramètre épidémiologique il garde et combien il coupe : c'est cette colonne qui
- * rend le choix justifiable ailleurs que de mémoire. */
-/**
- * The gap matrix. Counts come from SQL over every relevant article, so an empty cell
- * inside this grid means no article in the corpus pairs those two concepts. The coverage
- * line is mandatory, not decoration: articles whose concepts were never extracted cannot
- * appear here, and a gap figure that hides its denominator is the thing this replaces.
- */
 /**
  * Which study design is which level of evidence, and why. Served from the same table the
  * charts and the claim grading are computed from (`api/study_design.py`), so there is no
  * second copy to drift. Collapsed by default: it is a reference, not a reading.
  */
-/** La teinte d'un niveau, par sa VALEUR serveur (qui reste en français). */
-const LEVEL_TONE: Record<string, string> = {
-  "Élevée": "text-forest-300",
-  "Modérée": "text-brand-300",
-  "Faible": "text-gold-300",
-  "Très faible": "text-gold-400/80",
-  "Non applicable": "text-muted",
-  "Non évaluée": "text-muted",
-};
-
 function StudyDesignLegend() {
   const { t, lang } = useI18n();
   const [open, setOpen] = React.useState(false);
@@ -8988,6 +8526,12 @@ function StudyDesignLegend() {
   );
 }
 
+/**
+ * The gap matrix. Counts come from SQL over every relevant article, so an empty cell
+ * inside this grid means no article in the corpus pairs those two concepts. The coverage
+ * line is mandatory, not decoration: articles whose concepts were never extracted cannot
+ * appear here, and a gap figure that hides its denominator is the thing this replaces.
+ */
 function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
   const [data, setData] = React.useState<EvidenceGaps | null>(null);
@@ -9118,6 +8662,13 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
   );
 }
 
+/** Choisir le seuil par le NOMBRE d'articles gardés, sur les scores déjà en base.
+ *
+ * Le curseur seul demande de deviner : 0.45 ne dit pas s'il reste 80 articles ou 4 000,
+ * ni ce qu'on écarte en descendant. Ce tableau répond dans l'autre sens (« je veux ~100
+ * articles, quel seuil ? ») et montre, pour chaque seuil, combien d'articles rapportant
+ * un paramètre épidémiologique il garde et combien il coupe : c'est cette colonne qui
+ * rend le choix justifiable ailleurs que de mémoire. */
 function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId: string; onPick: (v: number) => void; onPickRerank?: (v: number) => void }) {
   const { t } = useI18n();
   // La courbe du rerank n'est proposée que cross-encoder allumé : éteint, ni le choix du
@@ -9311,29 +8862,6 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
           <p className="text-[10px] text-faint">{t("scenarioDetail.seuil.curve.pickNote")}</p>
         </>
       )}
-    </div>
-  );
-}
-
-/** The bar of sub-tabs of a section: a tab list named after the section, the open tab
- *  marked for a screen reader (it was said by colour only), the arrow keys moving along it,
- *  and wrapping at phone width instead of running off the screen. */
-function SubTabs<K extends string>({ items, current, onSelect, label }: {
-  items: { key: K; label: string; icon: React.ReactNode }[];
-  current: K; onSelect: (key: K) => void; label: string;
-}) {
-  return (
-    <div role="tablist" aria-label={label} className="flex flex-wrap gap-1.5 border-b border-white/5 pb-3">
-      {items.map(s => (
-        <button key={s.key} type="button" role="tab" aria-selected={current === s.key}
-          tabIndex={current === s.key ? 0 : -1} onKeyDown={moveFocusAmongTabs}
-          onClick={() => onSelect(s.key)}
-          className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-            current === s.key ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"
-          }`}>
-          {s.icon}{s.label}
-        </button>
-      ))}
     </div>
   );
 }
@@ -10116,7 +9644,6 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
   );
 }
 
-/** EvidenceTab : Evidences fusionnées + Tableau PICO (sous-tabs) */
 /** Les paramètres épidémiologiques mis en commun sur le corpus pertinent.
  *
  *  Posé DANS l'onglet des preuves, et non dans la moitié prédictive, parce qu'un R0
@@ -10228,6 +9755,7 @@ function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) {
   );
 }
 
+/** EvidenceTab : Evidences fusionnées + Tableau PICO (sous-tabs) */
 function EvidenceTab({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
   const { t } = useI18n();
   const [sub, setSub] = React.useState<"evidences" | "pico" | "extraction" | "register">("evidences");
@@ -10302,24 +9830,6 @@ function VariablesModelTab({ scenarioId, detail, initialSub }: { scenarioId: str
       </ErrorBoundary>
     </div>
   );
-}
-
-// ─── Tableau de bord du modèle (vue clinicien) ────────────────────────────────
-// Statut clair (pastille + libellé + couleur - jamais la couleur seule, accessibilité).
-/** The model's alert status, one table for every card that shows it. The model tab had
- *  its own table, which read an unknown status as green, while the dashboard read it as
- *  unavailable (audit A8-20). `modelStatus` is the only way in: what is not a known
- *  status is "unavailable", never green. */
-const MODEL_STATUS = {
-  green:  { dot: "bg-emerald-400", text: "text-emerald-300", bg: "bg-emerald-500/10", border: "border-emerald-500/30", ring: "ring-emerald-400/40" },
-  orange: { dot: "bg-amber-400",   text: "text-amber-300",   bg: "bg-amber-500/10",   border: "border-amber-500/30",   ring: "ring-amber-400/40" },
-  red:    { dot: "bg-rose-400",    text: "text-rose-300",     bg: "bg-rose-500/10",    border: "border-rose-500/30",    ring: "ring-rose-400/40" },
-  unavailable: { dot: "bg-white/30", text: "text-white/60", bg: "bg-white/5", border: "border-white/10", ring: "ring-white/20" },
-} as const;
-type ModelStatus = keyof typeof MODEL_STATUS;
-function modelStatus(color: unknown): ModelStatus {
-  return typeof color === "string" && Object.prototype.hasOwnProperty.call(MODEL_STATUS, color)
-    ? (color as ModelStatus) : "unavailable";
 }
 
 function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string; run: ModelRun; monitor: ModelMonitor | null; spec: ModelSpecResponse | null }) {
