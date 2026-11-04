@@ -78,8 +78,10 @@ the next recording films them.
 
 The tour never changes the site it films:
 
-- **No key in the browser.** With `--base-url`, the script gives the browser no key, so
-  the app is in its read-only mode, as for any visitor.
+- **No key in the browser.** With `--base-url`, the script gives the browser no key, so it
+  can write nothing. Since 31 October 2026 every route needs a key, reads included, so the
+  live site now shows its access key screen to the tour: filming it waits for a read-only
+  key (docs/ops-runbook.md, section 22). The local demo is not affected.
 - **A guard on every request.** In the browser, every request to the API that is not a
   GET is aborted, and so is a GET that forces a recomputation. The few GETs that compute
   and store their result when their cache is cold are aborted too (recommended actions,

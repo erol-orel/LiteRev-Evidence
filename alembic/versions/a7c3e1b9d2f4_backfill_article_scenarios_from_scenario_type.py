@@ -4,7 +4,7 @@ Revision ID: a7c3e1b9d2f4
 Revises: eb6b9e396ffc
 Create Date: 2026-06-30
 
-Migration 1 (docs/scenario-type-migration.md) moves scenario scoping from
+Migration 1 (docs/archive/scenario-type-migration.md) moves scenario scoping from
 the legacy ``literature_document.scenario_type`` ("Way A" / ingestion
 membership) to ``article_scenarios`` ("Way B" / scored membership). The
 production preview found 15 scenarios that exist via ``scenario_type`` but

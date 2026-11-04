@@ -999,9 +999,12 @@ def worker_indexes() -> list[tuple[str, str, str | None]]:
 
 
 #: Two reads that scanned the library:
-#:  - `ix_litdoc_scenario_type`: the alert digests find the articles of a scenario by the
-#:    legacy `scenario_type` as well as by link (`alerts._ARRIVALS_CTE`), four times per
-#:    subscription; only the legacy rows carry it, hence the partial index (audit A7-29);
+#:  - `ix_litdoc_scenario_type`: the alert digests used to find the articles of a scenario
+#:    by the legacy `scenario_type` as well as by link, four times per subscription (audit
+#:    A7-29). They read the links alone now (`alerts._ARRIVALS_CTE`, audit A10-36), so no
+#:    request reads it; it stays, partial and small (only the legacy rows carry the column),
+#:    for the maintenance reads of that column (`scripts/migration1_scenario_type_diff.py`,
+#:    docs/ops-runbook.md section 5) until the column itself is dropped;
 #:  - `ix_litdoc_external_id_lower`: the live panel asks whether its results are already in
 #:    the library by their external id folded to lower case, as the panel compares them
 #:    (`sources._federated_live_search`); with `ix_litdoc_doi_lower` both halves of the
