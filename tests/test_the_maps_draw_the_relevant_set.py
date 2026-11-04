@@ -112,6 +112,8 @@ def corpus(db_conn):
             "screening_status text, screening_reason text, screening_notes text,"
             "screened_at timestamp, prior_screening_status text, prior_screening_reason text,"
             "reviewer_1_status text, reviewer_2_status text,"
+            # Who made each write (WP-39), created at startup like the columns above.
+            "screened_by varchar(40), reviewer_1_by varchar(40), reviewer_2_by varchar(40),"
             "PRIMARY KEY (scenario_id, document_id))")
         cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
         if cur.fetchone()[0]:
