@@ -16,8 +16,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import clustering as C  # noqa: E402
-from api import extraction as E  # noqa: E402
+from api import clustering as C
+from api import extraction as E
 
 
 def _digest(**over):

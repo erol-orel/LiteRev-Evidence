@@ -18,7 +18,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from test_a_search_can_leave_preprints_out import federation  # noqa: E402,F401
+from test_a_search_can_leave_preprints_out import federation  # noqa: F401
 
 
 def test_the_lower_bound_reaches_the_native_sources_too(federation):  # noqa: F811

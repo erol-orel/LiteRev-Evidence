@@ -265,7 +265,8 @@ def _diff_model_spec(old: dict | None, new: dict | None) -> dict:
 @app.post("/scenarios/{scenario_id}/model/spec/propose")
 def propose_scenario_spec(scenario_id: str, lang: str | None = Query(None), _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Régénère le spec depuis l'évidence courante dans un slot de proposition (async)."""
-    import threading, time
+    import threading
+    import time
 
     from .scenario_store import CAP_MODEL, capability_refusal, scenario_can
     if not scenario_can(scenario_id, CAP_MODEL):
@@ -476,7 +477,6 @@ def apply_outcome_template(scenario_id: str, payload: dict[str, Any],
     colonnes EXACTES à téléverser) et incrémente la version. Body : {"template_id": "..."}."""
     import json as _json
     import outcome_templates
-    from datetime import datetime, timezone
     tpl = outcome_templates.get(payload.get("template_id"))
     if not tpl:
         raise HTTPException(status_code=404, detail="Modèle d'outcome inconnu.")

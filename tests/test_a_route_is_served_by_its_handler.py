@@ -17,7 +17,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
+import main
 
 API_ROUTES = [r for r in main.app.routes if getattr(r, "endpoint", None) and getattr(r, "path", "")]
 

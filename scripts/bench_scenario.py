@@ -375,7 +375,7 @@ def main() -> int:
     sys.path.insert(0, ROOT)
     os.environ.setdefault("OPENAI_API_KEY", "")
     os.environ.setdefault("ANTHROPIC_API_KEY", "")
-    import main as app_main                                   # noqa: E402  (imports the API)
+    import main as app_main                                   # imports the API
     from fastapi.testclient import TestClient
 
     sid = args.scenario or f"usr-bench-{args.seed}"

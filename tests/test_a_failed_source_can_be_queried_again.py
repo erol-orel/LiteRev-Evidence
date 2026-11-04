@@ -15,7 +15,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
+import main
 
 SID = "retry-failed-sources"
 KEY = {"X-API-Key": "test-write-key"}

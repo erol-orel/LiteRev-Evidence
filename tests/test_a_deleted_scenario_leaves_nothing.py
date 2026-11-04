@@ -26,10 +26,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import scenario_store as SS  # noqa: E402
-from api import scenarios as SC  # noqa: E402
+import main
+from api import pipeline as P
+from api import scenario_store as SS
+from api import scenarios as SC
 
 SID = "usr-wp11-deleted"
 KEY = {"X-API-Key": "test-write-key"}

@@ -21,10 +21,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-import llm_usage  # noqa: E402
-from api import assistant  # noqa: E402
-from api.core import EXPENSIVE_PATHS, _EXPENSIVE_PATTERNS  # noqa: E402
+import main
+import llm_usage
+from api import assistant
+from api.core import EXPENSIVE_PATHS, _EXPENSIVE_PATTERNS
 
 SID = "usr-paid-route-test"
 KEY = {"X-API-Key": "test-write-key"}

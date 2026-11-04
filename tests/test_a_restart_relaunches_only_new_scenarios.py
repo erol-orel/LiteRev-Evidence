@@ -20,12 +20,12 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api import core as C  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+import llm_usage
+import main
+from api import core as C
+from api import pipeline as P
+from api import scenarios as SC
+from api import schema_boot as SB
 
 NEW, OLD = "usr-cost-new", "usr-cost-old"
 BACKFILL = ("usr-cost-bf-done", "usr-cost-bf-art", "usr-cost-bf-none", "usr-cost-bf-failed",
@@ -392,7 +392,7 @@ def test_a_refusal_in_a_worker_of_this_run_pauses_it(scenarios, monkeypatch):
     sent = []
 
     def _concept_pass(sid):
-        create = lambda **kw: sent.append(kw)                          # noqa: E731
+        create = lambda **kw: sent.append(kw)
         client = llm_usage.instrument(types.SimpleNamespace(
             chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
             embeddings=types.SimpleNamespace(create=create)), "concepts")

@@ -18,14 +18,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-import runtime_settings as RS  # noqa: E402
-from api import admin as AD  # noqa: E402
-from api import core as C  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+import llm_usage
+import main
+import runtime_settings as RS
+from api import admin as AD
+from api import core as C
+from api import schema_boot as SB
 
 ROOT = Path(__file__).resolve().parent.parent
 KEY = secrets.token_hex(32)

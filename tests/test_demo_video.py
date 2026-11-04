@@ -67,7 +67,7 @@ def test_no_record_contradicts_its_own_dates(records):
         text = f"{r.title} {r.abstract}"
         for y1, y2 in re.findall(r"between (\d{4}) and (\d{4})", r.abstract):
             assert int(y1) <= int(y2) < r.year, (r.title, r.year)
-        for y1, y2 in re.findall(r"\b(\d{4})-(\d{4})\b", r.title):
+        for _y1, y2 in re.findall(r"\b(\d{4})-(\d{4})\b", r.title):
             assert int(y2) < r.year, (r.title, r.year)
         for start in re.findall(r"\b(\d{4})/\d{2}\b", text):
             if "Recommendations" not in r.title:            # a guideline is for the coming season

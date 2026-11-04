@@ -30,14 +30,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.codebook import DEFAULT_NODES, Index, find_variable, validate_nodes  # noqa: E402
-from api.variables_of_interest import (  # noqa: E402
+import main
+from api.codebook import DEFAULT_NODES, Index, find_variable, validate_nodes
+from api.variables_of_interest import (
     REGISTER_EVIDENCE_RULE,
     _join_terms,
     register_evidence,
 )
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 SID = "usr-modelev-test"
 IDS = (9801, 9802, 9803, 9804)

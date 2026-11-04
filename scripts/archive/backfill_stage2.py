@@ -5,7 +5,6 @@ Combines fast SQL heuristics and LLM-based (OpenAI GPT-4o-mini) extraction to ba
 """
 from __future__ import annotations
 import os
-import sys
 import json
 import logging
 from sqlalchemy import create_engine, text

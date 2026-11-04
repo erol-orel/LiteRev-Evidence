@@ -10,7 +10,7 @@ Pure: `_get_model_spec` is monkeypatched, so no database is needed (the geograph
 and the observed-series overlay both fail closed onto defaults when the DB is unreachable).
 """
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app
 
 
 def _param(value, lo=None, hi=None, unit="", provenance=(1, 2)):

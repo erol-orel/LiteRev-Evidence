@@ -20,7 +20,7 @@ import pytest
 
 import llm_usage
 import main
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-spec-count-test"
 RELEVANT = list(range(8701, 8731))                    # 30 relevant articles

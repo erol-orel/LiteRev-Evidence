@@ -176,7 +176,7 @@ def find_duplicate_groups(docs: list[dict]) -> list[list[dict]]:
             pmid_index.setdefault(pmid, []).append(doc)
 
     # Groupes par DOI
-    for doi, group in doi_index.items():
+    for group in doi_index.values():
         if len(group) >= 2:
             ids = [d['id'] for d in group]
             if not any(i in used_ids for i in ids):
@@ -184,7 +184,7 @@ def find_duplicate_groups(docs: list[dict]) -> list[list[dict]]:
                 used_ids.update(ids)
 
     # Groupes par PMID
-    for pmid, group in pmid_index.items():
+    for group in pmid_index.values():
         ungrouped = [d for d in group if d['id'] not in used_ids]
         if len(ungrouped) >= 2:
             groups.append(ungrouped)
@@ -199,7 +199,7 @@ def find_duplicate_groups(docs: list[dict]) -> list[list[dict]]:
         if th:
             title_hash_index.setdefault(th, []).append(doc)
 
-    for th, group in title_hash_index.items():
+    for group in title_hash_index.values():
         ungrouped = [d for d in group if d['id'] not in used_ids]
         if len(ungrouped) >= 2:
             groups.append(ungrouped)

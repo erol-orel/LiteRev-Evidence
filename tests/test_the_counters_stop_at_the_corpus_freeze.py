@@ -24,9 +24,9 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-from api.core import engine  # noqa: E402
+from api.core import engine
 
 BUDGET_S = 3.0
 LATE_S = 1.0

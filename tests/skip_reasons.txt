@@ -1,0 +1,31 @@
+# The skips CI accepts (scripts/check_skips.py, the "Build & checks" job). One regular
+# expression per line, matched against the whole reason pytest gives (a dot also matches a line
+# break), each under a comment saying why that skip is acceptable. A test skipped for any other
+# reason fails the job: a missing database, extension or package means CI tests less than it
+# says, which is a broken CI, not a pass. To add a line, say why here.
+#
+# Written from the reasons the whole suite gave on 3 November 2026 (18 skips out of 3,587
+# tests), run as CI runs it: Python 3.10 at the pins of constraints.txt, a PostgreSQL with
+# pgvector available but not installed in the test database, WRITE_API_KEY set, no OpenAI key.
+
+# The library ingestion (`api.sources._ingest_doc_direct`) needs the columns schema.sql gives
+# `literature_document` (`external_id`...), and the suite's shared database is built by the
+# tests' own minimal DDL, not by schema.sql. These tests probe the ingestion first and measure
+# nothing when it cannot run, rather than assert on a half-built library.
+ingestion does not work on this schema: .*
+l'ingestion ne marche pas sur ce schéma.*
+
+# These need the pgvector extension INSTALLED in the shared test database, with a vector
+# `document_chunk.embedding`. CI's PostgreSQL has the extension available, so the tests that
+# build their own database or transaction with it run (tests/test_fresh_db_bootstrap.py, the
+# vector reads of tests/test_the_heavy_reads_read_once.py). Installing it in the shared database
+# is a change of its own: today it makes eight tests fail on fixtures written for a TEXT
+# embedding (a vector(3) table fed four dimensions, a TEXT column read as a vector).
+pgvector is not available on this database
+pgvector is not installed in this database
+pgvector is not installed with a vector document_chunk\.embedding here
+no pgvector column here: the fast path cannot run, the Done-when on `changed` is unproven on this database
+
+# A race the test cannot force: on a fast runner the late page can arrive before the corpus
+# freezes, and that run has nothing to measure.
+la page tardive est arrivée avant le gel sur cette machine : rien à mesurer

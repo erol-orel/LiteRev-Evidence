@@ -31,12 +31,12 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-import living_review_scheduler as L  # noqa: E402
-from api import living_review as LR  # noqa: E402
-from api import sources as S  # noqa: E402
+import main
+import living_review_scheduler as L
+from api import living_review as LR
+from api import sources as S
 
 
 # ── fakes ────────────────────────────────────────────────────────────────────
@@ -124,7 +124,7 @@ def test_no_preset_query_closes_its_year_range():
     for sid, cfg in L.SCENARIO_QUERIES.items():
         assert "biorxiv_terms" not in cfg, f"{sid}: the substring sweep is gone"
         for q in cfg["pubmed_queries"]:
-            for lo, hi in re.findall(r"(\d{4}):(\d{4})\[dp\]", q):
+            for _lo, hi in re.findall(r"(\d{4}):(\d{4})\[dp\]", q):
                 assert hi == "3000", f"{sid}: {q}"
             assert "2026[dp]" not in q
 

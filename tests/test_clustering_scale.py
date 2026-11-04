@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sklearn")
 
-import main  # noqa: E402
+import main
 
 WORDS = "influenza surveillance wastewater hospital vaccination outbreak model cohort trial".split()
 

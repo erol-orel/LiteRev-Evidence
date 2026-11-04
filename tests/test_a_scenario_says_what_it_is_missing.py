@@ -31,8 +31,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.outputs import (  # noqa: E402
+import main
+from api.outputs import (
     ARTEFACT,
     COVERAGE,
     EMPTY,
@@ -53,7 +53,7 @@ from api.outputs import (  # noqa: E402
     WHY_NOT_MEASURED,
     scenario_outputs,
 )
-from api.scenario_store import CAP_MODEL  # noqa: E402
+from api.scenario_store import CAP_MODEL
 
 SID = "usr-outputs-test"
 IDS = (9951, 9952, 9953)

@@ -13,7 +13,7 @@ report never generates a brief of its own.
 import json
 
 import main
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 from api.report import build_report, cited_ids, format_reference, renumber
 

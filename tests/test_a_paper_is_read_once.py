@@ -28,10 +28,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import extraction as X  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import main
+from api import extraction as X
+from api import pipeline as P
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-read-once-test"
 IDS = list(range(9601, 9607))
@@ -143,7 +143,7 @@ def _wait_for_the_run(timeout: float = 20.0):
 
 def test_an_article_waits_until_the_outcome_of_its_full_text_is_definitive(seeded, monkeypatch):
     a, b, c, d = IDS[:4]
-    by_id = lambda: {r["id"]: r for r in X._relevant_rows(SID)}   # noqa: E731
+    by_id = lambda: {r["id"]: r for r in X._relevant_rows(SID)}
     rows = by_id()
     assert all(X._waiting_for_fulltext(rows[i]) and not X._needs_extraction(rows[i]) for i in (a, b, c, d)), \
         "never looked for: waiting, not pending"

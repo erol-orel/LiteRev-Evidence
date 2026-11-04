@@ -29,11 +29,11 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main  # noqa: E402
-import api.relevance as R  # noqa: E402
-import api.variables as V  # noqa: E402
-from api.double_blind import _ensure_reviewer_registry  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+import api.relevance as R
+import api.variables as V
+from api.double_blind import _ensure_reviewer_registry
+from conftest import patch_app
 
 SID = "usr-read-only-test"
 KEY = {"X-API-Key": "test-write-key"}

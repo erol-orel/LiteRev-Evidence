@@ -4,7 +4,7 @@ import json
 import re
 
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app
 
 
 def _articles():

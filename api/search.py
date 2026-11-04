@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import text, bindparam
+from sqlalchemy import text
 
 import lexical_search as _lex
 
@@ -144,7 +144,7 @@ def _build_where(filters: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
         try:
             return int(value)
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail=f"{name} doit être une année (entier)")
+            raise HTTPException(status_code=422, detail=f"{name} doit être une année (entier)") from None
     year_min = filters.get("year_min")
     year_max = filters.get("year_max")
     if year_min not in (None, ""):
@@ -1131,7 +1131,7 @@ def _combined_query_text(query: str | None, sub_queries: Any, combinator: str | 
     if len(clean) < 2:
         return (query or "").strip()
     expr = clean[0]["text"]
-    for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union")):
+    for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union"), strict=True):
         expr = f"({expr}) {op.upper()} ({facet['text']})"
     return expr
 
@@ -1175,7 +1175,7 @@ def _widen_boolean_for_or_facets(boolean: str, pubmed_q: str, sub_queries: Any, 
         return boolean, pubmed_q, 0
     translate = translate or _generate_search_strategy
     added = 0
-    for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union")):
+    for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union"), strict=True):
         if op != "or":
             continue
         fb, fp = facet["text"], None
@@ -3184,7 +3184,7 @@ def _generate_scoring_question(query: str) -> str:
     return _question
 
 
-class SearchStrategyIn(BaseModel):
+class StrategyTranslateIn(BaseModel):
     # BORNÉE. Ce texte devient le prompt d'un appel au modèle ET la clé d'une ligne de
     # cache persistée : sans longueur maximale, une chaîne arbitrairement longue
     # coûtait un appel et laissait une ligne, autant de fois qu'on la faisait varier.
@@ -3195,7 +3195,7 @@ class SearchStrategyIn(BaseModel):
 
 
 @app.post("/search-strategy")
-def post_search_strategy(payload: SearchStrategyIn) -> dict[str, Any]:
+def post_search_strategy(payload: StrategyTranslateIn) -> dict[str, Any]:
     """Traduit une requête en langage naturel en stratégie booléenne (LLM), ou garde telle
     quelle une stratégie booléenne saisie, en la vérifiant.
 
@@ -3226,7 +3226,7 @@ def post_source_query_plan(payload: SourcePlanIn) -> dict[str, Any]:
     return _source_plan_payload(payload.query)
 
 
-class SearchStrategyIn(BaseModel):
+class StrategyEditIn(BaseModel):
     """An edited strategy: the boolean the federation sends, and optionally PubMed's own."""
     general: str = Field(..., min_length=1, max_length=SEARCH_STRATEGY_MAX_CHARS)
     #: PubMed's variant, the only one that may carry field tags. Absent means "same as
@@ -3235,7 +3235,7 @@ class SearchStrategyIn(BaseModel):
 
 
 @app.put("/user-scenarios/{scenario_id}/search-strategy")
-def put_search_strategy(scenario_id: str, payload: SearchStrategyIn,
+def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
                         _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Replace this scenario's search strategy with the one a reviewer wrote.
 

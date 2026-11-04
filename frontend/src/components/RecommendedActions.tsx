@@ -67,6 +67,7 @@ export function RecommendedActions({ scenario, isUser }: { scenario: GesicaScena
     return () => job.cancel();
     // `lang` dans les deps : changer la langue de l'UI régénère les actions, pour la
     // carte en vue seulement (`inView`).
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the scenario's own list only skips the read, it is not a reason to read again
   }, [isUser, scenario.id, lang, inView]);
   const actions = (scenario.recommendedActions && scenario.recommendedActions.length > 0)
     ? scenario.recommendedActions

@@ -67,7 +67,7 @@ with eng.begin() as c:
                 ) t WHERE t.rn > 1
             ) d ON dc.id = d.id
         """))
-        deleted = c.execute(text(f"""
+        deleted = c.execute(text("""
             DELETE FROM document_chunk dc USING (
                 SELECT id FROM (
                     SELECT id, row_number() OVER (
