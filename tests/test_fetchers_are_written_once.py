@@ -22,6 +22,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 from api import sources as SRC
+from api.search import FEDERATION_SOURCES, LIVE_PANEL_SOURCES, live_source_queries
 from recorded_source_answers import BOOLEAN, SHARED, RecordedSources, load_golden, run_recorded_populate
 
 #: The fields the populate stores from a record, beside the source it names.
@@ -49,10 +50,7 @@ def _golden_stored(source: str) -> list[dict]:
 
 
 #: The name the live panel gives each shared source.
-PANEL_NAMES = {"pubmed": "PubMed", "openalex": "OpenAlex", "crossref": "Crossref", "europepmc": "EuropePMC",
-               "preprints": "Preprints"}
-#: The sources whose fetcher both callers now share.
-MOVED = ("openalex", "europepmc", "preprints", "crossref", "pubmed")
+PANEL_NAMES = {source: name for name, source in LIVE_PANEL_SOURCES}
 
 
 @pytest.fixture()
@@ -242,13 +240,13 @@ def test_the_panel_and_the_populate_report_the_same_total_per_source(recorded, m
     had fetched (3 for OpenAlex here, 6 for Crossref) where the populate read the total each
     API announces (1 234, 5 678)."""
     live = _run_panel(monkeypatch)
-    for source in MOVED:
+    for source in SHARED:
         name = PANEL_NAMES[source]
         assert live["status"][name]["status"] == "ok", live["status"][name]
         assert live["raw"][name] == live["status"][name]["count"] == recorded["totals"][source], source
 
 
-@pytest.mark.parametrize("source", MOVED)
+@pytest.mark.parametrize("source", SHARED)
 def test_the_panel_shows_each_record_as_the_populate_stores_it(panel, source):
     """The panel's records are the parser's, field for field, under the identifier the
     library stores: the panel checks "already in the library" on it, and its "add" button
@@ -261,3 +259,18 @@ def test_the_panel_shows_each_record_as_the_populate_stores_it(panel, source):
     for rec in common:
         assert {k: shown[rec["external_id"]].get(k) for k in STORED if k != "source_type"} == {
             k: rec[k] for k in STORED if k != "source_type"}, rec["external_id"]
+
+
+def test_the_panel_names_its_sources_once():
+    """The panel's list of sources is `LIVE_PANEL_SOURCES` (audit A2-22): its queries, its
+    fetchers, its count and the library source a record added from it is stored under are
+    all read off it. The table it replaced is kept here, so that a change to one shows."""
+    assert [name for name, _s in LIVE_PANEL_SOURCES] == list(live_source_queries(BOOLEAN))
+    assert {s for _n, s in LIVE_PANEL_SOURCES} == set(SHARED) <= set(FEDERATION_SOURCES)
+    assert all(callable(getattr(SRC, f"_live_fetch_{s}")) for _n, s in LIVE_PANEL_SOURCES)
+    assert SRC.LIVE_PREVIEW_SOURCES == 5 and SRC.LIVE_INGEST_MAX_RECORDS == 250
+    assert SRC._LIVE_RECORD_SOURCES == {"pubmed": "pubmed", "openalex": "openalex", "crossref": "crossref",
+                                        "europepmc": "europepmc", "preprints": "preprint"}
+    import inspect
+    federation = inspect.getsource(SRC._federated_live_search)
+    assert "LIVE_PANEL_SOURCES" in federation and '"PubMed":' not in federation

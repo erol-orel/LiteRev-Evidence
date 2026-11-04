@@ -19,8 +19,8 @@ from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, REL
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
-from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, RANKED_PASS_MAX,
-                     _federated_queries, _plain_keywords, _strip_field_tags)
+from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, LIVE_PANEL_SOURCES, RANKED_PASS_MAX,
+                     _federated_queries, _plain_keywords, _strip_field_tags, source_record_keys)
 from llm_usage import model_for as _model
 
 
@@ -454,9 +454,9 @@ def pubmed_esearch_by_years(esearch, render, *, total: int, cap: int,
 #: Les notices que chaque source du panneau en direct rend au plus, quel que soit
 #: `max_per_source` : le panneau compare des nombres par source, ils comptent la même chose.
 LIVE_PREVIEW_MAX_PER_SOURCE = 50
-#: Les sources du panneau en direct (`live_source_queries`) : PubMed, OpenAlex, Crossref,
-#: Europe PMC et sa facette des préprints.
-LIVE_PREVIEW_SOURCES = 5
+#: Le nombre de sources du panneau en direct (`LIVE_PANEL_SOURCES`) : PubMed, OpenAlex,
+#: Crossref, Europe PMC et sa facette des préprints.
+LIVE_PREVIEW_SOURCES = len(LIVE_PANEL_SOURCES)
 #: Les notices qu'un ajout depuis l'aperçu accepte en un appel : tout ce qu'un aperçu peut
 #: montrer, cinq sources de cinquante. Le bouton envoie toutes les nouvelles d'un coup.
 LIVE_INGEST_MAX_RECORDS = LIVE_PREVIEW_MAX_PER_SOURCE * LIVE_PREVIEW_SOURCES
@@ -1072,16 +1072,11 @@ def _federated_live_search(
     general_query = general_query or query
     _queries = live_source_queries(general_query, pubmed_query, filters)
 
-    _fetchers = {
-        "PubMed": _live_fetch_pubmed,
-        "OpenAlex": _live_fetch_openalex,
-        "Crossref": _live_fetch_crossref,
-        "EuropePMC": _live_fetch_europepmc,
-        # Préprints (bioRxiv/medRxiv/…) via Europe PMC (SRC:PPR) : recherche par
-        # mots-clés réelle. Remplace les scanners medRxiv/bioRxiv (dates seules) et
-        # les proxys PubMed PROSPERO/Cochrane (trompeurs et redondants avec PubMed).
-        "Preprints": _live_fetch_preprints,
-    }
+    # Les sources du panneau, écrites une fois (`LIVE_PANEL_SOURCES`), et le fetcher de
+    # chacune lu au moment de l'appel. Les préprints (bioRxiv/medRxiv/…) passent par Europe
+    # PMC (SRC:PPR), recherche par mots-clés réelle, à la place des scanners medRxiv/bioRxiv
+    # (dates seules) et des proxys PubMed PROSPERO/Cochrane.
+    _fetchers = {name: globals()[f"_live_fetch_{source}"] for name, source in LIVE_PANEL_SOURCES}
     source_fns = [(name, fn, _queries.get(name) or {"query": general_query, "how": "whole"})
                   for name, fn in _fetchers.items()]
 
@@ -1398,9 +1393,9 @@ _LIVE_RECORD_FIELDS = ("title", "abstract", "doi", "year", "authors", "journal",
 #: Le nom d'une base dans l'aperçu, et la `source` que la recherche écrit pour elle. La
 #: facette des préprints s'appelle « Preprints » dans le panneau et `preprint` en base :
 #: écrite `preprints`, la notice échappait à `preprint_sql` (qui lit `source IN
-#: ('preprint', ...)`) et au compte PRISMA des préprints.
-_LIVE_RECORD_SOURCES = {"pubmed": "pubmed", "openalex": "openalex", "crossref": "crossref",
-                        "europepmc": "europepmc", "preprints": "preprint"}
+#: ('preprint', ...)`) et au compte PRISMA des préprints. Tiré de `LIVE_PANEL_SOURCES` et
+#: de `source_record_keys`, et non écrit à la main (audit A2-22).
+_LIVE_RECORD_SOURCES = {name.lower(): source_record_keys(source)[0] for name, source in LIVE_PANEL_SOURCES}
 
 #: Le nom sous lequel une notice ajoutée depuis l'aperçu est mémorisée dans
 #: `scenario_additions`, à la place du fichier d'un ajout par téléversement.
@@ -1746,7 +1741,9 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
 # Chaque parseur transforme la réponse brute d'une API en une liste de docs
 # {title, abstract, year, url, external_id, doi, source_type}. Le fetcher (closure
 # dans le populate) ne fait que le HTTP + la pagination puis délègue ici - de sorte
-# que la forme de chaque réponse est vérifiée par des tests SANS réseau.
+# que la forme de chaque réponse est vérifiée par des tests SANS réseau. Les cinq
+# sources que le panneau en direct partage avec le populate ont le leur plus haut, avec
+# leur fetcher (`parse_pubmed`, `parse_openalex`, `parse_crossref`, `parse_europepmc`).
 def _parse_semantic_scholar(payload: dict) -> list[dict]:
     """Semantic Scholar Graph API /paper/search → docs. external_id = s2:<paperId>."""
     out: list[dict] = []

@@ -3521,6 +3521,14 @@ SOURCE_QUERY_CARRIAGE = (
 #: `_fetch_<name>`, which is what the source cache and the cursors are keyed by.
 FEDERATION_SOURCES = tuple(name for name, _c, _l in SOURCE_QUERY_CARRIAGE) + ("preprints",)
 
+#: The live panel's sources, written once: the name the panel shows each one under, and the
+#: source of the federation it previews. The panel's fetcher of each is
+#: `api.sources._live_fetch_<source>`, its query `live_source_queries`, and a record added
+#: from it is stored as the search stores that source's (`source_record_keys`). The panel's
+#: list was written in four places (audit A2-22).
+LIVE_PANEL_SOURCES = (("PubMed", "pubmed"), ("OpenAlex", "openalex"), ("Crossref", "crossref"),
+                      ("EuropePMC", "europepmc"), ("Preprints", "preprints"))
+
 
 def source_counters() -> dict[str, int]:
     """The per-source counters of a search job, all at zero: the local database, then
