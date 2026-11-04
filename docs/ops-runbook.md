@@ -1546,9 +1546,11 @@ nobody else's: the master key keeps seeing everything).
 `scripts/demo_corpus.py` take `--api-key`; `scripts/audit_scenario.py` and
 `scripts/bench_scenario.py` read `LITEREV_API_KEY` (or `WRITE_API_KEY`); the deploy's smoke test
 reads the master key from `/etc/literev-api.env`, without printing it. The local demo tour puts
-its key in the browser; the remote tour of the live site runs without one, so that it can only
-read (`tests/test_demo_video.py`), and it now meets the access key screen: filming the live site
-takes a read-only key, issued for it and handed the scenarios it shows.
+its key in the browser; the tour of the live site takes a read-only key only
+(`DEMO_READ_ONLY_KEY`, a secret of the environment "production"), which `scripts/demo_video.py`
+checks is one before filming (`tests/test_demo_video.py`). Issue it for the tour and hand it the
+scenario it shows: the Demo video workflow films the site after every deploy with it
+(docs/demo-video.md).
 
 **Known limits.**
 

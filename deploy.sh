@@ -299,6 +299,15 @@ STAGING="${NGINX_ROOT}.new"
 rm -rf "$STAGING"
 mkdir -p "$STAGING"
 cp -r "$FRONTEND_DIR/dist/"* "$STAGING/"
+# La vidéo de démo filmée sur le site après le déploiement d'avant (workflow « Demo video »,
+# scripts/demo_publish.sh) remplace celle de docs/demo/ que le build a copiée : sans cela,
+# chaque déploiement remettrait la vidéo committée, plus ancienne. Absente : celle du build.
+DEMO_PUBLISHED="${DEMO_PUBLISHED:-/var/lib/literev-demo}"
+if ls "$DEMO_PUBLISHED"/literev-demo-*.mp4 >/dev/null 2>&1; then
+  mkdir -p "$STAGING/demo"
+  cp "$DEMO_PUBLISHED"/literev-demo-* "$STAGING/demo/"
+  echo "  vidéo de démo : celle filmée sur le site ($DEMO_PUBLISHED)"
+fi
 # Conserver la version précédente pour rollback, puis basculer
 rm -rf "$PREVIOUS"
 [ -d "$NGINX_ROOT" ] && mv "$NGINX_ROOT" "$PREVIOUS"

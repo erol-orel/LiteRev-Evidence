@@ -1,18 +1,23 @@
 name: Demo video
 
-# Records the demo video of the main pipeline (docs/demo-video.md) and keeps it as an
-# artifact of the run: from the Actions tab whenever the interface has changed, and on a
-# pull request that changes the demo's own files. Nothing is deployed.
+# Records the demo video of the main pipeline (docs/demo-video.md), three ways:
 #
-# From the Actions tab, three inputs:
-#   base_url  a deployment to film, read-only (https://literev-scenario.com); empty for the
-#             local demo on its synthetic corpus
-#   scenario  the scenario to film on that deployment (required with base_url)
-#   commit    put the six files the site plays into docs/demo/ and push them to the branch
-#             the workflow was started on (a separate job: see "commit" below)
-#
-# The video is narrated when a DEMO_TTS_API_KEY secret is set (in the "production"
-# environment, or for the repository). Only the render step receives it.
+# - after every deploy (workflow_run on "CI / Deploy"): the live site is filmed again,
+#   read-only, at the commit just deployed, and the site plays the new video at once (the
+#   "publish" job). The video follows the interface without anyone running anything. It needs
+#   two secrets of the "production" environment: DEMO_READ_ONLY_KEY, a read-only user key
+#   that sees the filmed scenario, and DEMO_TTS_API_KEY, the narration. Without either, the
+#   run says so and stops there: the video the site plays stays as it is;
+# - from the Actions tab, with three inputs:
+#     base_url  a deployment to film, read-only (https://literev-scenario.com); empty for the
+#               local demo on its synthetic corpus
+#     scenario  the scenario to film on that deployment (required with base_url)
+#     commit    put the six files the site plays into docs/demo/ and push them to the branch
+#               the workflow was started on (a separate job: see "commit" below)
+#     publish   put them on the site as well, as after a deploy (a deployment only)
+# - on a pull request that changes the demo's own files: the local demo, as a check that the
+#   tour still runs. It needs no key, so it runs outside the "production" environment, which
+#   only main may use (a pull request asking for it was refused in two seconds).
 
 on:
   workflow_dispatch:
@@ -29,6 +34,10 @@ on:
         description: "Commit the videos into docs/demo/ on this branch"
         type: boolean
         default: false
+      publish:
+        description: "Put the videos on the site now, as after a deploy (a deployment only, from main)"
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     paths:
@@ -38,25 +47,38 @@ on:
       - "scripts/demo_render.py"
       - "scripts/demo_corpus.py"
       - ".github/workflows/demo-video.yml"
+  workflow_run:
+    workflows: ["CI / Deploy"]
+    types: [completed]
+    branches: [main]
 
-# One recording at a time per branch: two runs would push over each other.
+# One recording at a time per branch: two runs would push over each other. After a deploy, a
+# newer deploy cancels the recording of the one before: it would film an interface gone.
 concurrency:
   group: demo-video-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
 
 jobs:
   render:
     name: Record and render
+    # After a deploy: one that went through (a push to main, CI green, deployed).
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
-    # DEMO_TTS_API_KEY is kept with the other keys, as a secret of the "production"
-    # environment (a repository secret works too). The job reads it there without
-    # recording a deployment: nothing here deploys.
+    # DEMO_TTS_API_KEY and DEMO_READ_ONLY_KEY are kept with the other keys, as secrets of the
+    # "production" environment (repository secrets work too). The job reads them there without
+    # recording a deployment: nothing here deploys. A pull request films the local demo, which
+    # needs neither: it runs outside any environment (an empty name is none), since
+    # "production" accepts main only.
     environment:
-      name: production
+      name: ${{ github.event_name != 'pull_request' && 'production' || '' }}
       deployment: false
+    outputs:
+      filmed: ${{ steps.what.outputs.filmed }}
     services:
       postgres:
         image: postgres:16
@@ -70,29 +92,61 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      # The inputs reach the scripts as variables, never pasted into a command.
-      BASE_URL: ${{ inputs.base_url }}
-      SCENARIO: ${{ inputs.scenario }}
+      # The inputs reach the scripts as variables, never pasted into a command. After a
+      # deploy: the live site, on the scenario of the repository variable DEMO_SCENARIO_ID
+      # (HPAI_last when it is not set).
+      BASE_URL: ${{ github.event_name == 'workflow_run' && 'https://literev-scenario.com' || inputs.base_url }}
+      SCENARIO: ${{ github.event_name == 'workflow_run' && (vars.DEMO_SCENARIO_ID || 'usr-b1e16a5d9c38') || inputs.scenario }}
+      AFTER_DEPLOY: ${{ github.event_name == 'workflow_run' }}
     steps:
-      - name: Check the inputs
+      # filmed = site (a deployment), local (the synthetic demo) or none (nothing to do).
+      - name: What to film
+        id: what
+        env:
+          HAS_READ_KEY: ${{ secrets.DEMO_READ_ONLY_KEY != '' }}
+          HAS_VOICE: ${{ secrets.DEMO_TTS_API_KEY != '' }}
         run: |
-          if [ -n "$BASE_URL" ]; then
-            case "$BASE_URL" in
-              https://*) ;;
-              *) echo "::error::base_url must be an https:// address"; exit 1 ;;
-            esac
-            if ! printf '%s' "$SCENARIO" | grep -Eq '^[A-Za-z0-9_-]+$'; then
-              echo "::error::a scenario id (letters, digits, - and _) is required with base_url"
-              exit 1
-            fi
-            echo "Filming $BASE_URL, scenario $SCENARIO, read-only"
-          else
+          if [ -z "$BASE_URL" ]; then
             echo "Filming the local demo on its synthetic corpus"
+            echo "filmed=local" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          case "$BASE_URL" in
+            https://*) ;;
+            *) echo "::error::base_url must be an https:// address"; exit 1 ;;
+          esac
+          if ! printf '%s' "$SCENARIO" | grep -Eq '^[A-Za-z0-9_-]+$'; then
+            echo "::error::a scenario id (letters, digits, - and _) is required with base_url"
+            exit 1
+          fi
+          # Every route needs a key since 31 October 2026: without the read-only one the tour
+          # meets the access key screen. After a deploy, a narrated video is not replaced by a
+          # silent one. Either missing: said, and nothing else runs (no failure, no mail).
+          missing=""
+          [ "$HAS_READ_KEY" = true ] || missing="DEMO_READ_ONLY_KEY (a read-only key that sees $SCENARIO)"
+          if [ "$AFTER_DEPLOY" = true ] && [ "$HAS_VOICE" != true ]; then
+            missing="${missing:+$missing and }DEMO_TTS_API_KEY (the narration)"
+          fi
+          if [ -n "$missing" ]; then
+            if [ "$AFTER_DEPLOY" = true ]; then
+              echo "::notice::The site's video is not filmed again: the secret $missing is not set in the environment \"production\" (docs/demo-video.md). The video the site plays stays as it is."
+              echo "filmed=none" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::filming $BASE_URL needs the secret $missing in the environment \"production\" (docs/demo-video.md)"
+            exit 1
+          fi
+          echo "Filming $BASE_URL, scenario $SCENARIO, read-only"
+          echo "filmed=site" >> "$GITHUB_OUTPUT"
 
+      # After a deploy, the tour of the commit just deployed: the interface it films.
       - uses: actions/checkout@v7
+        if: steps.what.outputs.filmed != 'none'
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
 
       - uses: actions/setup-python@v7
+        if: steps.what.outputs.filmed != 'none'
         with:
           python-version: "3.10"
 
@@ -100,6 +154,7 @@ jobs:
       # constraints.txt), which also carries what the demo shows: the model the demo scenario
       # trains at startup, the clustering, and Pillow for the frames. A deployment needs Pillow only.
       - name: Backend dependencies
+        if: steps.what.outputs.filmed != 'none'
         run: |
           if [ -n "$BASE_URL" ]; then
             pip install pillow -c constraints.txt
@@ -109,34 +164,42 @@ jobs:
 
       # ffmpeg encodes; Inter is the font the interface is designed with.
       - name: ffmpeg and fonts
+        if: steps.what.outputs.filmed != 'none'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-inter
 
       - uses: actions/setup-node@v7
+        if: steps.what.outputs.filmed != 'none'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Frontend dependencies and browser
+        if: steps.what.outputs.filmed != 'none'
         working-directory: frontend
         run: |
           npm ci
           npx playwright install --with-deps chromium
 
-      # The only step that sees the narration key.
+      # The only step that sees the narration key and the tour's read-only key. A deployment
+      # films at least 16 of the 28 screens per language (French skips up to six whose
+      # content is not generated in French yet): fewer, the tour broke, and nothing goes out.
       - name: Record and render (English and French)
+        if: steps.what.outputs.filmed != 'none'
         env:
           DB_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
           DEMO_TTS_API_KEY: ${{ secrets.DEMO_TTS_API_KEY }}
+          DEMO_READ_ONLY_KEY: ${{ secrets.DEMO_READ_ONLY_KEY }}
         run: |
           if [ -n "$BASE_URL" ]; then
-            set -- --base-url "$BASE_URL" --scenario "$SCENARIO"
+            set -- --base-url "$BASE_URL" --scenario "$SCENARIO" --min-scenes 16
           else
             set --
           fi
           python scripts/demo_video.py "$@" --lang en --lang fr --out-dir demo-video --keep-work --work demo-work
 
       - name: Upload the videos
+        if: steps.what.outputs.filmed != 'none'
         uses: actions/upload-artifact@v7
         with:
           name: demo-video
@@ -218,3 +281,68 @@ jobs:
                      -m "Recorded by the Demo video workflow from $source." \
                      -m "Run: $RUN_URL"
           git push origin "HEAD:$GITHUB_REF_NAME"
+
+  # Puts the videos on the site: after every deploy, or when started by hand with `publish`.
+  # A job of its own, like "commit": it takes the six files from the render job's artifact,
+  # holds the deploy's SSH key and nothing else, never sees the narration key nor the tour's,
+  # and runs no third-party code. On the server (scripts/demo_publish.sh), the files go to
+  # /var/lib/literev-demo, kept across deploys (deploy.sh copies them over the build's), and
+  # next to the site the visitors load, each file replaced in one rename. The site serves
+  # /demo/ without a cache, so the next opening of the video plays the new one.
+  publish:
+    name: Put the videos on the site
+    needs: render
+    if: >-
+      needs.render.outputs.filmed == 'site' &&
+      (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    environment:
+      name: production
+      deployment: false
+    steps:
+      # scripts/ssh_to_server.sh and scripts/demo_publish.sh, at the commit filmed.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: demo-video
+          path: ${{ runner.temp }}/demo-video
+
+      - name: Check the six files
+        env:
+          FROM: ${{ runner.temp }}/demo-video
+        run: |
+          for lang in en fr; do
+            for ext in mp4 vtt jpg; do
+              f="$FROM/literev-demo-$lang.$ext"
+              if [ ! -s "$f" ]; then echo "::error::literev-demo-$lang.$ext is missing from the render job's artifact"; exit 1; fi
+            done
+            head -c 6 "$FROM/literev-demo-$lang.vtt" | grep -qx 'WEBVTT' || { echo "::error::literev-demo-$lang.vtt is not WebVTT"; exit 1; }
+            # A recording of a few screens is a broken one: five minutes weigh about 20 MB.
+            size=$(stat -c %s "$FROM/literev-demo-$lang.mp4")
+            if [ "$size" -lt 3000000 ]; then echo "::error::literev-demo-$lang.mp4 weighs $size bytes: too short to be the tour"; exit 1; fi
+            echo "literev-demo-$lang.mp4: $size bytes"
+          done
+
+      - name: Prepare SSH to the server
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY || vars.DEPLOY_HOST_KEY }}
+        run: bash scripts/ssh_to_server.sh
+
+      - name: Copy them to the server
+        env:
+          FROM: ${{ runner.temp }}/demo-video
+        run: |
+          tar -C "$FROM" -czf "$RUNNER_TEMP/demo.tgz" \
+            literev-demo-en.mp4 literev-demo-en.vtt literev-demo-en.jpg \
+            literev-demo-fr.mp4 literev-demo-fr.vtt literev-demo-fr.jpg
+          # The script travels as the command, the files on stdin.
+          ssh literev "bash -c $(printf '%q' "$(cat scripts/demo_publish.sh)")" < "$RUNNER_TEMP/demo.tgz"
