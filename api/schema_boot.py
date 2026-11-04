@@ -2220,10 +2220,14 @@ def startup_event() -> None:
     # Recherche plein texte : remplissage initial puis rafraîchissement de
     # document_search en arrière-plan (cf. lexical_search.py). Tant que le remplissage
     # n'est pas COMPLET, la recherche booléenne reste sur le chemin LIKE.
-    try:
-        _lex.start_worker()
-    except Exception as _e:
-        logger.warning(f"spawn document_search worker: {_e}")
+    # LEXICAL_WORKER_ON_STARTUP=0 pour désactiver (tests : un test qui passe par le cycle de
+    # vie de l'app laissait tourner le worker pour toute la session, en course avec les tests
+    # qui appellent refresh_once eux-mêmes).
+    if _startup_flag("LEXICAL_WORKER_ON_STARTUP"):
+        try:
+            _lex.start_worker()
+        except Exception as _e:
+            logger.warning(f"spawn document_search worker: {_e}")
 
     # The "reports a parameter" flag of the documents that have none yet, or one of an
     # older regex (api/param_terms.py): in the background, by batches. Until a document
