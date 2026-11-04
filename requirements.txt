@@ -5,7 +5,7 @@ pydantic>=2.0.0
 python-multipart>=0.0.6
 # ── Base de données ──────────────────────────────────────────────────────────
 sqlalchemy>=2.0.0
-psycopg>=3.1.0
+psycopg>=3.3.6
 # ── Clients externes / LLM ───────────────────────────────────────────────────
 requests>=2.31.0
 # The floor is not decorative. `chat.completions.create` in this SDK takes named
