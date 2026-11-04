@@ -132,16 +132,10 @@ def federation(monkeypatch, request):
 
 
 #: Le plafond de tentatives, lu depuis le code pour que le test suive un changement
-#: délibéré au lieu d'épingler un 3 en dur.
+#: délibéré au lieu d'épingler un 3 en dur : une constante du module depuis WP-38.
 def _attempts() -> int:
-    import inspect
-
     from api import pipeline as P
-    src = inspect.getsource(P._run_user_scenario_populate)
-    for line in src.splitlines():
-        if "_RATE_LIMIT_ATTEMPTS =" in line:
-            return int(line.split("=")[1].strip())
-    raise AssertionError("_RATE_LIMIT_ATTEMPTS a disparu")
+    return int(P.RATE_LIMIT_ATTEMPTS)
 
 
 def test_a_source_that_always_answers_429_is_asked_a_bounded_number_of_times(federation):

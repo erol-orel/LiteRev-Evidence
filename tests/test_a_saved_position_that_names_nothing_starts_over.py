@@ -12,7 +12,6 @@ APIs, as `test_a_failed_page_is_retried.py` does.
 """
 import ast
 import collections
-import inspect
 import json
 import textwrap
 import time
@@ -227,8 +226,8 @@ def test_every_part_reading_source_checks_its_position_against_this_rounds_parts
     through `resume_within`, OpenAlex through `openalex_resume_within`, ClinicalTrials.gov
     notes a position per part named by its query, and the preprint facet's cap counts the
     earlier rounds (A2-26)."""
-    from api import pipeline as P
-    tree = ast.parse(textwrap.dedent(inspect.getsource(P._run_user_scenario_populate)))
+    from conftest import populate_source
+    tree = ast.parse(textwrap.dedent(populate_source()))
     fetchers = {n.name: n for n in ast.walk(tree)
                 if isinstance(n, ast.FunctionDef) and n.name.startswith("_fetch_")}
     for name in ("_fetch_semantic_scholar", "_fetch_doaj", "_fetch_clinicaltrials", "_fetch_arxiv",
@@ -237,8 +236,8 @@ def test_every_part_reading_source_checks_its_position_against_this_rounds_parts
         assert "resume_within" in calls, f"{name} resumes from a position it does not check"
     oa_calls = {ast.unparse(c.func) for c in ast.walk(fetchers["_fetch_openalex"]) if isinstance(c, ast.Call)}
     assert "openalex_resume_within" in oa_calls
-    assert "_oa_total = [_resume_fetched() if _oa_skip else 0]" in ast.unparse(fetchers["_fetch_openalex"])
-    assert "_pp_fetched = _resume_fetched()" in ast.unparse(fetchers["_fetch_preprints"])
+    assert "_oa_total = [run.resume_fetched() if _oa_skip else 0]" in ast.unparse(fetchers["_fetch_openalex"])
+    assert "_pp_fetched = run.resume_fetched()" in ast.unparse(fetchers["_fetch_preprints"])
     ct_src = ast.unparse(fetchers["_fetch_clinicaltrials"])
     assert "'q': _ctq" in ct_src and "'fetched_part': _ct_fetched" in ct_src
-    assert "_resume(None)" not in ct_src, "one token for every part"
+    assert "run.resume(None)" not in ct_src, "one token for every part"

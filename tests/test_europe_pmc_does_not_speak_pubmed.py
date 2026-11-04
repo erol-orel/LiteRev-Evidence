@@ -107,8 +107,8 @@ def test_the_live_fetchers_both_go_through_the_helper(monkeypatch):
 
 
 def test_the_populate_fetchers_both_go_through_the_helper():
-    from api import pipeline as P
-    src = inspect.getsource(P._run_user_scenario_populate)
+    from conftest import populate_source
+    src = populate_source()
     # The populate's query is written by the function the plan and the live panel read,
     # which goes through the helper.
     assert "_epmc_q = europepmc_source_query(_boolean)" in src
@@ -116,10 +116,11 @@ def test_the_populate_fetchers_both_go_through_the_helper():
     assert "epmc_query(boolean)" in inspect.getsource(SE.europepmc_source_query)
     # Europe PMC et les préprints lisent la variable préparée, pas `_boolean`, et l'envoient
     # par le fetcher qu'ils partagent avec le panneau en direct (WP-32).
-    assert "fetch_europepmc(_epmc_q," in src, "le fetcher europepmc envoie encore `_boolean`"
-    assert '_pp_query = f"({_epmc_q}) AND (SRC:PPR)"' in src and "fetch_europepmc(_pp_query," in src, (
+    assert "fetch_europepmc(q.epmc_q," in src, "le fetcher europepmc envoie encore `_boolean`"
+    assert '_pp_query = f"({q.epmc_q}) AND (SRC:PPR)"' in src and "fetch_europepmc(_pp_query," in src, (
         "le fetcher préprints envoie encore `_boolean`")
-    assert '"query": _boolean' not in src, "un appel Europe PMC envoie encore la requête taguée"
+    assert '"query": _boolean' not in src and "epmc_q=_epmc_q" in src, (
+        "un appel Europe PMC envoie encore la requête taguée")
 
 
 def test_the_diagnostic_probe_measures_what_the_federation_sends():

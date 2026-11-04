@@ -439,9 +439,10 @@ def test_every_slice_keeps_the_preprint_exclusion_and_long_terms_travel_by_post(
     terms = fake.terms()
     assert len(terms) > 3 and all(t.endswith("NOT preprint[pt]") for t in terms), terms
     # Each slice goes through `_ncbi_get`, which posts what does not fit in a URL.
-    from api import pipeline as P
     import inspect
-    src = inspect.getsource(P._run_user_scenario_populate)
+
+    from conftest import populate_source
+    src = populate_source()
     body = src[src.index("def _fetch_pubmed"):src.index("def _fetch_openalex")]
     # Through the esearch the live panel shares (`pubmed_esearch`, WP-32), handed `_ncbi_get`.
     assert "pubmed_esearch_by_years(" in body and "pubmed_esearch(" in body and "ncbi_get=_ncbi_get" in body

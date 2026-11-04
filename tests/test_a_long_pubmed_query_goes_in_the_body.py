@@ -159,8 +159,8 @@ def test_the_retry_still_works_through_the_post_path(monkeypatch):
 def test_esearch_and_efetch_now_agree_on_how_a_long_payload_travels():
     """`efetch` postait déjà ; l'asymétrie était le défaut."""
     import inspect
-    from api import pipeline as P
-    src = inspect.getsource(P._run_user_scenario_populate)
+    from conftest import populate_source
+    src = populate_source()
     # L'efetch et l'esearch du populate sont ceux du panneau en direct (api/sources.py, WP-32).
     assert "pubmed_efetch(" in src and "pubmed_esearch(" in src
     assert "_req.post(f\"{PUBMED_EUTILS}/efetch.fcgi\"" in inspect.getsource(S.pubmed_efetch), (

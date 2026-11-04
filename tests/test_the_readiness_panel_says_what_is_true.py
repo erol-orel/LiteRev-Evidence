@@ -540,7 +540,7 @@ def test_every_writer_of_the_move_date_applies_the_one_rule():
     digest taken before it: that dated what other writers moved in between."""
     import living_review_scheduler as L
 
-    from api import additions, double_blind, pipeline as P, relevance as R, search, sources, subsets
+    from api import additions, double_blind, relevance as R, search, sources, subsets
     close = inspect.getsource(R._close_scoring_report)
     assert "mark_corpus" not in close and "_mark_scored(" not in close, (
         "the pass is marked by each of its writes, in their transaction, not at its end")
@@ -558,7 +558,8 @@ def test_every_writer_of_the_move_date_applies_the_one_rule():
     dedup = inspect.getsource(search._dedup_scenario_links)
     assert dedup.count("relevant_ids_among(") == 2 and "FOR UPDATE" in dedup
     assert "date_own_move(_c, scenario_id," in dedup
-    populate = inspect.getsource(P._run_user_scenario_populate)
+    from conftest import populate_source                 # the search and its federation (WP-38)
+    populate = populate_source()
     assert populate.count("date_left_undated(scenario_id, _move_undated)") == 2   # the net, the fatal path
     assert populate.count("undated=_move_undated") == 2                           # the freeze, the dedup
     # The links laid down during the federation (the local match, the native sources).

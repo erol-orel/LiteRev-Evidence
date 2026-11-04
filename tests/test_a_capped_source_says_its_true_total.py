@@ -27,11 +27,11 @@ import pytest
 pytest.importorskip("fastapi")
 
 from api import sources
-from api.pipeline import _run_user_scenario_populate
 from api.search import _prisma_identification_figures
+from conftest import populate_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SRC = inspect.getsource(_run_user_scenario_populate)
+SRC = populate_source()
 TREE = ast.parse(textwrap.dedent(SRC))
 #: The sources whose page the populate reads through the fetcher it shares with the live
 #: panel (`api/sources.py`, WP-32), and the reader that takes the total out of the answer.
@@ -116,12 +116,13 @@ def test_totals_are_keyed_by_source_label_like_everything_else():
 # ── Les fetchers relèvent le total de leur API ──────────────────────────────
 
 def test_the_helper_keeps_the_largest_total_and_rejects_junk():
-    """`_note_total` est une fermeture ; on la lit sur l'arbre et on en vérifie le contrat."""
-    fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == "_note_total")
+    """`FederationRun.note_total` (une fermeture de la recherche jusqu'à WP-38) ; on la lit sur
+    l'arbre et on en vérifie le contrat."""
+    fn = next(n for n in ast.walk(TREE) if isinstance(n, ast.FunctionDef) and n.name == "note_total")
     src = ast.unparse(fn)
     assert "int(total)" in src and "except (TypeError, ValueError)" in src
     assert "max(" in src, "deux pages du même fetcher ne doivent pas écraser le total par un plus petit"
-    assert "_counter_lock" in src, "écrit depuis les fils des fetchers : sous le verrou"
+    assert "with self.lock:" in src, "écrit depuis les fils des fetchers : sous le verrou"
 
 
 @pytest.mark.parametrize("source,field", [
@@ -134,7 +135,7 @@ def test_the_helper_keeps_the_largest_total_and_rejects_junk():
 ])
 def test_each_api_total_is_noted(source, field):
     calls = [n for n in ast.walk(TREE) if isinstance(n, ast.Call)
-             and isinstance(n.func, ast.Name) and n.func.id == "_note_total"
+             and isinstance(n.func, ast.Attribute) and n.func.attr == "note_total"
              and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == source]
     assert calls, f"le fetcher {source} ne relève pas le total annoncé par son API"
     if source in SHARED_PAGE_READERS:

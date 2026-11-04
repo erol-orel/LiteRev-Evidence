@@ -127,11 +127,10 @@ def test_doaj_gets_a_query_short_enough_to_paginate():
     """Mesuré depuis le serveur : 894 caractères, 502 dès la page 2 ; 796, pagine. DOAJ
     reçoit donc sa propre réduction au-delà de DOAJ_MAX_QUERY_CHARS, dite à la carte."""
     import ast
-    import inspect
     import textwrap
 
-    from api import pipeline as P
     from api.search import DOAJ_MAX_QUERY_CHARS, _shorten_boolean, _strip_field_tags
+    from conftest import populate_source
 
     assert 400 <= DOAJ_MAX_QUERY_CHARS <= 796, "la limite doit rester sous le plus long qui a paginé"
     hpai = ('( "Occupational Exposure"[mh] OR "occupational*"[tiab] OR "Veterinarians"[mh] OR "farm worker*"[tiab] '
@@ -143,7 +142,7 @@ def test_doaj_gets_a_query_short_enough_to_paginate():
     short = _shorten_boolean(" ".join(_strip_field_tags(hpai).split()), DOAJ_MAX_QUERY_CHARS)
     assert short and len(short) <= DOAJ_MAX_QUERY_CHARS and " AND " in short
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(P._run_user_scenario_populate)))
+    tree = ast.parse(textwrap.dedent(populate_source()))
     assigned: dict[str, list[str]] = {}
     for n in ast.walk(tree):
         if isinstance(n, ast.Assign):
@@ -156,7 +155,7 @@ def test_doaj_gets_a_query_short_enough_to_paginate():
     assert any("_shorten_boolean(_portable_bool, DOAJ_MAX_QUERY_CHARS)" in v for v in assigned.get("_doaj_q", [])), assigned.get("_doaj_q")
     fetch = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_fetch_doaj")
     src = ast.unparse(fetch)
-    assert "_doaj_q" in src and "boolean_native=_doaj_native" in src, "le fetcher DOAJ n'envoie pas sa propre requête"
+    assert "q.doaj_q" in src and "boolean_native=q.doaj_native" in src, "le fetcher DOAJ n'envoie pas sa propre requête"
     subs = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Assign)
             and isinstance(n.targets[0], ast.Subscript) and ast.unparse(n.targets[0]).startswith("_fallback_queries[")]
     assert any("'doaj'" in s and "_doaj_q" in s for s in subs), "la carte ne reçoit pas la requête de DOAJ"
