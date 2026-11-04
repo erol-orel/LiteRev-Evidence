@@ -43,11 +43,15 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
     fetchScenarioOutputs(scenarioId, currentLang()).then(setData).catch(() => {})
   ), [scenarioId]);
 
+  // The scenario whose strip is on screen. Another scenario's strip goes at once; a change of
+  // language reads the strip again behind the one on screen, which no longer disappears and
+  // comes back (WP-26, audit A8-11).
+  const shownFor = React.useRef<string | null>(null);
   React.useEffect(() => {
     let alive = true;
-    setData(null);
+    if (shownFor.current !== scenarioId) setData(null);
     fetchScenarioOutputs(scenarioId, currentLang())
-      .then((d) => { if (alive) setData(d); })
+      .then((d) => { if (alive) { setData(d); shownFor.current = scenarioId; } })
       .catch(() => {});
     return () => { alive = false; };
   }, [scenarioId, lang]);

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
 import { RecommendedActions } from "./components/RecommendedActions";
 import { TerrainView } from "./components/TerrainView";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { DATE_TIME, formatDate } from "./lib/formatDate";
 import { ActionError } from "./components/ActionError";
 import { useAction } from "./lib/useAction";
@@ -766,6 +767,7 @@ function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefre
 function ScenariosView({
   scenarios,
   loading,
+  refreshing = false,
   error,
   savedSearches = [],
   userScenarios = [],
@@ -783,7 +785,10 @@ function ScenariosView({
   onAssignFolder,
 }: {
   scenarios: GesicaScenario[];
+  /** The first read of the list: nothing to show yet. */
   loading?: boolean;
+  /** A read again behind the list on screen. */
+  refreshing?: boolean;
   /** Which call of the list failed (`what`, `path`) and why. */
   error?: ScenarioListError | null;
   savedSearches?: SavedSearch[];
@@ -880,18 +885,25 @@ function ScenariosView({
     );
   }
 
-  if (error) {
+  const listShown = scenarios.length > 0 || (userScenarios?.length ?? 0) > 0 || (savedSearches?.length ?? 0) > 0;
+  const errorPanel = error && (
+    <div className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 max-w-xl text-center">
+      <p className="font-semibold mb-1">{t("scenarios.loadErrorTitle")}</p>
+      {/* The call that failed, by name: the hint named /api/gesica/scenarios whichever
+          of the three reads had failed. */}
+      <p className="text-sm text-red-400 break-words">
+        {t("scenarios.loadFailedLine").replace("{what}", error.what).replace("{reason}", error.message)}
+      </p>
+      <p className="text-xs text-forest-400 mt-2">{t("scenarios.loadErrorHint1")} <code>{error.path}</code> {t("scenarios.loadErrorHint2")}</p>
+    </div>
+  );
+
+  // A read that failed with nothing on screen says so instead of the list; with the list on
+  // screen, it says so above it, and the list stays.
+  if (error && !listShown) {
     return (
       <div className="flex flex-col items-center justify-center py-16 gap-3">
-        <div className="rounded-2xl border border-red-500/30 bg-red-500/10 px-6 py-4 text-red-300 max-w-xl text-center">
-          <p className="font-semibold mb-1">{t("scenarios.loadErrorTitle")}</p>
-          {/* The call that failed, by name: the hint named /api/gesica/scenarios whichever
-              of the three reads had failed. */}
-          <p className="text-sm text-red-400 break-words">
-            {t("scenarios.loadFailedLine").replace("{what}", error.what).replace("{reason}", error.message)}
-          </p>
-          <p className="text-xs text-forest-400 mt-2">{t("scenarios.loadErrorHint1")} <code>{error.path}</code> {t("scenarios.loadErrorHint2")}</p>
-        </div>
+        {errorPanel}
       </div>
     );
   }
@@ -1226,15 +1238,21 @@ function ScenariosView({
   );
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" aria-busy={refreshing || undefined}>
+      {errorPanel && <div className="flex justify-center">{errorPanel}</div>}
       {/* En-tête unifié */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <Activity size={20} className="text-brand-400" />
           <div>
             <h2 className="text-xl font-semibold text-white">{t("scenarios.allScenarios")}</h2>
-            <p className="text-xs text-forest-400 mt-0.5">
+            <p className="text-xs text-forest-400 mt-0.5 flex items-center gap-1.5">
               {totalScenarios} {t("scenarios.scenariosCount")} · {totalArticles.toLocaleString()} {t("scenarios.articles")}
+              {/* The list read again behind what is shown: a mark beside the count, not a
+                  spinner in place of the list. */}
+              {refreshing && (
+                <RotateCcw size={11} role="img" aria-label={t("scenarios.loading")} className="animate-spin text-forest-500" />
+              )}
             </p>
           </div>
         </div>
@@ -1562,6 +1580,10 @@ export default function App() {
   const statsKeptRef = useRef<Kept | null>(null);
   const [gesicaScenarios, setGesicaScenarios] = useState<GesicaScenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
+  // Whether the list has been read once: after that, it stays on screen while it is read again.
+  const [scenariosLoaded, setScenariosLoaded] = useState(false);
+  // The latest read of the list: an earlier one answering last does not write over it.
+  const scenariosSeq = useRef(0);
   const [scenariosError, setScenariosError] = useState<ScenarioListError | null>(null);
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [userScenarios, setUserScenarios] = useState<UserScenario[]>([]);
@@ -1838,8 +1860,8 @@ export default function App() {
       fetchUserScenarios().then(setUserScenarios).catch(failed);
     }
     if (activeTab === "scenarios") {
+      const mine = ++scenariosSeq.current;
       setLoadingScenarios(true);
-      setScenariosError(null);
       // Three reads; the one that failed is named, with its route. The error said
       // "Error: ..." and pointed at /api/gesica/scenarios whichever one it was.
       const named = <T,>(read: Promise<T>, what: string, path: string): Promise<T> =>
@@ -1852,6 +1874,9 @@ export default function App() {
         named(fetchFolders(), t("scenarios.loadWhatFolders"), "/api/user-scenario-folders"),
       ])
         .then(([gesica, user, foldersData]) => {
+          if (scenariosSeq.current !== mine) return;
+          setScenariosError(null);
+          setScenariosLoaded(true);
           setGesicaScenarios(gesica);
           setUserScenarios(user);
           setFolders(foldersData);
@@ -1876,7 +1901,11 @@ export default function App() {
           })));
           setLoadingScenarios(false);
         })
-        .catch((err: ScenarioListError) => { setScenariosError(err); setLoadingScenarios(false); });
+        .catch((err: ScenarioListError) => {
+          if (scenariosSeq.current !== mine) return;
+          setScenariosError(err);
+          setLoadingScenarios(false);
+        });
     }
     // `lang` : le catalogue intégré est rendu par le serveur dans la langue de l'interface.
   }, [activeTab, lang, t]);
@@ -2676,19 +2705,31 @@ export default function App() {
 
       <main className="mx-auto max-w-[1380px] px-6 py-8">
 
+        {/* Each page behind an error boundary of its own (audit A9-17): a view that throws
+            while rendering is replaced by a message and a retry, and the tab bar above stays
+            to leave it. There was one boundary, around the whole application, and a render
+            error anywhere left a blank screen. */}
         {activeTab === "stats" && (
-          <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={[...gesicaScenarios, ...userScenarios]} statsByYear={corpusStatsByYear} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />
+          <ErrorBoundary resetKey="stats" label="nav.stats">
+            <StatsView corpusStats={corpusStats} fulltextStats={fulltextStats} scenarios={[...gesicaScenarios, ...userScenarios]} statsByYear={corpusStatsByYear} onRefresh={() => { fetchCorpusStats().then(setCorpusStats).catch(console.error); fetchFulltextStats().then(setFulltextStats).catch(console.error); }} />
+          </ErrorBoundary>
         )}
 
 
         {activeTab === "terrain" && terrainShown && (
-          <TerrainView />
+          <ErrorBoundary resetKey="terrain" label="nav.terrain">
+            <TerrainView />
+          </ErrorBoundary>
         )}
 
         {activeTab === "scenarios" && (
+          <ErrorBoundary resetKey="scenarios" label="nav.scenarios">
           <ScenariosView
             scenarios={gesicaScenarios}
-            loading={loadingScenarios}
+            // The spinner is for the first read only: an activation of the tab, or a change of
+            // language, reads the list again behind the list on screen (audit A9-20).
+            loading={loadingScenarios && !scenariosLoaded}
+            refreshing={loadingScenarios && scenariosLoaded}
             error={scenariosError}
             savedSearches={savedSearches}
             userScenarios={userScenarios}
@@ -2718,11 +2759,13 @@ export default function App() {
               setUserScenarios(prev => prev.map(s => s.id === scenarioId ? { ...s, folder_id: folderId } : s));
             }}
           />
+          </ErrorBoundary>
         )}
 
 
 
         {activeTab === "search" && (
+          <ErrorBoundary resetKey="search" label="nav.search">
           <div className="grid gap-6 xl:grid-cols-[280px_minmax(0,1fr)]">
             <aside className="xl:sticky xl:top-8 xl:self-start">
               <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
@@ -3497,6 +3540,9 @@ export default function App() {
                     ))}
                   </div>
 
+                  {/* The list of results behind a boundary of its own: one malformed result
+                      leaves the search form, the filters and the sort above it in place. */}
+                  <ErrorBoundary resetKey={`${currentSearchSid ?? ""}:${page}:${sortBy}`} label="errorBoundary.resultsLabel">
                   <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_380px]">
                     <div className="space-y-4">
                       {pagedResults.map((result) => (
@@ -3731,10 +3777,12 @@ export default function App() {
                       </div>
                     </aside>
                   </div>
+                  </ErrorBoundary>
                 </>
               )}
             </section>
           </div>
+          </ErrorBoundary>
         )}
       </main>
     </div>

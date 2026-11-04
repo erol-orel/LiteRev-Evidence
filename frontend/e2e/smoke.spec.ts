@@ -131,6 +131,51 @@ test("opens the scenario page: header, corpus, PRISMA flow and clustering", asyn
   check();
 });
 
+// WP-26 (audit A8-13): every visit of a tab read everything again, and the sub-tabs of one tab
+// read the same resources on their own. The requests the browser sends over a round trip of
+// the scenario page's tabs, counted.
+test("reads the corpus page, the model spec and the connectors once over a tab round trip", async ({ page }) => {
+  const check = watchBrowser(page);
+  const asked: string[] = [];
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (r.method() === "GET" && url.pathname.startsWith("/api/")) asked.push(`${url.pathname}${url.search}`);
+  });
+  const count = (re: RegExp) => asked.filter((u) => re.test(u)).length;
+  const CORPUS_PAGE = /\/corpus\?/;
+  const SPEC = /\/model\/spec\?/;
+  const CONNECTORS = /\/model\/connectors/;
+  const settle = () => page.waitForLoadState("networkidle");
+
+  await openApp(page, { lang: "en" });
+  await nav(page, en.nav.scenarios).click();
+  await seededCard(page).getByRole("button", { name: en.scenarios.detailPage, exact: true }).click();
+  await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
+  await settle();
+  expect(count(CORPUS_PAGE)).toBe(1);
+
+  // Variables & Model: its three sub-tabs show the spec, read once; SEIR reads the connectors.
+  const VM = en.scenarioDetail.variablesModelTab;
+  await nav(page, en.scenarioDetail.page.sections.variables).click();
+  await nav(page, VM.subSeir).click();
+  await nav(page, VM.subModel).click();
+  await settle();
+  expect(count(SPEC)).toBe(1);
+  expect(count(CONNECTORS)).toBe(1);
+
+  // Back to the corpus (kept on the page) and to Variables & Model again (kept in the cache).
+  await nav(page, en.scenarioDetail.page.sections.review).click();
+  await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
+  await nav(page, en.scenarioDetail.page.sections.variables).click();
+  await nav(page, VM.subSeir).click();
+  await nav(page, VM.subData).click();
+  await settle();
+  expect(count(CORPUS_PAGE)).toBe(1);
+  expect(count(SPEC)).toBe(1);
+  expect(count(CONNECTORS)).toBe(1);
+  check();
+});
+
 test("runs a two-facet search on the local corpus and names the scenario with the AND", async ({ page }) => {
   const check = watchBrowser(page);
   await openApp(page, { lang: "en", withKey: true });

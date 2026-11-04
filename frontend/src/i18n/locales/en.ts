@@ -406,6 +406,7 @@ export const en: Translations = {
     unknownError: "Unknown error.",
     retry: "Retry",
     appLabel: "the application",
+    resultsLabel: "the list of results",
   },
   lists: {
     more: "+{n} more",

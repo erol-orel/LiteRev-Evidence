@@ -3,6 +3,7 @@ import type { SearchResult } from "../types/search";
 import { currentLang, tStandalone } from "../i18n/LanguageProvider";
 import { pollJob } from "./poll";
 import { scenarioQueryText } from "./searchText";
+import { noteApiWrite } from "./scenarioResource";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
@@ -119,6 +120,9 @@ export async function safeFetch(
         // a 401 means the key is missing, wrong or revoked, and the app asks for one.
         globalThis.dispatchEvent?.(new CustomEvent(ACCESS_KEY_REFUSED_EVENT));
       }
+      // A write the API accepted: the scenario page forgets what it kept for the scenario
+      // it names, so that no copy from before the write is shown again (WP-26).
+      if (resp.ok && !_isGet(init) && _isOwnApi(input)) noteApiWrite(_urlOf(input));
       return resp;
     }
     await _sleep(_backoffMs(resp, attempt));

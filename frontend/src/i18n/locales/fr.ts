@@ -404,6 +404,7 @@ export const fr = {
     unknownError: "Erreur inconnue.",
     retry: "Réessayer",
     appLabel: "l'application",
+    resultsLabel: "la liste des résultats",
   },
   // Les listes coupées pour la place disent ce qu'elles coupent, et se déplient.
   lists: {

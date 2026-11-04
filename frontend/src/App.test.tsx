@@ -32,7 +32,7 @@ const SCENARIO = {
 /** The search box, by its placeholder as the page shows it (runs of spaces read as one). */
 const QUERY_PLACEHOLDER = en.search.queryPlaceholder.replace(/\s+/g, " ").trim();
 
-type Route = (url: string, init?: RequestInit) => Response | Promise<Response> | undefined;
+type Route = (url: string, init?: RequestInit) => Response | undefined | Promise<Response | undefined>;
 
 /** The API as the shell reads it, with `route` answering first when it has something to say. */
 function stubApi(route: Route = () => undefined, scenarios = [SCENARIO], folders: unknown[] = []) {
@@ -289,5 +289,52 @@ describe("the Terrain tab follows the server's switch", () => {
     expect(screen.queryByTestId("terrain-banner")).not.toBeInTheDocument();
     expect(calls(fetchMock, "GET", "/terrain/")).toHaveLength(0);
     expect(tab(en.nav.search)).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+// The application's rendering model (WP-26).
+describe("a page that throws while rendering (A9-17)", () => {
+  it("is replaced by a message and a retry, and the tab bar stays to leave it", async () => {
+    // A malformed payload: the Stats page reads `total_documents` and finds nothing there.
+    stubApi((url) => (/\/corpus\/stats$/.test(url) ? answer({}) : undefined));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    showApp();
+    fireEvent.click(tab(en.nav.stats));
+    expect(await screen.findByText(
+      `${en.errorBoundary.title} ${en.errorBoundary.ofSection} « ${en.nav.stats} ».`)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: en.errorBoundary.retry })).toBeInTheDocument();
+    expect(consoleError).toHaveBeenCalled();
+    // The tab bar is there, and leads out of the broken page.
+    fireEvent.click(tab(en.nav.search));
+    expect(await screen.findByPlaceholderText(QUERY_PLACEHOLDER)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: en.errorBoundary.retry })).not.toBeInTheDocument();
+  });
+});
+
+describe("the scenario list read again (A9-20)", () => {
+  it("stays on screen, with a mark beside its count, while it is read again", async () => {
+    let gate: Promise<void> | null = null;
+    let release!: () => void;
+    stubApi(async (url) => {
+      if (url.endsWith("/user-scenarios") && gate) await gate;
+      return undefined;
+    });
+    showApp();
+    fireEvent.click(tab(en.nav.scenarios));
+    await screen.findByText(SCENARIO.name);
+    const refreshing = () => screen.queryByRole("img", { name: en.scenarios.loading });
+    expect(refreshing()).not.toBeInTheDocument();
+
+    // Away and back, with the next read held: the list stays, the spinner does not replace it.
+    gate = new Promise<void>((r) => { release = r; });
+    fireEvent.click(tab(en.nav.search));
+    fireEvent.click(tab(en.nav.scenarios));
+    expect(await screen.findByRole("img", { name: en.scenarios.loading })).toBeInTheDocument();
+    expect(screen.getByText(SCENARIO.name)).toBeInTheDocument();
+    expect(screen.queryByText(en.scenarios.loading)).not.toBeInTheDocument();
+
+    release();
+    await waitFor(() => expect(refreshing()).not.toBeInTheDocument());
+    expect(screen.getByText(SCENARIO.name)).toBeInTheDocument();
   });
 });

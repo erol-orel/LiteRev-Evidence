@@ -12,7 +12,7 @@ import { SourcePlanPanel } from "./SourcePlanPanel";
 import { SourceQueryTable } from "./SourceQueryTable";
 import { formatEpiInterval, formatEpiNumber } from "../lib/epiFormat";
 import { levelBadge, levelText } from "../lib/gradeLevels";
-import { useI18n } from "../i18n/LanguageProvider";
+import { HoldLanguage, currentLang, useI18n } from "../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../theme/ThemeProvider";
 import { DATE_TIME, LONG_DATE, SHORT_DAY, formatDate, localeOf } from "../lib/formatDate";
 import { tOr } from "../i18n/tOr";
@@ -44,7 +44,6 @@ import {
   type RagMeta,
   projectionNote,
   fetchScenarioPrisma,
-  fetchScenarioCounts,
   uploadModelData,
   importDecisions,
   previewDecisions,
@@ -212,6 +211,11 @@ import {
   type SavedScoringQuestion,
 } from "../lib/api";
 import { pollJob, type PollHandle } from "../lib/poll";
+import {
+  GLOBAL_KEY, ResourceCache, ScenarioResourceContext, useResourceCache, useScenarioResource,
+} from "../lib/scenarioResource";
+import { ScenarioCountsContext, useCountsPoll, useScenarioCounts } from "../lib/scenarioCounts";
+import { withQueued, withoutQueued } from "../lib/doubleBlindQueue";
 import { picoRows, type PicoFilter, type PicoSort } from "../lib/picoRows";
 import { scoresWrittenMark } from "../lib/scoresWritten";
 import { actorLabel } from "../lib/actor";
@@ -1541,6 +1545,22 @@ function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColo
   );
 }
 
+/** The key of the model spec in the page's cache: it is read in the interface's language. */
+const specKey = (scenarioId: string) => `spec:${scenarioId}:${currentLang()}`;
+
+/** The public-data connectors do not depend on the scenario: kept for ten minutes. */
+const CONNECTORS_FRESH_MS = 10 * 60_000;
+const NO_CONNECTORS: DataConnector[] = [];
+
+/** The list of public-data connectors, read once for the page and shared by the SEIR tab and
+ *  the auto-fetch panel, which read it on their own at every visit (audit A8-13). An empty
+ *  list until read, and when it cannot be read. */
+function useDataConnectors(): DataConnector[] {
+  const { data } = useScenarioResource(`${GLOBAL_KEY}connectors`, listDataConnectors,
+    { maxAgeMs: CONNECTORS_FRESH_MS });
+  return data ?? NO_CONNECTORS;
+}
+
 function SeirModelView({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
   const [proj, setProj] = useState<SeirProjection | null>(null);
@@ -1552,7 +1572,8 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
   const [popEdit, setPopEdit] = useState("");
   const [i0Edit, setI0Edit] = useState("");
   // Série observée (réelle) : upload/connecteur → superposition + calibration.
-  const [connectors, setConnectors] = useState<DataConnector[]>([]);
+  const connectors = useDataConnectors();
+  const resources = useResourceCache();
   const [obsText, setObsText] = useState("");
   const [obsConnector, setObsConnector] = useState("");
   const [obsVariable, setObsVariable] = useState("");
@@ -1598,16 +1619,15 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
         if (alive) setLoadError(errorText(e));
         return null;
       }),
-      getScenarioModelSpec(scenarioId).catch(() => null),
+      // The spec its sibling tabs read too, once for the page (lib/scenarioResource.ts).
+      resources.read(specKey(scenarioId), () => getScenarioModelSpec(scenarioId)).catch(() => null),
     ]).then(([p, s]) => {
       if (!alive) return;
       setProj(p);
       setProvIndex((s?.provenance_index as Record<string, ProvArticle>) ?? {});
     }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [scenarioId, reloadKey]);
-
-  useEffect(() => { listDataConnectors().then(setConnectors).catch(() => setConnectors([])); }, []);
+  }, [scenarioId, reloadKey, resources]);
 
   // Relance une projection avec les paramètres SAISIS. Défini AVANT le retour anticipé
   // ci-dessous pour que l'écran « pas applicable » puisse s'en servir : le backend accepte
@@ -2141,14 +2161,19 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
   // previous scenario) answering last wrote over them.
   const modelSeq = React.useRef(0);
   React.useEffect(() => () => { modelSeq.current += 1; }, []);
-  const reloadModelState = React.useCallback(() => {
+  const resources = useResourceCache();
+  // `fromCache`: the opening read takes the spec the page already holds; a read again after
+  // a change (an upload, a generation, a template) asks the server.
+  const reloadModelState = React.useCallback((fromCache: boolean = false) => {
     const mine = ++modelSeq.current;
     const mineOnly = <T,>(set: (v: T) => void) => (v: T) => { if (modelSeq.current === mine) set(v); };
     getModelRun(scenarioId).then(mineOnly(setModelRun)).catch(() => mineOnly(setModelRun)(null));
     getModelDataset(scenarioId).then(mineOnly(setModelDataset)).catch(() => mineOnly(setModelDataset)(null));
-    getScenarioModelSpec(scenarioId).then(mineOnly(setModelSpec)).catch(() => mineOnly(setModelSpec)(null));
-  }, [scenarioId]);
-  React.useEffect(() => { reloadModelState(); }, [reloadModelState]);
+    const readSpec = () => getScenarioModelSpec(scenarioId);
+    (fromCache ? resources.read(specKey(scenarioId), readSpec) : resources.revalidate(specKey(scenarioId), readSpec))
+      .then(mineOnly(setModelSpec)).catch(() => mineOnly(setModelSpec)(null));
+  }, [scenarioId, resources]);
+  React.useEffect(() => { reloadModelState(true); }, [reloadModelState]);
 
   // machine_name -> article source (le plus récent / cité) pour chaque variable.
   const sourceByVar: Record<string, ProvArticle | null> = {};
@@ -2656,7 +2681,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
           )}
 
           {/* Outcomes GESICA prêts à l'emploi (surcharge urgences, appels, occupation lits…) */}
-          <OutcomeTemplatePicker scenarioId={scenarioId} onApplied={reloadModelState} />
+          <OutcomeTemplatePicker scenarioId={scenarioId} onApplied={() => reloadModelState()} />
 
           {/* Éditeur de spec : choisir l'algorithme (candidats de l'évidence),
               le type de tâche, ajouter/supprimer des variables, puis ré-entraîner. */}
@@ -2665,7 +2690,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
               template, a proposal or another edit changed them (audit A8-33). */}
           {modelSpec?.status === "ready" && (
             <SpecEditor key={`spec-${modelSpec.version ?? 0}-${modelSpec.algorithm?.family ?? ""}-${modelSpec.outcome?.task_type ?? ""}`}
-              scenarioId={scenarioId} spec={modelSpec} onApplied={reloadModelState} />
+              scenarioId={scenarioId} spec={modelSpec} onApplied={() => reloadModelState()} />
           )}
         </div>
       )}
@@ -2812,8 +2837,12 @@ const ABSTRACT_EXCERPT_CHARS = 600;
 const pageOf = (shownRows: number) => Math.min(CORPUS_PAGE_MAX, Math.max(CORPUS_PAGE_SIZE, shownRows));
 // While a scoring pass runs, its light status is read this often (`pollJob`).
 const CORPUS_SCORING_POLL_MS = 4000;
-// The page's counts, while a search or a pipeline runs.
-const COUNTS_POLL_MS = 5000;
+// The pause in typing (or in moving the threshold slider) after which the list is read.
+const CORPUS_SEARCH_DEBOUNCE_MS = 300;
+// The first page of the corpus kept by the page (lib/scenarioResource.ts), per threshold
+// tried ("saved" for the scenario's own).
+const CORPUS_KEY = "corpus:";
+const corpusKey = (threshold?: number) => `${CORPUS_KEY}${threshold ?? "saved"}`;
 // The trained model's live status, while its tab is open.
 const MODEL_MONITOR_POLL_MS = 30_000;
 
@@ -3237,6 +3266,83 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
   );
 }
 
+/** The search row of the corpus list: the field, the "relevant only" filter, the count of
+ *  matches and "clear" (WP-26, audit A8-12). It holds the text being typed and hands it to the
+ *  list once typing pauses, so that a keystroke renders this row and nothing else: it drew
+ *  the whole section and its 200 rows again on every character. */
+const CorpusSearchBar = React.memo(function CorpusSearchBar({
+  query, onQuery, searching, relevantOnly, onToggleRelevant, matches, filtersOn, onClear,
+}: {
+  /** The text the list is filtered by. */
+  query: string;
+  onQuery: (q: string) => void;
+  searching: boolean;
+  relevantOnly: boolean;
+  onToggleRelevant: () => void;
+  matches: string | null;
+  /** A filter other than the text is on (relevant only, without abstract). */
+  filtersOn: boolean;
+  onClear: () => void;
+}) {
+  const { t } = useI18n();
+  const [draft, setDraft] = useState(query);
+  // What this row handed to the list last. The list changing it itself ("clear") resets
+  // the field; the list taking what was handed changes nothing.
+  const [sent, setSent] = useState(query);
+  if (query !== sent) {
+    setSent(query);
+    setDraft(query);
+  }
+  useEffect(() => {
+    if (draft === sent) return;
+    const tid = setTimeout(() => { setSent(draft); onQuery(draft); }, CORPUS_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(tid);
+  }, [draft, sent, onQuery]);
+  return (
+    <div className="flex items-center gap-2 flex-wrap">
+      <div className="relative flex-1 min-w-[220px]">
+        <Search size={12} aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 text-white/30" />
+        <input
+          type="search"
+          value={draft}
+          onChange={e => setDraft(e.target.value)}
+          placeholder={t("scenarioDetail.corpus.searchPlaceholder")}
+          aria-label={t("scenarioDetail.corpus.searchPlaceholder")}
+          className="w-full rounded-xl border border-white/10 bg-white/5 pl-8 pr-8 py-2 text-xs text-white placeholder:text-faint focus:border-brand-500/40 focus:outline-none"
+        />
+        {(searching || draft !== sent) && (
+          <Loader2 size={12} className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-brand-400" />
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={onToggleRelevant}
+        aria-pressed={relevantOnly}
+        title={t("scenarioDetail.corpus.searchRelevantOnlyHint")}
+        className={`rounded-xl border px-3 py-2 text-[11px] font-medium transition ${
+          relevantOnly
+            ? "border-gold-400/40 bg-gold-500/15 text-gold-300"
+            : "border-white/10 bg-white/5 text-white/50 hover:text-white/80"
+        }`}
+      >
+        {t("scenarioDetail.corpus.searchRelevantOnly")}
+      </button>
+      {matches != null && (
+        <span className="text-[11px] text-muted font-mono">{matches}</span>
+      )}
+      {(draft || filtersOn) && (
+        <button
+          type="button"
+          onClick={() => { setDraft(""); setSent(""); onClear(); }}
+          className="text-[11px] text-muted hover:text-white/70 underline underline-offset-2"
+        >
+          {t("scenarioDetail.corpus.searchClear")}
+        </button>
+      )}
+    </div>
+  );
+});
+
 function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorpusChanged, refreshNonce }:
   { scenarioId: string; threshold?: number; counts?: CorpusCounts;
     /** Change quand des scores ont été recalculés : la liste se relit sur place, sans
@@ -3248,11 +3354,21 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   // Éteint, la carte des scores ne parle que du score sémantique : ni ligne de rerank, ni
   // voyant Cohere, ni « non configuré ».
   const ceOn = useCrossEncoderOn();
-  const [data, setData] = useState<ScenarioCorpus | null>(null);
-  const [loading, setLoading] = useState(true);
+  // The list kept by the page for this threshold (lib/scenarioResource.ts): back on the corpus
+  // within a minute, it is shown as it was left and nothing is read; later, it is shown at
+  // once and read again behind it (audit A8-13).
+  const resources = useResourceCache();
+  const [kept] = useState(() => resources.peek<ScenarioCorpus>(corpusKey(threshold)));
+  const [data, setData] = useState<ScenarioCorpus | null>(kept?.value ?? null);
+  const [loading, setLoading] = useState(!kept);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  // The same functions at every render: the rows are memoized (ArticleRow), and a new
+  // closure per render drew the 200 rows again on every keystroke and every count (A8-12).
+  const onToggle = useCallback((id: number) => setExpandedId((cur) => (cur === id ? null : id)), []);
+  const corpusChanged = useRef(onCorpusChanged);
+  useEffect(() => { corpusChanged.current = onCorpusChanged; });
   // La carte des scores : lue quand elle est à l'écran, puis toutes les 15 s tant qu'un
   // scoring tourne (rerank_running) et que des articles attendent leur score ; relue quand
   // ce scoring démarre ou finit, quand un recalcul vient de finir (refreshNonce) ou que des
@@ -3279,11 +3395,19 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
              ...(noAbstractOnly ? { noAbstract: true } : {}) }),
     [query, relevantOnly, noAbstractOnly]);
 
+  const onToggleRelevant = useCallback(() => setRelevantOnly((v) => !v), []);
+  const onClearSearch = useCallback(() => { setQuery(""); setRelevantOnly(false); setNoAbstractOnly(false); }, []);
+
   // Recharge la PREMIÈRE page quand le seuil (curseur) ou la recherche change, avec un
-  // léger debounce - une frappe par caractère ne doit pas faire une requête par frappe.
+  // léger debounce pour le curseur - une position par pixel ne doit pas faire une requête
+  // par pixel. The text typed is debounced by the search bar itself, which hands it over
+  // once typing pauses: it is read at once.
   const firstLoad = useRef(true);
+  const lastThreshold = useRef(threshold);
   useEffect(() => {
     if (firstLoad.current) { firstLoad.current = false; return; }
+    const sliding = lastThreshold.current !== threshold;
+    lastThreshold.current = threshold;
     let cancelled = false;   // évite qu'une réponse lente d'un ancien état écrase un plus récent
     setSearching(true);
     const tid = setTimeout(() => {
@@ -3294,20 +3418,32 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
         .then(d => { if (!cancelled) setData(d); })
         .catch(() => {})
         .finally(() => { if (!cancelled) setSearching(false); });
-    }, 300);
+    }, sliding ? CORPUS_SEARCH_DEBOUNCE_MS : 0);
     return () => { cancelled = true; clearTimeout(tid); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threshold, search]);
 
+  const firstRead = useRef(true);
   useEffect(() => {
     let alive = true;
-    setLoading(true);
+    const opening = firstRead.current;
+    firstRead.current = false;
     setError(null);
+    const opts = { abstractChars: ABSTRACT_EXCERPT_CHARS, ...(threshold != null ? { threshold } : {}) };
+    // Opened again on a list the page kept: it is on screen already. Past its freshness, the
+    // pages it holds are read again behind it, without a spinner.
+    if (opening && kept) {
+      if (kept.fresh) return;
+      fetchScenarioCorpus(scenarioId, { ...opts, limit: pageOf(kept.value.articles.length) })
+        .then((d) => { if (alive) setData(d); })
+        .catch(() => { /* the kept list stays */ });
+      return () => { alive = false; };
+    }
+    setLoading(true);
     // The threshold the section is opened with: a threshold being tried at the slider is
     // already the list's, and the first read ignored it until the slider moved again, so
     // the list and its badges described the saved threshold under a different one.
-    fetchScenarioCorpus(scenarioId, { limit: CORPUS_PAGE_SIZE, abstractChars: ABSTRACT_EXCERPT_CHARS,
-                                      ...(threshold != null ? { threshold } : {}) })
+    resources.read(corpusKey(threshold), () => fetchScenarioCorpus(scenarioId, { ...opts, limit: CORPUS_PAGE_SIZE }))
       .then((d) => { if (alive) setData(d); })
       .catch((e) => { if (alive) setError(errorText(e)); })
       .finally(() => { if (alive) setLoading(false); });
@@ -3315,15 +3451,25 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scenarioId]);
 
+  // The list on screen is the one the page keeps, whenever it is the whole corpus at the saved
+  // threshold (no search, no threshold being tried): a decision made on a row, pages loaded,
+  // scores read again are there when one comes back to it. `threshold` and `search` are those
+  // of the read that brought `data`: both change before it does.
+  useEffect(() => {
+    if (!data || threshold != null || search.q || search.relevantOnly || search.noAbstract) return;
+    resources.put(corpusKey(), data);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
+
   // A decision made on a row is the list's at once (the row's badge reads it), and the
   // counts above the list follow: the "none validated" line, the PRISMA, the strip.
-  const onScreened = (id: number, status: string) => {
+  const onScreened = useCallback((id: number, status: string) => {
     setData((prev) => (prev ? {
       ...prev,
       articles: prev.articles.map((a) => (a.id === id ? { ...a, screening_status: status } : a)),
     } : prev));
-    onCorpusChanged?.();
-  };
+    corpusChanged.current?.();
+  }, []);
 
   // Tant qu'un scoring (rerank Cohere) tourne en arrière-plan, les badges de pertinence
   // (⊕ Cohere) et le compteur "auto-sélectionnés" apparaissent en direct, sans refresh
@@ -3654,51 +3800,15 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
         {/* Chercher DANS le corpus. La recherche est faite en base, sur tout le corpus :
             la liste n'affiche que cent articles à la fois, et un filtre posé sur ce qui
             est affiché n'aurait cherché que là-dedans. */}
-        <div className="flex items-center gap-2 flex-wrap">
-          <div className="relative flex-1 min-w-[220px]">
-            <Search size={12} aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 text-white/30" />
-            <input
-              type="search"
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-              placeholder={t("scenarioDetail.corpus.searchPlaceholder")}
-              aria-label={t("scenarioDetail.corpus.searchPlaceholder")}
-              className="w-full rounded-xl border border-white/10 bg-white/5 pl-8 pr-8 py-2 text-xs text-white placeholder:text-faint focus:border-brand-500/40 focus:outline-none"
-            />
-            {searching && (
-              <Loader2 size={12} className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-brand-400" />
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => setRelevantOnly(v => !v)}
-            aria-pressed={relevantOnly}
-            title={t("scenarioDetail.corpus.searchRelevantOnlyHint")}
-            className={`rounded-xl border px-3 py-2 text-[11px] font-medium transition ${
-              relevantOnly
-                ? "border-gold-400/40 bg-gold-500/15 text-gold-300"
-                : "border-white/10 bg-white/5 text-white/50 hover:text-white/80"
-            }`}
-          >
-            {t("scenarioDetail.corpus.searchRelevantOnly")}
-          </button>
-          {data.filtered_total != null && (
-            <span className="text-[11px] text-muted font-mono">
-              {t("scenarioDetail.corpus.searchMatches")
+        <CorpusSearchBar
+          query={query} onQuery={setQuery} searching={searching}
+          relevantOnly={relevantOnly} onToggleRelevant={onToggleRelevant}
+          matches={data.filtered_total != null
+            ? t("scenarioDetail.corpus.searchMatches")
                 .replace("{n}", data.filtered_total.toLocaleString())
-                .replace("{total}", n.total.toLocaleString())}
-            </span>
-          )}
-          {(query || relevantOnly || noAbstractOnly) && (
-            <button
-              type="button"
-              onClick={() => { setQuery(""); setRelevantOnly(false); setNoAbstractOnly(false); }}
-              className="text-[11px] text-muted hover:text-white/70 underline underline-offset-2"
-            >
-              {t("scenarioDetail.corpus.searchClear")}
-            </button>
-          )}
-        </div>
+                .replace("{total}", n.total.toLocaleString())
+            : null}
+          filtersOn={relevantOnly || noAbstractOnly} onClear={onClearSearch} />
         {typeof data.from_local === "number" && (
           <p className="text-[11px] text-muted"
              title={t("scenarioDetail.corpus.fromLocalTooltip")}>
@@ -3713,7 +3823,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
               scenarioId={scenarioId}
               threshold={data.threshold ?? threshold ?? DEFAULT_SIMILARITY_THRESHOLD}
               isExpanded={expandedId === article.id}
-              onToggle={() => setExpandedId(expandedId === article.id ? null : article.id)}
+              onToggle={onToggle}
               onUseAsThreshold={onUseAsThreshold}
               onScreeningChange={onScreened}
             />
@@ -3787,7 +3897,11 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   );
 }
 
-export function ArticleRow({
+/** One article of the corpus list. Memoized (WP-26, audit A8-12): the list hands it the same
+ *  callbacks at every render, and the counts poll or a keystroke in the search no longer draw
+ *  the 200 rows again; a row renders again when its article, its threshold or its open state
+ *  changes. `onToggle` receives the article's id. */
+export const ArticleRow = React.memo(function ArticleRow({
   article,
   scenarioId,
   threshold,
@@ -3808,7 +3922,7 @@ export function ArticleRow({
       et le lire sur un article que l'on veut garder est la façon dont on choisit
       vraiment un seuil. */
   onUseAsThreshold?: (kind: "similarity" | "rerank", value: number) => void;
-  onToggle: () => void;
+  onToggle: (articleId: number) => void;
   onScreeningChange?: (id: number, status: string) => void;
 }) {
   const { t } = useI18n();
@@ -3888,7 +4002,7 @@ export function ArticleRow({
           scores), so it cannot be one: the keyboard and a screen reader use the chevron
           button at its end, named by the article and saying whether it is open. */}
       {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- a mouse shortcut for the chevron button below */}
-      <div onClick={onToggle} className="p-4 flex items-start gap-3 cursor-pointer">
+      <div onClick={() => onToggle(article.id)} className="p-4 flex items-start gap-3 cursor-pointer">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] font-mono text-white/50 uppercase tracking-wider">
@@ -4126,7 +4240,7 @@ export function ArticleRow({
       )}
     </div>
   );
-}
+});
 
 // ─── Section: Clustering UMAP & HDBSCAN (ENRICHI) ──────────────────────────────
 
@@ -4152,17 +4266,24 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
     setPolling(false);
   }, []);
 
-  const handleResult = useCallback((result: ScenarioClustering) => {
+  // Whether clusters are on screen: a read again for a change of language keeps them there,
+  // and keeps the cluster open, instead of giving way to the spinner (WP-26, audit A8-11).
+  const shown = useRef(false);
+  const handleResult = useCallback((result: ScenarioClustering, keepSelection = false) => {
     setData(result);
+    shown.current = true;
     if (result.clusters && result.clusters.length > 0) {
       const firstDense = result.clusters.find((c: any) => !c.is_noise);
-      setSelectedCluster(firstDense ? firstDense.cluster_id : result.clusters[0].cluster_id);
+      const first = firstDense ? firstDense.cluster_id : result.clusters[0].cluster_id;
+      setSelectedCluster((prev) => (keepSelection && prev != null
+        && result.clusters.some((c) => c.cluster_id === prev) ? prev : first));
     }
   }, []);
 
   // `force`: the "Recompute" button, which now computes again instead of reading the cache.
   const load = useCallback(async (force = false) => {
-    setLoading(true);
+    const quiet = !force && shown.current;
+    if (!quiet) setLoading(true);
     setError(null);
     stopPolling();
     try {
@@ -4200,7 +4321,7 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
           }
         });
       } else {
-        handleResult(result);
+        handleResult(result, quiet);
         setLoading(false);
       }
     } catch (e) {
@@ -5249,7 +5370,7 @@ function AutoFetchPanel({ scenarioId, spec, onFetched }: {
   scenarioId: string; spec: ModelSpecResponse | null; onFetched: () => void;
 }) {
   const { t } = useI18n();
-  const [connectors, setConnectors] = useState<DataConnector[]>([]);
+  const connectors = useDataConnectors();
   const [region, setRegion] = useState("geneva");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
@@ -5262,7 +5383,6 @@ function AutoFetchPanel({ scenarioId, spec, onFetched }: {
 
   const publicFeatures = (spec?.features ?? []).filter(f => f.source === "public_api" && f.machine_name);
 
-  useEffect(() => { listDataConnectors().then(setConnectors).catch(() => setConnectors([])); }, []);
   useEffect(() => {
     if (!publicFeatures.length || !connectors.length) return;
     setSel(prev => {
@@ -7338,8 +7458,13 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
     setCodeInput('');
   };
 
+  // The panel's reads. Only the first one shows the spinner: after a vote the panel, its
+  // queue and its scroll position stay on screen, and the kappa, the conflicts and the
+  // history are read again behind them (audit A8-15). The answer of the latest read wins,
+  // and a read asked before a vote cannot bring the article voted on back into the queue.
+  const readSeq = React.useRef(0);
   const reload = React.useCallback(() => {
-    setLoading(true);
+    const mine = ++readSeq.current;
     Promise.all([
       fetchKappaStats(scenarioId),
       fetchDoubleBlindConflicts(scenarioId),
@@ -7347,9 +7472,12 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
       // aucun conflit ne pouvait apparaître et aucun kappa ne pouvait être calculé.
       reviewerCode ? fetchDoubleBlindQueue(scenarioId, reviewerCode).catch(() => null) : null,
       reviewerCode ? fetchMyDoubleBlindDecisions(scenarioId, reviewerCode).catch(() => null) : null,
-    ]).then(([k, c, q, d]) => { setKappa(k); setConflicts(c); setQueue(q); setMyDecisions(d); })
+    ]).then(([k, c, q, d]) => {
+      if (readSeq.current !== mine) return;
+      setKappa(k); setConflicts(c); setQueue(q); setMyDecisions(d);
+    })
       .catch(() => {})
-      .finally(() => setLoading(false));
+      .finally(() => { if (readSeq.current === mine) setLoading(false); });
   }, [scenarioId, reviewerCode]);
 
   React.useEffect(() => { reload(); }, [reload]);
@@ -7358,8 +7486,14 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   // `alert()`, which stopped the page until dismissed and left nothing on screen after.
   const [notice, setNotice] = React.useState<{ error: boolean; text: string } | null>(null);
 
+  // A vote takes the article out of the queue at once (the panel used to give way to a
+  // spinner, and came back at the top of the queue); a refused vote puts it back where it was.
   const decide = async (articleId: number, status: "included"|"excluded"|"pending", reason?: string | null) => {
     if (!reviewerCode) { setNotice({ error: true, text: t("scenarioDetail.doubleBlind.enterCodeFirst") }); return; }
+    const index = queue?.articles.findIndex(a => a.id === articleId) ?? -1;
+    const voted = index >= 0 ? queue!.articles[index] : null;
+    readSeq.current += 1;   // a read already on its way describes the queue before this vote
+    if (voted) setQueue(q => (q ? withoutQueued(q, voted) : q));
     setSubmitting(articleId);
     setNotice(null);
     try {
@@ -7367,6 +7501,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
         article_id: articleId, status, reason: reason ?? undefined, reviewer_code: reviewerCode });
       reload();
     } catch (e) {
+      if (voted) setQueue(q => (q ? withQueued(q, voted, index) : q));
       setNotice({ error: true, text: errorText(e) });
     } finally {
       setSubmitting(null);
@@ -9203,14 +9338,27 @@ function SubTabs<K extends string>({ items, current, onSelect, label }: {
   );
 }
 
-/** ReviewTab : Corpus + PRISMA + Double-Aveugle (sous-tabs). Exporté pour ses tests. */
-export function ReviewTab({ scenarioId, counts, onRefreshCounts }: { scenarioId: string; counts?: CorpusCounts; onRefreshCounts?: () => void }) {
+/** ReviewTab : Corpus + PRISMA + Double-Aveugle (sous-tabs). Exporté pour ses tests.
+ *  It reads the page's counts itself (lib/scenarioCounts.ts): `counts` and `onRefreshCounts`
+ *  are for a review tab rendered outside a scenario page. */
+export function ReviewTab({ scenarioId, counts: countsGiven, onRefreshCounts: refreshGiven }: { scenarioId: string; counts?: CorpusCounts; onRefreshCounts?: () => void }) {
   const { t } = useI18n();
+  const page = useScenarioCounts();
+  const counts = countsGiven ?? page.counts?.counts;
+  const refreshCounts = refreshGiven ?? page.refresh;
+  // The callbacks handed to the corpus list are the same at every render, so that its rows
+  // (React.memo) do not render again when the counts move (audit A8-12).
+  const refreshRef = React.useRef(refreshCounts);
+  React.useEffect(() => { refreshRef.current = refreshCounts; });
+  const onCorpusChanged = React.useCallback(() => refreshRef.current(), []);
+  const resources = useResourceCache();
   const [sub, setSub] = React.useState<"corpus" | "prisma" | "screening">("corpus");
   const [corpusRefreshKey, setCorpusRefreshKey] = React.useState(0);
   const [askedThreshold, setAskedThreshold] =
     React.useState<{ kind: "similarity" | "rerank"; value: number; nonce: number } | undefined>();
   const [liveThreshold, setLiveThreshold] = React.useState<number | undefined>(undefined);
+  const onUseAsThreshold = React.useCallback((kind: "similarity" | "rerank", value: number) =>
+    setAskedThreshold(a => ({ kind, value, nonce: (a?.nonce ?? 0) + 1 })), []);
   // Leaving the corpus drops the threshold being tried: back on it, the slider reopens on
   // the saved threshold, and the list kept the one tried before (and an article's score
   // asked as a threshold came back with it).
@@ -9226,12 +9374,15 @@ export function ReviewTab({ scenarioId, counts, onRefreshCounts }: { scenarioId:
   return (
     <div className="space-y-4">
       <SubTabs items={SUB} current={sub} onSelect={showSub} label={t("scenarioDetail.page.sections.review")} />
+      <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
       {sub === "corpus" && (
         <div className="space-y-4">
           <SeuilSection
             scenarioId={scenarioId}
             onSaved={(reason) => {
-              onRefreshCounts?.();
+              refreshRef.current();
+              // The list kept for the corpus was read at the threshold saved before.
+              resources.forget((key) => key.startsWith(CORPUS_KEY));
               // Des scores ont bougé : la liste se relit. Un seuil appliqué ne bouge aucun
               // score, et la liste l'affiche déjà : la relire coûtait une requête et
               // remettait la section à zéro (recherche, page, article déplié).
@@ -9242,13 +9393,13 @@ export function ReviewTab({ scenarioId, counts, onRefreshCounts }: { scenarioId:
           <CorpusSection
             refreshNonce={corpusRefreshKey} scenarioId={scenarioId}
             threshold={liveThreshold} counts={counts}
-            onCorpusChanged={() => onRefreshCounts?.()}
-            onUseAsThreshold={(kind, value) =>
-              setAskedThreshold(a => ({ kind, value, nonce: (a?.nonce ?? 0) + 1 }))} />
+            onCorpusChanged={onCorpusChanged}
+            onUseAsThreshold={onUseAsThreshold} />
         </div>
       )}
       {sub === "prisma" && <PrismaSection scenarioId={scenarioId} />}
       {sub === "screening" && <DoubleBlindSection scenarioId={scenarioId} />}
+      </ErrorBoundary>
     </div>
   );
 }
@@ -10091,6 +10242,7 @@ function EvidenceTab({ scenarioId, detail }: { scenarioId: string; detail: Scena
   return (
     <div className="space-y-4">
       <SubTabs items={SUB} current={sub} onSelect={setSub} label={t("scenarioDetail.page.sections.evidence")} />
+      <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
       {sub === "evidences" && (
         <>
           <EpidemicParametersPanel scenarioId={scenarioId} />
@@ -10100,6 +10252,7 @@ function EvidenceTab({ scenarioId, detail }: { scenarioId: string; detail: Scena
       {sub === "pico" && <PicoSection scenarioId={scenarioId} />}
       {sub === "extraction" && <ExtractionSection key={scenarioId} scenarioId={scenarioId} />}
       {sub === "register" && <VariablesOfInterestPanel key={scenarioId} scenarioId={scenarioId} />}
+      </ErrorBoundary>
     </div>
   );
 }
@@ -10115,8 +10268,10 @@ function VizTab({ scenarioId }: { scenarioId: string }) {
   return (
     <div className="space-y-4">
       <SubTabs items={SUB} current={sub} onSelect={setSub} label={t("scenarioDetail.page.sections.viz")} />
+      <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
       {sub === "clustering" && <ClusteringSection scenarioId={scenarioId} />}
       {sub === "kg" && <KnowledgeGraphSection scenarioId={scenarioId} />}
+      </ErrorBoundary>
     </div>
   );
 }
@@ -10140,9 +10295,11 @@ function VariablesModelTab({ scenarioId, detail, initialSub }: { scenarioId: str
   return (
     <div className="space-y-4">
       <SubTabs items={SUB} current={sub} onSelect={setSub} label={t("scenarioDetail.page.sections.variables")} />
+      <ErrorBoundary resetKey={sub} label="scenarioDetail.page.errorBoundaryLabel">
       {sub === "variables" && <VariablesSection detail={detail} scenarioId={scenarioId} onGoToModel={() => setSub("monitor")} />}
       {sub === "monitor" && <ModelMonitorSection scenarioId={scenarioId} />}
       {sub === "seir" && <SeirModelView scenarioId={scenarioId} />}
+      </ErrorBoundary>
     </div>
   );
 }
@@ -10378,24 +10535,32 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
   const [error, setError] = useState<string | null>(null);
   // The training job's last word: "interrupted" after an API restart cut it.
   const [trainState, setTrainState] = useState<{ status: string } | null>(null);
+  // Read once: a read again (a change of language, the end of a training) keeps the cards on
+  // screen instead of replacing them by the spinner (audit A8-11).
+  const [loaded, setLoaded] = useState(false);
+  const resources = useResourceCache();
 
-  const load = useCallback(() => {
+  // `fromCache`: the opening read takes the spec the page already holds (lib/scenarioResource.ts);
+  // a read after a training, a comparison or a proposal asks the server.
+  const load = useCallback((fromCache: boolean = false) => {
     setLoading(true);
+    const readSpec = () => getScenarioModelSpec(scenarioId);
     Promise.all([
       // Le modèle entraîné et son statut live se lisent avec la clé, comme les données
       // chargées dont ils sont tirés : sans clé, pas d'appel, et la carte dit pourquoi.
       hasApiKey() ? getModelRun(scenarioId).catch(() => null) : Promise.resolve(null),
       hasApiKey() ? getModelMonitor(scenarioId).catch(() => null) : Promise.resolve(null),
       getSpecProposal(scenarioId).catch(() => null),
-      getScenarioModelSpec(scenarioId).catch(() => null),
+      (fromCache ? resources.read(specKey(scenarioId), readSpec)
+        : resources.revalidate(specKey(scenarioId), readSpec)).catch(() => null),
       getModelTrainStatus(scenarioId).catch(() => null),
     ]).then(([r, m, p, s, ts]) => {
       setRun(r); setMonitor(m); setProposal(p); setSpec(s); setTrainState(ts);
-    }).catch((e) => setError(errorText(e))).finally(() => setLoading(false));
+    }).catch((e) => setError(errorText(e))).finally(() => { setLoading(false); setLoaded(true); });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- lang: a change of language reads the monitor again, in that language
-  }, [scenarioId, lang]);   // les libellés du moniteur sont rendus dans la langue de l'interface
+  }, [scenarioId, lang, resources]);   // les libellés du moniteur sont rendus dans la langue de l'interface
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { load(true); }, [load]);
 
   // Rafraîchissement live : le statut se met à jour seul (sans spinner). Every 30 s while
   // the tab is open (`pollJob`), and not while the browser tab is hidden.
@@ -10486,7 +10651,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
     } catch (e) { setError(errorText(e)); setBusy(null); }
   };
 
-  if (loading) return <LoadingSpinner text={t("scenarioDetail.model.loadingTrained")} />;
+  if (loading && !loaded) return <LoadingSpinner text={t("scenarioDetail.model.loadingTrained")} />;
 
   const mcolors = MODEL_STATUS[modelStatus(monitor?.status_color)];
   const diff = proposal?.diff;
@@ -11013,11 +11178,102 @@ interface ScenarioDetailPageProps {
   initialTab?: "model";
 }
 
+// The tabs kept on the page once opened, hidden while another one is shown (WP-26, audit
+// A8-13). The corpus list, the evidence and the visualisations cost seconds of server time to
+// read, and a visit to another tab threw them away, with the search typed, the page loaded and
+// the article opened. Every poll they run follows a job of the server and ends with it. The
+// other tabs are rendered only while open, as before.
+const KEPT_ALIVE: ReadonlySet<SectionKey> = new Set<SectionKey>(["review", "evidence", "viz"]);
+const NO_SECTIONS: ReadonlySet<SectionKey> = new Set<SectionKey>();
+
+/** The corpus size of the header: the count of the poll once read, else the detail's. It
+ *  subscribes to the counts itself, so that the page does not render again for them. */
+function HeaderCorpusSize({ fallback }: { fallback: number }) {
+  const { t } = useI18n();
+  const { counts } = useScenarioCounts();
+  return (
+    <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-white/50 font-mono">
+      {(counts?.counts?.total ?? fallback).toLocaleString()} {t("scenarioDetail.page.articles")}
+    </span>
+  );
+}
+
+/** The pipeline under the header: running (provisional counts), finished with counts that
+ *  disagree (the list of the gaps), finished and consistent. Tant qu'un pipeline ou un
+ *  populate tourne, les nombres d'articles peuvent différer d'un panneau à l'autre : la liste
+ *  lit une copie stockée (mise à jour par étapes), le PRISMA les chiffres figés à la fin de la
+ *  recherche, l'étape sémantique la base en direct. On le dit pendant, on recharge tout à la
+ *  fin, et on affiche le verdict du serveur (tout concorde, ou la liste des écarts). */
+function CountsBanners({ justFinished, onDismiss, onRefreshAll }: {
+  justFinished: boolean; onDismiss: () => void; onRefreshAll: () => void;
+}) {
+  const { t } = useI18n();
+  const { counts, refresh } = useScenarioCounts();
+  const countFieldLabel = (field: string) =>
+    field === "article_count" ? t("scenarioDetail.page.countsFieldList")
+      : field === "prisma_screened" ? t("scenarioDetail.page.countsFieldPrisma")
+      : field === "above_plus_below" ? t("scenarioDetail.page.countsFieldSemantic")
+      : field;
+  if (!counts) return null;
+  return (
+    <>
+      {counts.in_progress && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-200/90">
+          <RotateCcw size={13} className="mt-0.5 shrink-0 animate-spin text-amber-300" />
+          <span>{t("scenarioDetail.page.pipelineRunning").replace("{step}", counts.current_step ?? "…")}</span>
+        </div>
+      )}
+      {!counts.in_progress && !counts.consistent && (
+        <div className="rounded-xl border border-rose-500/20 bg-rose-500/5 px-4 py-3 text-xs text-rose-200/90 space-y-1.5">
+          <div className="flex items-center justify-between gap-3">
+            <span className="font-medium">{t("scenarioDetail.page.countsMismatch")}</span>
+            <button
+              onClick={() => { onRefreshAll(); refresh(); }}
+              className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/80 hover:bg-white/10"
+            >
+              {t("scenarioDetail.page.countsRefresh")}
+            </button>
+          </div>
+          <ul className="space-y-0.5 font-mono text-[11px]">
+            {counts.mismatches.map((m) => (
+              <li key={m.field}>
+                {countFieldLabel(m.field)}: {m.value.toLocaleString()} · {t("scenarioDetail.page.countsExpected")} {m.expected.toLocaleString()}
+              </li>
+            ))}
+          </ul>
+          {/* Ce que le relecteur doit en faire. La bannière listait deux nombres sans
+              dire lequel croire : « 52 759, attendu 52 765 » pour six articles importés
+              à la main, un écart que la lecture répare désormais elle-même. */}
+          <p className="text-[11px] text-rose-200/70 leading-relaxed">
+            {t("scenarioDetail.page.countsMismatchHelp")}
+          </p>
+        </div>
+      )}
+      {!counts.in_progress && counts.consistent && justFinished && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-3 text-xs text-emerald-200/90">
+          <span>{t("scenarioDetail.page.pipelineDoneConsistent").replace("{n}", counts.corpus_links.toLocaleString())}</span>
+          <button onClick={onDismiss} className="text-muted hover:text-white/80" aria-label={t("a11y.dismiss")}>×</button>
+        </div>
+      )}
+    </>
+  );
+}
+
 export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioDetailPageProps) {
   const { t, lang } = useI18n();
   const [detail, setDetail] = useState<ScenarioDetail | null>(null);
+  // `loading` is the first read of a scenario, the only one that shows the spinner. A change
+  // of language read the detail again behind a spinner that replaced the whole page: every tab
+  // was unmounted and read everything again, and the page went back to the top (audit A8-11).
+  // It now reads behind the page on screen (`refreshing`), which stays as it is meanwhile.
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The scenario whose detail is on screen, and the one the page shows now: an answer for
+  // another scenario than the one shown when it lands is dropped.
+  const shownFor = useRef<string | null>(null);
+  const currentScenario = useRef(scenarioId);
+  useEffect(() => { currentScenario.current = scenarioId; }, [scenarioId]);
   // initialTab="model" ouvre directement l'onglet Variables & Modèle (sous-tab Modèle prédictif).
   const [activeSection, setActiveSection] = useState<SectionKey>(initialTab === "model" ? "variables" : "review");
   // Les capacités du scénario. Tant que le détail n'est pas chargé, on ne retire
@@ -11036,15 +11292,32 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
     if (!visibleSections.some(s => s.key === activeSection)) setActiveSection("review");
   }, [visibleSections, activeSection]);
 
-  // Compteurs et pipeline. Tant qu'un pipeline ou un populate tourne, les nombres
-  // d'articles peuvent différer d'un panneau à l'autre : la liste lit une copie stockée
-  // (mise à jour par étapes), le PRISMA les chiffres figés à la fin de la recherche,
-  // l'étape sémantique la base en direct. On le dit pendant, on recharge tout à la fin,
-  // et on affiche le verdict du serveur (tout concorde, ou la liste des écarts).
-  type Counts = Awaited<ReturnType<typeof fetchScenarioCounts>>;
-  const [counts, setCounts] = useState<Counts | null>(null);
+  // What the tabs read, kept for the page (lib/scenarioResource.ts). A write the API accepts
+  // for this scenario forgets it.
+  const resources = useMemo(() => new ResourceCache(scenarioId), [scenarioId]);
+  useEffect(() => resources.followWrites(), [resources]);
+
+  // `refreshKey`: bumped at the end of a pipeline (and by "Refresh" under counts that
+  // disagree), it mounts the tabs again so that they read what the pipeline wrote, instead of
+  // the provisional numbers read while it ran.
   const [justFinished, setJustFinished] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  useEffect(() => { setJustFinished(false); }, [scenarioId]);
+  const reloadAll = useCallback(() => {
+    resources.forget((key) => !key.startsWith(GLOBAL_KEY));
+    setRefreshKey((k) => k + 1);
+    const sid = scenarioId;
+    fetchScenarioDetail(sid)
+      .then((d) => { if (currentScenario.current === sid) setDetail(d); })
+      .catch(() => {});
+  }, [resources, scenarioId]);
+  // The counts: read at once, then every 5 s while a search or a pipeline runs. The poll
+  // writes into a store that only the header and the review tab read (audit A8-12).
+  const countsStore = useCountsPoll(scenarioId, isUserScenario(scenarioId), () => {
+    setJustFinished(true);
+    reloadAll();
+  });
+
   // The nature of the question, saved from the header: a refusal was swallowed, and the
   // toggle came back on the old nature without a word.
   const kindAction = useAction(async (k: ScenarioKind) => {
@@ -11052,36 +11325,20 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
     setDetail(await fetchScenarioDetail(scenarioId));
   });
   const savingKind = kindAction.busy;
-  // Read at once, then every 5 s while a search or a pipeline runs (`pollJob`: every 15 s
-  // after five minutes). A read that failed was tried again every 15 s for as long as the
-  // page stayed open (audit A8-40): several failures in a row now end it.
+
+  // The heavy tabs opened since the last reload of this scenario: they stay mounted.
+  const generation = `${scenarioId}:${refreshKey}`;
+  const [kept, setKept] = useState<{ for: string; keys: ReadonlySet<SectionKey> }>(
+    () => ({ for: "", keys: NO_SECTIONS }));
   useEffect(() => {
-    if (!isUserScenario(scenarioId)) return;
-    let alive = true;
-    let sawRunning = false;
-    setJustFinished(false);
-    const job = pollJob({
-      intervalMs: COUNTS_POLL_MS, firstDelayMs: 0,
-      read: () => fetchScenarioCounts(scenarioId),
-      running: (c) => c.in_progress,
-      onStatus: (c) => {
-        setCounts(c);
-        if (c.in_progress) sawRunning = true;
-      },
+    if (!KEPT_ALIVE.has(activeSection)) return;
+    setKept((prev) => {
+      const keys = prev.for === generation ? prev.keys : NO_SECTIONS;
+      if (keys.has(activeSection) && prev.for === generation) return prev;
+      return { for: generation, keys: new Set(keys).add(activeSection) };
     });
-    void job.promise.then((end) => {
-      if (!alive || end.kind !== "done" || !sawRunning) return;
-      setJustFinished(true);
-      fetchScenarioDetail(scenarioId).then((d) => { if (alive) setDetail(d); }).catch(() => {});
-      setRefreshKey((k) => k + 1);
-    });
-    return () => { alive = false; job.cancel(); };
-  }, [scenarioId]);
-  const countFieldLabel = (field: string) =>
-    field === "article_count" ? t("scenarioDetail.page.countsFieldList")
-      : field === "prisma_screened" ? t("scenarioDetail.page.countsFieldPrisma")
-      : field === "above_plus_below" ? t("scenarioDetail.page.countsFieldSemantic")
-      : field;
+  }, [activeSection, generation]);
+  const keptNow = kept.for === generation ? kept.keys : NO_SECTIONS;
 
   // Scroll tout en haut à l'ouverture d'un scénario, en garantissant le tout
   // début (en-tête + logos). Un scrollTo(0,0) seul est repoussé par l'inertie
@@ -11089,7 +11346,8 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
   // verrouille brièvement le défilement (overflow:hidden) : tant que la page ne
   // peut pas défiler, l'inertie ne peut pas la faire redescendre. On relâche
   // après 500 ms (inertie épuisée). Dépendance `loading` : on rejoue le verrou
-  // une fois le vrai contenu monté.
+  // une fois le vrai contenu monté. A change of language no longer touches `loading`,
+  // so it leaves the page where it was.
   useLayoutEffect(() => {
     const root = document.documentElement;
     const body = document.body;
@@ -11113,12 +11371,28 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
     // The answer for the scenario and the language asked last: a slow answer for the
     // previous one landed after it and replaced the page.
     let alive = true;
-    setLoading(true);
-    setError(null);
+    const quiet = shownFor.current === scenarioId;
+    if (quiet) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+      setError(null);
+    }
     fetchScenarioDetail(scenarioId)
-      .then((d) => { if (alive) setDetail(d); })
-      .catch((e) => { if (alive) setError(errorText(e)); })
-      .finally(() => { if (alive) setLoading(false); });
+      .then((d) => {
+        if (!alive) return;
+        setDetail(d);
+        setError(null);
+        shownFor.current = scenarioId;
+      })
+      // A failed read again of the page on screen leaves it on screen, in the language it
+      // was read in; only a first read that failed says so instead of the page.
+      .catch((e) => { if (alive && !quiet) setError(errorText(e)); })
+      .finally(() => {
+        if (!alive) return;
+        setLoading(false);
+        setRefreshing(false);
+      });
     return () => { alive = false; };
     // `lang` : le catalogue intégré (titre, description, actions) et les libellés par
     // défaut sont rendus par le serveur dans la langue de l'interface.
@@ -11144,11 +11418,27 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
     );
   }
 
+  const renderSection = (key: SectionKey): React.ReactNode => {
+    switch (key) {
+      case "review": return <ReviewTab scenarioId={scenarioId} />;
+      case "evidence": return <EvidenceTab scenarioId={scenarioId} detail={detail} />;
+      case "reports": return <SituationReportsSection scenarioId={scenarioId} />;
+      case "assistant": return <RagSection scenarioId={scenarioId} detail={detail} />;
+      case "viz": return <VizTab scenarioId={scenarioId} />;
+      case "variables": return <VariablesModelTab detail={detail} scenarioId={scenarioId} initialSub={initialTab === "model" ? "monitor" : undefined} />;
+      case "queries": return <QueriesSection detail={detail} scenarioId={scenarioId} />;
+      case "enrichment": return <EnrichmentSection scenarioId={scenarioId} />;
+      case "alerts": return <AlertsSection scenarioId={scenarioId} />;
+    }
+  };
+
   return (
     // L'interrupteur du cross-encoder, lu une fois dans le détail du scénario, pour toute la
     // page : éteint, aucune section ne montre rien du rerank (lib/crossEncoder.ts).
     <CrossEncoderContext.Provider value={crossEncoderOnIn(detail)}>
-    <div className="space-y-6">
+    <ScenarioResourceContext.Provider value={resources}>
+    <ScenarioCountsContext.Provider value={countsStore}>
+    <div className="space-y-6" aria-busy={refreshing || undefined}>
       {/* En-tête */}
       <div className="flex items-start gap-4">
         <button
@@ -11163,9 +11453,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
             <span className="rounded-full border border-brand-500/20 bg-brand-500/10 px-2 py-0.5 text-xs text-brand-300">
               {detail.cluster}
             </span>
-            <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-white/50 font-mono">
-              {(counts?.counts?.total ?? detail.corpus_stats.total).toLocaleString()} {t("scenarioDetail.page.articles")}
-            </span>
+            <HeaderCorpusSize fallback={detail.corpus_stats.total} />
             {/* La nature de la question se lit avec le nom et la taille du corpus : c'est
                 l'identité du scénario, pas un réglage de la rangée d'onglets. */}
             {isUserScenario(scenarioId) && detail && (
@@ -11247,44 +11535,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
       </div>
 
       {/* Pipeline en cours / terminé : compteurs provisoires, puis vérifiés */}
-      {counts?.in_progress && (
-        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-200/90">
-          <RotateCcw size={13} className="mt-0.5 shrink-0 animate-spin text-amber-300" />
-          <span>{t("scenarioDetail.page.pipelineRunning").replace("{step}", counts.current_step ?? "…")}</span>
-        </div>
-      )}
-      {counts && !counts.in_progress && !counts.consistent && (
-        <div className="rounded-xl border border-rose-500/20 bg-rose-500/5 px-4 py-3 text-xs text-rose-200/90 space-y-1.5">
-          <div className="flex items-center justify-between gap-3">
-            <span className="font-medium">{t("scenarioDetail.page.countsMismatch")}</span>
-            <button
-              onClick={() => { setRefreshKey((k) => k + 1); fetchScenarioCounts(scenarioId).then(setCounts).catch(() => {}); fetchScenarioDetail(scenarioId).then(setDetail).catch(() => {}); }}
-              className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/80 hover:bg-white/10"
-            >
-              {t("scenarioDetail.page.countsRefresh")}
-            </button>
-          </div>
-          <ul className="space-y-0.5 font-mono text-[11px]">
-            {counts.mismatches.map((m) => (
-              <li key={m.field}>
-                {countFieldLabel(m.field)}: {m.value.toLocaleString()} · {t("scenarioDetail.page.countsExpected")} {m.expected.toLocaleString()}
-              </li>
-            ))}
-          </ul>
-          {/* Ce que le relecteur doit en faire. La bannière listait deux nombres sans
-              dire lequel croire : « 52 759, attendu 52 765 » pour six articles importés
-              à la main, un écart que la lecture répare désormais elle-même. */}
-          <p className="text-[11px] text-rose-200/70 leading-relaxed">
-            {t("scenarioDetail.page.countsMismatchHelp")}
-          </p>
-        </div>
-      )}
-      {counts && !counts.in_progress && counts.consistent && justFinished && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-3 text-xs text-emerald-200/90">
-          <span>{t("scenarioDetail.page.pipelineDoneConsistent").replace("{n}", counts.corpus_links.toLocaleString())}</span>
-          <button onClick={() => setJustFinished(false)} className="text-muted hover:text-white/80" aria-label={t("a11y.dismiss")}>×</button>
-        </div>
-      )}
+      <CountsBanners justFinished={justFinished} onDismiss={() => setJustFinished(false)} onRefreshAll={reloadAll} />
 
       {/* Ce que ce scénario devrait contenir, et ce qu'il contient. Au-dessus des
           onglets, parce que c'est la question qu'on se posait en les ouvrant un par un
@@ -11318,28 +11569,30 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
       </div>
 
       {/* Contenu de la section active - isolé par une limite d'erreur : un crash
-          de rendu (ex. visualisation clustering) n'emporte plus toute la page. */}
-      <ErrorBoundary resetKey={`${activeSection}:${scenarioId}:${refreshKey}`} label="scenarioDetail.page.errorBoundaryLabel">
-        {/* `key` : à la fin d'un pipeline, on REMONTE la section active pour qu'elle
-            recharge ses données (corpus, PRISMA, étape sémantique…) - sinon elle
-            garderait les nombres provisoires lus pendant le pipeline. */}
-        <div key={`section-${refreshKey}`} className="contents">
-        {activeSection === "review" && (
-          <ReviewTab
-            scenarioId={scenarioId} counts={counts?.counts}
-            onRefreshCounts={() => { fetchScenarioCounts(scenarioId).then(setCounts).catch(() => {}); }} />
-        )}
-        {activeSection === "evidence" && <EvidenceTab scenarioId={scenarioId} detail={detail} />}
-        {activeSection === "reports" && <SituationReportsSection scenarioId={scenarioId} />}
-        {activeSection === "assistant" && <RagSection scenarioId={scenarioId} detail={detail} />}
-        {activeSection === "viz" && <VizTab scenarioId={scenarioId} />}
-        {activeSection === "variables" && <VariablesModelTab detail={detail} scenarioId={scenarioId} initialSub={initialTab === "model" ? "monitor" : undefined} />}
-        {activeSection === "queries" && <QueriesSection detail={detail} scenarioId={scenarioId} />}
-        {activeSection === "enrichment" && <EnrichmentSection scenarioId={scenarioId} />}
-        {activeSection === "alerts" && <AlertsSection scenarioId={scenarioId} />}
-        </div>
-      </ErrorBoundary>
+          de rendu (ex. visualisation clustering) n'emporte plus toute la page, et la
+          rangée d'onglets reste là pour en sortir. Les onglets lourds déjà ouverts restent
+          montés, cachés (KEPT_ALIVE) ; `generation` les remonte tous à la fin d'un
+          pipeline, pour qu'ils relisent ce qu'il a écrit. */}
+      <React.Fragment key={generation}>
+        {visibleSections.map(({ key }) => {
+          const open = key === activeSection;
+          if (!open && !keptNow.has(key)) return null;
+          return (
+            <div key={key} hidden={!open} className={open ? "contents" : undefined} data-section={key}>
+              {/* Hidden, a kept tab stays in the language it was shown in: it reads nothing
+                  again, and pays for no summary, for a change of language nobody sees. */}
+              <HoldLanguage hold={!open}>
+                <ErrorBoundary resetKey={`${generation}:${open}`} label="scenarioDetail.page.errorBoundaryLabel">
+                  {renderSection(key)}
+                </ErrorBoundary>
+              </HoldLanguage>
+            </div>
+          );
+        })}
+      </React.Fragment>
     </div>
+    </ScenarioCountsContext.Provider>
+    </ScenarioResourceContext.Provider>
     </CrossEncoderContext.Provider>
   );
 }
