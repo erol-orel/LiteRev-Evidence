@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ArticleSimilarityGraph } from "./ScenarioDetailPage";
+import { ArticleSimilarityGraph } from "./scenario/viz/ArticleSimilarityGraph";
 import { ArticleRow } from "./scenario/review/ArticleRow";
 import { ReviewTab } from "./scenario/review/ReviewTab";
 import { LanguageProvider } from "../i18n/LanguageProvider";
