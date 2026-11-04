@@ -115,6 +115,17 @@ describe("LanguageProvider", () => {
     expect(localStorage.getItem(STORAGE_KEY)).toBe("fr");
   });
 
+  it("tags the document with the chosen language from the first render, not only after a switch (WP-22)", () => {
+    document.documentElement.lang = "fr";          // what index.html says
+    localStorage.setItem(STORAGE_KEY, "en");
+    render(
+      <LanguageProvider>
+        <Consumer />
+      </LanguageProvider>,
+    );
+    expect(document.documentElement.lang).toBe("en");
+  });
+
   it("refuses to be used outside the provider", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     expect(() => render(<Consumer />)).toThrow(/LanguageProvider/);

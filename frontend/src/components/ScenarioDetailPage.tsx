@@ -16,6 +16,8 @@ import { useI18n } from "../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../theme/ThemeProvider";
 import { buildBriefHtml } from "../lib/briefPdf";
 import { CrossEncoderContext, crossEncoderOnIn, useCrossEncoderOn } from "../lib/crossEncoder";
+import { useAction } from "../lib/useAction";
+import { ActionError } from "./ActionError";
 import {
   ArrowLeft, Brain,
   ChevronDown, ChevronUp, Database, ExternalLink, FileText,
@@ -28,6 +30,7 @@ import {
 } from "lucide-react";
 import {
   fetchScenarioDetail,
+  errorText,
   patchUserScenario,
   fetchScenarioCorpus,
   appendCorpusPage,
@@ -312,6 +315,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
   // Une base interrogée de nouveau, seule : les autres sont rejouées depuis le cache.
   const [rerunning, setRerunning] = useState<string | null>(null);
   const [rerunNote, setRerunNote] = useState<string | null>(null);
+  const [rerunError, setRerunError] = useState<string | null>(null);
   const [liveData, setLiveData] = useState<LiveSearchResponse | null>(null);
   const [liveLoading, setLiveLoading] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
@@ -421,17 +425,31 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
       .finally(() => setQSaving(false));
   }, [scenarioId]);
 
+  // The rerun's note and its failure are two things: the refusal was written in the blue of
+  // the "rerun started" note, and read as one.
   const rerunSource = useCallback((source: string) => {
     setRerunning(source);
     setRerunNote(null);
+    setRerunError(null);
     rerunScenarioSource(scenarioId, source)
       .then(res => setRerunNote(
         t("scenarioDetail.queries.sourceQueryRerunStarted")
           .replace("{source}", res.source)
           .replace("{others}", String(res.replayed_from_cache.length))))
-      .catch(e => setRerunNote(e.message))
+      .catch(e => setRerunError(errorText(e)))
       .finally(() => setRerunning(null));
   }, [scenarioId, t]);
+
+  // The copy button says it copied (and says so only when the browser did).
+  const [queryCopied, setQueryCopied] = useState(false);
+  const copyQuery = (text: string) => {
+    const done = navigator.clipboard?.writeText(text);
+    if (!done) return;
+    done.then(() => {
+      setQueryCopied(true);
+      window.setTimeout(() => setQueryCopied(false), 1600);
+    }).catch(() => { /* a clipboard the browser refuses says nothing, as before */ });
+  };
 
   function runLiveSearch() {
     if (!isUserScenario(scenarioId)) return;
@@ -467,10 +485,10 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
             </span>
             <button
               type="button"
-              onClick={() => { void navigator.clipboard?.writeText(detail.combined_query || detail.query || ""); }}
+              onClick={() => copyQuery(detail.combined_query || detail.query || "")}
               className="ml-auto rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition"
             >
-              {t("scenarioDetail.queries.copyQuery")}
+              {queryCopied ? t("common.copied") : t("scenarioDetail.queries.copyQuery")}
             </button>
           </div>
           <code className="block max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-xl
@@ -763,6 +781,10 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
           {rerunNote && (
             <p className="mb-3 rounded-xl border border-sky-500/20 bg-sky-500/5 px-3 py-2
                           text-[11px] text-sky-200/85 leading-5">{rerunNote}</p>
+          )}
+          {rerunError && (
+            <p role="alert" className="mb-3 rounded-xl border border-rose-500/25 bg-rose-500/5 px-3 py-2
+                          text-[11px] text-rose-300 leading-5">{rerunError}</p>
           )}
           <div className="flex items-center gap-2 mb-3">
             <Brain size={12} className="text-violet-400" />
@@ -1528,9 +1550,12 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
   const [loadError, setLoadError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const [exportingSeir, setExportingSeir] = useState(false);
+  // A failed export is the export's: it was written into `loadError`, and a projection on
+  // screen turned into "the SEIR model could not be loaded".
+  const [exportError, setExportError] = useState("");
   const doExportSeirXlsx = async () => {
     setExportingSeir(true);
-    setLoadError("");
+    setExportError("");
     try {
       const { blob } = await exportModelXlsx(scenarioId);
       const url = URL.createObjectURL(blob);
@@ -1540,7 +1565,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
       a.click();
       setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 0);
     } catch (e) {
-      setLoadError(e instanceof Error ? e.message : String(e));
+      setExportError(errorText(e));
     } finally {
       setExportingSeir(false);
     }
@@ -1809,6 +1834,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
             {exportingSeir ? <Loader2 size={11} className="animate-spin" /> : <Table2 size={11} />}
             {t("scenarioDetail.model.dashboard.exportExcel")}
           </button>
+          <ActionError error={exportError} className="mb-1 block" />
           <p>{t("scenarioDetail.seir.population")}: <span className="font-mono text-white/80">{fmtPop(proj.population)}</span>{proj.geography ? ` · ${proj.geography}` : ""}</p>
           <p className="text-white/35">{proj.n_samples} {t("scenarioDetail.seir.draws")}</p>
         </div>
@@ -2086,10 +2112,16 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
   const [modelRun, setModelRun] = useState<ModelRun | null>(null);
   const [modelDataset, setModelDataset] = useState<ModelDataset | null>(null);
   const [modelSpec, setModelSpec] = useState<ModelSpecResponse | null>(null);
+  // The three reads of the latest reload, for the scenario shown: an earlier reload (or the
+  // previous scenario) answering last wrote over them.
+  const modelSeq = React.useRef(0);
+  React.useEffect(() => () => { modelSeq.current += 1; }, []);
   const reloadModelState = React.useCallback(() => {
-    getModelRun(scenarioId).then(setModelRun).catch(() => setModelRun(null));
-    getModelDataset(scenarioId).then(setModelDataset).catch(() => setModelDataset(null));
-    getScenarioModelSpec(scenarioId).then(setModelSpec).catch(() => setModelSpec(null));
+    const mine = ++modelSeq.current;
+    const mineOnly = <T,>(set: (v: T) => void) => (v: T) => { if (modelSeq.current === mine) set(v); };
+    getModelRun(scenarioId).then(mineOnly(setModelRun)).catch(() => mineOnly(setModelRun)(null));
+    getModelDataset(scenarioId).then(mineOnly(setModelDataset)).catch(() => mineOnly(setModelDataset)(null));
+    getScenarioModelSpec(scenarioId).then(mineOnly(setModelSpec)).catch(() => mineOnly(setModelSpec)(null));
   }, [scenarioId]);
   React.useEffect(() => { reloadModelState(); }, [reloadModelState]);
 
@@ -3234,13 +3266,30 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   }, [threshold, search]);
 
   useEffect(() => {
+    let alive = true;
     setLoading(true);
     setError(null);
-    fetchScenarioCorpus(scenarioId, { limit: CORPUS_PAGE_SIZE, abstractChars: ABSTRACT_EXCERPT_CHARS })
-      .then(setData)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+    // The threshold the section is opened with: a threshold being tried at the slider is
+    // already the list's, and the first read ignored it until the slider moved again, so
+    // the list and its badges described the saved threshold under a different one.
+    fetchScenarioCorpus(scenarioId, { limit: CORPUS_PAGE_SIZE, abstractChars: ABSTRACT_EXCERPT_CHARS,
+                                      ...(threshold != null ? { threshold } : {}) })
+      .then((d) => { if (alive) setData(d); })
+      .catch((e) => { if (alive) setError(errorText(e)); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scenarioId]);
+
+  // A decision made on a row is the list's at once (the row's badge reads it), and the
+  // counts above the list follow: the "none validated" line, the PRISMA, the strip.
+  const onScreened = (id: number, status: string) => {
+    setData((prev) => (prev ? {
+      ...prev,
+      articles: prev.articles.map((a) => (a.id === id ? { ...a, screening_status: status } : a)),
+    } : prev));
+    onCorpusChanged?.();
+  };
 
   // Tant qu'un scoring (rerank Cohere) tourne en arrière-plan, on rafraîchit le
   // corpus toutes les 4 s pour que les badges de pertinence (⊕ Cohere) et le
@@ -3425,7 +3474,11 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
             title={`${t("scenarioDetail.corpus.corpusTitlePrefix")} (${n.total.toLocaleString()} ${t("scenarioDetail.corpus.corpusTitleArticles")})`}
             // « Aucun validé par un relecteur » était affiché sans condition, y compris
             // sur un corpus dont des articles portent un badge « inclus » juste dessous.
-            subtitle={data.articles.some(a => a.screening_status === "included" || a.screening_status === "excluded")
+            // Then it read only the page on screen: 300 decisions beyond the first hundred
+            // rows still said "none validated". The counts are the whole corpus's; the page
+            // speaks too, for a decision made here before the counts are read again.
+            subtitle={(n.included ?? 0) + (n.excluded ?? 0) > 0
+                || data.articles.some(a => a.screening_status === "included" || a.screening_status === "excluded")
               ? t("scenarioDetail.corpus.corpusSubtitle")
               : t("scenarioDetail.corpus.corpusSubtitleNoneValidated")}
           />
@@ -3605,9 +3658,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
               isExpanded={expandedId === article.id}
               onToggle={() => setExpandedId(expandedId === article.id ? null : article.id)}
               onUseAsThreshold={onUseAsThreshold}
-              onScreeningChange={(_id, _status) => {
-                // Rafraîchir les stats PRISMA si nécessaire
-              }}
+              onScreeningChange={onScreened}
             />
           )) : (
             <p className="text-xs text-white/35 italic">{t("scenarioDetail.corpus.noArticles")}</p>
@@ -3679,7 +3730,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
   );
 }
 
-function ArticleRow({
+export function ArticleRow({
   article,
   scenarioId,
   threshold,
@@ -3706,10 +3757,18 @@ function ArticleRow({
   const { t } = useI18n();
   // Le score de rerank d'un article, même stocké, ne s'affiche que cross-encoder allumé.
   const ceOn = useCrossEncoderOn();
-  const [screeningStatus, setScreeningStatus] = React.useState<string>(article.screening_status ?? 'pending');
-  const [screeningLoading, setScreeningLoading] = React.useState(false);
+  // The badge is the article's, as the list holds it: it was a copy taken when the row first
+  // drew, so a list read again (a decision imported, made by another reviewer, undone)
+  // showed the new status in the counts and the old one on the row. A decision made here
+  // reaches the list through `onScreeningChange`, and the row follows it from there.
+  const screeningStatus: string = article.screening_status ?? 'pending';
   const [exclusionReason, setExclusionReason] = React.useState('');
   const [screeningNotes, setScreeningNotes] = React.useState('');
+  const screening = useAction(async (status: 'included' | 'excluded' | 'pending') => {
+    await screenArticle(scenarioId, article.id, status, exclusionReason || undefined, screeningNotes || undefined);
+    onScreeningChange?.(article.id, status);
+  });
+  const screeningLoading = screening.busy;
   const [pico, setPico] = React.useState<PicoData | null>(null);
   const [picoLoading, setPicoLoading] = React.useState(false);
   const [picoLoaded, setPicoLoaded] = React.useState(false);
@@ -3727,18 +3786,11 @@ function ArticleRow({
   }, [isExpanded, article.id, article.abstract_cut]);
   const abstractShown = fullAbstract ?? article.abstract;
 
-  const handleScreen = async (status: 'included' | 'excluded' | 'pending') => {
+  // A refused decision (no key, a key revoked, the article gone) is said in the row: it went
+  // to the console, and the buttons came back as if it had been saved.
+  const handleScreen = (status: 'included' | 'excluded' | 'pending') => {
     if (status === 'excluded' && !exclusionReason) return;
-    setScreeningLoading(true);
-    try {
-      await screenArticle(scenarioId, article.id, status, exclusionReason || undefined, screeningNotes || undefined);
-      setScreeningStatus(status);
-      onScreeningChange?.(article.id, status);
-    } catch (e) {
-      console.error('Screening error:', e);
-    } finally {
-      setScreeningLoading(false);
-    }
+    void screening.run(status);
   };
 
   const loadPico = async () => {
@@ -3917,6 +3969,10 @@ function ArticleRow({
                 </button>
               </div>
             )}
+            {screening.error && (
+              <ActionError className="block"
+                error={t("scenarioDetail.articleRow.screenFailed").replace("{reason}", screening.error)} />
+            )}
           </div>
 
           {/* PICO */}
@@ -4035,12 +4091,13 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
     }
   }, []);
 
-  const load = useCallback(async () => {
+  // `force`: the "Recompute" button, which now computes again instead of reading the cache.
+  const load = useCallback(async (force = false) => {
     setLoading(true);
     setError(null);
     stopPolling();
     try {
-      const result = await fetchScenarioClustering(scenarioId);
+      const result = await fetchScenarioClustering(scenarioId, undefined, { forceRefresh: force });
       // Si le backend répond "running", démarrer le polling
       if ((result as any).status === "running") {
         setLoading(false);
@@ -4099,9 +4156,12 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
           title={t("scenarioDetail.clustering.title")}
           subtitle={t("scenarioDetail.clustering.subtitle")}
         />
+        {/* A forced computation pays the cluster summaries again: the server asks the key
+            for it, and the button is off without one. */}
         <button
-          onClick={load}
-          disabled={loading}
+          onClick={() => load(true)}
+          disabled={loading || polling || !hasApiKey()}
+          title={hasApiKey() ? undefined : t("scenarioDetail.clustering.needsKey")}
           className="flex items-center gap-1.5 rounded-xl border border-brand-500/20 bg-brand-500/10 px-3 py-1.5 text-xs text-brand-300 hover:bg-brand-500/20 transition disabled:opacity-50"
         >
           <RotateCcw size={11} className={loading ? "animate-spin" : ""} />
@@ -5365,12 +5425,14 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
     { busy: false, msg: null, error: false });
 
   useEffect(() => {
+    let alive = true;    // the answer for the scenario shown, never a slower previous one
     setLoading(true);
     setError(null);
     fetchScenarioPrisma(scenarioId)
-      .then(setData)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+      .then((d) => { if (alive) setData(d); })
+      .catch((e) => { if (alive) setError(errorText(e)); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
   }, [scenarioId]);
 
   if (loading) return <LoadingSpinner text={t("scenarioDetail.prisma.calculatingFlow")} />;
@@ -6074,15 +6136,20 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
   });
 
   React.useEffect(() => {
+    // The answer for the scope asked last (switching scope twice let the first answer land
+    // last), and a fresh start: an error stayed over the next scope's answer.
+    let alive = true;
     setLoading(true);
+    setError(null);
     // Les articles PERTINENTS, page par page. Le corpus entier était le défaut, et sur
     // 52 765 articles cela faisait 66 Mo de JSON que le navigateur n'a jamais fini de
     // lire : l'onglet restait sur « Chargement des données PICO ». Le PICO ne s'extrait
     // que sur les pertinents, donc le reste ne portait qu'un `has_pico: false`.
     fetchAllScenarioPico(scenarioId, 40, picoScope)
-      .then(setData)
-      .catch(e => setError(e.message))
-      .finally(() => setLoading(false));
+      .then(d => { if (alive) setData(d); })
+      .catch(e => { if (alive) setError(errorText(e)); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
   }, [scenarioId, picoScope]);
 
   // The PICO table leaves through the server's export (six formats, the PICO columns and
@@ -6786,7 +6853,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
   );
 }
 
-function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
+export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
   const chart = chartColors(useResolvedTheme());
   const { t } = useI18n();
   const [data, setData] = React.useState<KnowledgeGraphData | null>(null);
@@ -6796,17 +6863,32 @@ function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
   const [selectedNode, setSelectedNode] = React.useState<number | null>(null);
   const [tooltip, setTooltip] = React.useState<{x:number;y:number;node:KGNode}|null>(null);
   const [minSim, setMinSim] = React.useState(0.35);
+  const [attempt, setAttempt] = React.useState(0);
 
+  // Each read starts clean: a failed read left its error behind, and every later answer,
+  // a good one too, still drew the error box. A read overtaken by the next (the slider
+  // moved again) writes nothing.
   React.useEffect(() => {
+    let alive = true;
     setLoading(true);
+    setError(null);
     fetchKnowledgeGraph(scenarioId, 400, minSim)
-      .then(setData)
-      .catch(e => setError(e.message))
-      .finally(() => setLoading(false));
-  }, [scenarioId, minSim]);
+      .then(d => { if (alive) setData(d); })
+      .catch(e => { if (alive) setError(errorText(e)); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [scenarioId, minSim, attempt]);
 
   if (loading) return <LoadingSpinner text={t("scenarioDetail.knowledgeGraph.calculating")} />;
-  if (error || !data) return <ErrorBox message={error ?? t("scenarioDetail.common.errorKnowledgeGraph")} />;
+  if (error || !data) return (
+    <div className="space-y-2">
+      <ErrorBox message={error ?? t("scenarioDetail.common.errorKnowledgeGraph")} />
+      <button type="button" onClick={() => setAttempt(a => a + 1)}
+        className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:text-white hover:bg-white/10 transition">
+        {t("common.retry")}
+      </button>
+    </div>
+  );
   if (!data.nodes.length) return <div className="text-xs text-white/40 p-4">{t("scenarioDetail.knowledgeGraph.noArticleEmbeddings")}</div>;
 
   const W = 700, H = 500;
@@ -7184,15 +7266,20 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
 
   React.useEffect(() => { reload(); }, [reload]);
 
+  // What a vote, a change or an arbitration has to say, said in the section: it was an
+  // `alert()`, which stopped the page until dismissed and left nothing on screen after.
+  const [notice, setNotice] = React.useState<{ error: boolean; text: string } | null>(null);
+
   const decide = async (articleId: number, status: "included"|"excluded"|"pending", reason?: string | null) => {
-    if (!reviewerCode) { alert(t("scenarioDetail.doubleBlind.enterCodeFirst")); return; }
+    if (!reviewerCode) { setNotice({ error: true, text: t("scenarioDetail.doubleBlind.enterCodeFirst") }); return; }
     setSubmitting(articleId);
+    setNotice(null);
     try {
       await submitDoubleBlindDecision(scenarioId, {
         article_id: articleId, status, reason: reason ?? undefined, reviewer_code: reviewerCode });
       reload();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setNotice({ error: true, text: errorText(e) });
     } finally {
       setSubmitting(null);
     }
@@ -7203,15 +7290,16 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   const changeDecision = async (
     articleId: number, status: "included"|"excluded"|"pending"|"undecided",
   ) => {
-    if (!reviewerCode) { alert(t("scenarioDetail.doubleBlind.enterCodeFirst")); return; }
+    if (!reviewerCode) { setNotice({ error: true, text: t("scenarioDetail.doubleBlind.enterCodeFirst") }); return; }
     setSubmitting(articleId);
+    setNotice(null);
     try {
       const r = await changeDoubleBlindDecision(scenarioId, {
         article_id: articleId, status, reviewer_code: reviewerCode });
-      if (r.arbitration_cleared) alert(t("scenarioDetail.doubleBlind.arbitrationCleared"));
+      if (r.arbitration_cleared) setNotice({ error: false, text: t("scenarioDetail.doubleBlind.arbitrationCleared") });
       reload();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setNotice({ error: true, text: errorText(e) });
     } finally {
       setSubmitting(null);
     }
@@ -7219,11 +7307,12 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
 
   const arbitrate = async (articleId: number, finalStatus: "included"|"excluded") => {
     setSubmitting(articleId);
+    setNotice(null);
     try {
       await resolveDoubleBlindConflict(scenarioId, articleId, finalStatus);
       reload();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setNotice({ error: true, text: errorText(e) });
     } finally {
       setSubmitting(null);
     }
@@ -7268,6 +7357,17 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
         title={t("scenarioDetail.doubleBlind.title")}
         subtitle={t("scenarioDetail.doubleBlind.subtitle")}
       />
+
+      {notice && (
+        <div role={notice.error ? "alert" : "status"}
+          className={`flex items-start justify-between gap-3 rounded-xl border px-3 py-2 text-[11px] leading-5 ${
+            notice.error ? "border-rose-500/25 bg-rose-500/5 text-rose-300" : "border-gold-500/25 bg-gold-500/5 text-gold-300"
+          }`}>
+          <span>{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)} aria-label={t("common.close")}
+            className="shrink-0 opacity-70 hover:opacity-100"><X size={12} /></button>
+        </div>
+      )}
 
       {/* Identification reviewer */}
       {!reviewerCode ? (
@@ -7660,15 +7760,20 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
   const [lrStatus, setLrStatus] = React.useState<any>(null);
   const [lrLoading, setLrLoading] = React.useState(false);
 
+  // A refusal is said next to its button: it was an `alert()` that stopped the page.
+  const [subscribeError, setSubscribeError] = React.useState<string | null>(null);
+  const [dryRunError, setDryRunError] = React.useState<string | null>(null);
+
   const handleSubscribe = async () => {
     if (!email.trim()) return;
     setSubscribing(true);
+    setSubscribeError(null);
     try {
       const res = await subscribeAlerts(email, scenarioId, frequency);
       setSubscribed(true);
       setOwnerCovered(!!res.owner_set);
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setSubscribeError(errorText(e));
     } finally {
       setSubscribing(false);
     }
@@ -7676,11 +7781,12 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
 
   const handleDryRun = async () => {
     setLrLoading(true);
+    setDryRunError(null);
     try {
       const res = await triggerLivingReview(scenarioId, true);
       setLrStatus(res);
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setDryRunError(errorText(e));
     } finally {
       setLrLoading(false);
     }
@@ -7733,13 +7839,14 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
               ))}
             </div>
             <button onClick={handleSubscribe} disabled={subscribing || !email.trim()}
-              className="flex items-center gap-2 rounded-xl bg-brand-500 hover:bg-brand-400 text-white font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
+              className="flex items-center gap-2 rounded-xl bg-brand-500 hover:bg-brand-400 text-onsolid font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
             >
               {subscribing ? <Loader2 size={12} className="animate-spin"/> : <Bell size={12}/>}
               {t("scenarioDetail.alerts.subscribeButton")}
             </button>
           </div>
         )}
+        <ActionError error={subscribeError} className="block" />
       </div>
 
       {/* Living Review */}
@@ -7775,6 +7882,7 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
           {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
           {t("scenarioDetail.alerts.simulateDryRun")}
         </button>
+        <ActionError error={dryRunError} className="block" />
         {lrStatus && (
           <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 text-xs text-brand-300 space-y-1">
             <div className="font-semibold">{lrStatus.message}</div>
@@ -8240,25 +8348,48 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
     });
   };
 
+  // The saved thresholds, read once: until they are, Apply stays off. A read that failed
+  // left the slider on the tool's default with Apply on, and one click wrote that default
+  // over the threshold the review had chosen. The failure is said, with a way to read again.
+  // The outcome belongs to one read (this scenario, this attempt): anything else is a read
+  // still under way, so another scenario, or "try again", is "loading" until it answers.
+  const [settingsNonce, setSettingsNonce] = React.useState(0);
+  const [settingsOutcome, setSettingsOutcome] = React.useState<
+    { sid: string; nonce: number; error: string | null } | null>(null);
+  const settingsCurrent = settingsOutcome?.sid === scenarioId && settingsOutcome.nonce === settingsNonce;
+  const settingsRead: "loading" | "ok" | "failed" =
+    !settingsCurrent ? "loading" : settingsOutcome?.error == null ? "ok" : "failed";
+  const settingsError = settingsCurrent ? settingsOutcome?.error ?? null : null;
   React.useEffect(() => {
+    let alive = true;
     getScenarioSettings(scenarioId)
       .then(s => {
+        if (!alive) return;
         const similarity = s.similarity_threshold ?? DEFAULT_SIMILARITY_THRESHOLD;
         const rerank = s.rerank_threshold ?? 0;
         setThreshold(similarity);
         setRerankThreshold(rerank);
         setThresholdChosen(s.threshold_chosen ?? true);
         setSavedThresholds({ similarity, rerank });
+        setSettingsOutcome({ sid: scenarioId, nonce: settingsNonce, error: null });
       })
-      .catch(() => {});
+      .catch(e => {
+        if (alive) setSettingsOutcome({ sid: scenarioId, nonce: settingsNonce, error: errorText(e) });
+      });
+    return () => { alive = false; };
+  }, [scenarioId, settingsNonce]);
+
+  React.useEffect(() => {
+    let alive = true;
     getRerankStatus(scenarioId)
       .then(s => {
+        if (!alive) return;
         setCoverage({ scorable: s.scorable ?? 0, missing: s.missing ?? 0, unscorable: s.unscorable ?? 0 });
         // Un scoring lancé avant d'ouvrir la page (ou avant un rechargement) se suit aussi.
         if (s.status === "running") { setRerankStatus(describeJob(s)); startPolling(); }
       })
       .catch(() => {});
-    return () => { pollRef.current?.cancel(); };
+    return () => { alive = false; pollRef.current?.cancel(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scenarioId]);
 
@@ -8274,6 +8405,7 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   }, [incoming?.nonce]);
 
   const handleSave = async () => {
+    if (settingsRead !== "ok") return;     // never over thresholds this screen has not read
     setSaving(true);
     setSaved(false);
     // Le seuil de similarité ne part que s'il est un choix : déjà choisi, déplacé, ou
@@ -8318,6 +8450,11 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   };
 
   const handleRerank = async (missingOnly = false) => {
+    // Recomputing every score overwrites the existing ones, and with the cross-encoder on it
+    // passes the whole corpus through the billed reranker: it asks once more. Scoring the
+    // missing ones only does not.
+    if (!missingOnly && !window.confirm(t(ceOn
+      ? "scenarioDetail.seuil.rescoreAllConfirm" : "scenarioDetail.seuil.rescoreAllConfirmSemantic"))) return;
     setRerankError(null);
     setRerankStatus(t("scenarioDetail.seuil.launchScoring"));
     try {
@@ -8337,11 +8474,12 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
   };
 
   // Y a-t-il quelque chose à appliquer ? Non quand les deux seuils affichés sont déjà
-  // enregistrés ET que le seuil de similarité est un choix assumé.
-  const canApply = savedThresholds === null
+  // enregistrés ET que le seuil de similarité est un choix assumé. Non plus tant que les
+  // seuils enregistrés n'ont pas été lus.
+  const canApply = settingsRead === "ok" && (savedThresholds === null
     || threshold !== savedThresholds.similarity
     || rerankThreshold !== savedThresholds.rerank
-    || !thresholdChosen;
+    || !thresholdChosen);
 
   return (
     <div className="rounded-2xl border border-white/8 bg-white/2 px-4 py-3 flex flex-wrap items-center gap-4">
@@ -8416,15 +8554,16 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
             choisi s'applique tel quel, et ce clic-là est une décision (`thresholdChosen`). */}
         <button onClick={handleSave} disabled={saving || !canApply}
           title={canApply ? undefined
+            : settingsRead !== "ok" ? t("scenarioDetail.seuil.settingsNotRead")
             : t(ceOn ? "scenarioDetail.seuil.inForceHint" : "scenarioDetail.seuil.inForceHintSemantic")}
           className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
             canApply
               ? "bg-brand-500/15 hover:bg-brand-500/25 border-brand-500/20 text-brand-300"
               : "bg-white/5 border-white/10 text-white/35 cursor-default"
           } disabled:opacity-100`}>
-          {saving ? (<Loader2 size={10} className="animate-spin" />) : (<CheckCircle2 size={10} />)}
+          {saving || settingsRead === "loading" ? (<Loader2 size={10} className="animate-spin" />) : (<CheckCircle2 size={10} />)}
           {saved ? t("scenarioDetail.seuil.saved")
-                 : canApply ? t("scenarioDetail.seuil.save") : t("scenarioDetail.seuil.inForce")}
+                 : canApply || settingsRead !== "ok" ? t("scenarioDetail.seuil.save") : t("scenarioDetail.seuil.inForce")}
         </button>
         <button onClick={() => handleRerank(false)}
           title={t(ceOn ? "scenarioDetail.seuil.rescoreAllHint" : "scenarioDetail.seuil.rescoreAllHintSemantic")}
@@ -8465,6 +8604,15 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           <span className="text-[10px] text-rose-400">{saveError}</span>
         )}
       </div>
+      {settingsRead === "failed" && (
+        <p role="alert" className="w-full text-[11px] text-rose-300">
+          {t("scenarioDetail.seuil.settingsReadFailed").replace("{reason}", settingsError ?? "")}{" "}
+          <button type="button" onClick={() => setSettingsNonce(n => n + 1)}
+            className="underline underline-offset-2 hover:text-rose-200">
+            {t("common.retry")}
+          </button>
+        </p>
+      )}
       <p className="text-[10px] text-white/30 w-full">
         {t("scenarioDetail.seuil.footerMain")}
         <span className="ml-1 text-white/20">{t("scenarioDetail.seuil.footerLegend")}</span>
@@ -8529,12 +8677,24 @@ const LEVEL_TONE: Record<string, string> = {
 function StudyDesignLegend() {
   const { t, lang } = useI18n();
   const [open, setOpen] = React.useState(false);
-  const [data, setData] = React.useState<StudyDesignVocabulary | null>(null);
+  // The legend is read in the interface language, and kept with it: read once, it stayed in
+  // the first language after a switch. A failed read said "Loading..." for ever.
+  const [loaded, setLoaded] = React.useState<{ lang: string; data: StudyDesignVocabulary } | null>(null);
+  const [attempt, setAttempt] = React.useState(0);
+  // The read that failed, by language and attempt: "try again" or another language is a
+  // new read, shown as loading until it answers.
+  const [failedRead, setFailedRead] = React.useState<{ lang: string; attempt: number } | null>(null);
+  const data = loaded?.lang === lang ? loaded.data : null;
+  const failed = failedRead?.lang === lang && failedRead.attempt === attempt;
 
   React.useEffect(() => {
-    if (!open || data) return;
-    fetchStudyDesignVocabulary(lang).then(setData).catch(() => setData(null));
-  }, [open, data, lang]);
+    if (!open || loaded?.lang === lang) return;
+    let alive = true;
+    fetchStudyDesignVocabulary(lang)
+      .then(d => { if (alive) setLoaded({ lang, data: d }); })
+      .catch(() => { if (alive) setFailedRead({ lang, attempt }); });
+    return () => { alive = false; };
+  }, [open, loaded, lang, attempt]);
 
   return (
     <div className="rounded-xl border border-white/8 bg-black/20">
@@ -8545,7 +8705,13 @@ function StudyDesignLegend() {
       </button>
       {open && (
         <div className="space-y-2 px-3 pb-3">
-          {!data ? (
+          {!data && failed ? (
+            <p role="alert" className="text-[10px] text-rose-300">
+              {t("scenarioDetail.evidences.legend.loadFailed")}{" "}
+              <button type="button" onClick={() => setAttempt(a => a + 1)}
+                className="underline underline-offset-2 hover:text-rose-200">{t("common.retry")}</button>
+            </p>
+          ) : !data ? (
             <p className="text-[10px] text-white/35">{t("common.loadingEllipsis")}</p>
           ) : (
             <>
@@ -8727,13 +8893,18 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
   const [target, setTarget] = React.useState<string>("");
   const [score, setScore] = React.useState<CurveScore>("similarity");
 
+  // Only the curve asked last is drawn: switching score, or asking for a target, while a
+  // curve was on its way let the earlier one land last. Closing the panel ends it.
+  const seq = React.useRef(0);
+  React.useEffect(() => () => { seq.current += 1; }, []);
   const load = React.useCallback((want?: number, which: CurveScore = score) => {
+    const mine = ++seq.current;
     setLoading(true);
     setError(null);
     fetchThresholdCurve(scenarioId, want, which)
-      .then(setData)
-      .catch(e => setError(e?.message || t("scenarioDetail.seuil.curve.error")))
-      .finally(() => setLoading(false));
+      .then(d => { if (seq.current === mine) setData(d); })
+      .catch(e => { if (seq.current === mine) setError(e?.message || t("scenarioDetail.seuil.curve.error")); })
+      .finally(() => { if (seq.current === mine) setLoading(false); });
   }, [scenarioId, t, score]);
 
   React.useEffect(() => { load(); }, [load]);
@@ -8912,6 +9083,13 @@ export function ReviewTab({ scenarioId, detail, counts, onRefreshCounts }: { sce
   const [askedThreshold, setAskedThreshold] =
     React.useState<{ kind: "similarity" | "rerank"; value: number; nonce: number } | undefined>();
   const [liveThreshold, setLiveThreshold] = React.useState<number | undefined>(undefined);
+  // Leaving the corpus drops the threshold being tried: back on it, the slider reopens on
+  // the saved threshold, and the list kept the one tried before (and an article's score
+  // asked as a threshold came back with it).
+  const showSub = (next: "corpus" | "prisma" | "screening") => {
+    if (next !== sub) { setLiveThreshold(undefined); setAskedThreshold(undefined); }
+    setSub(next);
+  };
   const SUB = [
     { key: "corpus" as const,    label: t("scenarioDetail.review.subCorpus"),    icon: <FileText size={12} /> },
     { key: "prisma" as const,    label: t("scenarioDetail.review.subPrisma"),    icon: <Shield size={12} /> },
@@ -8921,7 +9099,7 @@ export function ReviewTab({ scenarioId, detail, counts, onRefreshCounts }: { sce
     <div className="space-y-4">
       <div className="flex gap-1.5 border-b border-white/5 pb-3">
         {SUB.map(s => (
-          <button key={s.key} onClick={() => setSub(s.key)}
+          <button key={s.key} onClick={() => showSub(s.key)}
             className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
               sub === s.key ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"
             }`}>
@@ -8994,24 +9172,35 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
   // Extrait en callback parce que restreindre le corpus par devis ou par niveau change
   // les deux distributions : l'écran doit se recharger sur le corpus qui vient d'être
   // réduit, pas rester sur celui d'avant.
+  // Each load starts clean and only the latest one writes: an error stayed on screen over
+  // the answer of the next load, and a slow answer for the previous scenario, or the
+  // previous language, could land after the current one. Leaving the section ends both.
+  const briefSeq = React.useRef(0);
+  const llmSeq = React.useRef(0);
+  React.useEffect(() => () => { briefSeq.current += 1; llmSeq.current += 1; }, []);
+
   const loadBrief = React.useCallback((refresh: boolean = false) => {
+    const mine = ++briefSeq.current;
     setBriefLoading(true);
+    setBriefError(null);
     // `refresh` recounts the portrait now: a PICO or a full text that arrived outside
     // the pipeline left the cached figures behind, and the tab could not recount them
     // (audit A5-25).
     fetchEvidenceBrief(scenarioId, { refresh })
-      .then(setBriefData)
-      .catch(e => setBriefError(e.message))
-      .finally(() => setBriefLoading(false));
+      .then(d => { if (briefSeq.current === mine) setBriefData(d); })
+      .catch(e => { if (briefSeq.current === mine) setBriefError(errorText(e)); })
+      .finally(() => { if (briefSeq.current === mine) setBriefLoading(false); });
   }, [scenarioId]);
 
   React.useEffect(() => { loadBrief(false); }, [loadBrief]);
 
   const loadLlm = React.useCallback(() => {
+    const mine = ++llmSeq.current;
     setLlmLoading(true);
+    setLlmError(null);
     getLlmEvidenceBrief(scenarioId)
-      .then(d => { setLlmData(d); setLlmLoading(false); })
-      .catch(e => { setLlmError(e.message); setLlmLoading(false); });
+      .then(d => { if (llmSeq.current === mine) { setLlmData(d); setLlmLoading(false); } })
+      .catch(e => { if (llmSeq.current === mine) { setLlmError(errorText(e)); setLlmLoading(false); } });
     // `lang` in deps: switching the UI language re-requests the brief in that
     // language (the backend regenerates it when the cached language differs).
     // eslint-disable-next-line react-hooks/exhaustive-deps -- lang: see the comment above
@@ -10752,7 +10941,13 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
   const [counts, setCounts] = useState<Counts | null>(null);
   const [justFinished, setJustFinished] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
-  const [savingKind, setSavingKind] = useState(false);
+  // The nature of the question, saved from the header: a refusal was swallowed, and the
+  // toggle came back on the old nature without a word.
+  const kindAction = useAction(async (k: ScenarioKind) => {
+    await patchUserScenario(scenarioId, { kind: k });
+    setDetail(await fetchScenarioDetail(scenarioId));
+  });
+  const savingKind = kindAction.busy;
   useEffect(() => {
     if (!isUserScenario(scenarioId)) return;
     let alive = true;
@@ -10812,12 +11007,16 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
   }, [scenarioId, loading]);
 
   useEffect(() => {
+    // The answer for the scenario and the language asked last: a slow answer for the
+    // previous one landed after it and replaced the page.
+    let alive = true;
     setLoading(true);
     setError(null);
     fetchScenarioDetail(scenarioId)
-      .then(setDetail)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+      .then((d) => { if (alive) setDetail(d); })
+      .catch((e) => { if (alive) setError(errorText(e)); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
     // `lang` : le catalogue intégré (titre, description, actions) et les libellés par
     // défaut sont rendus par le serveur dans la langue de l'interface.
   }, [scenarioId, lang]);
@@ -10874,12 +11073,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
                     key={k}
                     onClick={() => {
                       if (detail.kind === k || savingKind) return;
-                      setSavingKind(true);
-                      patchUserScenario(scenarioId, { kind: k })
-                        .then(() => fetchScenarioDetail(scenarioId))
-                        .then(setDetail)
-                        .catch(() => {})
-                        .finally(() => setSavingKind(false));
+                      void kindAction.run(k);
                     }}
                     disabled={savingKind}
                     className={`rounded-lg px-2.5 py-1 text-[11px] transition disabled:opacity-50 ${
@@ -10895,6 +11089,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
                 ))}
               </div>
             )}
+            <ActionError error={kindAction.error} />
           </div>
           {/* La requête n'est plus déversée ici. Une stratégie de revue fait des milliers
               de caractères : en tête de page elle poussait tout le reste sous la ligne de
