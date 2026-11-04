@@ -161,9 +161,13 @@ def test_esearch_and_efetch_now_agree_on_how_a_long_payload_travels():
     import inspect
     from api import pipeline as P
     src = inspect.getsource(P._run_user_scenario_populate)
-    assert "_requests.post(f\"{ENTREZ_BASE}/efetch.fcgi\"" in src, (
+    # L'efetch et l'esearch du populate sont ceux du panneau en direct (api/sources.py, WP-32).
+    assert "pubmed_efetch(" in src and "pubmed_esearch(" in src
+    assert "_req.post(f\"{PUBMED_EUTILS}/efetch.fcgi\"" in inspect.getsource(S.pubmed_efetch), (
         "efetch ne poste plus sa liste d'identifiants")
-    # Et l'esearch du populate passe par le helper, donc par la même décision.
-    _i = src.index("esearch.fcgi")
-    assert "_ncbi_get(" in src[max(0, _i - 200):_i], (
+    # Et l'esearch passe par le helper, donc par la même décision.
+    esearch = inspect.getsource(S.pubmed_esearch)
+    _i = esearch.index("esearch.fcgi")
+    assert "ncbi_get or _ncbi_get" in esearch and "get(" in esearch[max(0, _i - 200):_i], (
         "l'esearch du populate n'emprunte plus le helper qui choisit la méthode")
+    assert "ncbi_get=_ncbi_get" in src

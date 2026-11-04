@@ -561,72 +561,148 @@ def _pubmed_authors(article_elem) -> str | None:
     return stored_authors(pubmed_author_names(article_elem))
 
 
-def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
-    """Fetch from PubMed eSearch+eSummary.
+#: eutils, PubMed's API.
+PUBMED_EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
-    Renvoie (résultats, hitcount_réel). `hitcount_réel` = esearchresult.count = le
-    NOMBRE VRAI d'enregistrements PubMed correspondant à la requête - le même
-    compteur que sur pubmed.ncbi.nlm.nih.gov - qui peut dépasser de loin les
-    `max_results` réellement rapatriés dans le panneau. Surfacé pour que le badge
-    de source affiche le vrai total trouvé, et non les seules lignes récupérées
-    (cause du « 306 sur PubMed mais 35 ici »)."""
-    results: list[dict] = []
-    total = 0
+
+def pubmed_email() -> str:
+    """The address sent to eutils with each call (NCBI asks for one)."""
+    return os.getenv("PUBMED_EMAIL", "literev@example.com")
+
+
+def pubmed_esearch(term: str, retstart: int = 0, retmax: int = 20, *, send=None, ncbi_get=None,
+                   timeout: float = 30) -> dict:
+    """One page of PMIDs for `term` (or its count alone, `retmax=0`): PubMed's
+    `esearchresult`, whose `count` is its site's counter. `sort=relevance` (PubMed's « Best
+    Match »): at the cap, the most relevant are kept, as for OpenAlex and Europe PMC; sorted
+    by date, a capped PubMed kept the most recent and lost the H5N1 literature of 2004 to
+    2012 (the project owner's decision). Through `_ncbi_get`, the shared throttle that sends
+    a long term in a POST body, or the caller's `ncbi_get`. Raises for an HTTP error."""
+    get = ncbi_get or _ncbi_get
+    params = {"db": "pubmed", "term": term, "retstart": retstart, "retmax": retmax,
+              "sort": "relevance", "retmode": "json", "email": pubmed_email()}
+    r = _send(send, lambda: get(f"{PUBMED_EUTILS}/esearch.fcgi", params, timeout=timeout), "PubMed")
+    r.raise_for_status()
+    return r.json()["esearchresult"]
+
+
+def pubmed_efetch(ids: list[str], *, send=None, timeout: float = 90):
+    """The efetch answer (XML) for these PMIDs, raised for its status. Always a POST, the
+    list of PMIDs in its body. Its START is spaced with every other eutils call (the lock
+    of `_ncbi_get`), the lock not held during the request, which is slow: held, it
+    serialised the whole NCBI traffic behind it."""
+    import time as _time
+
+    import requests as _req
+    data = {"db": "pubmed", "id": ",".join(ids), "rettype": "xml", "retmode": "xml", "email": pubmed_email()}
+    key = os.getenv("NCBI_API_KEY")
+    if key:
+        data["api_key"] = key
+
+    def _once():
+        with _NCBI_LOCK:
+            wait = (0.11 if key else _NCBI_MIN_INTERVAL) - (_time.time() - _NCBI_LAST[0])
+            if wait > 0:
+                _time.sleep(wait)
+            _NCBI_LAST[0] = _time.time()
+        return _req.post(f"{PUBMED_EUTILS}/efetch.fcgi", data=data, timeout=timeout)
+    r = _send(send, _once, "PubMed efetch")
+    r.raise_for_status()
+    return r
+
+
+def parse_pubmed(xml) -> list[dict]:
+    """PubMed efetch XML → records. `external_id` is `pmid:<PMID>`, the convention of every
+    source (`s2:`, `nct:`...); the title and the abstract read whole, inline markup
+    included; every author (`pubmed_author_names`), the year of `_pubmed_year`, the
+    journal's title else its abbreviation. A record without a PMID or a title is left out.
+    The panel read esummary, which has no abstract and an abbreviated journal. PURE."""
+    return pubmed_page(xml).records
+
+
+def pubmed_page(xml) -> SourcePage:
+    """One efetch answer: its records, and how many articles it held (books included), to
+    compare with the PMIDs asked. No total: the esearch announces it. PURE."""
+    import xml.etree.ElementTree as _ET
+    root = _ET.fromstring(xml)
+    out: list[dict] = []
+    for article_elem in root.findall(".//PubmedArticle"):
+        pmid = article_elem.findtext(".//PMID") or ""
+        title_elem = article_elem.find(".//ArticleTitle")
+        title = "".join(title_elem.itertext()).strip() if title_elem is not None else ""
+        abstract_parts = []
+        for node in article_elem.findall(".//Abstract/AbstractText"):
+            txt = "".join(node.itertext()).strip()
+            if txt:
+                abstract_parts.append(txt)
+        doi = None
+        for id_elem in article_elem.findall(".//ArticleIdList/ArticleId"):
+            if id_elem.get("IdType") == "doi":
+                doi = id_elem.text
+                break
+        if not pmid or not title:
+            continue
+        out.append({
+            "title": title,
+            "abstract": " ".join(abstract_parts).strip() or None,
+            "year": _pubmed_year(article_elem),
+            "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+            "doi": doi,
+            "external_id": f"pmid:{pmid}",
+            "source_type": "article",
+            "authors": pubmed_author_names(article_elem),
+            "journal": (article_elem.findtext(".//Journal/Title")
+                        or article_elem.findtext(".//ISOAbbreviation") or None),
+        })
+    held = len(root.findall(".//PubmedArticle")) + len(root.findall(".//PubmedBookArticle"))
+    return SourcePage(out, None, None, held)
+
+
+def fetch_pubmed(query: str, cursor: int = 0, size: int = 20, *, send=None, ncbi_get=None,
+                 timeout: float | None = None) -> SourcePage:
+    """One page of PubMed for `query`: the PMIDs from `cursor` (`pubmed_esearch`), their
+    records (`pubmed_efetch`, `parse_pubmed`), and the total PubMed announces. The populate
+    calls the two halves apart, to download only the records the library does not hold.
+
+    A failure after the esearch, or an efetch that returns fewer articles than PMIDs, is a
+    `PartialSourceFetch` that carries the total: neither "ok" nor "no results" (A2-01)."""
+    esr = pubmed_esearch(query, cursor, size, send=send, ncbi_get=ncbi_get, timeout=timeout or 30)
+    total = _as_total(esr.get("count", 0))
+    ids = [str(p).strip() for p in (esr.get("idlist") or []) if str(p).strip()][:size]
+    if not ids:
+        return SourcePage([], total, None, 0)
     try:
-        base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-        r = _ncbi_get(f"{base}/esearch.fcgi", {
-            # Le même plafond que les quatre autres sources du panneau
-            # (`LIVE_PREVIEW_MAX_PER_SOURCE`) : il compare des nombres par source, ils
-            # doivent compter la même chose.
-            "db": "pubmed", "term": query, "retmax": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            # Le même ordre que le populate : le panneau montrait les plus récents pendant
-            # que le corpus gardait les plus pertinents, deux listes pour une requête.
-            "sort": "relevance",
-            "retmode": "json", "tool": "literev", "email": "api@literev.app"
-        })
-        _esr = r.json().get("esearchresult", {})
-        total = int(_esr.get("count", 0) or 0)          # vrai hitcount (comme le site)
-        ids = _esr.get("idlist", [])
-        if not ids:
-            return [], total
-        r2 = _ncbi_get(f"{base}/esummary.fcgi", {
-            "db": "pubmed", "id": ",".join(ids), "retmode": "json",
-            "tool": "literev", "email": "api@literev.app"
-        })
-        res2 = r2.json().get("result", {})
-        _uids = list(res2.get("uids", []))
-        for uid in _uids:
-            item = res2.get(uid, {})
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": next((a["value"] for a in item.get("articleids", []) if a.get("idtype") == "doi"), None),
-                "year": int(item.get("pubdate", "")[:4]) if item.get("pubdate", "")[:4].isdigit() else None,
-                "authors": [a.get("name", "") for a in item.get("authors", [])],
-                "journal": item.get("source", None),
-                "url": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/",
-                "external_id": f"pmid:{uid}",
-                "source_name": "PubMed",
-            })
+        got = pubmed_page(pubmed_efetch(ids, send=send, timeout=timeout or 90).content)
     except Exception as _e:
-        logger.warning(f"_live_fetch_pubmed error: {_e}")
-        # Un échec APRÈS l'esearch laisse un vrai total et aucune notice : c'est un
-        # fetch partiel, à dire comme tel. Avant l'esearch, il n'y a rien du tout : un
-        # quota dépassé ou une panne est un ÉCHEC de la source, pas une réponse partielle
-        # à zéro, qui se lisait « aucun résultat » (audit A2-01).
-        if not results and not total:
-            raise SourceFetchError(redact_keys(_e)[:200]) from _e
-        raise PartialSourceFetch(results, total, redact_keys(_e)[:200]) from _e
-    # L'esummary peut RÉUSSIR et rendre moins de notices qu'on lui a demandé d'identifiants
-    # (sous charge, eutils renvoie `{"result": {"uids": []}}`). Rien ne lève alors, et une
-    # recherche dont l'esearch avait trouvé 306 enregistrements s'affichait « aucun
-    # résultat » : une affirmation sur la littérature pour un aller-retour manqué. C'est le
-    # même fetch partiel que l'exception ci-dessus, et il se dit de la même façon.
-    if len(results) < len(ids):
-        raise PartialSourceFetch(
-            results, total,
-            f"esummary a rendu {len(results)} notice(s) pour {len(ids)} identifiant(s)")
-    return results, total
+        raise PartialSourceFetch([], total, redact_keys(_e)[:200]) from _e
+    # L'efetch peut RÉUSSIR et rendre moins de notices qu'on lui a demandé d'identifiants.
+    # Rien ne lève alors, et une recherche dont l'esearch avait trouvé 306 enregistrements
+    # s'affichait « aucun résultat » : c'est le même fetch partiel, dit de la même façon.
+    if got.raw_count < len(ids):
+        raise PartialSourceFetch(got.records, total,
+                                 f"efetch a rendu {got.raw_count} notice(s) pour {len(ids)} identifiant(s)")
+    return SourcePage(got.records, total, int(cursor) + len(ids) if len(ids) >= size else None, len(ids))
+
+
+def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of PubMed (`fetch_pubmed`), and its real hitcount.
+
+    Renvoie (résultats, hitcount_réel). `hitcount_réel` = esearchresult.count = le NOMBRE
+    VRAI d'enregistrements PubMed correspondant à la requête, le même compteur que sur
+    pubmed.ncbi.nlm.nih.gov, qui peut dépasser de loin les notices rapatriées dans le
+    panneau (cause du « 306 sur PubMed mais 35 ici »). Le même plafond que les quatre autres
+    sources du panneau (`LIVE_PREVIEW_MAX_PER_SOURCE`) : il compare des nombres par source.
+    Un échec avant l'esearch est un ÉCHEC de la source (`SourceFetchError`), pas une réponse
+    à zéro, qui se lisait « aucun résultat » (audit A2-01) ; après, un fetch partiel."""
+    try:
+        page = fetch_pubmed(query, 0, min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=12)
+    except PartialSourceFetch as _pe:
+        logger.warning(f"_live_fetch_pubmed partial: {_pe.reason}")
+        raise PartialSourceFetch([_panel_record(r, "PubMed") for r in _pe.items], _pe.total, _pe.reason) from _pe
+    except Exception as _e:
+        logger.warning(f"_live_fetch_pubmed error: {redact_keys(_e)[:300]}")
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
+    return [_panel_record(r, "PubMed") for r in page.records], page.total
 
 
 #: L'adresse donnée à OpenAlex avec chaque appel, celle que la recherche donnait déjà.
@@ -1378,7 +1454,9 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
             ext_id = str(rec.get("external_id") or "").strip() or doi or None
             authors = rec.get("authors")
             if isinstance(authors, list):
-                authors = ", ".join(str(a) for a in authors if a)
+                # Stockés comme la recherche les stocke (`stored_authors`, « ; ») : la virgule
+                # sépare déjà le nom du prénom dans bien des notices.
+                authors = stored_authors([str(a) for a in authors if a])
             try:
                 year = int(rec["year"]) if rec.get("year") not in (None, "") else None
             except (TypeError, ValueError):

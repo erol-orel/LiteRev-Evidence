@@ -86,14 +86,13 @@ def test_a_pubmed_refusal_before_any_answer_is_a_source_error(monkeypatch):
     monkeypatch.setattr(SRC, "_ncbi_get", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("NCBI HTTP 429 after 3 attempts")))
     with pytest.raises(SRC.SourceFetchError):
         SRC._live_fetch_pubmed("avian influenza", 5)
-    # After an esearch that answered, a failing esummary is still the partial fetch it was.
-    seq = [_Resp(200, {"esearchresult": {"count": "306", "idlist": ["1"]}})]
-
-    def _ncbi(url, params, timeout=12, use_key=True):
-        if seq:
-            return seq.pop(0)
-        raise RuntimeError("NCBI HTTP 500 after 3 attempts")
-    monkeypatch.setattr(SRC, "_ncbi_get", _ncbi)
+    # After an esearch that answered, a failing efetch (the populate's, which the panel now
+    # shares, WP-32) is still the partial fetch it was.
+    import requests
+    monkeypatch.setattr(SRC, "_ncbi_get", lambda url, params, timeout=12, use_key=True: _Resp(
+        200, {"esearchresult": {"count": "306", "idlist": ["1"]}}))
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp(500))
+    monkeypatch.setattr(SRC, "_NCBI_MIN_INTERVAL", 0.0)
     with pytest.raises(SRC.PartialSourceFetch) as exc:
         SRC._live_fetch_pubmed("avian influenza", 5)
     assert exc.value.total == 306
@@ -412,8 +411,9 @@ def test_ingesting_the_preview_adds_those_records_only(scenario, monkeypatch, db
     with db_conn.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = %s", (scenario,))
         assert cur.fetchone()[0] == 2
-        cur.execute("SELECT source FROM literature_document WHERE doi = '10.1/wp09-new'")
-        assert cur.fetchone()[0] == "crossref"
+        cur.execute("SELECT source, authors FROM literature_document WHERE doi = '10.1/wp09-new'")
+        # The authors stored as the search stores them (`stored_authors`, WP-32).
+        assert cur.fetchone() == ("crossref", "Doe J; Roe R")
     # The same records again: already in the corpus, nothing scored.
     rep2 = _client().post(f"/user-scenarios/{scenario}/search/live/ingest", json={"records": records[:2]}, headers=HDR).json()
     assert (rep2["added"], rep2["already_in_corpus"]) == (0, 2) and rep2["scoring_started"] is False

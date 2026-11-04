@@ -82,15 +82,14 @@ from .search import (
 from .sources import (
     NCBI_ESEARCH_CEILING,
     RefusedPage,
-    _pubmed_authors,
-    _pubmed_year,
     fetch_crossref,
     fetch_europepmc,
     fetch_openalex,
     openalex_page,
-    _NCBI_LAST,
-    _NCBI_LOCK,
-    _NCBI_MIN_INTERVAL,
+    pubmed_efetch,
+    pubmed_esearch,
+    pubmed_page,
+    stored_authors,
     _ingest_doc_direct,
     _ncbi_get,
     openalex_params,
@@ -1755,7 +1754,6 @@ def _run_user_scenario_populate(
     from .relevance import _backfill_title_abstract_chunks, _run_semantic_rerank_inline  # lazy: relevance is loaded after this module
     from .relevance import empty_scoring_reason  # lazy, like the line above
     import time as _time
-    import xml.etree.ElementTree as ET
     import requests as _requests
     import math
     import threading
@@ -1820,8 +1818,8 @@ def _run_user_scenario_populate(
                 job["phase"] = _phase
                 job.update(extra)
 
-    ENTREZ_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-    EMAIL = os.getenv("PUBMED_EMAIL", "literev@example.com")
+    # Les PMID inconnus de la bibliothèque partent à efetch par lots de BATCH_SIZE (l'URL
+    # d'eutils et l'adresse envoyée avec chaque appel : `pubmed_efetch`, api/sources.py).
     BATCH_SIZE = 200
 
     # Compteurs partagés thread-safe
@@ -2646,20 +2644,10 @@ def _run_user_scenario_populate(
             # relance retéléchargeait les notices complètes de tout le résultat pour
             # n'insérer aucune ligne (ON CONFLICT) : la quasi-totalité du trafic PubMed.
             def _esearch(term: str, retstart: int, retmax: int) -> dict:
-                """Une page d'identifiants (ou le seul compte, retmax=0), ou une exception."""
-                _r = _with_retries(lambda: _ncbi_get(
-                    f"{ENTREZ_BASE}/esearch.fcgi",
-                    # `sort=relevance` (le « Best Match » de PubMed) : au plafond par source,
-                    # on garde les plus PERTINENTS, comme OpenAlex et Europe PMC. Trié par date
-                    # jusqu'ici, PubMed plafonné gardait les 2 000 plus récents et perdait la
-                    # littérature H5N1 de 2004 à 2012 ; même plafond, deux politiques. Décision
-                    # de méthode prise par le propriétaire du projet, pas un correctif.
-                    {"db": "pubmed", "term": term, "retstart": retstart, "retmax": retmax,
-                     "sort": "relevance", "retmode": "json", "email": EMAIL},
-                    timeout=30,
-                ), "PubMed")
-                _r.raise_for_status()
-                return _r.json()["esearchresult"]
+                """Une page d'identifiants (ou le seul compte, retmax=0), ou une exception.
+                L'esearch du panneau en direct (`pubmed_esearch`, api/sources.py) : trié par
+                pertinence, par le helper throttlé `_ncbi_get`, avec les nouveaux essais."""
+                return pubmed_esearch(term, retstart, retmax, send=_with_retries, ncbi_get=_ncbi_get)
 
             # eutils ne rend pas plus de 10 000 identifiants par recherche : la requête
             # entière d'abord, qui donne son vrai total et, sous 10 000, toute sa réponse.
@@ -2763,25 +2751,10 @@ def _run_user_scenario_populate(
                 if not _batch_ids:
                     break
                 try:
-                    _ef_data = {"db": "pubmed", "id": ",".join(_batch_ids),
-                                "rettype": "xml", "retmode": "xml", "email": EMAIL}
-                    _ef_key = os.getenv("NCBI_API_KEY")
-                    if _ef_key:
-                        _ef_data["api_key"] = _ef_key
-
-                    def _efetch_once(_ef_key=_ef_key, _ef_data=_ef_data):
-                        # Espacer le DÉMARRAGE de la requête vis-à-vis des autres appels
-                        # eutils (verrou partagé), sans tenir le verrou pendant le POST
-                        # (lent) afin de ne pas sérialiser PROSPERO/Cochrane.
-                        with _NCBI_LOCK:
-                            _ef_wait = (0.11 if _ef_key else _NCBI_MIN_INTERVAL) - (_time.time() - _NCBI_LAST[0])
-                            if _ef_wait > 0:
-                                _time.sleep(_ef_wait)
-                            _NCBI_LAST[0] = _time.time()
-                        return _requests.post(f"{ENTREZ_BASE}/efetch.fcgi", data=_ef_data, timeout=90)
-                    # Un lot qui échoue se RÉESSAIE avant d'être sauté.
-                    r2 = _with_retries(_efetch_once, "PubMed efetch")
-                    r2.raise_for_status()
+                    # L'efetch du panneau en direct (`pubmed_efetch`, api/sources.py) : un
+                    # POST, son départ espacé des autres appels eutils. Un lot qui échoue se
+                    # RÉESSAIE avant d'être sauté.
+                    r2 = pubmed_efetch(_batch_ids, send=_with_retries)
                 except Exception as _e_fetch:
                     # Un lot perdu = jusqu'à BATCH_SIZE notices absentes du corpus et des
                     # chiffres PRISMA. On continue (corpus partiel plutôt que rien) mais on
@@ -2792,49 +2765,25 @@ def _run_user_scenario_populate(
                     _mark_source_error(_e_fetch)
                     _time.sleep(1)
                     continue
-                root = ET.fromstring(r2.content)
-                for article_elem in root.findall(".//PubmedArticle"):
-                    pmid = article_elem.findtext(".//PMID") or ""
-                    title_elem = article_elem.find(".//ArticleTitle")
-                    title = "".join(title_elem.itertext()).strip() if title_elem is not None else ""
-                    abstract_parts = []
-                    for node in article_elem.findall(".//Abstract/AbstractText"):
-                        txt = "".join(node.itertext()).strip()
-                        if txt:
-                            abstract_parts.append(txt)
-                    abstract = " ".join(abstract_parts).strip()
-                    year = _pubmed_year(article_elem)
-                    authors = _pubmed_authors(article_elem)       # tous, pas les six premiers
-                    journal = (article_elem.findtext(".//Journal/Title")
-                               or article_elem.findtext(".//ISOAbbreviation") or None)
-                    doi = None
-                    for id_elem in article_elem.findall(".//ArticleIdList/ArticleId"):
-                        if id_elem.get("IdType") == "doi":
-                            doi = id_elem.text
-                            break
-                    if not pmid or not title:
-                        continue
-                    content_text = f"{title}\n\n{abstract}".strip()
-                    if len(content_text) < 30:
+                # La lecture du panneau en direct (`parse_pubmed`) : external_id « pmid:<id> »,
+                # la convention des autres sources (« s2: », « nct: », …) ; brut (« <id> »),
+                # le même article sans DOI entrait deux fois selon le chemin d'ingestion.
+                for rec in pubmed_page(r2.content).records:
+                    if len(f"{rec['title']}\n\n{rec['abstract'] or ''}".strip()) < 30:
                         continue
                     try:
                         doc_id, _new = _ingest_doc_direct(
-                            source="pubmed", title=title, abstract=abstract or None,
-                            year=year, url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
-                            # external_id « pmid:<id> » - MÊME format que la recherche
-                            # live (_live_fetch_pubmed) et que la convention des autres
-                            # sources (« s2: », « nct: », …). Auparavant brut (« <id> »),
-                            # d'où deux lignes pour le même article sans DOI selon le
-                            # chemin d'ingestion : le pré-SELECT par external_id ne les
-                            # rapprochait pas. Uniformisé, le doublon n'est plus créé.
-                            external_id=f"pmid:{pmid}", doi=doi, authors=authors, journal=journal,
+                            source="pubmed", title=rec["title"], abstract=rec["abstract"],
+                            year=rec["year"], url=rec["url"], external_id=rec["external_id"], doi=rec["doi"],
+                            # tous les auteurs, pas les six premiers
+                            authors=stored_authors(rec["authors"]), journal=rec["journal"],
                         )
                         _link_to_scenario(doc_id, boolean_native=True, source="pubmed")   # source-union
                         if _new:
                             count += 1
                             _inc("pubmed")
                     except Exception as e:
-                        logger.warning(f"PubMed PMID {pmid}: {e}")
+                        logger.warning(f"PubMed PMID {rec['external_id'].removeprefix('pmid:')}: {e}")
                         _inc("pubmed", 0, 1)
         except Exception as _e:
             logger.warning(f"PubMed populate {scenario_id}: {_e}")

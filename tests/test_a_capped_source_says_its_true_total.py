@@ -199,15 +199,18 @@ def test_the_three_capped_sources_are_asked_by_relevance_and_the_note_says_so():
     (`sort=relevance`, le « Best Match »), comme OpenAlex et Europe PMC. Trié par date, il
     gardait les 2 000 plus récents et perdait la littérature H5N1 de 2004 à 2012. Si l'un
     des trois change d'ordre, la note de la carte devient fausse et doit changer ici."""
-    assert '"sort": "relevance"' in SRC, "l'esearch du populate ne trie plus par pertinence"
-    assert '"sort": "pub_date"' not in SRC, "PubMed est de nouveau trié par date"
+    # L'esearch du populate et celle du panneau en direct sont la même (`pubmed_esearch`,
+    # api/sources.py, WP-32) : triée par pertinence, elle montre au panneau la liste du corpus.
+    from api import sources as S
+    assert "pubmed_esearch(" in SRC and "fetch_pubmed(" in inspect.getsource(S._live_fetch_pubmed)
+    assert "pubmed_esearch(" in inspect.getsource(S.fetch_pubmed)
+    esearch = inspect.getsource(S.pubmed_esearch)
+    assert '"sort": "relevance"' in esearch, "l'esearch ne trie plus par pertinence"
+    assert '"sort": "pub_date"' not in esearch + SRC, "PubMed est de nouveau trié par date"
     # OpenAlex : le passage en texte intégral, plafonné, passe par le mode `relevance` du
     # fetcher partagé avec le panneau, qui trie par score de pertinence.
-    from api import sources as S
     assert '"fulltext_top": "relevance"' in SRC and "fetch_openalex(" in SRC
     assert "relevance_score:desc" in inspect.getsource(S.fetch_openalex), "OpenAlex ne trie plus par pertinence"
-    assert '"sort": "relevance"' in inspect.getsource(S._live_fetch_pubmed), (
-        "le panneau de recherche en direct montre une autre liste que le corpus")
     # Europe PMC : pas de paramètre `sort`, son défaut est la pertinence (commentaire du
     # fetcher) ; on vérifie qu'aucun tri par date n'y a été ajouté.
     _i = SRC.index("def _fetch_europepmc")

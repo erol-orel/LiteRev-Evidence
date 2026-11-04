@@ -52,7 +52,7 @@ def _golden_stored(source: str) -> list[dict]:
 PANEL_NAMES = {"pubmed": "PubMed", "openalex": "OpenAlex", "crossref": "Crossref", "europepmc": "EuropePMC",
                "preprints": "Preprints"}
 #: The sources whose fetcher both callers now share.
-MOVED = ("openalex", "europepmc", "preprints", "crossref")
+MOVED = ("openalex", "europepmc", "preprints", "crossref", "pubmed")
 
 
 @pytest.fixture()
@@ -189,6 +189,50 @@ def test_the_crossref_offset_moves_while_pages_come_back_full(monkeypatch):
     assert last.raw_count == 2 and last.next_cursor is None
     assert [(c[2]["offset"], c[2]["rows"]) for c in wire.calls] == [(0, 4), (4, 4)]
     assert all("sort" not in c[2] for c in wire.calls), "Crossref's dates are not to be sorted on"
+
+
+# ── PubMed ───────────────────────────────────────────────────────────────────
+def test_the_pubmed_parser_gives_what_the_populate_ingested():
+    """On the efetch answer to the populate's own request: `pmid:` identifiers, the title
+    and the structured abstract read whole, the year of a MedlineDate or an ArticleDate,
+    every author, the journal's title else its abbreviation; untitled records left out."""
+    efetch = [c for c in load_golden()["requests"]["pubmed"] if "efetch" in c[1]]
+    assert len(efetch) == 1
+    page = SRC.pubmed_page(RecordedSources().answer(efetch[0][1], efetch[0][2]).content)
+    kept = [r for r in page.records if len(f"{r['title']}\n\n{r['abstract'] or ''}".strip()) >= 30]
+    assert [{k: r[k] for k in STORED} for r in kept] == _golden_stored("pubmed")
+    golden = load_golden()["ingested"]["pubmed"]
+    assert [SRC.stored_authors(r["authors"]) for r in kept] == [g["authors"] for g in golden]
+    assert [r["journal"] for r in kept] == [g["journal"] for g in golden]
+    assert page.raw_count == 5, "every article the answer held, kept or not"
+
+
+def test_a_pubmed_page_is_its_esearch_then_its_efetch(monkeypatch):
+    """The panel's page: the esearch by relevance from the cursor, the efetch of its PMIDs
+    in a POST body, and the total of the esearch."""
+    import requests
+    wire = RecordedSources()
+    monkeypatch.setattr(requests, "get", wire.get)
+    monkeypatch.setattr(requests, "post", wire.post)
+    monkeypatch.setattr(SRC, "_NCBI_MIN_INTERVAL", 0.0)
+    monkeypatch.delenv("NCBI_API_KEY", raising=False)
+    page = SRC.fetch_pubmed("avian influenza AND workers", 0, 2)
+    assert page.total == 306 and page.raw_count == 2 and page.next_cursor == 2
+    assert [r["external_id"] for r in page.records] == ["pmid:38000001", "pmid:38000002"]
+    (m1, u1, p1), (m2, u2, p2) = wire.calls
+    assert u1.endswith("/esearch.fcgi") and p1["sort"] == "relevance" and (p1["retstart"], p1["retmax"]) == (0, 2)
+    assert m2 == "POST" and u2.endswith("/efetch.fcgi") and p2["id"] == "38000001,38000002"
+
+
+def test_an_efetch_that_fails_after_the_esearch_is_partial_with_the_total(monkeypatch):
+    import requests
+    wire = RecordedSources()
+    monkeypatch.setattr(requests, "get", wire.get)
+    monkeypatch.setattr(requests, "post", lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError("down")))
+    monkeypatch.setattr(SRC, "_NCBI_MIN_INTERVAL", 0.0)
+    with pytest.raises(SRC.PartialSourceFetch) as partial:
+        SRC._live_fetch_pubmed("avian influenza", 5)
+    assert partial.value.total == 306 and partial.value.items == []
 
 
 # ── Both callers, the same answers ───────────────────────────────────────────

@@ -347,7 +347,7 @@ def federation(monkeypatch, engine):
         return fake
 
     monkeypatch.setenv("CORE_API_KEY", "")
-    monkeypatch.setattr(P, "_NCBI_MIN_INTERVAL", 0.0)
+    monkeypatch.setattr(S, "_NCBI_MIN_INTERVAL", 0.0)          # the efetch spaces its start in api/sources.py
     monkeypatch.setattr(P, "FETCH_RETRY_BACKOFF_S", (0.0, 0.0, 0.0))
     # The production value: LIVE_MAX_PER_SOURCE set very high to lift the standard cap (the
     # populate brings `max_results` down to it).
@@ -443,7 +443,9 @@ def test_every_slice_keeps_the_preprint_exclusion_and_long_terms_travel_by_post(
     import inspect
     src = inspect.getsource(P._run_user_scenario_populate)
     body = src[src.index("def _fetch_pubmed"):src.index("def _fetch_openalex")]
-    assert "pubmed_esearch_by_years(" in body and "_ncbi_get(" in body
+    # Through the esearch the live panel shares (`pubmed_esearch`, WP-32), handed `_ncbi_get`.
+    assert "pubmed_esearch_by_years(" in body and "pubmed_esearch(" in body and "ncbi_get=_ncbi_get" in body
+    assert "_ncbi_get" in inspect.getsource(S.pubmed_esearch)
 
 
 def test_the_scenario_years_reach_pubmed_and_bound_the_slices(federation):
