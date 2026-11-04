@@ -344,7 +344,8 @@ def test_the_deploy_job_passes_its_commit_and_rolls_back_on_a_failed_smoke_test(
     deploy = text[text.index("- name: Deploy via SSH"):text.index("- name: Smoke test")]
     assert "DEPLOY_SHA: ${{ github.sha }}" in deploy and "id: deploy" in deploy
     assert "grep -Eqx '[0-9a-f]{40}'" in deploy
-    assert 'DEPLOY_SHA=$DEPLOY_SHA bash deploy.sh' in deploy
+    # and the frontend CI built for it (tests/test_the_deploy_installs_the_frontend_ci_built.py)
+    assert 'DEPLOY_SHA=$DEPLOY_SHA PREBUILT_FRONTEND=/opt/literev-frontend-ci bash deploy.sh' in deploy
     rollback = text[text.index("- name: Roll back when the smoke test fails"):]
     assert "if: failure() && steps.deploy.outcome == 'success' && steps.smoke.outcome == 'failure'" in rollback
     assert "bash deploy.sh --rollback" in rollback

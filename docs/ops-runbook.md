@@ -1599,10 +1599,19 @@ saw. A rebuilt server has a new key: update `DEPLOY_HOST_KEY` with it, or every 
 `timeout-minutes` 60 for CI, 45 for the deploy and the server command. The server command's
 `migrate` runs Alembic with the API's venv; its `set-s2-key` option is gone.
 
-**Still to do (WP-34).** The frontend is still built on the server (`npm ci`, `vite build`):
-building it in CI and copying `dist/` is the next step. The server command's free `custom`
-option stays, run by the repository owner only: a private repository on the current GitHub
-plan offers no required reviewer on an environment.
+**The frontend built by CI (WP-34).** The CI job keeps the `dist/` it built and tested on a
+push to `main`, stamped with its commit (`dist/.literev-build-sha`, artifact `frontend-dist`,
+kept 7 days); the deploy job copies it to `/opt/literev-frontend-ci` on the server and passes
+`PREBUILT_FRONTEND=/opt/literev-frontend-ci` to `deploy.sh`. Step 4 takes it as it is, with no
+`npm` on the server, when its stamp is the commit just checked out (log line `OK - le frontend
+construit par CI pour <sha>`); otherwise, and always for the manual `deploy` command, it builds
+on the server as before (`NOTE - pas de frontend construit par CI`). The stamp never reaches
+nginx: step 6 copies `dist/*`, without hidden files. The `frontend_build` block is pinned by
+`tests/test_the_deploy_installs_the_frontend_ci_built.py`.
+
+**What stays.** The server command's free `custom` option, run by the repository owner only: a
+private repository on the current GitHub plan offers no required reviewer on an environment.
+Node stays installed on the server for the manual `deploy` command and a fallback build.
 
 ## 25. The server is closed to passwords, behind a firewall, and backed up every night (3 November 2026)
 
