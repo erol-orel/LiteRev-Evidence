@@ -52,7 +52,7 @@ def _golden_stored(source: str) -> list[dict]:
 PANEL_NAMES = {"pubmed": "PubMed", "openalex": "OpenAlex", "crossref": "Crossref", "europepmc": "EuropePMC",
                "preprints": "Preprints"}
 #: The sources whose fetcher both callers now share.
-MOVED = ("openalex",)
+MOVED = ("openalex", "europepmc", "preprints")
 
 
 @pytest.fixture()
@@ -142,6 +142,31 @@ def test_a_refused_first_page_is_handed_back_before_it_is_read(monkeypatch):
     assert refused.value.response.status_code == 400
     with pytest.raises(requests.HTTPError):
         SRC.fetch_openalex("a AND b", "*", 5)
+
+
+# ── Europe PMC and its preprint facet ────────────────────────────────────────
+@pytest.mark.parametrize("source", ["europepmc", "preprints"])
+def test_the_europepmc_parser_gives_what_the_populate_ingested(source):
+    """On the answers to the populate's own requests: the PMC identifier, else the PMID,
+    else the DOI (the facet: Europe PMC's own identifier, else the DOI), the abstract
+    without its HTML, the year whether a string or a number."""
+    pp = source == "preprints"
+    assert _replayed(source, lambda r: SRC.europepmc_page(r.json(), pp)) == _golden_stored(source)
+
+
+def test_the_europepmc_cursor_turns_until_it_stops_moving(monkeypatch):
+    """The cursor the populate follows is the one Europe PMC gives (`nextCursorMark`); the
+    last page gives none."""
+    import requests
+    wire = RecordedSources()
+    monkeypatch.setattr(requests, "get", wire.get)
+    first = SRC.fetch_europepmc('"avian influenza" AND workers', "*", 4)
+    assert first.raw_count == 4 and first.next_cursor == "m4" and first.total == 321
+    last = SRC.fetch_europepmc('"avian influenza" AND workers', first.next_cursor, 4)
+    assert last.raw_count == 2 and last.next_cursor is None
+    assert [c[2]["cursorMark"] for c in wire.calls] == ["*", "m4"]
+    assert all(c[2]["resultType"] == "core" and "sort" not in c[2] for c in wire.calls), (
+        "core carries the abstract; Europe PMC ranks by relevance without a sort")
 
 
 # ── Both callers, the same answers ───────────────────────────────────────────

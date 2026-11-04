@@ -82,7 +82,7 @@ from .search import (
 from .sources import (
     NCBI_ESEARCH_CEILING,
     RefusedPage,
-    epmc_send,
+    fetch_europepmc,
     fetch_openalex,
     openalex_page,
     _NCBI_LAST,
@@ -3111,61 +3111,19 @@ def _run_user_scenario_populate(
             while _ep_fetched < _ep_limit:
                 if _budget_exhausted():
                     break  # budget fédération dépassé - on arrête de paginer
-                ep_resp = _with_retries(lambda _ep_cursor_mark=_ep_cursor_mark: epmc_send(
-                    _requests,
-                    # Pas de tri par date : on laisse le tri par PERTINENCE (défaut Europe PMC)
-                    # → au plafond de 2000, on garde les plus pertinents et non les plus récents.
-                    # Une stratégie longue part en POST : dans une URL, leur serveur répond 503
-                    # (cf. EPMC_POST_ABOVE_ENCODED), et aucun nouvel essai n'y changeait rien.
-                    {"query": _epmc_q, "format": "json", "pageSize": _ep_page_size,
-                     "resultType": "core",
-                     "cursorMark": _ep_cursor_mark},
-                    timeout=20,
-                ), "Europe PMC")
-                ep_resp.raise_for_status()
-                _ep_data = ep_resp.json()
-                _note_total("europepmc", _ep_data.get("hitCount"))
-                _ep_results = _ep_data.get("resultList", {}).get("result", [])
-                if not _ep_results:
+                # La requête et la lecture de la réponse sont celles du panneau en direct
+                # (`fetch_europepmc`, api/sources.py). Pas de tri par date : la PERTINENCE
+                # (défaut d'Europe PMC), au plafond on garde les plus pertinents. Une
+                # stratégie longue part en POST : dans une URL, leur serveur répond 503
+                # (cf. EPMC_POST_ABOVE_ENCODED), et aucun nouvel essai n'y changeait rien.
+                _ep_got = fetch_europepmc(_epmc_q, _ep_cursor_mark, _ep_page_size, send=_with_retries)
+                _note_total("europepmc", _ep_got.total)
+                if not _ep_got.raw_count:
                     break
-                for res in _ep_results:
-                    pmid = res.get("pmid")
-                    pmcid = res.get("pmcid")
-                    doi = _normalize_doi(res.get("doi"))
-                    ext_id = pmcid or pmid or doi
-                    title = res.get("title") or ""
-                    if not ext_id or not title:
-                        continue
-                    abstract = res.get("abstractText")
-                    if abstract and abstract.startswith("<"):
-                        try:
-                            import xml.etree.ElementTree as _ET2
-                            abstract = "".join(_ET2.fromstring(f"<root>{abstract}</root>").itertext()).strip()
-                        except Exception:
-                            pass
-                    year = None
-                    yt = res.get("pubYear")
-                    if yt and str(yt).isdigit():
-                        year = int(yt)
-                    url = (f"https://europepmc.org/article/{pmcid or pmid}" if (pmcid or pmid)
-                           else (f"https://doi.org/{doi}" if doi else None))
-                    content_text = f"{title}\n\n{abstract or ''}".strip()
-                    if len(content_text) < 30:
-                        continue
-                    try:
-                        doc_id, _new = _ingest_doc_direct(
-                            source="europepmc", title=title, abstract=abstract or None,
-                            year=year, url=url, external_id=ext_id, doi=doi,
-                        )
-                        _link_to_scenario(doc_id, boolean_native=True, source="europepmc")   # source-union
-                        if _new:
-                            count += 1
-                            _inc("europepmc")
-                    except Exception:
-                        _inc("europepmc", 0, 1)
-                _ep_fetched += len(_ep_results)
-                _ep_next_cursor = _ep_data.get("nextCursorMark")
-                if not _ep_next_cursor or _ep_next_cursor == _ep_cursor_mark or len(_ep_results) < _ep_page_size or _ep_fetched >= _ep_limit:
+                count += _ingest_parsed("europepmc", _ep_got.records, boolean_native=True)   # source-union
+                _ep_fetched += _ep_got.raw_count
+                _ep_next_cursor = _ep_got.next_cursor
+                if not _ep_next_cursor or _ep_next_cursor == _ep_cursor_mark or _ep_got.raw_count < _ep_page_size or _ep_fetched >= _ep_limit:
                     break
                 _ep_cursor_mark = _ep_next_cursor
                 _note_pos(_ep_cursor_mark, _ep_fetched)
@@ -3190,59 +3148,18 @@ def _run_user_scenario_populate(
             while _pp_fetched < _cap_strategy:
                 if _budget_exhausted():
                     break  # budget fédération dépassé
-                _pp_resp = _with_retries(lambda _pp_cursor=_pp_cursor: epmc_send(
-                    _requests,
-                    # Par PERTINENCE (le tri par défaut d'Europe PMC), comme toutes les bases
-                    # qui le permettent : au plafond, on garde les préprints les plus
-                    # pertinents. Triés par date, on gardait les plus récents.
-                    {"query": _pp_query, "format": "json", "pageSize": 100,
-                     "resultType": "core", "cursorMark": _pp_cursor},
-                    timeout=20,
-                ), "Europe PMC preprints")
-                _pp_resp.raise_for_status()
-                _pp_data = _pp_resp.json()
+                # Par PERTINENCE (le tri par défaut d'Europe PMC), comme toutes les bases qui
+                # le permettent : au plafond, on garde les préprints les plus pertinents. La
+                # requête et la lecture sont celles du panneau (`fetch_europepmc`).
+                _pp_got = fetch_europepmc(_pp_query, _pp_cursor, 100, preprints=True, send=_with_retries)
                 # Le total annoncé : au plafond, la carte dit « n / total » et « plafonnée ».
-                _note_total("preprints", _pp_data.get("hitCount"))
-                _pp_results = _pp_data.get("resultList", {}).get("result", [])
-                if not _pp_results:
+                _note_total("preprints", _pp_got.total)
+                if not _pp_got.raw_count:
                     break
-                for res in _pp_results:
-                    doi = _normalize_doi(res.get("doi"))
-                    ext_id = res.get("id") or doi
-                    title = res.get("title") or ""
-                    if not ext_id or not title:
-                        continue
-                    abstract = res.get("abstractText")
-                    if abstract and abstract.startswith("<"):
-                        try:
-                            import xml.etree.ElementTree as _ET3
-                            abstract = "".join(_ET3.fromstring(f"<root>{abstract}</root>").itertext()).strip()
-                        except Exception:
-                            pass
-                    year = None
-                    yt = res.get("pubYear")
-                    if yt and str(yt).isdigit():
-                        year = int(yt)
-                    url = (f"https://europepmc.org/article/{res.get('source','PPR')}/{res.get('id')}"
-                           if res.get("id") else (f"https://doi.org/{doi}" if doi else None))
-                    content_text = f"{title}\n\n{abstract or ''}".strip()
-                    if len(content_text) < 30:
-                        continue
-                    try:
-                        doc_id, _new = _ingest_doc_direct(
-                            source="preprint", title=title, abstract=abstract or None,
-                            year=year, url=url, external_id=ext_id, doi=doi,
-                            source_type="preprint",
-                        )
-                        _link_to_scenario(doc_id, boolean_native=True, source="preprint")   # source-union
-                        if _new:
-                            count += 1
-                            _inc("preprint")
-                    except Exception:
-                        _inc("preprint", 0, 1)
-                _pp_fetched += len(_pp_results)
-                _pp_next = _pp_data.get("nextCursorMark")
-                if not _pp_next or _pp_next == _pp_cursor or len(_pp_results) < 100:
+                count += _ingest_parsed("preprint", _pp_got.records, boolean_native=True)   # source-union
+                _pp_fetched += _pp_got.raw_count
+                _pp_next = _pp_got.next_cursor
+                if not _pp_next or _pp_next == _pp_cursor or _pp_got.raw_count < 100:
                     break
                 _pp_cursor = _pp_next
                 _note_pos(_pp_cursor, _pp_fetched)

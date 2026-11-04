@@ -99,8 +99,8 @@ def test_the_fetcher_that_writes_under_another_name_is_mapped():
 def test_the_mapping_matches_what_the_fetchers_actually_write():
     """Épingle la correspondance contre le CODE, pour qu'un fetcher renommé la casse ici.
 
-    `_fetch_preprints` passe `source="preprint"`."""
-    assert 'source="preprint"' in SRC, (
+    `_fetch_preprints` ingère sous `source="preprint"` (`_ingest_parsed("preprint", ...)`)."""
+    assert 'source="preprint"' in SRC or '_ingest_parsed("preprint"' in SRC, (
         "le fetcher préprints n'écrit plus sous « preprint » : la correspondance "
         "SOURCE_RECORD_KEYS doit suivre")
     assert set(SOURCE_RECORD_KEYS) == {"preprints"}, (

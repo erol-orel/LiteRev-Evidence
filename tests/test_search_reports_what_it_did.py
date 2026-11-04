@@ -153,7 +153,8 @@ def test_the_live_fetchers_no_longer_swallow_their_own_failure():
     from api import sources as S
     # La requête d'une source que le panneau partage avec le populate est faite par le
     # fetcher partagé (WP-32) : c'est lui qui regarde le code HTTP.
-    shared = {"_live_fetch_openalex": S.fetch_openalex}
+    shared = {"_live_fetch_openalex": S.fetch_openalex, "_live_fetch_europepmc": S.fetch_europepmc,
+              "_live_fetch_preprints": S.fetch_europepmc}
     for fn in (S._live_fetch_openalex, S._live_fetch_crossref,
                S._live_fetch_europepmc, S._live_fetch_preprints):
         src = inspect.getsource(fn)

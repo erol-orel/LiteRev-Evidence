@@ -247,4 +247,8 @@ def test_every_page_loop_goes_through_the_retry_helper():
                  "_fetch_openaire", "_fetch_core", "_fetch_semantic_scholar"):
         assert name in fetchers, name
         calls = {ast.unparse(c.func) for c in ast.walk(fetchers[name]) if isinstance(c, ast.Call)}
-        assert "_with_retries" in calls, f"{name} ne réessaie pas une page en échec"
+        # Ou passé au fetcher partagé avec le panneau en direct (`send=`, api/sources.py,
+        # WP-32), qui fait passer chacune de ses requêtes par lui.
+        sent = {ast.unparse(k.value) for c in ast.walk(fetchers[name]) if isinstance(c, ast.Call)
+                for k in c.keywords if k.arg == "send"}
+        assert "_with_retries" in calls | sent, f"{name} ne réessaie pas une page en échec"

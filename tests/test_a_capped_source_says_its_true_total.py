@@ -35,7 +35,7 @@ SRC = inspect.getsource(_run_user_scenario_populate)
 TREE = ast.parse(textwrap.dedent(SRC))
 #: The sources whose page the populate reads through the fetcher it shares with the live
 #: panel (`api/sources.py`, WP-32), and the reader that takes the total out of the answer.
-SHARED_PAGE_READERS = {"openalex": "openalex_page"}
+SHARED_PAGE_READERS = {"openalex": "openalex_page", "europepmc": "europepmc_page"}
 
 
 # ── Les chiffres ─────────────────────────────────────────────────────────────
@@ -213,6 +213,8 @@ def test_the_three_capped_sources_are_asked_by_relevance_and_the_note_says_so():
     _i = SRC.index("def _fetch_europepmc")
     assert '"sort"' not in SRC[_i:SRC.index("def _fetch_preprints")], (
         "un tri a été ajouté à Europe PMC : la note doit le dire")
+    assert "fetch_europepmc(" in SRC[_i:SRC.index("def _fetch_preprints")]
+    assert '"sort"' not in inspect.getsource(S.fetch_europepmc), "un tri a été ajouté à Europe PMC"
     for loc in ("fr", "en"):
         line = next(l for l in (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts")
                     .read_text(encoding="utf-8").splitlines() if "cappedNote:" in l)

@@ -742,67 +742,101 @@ def _live_fetch_crossref(query: str, max_results: int) -> list[dict]:
     return results
 
 
-def _live_fetch_europepmc(query: str, max_results: int) -> list[dict]:
+def europepmc_abstract(abstract):
+    """An Europe PMC abstract without its HTML (`<h4>Background</h4>...`), read as text; as
+    given when it does not read as markup. PURE."""
+    if abstract and abstract.startswith("<"):
+        try:
+            import xml.etree.ElementTree as _ET
+            abstract = "".join(_ET.fromstring(f"<root>{abstract}</root>").itertext()).strip()
+        except Exception:                                    # noqa: BLE001 - kept as given
+            pass
+    return abstract
+
+
+def parse_europepmc(payload: dict, preprints: bool = False) -> list[dict]:
+    """Europe PMC /search (resultType core) → records. `external_id` is the PMC identifier,
+    else the PMID, else the DOI; for the preprint facet (`preprints`), Europe PMC's own
+    identifier (PPR...), else the DOI. A record without one or without a title is left
+    out. `authors` (the first five) and `journal` are read for the live panel; the populate
+    does not store them. PURE."""
+    out: list[dict] = []
+    for res in payload.get("resultList", {}).get("result", []):
+        doi = _normalize_doi(res.get("doi"))
+        pmid, pmcid = res.get("pmid"), res.get("pmcid")
+        ext_id = (res.get("id") or doi) if preprints else (pmcid or pmid or doi)
+        title = res.get("title") or ""
+        if not ext_id or not title:
+            continue
+        yt = res.get("pubYear")
+        if preprints:
+            url = (f"https://europepmc.org/article/{res.get('source','PPR')}/{res.get('id')}"
+                   if res.get("id") else (f"https://doi.org/{doi}" if doi else None))
+        else:
+            url = (f"https://europepmc.org/article/{pmcid or pmid}" if (pmcid or pmid)
+                   else (f"https://doi.org/{doi}" if doi else None))
+        out.append({
+            "title": title,
+            "abstract": europepmc_abstract(res.get("abstractText")) or None,
+            "year": int(yt) if yt and str(yt).isdigit() else None,
+            "url": url,
+            "doi": doi,
+            "external_id": ext_id,
+            "source_type": "preprint" if preprints else "article",
+            "authors": res.get("authorString", "").split(", ")[:5] if res.get("authorString") else [],
+            "journal": res.get("journalTitle") or ("Preprint" if preprints else None),
+        })
+    return out
+
+
+def europepmc_page(payload: dict, preprints: bool = False) -> SourcePage:
+    """One answer of Europe PMC: its records, `hitCount`, `nextCursorMark`. PURE."""
+    return SourcePage(parse_europepmc(payload, preprints), _as_total(payload.get("hitCount")),
+                      payload.get("nextCursorMark"), len(payload.get("resultList", {}).get("result", [])))
+
+
+def fetch_europepmc(query: str, cursor: Any = "*", size: int = 25, *, preprints: bool = False,
+                    send=None, timeout: float = 20) -> SourcePage:
+    """One page of Europe PMC for `query`, sent as given (`europepmc_source_query`, and for
+    the preprint facet `(...) AND (SRC:PPR)`): `cursor` is its `cursorMark` ("*" for the
+    first page), `size` its `pageSize`. `resultType=core`, the one that carries the
+    abstract. No `sort`: Europe PMC ranks by relevance by default, and `sort=RELEVANCE` is
+    a value it refuses with an empty list. A long query goes in a POST body (`epmc_send`).
+    Raises for an HTTP error: a 429 or a 500 is not "no results"."""
     import requests as _req
-    results = []
+    params = {"query": query, "format": "json", "pageSize": size, "resultType": "core", "cursorMark": cursor}
+    resp = _send(send, lambda: epmc_send(_req, params, timeout=timeout),
+                 "Europe PMC preprints" if preprints else "Europe PMC")
+    resp.raise_for_status()
+    return europepmc_page(resp.json(), preprints)
+
+
+def _live_fetch_europepmc(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of Europe PMC, and the total it announces. `query` is the one
+    `live_source_queries` builds, the populate's (`europepmc_source_query`, without
+    PubMed's field tags)."""
     try:
-        # NB : ne PAS passer sort=RELEVANCE - c'est une valeur invalide pour
-        # EuropePMC qui renvoie alors une liste vide. Sans 'sort', l'API trie
-        # par pertinence par défaut.
-        r = epmc_send(_req, {
-            # Sans les tags de champ de PubMed, qu'Europe PMC apparie comme du texte.
-            "query": epmc_query(query), "resultType": "lite",
-            "pageSize": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "format": "json"
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("resultList", {}).get("result", []):
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": item.get("abstractText"),
-                "doi": item.get("doi"),
-                "year": int(item["pubYear"]) if item.get("pubYear", "").isdigit() else None,
-                "authors": item.get("authorString", "").split(", ")[:5] if item.get("authorString") else [],
-                "journal": item.get("journalTitle"),
-                "url": f"https://europepmc.org/article/{item.get('source','')}/{item.get('id','')}",
-                "external_id": item.get("id"),
-                "source_name": "EuropePMC",
-            })
+        page = fetch_europepmc(query, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=10)
     except Exception as _e:
-        logger.warning(f"_live_fetch_europepmc error: {_e}")
+        logger.warning(f"_live_fetch_europepmc error: {redact_keys(_e)[:300]}")
         raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
+    return [_panel_record(r, "EuropePMC") for r in page.records], page.total
 
 
-def _live_fetch_preprints(query: str, max_results: int) -> list[dict]:
+def _live_fetch_preprints(query: str, max_results: int) -> tuple[list[dict], int | None]:
     """Préprints (bioRxiv, medRxiv, Research Square, …) via Europe PMC (filtre SRC:PPR).
     Europe PMC indexe les préprints AVEC recherche plein-texte par mots-clés - au
     contraire de l'API biorxiv (dates/DOI uniquement) qu'utilisaient les anciens
-    scanners medRxiv/bioRxiv (peu/pas de résultats)."""
-    import requests as _req
-    results = []
+    scanners medRxiv/bioRxiv (peu/pas de résultats). `query` porte déjà la restriction à
+    la collection des préprints (`live_source_queries`), comme celle du populate : le
+    panneau l'ajoutait une seconde fois."""
     try:
-        r = epmc_send(_req, {
-            "query": f"({epmc_query(query)}) AND (SRC:PPR)", "resultType": "lite",
-            "pageSize": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), "format": "json",
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("resultList", {}).get("result", []):
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": item.get("abstractText"),
-                "doi": item.get("doi"),
-                "year": int(item["pubYear"]) if item.get("pubYear", "").isdigit() else None,
-                "authors": item.get("authorString", "").split(", ")[:5] if item.get("authorString") else [],
-                "journal": item.get("journalTitle") or "Preprint",
-                "url": f"https://europepmc.org/article/{item.get('source','PPR')}/{item.get('id','')}",
-                "external_id": item.get("id"),
-                "source_name": "Preprints",
-            })
+        page = fetch_europepmc(query, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), preprints=True,
+                               timeout=10)
     except Exception as _e:
-        logger.warning(f"_live_fetch_preprints error: {_e}")
+        logger.warning(f"_live_fetch_preprints error: {redact_keys(_e)[:300]}")
         raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
+    return [_panel_record(r, "Preprints") for r in page.records], page.total
 
 
 def _live_dedup_key(result: dict) -> str | None:
