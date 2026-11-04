@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ReviewTab, ScenarioDetailPage } from "./ScenarioDetailPage";
+import { ScenarioDetailPage } from "./ScenarioDetailPage";
+import { ReviewTab } from "./scenario/review/ReviewTab";
 import { LanguageProvider, useI18n } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { fr } from "../i18n/locales/fr";

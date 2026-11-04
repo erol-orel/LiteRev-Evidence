@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ReviewTab } from "./ScenarioDetailPage";
+import { ReviewTab } from "./scenario/review/ReviewTab";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { pollJob, type PollOptions, type PollOutcome } from "../lib/poll";
 

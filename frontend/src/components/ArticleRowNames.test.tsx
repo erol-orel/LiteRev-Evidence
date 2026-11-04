@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { ArticleRow } from "./ScenarioDetailPage";
+import { ArticleRow } from "./scenario/review/ArticleRow";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { fr } from "../i18n/locales/fr";

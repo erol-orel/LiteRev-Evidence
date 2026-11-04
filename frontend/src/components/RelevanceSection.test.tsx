@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ReviewTab } from "./ScenarioDetailPage";
+import { ReviewTab } from "./scenario/review/ReviewTab";
 import { ReadinessStrip } from "./ReadinessStrip";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
