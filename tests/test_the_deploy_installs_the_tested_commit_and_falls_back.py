@@ -122,6 +122,38 @@ def test_relaunched_by_an_older_deploy_script_the_replaced_commit_is_orig_head(r
     assert (repos["tmp"] / "prev").read_text().strip() == repos["A"]
 
 
+def _checkout_with_refusals(repos, refusals: int, **env) -> subprocess.CompletedProcess:
+    """The block, with a `git` whose first `refusals` fetches GitHub refuses."""
+    prev, count = repos["tmp"] / "prev", repos["tmp"] / "fetches"
+    count.write_text("0")
+    fake_git = (
+        "git() {\n"
+        "  if [ \"$1\" = fetch ]; then\n"
+        f"    n=$(( $(cat {count}) + 1 )); echo $n > {count}\n"
+        f"    if [ $n -le {refusals} ]; then echo 'git@github.com: Permission denied (publickey).' >&2; return 128; fi\n"
+        "  fi\n"
+        "  command git \"$@\"\n"
+        "}\n")
+    script = (f'set -euo pipefail\nPREV_FILE="{prev}"\n' + fake_git + _block("deploy_commit")
+              + '\ncheckout_deploy_target\n')
+    return _run(script, env={"DEPLOY_FETCH_WAIT": "0", **env}, cwd=repos["server"])
+
+
+def test_a_fetch_github_refuses_is_tried_again(repos):
+    r = _checkout_with_refusals(repos, 2, DEPLOY_SHA=repos["B"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.count("nouvel essai") == 2
+    assert _git(repos["server"], "rev-parse", "HEAD") == repos["B"]
+
+
+def test_a_fetch_refused_every_time_deploys_nothing(repos):
+    r = _checkout_with_refusals(repos, 99, DEPLOY_SHA=repos["B"], DEPLOY_FETCH_TRIES="3")
+    assert r.returncode != 0
+    assert "refusé 3 fois" in r.stdout and "rien n'est déployé" in r.stdout
+    assert _git(repos["server"], "rev-parse", "HEAD") == repos["A"]
+    assert (repos["tmp"] / "fetches").read_text().strip() == "3"
+
+
 def test_the_note_survives_the_re_exec(repos):
     r = _checkout(repos, DEPLOY_SHA=repos["C"], DEPLOY_PREV_SHA=repos["B"], DEPLOY_REEXEC="1")
     assert r.returncode == 0, r.stdout + r.stderr
