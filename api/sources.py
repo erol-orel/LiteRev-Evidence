@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import re
 import threading as _threading_ncbi
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import Depends, Query, Request
 from requests import HTTPError as _HTTPError
@@ -462,6 +462,65 @@ LIVE_PREVIEW_SOURCES = 5
 LIVE_INGEST_MAX_RECORDS = LIVE_PREVIEW_MAX_PER_SOURCE * LIVE_PREVIEW_SOURCES
 
 
+# ── Fetchers written once: the live panel and the populate (WP-32) ────────────
+# PubMed, OpenAlex, Crossref, Europe PMC and its preprint facet were each fetched twice,
+# once by the live panel and once by the populate, with their own request and their own
+# parser, and the copies answered different questions (audit A2-12): the panel showed
+# OpenAlex without the abstract the populate rebuilds, under an identifier the library
+# never stores, and counted the records it had fetched where the populate read the total
+# each API announces. Each source now has one `fetch_<source>(query, cursor, size)` that
+# makes the request and one pure `parse_<source>` that reads the answer, beside the six
+# parsers of the other sources; the panel calls the fetcher for one page, the populate's
+# paging loop calls it page after page. Where the two copies disagreed, the populate's
+# side was kept. `tests/test_fetchers_are_written_once.py` pins both callers to them.
+class SourcePage(NamedTuple):
+    """One page of a source, as both callers read it."""
+    #: The records of the page, parsed by `parse_<source>`, in the order of the answer.
+    records: list[dict]
+    #: The total the API announces for the query (its site's counter), None when it
+    #: announces none or one that does not read as a count.
+    total: int | None
+    #: Where the next page starts, as the API says it (a cursor), None when it says none.
+    next_cursor: Any
+    #: How many items the page held before parsing: what a paging loop counts and stops on.
+    raw_count: int
+
+
+class RefusedPage(Exception):
+    """Raised by a caller's `send` to take back an answer before the fetcher reads it: the
+    populate cuts a query that OpenAlex refuses in two and asks again, instead of failing
+    the source on the refusal (`_bisect_boolean`)."""
+
+    def __init__(self, response):
+        super().__init__(f"HTTP {getattr(response, 'status_code', None)}")
+        self.response = response
+
+
+def _send(send, request, label: str):
+    """The answer to `request()`: directly, or through the caller's `send(request, label)`,
+    which is how the populate adds its bounded retries (`_with_retries`)."""
+    return request() if send is None else send(request, label)
+
+
+def _as_total(value) -> int | None:
+    """An announced total as a count, or None: the populate's `_note_total` reads it the
+    same way (an integer, never negative)."""
+    try:
+        total = int(value)
+    except (TypeError, ValueError):
+        return None
+    return total if total >= 0 else None
+
+
+#: The fields of a record that the live panel shows and sends back to be ingested.
+_PANEL_FIELDS = ("title", "abstract", "doi", "year", "authors", "journal", "url", "external_id")
+
+
+def _panel_record(rec: dict, source_name: str) -> dict:
+    """A parsed record as the live panel lists it: its fields, and the source it came from."""
+    return {**{k: rec.get(k) for k in _PANEL_FIELDS}, "source_name": source_name}
+
+
 def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
     """Fetch from PubMed eSearch+eSummary.
 
@@ -552,52 +611,106 @@ def openalex_params(params: dict | None = None) -> dict:
     return out
 
 
-def _live_fetch_openalex(query: str, max_results: int, param: str | None = None) -> list[dict]:
-    """`param` says how `query` travels, as in the populate (`openalex_source_query`):
-    `title_and_abstract`, the `title_and_abstract.search` filter, which takes the boolean;
-    `search`, the default search (title, abstract and full text), `query` sent as given.
-    Absent, `query` is free text and its keyword bag goes to `search`. The panel sent eight
-    keywords where the search sends the clean boolean, and previewed another question
-    (audit A2-04)."""
-    import requests as _req
-    results = []
+#: How `fetch_openalex` sends its query: through the `title_and_abstract.search` filter,
+#: which takes the boolean (paged by cursor); through the default search, title, abstract
+#: and full text (paged by cursor); or through the default search ranked by relevance,
+#: paged by page number (the populate's full-text pass, kept to its ranked cap).
+OPENALEX_MODES = ("title_and_abstract", "search", "relevance")
+
+
+def openalex_abstract(inverted_index) -> str | None:
+    """The abstract OpenAlex gives as an inverted index ({word: [positions]}), rebuilt:
+    each word at each of its positions, in position order. None when there is none. The
+    live panel showed no abstract at all, where the populate rebuilt it. PURE."""
+    if not inverted_index:
+        return None
     try:
-        if param == "title_and_abstract":
-            # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
-            _q_params = {"filter": "title_and_abstract.search:" + query.replace(",", " ")}
-        elif param == "search":
-            _q_params = {"search": query}
-        else:
-            _q_params = {"search": _plain_keywords(query) or query}
-        r = _req.get("https://api.openalex.org/works", params=openalex_params({
-            **_q_params, "per-page": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "select": "id,title,abstract_inverted_index,doi,publication_year,authorships,primary_location,open_access"
-        }), headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("results", []):
-            doi = item.get("doi", "")
-            if doi and doi.startswith("https://doi.org/"):
-                doi = doi[len("https://doi.org/"):]
-            loc = item.get("primary_location") or {}
-            source = loc.get("source") or {}
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": doi or None,
-                "year": item.get("publication_year"),
-                "authors": [a.get("author", {}).get("display_name", "") for a in item.get("authorships", [])[:5]],
-                "journal": source.get("display_name"),
-                "url": item.get("id"),
-                "external_id": item.get("id"),
-                "source_name": "OpenAlex",
-            })
+        words = {}
+        for w, positions in inverted_index.items():
+            for pos in positions:
+                words[pos] = w
+        return " ".join([words[i] for i in sorted(words.keys())]) or None
+    except Exception:                                        # noqa: BLE001 - an index that does not read
+        return None
+
+
+def parse_openalex(payload: dict) -> list[dict]:
+    """OpenAlex /works → records. `external_id` is the work's short identifier (W...), the
+    one the library stores; `url` its DOI, else its OpenAlex page. A work without an
+    identifier or a title is left out. `authors` (the first five) and `journal` are read
+    for the live panel; the populate does not store them. PURE."""
+    out: list[dict] = []
+    for work in payload.get("results") or []:
+        ext_id = work.get("id", "").split("/")[-1]
+        title = work.get("title") or ""
+        if not ext_id or not title:
+            continue
+        doi = _normalize_doi(work.get("doi"))
+        loc = work.get("primary_location") or {}
+        out.append({
+            "title": title,
+            "abstract": openalex_abstract(work.get("abstract_inverted_index")),
+            "year": work.get("publication_year"),
+            "url": doi or f"https://openalex.org/{ext_id}",
+            "doi": doi,
+            "external_id": ext_id,
+            "source_type": "article",
+            "authors": [((a or {}).get("author") or {}).get("display_name", "")
+                        for a in (work.get("authorships") or [])[:5]],
+            "journal": (loc.get("source") or {}).get("display_name"),
+        })
+    return out
+
+
+def openalex_page(payload: dict) -> SourcePage:
+    """One answer of OpenAlex: its works, `meta.count`, `meta.next_cursor`. PURE."""
+    meta = payload.get("meta") or {}
+    return SourcePage(parse_openalex(payload), _as_total(meta.get("count")), meta.get("next_cursor"),
+                      len(payload.get("results") or []))
+
+
+def fetch_openalex(query: str, cursor: Any = "*", size: int = 25, *, mode: str = "title_and_abstract",
+                   send=None, timeout: float = 20) -> SourcePage:
+    """One page of OpenAlex for `query`, sent as `mode` says (`OPENALEX_MODES`): `cursor` is
+    OpenAlex's cursor ("*" for the first page), or the page number in mode `relevance`;
+    `size` its `per-page`. Raises for an HTTP error: a 429 or a 500 is not "no results".
+    Through `openalex_params`: `mailto`, and the key in the URL when the server has one."""
+    import requests as _req
+    if mode == "relevance":
+        # sort=relevance_score:desc : au plafond, les plus pertinents (BM25 d'OpenAlex), pas
+        # les plus récents. `per-page`, avec un TRAIT D'UNION : `per_page` était refusé.
+        params = openalex_params({"search": query, "per-page": size, "page": cursor,
+                                  "sort": "relevance_score:desc"})
+    else:
+        # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
+        sent = ({"filter": "title_and_abstract.search:" + query.replace(",", " ")}
+                if mode == "title_and_abstract" else {"search": query})
+        params = openalex_params({**sent, "per-page": size, "cursor": cursor})
+    resp = _send(send, lambda: _req.get("https://api.openalex.org/works", params=params, timeout=timeout),
+                 "OpenAlex")
+    resp.raise_for_status()
+    return openalex_page(resp.json())
+
+
+def _live_fetch_openalex(query: str, max_results: int,
+                         param: str | None = None) -> tuple[list[dict], int | None]:
+    """The live panel's page of OpenAlex, and the total OpenAlex announces. `param` says how
+    `query` travels, as in the populate (`openalex_source_query`): `title_and_abstract`,
+    the filter, which takes the boolean; `search`, the default search, `query` sent as
+    given. Absent, `query` is free text and its keyword bag goes to `search`. The panel
+    sent eight keywords where the search sends the clean boolean (audit A2-04)."""
+    if param in ("title_and_abstract", "search"):
+        mode, q = param, query
+    else:
+        mode, q = "search", (_plain_keywords(query) or query)
+    try:
+        page = fetch_openalex(q, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), mode=mode, timeout=10)
     except Exception as _e:
-        logger.warning(f"_live_fetch_openalex error: {_e}")
-        # Caviarder AVANT de couper : la clé est le premier paramètre de l'URL que requests
-        # cite, et une coupe à 200 caractères la gardait entière en perdant ce qui suivait
-        # (audit A2-02). Même ordre dans les trois fetchers suivants et la fédération.
+        # Caviarder AVANT de couper, et avant de journaliser : la clé est un paramètre de
+        # l'URL que requests cite (audit A2-02). Même ordre dans les fetchers suivants.
+        logger.warning(f"_live_fetch_openalex error: {redact_keys(_e)[:300]}")
         raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
+    return [_panel_record(r, "OpenAlex") for r in page.records], page.total
 
 
 def _live_fetch_crossref(query: str, max_results: int) -> list[dict]:

@@ -81,7 +81,10 @@ from .search import (
 )
 from .sources import (
     NCBI_ESEARCH_CEILING,
+    RefusedPage,
     epmc_send,
+    fetch_openalex,
+    openalex_page,
     _NCBI_LAST,
     _NCBI_LOCK,
     _NCBI_MIN_INTERVAL,
@@ -2940,107 +2943,83 @@ def _run_user_scenario_populate(
                     if _budget_exhausted():
                         break  # budget fédération dépassé - on arrête de paginer
                     _oa_batch = min(200, _oa_limit - _oa_fetched)
-                    if _pass == "fulltext_top":
-                        # sort=relevance_score:desc → quand on plafonne à max_results, on
-                        # garde les 2000 LES PLUS PERTINENTS (BM25 OpenAlex) et non les plus
-                        # récents. `per-page`, avec un TRAIT D'UNION : c'est le nom du
-                        # paramètre chez OpenAlex ; `per_page` était refusé.
-                        _oa_params = openalex_params({"search": _ox_q, "per-page": _oa_batch, "page": _oa_page,
-                                                      "sort": "relevance_score:desc"})
-                    else:
-                        # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
-                        _oa_params = ({"filter": "title_and_abstract.search:" + _ox_q.replace(",", " ")}
-                                      if _pass == "scoped" else {"search": _ox_q})
-                        # `mailto`, et la clé OpenAlex quand le serveur en a une (`openalex_params`).
-                        _oa_params = openalex_params({**_oa_params, "per-page": _oa_batch,
-                                                      "cursor": _oa_cursor})
-                    oa_resp = _with_retries(lambda _oa_params=_oa_params: _requests.get("https://api.openalex.org/works",
-                                                                  params=_oa_params, timeout=20), "OpenAlex")
-                    if (_oa_fetched == 0 and 400 <= oa_resp.status_code < 500 and oa_resp.status_code != 429
-                            and _oa_depth.get(_ox_q, 0) < OPENALEX_BISECT_DEPTH):
-                        _halves = _bisect_boolean(_ox_q)
-                        if len(_halves) == 2:
-                            for _h in _halves:
-                                _oa_depth[_h] = _oa_depth.get(_ox_q, 0) + 1
-                            _share = max(1, math.ceil(_oa_limit / 2)) if _pass == "fulltext_top" else _oa_limit
-                            _passes[:0] = [(_pass, _h, _ox_native, _share) for _h in _halves]
+
+                    def _oa_send(request, label, _first=(_oa_fetched == 0)):
+                        """La page, réessayée comme toutes ; un refus (4xx) à la PREMIÈRE page
+                        d'un passage est rendu à cette boucle avant d'être lu, pour qu'elle
+                        coupe la requête en deux ou retombe sur la recherche par défaut."""
+                        _r = _with_retries(request, label)
+                        if _first and 400 <= _r.status_code < 500:
+                            raise RefusedPage(_r)
+                        return _r
+                    try:
+                        # La requête et la lecture de la réponse sont celles du panneau en
+                        # direct (`fetch_openalex`, api/sources.py) : le passage en texte
+                        # intégral trie par pertinence et page par numéro, les deux autres
+                        # suivent le curseur d'OpenAlex.
+                        _oa_got = fetch_openalex(
+                            _ox_q, _oa_page if _pass == "fulltext_top" else _oa_cursor, _oa_batch,
+                            mode={"fulltext_top": "relevance", "scoped": "title_and_abstract"}.get(_pass, "search"),
+                            send=_oa_send)
+                    except RefusedPage as _refused:
+                        oa_resp = _refused.response
+                        if (oa_resp.status_code != 429
+                                and _oa_depth.get(_ox_q, 0) < OPENALEX_BISECT_DEPTH):
+                            _halves = _bisect_boolean(_ox_q)
+                            if len(_halves) == 2:
+                                for _h in _halves:
+                                    _oa_depth[_h] = _oa_depth.get(_ox_q, 0) + 1
+                                _share = max(1, math.ceil(_oa_limit / 2)) if _pass == "fulltext_top" else _oa_limit
+                                _passes[:0] = [(_pass, _h, _ox_native, _share) for _h in _halves]
+                                with _counter_lock:
+                                    _sq = _split_queries.setdefault("openalex", [])
+                                    if _ox_q in _sq:
+                                        _sq[_sq.index(_ox_q):_sq.index(_ox_q) + 1] = _halves
+                                    else:
+                                        _sq.extend(h for h in _halves if h not in _sq)
+                                    _no_cache.add("_fetch_openalex")
+                                _oa_bisected[0] = True
+                                logger.warning(f"OpenAlex populate {scenario_id}: requête refusée ({oa_resp.status_code}, "
+                                               f"{_count_operators(_ox_q)} opérateurs) ; coupée en deux et relancée")
+                                break
+                        if _pass == "scoped":
+                            # Le filtre titre+résumé refusé : toute la recherche par défaut, et
+                            # la carte ne dit plus « titre et résumé ». Pas de mise en cache :
+                            # une relance doit retenter le filtre.
+                            logger.warning(f"OpenAlex populate {scenario_id}: filtre title_and_abstract.search "
+                                           f"refusé ({oa_resp.status_code}) ; recherche par défaut")
                             with _counter_lock:
-                                _sq = _split_queries.setdefault("openalex", [])
-                                if _ox_q in _sq:
-                                    _sq[_sq.index(_ox_q):_sq.index(_ox_q) + 1] = _halves
-                                else:
-                                    _sq.extend(h for h in _halves if h not in _sq)
+                                _title_abstract_sources.discard("openalex")
                                 _no_cache.add("_fetch_openalex")
-                            _oa_bisected[0] = True
-                            logger.warning(f"OpenAlex populate {scenario_id}: requête refusée ({oa_resp.status_code}, "
-                                           f"{_count_operators(_ox_q)} opérateurs) ; coupée en deux et relancée")
+                            _passes = [("fulltext_all", q, n, _cap_strategy)
+                                       for (k, q, n, _l) in [(_pass, _ox_q, _ox_native, _oa_limit)] + _passes
+                                       if k == "scoped"]
                             break
-                    if _pass == "scoped" and _oa_fetched == 0 and 400 <= oa_resp.status_code < 500:
-                        # Le filtre titre+résumé refusé : toute la recherche par défaut, et
-                        # la carte ne dit plus « titre et résumé ». Pas de mise en cache :
-                        # une relance doit retenter le filtre.
-                        logger.warning(f"OpenAlex populate {scenario_id}: filtre title_and_abstract.search "
-                                       f"refusé ({oa_resp.status_code}) ; recherche par défaut")
-                        with _counter_lock:
-                            _title_abstract_sources.discard("openalex")
-                            _no_cache.add("_fetch_openalex")
-                        _passes = [("fulltext_all", q, n, _cap_strategy)
-                                   for (k, q, n, _l) in [(_pass, _ox_q, _ox_native, _oa_limit)] + _passes
-                                   if k == "scoped"]
-                        break
-                    oa_resp.raise_for_status()
-                    _oa_json = oa_resp.json()
+                        oa_resp.raise_for_status()
+                        _oa_got = openalex_page(oa_resp.json())
                     # Le total de la recherche faite : celui du passage qui prend tout ; le
                     # passage en texte intégral n'en est qu'un ajout. Celui d'un booléen
                     # découpé n'est pas la somme des morceaux (ils se recoupent) : il n'est
                     # pas annoncé, comme pour DOAJ.
                     if _pass != "fulltext_top" and not _oa_split and not _oa_bisected[0]:
-                        _note_total("openalex", (_oa_json.get("meta") or {}).get("count"))
-                    _oa_results = _oa_json.get("results", [])
-                    if not _oa_results:
+                        _note_total("openalex", _oa_got.total)
+                    if not _oa_got.raw_count:
                         break
-                    for work in _oa_results:
-                        ext_id = work.get("id", "").split("/")[-1]
-                        title = work.get("title") or ""
-                        if not ext_id or not title or ext_id in _seen:
-                            continue
-                        _seen.add(ext_id)
-                        abstract = None
-                        inv = work.get("abstract_inverted_index")
-                        if inv:
-                            try:
-                                words = {}
-                                for w, positions in inv.items():
-                                    for pos in positions:
-                                        words[pos] = w
-                                abstract = " ".join([words[i] for i in sorted(words.keys())])
-                            except Exception:
-                                pass
-                        year = work.get("publication_year")
-                        doi = _normalize_doi(work.get("doi"))
-                        url = doi or f"https://openalex.org/{ext_id}"
-                        content_text = f"{title}\n\n{abstract or ''}".strip()
-                        if len(content_text) < 30:
-                            continue
-                        try:
-                            doc_id, _new = _ingest_doc_direct(
-                                source="openalex", title=title, abstract=abstract or None,
-                                year=year, url=url, external_id=ext_id, doi=doi,
-                            )
-                            _link_to_scenario(doc_id, boolean_native=_ox_native, source="openalex")   # source-union si booléen
-                            if _new:
-                                count += 1
-                                _inc("openalex")
-                        except Exception:
-                            _inc("openalex", 0, 1)
-                    _oa_fetched += len(_oa_results)
-                    _oa_total[0] += len(_oa_results)
+                    # Une notice rendue par les deux passages n'est ingérée qu'une fois.
+                    _oa_docs = []
+                    for _d in _oa_got.records:
+                        if _d["external_id"] not in _seen:
+                            _seen.add(_d["external_id"])
+                            _oa_docs.append(_d)
+                    count += _ingest_parsed("openalex", _oa_docs, boolean_native=_ox_native)  # source-union si booléen
+                    _oa_fetched += _oa_got.raw_count
+                    _oa_total[0] += _oa_got.raw_count
                     if _pass == "fulltext_top":
-                        if len(_oa_results) < _oa_batch or _oa_fetched >= _oa_limit:
+                        if _oa_got.raw_count < _oa_batch or _oa_fetched >= _oa_limit:
                             break
                         _oa_page += 1
                     else:
-                        _oa_cursor = (_oa_json.get("meta") or {}).get("next_cursor")
+                        _oa_cursor = _oa_got.next_cursor
                         if not _oa_cursor or _oa_fetched >= _oa_limit:
                             break
                     _note_pos(json.dumps({"kind": _pass, "q": _ox_q, "cursor": _oa_cursor,
@@ -3048,7 +3027,8 @@ def _run_user_scenario_populate(
                               _oa_total[0])
                     _time.sleep(0.3)
         except Exception as _e:
-            logger.warning(f"OpenAlex populate {scenario_id}: {_e}")
+            # Caviardée : l'erreur de requests cite l'URL, qui porte la clé d'OpenAlex.
+            logger.warning(f"OpenAlex populate {scenario_id}: {redact_keys(_e)}")
             _mark_source_error(_e)
         return ("openalex", count)
 

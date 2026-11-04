@@ -151,12 +151,18 @@ def test_no_outcomes_given_leaves_the_old_shape_intact():
 def test_the_live_fetchers_no_longer_swallow_their_own_failure():
     import inspect
     from api import sources as S
+    # La requête d'une source que le panneau partage avec le populate est faite par le
+    # fetcher partagé (WP-32) : c'est lui qui regarde le code HTTP.
+    shared = {"_live_fetch_openalex": S.fetch_openalex}
     for fn in (S._live_fetch_openalex, S._live_fetch_crossref,
                S._live_fetch_europepmc, S._live_fetch_preprints):
         src = inspect.getsource(fn)
         assert "raise SourceFetchError" in src, (
             f"{fn.__name__} avale encore son exception : la branche `error` de "
             "l'appelant ne peut pas s'allumer et l'échec se lit « aucun résultat »")
+        if fn.__name__ in shared:
+            assert f"{shared[fn.__name__].__name__}(" in src, fn.__name__
+            src = inspect.getsource(shared[fn.__name__])
         assert "raise_for_status()" in src, (
             f"{fn.__name__} ne regarde pas le code HTTP : un 429 se lit « aucun résultat »")
 

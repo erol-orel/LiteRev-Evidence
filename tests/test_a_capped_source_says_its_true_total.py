@@ -26,12 +26,16 @@ import pytest
 
 pytest.importorskip("fastapi")
 
+from api import sources
 from api.pipeline import _run_user_scenario_populate
 from api.search import _prisma_identification_figures
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = inspect.getsource(_run_user_scenario_populate)
 TREE = ast.parse(textwrap.dedent(SRC))
+#: The sources whose page the populate reads through the fetcher it shares with the live
+#: panel (`api/sources.py`, WP-32), and the reader that takes the total out of the answer.
+SHARED_PAGE_READERS = {"openalex": "openalex_page"}
 
 
 # ── Les chiffres ─────────────────────────────────────────────────────────────
@@ -133,6 +137,15 @@ def test_each_api_total_is_noted(source, field):
              and isinstance(n.func, ast.Name) and n.func.id == "_note_total"
              and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == source]
     assert calls, f"le fetcher {source} ne relève pas le total annoncé par son API"
+    if source in SHARED_PAGE_READERS:
+        # Lue par le lecteur de page que le panneau en direct partage (WP-32) : le populate
+        # relève son `.total`, que ce lecteur prend dans le champ de l'API. Le chiffre
+        # lui-même est épinglé sur des réponses enregistrées, pour les deux appelants
+        # (`tests/test_fetchers_are_written_once.py`).
+        assert all(ast.unparse(c.args[1]).endswith(".total") for c in calls), [ast.unparse(c) for c in calls]
+        reader = inspect.getsource(getattr(sources, SHARED_PAGE_READERS[source]))
+        assert f'"{field}"' in reader, f"{source} : le total doit être lu dans le champ {field!r}"
+        return
     assert any(field in ast.unparse(c.args[1]) for c in calls), (
         f"{source} : le total doit être lu dans le champ {field!r}")
 
@@ -188,9 +201,11 @@ def test_the_three_capped_sources_are_asked_by_relevance_and_the_note_says_so():
     des trois change d'ordre, la note de la carte devient fausse et doit changer ici."""
     assert '"sort": "relevance"' in SRC, "l'esearch du populate ne trie plus par pertinence"
     assert '"sort": "pub_date"' not in SRC, "PubMed est de nouveau trié par date"
-    assert "relevance_score:desc" in SRC, "OpenAlex ne trie plus par pertinence"
-    import inspect
+    # OpenAlex : le passage en texte intégral, plafonné, passe par le mode `relevance` du
+    # fetcher partagé avec le panneau, qui trie par score de pertinence.
     from api import sources as S
+    assert '"fulltext_top": "relevance"' in SRC and "fetch_openalex(" in SRC
+    assert "relevance_score:desc" in inspect.getsource(S.fetch_openalex), "OpenAlex ne trie plus par pertinence"
     assert '"sort": "relevance"' in inspect.getsource(S._live_fetch_pubmed), (
         "le panneau de recherche en direct montre une autre liste que le corpus")
     # Europe PMC : pas de paramètre `sort`, son défaut est la pertinence (commentaire du

@@ -21,12 +21,62 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from recorded_source_answers import SHARED, load_golden, run_recorded_populate
+from api import sources as SRC
+from recorded_source_answers import BOOLEAN, SHARED, RecordedSources, load_golden, run_recorded_populate
+
+#: The fields the populate stores from a record, beside the source it names.
+STORED = ("title", "abstract", "year", "url", "external_id", "doi", "source_type")
+
+
+def _replayed(source: str, page_of, dedup: bool = False) -> list[dict]:
+    """The records the populate's requests to `source` get back, read by the new parser
+    (`page_of`, the answer → `SourcePage`), as the populate keeps them: once per
+    identifier when it dedups that source (OpenAlex, whose two passes overlap), and only
+    with 30 characters of title and abstract."""
+    wire, seen, out = RecordedSources(), set(), []
+    for _method, url, params in load_golden()["requests"][source]:
+        for rec in page_of(wire.answer(url, params)).records:
+            if dedup and rec["external_id"] in seen:
+                continue
+            seen.add(rec["external_id"])
+            if len(f"{rec['title']}\n\n{rec['abstract'] or ''}".strip()) >= 30:
+                out.append({k: rec[k] for k in STORED})
+    return out
+
+
+def _golden_stored(source: str) -> list[dict]:
+    return [{k: r[k] for k in STORED} for r in load_golden()["ingested"][source]]
+
+
+#: The name the live panel gives each shared source.
+PANEL_NAMES = {"pubmed": "PubMed", "openalex": "OpenAlex", "crossref": "Crossref", "europepmc": "EuropePMC",
+               "preprints": "Preprints"}
+#: The sources whose fetcher both callers now share.
+MOVED = ("openalex",)
 
 
 @pytest.fixture()
 def recorded(db_conn, monkeypatch):
     return run_recorded_populate(monkeypatch)
+
+
+def _run_panel(monkeypatch) -> dict:
+    """The live panel's federation, against the same recorded answers as the populate."""
+    import requests
+    wire = RecordedSources()
+    monkeypatch.setattr(requests, "get", wire.get)
+    monkeypatch.setattr(requests, "post", wire.post)
+    for key in ("NCBI_API_KEY", "OPENALEX_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(SRC, "_NCBI_MIN_INTERVAL", 0.0)
+    results, _queried, raw, status = SRC._federated_live_search(
+        BOOLEAN, 50, pubmed_query=BOOLEAN, general_query=BOOLEAN, filters={})
+    return {"results": results, "raw": raw, "status": status, "wire": wire}
+
+
+@pytest.fixture()
+def panel(db_conn, monkeypatch):
+    return _run_panel(monkeypatch)
 
 
 # ── The populate does what it did ───────────────────────────────────────────
@@ -58,3 +108,65 @@ def test_the_recording_turns_the_pages_and_meets_the_edge_cases():
     assert "pmid:38000003" not in ingested["pubmed"] and "pmid:38000004" not in ingested["pubmed"]
     assert "10.3000/DEF" not in ingested["crossref"]
     assert "PPR999" not in ingested["preprints"]
+
+
+# ── OpenAlex ─────────────────────────────────────────────────────────────────
+def test_the_openalex_parser_gives_what_the_populate_ingested():
+    """The new parser, on the answers to the populate's own requests, gives the records the
+    populate ingested before the move, abstract rebuilt from the inverted index."""
+    assert _replayed("openalex", lambda r: SRC.openalex_page(r.json()), dedup=True) == _golden_stored("openalex")
+
+
+def test_the_openalex_abstract_is_rebuilt_word_by_word():
+    inv = {"The": [0], "cohort": [1, 5], "followed": [2], "workers;": [3], "the": [4], "was": [6], "large.": [7]}
+    assert SRC.openalex_abstract(inv) == "The cohort followed workers; the cohort was large."
+    assert SRC.openalex_abstract({}) is None and SRC.openalex_abstract(None) is None
+    assert SRC.openalex_abstract({"word": None}) is None, "an index that does not read is no abstract"
+
+
+def test_a_refused_first_page_is_handed_back_before_it_is_read(monkeypatch):
+    """The populate's `send` takes a refused first page back (`RefusedPage`), to cut the
+    query in two; without it, the fetcher raises for the status, never reads a refusal as
+    "no results"."""
+    import requests
+    from recorded_source_answers import RecordedResponse
+    monkeypatch.setattr(requests, "get", lambda url, params=None, **k: RecordedResponse({"error": "x"}, status=400))
+
+    def _send(request, label):
+        resp = request()
+        if resp.status_code >= 400:
+            raise SRC.RefusedPage(resp)
+        return resp
+    with pytest.raises(SRC.RefusedPage) as refused:
+        SRC.fetch_openalex("a AND b", "*", 5, send=_send)
+    assert refused.value.response.status_code == 400
+    with pytest.raises(requests.HTTPError):
+        SRC.fetch_openalex("a AND b", "*", 5)
+
+
+# ── Both callers, the same answers ───────────────────────────────────────────
+def test_the_panel_and_the_populate_report_the_same_total_per_source(recorded, monkeypatch):
+    """The anti-drift pin of WP-32: for the same answers, the live panel's count per source
+    is the total the populate notes for the PRISMA card. The panel counted the records it
+    had fetched (3 for OpenAlex here, 6 for Crossref) where the populate read the total each
+    API announces (1 234, 5 678)."""
+    live = _run_panel(monkeypatch)
+    for source in MOVED:
+        name = PANEL_NAMES[source]
+        assert live["status"][name]["status"] == "ok", live["status"][name]
+        assert live["raw"][name] == live["status"][name]["count"] == recorded["totals"][source], source
+
+
+@pytest.mark.parametrize("source", MOVED)
+def test_the_panel_shows_each_record_as_the_populate_stores_it(panel, source):
+    """The panel's records are the parser's, field for field, under the identifier the
+    library stores: the panel checks "already in the library" on it, and its "add" button
+    ingests it. Every record the populate stored from that page is in the panel unchanged."""
+    name = PANEL_NAMES[source]
+    shown = {r["external_id"]: r for r in panel["results"] if r["source_name"] == name}
+    assert shown and all(eid for eid in shown), shown
+    common = [rec for rec in _golden_stored(source) if rec["external_id"] in shown]
+    assert common, "the panel's page shares no record with the populate's"
+    for rec in common:
+        assert {k: shown[rec["external_id"]].get(k) for k in STORED if k != "source_type"} == {
+            k: rec[k] for k in STORED if k != "source_type"}, rec["external_id"]
