@@ -392,7 +392,9 @@ except (TypeError, ValueError):
 # prisma, clustering, evidence-brief, ...) et tout le détail scénario serait
 # soumis à la limite "coûteuse" (30/min) → faux 429 sur de très nombreuses pages.
 EXPENSIVE_PATHS = {
-    "/ask",  # couvre /ask, /ask/stream, /ask/stream/filtered (sous-chemins)
+    # Couvre /ask/stream/filtered (sous-chemins), la seule route /ask* depuis WP-31 ; le
+    # préfixe garde aussi sur la limite coûteuse un client qui appelle encore /ask.
+    "/ask",
     "/user-scenarios/{scenario_id}/rag",
     "/gesica/scenarios/{scenario_id}/rag",
     "/scenarios/{scenario_id}/full-pipeline",
@@ -1089,7 +1091,7 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("GET", r"^/user-scenario-folders$"), ("POST", r"^/user-scenario-folders$"),
     ("PATCH", r"^/user-scenario-folders/[^/]+$"), ("DELETE", r"^/user-scenario-folders/[^/]+$"),
     ("GET", r"^/activity$"),
-    ("POST", r"^/ask$"), ("POST", r"^/ask/stream$"), ("POST", r"^/ask/stream/filtered$"),
+    ("POST", r"^/ask/stream/filtered$"),
     ("POST", r"^/search-strategy$"), ("POST", r"^/source-query-plan$"),
     ("POST", r"^/scoring-question$"), ("POST", r"^/search-facets$"),
     ("POST", r"^/alerts/subscribe$"), ("DELETE", r"^/alerts/unsubscribe$"),

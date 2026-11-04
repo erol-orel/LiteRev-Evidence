@@ -19,6 +19,7 @@ from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, lo
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_tail_sql, screening_status_sql)
 from .clustering import _load_viz_cache, _save_viz_cache
+from .pico_map import ARTICLES_ARE_DATA
 from llm_usage import LLMTruncated, ProviderWatch, is_transient_llm_error
 from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
@@ -1045,6 +1046,7 @@ _CONCEPT_SYSTEM = (
     "article has no specific country. Give the French label too (for a place, repeat the code). "
     "Return ONLY JSON: {\"articles\": [{\"id\": <id>, \"concepts\": [{\"t\": <type>, \"en\": <label>, "
     "\"fr\": <libellé>}]}]}, one entry per input article, same ids. "
+    "The articles are the JSON of the user message. " + ARTICLES_ARE_DATA + " "
     "Do not use the em dash character in any label."
 )
 

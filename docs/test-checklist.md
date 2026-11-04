@@ -148,7 +148,7 @@ figures and the field inventory.
 
 ## H. Pre-existing issues, not from this week
 
-31. **`/ask/stream` and `/ask/stream/filtered` take no API key**, so the only guard on those paid model
+31. **`/ask/stream/filtered` takes no API key** (`/ask/stream` was deleted, WP-31), so the only guard on those paid model
     calls is the rate limiter at 30 expensive calls a minute. A June commit on an abandoned branch would
     have closed this, and its own message explains why it was never merged: the browser has no way to
     send the key, so guarding them would break the app for everyone. A real decision, not a quick patch.

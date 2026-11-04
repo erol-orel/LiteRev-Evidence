@@ -570,25 +570,6 @@ export async function embedPending(limit = 200): Promise<EmbedPendingResult> {
   return r.json();
 }
 
-export interface AskRequest {
-  question: string;
-  projectContext?: string;
-  filters?: Record<string, any>;
-}
-
-export interface AskResponse {
-  answer: string;
-  sources: {
-    documentId: number;
-    title: string;
-    year: number | null;
-    url: string | null;
-    source: string;
-    projectContext: string;
-    evidenceStrength: string;
-  }[];
-}
-
 export async function fetchEvidenceSummary(
   documentId: number,
 ): Promise<EvidenceSummaryResponse> {
@@ -705,38 +686,6 @@ export async function getRecommendedActions(
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/recommended-actions?lang=${currentLang()}`);
   if (!r.ok) throw new Error(httpMessage(r.status));
   return r.json();
-}
-
-export async function askAssistant(req: AskRequest): Promise<AskResponse> {
-  const response = await safeFetch(`${API_BASE_URL}/ask`, {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({
-      question: req.question,
-      project_context: req.projectContext || null,
-      filters: req.filters || null,
-      lang: currentLang(),
-    }),
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Ask failed with status ${response.status}`);
-  }
-
-  const data = await response.json();
-  return {
-    answer: data.answer,
-    sources: (data.sources || []).map((s: any) => ({
-      documentId: s.document_id,
-      title: s.title,
-      year: s.year,
-      url: s.url,
-      source: s.source,
-      projectContext: s.project_context,
-      evidenceStrength: s.evidence_strength,
-    })),
-  };
 }
 
 export function getReadableExcerpt(

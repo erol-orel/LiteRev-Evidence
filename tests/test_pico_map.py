@@ -350,7 +350,10 @@ def _pico_of(db_conn, doc_id):
 
 
 def _user(kw) -> str:
-    return kw["messages"][-1]["content"]
+    """The article the model was given, read inside the tags that delimit it (WP-31)."""
+    content = kw["messages"][-1]["content"]
+    assert content.startswith("<article>\n") and content.endswith("\n</article>"), content[:80]
+    return content[len("<article>\n"):-len("\n</article>")]
 
 
 def test_the_batch_writer_stores_the_finding_and_reads_the_full_text(seeded, monkeypatch):

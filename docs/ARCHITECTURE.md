@@ -483,7 +483,7 @@ for the scripts, tools and tests.
 | `variables` | variables and model spec from the evidence, per-language localisation, and the **targeted extraction of the epidemiological parameters** (`params_mentioned`, `_parameter_candidate_articles`, `extract_epidemic_observations`, `merge_epidemic_observations`, `/epidemic-parameters/{candidates,extract}`) |
 | `review` | screening progress, PRISMA flow, PICO stats / bulk / per article, per-article screening |
 | `evidence` | evidence brief (structured, LLM, PDF) |
-| `assistant` | `/ask`, `/ask/stream`, `/ask/stream/filtered`, scenario RAG |
+| `assistant` | `/ask/stream/filtered` and the scenario RAG (`/user-scenarios/{id}/rag`), over one `retrieve` and one `prompt_blocks`; `/ask` and `/ask/stream` were deleted (WP-31) |
 | `digest` | `corpus_digest`: the whole-corpus aggregation in SQL (no LLM, no sampling) that every generator writes over, plus `digest_to_prompt` and `digest_coverage_note` |
 | `model_spec` | spec proposals, validation, outcome templates, edits |
 | `actions` | recommended actions |
@@ -514,7 +514,7 @@ graph LR
         S4[/corpus/stats, fulltext-stats, by-year/named/]
     end
     subgraph RAG[RAG assistant]
-        R1[/ask, /ask/stream, /ask/stream/filtered/]
+        R1[/ask/stream/filtered/]
         R2[/user-scenarios/id/rag + gesica forwarder/]
     end
     subgraph Review[Systematic review]
@@ -579,7 +579,7 @@ on restart - which is exactly why startup re-launches orphans.
   SQL `WHERE` fragment for `literature_document`. Normalizes legacy
   `project_context` values to `literev`, and (post-migration) rewrites a
   `scenario_type` filter into an `EXISTS (… article_scenarios …)` membership check
-  instead of a plain column match. Shared by `/search` and `/ask`.
+  instead of a plain column match. Used by `/search`.
 - **`_get_above_threshold_articles(scenario_id, threshold)`** (`api.relevance`) - the
   canonical "relevant subset" query. Joins `article_scenarios`, drops excluded
   papers, and keeps rows that are `included` **or** whose

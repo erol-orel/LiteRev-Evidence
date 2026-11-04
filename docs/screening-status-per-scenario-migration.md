@@ -29,10 +29,10 @@
   is no document-id-only cache to leak across scenarios. PRISMA/brief/corpus badges are
   per-scenario via Phase 3.
 
-**Deferred (intentionally global):** `/ask` (`ask_assistant`) takes no `scenario_id` and
-is not called by the UI; `/ask/stream` (`ask_stream`) is scenario-capable but unused by
-the frontend. Both keep the global `d.screening_status` read; if either is wired to a
-per-scenario surface later, apply the same JOIN+COALESCE pattern as `ask_stream_filtered`.
+**Deferred (intentionally global), then deleted (WP-31):** `/ask` (`ask_assistant`) took no `scenario_id` and
+was not called by the UI; `/ask/stream` (`ask_stream`) was scenario-capable but unused by
+the frontend. Both kept the global `d.screening_status` read; the assistant now has one
+retrieval (`api.assistant.retrieve`), behind the scenario gate.
 **Author:** generated for review
 **Scope:** move PRISMA screening decisions from *global per-document* to *per (scenario, document)*.
 
