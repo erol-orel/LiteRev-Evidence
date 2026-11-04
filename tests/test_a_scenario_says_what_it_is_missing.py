@@ -84,14 +84,9 @@ def test_every_output_is_well_formed():
 def test_every_stage_is_a_real_pipeline_step():
     """An output whose stage is not in the pipeline is an output nothing produces. The one
     exception is declared as `on_demand`, which says so out loud."""
-    import inspect
+    from api.scenario_store import STEP_ORDER
 
-    import api.pipeline as pipeline
-
-    source = inspect.getsource(pipeline)
-    start = source.index("STEP_ORDER = [")
-    steps = set(json.loads(source[start + len("STEP_ORDER = "):source.index("]", start) + 1]
-                           .replace("'", '"')))
+    steps = set(STEP_ORDER)
     assert "extraction" in steps and "evidence" in steps, steps
     for o in OUTPUTS:
         assert o["stage"] in steps or o["stage"] == "on_demand", (

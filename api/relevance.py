@@ -37,6 +37,7 @@ from .scenario_store import (
     _get_user_scenario_or_404,
     corpus_change,
     date_left_undated,
+    has_abstract,
     has_abstract_sql,
     in_gate_sql,
     relevance_order_sql,
@@ -49,6 +50,7 @@ from .scenario_store import (
     scenario_threshold_info,
     scenario_threshold_sql,
     scenario_unscored_count,
+    scorable_text_sql,
     screening_status_sql,
     title_abstract_cuttable_sql,
     unscored_sql,
@@ -108,8 +110,9 @@ def title_abstract_text(title: str | None, abstract: str | None) -> str:
 def _scorable_text_sql(doc: str = "ld") -> str:
     """Un article a-t-il assez de texte pour porter un chunk `title_abstract`, donc un
     score ? La règle de `_backfill_title_abstract_chunks`, la même ici, pour qu'un article
-    ne soit pas scorable par un chemin et pas par l'autre."""
-    return f"length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30"
+    ne soit pas scorable par un chemin et pas par l'autre : `scenario_store.scorable_text_sql`,
+    que lit aussi la règle du découpeur (`title_abstract_cuttable_sql`)."""
+    return scorable_text_sql(doc)
 
 
 def semantic_scorable_sql(doc: str = "ld") -> str:
@@ -129,8 +132,14 @@ def rerank_scorable_sql(doc: str = "ld") -> str:
     vivait écrite trois fois, dont deux ici, et le contrat de complétude l'ignorait : il
     comptait 9 772 scores manquants sur les quatre revues des partenaires là où 471
     seulement peuvent être posés. Une seule écriture, pour que la sélection du balayage,
-    le compte qu'il annonce et le panneau ne puissent plus se contredire."""
-    return f"{doc}.abstract IS NOT NULL AND length({doc}.abstract) > 30"
+    le compte qu'il annonce et le panneau ne puissent plus se contredire.
+
+    C'est le résumé exploitable de la porte (`has_abstract_sql`, au moins
+    ABSTRACT_MIN_CHARS caractères une fois les espaces ôtés). La règle d'ici en était une
+    autre copie, plus de 30 caractères sans TRIM : un résumé de 30 caractères tout juste
+    était pertinent par son score sans jamais être reclassé, et un résumé trop court
+    rembourré d'espaces était reclassé sans pouvoir être pertinent (audit A7-16)."""
+    return has_abstract_sql(doc)
 
 
 def _fallback_text(row: dict) -> str:
@@ -1821,6 +1830,46 @@ def _evidence_fingerprint(doc_ids: list, threshold: float | None, lang: str | No
     return hashlib.sha256(_key.encode("utf-8")).hexdigest()
 
 
+def _scenario_and_query(scenario_id: str) -> tuple[dict[str, Any], str]:
+    """(the scenario's row, the query its articles are scored against): a user scenario's
+    query, a GESICA scenario's first question in natural language, else its title. 404 when
+    the scenario does not exist. The two score threads each looked it up (audit A3-30)."""
+    if scenario_id.startswith("usr-"):
+        row = _get_user_scenario_or_404(scenario_id)
+        return row, row["query"]
+    meta = _get_db_gesica_scenario_or_404(scenario_id)
+    nl_queries = meta.get("nl_queries") or []
+    return meta, (nl_queries[0] if nl_queries else _gesica_title(meta))
+
+
+def _score_scenario(scenario_id: str, job_id: str, query: str,
+                    missing_only: bool) -> tuple[int, dict[str, Any]]:
+    """The cosine phase of a scoring job, written once for its two threads, the rescore
+    asked by hand (`trigger_rerank`) and the automatic one (`_maybe_autorerank`), which each
+    held a copy (audit A3-30). The job says `cosine`; the documents without a summary chunk
+    get one, so they become searchable; then the articles are scored, each batch a sign of
+    life of the job (audit A3-05). `missing_only`: the articles still without a score, and
+    nothing is forgotten or recorded. Otherwise every article, and the full passes are
+    forgotten first and recorded after, so the automatic passes that follow only fill what
+    is missing (the question's vector is kept, see `forget_score_passes`).
+    (articles scored, the pass's report)."""
+    report: dict[str, Any] = {}
+    _rerank_job_update(scenario_id, job_id, phase="cosine")
+    _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk résumé -> searchable
+
+    def _beat(p: dict) -> None:
+        _rerank_job_update(scenario_id, job_id, phase="cosine", **p)
+
+    if missing_only:
+        n = _run_semantic_rerank_inline(scenario_id, query, report=report, missing_only=True,
+                                        progress=_beat)
+    else:
+        forget_score_passes(scenario_id)
+        n = _run_semantic_rerank_inline(scenario_id, query, report=report, progress=_beat)
+        note_full_score_pass(scenario_id, query, "semantic", scored_sha=report.get("scored_query_sha"))
+    return n, report
+
+
 @app.post("/scenarios/{scenario_id}/rerank")
 def trigger_rerank(scenario_id: str, missing_only: bool = False,
                    _: None = Depends(require_api_key)) -> dict[str, Any]:
@@ -1830,14 +1879,7 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
     """
     import threading
 
-    # Récupérer la requête du scénario
-    if scenario_id.startswith("usr-"):
-        row = _get_user_scenario_or_404(scenario_id)
-        query = row["query"]
-    else:
-        meta = _get_db_gesica_scenario_or_404(scenario_id)
-        nl_queries = meta.get("nl_queries") or []
-        query = nl_queries[0] if nl_queries else _gesica_title(meta)
+    _row, query = _scenario_and_query(scenario_id)
 
     job_id = _claim_rerank_job(scenario_id)
     if job_id is None:
@@ -1848,32 +1890,13 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                 "job": {k: v for k, v in (_RERANK_JOBS.get(scenario_id) or {}).items()
                         if k != "job"}}
 
-    def _beat(p: dict) -> None:
-        # Le signe de vie du passage cosinus : chaque lot du repli (audit A3-05).
-        _rerank_job_update(scenario_id, job_id, phase="cosine", **p)
-
     def _run():
         try:
-            n = 0
-            _cos: dict[str, Any] = {}
-            _rerank_job_update(scenario_id, job_id, phase="cosine")
-            _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk -> searchable
-            if missing_only:
-                # Les articles encore sans score cosinus, et eux seuls : c'est le seul
-                # passage à la demande qui les note. Il sautait toute la phase cosinus et
-                # lançait le seul cross-encoder, donc ne faisait rien quand celui-ci est
-                # éteint (audit A3-02). Rien n'est oublié ni réenregistré : ce n'est pas un
-                # passage complet.
-                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, missing_only=True,
-                                                progress=_beat)
-            else:
-                # Un rescore demandé à la main refait TOUT, et le dit : les balayages
-                # enregistrés sont oubliés, puis réenregistrés à la fin, pour que les
-                # passages automatiques qui suivront ne recalculent plus que les manques.
-                # Le vecteur de la question est gardé (cf. `forget_score_passes`).
-                forget_score_passes(scenario_id)
-                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, progress=_beat)
-                note_full_score_pass(scenario_id, query, "semantic", scored_sha=_cos.get("scored_query_sha"))
+            # `missing_only` : les articles encore sans score cosinus, et eux seuls : c'est le
+            # seul passage à la demande qui les note. Il sautait toute la phase cosinus et
+            # lançait le seul cross-encoder, donc ne faisait rien quand celui-ci est éteint
+            # (audit A3-02). Sinon, un rescore demandé à la main refait TOUT, et le dit.
+            n, _cos = _score_scenario(scenario_id, job_id, query, missing_only)
             # Recalcul COMPLET : après le cosinus, relancer AUSSI le cross-encoder Cohere
             # sur le sous-ensemble pertinent - sinon « Recalculer scores » ne rafraîchissait
             # que le cosinus et les rerank_score restaient figés/partiels.
@@ -2042,7 +2065,7 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
         # La requête passe par la même préparation que le balayage (tags de champ retirés,
         # bornée), sinon la version booléenne mesurée ici ne serait pas celle qui tourne.
         ce_query = rerank_query_text(query)
-        scorable = [r for r in rows if (r["abstract"] or "") and len(r["abstract"]) > 30]
+        scorable = [r for r in rows if has_abstract(r["abstract"])]      # rerank_scorable_sql
         for i in range(0, len(scorable), _RERANK_BATCH):
             batch = scorable[i:i + _RERANK_BATCH]
             failure: dict[str, Any] = {}
@@ -2436,13 +2459,7 @@ def _maybe_autorerank(scenario_id: str) -> bool:
     if _t.time() < (_AUTOSCORE.get(scenario_id) or {}).get("not_before", 0.0):
         return False
     try:
-        if scenario_id.startswith("usr-"):
-            meta = _get_user_scenario_or_404(scenario_id)
-            query = meta["query"]
-        else:
-            meta = _get_db_gesica_scenario_or_404(scenario_id)
-            nl = meta.get("nl_queries") or []
-            query = nl[0] if nl else _gesica_title(meta)
+        meta, query = _scenario_and_query(scenario_id)
         if not query:
             return False
         # Une LECTURE (la page du corpus appelle ceci à chaque affichage) ne lance pas un
@@ -2467,12 +2484,7 @@ def _maybe_autorerank(scenario_id: str) -> bool:
 
     def _run():
         try:
-            _rerank_job_update(scenario_id, job_id, phase="cosine")
-            _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk résumé -> searchable
-            _cos: dict[str, Any] = {}
-            n = _run_semantic_rerank_inline(
-                scenario_id, query, report=_cos, missing_only=True,
-                progress=lambda p: _rerank_job_update(scenario_id, job_id, phase="cosine", **p))
+            n, _cos = _score_scenario(scenario_id, job_id, query, missing_only=True)
             _rerank_job_finish(scenario_id, job_id, {
                 "status": "partial" if _cosine_left_behind(_cos) else "done", "updated": n,
                 **_cosine_entry(_cos)})

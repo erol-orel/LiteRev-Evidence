@@ -22,11 +22,12 @@ from .documents import (
     _truncate_to_tokens,
     sanitize_db_text,
 )
-from .scenario_store import (ENRICH_WAIT_REASON, FULLTEXT_SETTLE_ERRORS, ScenarioDeleted,
+from .scenario_store import (ENRICH_WAIT_REASON, FULLTEXT_SETTLE_ERRORS, STEP_ORDER, ScenarioDeleted,
                              _get_scenario_threshold, _get_user_scenario_or_404,
                              clean_after_deleted_scenario, date_left_undated, date_own_move,
                              enrich_gate, fulltext_settled_sql, gate_rows_written, has_abstract_sql,
-                             has_fulltext_chunk_sql, pipeline_enrich_gate, pipeline_enrich_scope,
+                             has_fulltext_chunk_sql, not_duplicate_sql, pending_embedding_sql,
+                             pending_steps, pipeline_enrich_gate, pipeline_enrich_scope,
                              scenario_deleted, scenario_row_exists, scenario_scope_sql,
                              scenario_threshold_info)
 from .search import (
@@ -68,6 +69,7 @@ from .search import (
     _split_boolean,
     _store_prisma_identification,
     _strategy_to_store,
+    source_counters,
     source_record_keys,
     _strip_field_tags,
     _tokenize_boolean,
@@ -1845,11 +1847,7 @@ def _run_user_scenario_populate(
             "phase": "local", "rerank_status": "idle",
             "search_mode": _search_mode,
             "exclude_preprints": _no_preprints,
-            "sources": {
-                "db_cache": 0, "pubmed": 0, "openalex": 0, "crossref": 0,
-                "europepmc": 0, "preprint": 0, "semantic_scholar": 0, "doaj": 0,
-                "clinicaltrials": 0, "core": 0, "arxiv": 0, "openaire": 0,
-            }
+            "sources": source_counters(),
         }
 
     def _set_phase(_phase: str, **extra):
@@ -3977,12 +3975,12 @@ def _run_user_scenario_populate(
         # n'a pas tourné. Le marquer prématurément faisait paraître "prêt" un
         # scénario dont les similarity_score restaient NULL (compteurs divergents).
         with engine.begin() as conn:
-            conn.execute(text("""
+            conn.execute(text(f"""
                 UPDATE user_scenarios
                 SET article_count = (
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                 ),
                 updated_at = NOW()
                 WHERE id = :sid
@@ -3997,10 +3995,10 @@ def _run_user_scenario_populate(
         _pi_figures: dict | None = None
         try:
             with engine.connect() as _pc:
-                _corpus_now = _pc.execute(text("""
+                _corpus_now = _pc.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                 """), {"sid": scenario_id}).scalar() or 0
             with _counter_lock:
                 _recs_snapshot = dict(_ident_records)
@@ -4040,7 +4038,7 @@ def _run_user_scenario_populate(
                 _kept_no_abs = int(_kc2.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                       AND NOT {has_abstract_sql('d')}
                 """), {"sid": scenario_id}).scalar() or 0)
             _figures = _prisma_identification_figures(
@@ -4183,7 +4181,7 @@ def _run_user_scenario_populate(
                 _scorable = conn.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                       AND {has_abstract_sql('d')}
                 """), {"sid": scenario_id}).scalar() or 0
                 _ok = (not _scoring_failed) and (_n_scored > 0 or _scorable == 0)
@@ -4951,12 +4949,6 @@ def _rerank_status_after(ce: dict | None) -> str:
     return "done"
 
 
-#: Les morceaux qu'il reste à vectoriser : la règle du worker de fond et de la route admin
-#: (types standard, contenu vectorisable, sortis de la file après trois refus).
-_EMB_TODO_SQL = ("c.embedding IS NULL AND c.chunk_type IN ('title_abstract', 'fulltext_section')"
-                 " AND LENGTH(c.content) > 20 AND COALESCE(c.embedding_attempts, 0) < 3")
-
-
 def _embed_scenario_chunks(scenario_id: str, client, watch, progress=None, page_size: int = 500) -> dict:
     """L'étape 3 du pipeline : les morceaux en attente du scénario, vectorisés.
 
@@ -4981,7 +4973,7 @@ def _embed_scenario_chunks(scenario_id: str, client, watch, progress=None, page_
             SELECT COUNT(*), COUNT(DISTINCT c.document_id)
             FROM document_chunk c
             JOIN article_scenarios ars ON ars.document_id = c.document_id
-            WHERE ars.scenario_id = :sid AND {_EMB_TODO_SQL}
+            WHERE ars.scenario_id = :sid AND {pending_embedding_sql('c')}
         """), {"sid": scenario_id}).one()
     total, docs_total = int(total or 0), int(docs_total or 0)
     done, errors, after = 0, 0, 0
@@ -4992,7 +4984,7 @@ def _embed_scenario_chunks(scenario_id: str, client, watch, progress=None, page_
                 SELECT c.id, c.document_id, c.content
                 FROM document_chunk c
                 JOIN article_scenarios ars ON ars.document_id = c.document_id
-                WHERE ars.scenario_id = :sid AND {_EMB_TODO_SQL} AND c.id > :after
+                WHERE ars.scenario_id = :sid AND {pending_embedding_sql('c')} AND c.id > :after
                 ORDER BY c.id
                 LIMIT :n
             """), {"sid": scenario_id, "after": after, "n": page_size}).mappings().fetchall()
@@ -5114,9 +5106,8 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
     # stockés : elle n'écrivait JAMAIS rerank_score. L'utilisateur voyait donc une étape
     # de rerank réussir sans qu'un seul score de rerank existe, et le cross-encoder, lui,
     # ne tournait que sur le chemin /populate. Deux étapes, nommées pour ce qu'elles font.
-    STEP_ORDER = ["ingest", "embed", "semantic_scoring", "cross_encoder", "fulltext",
-                  "pico", "metadata", "extraction", "clustering", "knowledge_graph",
-                  "evidence", "variables", "actions"]
+    # Leur ordre : `scenario_store.STEP_ORDER`, que lisent aussi le lanceur, la relance au
+    # démarrage et la réponse de la route (audit A1-16).
 
     _step_write_state: dict = {}
 
@@ -5200,7 +5191,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         "lang": lang or "fr",
         "threshold_at_start": _thr_at_start,
         "started_at": _started, "heartbeat": _start_clock.time(),
-        "steps": {k: {"status": "pending"} for k in STEP_ORDER},
+        "steps": pending_steps(),
     }
 
     # La portée de CE passage, dans son fil : un refus du plafond quotidien de dépense
@@ -5333,14 +5324,14 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                 # On recalcule simplement article_count sur le corpus complet.
                 try:
                     with engine.begin() as _ac:
-                        _ac.execute(text("""
+                        _ac.execute(text(f"""
                             UPDATE user_scenarios
                             SET article_count = (
                                 SELECT COUNT(DISTINCT ars.document_id)
                                 FROM article_scenarios ars
                                 JOIN literature_document d ON d.id = ars.document_id
                                 WHERE ars.scenario_id = :sid
-                                  AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                                  AND {not_duplicate_sql('d')}
                             )
                             WHERE id = :sid
                         """), {"sid": scenario_id})
@@ -5852,10 +5843,10 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         _final_count: int | None = None
         try:
             with engine.connect() as _conn:
-                _final_count = int(_conn.execute(text("""
+                _final_count = int(_conn.execute(text(f"""
                     SELECT COUNT(DISTINCT ars.document_id) FROM article_scenarios ars
                     JOIN literature_document d ON d.id = ars.document_id
-                    WHERE ars.scenario_id = :sid AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+                    WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
                 """), {"sid": scenario_id}).scalar() or 0)
         except Exception as _e:
             logger.warning(f"Pipeline {scenario_id}: compte final non lu: {_e}")

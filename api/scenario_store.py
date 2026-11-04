@@ -203,6 +203,16 @@ CORPUS_PAGE_DEFAULT = 200
 CORPUS_PAGE_MAX = 1000
 
 
+def not_duplicate_sql(doc: str = "d") -> str:
+    """The predicate "this record is not a duplicate", read on `doc` (literature_document):
+    TRUE for FALSE and for NULL, never NULL itself.
+
+    The pipeline wrote it six times as `(d.is_duplicate IS NULL OR d.is_duplicate = FALSE)`,
+    the same truth table in another form, beside the gate's `IS NOT TRUE` (audit A1-17).
+    Pure."""
+    return f"{doc}.is_duplicate IS NOT TRUE"
+
+
 def has_abstract_sql(doc: str = "d") -> str:
     """Le prédicat « cette notice a un résumé », lu sur `doc` (literature_document).
 
@@ -210,8 +220,59 @@ def has_abstract_sql(doc: str = "d") -> str:
     plus tard (backfill Europe PMC, une autre source dans une recherche suivante)
     devient d'elle-même une notice avec résumé, éligible au score. Les notices sans
     résumé restent au corpus, signalées, et hors du sous-ensemble pertinent tant qu'un
-    relecteur ne les inclut pas à la main (cf. relevant_gate_sql). Pur."""
+    relecteur ne les inclut pas à la main (cf. relevant_gate_sql). Pur.
+
+    The cross-encoder's sweep, its probe, the double-blind pools and the abstract backfill
+    each tested an abstract their own way (`length(abstract) > 30`, untrimmed): an abstract
+    of exactly 30 characters was relevant by its score yet never reranked, and one padded
+    with spaces was reranked yet never relevant (audit A7-16). They read this rule now, or
+    `has_abstract` on a Python string."""
     return f"({doc}.abstract IS NOT NULL AND length(TRIM({doc}.abstract)) >= {ABSTRACT_MIN_CHARS})"
+
+
+def has_abstract(abstract: str | None) -> bool:
+    """`has_abstract_sql` on a string already read: PostgreSQL's `TRIM` takes off spaces
+    only, so `strip(" ")`, not `strip()`. Pure."""
+    return abstract is not None and len(abstract.strip(" ")) >= ABSTRACT_MIN_CHARS
+
+
+def scorable_text_sql(doc: str = "d") -> str:
+    """Does `doc` carry enough text, title and abstract together, for a `title_abstract`
+    chunk, so for a similarity score? At least 30 characters once trimmed. Read by the
+    chunker's rule (`title_abstract_cuttable_sql`) and by the scoring
+    (`relevance._scorable_text_sql`), which wrote it apart (audit A3-29). Pure."""
+    return f"length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30"
+
+
+#: The chunks the embedding worker embeds: the summary and the full-text sections.
+EMBEDDED_CHUNK_TYPES = ("title_abstract", "fulltext_section")
+
+
+def pending_embedding_sql(alias: str = "c") -> str:
+    """The predicate "this chunk waits for its embedding", read on `alias` (document_chunk):
+    no vector yet, a type the worker embeds, content long enough to carry one (more than
+    20 characters), and fewer than three refusals. The rule of the background worker, of the
+    pipeline's embedding step, of the scenario's embedding status, of the library's
+    statistics and of `/admin/embed-pending`, which held three copies of it (audit A4-15).
+    Pure."""
+    types = ", ".join(f"'{t}'" for t in EMBEDDED_CHUNK_TYPES)
+    return (f"{alias}.embedding IS NULL AND {alias}.chunk_type IN ({types})"
+            f" AND LENGTH({alias}.content) > 20 AND COALESCE({alias}.embedding_attempts, 0) < 3")
+
+
+#: The steps of the full pipeline, in the order they run. The launcher, the restart of a
+#: pipeline at startup, the pipeline itself and the response of `POST .../pipeline` each
+#: held their own list, and two of those had stopped at an older shape (one `rerank` step
+#: where the pipeline has `semantic_scoring` then `cross_encoder`, the full text before the
+#: embeddings), so the status map changed its keys a moment after a launch (audit A1-16).
+STEP_ORDER = ("ingest", "embed", "semantic_scoring", "cross_encoder", "fulltext",
+              "pico", "metadata", "extraction", "clustering", "knowledge_graph",
+              "evidence", "variables", "actions")
+
+
+def pending_steps() -> dict[str, dict[str, str]]:
+    """The step map of a pipeline about to start: every step of STEP_ORDER, pending."""
+    return {k: {"status": "pending"} for k in STEP_ORDER}
 
 
 #: Les types de morceau qui portent un TEXTE INTÉGRAL : ce que l'ingestion du texte écrit
@@ -249,8 +310,8 @@ def title_abstract_cuttable_sql(doc: str = "d") -> str:
     `IS NOT TRUE`. Not cheap: it builds title and abstract into one string and measures
     it, about six times the cost of a chunk lookup per row. Pure."""
     return (f"({doc}.project_context = 'literev'"
-            f" AND {doc}.is_duplicate IS NOT TRUE"
-            f" AND length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30)")
+            f" AND {not_duplicate_sql(doc)}"
+            f" AND {scorable_text_sql(doc)})")
 
 
 #: Les erreurs du téléchargement (un service sans réponse, le serveur en panne) après
@@ -384,7 +445,7 @@ def relevant_gate_sql(doc: str = "d", link: str = "ars", thr: str = ":thr") -> s
     ne lit que son titre : elle ne l'est que si un relecteur l'inclut à la main."""
     status = screening_status_sql(doc, link)
     rthr = scenario_rerank_threshold_sql(f"{link}.scenario_id")
-    return (f"{doc}.is_duplicate IS NOT TRUE"
+    return (f"{not_duplicate_sql(doc)}"
             f" AND {status} IS DISTINCT FROM 'excluded'"
             f" AND ({status} = 'included' OR ("
             f"COALESCE({link}.similarity_score, 0) >= {thr}"
@@ -645,7 +706,7 @@ def pipeline_enrich_gate(scenario_id: str, scope: str, scoring_failed: bool = Fa
                    {scenario_threshold_chosen_sql(':sid')} AS chosen
             FROM article_scenarios asn
             JOIN literature_document ld ON ld.id = asn.document_id
-            WHERE asn.scenario_id = :sid AND ld.is_duplicate IS NOT TRUE
+            WHERE asn.scenario_id = :sid AND {not_duplicate_sql('ld')}
         """), {"sid": scenario_id}).mappings().first()
     row = row or {}
     return enrich_gate(scope, bool(row.get("chosen")), int(row.get("total") or 0),
@@ -697,7 +758,7 @@ def scenario_scope_sql(scope: str, doc: str = "ld", link: str = "asn",
     if scope == "relevant":
         return relevant_gate_sql(doc, link, scenario_threshold_sql(sid))
     status = screening_status_sql(doc, link)
-    return f"{doc}.is_duplicate IS NOT TRUE AND {status} IS DISTINCT FROM 'excluded'"
+    return f"{not_duplicate_sql(doc)} AND {status} IS DISTINCT FROM 'excluded'"
 
 
 # ── Les compteurs d'articles, comptés UNE fois ───────────────────────────────
@@ -780,7 +841,7 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
         JOIN literature_document d ON d.id = ars.document_id
         CROSS JOIN s
         WHERE ars.scenario_id = :sid
-          AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
+          AND {not_duplicate_sql('d')}
     """
 
 
@@ -844,7 +905,7 @@ def scenario_unscored_count(scenario_id: str, conn: Any = None) -> int:
     sql = text(f"""
         SELECT COUNT(*) FROM article_scenarios ars
         JOIN literature_document d ON d.id = ars.document_id
-        WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE
+        WHERE ars.scenario_id = :sid AND {not_duplicate_sql('d')}
           AND {status} IS DISTINCT FROM 'excluded' AND {status} IS DISTINCT FROM 'included'
           AND {unscored_sql('d', 'ars')}
     """)

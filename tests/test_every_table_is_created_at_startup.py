@@ -185,7 +185,8 @@ def test_each_worker_selection_is_the_predicate_of_its_index():
     for name, (ddl, _prefix) in indexes.items():
         assert ddl.startswith(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} "), name
     # The embedding batch: the pipeline's pending rule, in the key's order.
-    from api.pipeline import _EMB_TODO_SQL
+    from api.scenario_store import pending_embedding_sql
+    _EMB_TODO_SQL = pending_embedding_sql("c")
     emb_ddl, emb_prefix = indexes["ix_doc_chunk_unembedded"]
     assert emb_prefix is None and emb_ddl.endswith("ON document_chunk (chunk_type DESC, id) WHERE embedding IS NULL")
     emb = SB.background_embedding_sql()

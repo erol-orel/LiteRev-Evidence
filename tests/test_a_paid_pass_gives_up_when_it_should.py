@@ -682,7 +682,8 @@ def test_the_embed_step_reuses_the_resilient_writer_and_charges_attempts():
     loop = inspect.getsource(P._embed_scenario_chunks)
     assert "_embed_scenario_chunks(" in step and "_embed_chunks_resilient" in loop
     assert "embeddings.create(" not in step + loop, "no second embedding loop in the pipeline"
-    assert "embedding_attempts, 0) < 3" in P._EMB_TODO_SQL and "SET embedding_attempts" in loop
+    assert "embedding_attempts, 0) < 3" in P.pending_embedding_sql("c") and "SET embedding_attempts" in loop
+    assert "{pending_embedding_sql('c')}" in loop, "the step reads the one pending rule"
     assert "LIMIT :n" in loop, "the chunks are read by page, never all at once"
     # A watch reads the embedding's pause before every page, and the client has a timeout.
     assert 'cooldown=lambda: _openai_pause_reason("embedding")' in step and ".preflight(" in step

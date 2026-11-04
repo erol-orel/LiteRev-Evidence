@@ -13,7 +13,7 @@ from sqlalchemy import text
 
 from .core import actor_name_sql, actor_of, app, engine, require_api_key
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
-                             corpus_change, in_gate_sql, mark_corpus_change,
+                             corpus_change, has_abstract_sql, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
 
 def _learning():
@@ -340,7 +340,8 @@ def _audit_pool_sql() -> str:
 
     Le vivier : les articles déjà servis comme échantillon d'abord (`double_blind_audit`),
     puis, tirés au hasard (un hachage stable de scénario et article), ceux avec un résumé
-    que la machine a écartés et que personne n'a encore tranchés ni jugés. Un article servi
+    (`has_abstract_sql`, la règle de la porte et du compte des suggestions) que la machine a
+    écartés et que personne n'a encore tranchés ni jugés. Un article servi
     reste dans l'échantillon quoi que les votes ou un relecteur en fassent ensuite : sans
     cela, chaque article tranché sortait du vivier, le hachage en faisait entrer un autre,
     et l'échantillon ne finissait jamais. `IS NOT TRUE`, et non `NOT` : la porte vaut NULL
@@ -353,7 +354,7 @@ def _audit_pool_sql() -> str:
         JOIN literature_document d ON d.id = ars.document_id
         WHERE ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE
-          AND d.abstract IS NOT NULL AND length(d.abstract) > 30
+          AND {has_abstract_sql('d')}
           AND ({_audit_recorded_sql('ars')}
                OR (({status} IS NULL OR {status} = 'pending')
                    AND ars.reviewer_1_status IS NULL AND ars.reviewer_2_status IS NULL
@@ -660,7 +661,7 @@ def get_user_scenario_double_blind_queue(
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid
               AND d.is_duplicate IS NOT TRUE
-              AND d.abstract IS NOT NULL AND length(d.abstract) > 30
+              AND {has_abstract_sql('d')}
               AND ars.learned_score >= :smin
               AND ({relevant_gate_sql('d', 'ars', ':thr')}) IS NOT TRUE
               AND ars.document_id NOT IN (SELECT document_id FROM audit)

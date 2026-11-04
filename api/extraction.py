@@ -2227,7 +2227,7 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
             out["n_fulltext"] = int(head["n_fulltext"] or 0)
             out["n_abstract"] = int(head["n_abstract"] or 0)
             # Read from a text cut at the size limit (its end unread), and through the
-            # condensed retry (at most 50 rows kept): fewer rows than the paper reports.
+            # condensed retry (at most _CONDENSED_MAX_OBSERVATIONS rows kept): fewer rows than the paper reports.
             out["n_truncated"] = int(head["n_truncated"] or 0)
             out["n_condensed"] = int(head["n_condensed"] or 0)
             # Cut at the model's ceiling, the complete rows kept from that one call.

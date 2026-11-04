@@ -173,16 +173,12 @@ def _dataframe_dtype_kinds(df) -> dict:
 def _maybe_autotrain(scenario_id: str, report: dict) -> bool:
     """Démarre l'entraînement si les données branchées suffisent (can_train) et
     qu'aucun entraînement n'est déjà en cours. Renvoie True si lancé."""
-    from .model_training import _MODEL_TRAIN_JOBS, _claim_model_train, _run_model_training  # lazy: model_training is loaded after this module
-    import threading
+    from .model_training import start_training  # lazy: model_training is loaded after this module
 
     if not ((report or {}).get("readiness") or {}).get("can_train"):
         return False
-    if _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") == "running":
-        return False
-    if not _claim_model_train(scenario_id):
+    if not start_training(scenario_id, 25):
         return False   # un entraînement est déjà en cours pour ce scénario (TOCTOU fermé)
-    threading.Thread(target=_run_model_training, args=(scenario_id, 25), daemon=True).start()
     logger.info(f"Auto-entraînement déclenché pour {scenario_id} (données suffisantes).")
     return True
 

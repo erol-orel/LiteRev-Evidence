@@ -340,9 +340,8 @@ def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
     modèle est ré-entraîné si un dataset est branché. L'un ou l'autre garde qui l'a fait
     (`spec_decided_by`, `spec_decision`, `spec_decided_at` : WP-39).
     """
-    from .model_training import _MODEL_TRAIN_JOBS, _claim_model_train, _run_model_training  # lazy: model_training is loaded after this module
+    from .model_training import _active_dataset_id, start_training  # lazy: model_training is loaded after this module
     import json as _json
-    import threading
     from datetime import datetime, timezone
 
     action = (payload.get("action") or "").strip().lower()
@@ -392,15 +391,9 @@ def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
     # Ré-entraînement automatique si un dataset est branché.
     retrain = payload.get("retrain", True)
     retrain_started = False
-    if retrain:
-        with engine.connect() as conn:
-            ds = conn.execute(text(
-                "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
-            ), {"sid": scenario_id}).first()
-        if ds and _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") != "running":
-            if _claim_model_train(scenario_id):   # atomique : évite 2 entraînements concurrents
-                threading.Thread(target=_run_model_training, args=(scenario_id, 25), daemon=True).start()
-                retrain_started = True
+    if retrain and _active_dataset_id(scenario_id) is not None:
+        # `start_training` réserve atomiquement : jamais deux entraînements concurrents.
+        retrain_started = start_training(scenario_id, 25) is not None
 
     return {
         "status": "accepted",
@@ -589,9 +582,8 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
        "add_features": [{"name": "Âge", "dtype": "int", "importance": "medium"}],
        "retrain": true}
     """
-    from .model_training import _MODEL_TRAIN_JOBS, _claim_model_train, _run_model_training  # lazy: model_training is loaded after this module
+    from .model_training import _active_dataset_id, start_training  # lazy: model_training is loaded after this module
     import json as _json
-    import threading
     from datetime import datetime, timezone
 
     with engine.connect() as conn:
@@ -723,15 +715,9 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
     # ── Ré-entraînement si demandé + dataset branché ──
     retrain = payload.get("retrain", True)
     retrain_started = False
-    if retrain:
-        with engine.connect() as conn:
-            ds = conn.execute(text(
-                "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
-            ), {"sid": scenario_id}).first()
-        if ds and _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") != "running":
-            if _claim_model_train(scenario_id):   # atomique : évite 2 entraînements concurrents
-                threading.Thread(target=_run_model_training, args=(scenario_id, 25), daemon=True).start()
-                retrain_started = True
+    if retrain and _active_dataset_id(scenario_id) is not None:
+        # `start_training` réserve atomiquement : jamais deux entraînements concurrents.
+        retrain_started = start_training(scenario_id, 25) is not None
 
     return {
         "status": "updated",
