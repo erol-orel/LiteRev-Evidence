@@ -23,8 +23,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from conftest import ensure_document_columns
 
 SID = "usr-pico-scope-test"
 IDS = (9801, 9802, 9803, 9804)

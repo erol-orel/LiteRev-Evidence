@@ -21,7 +21,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.search import (  # noqa: E402
+from api.search import (
     OPENAIRE_MAX_OPERATORS,
     _count_operators,
     _prisma_identification_figures,

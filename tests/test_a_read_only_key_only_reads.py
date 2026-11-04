@@ -23,10 +23,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-import main  # noqa: E402
-from api import core as C  # noqa: E402
+import main
+from api import core as C
 
 MASTER = "test-write-key"
 ADMIN = "a" * 48

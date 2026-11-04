@@ -19,7 +19,6 @@ from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_thres
 from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
 from .double_blind import _write_ars_screening
 from .enrichment import pico_confidence_sql, pico_done_sql, weak_pico_sql
-from llm_usage import model_for as _model
 
 # Taille maximale d'UNE page de /pico-bulk (borne mémoire, pas une troncature cachée :
 # la réponse porte `total`, `returned`, `truncated` et `next_offset`).
@@ -397,7 +396,7 @@ def get_user_scenario_prisma(
                         # elles, ce que la somme n'a pas recompté ({source: enregistrements}).
                         "replayed_sources": [str(s) for s in (r.get("replayed_sources") or [])],
                         "replayed_not_counted": _skipped}
-                       for r, _skipped in zip(_rounds, _summed["replayed_not_counted_by_round"])],
+                       for r, _skipped in zip(_rounds, _summed["replayed_not_counted_by_round"], strict=True)],
             "rounds_count": int(_figures.get("rounds_count") or 0),
             **({"by_source_all": {str(k): int(v or 0) for k, v
                                   in (_figures.get("records_by_source_all") or {}).items()},
@@ -801,9 +800,9 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
         pico, pico_source = extract_pico(_client, title, abstract, chunks,
                                          label=f"PICO article {article_id}")
     except PicoUnreadable as e:
-        raise HTTPException(status_code=502, detail=f"Réponse PICO invalide: {str(e)[:200]}")
+        raise HTTPException(status_code=502, detail=f"Réponse PICO invalide: {str(e)[:200]}") from e
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Échec de l'extraction PICO: {str(e)[:200]}")
+        raise HTTPException(status_code=502, detail=f"Échec de l'extraction PICO: {str(e)[:200]}") from e
     with engine.begin() as conn:
         conn.execute(text("""
             UPDATE literature_document

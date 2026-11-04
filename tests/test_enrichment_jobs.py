@@ -16,8 +16,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+from conftest import patch_app
 
 HDR = {"X-API-Key": "test-write-key"}
 SID = "usr-enrich-jobs"

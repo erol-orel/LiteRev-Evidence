@@ -16,14 +16,12 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
 from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger,
-                   require_api_key, require_scenario_access, register_job_registry,
-                   visible_scenarios_sql)
+                   require_api_key, register_job_registry, visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
     CORPUS_PAGE_DEFAULT,
     CORPUS_PAGE_MAX,
     KINDS,
-    _get_scenario_threshold,
     _get_user_scenario_or_404,
     capabilities_for,
     corpus_search_ids_sql,

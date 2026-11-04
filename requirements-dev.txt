@@ -15,8 +15,10 @@ psycopg-binary
 # going through TestClient fails at setup, which a local machine that has them never shows.
 httpx
 httpx2
-# The tests read the reports back: the Word one with python-docx, the PDFs with pypdf (also the
-# reader api/additions.py falls back on when pdftotext is missing), the images with Pillow.
+# The tests read the reports back: the Word one with python-docx, the PDFs with pypdf (declared
+# in requirements.txt, the API reads PDFs with it), the images with Pillow.
 python-docx
-pypdf
 pillow
+# The lint gate of CI (`ruff check api tests scripts`, its rules in ruff.toml), at the version
+# constraints.txt pins: the same findings on a laptop as in CI.
+ruff

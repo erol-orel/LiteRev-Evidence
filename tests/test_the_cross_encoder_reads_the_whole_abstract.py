@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import relevance as R  # noqa: E402
+from api import relevance as R
 
 @pytest.fixture(autouse=True)
 def _cross_encoder_on(monkeypatch):

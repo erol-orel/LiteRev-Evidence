@@ -13,8 +13,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+from conftest import patch_app
 
 SID = "usr-mapsfollow-0001"
 KEY = {"X-API-Key": "test-write-key"}
@@ -190,7 +190,7 @@ def test_an_inclusion_inside_the_gate_reorders_and_the_graph_follows(corpus):
 
 def test_a_double_blind_agreement_and_an_arbitration_move_them_too(corpus):
     c = _client()
-    vote = lambda doc, status, code: c.post(  # noqa: E731
+    vote = lambda doc, status, code: c.post(
         f"/user-scenarios/{SID}/double-blind/decision", headers=KEY,
         json={"article_id": doc, "status": status, "reviewer_code": code})
     assert vote(1, "excluded", R1).status_code == 200

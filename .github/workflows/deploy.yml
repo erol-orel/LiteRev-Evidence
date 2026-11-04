@@ -14,13 +14,17 @@ permissions:
 jobs:
   ci:
     name: Build & checks
-    runs-on: ubuntu-latest
+    # An explicit image, not ubuntu-latest: the runner changes when this line does, not when
+    # GitHub moves the label.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
-      # Plain Postgres for the integration tests (they use a minimal schema, no
-      # pgvector needed). The suite auto-skips DB tests if this is unreachable.
+      # PostgreSQL 14, the version production runs, with pgvector available as on the server:
+      # the tests that build a database or a transaction with the extension run here (the
+      # fresh-database bootstrap, the vector reads), and so does the smoke test's schema.sql.
+      # A test that still skips must give a reason tests/skip_reasons.txt holds (see below).
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg14
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -31,9 +35,9 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
           cache: pip
@@ -45,11 +49,20 @@ jobs:
       - name: Python syntax check (backend + scripts + tools)
         run: python -m compileall -q *.py api/*.py scripts/*.py tools/*.py
 
+      # Before the long install: a finding fails the run in seconds. The rules are in ruff.toml,
+      # the version is the one constraints.txt pins (a new release brings new rules).
+      - name: Lint the backend (ruff)
+        run: |
+          pip install ruff -c constraints.txt
+          ruff check api tests scripts
+
       # The versions are those of constraints.txt, frozen from the server's venv: a floor raised
       # in requirements.txt past its pin fails here, until the pin moves with it.
       - name: Validate the requirements resolve to the frozen versions
         run: pip install --dry-run -r requirements.txt -c constraints.txt
 
+      # -rs prints the reason of every skip, --durations the 25 slowest tests, and the JUnit
+      # report feeds the skip check below.
       - name: Backend tests (pytest)
         env:
           # Integration tests use the Postgres service above; pure tests need no DB.
@@ -61,9 +74,36 @@ jobs:
           # test tools: requirements-dev.txt says why each one is there. The smoke test further
           # down serves the API from this same environment.
           pip install -r requirements-dev.txt -c constraints.txt
-          pytest -q
+          pytest -q -rs --durations=25 --junitxml=pytest-report.xml
 
-      - uses: actions/setup-node@v4
+      # A skipped test tests nothing: the run fails on a skip whose reason tests/skip_reasons.txt
+      # does not hold, each reason there with why it is acceptable. Also when a test failed, so
+      # that the log says both.
+      - name: Every skip has an agreed reason
+        if: ${{ !cancelled() && hashFiles('pytest-report.xml') != '' }}
+        run: python scripts/check_skips.py pytest-report.xml tests/skip_reasons.txt
+
+      - name: Upload the pytest report
+        if: ${{ !cancelled() && hashFiles('pytest-report.xml') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pytest-report
+          path: pytest-report.xml
+          if-no-files-found: ignore
+
+      # The known vulnerabilities of the versions production runs. Report only for now: the
+      # step never fails the job (`|| true`) until the findings it prints today are dealt with;
+      # then the `|| true` goes and a new advisory fails the run. pip-audit has no `-c`: it audits
+      # constraints.txt itself, every version pinned (--no-deps, --disable-pip: nothing resolved,
+      # nothing installed), which is requirements.txt resolved the way the server resolves it.
+      # In a venv of its own, so that nothing it installs reaches the tests or the smoke test.
+      - name: Vulnerability report (pip-audit, report only)
+        run: |
+          python -m venv "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/python" -m pip install -q pip-audit -c constraints.txt
+          "$RUNNER_TEMP/audit/bin/pip-audit" --disable-pip --no-deps -r constraints.txt --progress-spinner off || true
+
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -75,6 +115,11 @@ jobs:
           npm ci
           npm run build
 
+      # eslint.config.js holds the rules, and why each one turned off is off.
+      - name: Frontend lint (eslint)
+        working-directory: frontend
+        run: npm run lint
+
       - name: Frontend unit tests (vitest)
         working-directory: frontend
         run: npm test
@@ -84,7 +129,7 @@ jobs:
       # avec un scénario synthétique (scripts/smoke_e2e.py). Sans clé OpenAI ni source
       # en direct : déterministe. Le navigateur est mis en cache entre les exécutions.
       - name: Cache the Playwright browser
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}
@@ -101,7 +146,7 @@ jobs:
 
       - name: Upload the Playwright report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: |
@@ -114,7 +159,7 @@ jobs:
     name: Deploy to production
     if: github.event_name != 'pull_request'
     needs: ci
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: production
     # deploy.sh waits up to ten minutes for a slow start, then up to five for the version
     # before; the build and the rest fit in the remainder.
@@ -123,7 +168,7 @@ jobs:
       group: production-deploy
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # One SSH setup for the steps below (scripts/ssh_to_server.sh): the deploy key, the
       # server's host key pinned from DEPLOY_HOST_KEY when it is set, and a `Host literev` entry

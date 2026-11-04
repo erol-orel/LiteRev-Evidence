@@ -20,8 +20,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import relevance as R  # noqa: E402
-from api.scenario_store import relevance_order_sql  # noqa: E402
+from api import relevance as R
+from api.scenario_store import relevance_order_sql
 
 API = pathlib.Path(__file__).resolve().parent.parent / "api"
 
@@ -109,10 +109,10 @@ def test_no_module_writes_its_own_relevance_order():
 # corpus portrait sorted by inclusion then citations, and the concept rows by the cosine
 # alone. A reviewer comparing the brief, its PDF and a concept node did not find the same
 # first ten articles.
-import glob  # noqa: E402
-import os  # noqa: E402
+import glob
+import os
 
-import main  # noqa: E402
+import main
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

@@ -16,9 +16,9 @@ So these tests pin one expression, used everywhere, treating every such marker a
 absence on both sides.
 """
 import main
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
-from api.study_design import classify, grade_level, raw_design_sql
+from api.study_design import grade_level, raw_design_sql
 
 SID = "usr-design-test"
 

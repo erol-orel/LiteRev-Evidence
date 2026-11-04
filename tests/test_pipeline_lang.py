@@ -12,7 +12,7 @@ steps use it, and the pipeline generates the actions too. Pure: the workers are 
 import time
 
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app
 
 SID = "usr-pipeline-lang-test"
 

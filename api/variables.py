@@ -1162,7 +1162,7 @@ def variable_evidence_counts(scenario_id: str, threshold: float,
             ) t
         """), {"sid": scenario_id, "thr": threshold, **rxs}).mappings().first()
     denominator = int(row["n_relevant"] or 0) if row else 0
-    for i, (pv, ts) in enumerate(zip(pvs, terms)):
+    for i, (pv, ts) in enumerate(zip(pvs, terms, strict=True)):
         n = int(row[f"rx{i}"] or 0) if (row and ts) else None
         pv["evidence_count"] = n
         pv["evidence_level"] = f"{n}/{denominator}" if n is not None else None
@@ -1897,7 +1897,8 @@ def _get_localized_variables(scenario_id: str, lang, base_variables: dict | None
 @app.post("/scenarios/{scenario_id}/variables/generate")
 def generate_scenario_variables(scenario_id: str, lang: str | None = Query(None), _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Déclenche la génération asynchrone des Variables & Modèle depuis les articles pertinents."""
-    import threading, time
+    import threading
+    import time
 
     # Une revue de littérature ne fabrique pas de variables prédictives : on le dit
     # dans la forme que l'API parle déjà, plutôt que par une erreur.

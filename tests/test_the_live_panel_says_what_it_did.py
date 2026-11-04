@@ -16,22 +16,20 @@ and the strategy cache had no prompt version (A2-17).
 import inspect
 import json
 import pathlib
-import threading
 import time
-import types
 
 import pytest
 
 pytest.importorskip("fastapi")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
-from api import search as S  # noqa: E402
-from api import sources as SRC  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import main
+from api import pipeline as P
+from api import schema_boot as SB
+from api import search as S
+from api import sources as SRC
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-wp09-live-panel"
 HDR = {"X-API-Key": "test-write-key"}

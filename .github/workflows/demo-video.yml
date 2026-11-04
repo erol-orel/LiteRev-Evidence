@@ -47,7 +47,7 @@ concurrency:
 jobs:
   render:
     name: Record and render
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -90,9 +90,9 @@ jobs:
             echo "Filming the local demo on its synthetic corpus"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.10"
 
@@ -111,7 +111,7 @@ jobs:
       - name: ffmpeg and fonts
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-inter
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -137,7 +137,7 @@ jobs:
           python scripts/demo_video.py "$@" --lang en --lang fr --out-dir demo-video --keep-work --work demo-work
 
       - name: Upload the videos
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: demo-video
           path: demo-video/
@@ -145,7 +145,7 @@ jobs:
 
       - name: Upload the recording, on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: demo-work
           path: |
@@ -164,7 +164,7 @@ jobs:
     name: Commit the videos
     needs: render
     if: github.event_name == 'workflow_dispatch' && inputs.commit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -173,11 +173,11 @@ jobs:
       SCENARIO: ${{ inputs.scenario }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: demo-video
           path: ${{ runner.temp }}/demo-video

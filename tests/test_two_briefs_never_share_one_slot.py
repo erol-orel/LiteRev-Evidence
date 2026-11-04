@@ -33,14 +33,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.evidence import (  # noqa: E402
+import main
+from api.evidence import (
     cached_evidence_brief,
     is_llm_brief,
     stored_llm_brief,
     store_evidence_brief,
 )
-from api.scenario_store import FREE_CACHE_RESET  # noqa: E402
+from api.scenario_store import FREE_CACHE_RESET
 
 SID = "usr-two-briefs"
 IDS = (9901, 9902, 9903)

@@ -23,7 +23,7 @@ ROW = {"rank": 1, "id": 7, "title": '=HYPERLINK("http://x","click")', "authors":
 def _cells(text: str) -> dict:
     reader = csv.reader(io.StringIO(text.lstrip("﻿")))
     header = next(reader)
-    return dict(zip(header, next(reader)))
+    return dict(zip(header, next(reader), strict=True))
 
 
 def test_the_csv_prefixes_a_formula_leading_cell_with_an_apostrophe():

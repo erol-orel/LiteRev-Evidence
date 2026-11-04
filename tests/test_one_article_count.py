@@ -15,7 +15,7 @@ A number computed anywhere else is free to drift again, and did.
 import re
 
 import main
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 from api.scenario_store import scenario_counts, scenario_counts_sql
 

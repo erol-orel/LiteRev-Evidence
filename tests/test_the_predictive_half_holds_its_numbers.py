@@ -33,12 +33,12 @@ import pytest
 for _mod in ("numpy", "pandas", "sklearn", "optuna", "fastapi"):
     pytest.importorskip(_mod)
 
-import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
+import numpy as np
+import pandas as pd
 
-import main  # noqa: E402
-import model_trainer as mt  # noqa: E402
-import seir_model as sm  # noqa: E402
+import main
+import model_trainer as mt
+import seir_model as sm
 
 KEY = {"X-API-Key": "test-write-key"}
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

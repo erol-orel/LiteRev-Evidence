@@ -30,9 +30,8 @@ from .core import (
 #: The model roles the background worker calls: the embeddings, then the PICO's chat. Its
 #: record names the pause of either (`openai_pause_summary`), not the "bulk" role's alone.
 _WORKER_ROLES = ("embedding", "bulk")
-from .documents import EmbeddingStopped, _embed_chunks_resilient
-from .param_terms import param_terms_ddl, start_param_terms_backfill
-from llm_usage import model_for as _model
+from .documents import EmbeddingStopped, _embed_chunks_resilient  # noqa: E402
+from .param_terms import param_terms_ddl, start_param_terms_backfill  # noqa: E402
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Index de performance

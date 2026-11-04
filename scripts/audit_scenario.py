@@ -240,7 +240,7 @@ def main() -> int:
         sys.path.insert(0, ROOT)
         os.environ.setdefault("OPENAI_API_KEY", "")
         os.environ.setdefault("ANTHROPIC_API_KEY", "")
-        import main as app_main                            # noqa: E402
+        import main as app_main
         from fastapi.testclient import TestClient
         client = TestClient(app_main.app)
 

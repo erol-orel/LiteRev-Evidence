@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main  # noqa: E402
+import main
 
 SID = "usr-dbaudit-0001"
 R1, R2 = "R-6101", "R-6102"
@@ -143,10 +143,10 @@ def test_the_sample_is_the_same_for_both_reviewers_and_holds_under_their_votes(s
     picked = [a["id"] for a in _queue(c, R1)["articles"] if a["audit_sample"]]
     assert len(picked) == 3
     assert [a["id"] for a in _queue(c, R2)["articles"] if a["audit_sample"]] == picked
-    for doc, status in zip(picked, ("included", "excluded", "excluded")):
+    for doc, status in zip(picked, ("included", "excluded", "excluded"), strict=True):
         _vote(c, doc, status, R1)
     assert [a["id"] for a in _queue(c, R2)["articles"] if a["audit_sample"]] == picked
-    for doc, status in zip(picked, ("included", "excluded", "excluded")):
+    for doc, status in zip(picked, ("included", "excluded", "excluded"), strict=True):
         _vote(c, doc, status, R2)
     # Decided by the two reviewers: the sample does not refill with other articles.
     for code in (R1, R2):

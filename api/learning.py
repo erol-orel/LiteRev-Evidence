@@ -536,7 +536,7 @@ def retrain(scenario_id: str, *, force: bool = True) -> dict[str, Any]:
     with engine.begin() as conn:
         _write_scores(conn, scenario_id, scored_ids, scores)
         _write_status(conn, scenario_id, status)
-    by_id = dict(zip(scored_ids, scores))
+    by_id = dict(zip(scored_ids, scores, strict=True))
     with _kept_lock:
         _trained[scenario_id] = (inputs, _scores_digest(ids, [by_id.get(i) for i in ids]), time.monotonic())
     logger.info(f"learned ranking {scenario_id}: {n_inc} included, {n_exc} excluded, {len(scored)} scored "

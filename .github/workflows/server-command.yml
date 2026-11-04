@@ -34,7 +34,7 @@ permissions:
 jobs:
   run:
     name: Run on production
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Environnement DÉDIÉ aux commandes manuelles, distinct de « production »
     # (utilisé par le déploiement automatique dans deploy.yml). Ce découplage
@@ -57,7 +57,7 @@ jobs:
       group: production-deploy
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The deploy workflow's SSH setup (scripts/ssh_to_server.sh): the host key pinned from
       # DEPLOY_HOST_KEY when this environment holds it, as a secret or a variable.

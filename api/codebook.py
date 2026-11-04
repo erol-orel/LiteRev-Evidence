@@ -113,7 +113,7 @@ def _n(sheet: str, l1: str, l2: str | None = None, syn: tuple[str, ...] = (),
 
 
 def _default_nodes() -> list[dict[str, Any]]:
-    S, E, V, N, A = "human_susc", "human_exp", "env", "animal", "vector"
+    S, E, V, N = "human_susc", "human_exp", "env", "animal"     # no default node on the vector sheet
     return [
         # ── human susceptibility ─────────────────────────────────────────────
         _n(S, "sex_gender", None, ("sex", "gender", "sex gender", "sex/gender", "sexe", "genre"), "Sex or gender", "Sexe ou genre"),
@@ -539,7 +539,7 @@ def normalise(index: Index, sheet: str, group: Any, covariate: Any) -> dict[str,
         if best is None:                                         # then whole-word containment
             ctok = tuple(c.split())
             for n in cand:
-                for syn, tok in n["_tok"].items():
+                for tok in n["_tok"].values():
                     if len(tok) > best_len and _contains(ctok, tok):
                         best, best_len = n, len(tok)
     if best is not None:

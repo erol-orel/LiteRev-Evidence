@@ -28,13 +28,13 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
-from api import corpus as C  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
-from api.scenario_store import DEFAULT_RERANK_THRESHOLD, rerank_threshold_view  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api import corpus as C
+from api import relevance as R
+from api import scenarios as SC
+from api import schema_boot as SB
+from api.scenario_store import DEFAULT_RERANK_THRESHOLD, rerank_threshold_view
+from conftest import ensure_document_columns
 
 SID = "usr-page-open-test"
 DOCS = range(9700, 9720)

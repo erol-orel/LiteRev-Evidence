@@ -16,8 +16,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from conftest import ensure_document_columns
 
 SID = "usr-delegate-test"
 DOC = 9961

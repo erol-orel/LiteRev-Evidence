@@ -9,15 +9,13 @@ by the PRISMA card on their own line.
 Pure tests for the parsers and the metadata guessed from a PDF's text; database tests
 for the endpoint, the survival of the links, and the kept-link counts.
 """
-import io
-import os
 import shutil
 
 import pytest
 
 pytest.importorskip("fastapi")
 
-from api import additions as A  # noqa: E402
+from api import additions as A
 
 SID = "papers-by-hand"
 KEY = {"X-API-Key": "test-write-key"}

@@ -1421,7 +1421,7 @@ def _run_cross_encoder_rerank(scenario_id: str, query: str, top_k: int | None = 
             failure: dict[str, Any] = {}
             scores = _cohere_rerank(_query, docs, failure=failure)
             ups = [{"s": s, "doc_id": r["id"], "sid": scenario_id}
-                   for r, s in zip(chunk, scores or []) if s is not None]
+                   for r, s in zip(chunk, scores or [], strict=False) if s is not None]
             if not ups:
                 # Le lot échoue, les suivants continuent : c'est tout l'intérêt des lots.
                 # Mais pas indéfiniment : un refus définitif (clé refusée, quota du mois
@@ -2034,7 +2034,7 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
                 if failure.get("permanent"):
                     break
                 continue
-            for b, s in zip(batch, scores):
+            for b, s in zip(batch, scores, strict=True):
                 out[int(b["id"])]["rerank"] = float(s)
                 ce["scored"] += 1
 
@@ -2602,7 +2602,7 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             try:
                 _v = float(updates[_k])
             except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail=f"{_k} doit être un nombre")
+                raise HTTPException(status_code=422, detail=f"{_k} doit être un nombre") from None
             if not (0.0 <= _v <= 1.0):
                 raise HTTPException(status_code=422, detail=f"{_k} doit être compris entre 0 et 1")
             updates[_k] = _v
@@ -2610,7 +2610,7 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
         try:
             _n = int(updates["double_blind_below_sample"])
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail="double_blind_below_sample doit être un entier")
+            raise HTTPException(status_code=422, detail="double_blind_below_sample doit être un entier") from None
         if not (0 <= _n <= AUDIT_SAMPLE_MAX):
             raise HTTPException(status_code=422, detail=(
                 f"double_blind_below_sample doit être compris entre 0 et {AUDIT_SAMPLE_MAX}"))

@@ -25,7 +25,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import search as S  # noqa: E402
+from api import search as S
 
 
 def _round(n_openalex: int, n_pubmed: int = 0, at: str = "2026-10-01T00:00:00+00:00",

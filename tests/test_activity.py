@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
+import main
 
 RUN_SEARCH = "activity-search-running"
 RUN_PIPE = "activity-pipeline-running"

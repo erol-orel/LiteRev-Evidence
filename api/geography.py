@@ -428,7 +428,7 @@ def _countries_named(folded: str, hint: str | None) -> tuple[set[str], frozenset
             h = h._replace(kind="country", iso=iso or default)
         taken.append(h)
     # "Hong Kong, China": the country after a territory is its address, unless a list says otherwise.
-    address = {k + 1 for k, (a, b) in enumerate(zip(taken, taken[1:]))
+    address = {k + 1 for k, (a, b) in enumerate(zip(taken, taken[1:], strict=False))
                if a.kind == b.kind == "country" and _ADDRESS_PARENT.get(a.iso) == b.iso
                and b.name not in _MAINLAND and _LIST_WORDS.isdisjoint(words[a.end:b.start])}
     return {h.iso for k, h in enumerate(taken) if h.kind in ("country", "subdivision") and k not in address}, area

@@ -21,7 +21,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
+import main
 
 
 # ── A4-31: a cell decides only when it says a decision ───────────────────────

@@ -435,7 +435,7 @@ def extract_pico_batch(
         _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pico_batch")
         counts = run_pico_rows(rows, _client, label="PICO batch", watch=watch, progress=progress)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}") from e
 
     extracted = counts["done"]
     skipped = counts["skipped"] + counts["busy"]
@@ -527,7 +527,7 @@ def extract_metadata_batch(
             else:
                 errors += 1
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}") from e
 
     return {
         "extracted": extracted,

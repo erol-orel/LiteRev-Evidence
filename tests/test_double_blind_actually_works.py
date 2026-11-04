@@ -29,7 +29,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main  # noqa: E402
+import main
 
 SID = "double-blind-works"
 R1, R2 = "R-1111", "R-2222"

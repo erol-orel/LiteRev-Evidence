@@ -1,4 +1,5 @@
-import os, time
+import os
+import time
 from sqlalchemy import create_engine, text
 
 url = os.environ["DB_URL"]

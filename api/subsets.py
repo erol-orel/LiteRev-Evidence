@@ -536,13 +536,13 @@ def _concept_membership(scenario_id: str, concepts: list[str], mode: str,
         wanted = parse_concept_refs(list(concepts or []))
         removed = parse_concept_refs(list((cf or {}).get("exclude") or []))
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if not wanted and cf is None:
         raise HTTPException(status_code=400, detail="Aucun concept demandé.")
     try:
         floor = max(1, int((cf or {}).get("min_count") or 1))
     except (TypeError, ValueError):
-        raise HTTPException(status_code=422, detail="concept_filter.min_count doit être un entier.")
+        raise HTTPException(status_code=422, detail="concept_filter.min_count doit être un entier.") from None
 
     rows, n_total = _concept_rows(scenario_id)
     known = {int(r["id"]) for r in rows if r.get("concepts_json")}
@@ -629,7 +629,7 @@ def _generic_conditions(scenario_id: str, threshold: float,
         try:
             got = variable_membership(scenario_id, var, threshold)
         except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+            raise HTTPException(status_code=404, detail=str(e)) from e
         kind, of, labels = got["kind"], got["of"], got["labels"]
         lo = hi = None
         asked: set[str] = set()
@@ -641,7 +641,7 @@ def _generic_conditions(scenario_id: str, threshold: float,
                 lo = None if c.get("min") is None else float(c["min"])
                 hi = None if c.get("max") is None else float(c["max"])
             except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail=f"« {var} » : `min` et `max` sont des nombres.")
+                raise HTTPException(status_code=422, detail=f"« {var} » : `min` et `max` sont des nombres.") from None
             if lo is not None and hi is not None and lo > hi:
                 raise HTTPException(status_code=422, detail=f"« {var} » : `min` dépasse `max`.")
             bounds = " ".join(filter(None, [f"à partir de {lo:g}" if lo is not None else "",
@@ -693,7 +693,7 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             wanted_clusters = {int(c) for c in clusters}
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail="`clusters` doit être une liste d'entiers.")
+            raise HTTPException(status_code=422, detail="`clusters` doit être une liste d'entiers.") from None
         cluster_of, cluster_names, cmeta = _cluster_membership(scenario_id)
         unknown_ids = sorted(wanted_clusters - set(cluster_names))
         if unknown_ids:
@@ -785,7 +785,7 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                            combine=combine, unassigned=unassigned,
                            included_ids=_manually_included_ids(scenario_id))
     except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e))
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
     plan["meta"] = meta
     plan["kept_phrase"] = selection_phrase(

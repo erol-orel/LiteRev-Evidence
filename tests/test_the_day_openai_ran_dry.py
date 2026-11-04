@@ -23,7 +23,7 @@ import llm_usage
 
 pytest.importorskip("fastapi")
 
-from api import scenario_store as ST  # noqa: E402
+from api import scenario_store as ST
 
 ROOT = Path(__file__).resolve().parent.parent
 

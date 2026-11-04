@@ -54,13 +54,13 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-from fastapi import FastAPI  # noqa: E402
-from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.testclient import TestClient
 
-import main  # noqa: E402
-from api import core  # noqa: E402
+import main
+from api import core
 
 ROOT = Path(__file__).resolve().parent.parent
 DEPLOY = ROOT / "deploy.sh"
@@ -333,7 +333,7 @@ def test_a_stream_that_breaks_after_its_start_is_not_answered_twice():
     scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
              "scheme": "http", "path": "/breaks", "raw_path": b"/breaks", "query_string": b"",
              "root_path": "", "headers": [], "server": ("test", 80), "client": ("test", 1)}
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="broke in the middle"):
         asyncio.run(core.SecurityHeadersMiddleware(a)(scope, receive, send))
     starts = [m for m in messages if m["type"] == "http.response.start"]
     assert len(starts) == 1 and starts[0]["status"] == 200

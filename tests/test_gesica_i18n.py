@@ -4,8 +4,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from gesica_i18n import GESICA_EN, localize_gesica  # noqa: E402
+import main
+from gesica_i18n import GESICA_EN, localize_gesica
 
 
 def test_every_catalogue_entry_has_an_english_rendering_of_the_same_shape():

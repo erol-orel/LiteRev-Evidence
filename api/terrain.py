@@ -533,7 +533,7 @@ def get_terrain_climate(lat: float = 46.2044, lon: float = 6.1432) -> dict[str, 
         # Le client cdsapi effectue des requêtes asynchrones qui peuvent prendre plusieurs minutes.
         # Dans le cadre d'une API web synchrone, nous n'exécutons pas la requête lourde de téléchargement NetCDF à chaque appel.
         # Au lieu de cela, nous validons la connexion et retournons l'état du pipeline, ou nous lisons un cache pré-calculé.
-        client = cdsapi.Client(url=cds_url, key=cds_key, quiet=True)
+        cdsapi.Client(url=cds_url, key=cds_key, quiet=True)
         climate_data["api_status"] = "connection_verified_data_not_fetched"
         climate_data["message"] = ("Connexion à Copernicus CDS vérifiée, mais AUCUN téléchargement ERA5 n'est effectué "
                                     "ici (requête asynchrone lourde) : les valeurs climatiques ci-dessus restent illustratives.")

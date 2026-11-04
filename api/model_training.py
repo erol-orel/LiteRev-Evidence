@@ -474,7 +474,7 @@ def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
         pipeline = joblib.load(run["artifact_path"])
     except Exception as e:
         logger.error(f"Model load failed: {e}", exc_info=True)   # détail journalisé serveur, pas renvoyé
-        raise HTTPException(status_code=500, detail="Chargement du modèle impossible.")
+        raise HTTPException(status_code=500, detail="Chargement du modèle impossible.") from e
 
     df = pd.DataFrame(rows)
     classes = (run["summary_json"] or {}).get("classes")
@@ -507,7 +507,7 @@ def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
             out["explanations"] = explanations
         return out
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Prédiction impossible (colonnes manquantes ?) : {e}")
+        raise HTTPException(status_code=400, detail=f"Prédiction impossible (colonnes manquantes ?) : {e}") from e
 
 
 def _jsonable(v):
@@ -694,7 +694,7 @@ def export_model_xlsx(scenario_id: str, lang: str | None = Query(None), _: None 
     try:
         data = model_export.build_model_xlsx(bundle, rows=rows)
     except ModuleNotFoundError:
-        raise HTTPException(status_code=501, detail="Export Excel indisponible (openpyxl absent).")
+        raise HTTPException(status_code=501, detail="Export Excel indisponible (openpyxl absent).") from None
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

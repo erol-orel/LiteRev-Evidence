@@ -14,9 +14,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import extraction  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import main
+from api import extraction
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-extraction-test"
 OTHER = "usr-extraction-other"
@@ -183,7 +183,7 @@ def _cut_raw() -> str:
 
 def test_a_truncated_or_failed_call_raises_instead_of_caching_an_empty_answer():
     seen: list = []
-    with pytest.raises(Exception):
+    with pytest.raises(extraction.ExtractionCutTwice):
         extraction.extract_article(_seq_client(["length", "length"], seen, content=_cut_raw()),
                                    {"id": 1}, PAPER, "abstract", False)
     assert len(seen) == 2, "a cut answer gets one condensed retry, and no more"
@@ -257,7 +257,7 @@ def test_the_workbook_has_the_templates_sheets_columns_and_the_review_columns_on
     assert ref[:len(extraction.REF_COLUMNS)] == [t for t, _ in extraction.REF_COLUMNS]
     assert ref[len(extraction.REF_COLUMNS):] == ["Extracted from", "Characters read", "Text cut at the size limit (Y/N)",
                                                  "Condensed answer (Y/N)", "Answer cut, complete rows kept (Y/N)"]
-    row = {h: c.value for h, c in zip(ref, wb["REF"][2])}
+    row = {h: c.value for h, c in zip(ref, wb["REF"][2], strict=True)}
     assert row["ID"] == "AB77" and row["first author name"] == "Dressler"
     assert row["reference"] == "https://doi.org/10.2807/x" and row["Mathematical model (Y/N)"] == "Y"
     assert row["Number of exposed (population at risk)"] == 17
@@ -266,7 +266,7 @@ def test_the_workbook_has_the_templates_sheets_columns_and_the_review_columns_on
     head = [c.value for c in exp[1]]
     assert head[:13] == [t for t, _ in extraction.SHEET_COLUMNS["human_exp"][1]]
     assert head[13:] == ["Codebook label", "Review status", "Reviewed by", "Quote", "Quote found in text", "Extracted from"]
-    vals = {h: c.value for h, c in zip(head, exp[2])}
+    vals = {h: c.value for h, c in zip(head, exp[2], strict=True)}
     assert vals["COVARIATE_hum"] == "veterinary authority staff" and vals["Value_hum"] == 7
     assert vals["Quote found in text"] == "Y" and vals["Extracted from"] == "abstract"
     # The environment sheet has no page column in the template: it is added on the right.
@@ -337,7 +337,7 @@ def seeded(db_conn):
                         "VALUES (%s, %s, 'h5n1', 'boolean', '{}', TRUE)", (sid, name))
         abstract = "Outbreak of avian influenza in a poultry holding. " + PAPER
         for i, t in zip(IDS, ("Above threshold", "Above threshold, full text", "Included by hand",
-                              "Below threshold", "Excluded by a reviewer", "Fails")):
+                              "Below threshold", "Excluded by a reviewer", "Fails"), strict=True):
             cur.execute("INSERT INTO literature_document (id, title, abstract, authors, doi, year, source, "
                         "is_duplicate, project_context) VALUES (%s,%s,%s,'Dressler A',%s,2026,'pubmed',"
                         "false,'literev')", (i, t, abstract, f"10.1/{i}"))
@@ -728,7 +728,7 @@ def test_the_text_window_endpoint_returns_the_quote_with_its_context(extracted):
     assert a["source"] == "abstract" and a["found"] is True
     assert c.get(f"/user-scenarios/{SID}/articles/9702/text", params={"context": 99999}).status_code == 422
     assert c.get(f"/user-scenarios/{SID}/articles/99999/text").status_code == 404
-    assert c.get(f"/user-scenarios/nope/articles/9702/text").status_code == 404
+    assert c.get("/user-scenarios/nope/articles/9702/text").status_code == 404
 
 
 def test_the_place_crossing_reads_the_location_the_extraction_found(extracted, seeded):

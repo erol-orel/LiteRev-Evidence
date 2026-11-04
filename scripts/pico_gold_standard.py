@@ -155,7 +155,7 @@ def cohen_kappa(a: list[str], b: list[str]) -> float | None:
     n = len(a)
     if n == 0 or n != len(b):
         return None
-    po = sum(1 for x, y in zip(a, b) if x == y) / n
+    po = sum(1 for x, y in zip(a, b, strict=True) if x == y) / n
     labels = set(a) | set(b)
     pe = sum((a.count(lab) / n) * (b.count(lab) / n) for lab in labels)
     if pe >= 1.0:
@@ -200,11 +200,11 @@ def agreement_between(field: str, a: list[Any], b: list[Any], listed: list[str])
         ca = [canon(field, x, listed) for x in a]
         cb = [canon(field, x, listed) for x in b]
         return {"n": len(ca), "kappa": cohen_kappa(ca, cb),
-                "percent_agreement": round(sum(x == y for x, y in zip(ca, cb)) / len(ca), 4) if ca else None}
+                "percent_agreement": round(sum(x == y for x, y in zip(ca, cb, strict=False)) / len(ca), 4) if ca else None}
     pa = ["absent" if is_absent(x) else "present" for x in a]
     pb = ["absent" if is_absent(x) else "present" for x in b]
-    f1s = [token_f1(x, y) for x, y in zip(a, b) if not is_absent(x) and not is_absent(y)]
-    verdicts = [compare_text(x, y)[0] for x, y in zip(a, b)]
+    f1s = [token_f1(x, y) for x, y in zip(a, b, strict=False) if not is_absent(x) and not is_absent(y)]
+    verdicts = [compare_text(x, y)[0] for x, y in zip(a, b, strict=False)]
     return {"n": len(a), "kappa_on_presence": cohen_kappa(pa, pb),
             "mean_f1_when_both_wrote": round(sum(f1s) / len(f1s), 4) if f1s else None,
             "percent_agreement": round(verdicts.count("agreement") / len(a), 4) if a else None}
@@ -398,7 +398,7 @@ def _read_sheet(path: str) -> dict[str, dict]:
     head = [str(h) if h is not None else "" for h in rows[0]]
     out = {}
     for r in rows[1:]:
-        rec = dict(zip(head, r))
+        rec = dict(zip(head, r, strict=False))
         if rec.get("id") is None:
             continue
         out[str(int(rec["id"]))] = {f: rec.get(f) for f in FIELDS}

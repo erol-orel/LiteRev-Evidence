@@ -31,10 +31,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.search import (DOAJ_MAX_QUERY_CHARS, _clean_boolean, _parse_boolean_ast,  # noqa: E402
+import main
+from api.search import (DOAJ_MAX_QUERY_CHARS, _clean_boolean, _parse_boolean_ast,
                         _prisma_identification_figures, _split_boolean, _tokenize_boolean)
 
 EXPOSED = ["occupational exposure", "occupational diseases", "occupational", "veterinarians",

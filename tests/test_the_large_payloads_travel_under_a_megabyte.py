@@ -17,8 +17,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+from conftest import patch_app
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 WORDS = re.findall(r"[A-Za-z]{3,}", " ".join(p.read_text(encoding="utf-8") for p in DOCS.glob("*.md")))

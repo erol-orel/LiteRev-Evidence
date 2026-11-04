@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- the untyped API payloads read in this file; typing them comes with TypeScript strict mode */
 import type { SearchResult } from "../types/search";
 import { currentLang, tStandalone } from "../i18n/LanguageProvider";
 import { pollJob } from "./poll";
@@ -5259,7 +5260,7 @@ export function askScenarioRagStreamFiltered(
                 callbacks.onError(assistantErrorMessage(String(parsed.error)));
                 return;
               }
-            } catch {}
+            } catch { /* a data line that is not JSON is skipped, and the stream goes on */ }
           }
         }
       }

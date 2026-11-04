@@ -15,14 +15,13 @@ Le run étant antérieur au registre des issues par source, on ne peut pas prouv
 coup que c'est la cause de ce zéro : ces tests épinglent la forme de la requête, qui est
 vérifiable, et le nouveau registre nommera l'issue au prochain run.
 """
-import json
 import urllib.parse
 
 import pytest
 
 pytest.importorskip("fastapi")
 
-import api.sources as S  # noqa: E402
+import api.sources as S
 
 
 class _Resp:
@@ -117,7 +116,6 @@ def test_the_api_key_is_counted_in_the_length_decision(monkeypatch):
     import inspect
     src = inspect.getsource(S._ncbi_get)
     _i = src.index("_long =")
-    decision = src[_i:_i + 200]
     _i_key = src.index('params = {**params, "api_key": key}')
     assert _i_key < _i, (
         "la longueur est calculée AVANT l'ajout de la clé d'API : la décision ne porte "

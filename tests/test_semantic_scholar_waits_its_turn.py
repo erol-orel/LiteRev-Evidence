@@ -14,13 +14,13 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api import sources as S  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
-from test_a_long_query_is_split_not_cut import _EmptySources, _Resp  # noqa: E402
+import main
+from api import sources as S
+from conftest import patch_app
+from search_tables import ensure_search_tables
+from test_a_long_query_is_split_not_cut import _EmptySources, _Resp
 
 KEY = "s2-test-key-0123456789"
 
@@ -54,7 +54,7 @@ def test_with_the_key_callers_on_several_threads_leave_one_interval_apart(monkey
     times = sorted(t for t, _h in left)
     assert [h for _t, h in left] == [{"x-api-key": KEY}] * 5
     # Five callers at once leave over four intervals, not together (0.12: room for a slow machine).
-    assert min(b - a for a, b in zip(times, times[1:])) >= 0.12 and times[-1] - times[0] >= 0.6
+    assert min(b - a for a, b in zip(times, times[1:], strict=False)) >= 0.12 and times[-1] - times[0] >= 0.6
 
 
 # ── every call site asks the pacer, once per request ─────────────────────────

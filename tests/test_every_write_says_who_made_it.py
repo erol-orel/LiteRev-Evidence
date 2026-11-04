@@ -30,10 +30,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-import main  # noqa: E402
-from api import core as C  # noqa: E402
+import main
+from api import core as C
 
 MASTER = "test-write-key"
 A_KEY = "lrk_" + "E" * 43
@@ -222,7 +222,7 @@ def test_the_codebook_and_the_spec_name_who_decided(scenario):
 
 def test_the_author_of_a_write():
     class _Req:
-        class state:                                    # noqa: N801 - a request's namespace
+        class state:
             caller = C.Caller("user", A, "Alice")
     assert C.actor_of(_Req()) == A
     assert C.actor_of(None) == "master", "no gate: only the master key writes"

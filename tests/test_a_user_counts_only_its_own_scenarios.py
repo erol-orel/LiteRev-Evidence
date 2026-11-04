@@ -28,14 +28,14 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-import main  # noqa: E402
-from api import core as C  # noqa: E402
-from api import corpus as CO  # noqa: E402
-from api import gesica as G  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from api import core as C
+from api import corpus as CO
+from api import gesica as G
+from api import scenarios as SC
+from search_tables import ensure_search_tables
 
 MASTER = "test-write-key"
 A_KEY, B_KEY = "lrk_" + "C" * 43, "lrk_" + "D" * 43

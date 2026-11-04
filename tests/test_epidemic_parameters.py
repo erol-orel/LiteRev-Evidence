@@ -8,7 +8,7 @@ searched for the articles that MEASURE a parameter, and only those are extracted
 The term matching and the merge are pure; the candidate query and the endpoints run
 against the test database (skipped when none is reachable)."""
 import main
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-epi-test"
 

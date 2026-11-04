@@ -18,9 +18,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import admin as AD  # noqa: E402
-from api import core as C  # noqa: E402
+import main
+from api import admin as AD
+from api import core as C
 
 KEY = secrets.token_hex(32)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

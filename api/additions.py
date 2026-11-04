@@ -224,7 +224,7 @@ def parse_ris(text_: str) -> list[dict]:
         recs.append(cur)
     out = []
     for r in recs:
-        def first(*tags: str) -> str | None:
+        def first(*tags: str, r: dict = r) -> str | None:
             for tg in tags:
                 for v in r.get(tg) or []:
                     if v:
@@ -484,7 +484,7 @@ def guess_pdf_metadata(text_: str) -> dict[str, Any]:
             abstract = cand[:4000]
     if abstract is None:
         after = title_end or 0
-        for first, b in [bl for bl in blocks if bl[0] >= after][:12]:
+        for _first, b in [bl for bl in blocks if bl[0] >= after][:12]:
             joined = " ".join(b)
             if len(joined) >= 400 and not _NOT_A_TITLE.search(joined[:80]):
                 abstract = joined[:4000]

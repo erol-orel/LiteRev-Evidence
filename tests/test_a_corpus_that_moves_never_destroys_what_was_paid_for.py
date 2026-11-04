@@ -29,14 +29,14 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.scenario_store import (  # noqa: E402
+import main
+from api.scenario_store import (
     FREE_CACHE_RESET,
     corpus_moved_at,
     is_stale,
     mark_corpus_moved,
 )
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 SID = "usr-corpus-moves"
 IDS = (9771, 9772)
@@ -120,7 +120,7 @@ def _columns(conn, *names):
     with conn.cursor() as cur:
         cur.execute(f"SELECT {', '.join(names)} FROM scenario_settings WHERE scenario_id = %s",
                     (SID,))
-        return dict(zip(names, cur.fetchone()))
+        return dict(zip(names, cur.fetchone(), strict=True))
 
 
 # ── The headline ────────────────────────────────────────────────────────────

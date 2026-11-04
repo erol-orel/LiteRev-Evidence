@@ -18,8 +18,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as R  # noqa: E402
+import main
+from api import relevance as R
 
 SID = "usr-noholes-0001"
 

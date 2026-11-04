@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- the untyped API payloads read in this file; typing them comes with TypeScript strict mode */
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
 import { RecommendedActions } from "./components/RecommendedActions";
@@ -292,9 +293,9 @@ function TerrainView() {
   const [error, setError] = useState<string | null>(null);
   const [lastRefresh, setLastRefresh] = useState<Date>(new Date());
 
-  const loadAll = () => {
-    setLoading(true);
-    setError(null);
+  // Every state change of a read happens once its answers are in. The first read, on mount,
+  // has nothing to reset (`loading` starts true, `error` null); a refresh resets first.
+  const fetchAll = () => {
     Promise.all([
       fetchTerrainMeteo(),
       fetchTerrainGeo(),
@@ -318,8 +319,15 @@ function TerrainView() {
       .finally(() => setLoading(false));
   };
 
+  const loadAll = () => {
+    setLoading(true);
+    setError(null);
+    fetchAll();
+  };
+
   useEffect(() => {
-    loadAll();
+    fetchAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on mount: fetchAll is a new function at every render
   }, []);
 
   const alertColors: Record<string, string> = {
@@ -1643,93 +1651,6 @@ function ScenariosView({
                   <Activity size={12} />
                   {scenario.model?.has_model ? t("scenarios.openModel") : t("scenarios.trainAndPredict")}
                 </button>
-              </div>
-            )}
-
-            {/* Liste d'articles retirée de la carte - disponible sur la page détail */}
-            {false && scenario.relevantArticles.length > 0 && (
-              <div>
-                <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-forest-400">
-                  Articles récents ({scenario.articleCount} total, 5 affichés)
-                </h4>
-                <div className="space-y-2">
-                  {scenario.relevantArticles.map((article) => (
-                    <div key={article.id} className="rounded-xl border border-white/10 bg-forest-900/40 px-3 py-2">
-                      <p className="text-sm font-medium text-white/80 leading-5">{article.title}</p>
-                      {article.authors && (
-                        <p className="text-xs text-forest-400 mt-0.5 line-clamp-1">Par {article.authors}</p>
-                      )}
-                      <div className="mt-1.5 flex items-center gap-2 flex-wrap">
-                        {article.journal && (
-                          <span className="text-xs font-semibold text-forest-300 bg-forest-800 px-1.5 py-0.5 rounded">
-                            {article.journal}
-                          </span>
-                        )}
-                        <span className="text-xs text-forest-400">{article.source}</span>
-                        {article.year && <span className="text-xs text-forest-500">{article.year}</span>}
-                        
-                        {article.study_design && (
-                          <span className="text-xs text-gold-400 bg-gold-500/10 px-1.5 py-0.5 rounded font-mono">
-                            {article.study_design}
-                          </span>
-                        )}
-                        
-                        {/* Badge couverture textuelle */}
-                        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
-                          article.has_fulltext
-                            ? 'text-brand-400 bg-brand-500/10 border-brand-500/20'
-                            : 'text-forest-500 bg-forest-800/50 border-white/5'
-                        }`} title={article.has_fulltext ? 'Texte intégral indexé' : 'Titre + résumé uniquement'}>
-                          {article.has_fulltext ? 'Full Text' : 'Abstract'}
-                        </span>
-
-                        {article.doi && (
-                          <a
-                            href={`https://doi.org/${article.doi}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-[10px] text-forest-400 hover:text-brand-400 font-mono"
-                            title={`DOI: ${article.doi}`}
-                          >
-                            DOI
-                          </a>
-                        )}
-
-                        {article.open_access && (
-                          <span className="text-xs text-brand-400 bg-brand-500/10 px-1.5 py-0.5 rounded">
-                            OA
-                          </span>
-                        )}
-                        
-                        {article.citation_count !== null && article.citation_count > 0 && (
-                          <span className="text-xs text-forest-400">
-                            {article.citation_count} citation{article.citation_count > 1 ? 's' : ''}
-                          </span>
-                        )}
-
-                        {article.url && (
-                          <a
-                            href={article.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-xs text-brand-400 hover:underline flex items-center gap-1 ml-auto"
-                          >
-                            Lien <ExternalLink size={10} />
-                          </a>
-                        )}
-                      </div>
-                      {article.keywords && (
-                        <div className="mt-1 flex items-center gap-1 flex-wrap">
-                          {article.keywords.split(',').slice(0, 4).map((kw, idx) => (
-                            <span key={idx} className="text-[10px] text-forest-500 bg-forest-800/50 px-1 rounded">
-                              #{kw.trim()}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
               </div>
             )}
           </div>
