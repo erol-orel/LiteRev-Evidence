@@ -5,6 +5,7 @@ import { useI18n } from "../i18n/LanguageProvider";
 import { hasApiKey, reviewBulk, reviewObservation } from "../lib/api";
 import type { ArticleExtraction, ExtractionObservation, ReviewStatus } from "../lib/api";
 import { editIsValid, editPayload } from "../lib/extraction";
+import { actorLabel } from "../lib/actor";
 
 export type Detail = { loading: boolean; error?: string; data?: ArticleExtraction };
 
@@ -173,7 +174,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
                     <td className="px-2.5 py-1.5 whitespace-nowrap">
                       <div className="mb-1 text-[9px] uppercase tracking-wider text-white/45">
                         {T(`review.status.${st}`)}
-                        {(o.reviews?.length ?? 0) > 0 && <span className="ml-1 normal-case tracking-normal text-white/30">{o.reviews!.map((r) => r.reviewer).join(", ")}</span>}
+                        {(o.reviews?.length ?? 0) > 0 && <span className="ml-1 normal-case tracking-normal text-white/30">{o.reviews!.map((r) => { const by = actorLabel(t, r.by_name); return by ? `${r.reviewer} (${by})` : r.reviewer; }).join(", ")}</span>}
                       </div>
                       {isEdit ? (
                         <div className="flex gap-1">

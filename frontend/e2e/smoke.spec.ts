@@ -195,5 +195,15 @@ test("keeps its place across a reload, and opens a scenario from a shared link",
   // is on screen.
   await page.getByRole("button", { name: en.scenarioDetail.page.back, exact: true }).first().click();
   await expect(page).not.toHaveURL(/[?&]scenario=/);
+
+  // So does leaving it for another tab (WP-22): the parameter stayed, and a reload on the
+  // Search tab reopened the scenario on the Scenarios tab.
+  await page.goto(shared);
+  await expect(page.getByRole("heading", { level: 2, name: SCENARIO_NAME })).toBeVisible();
+  await nav(page, en.nav.search).click();
+  await expect(page).not.toHaveURL(/[?&]scenario=/);
+  await page.reload();
+  await expect(page.getByPlaceholder(en.search.queryPlaceholder)).toBeVisible();
+  await expect(page.getByRole("heading", { level: 2, name: SCENARIO_NAME })).toHaveCount(0);
   check();
 });

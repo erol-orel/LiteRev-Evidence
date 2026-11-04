@@ -31,6 +31,7 @@ export function AdminUsers() {
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+  const [readOnly, setReadOnly] = useState(false);
   const [issued, setIssued] = useState<{ name: string; key: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -58,11 +59,12 @@ export function AdminUsers() {
     if (!name.trim() || busy) return;
     setBusy(true);
     try {
-      const r = await createApiUser(name.trim(), email.trim());
+      const r = await createApiUser(name.trim(), email.trim(), readOnly);
       setIssued({ name: r.user.name, key: r.key });
       setCopied(false);
       setName("");
       setEmail("");
+      setReadOnly(false);
       await load();
     } catch (e) {
       say(e);
@@ -101,6 +103,10 @@ export function AdminUsers() {
         <input aria-label={U("email")} placeholder={U("email")} type="email" value={email}
           onChange={(e) => setEmail(e.target.value)}
           className="min-w-0 flex-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-white" />
+        <label className="inline-flex items-center gap-1 text-white/70" title={U("readOnlyHint")}>
+          <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
+          {U("readOnly")}
+        </label>
         <button type="submit" disabled={!name.trim() || busy}
           className="inline-flex items-center gap-1 rounded-lg bg-brand-500 px-3 py-1 text-onsolid disabled:opacity-40">
           <KeyRound size={12} /> {U("create")}
@@ -128,6 +134,11 @@ export function AdminUsers() {
               <span className="font-medium text-white">{u.name}</span>
               {u.email && <span className="text-white/50">{u.email}</span>}
               <code className="text-white/40">{u.key_prefix}…</code>
+              {u.read_only && (
+                <span className="rounded border border-sky-500/40 px-1.5 text-sky-300" title={U("readOnlyHint")}>
+                  {U("readOnlyBadge")}
+                </span>
+              )}
               <span className="text-white/50">{U("scenarios", { n: u.scenarios })}</span>
               <span className="text-white/40">
                 {u.last_used_at ? U("lastUsed", { when: new Date(u.last_used_at).toLocaleString() }) : U("never")}

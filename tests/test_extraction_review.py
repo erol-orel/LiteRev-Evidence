@@ -168,6 +168,11 @@ def test_accepting_editing_and_rejecting_never_touch_the_stored_extraction(clean
     r = _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "rejected", "note": "wrong group"}).json()
     o = r["observation"]
     assert o["review_status"] == "conflict" and {x["reviewer"] for x in o["reviews"]} == {"Ana", "Ben"}
+    # Behind each label, the key that wrote it (WP-39): here the master key, the gate off.
+    assert {x["by_name"] for x in o["reviews"]} == {"master"}
+    with clean_reviews.cursor() as cur:
+        cur.execute("SELECT DISTINCT written_by FROM extraction_review WHERE document_id = 9701")
+        assert cur.fetchall() == [("master",)]
     # Ben changes his mind, then clears: back to Ana's edit alone.
     assert _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "accepted"}).json()["observation"]["review_status"] == "edited"
     assert _post(c, 9701, {"obs_key": key, "reviewer": "Ben", "status": "clear"}).json()["observation"]["review_status"] == "edited"

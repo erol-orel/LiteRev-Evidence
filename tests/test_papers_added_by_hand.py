@@ -429,7 +429,7 @@ def test_the_upload_reads_one_file_then_processes_it(monkeypatch):
         return await real_read(self, size)
     monkeypatch.setattr(UploadFile, "read", logged_read)
     patch_app(monkeypatch, "_get_user_scenario_or_404", lambda sid: {"id": sid})
-    monkeypatch.setattr(A, "_process_one_file", lambda sid, name, data, include: (
+    monkeypatch.setattr(A, "_process_one_file", lambda sid, name, data, include, by=None: (
         log.append(("process", name)) or ({"name": name, "records": 1, "added": 1, "already_in_corpus": 0,
                                            "skipped": 0, "error": None}, [])))
     monkeypatch.setattr(A, "score_new_links", lambda sid: True)

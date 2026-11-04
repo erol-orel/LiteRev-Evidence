@@ -27,10 +27,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query, Response
+from fastapi import Depends, HTTPException, Query, Request, Response
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key
 from .scenario_store import (
     mark_corpus_moved,
     _get_scenario_threshold,
@@ -878,7 +878,7 @@ def export_scenario_subset(scenario_id: str, payload: dict[str, Any],
 
 
 @app.post("/user-scenarios/{scenario_id}/subset/apply")
-def apply_scenario_subset(scenario_id: str, payload: dict[str, Any],
+def apply_scenario_subset(scenario_id: str, payload: dict[str, Any], request: Request = None,
                           _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Applique le découpage : les articles écartés passent à `excluded` SUR CE SCÉNARIO.
 
@@ -893,7 +893,8 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any],
 
     Les artefacts calculés sur le corpus (clustering, graphe, carte des concepts, actions
     recommandées) sont invalidés, parce qu'ils décrivent un corpus qui vient de changer.
-    Le clustering affiché disparaît donc : c'est voulu, il portait sur l'ancien corpus."""
+    Le clustering affiché disparaît donc : c'est voulu, il portait sur l'ancien corpus.
+    Ces exclusions à la main gardent la clé qui les a posées (`screened_by`, WP-39)."""
     _get_user_scenario_or_404(scenario_id)
     plan = _build_plan(scenario_id, payload)
     ids = plan["exclude_ids"]
@@ -928,9 +929,10 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any],
                 prior_screening_reason = COALESCE(prior_screening_reason, screening_reason),
                 screening_status = 'excluded',
                 screening_reason = :reason,
-                screened_at = NOW()
+                screened_at = NOW(),
+                screened_by = :by
             WHERE scenario_id = :sid AND document_id = ANY(:ids)
-        """), {"sid": scenario_id, "ids": ids, "reason": reason}).rowcount or 0
+        """), {"sid": scenario_id, "ids": ids, "reason": reason, "by": actor_of(request)}).rowcount or 0
         if _was != relevant_ids_among(conn, scenario_id, ids):
             _reset_corpus_caches(conn, scenario_id)
     logger.info(f"subset apply {scenario_id}: {n} articles excluded ({reason}); "
@@ -956,7 +958,7 @@ def get_scenario_subset(scenario_id: str) -> dict[str, Any]:
 
 
 @app.post("/user-scenarios/{scenario_id}/subset/undo")
-def undo_scenario_subset(scenario_id: str, reason: str | None = None,
+def undo_scenario_subset(scenario_id: str, reason: str | None = None, request: Request = None,
                          _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Annule les découpages : remet à `pending` les articles que CE mécanisme a exclus.
 
@@ -964,7 +966,9 @@ def undo_scenario_subset(scenario_id: str, reason: str | None = None,
     elle, toutes. Les exclusions posées à la main par un relecteur ne sont jamais touchées:
     elles ne portent pas le préfixe, et ce travail-là ne se refait pas."""
     _get_user_scenario_or_404(scenario_id)
-    params: dict[str, Any] = {"sid": scenario_id, "pfx": SUBSET_REASON_PREFIX + "%"}
+    # The article goes back by the hand that undoes (WP-39), as its date is today's.
+    params: dict[str, Any] = {"sid": scenario_id, "pfx": SUBSET_REASON_PREFIX + "%",
+                              "by": actor_of(request)}
     extra = ""
     if reason:
         extra = " AND screening_reason = :reason"
@@ -981,7 +985,8 @@ def undo_scenario_subset(scenario_id: str, reason: str | None = None,
                 screening_reason = prior_screening_reason,
                 prior_screening_status = NULL,
                 prior_screening_reason = NULL,
-                screened_at = NOW()
+                screened_at = NOW(),
+                screened_by = :by
             WHERE scenario_id = :sid AND screening_status = 'excluded'
               AND screening_reason LIKE :pfx{extra}
             RETURNING {in_gate_sql('ars')} AS inside

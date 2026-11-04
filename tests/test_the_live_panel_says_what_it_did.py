@@ -496,7 +496,7 @@ def test_the_ingest_takes_everything_a_preview_can_show(scenario, monkeypatch):
                SRC._live_fetch_europepmc, SRC._live_fetch_preprints):
         assert "min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE)" in inspect.getsource(fn), fn.__name__
     seen: list = []
-    monkeypatch.setattr(SRC, "ingest_live_records", lambda sid, recs, include=False: seen.append(len(recs)) or {})
+    monkeypatch.setattr(SRC, "ingest_live_records", lambda sid, recs, include=False, by=None: seen.append(len(recs)) or {})
     r = _client().post(f"/user-scenarios/{scenario}/search/live/ingest",
                        json={"records": [{"title": f"t{i}"} for i in range(SRC.LIVE_INGEST_MAX_RECORDS)]},
                        headers=HDR)
