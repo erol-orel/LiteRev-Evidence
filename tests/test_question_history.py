@@ -12,7 +12,6 @@ import json
 import zipfile
 
 import main
-from conftest import ensure_document_columns
 
 from api.questions import (
     describe_scope,
@@ -189,7 +188,6 @@ def test_the_pdf_is_a_real_pdf():
 
 # ── contre une vraie base ────────────────────────────────────────────────────
 def _seed(db_conn):
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) "

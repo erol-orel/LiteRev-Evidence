@@ -15,7 +15,6 @@ import pytest
 pytest.importorskip("reportlab")
 
 import main
-from conftest import ensure_document_columns
 
 SID = "usr-brief-pdf-summary"
 FROM = 9800
@@ -33,7 +32,6 @@ def _text(pdf: bytes, tmp_path) -> str:
 
 @pytest.fixture()
 def seeded(db_conn):
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         _clean(cur)
         cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) "

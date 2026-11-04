@@ -152,8 +152,9 @@ Writes, the master key or the owner's user key (`require_api_key`):
 - Tailwind opacity classes like `/3` and `/8` are invalid.
 - Every merge to `main` deploys and restarts the API, cutting searches, pipelines and extraction runs
   in flight. Never merge during a presentation or a run.
-- Integration tests drop and recreate tables of `DB_URL`, schema included: never point it at a
-  database whose data matters.
+- Integration tests run on a throwaway database the session creates next to the one `DB_URL`
+  names, and drop it at the end (WP-36): still never point `DB_URL` at a server whose data
+  matters.
 
 ## Running it
 

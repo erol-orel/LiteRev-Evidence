@@ -20,7 +20,7 @@ import pytest
 
 import llm_usage
 import main
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app
 
 SID = "usr-spec-count-test"
 RELEVANT = list(range(8701, 8731))                    # 30 relevant articles
@@ -33,37 +33,12 @@ def _completion(content: str, finish: str = "stop"):
     return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason=finish)])
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
+def seeded(db_conn, engine):
     """Thirty relevant articles: 12 say "temperature" in their abstract, 2 "heat waves",
     1 has "heat exposure" in its PICO only. An excluded article and one below the
     threshold say "temperature" too, and must not count."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("authors", "TEXT"), ("doi", "TEXT"), ("journal", "TEXT"), ("citation_count", "INTEGER")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS similarity_score DOUBLE PRECISION")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        main._ensure_spec_proposal_columns()
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))

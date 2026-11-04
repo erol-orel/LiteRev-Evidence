@@ -13,16 +13,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
 from api import core
-
-KEY = {"X-API-Key": "test-write-key"}
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 @pytest.fixture()
 def small_global_ceiling(monkeypatch):

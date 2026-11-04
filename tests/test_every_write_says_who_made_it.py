@@ -59,12 +59,9 @@ def _purge(cur) -> None:
 def scenario(db_conn, monkeypatch):
     """Alice owns a scenario of four papers; the gate is on; no background work."""
     from conftest import patch_app
-    from search_tables import ensure_search_tables
     patch_app(monkeypatch, "schedule_retrain", lambda sid: True)
     patch_app(monkeypatch, "score_new_links", lambda sid: True)
     patch_app(monkeypatch, "suggest_mapping", lambda header, rows, lang=None: {})
-    with db_conn.cursor() as cur:
-        created_chunk_table = ensure_search_tables(cur)
     main._ensure_user_scenarios_table()
     main._ensure_scenario_settings_table()
     main._ensure_spec_proposal_columns()
@@ -91,8 +88,6 @@ def scenario(db_conn, monkeypatch):
     yield TestClient(main.app), db_conn
     with db_conn.cursor() as cur:
         _purge(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE IF EXISTS document_chunk")
     C.forget_access_cache()
 
 

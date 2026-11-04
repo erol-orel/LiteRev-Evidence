@@ -30,9 +30,9 @@ import main
 from api import pipeline as P
 from api import scenario_store as SS
 from api import scenarios as SC
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 SID = "usr-wp11-deleted"
-KEY = {"X-API-Key": "test-write-key"}
 DOCS = (99101, 99102, 99103)
 LATE_DOC = 99104
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -155,28 +155,7 @@ def _purge_rows(conn, sid: str) -> None:
 
 @pytest.fixture()
 def scenario(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
-    from conftest import ensure_document_columns
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS pipeline_restarts INTEGER DEFAULT 0")
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunks = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
-        for col in ("extraction_started_at", "extraction_finished_at"):
-            cur.execute(f"ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS {col} TIMESTAMP")
         for ensure in ("_ensure_reviewer_registry", "_ensure_learning_tables", "_ensure_model_dataset_table",
                        "_ensure_model_run_table", "_ensure_source_fetch_cursor", "_ensure_scoring_tables",
                        "_ensure_import_tables", "_ensure_additions_table"):
@@ -200,13 +179,6 @@ def scenario(db_conn):
     _purge_rows(db_conn, SID)
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(DOCS) + [LATE_DOC],))
-        if created_chunks:
-            cur.execute("DROP TABLE document_chunk")
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 # ── A4-19: the route removes every row and the files under the scenario ──────

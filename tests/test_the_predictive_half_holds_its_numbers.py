@@ -39,22 +39,9 @@ import pandas as pd
 import main
 import model_trainer as mt
 import seir_model as sm
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
-KEY = {"X-API-Key": "test-write-key"}
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
 
 
 # ── A6-03: an extremal result is JSON ────────────────────────────────────────
@@ -144,9 +131,7 @@ def test_proportions_percentages_and_nonsense_are_told_apart():
 
 # ── A6-17: "has a value" means a non-empty parameter list ────────────────────
 
-def test_an_empty_cached_extraction_is_not_a_value():
-    if not _engine_ok():
-        pytest.skip("no database")
+def test_an_empty_cached_extraction_is_not_a_value(engine):
     from sqlalchemy import text
     cases = [('{"parameters": []}', False), ('{"parameters": [{"name": "r0", "value": 2}]}', True),
              (None, False), ('{"parameters": "r0"}', False), ('{"v": 3}', False)]
@@ -181,14 +166,9 @@ def test_pinball_is_a_metric_a_spec_may_carry():
 
 
 @pytest.fixture()
-def review_scenario(db_conn):
-    if not _engine_ok():
-        pytest.skip("no database")
+def review_scenario(db_conn, engine):
     sid = "usr-wp12-review"
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, kind)"
@@ -216,9 +196,7 @@ SPEC_SID = "usr-wp12-extract"
 
 
 @pytest.fixture()
-def edited_spec(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("no database")
+def edited_spec(db_conn, monkeypatch, engine):
     from conftest import patch_app
     spec = {
         "schema": "model_spec/1.0", "version": 3,
@@ -231,9 +209,6 @@ def edited_spec(db_conn, monkeypatch):
             "incubation_period_days": {"value": 2.0, "source": "assistant_answer", "question_id": 7}}},
     }
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SPEC_SID,))
         cur.execute("INSERT INTO scenario_settings (scenario_id, variables_json) VALUES (%s, %s)",
                     (SPEC_SID, json.dumps({"model_spec": spec, "outcome_template_id": "call_volume",
@@ -284,9 +259,6 @@ def test_a_proposal_accepted_during_the_extraction_stays(edited_spec, db_conn, m
     from conftest import patch_app
     assert "FOR UPDATE" in inspect.getsource(main._run_epidemic_parameter_extraction)
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (edited_spec,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Calls', 'q', 'boolean', '{}')", (edited_spec,))
@@ -342,9 +314,7 @@ MON_SID = "usr-wp12-monitor"
 
 
 @pytest.fixture()
-def accented_model(db_conn, tmp_path):
-    if not _engine_ok():
-        pytest.skip("no database")
+def accented_model(db_conn, tmp_path, engine):
     import joblib
     rng = np.random.RandomState(0)
     n = 160
@@ -360,8 +330,6 @@ def accented_model(db_conn, tmp_path):
     joblib.dump(pipeline, artifact)
     csv = tmp_path / "data.csv"
     df.to_csv(csv, index=False)
-    main._ensure_model_dataset_table()
-    main._ensure_model_run_table()
     summary = {"features_used": res["features_used"], "target": res["target"], "classes": None}
     with db_conn.cursor() as cur:
         for t in ("scenario_model_run", "scenario_model_dataset", "scenario_settings"):
@@ -418,18 +386,13 @@ def test_the_seed_is_behind_a_switch(monkeypatch):
 
 
 @pytest.fixture()
-def demo_row(db_conn):
-    if not _engine_ok():
-        pytest.skip("no database")
+def demo_row(db_conn, engine):
     import demo_seed
     sid = demo_seed.DEMO_SCENARIO_ID
     from api.schema_boot import SCHEMA_MIGRATION_DDL, TOMBSTONE_PREFIX
     with db_conn.cursor() as cur:
         cur.execute(SCHEMA_MIGRATION_DDL)
         cur.execute("DELETE FROM schema_migration WHERE name = %s", (TOMBSTONE_PREFIX + sid,))
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned)"
                     " VALUES (%s, 'Demo', 'flu', 'hybrid', '{}', TRUE)", (sid,))
@@ -459,9 +422,7 @@ def test_deleting_another_scenario_leaves_no_tombstone(review_scenario):
     assert main.has_tombstone(review_scenario) is False
 
 
-def test_the_demo_projection_says_it_is_a_demo(db_conn):
-    if not _engine_ok():
-        pytest.skip("no database")
+def test_the_demo_projection_says_it_is_a_demo(db_conn, engine):
     import demo_seed
     sid = "usr-wp12-demo-seir"
     with db_conn.cursor() as cur:
@@ -478,16 +439,12 @@ def test_the_demo_projection_says_it_is_a_demo(db_conn):
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
 
 
-def test_a_cached_projection_written_before_is_demo_is_recomputed_once(db_conn):
+def test_a_cached_projection_written_before_is_demo_is_recomputed_once(db_conn, engine):
     """The SEIR tab is served the cached default projection, and the demo's cache was
     written before the payload said `is_demo`. Nothing else invalidates it: the demo has
     no corpus and no `variables_generated_at`. A payload without the key is stale,
     recomputed once (a simulation, no model call), then served from the cache."""
-    if not _engine_ok():
-        pytest.skip("no database")
     import demo_seed
-    main._ensure_scenario_settings_table()
-    main._ensure_spec_proposal_columns()
     sid = "usr-wp12-demo-cache"
     before = {"applicable": True, "scenario_id": sid, "model": "SEIR", "r0_source": "literature",
               "parameter_sources": {"r0": "literature", "infectious_period_days": "literature"},
@@ -528,9 +485,7 @@ def test_a_nan_population_is_a_422_and_the_key_is_asked(review_scenario):
     assert c.get(url).status_code == 200, "the default projection stays open"
 
 
-def test_an_ensemble_that_fails_is_a_422(db_conn, monkeypatch):
-    if not _engine_ok():
-        pytest.skip("no database")
+def test_an_ensemble_that_fails_is_a_422(db_conn, monkeypatch, engine):
     import demo_seed
     sid = "usr-wp12-seir-422"
     with db_conn.cursor() as cur:

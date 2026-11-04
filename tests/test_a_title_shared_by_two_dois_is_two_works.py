@@ -18,35 +18,13 @@ pytest.importorskip("sqlalchemy")
 from sqlalchemy import text
 
 import main
-from search_tables import ensure_search_tables
 
 TITLE = "Avian influenza situation update for the European region"
-
-
-def _ingestion_works() -> bool:
-    from api.sources import _ingest_doc_direct
-    probe = "crossref:probe-title-doi-0001"
-    try:
-        did, _new = _ingest_doc_direct(
-            source="crossref", title="Ingestion probe for the title and DOI test",
-            abstract="A probe document, inserted then deleted by the test.", year=2021,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with main.engine.begin() as c:
-            if did is not None:
-                c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
 
 
 @pytest.fixture
 def index(db_conn):
     from api.schema_boot import _ensure_title_doi_unique_index
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     assert _ensure_title_doi_unique_index() == "ok"
     tag = str(int(time.time() * 1000))[-8:]
     yield tag
@@ -56,8 +34,6 @@ def index(db_conn):
         cur.execute("DELETE FROM article_scenarios WHERE document_id IN (SELECT id FROM literature_document "
                     "WHERE title LIKE %s)", (f"%{tag}%",))
         cur.execute("DELETE FROM literature_document WHERE title LIKE %s", (f"%{tag}%",))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_the_migration_replaces_the_index_and_can_run_again(index, db_conn):
@@ -86,9 +62,7 @@ def test_the_index_lets_two_dois_share_a_title_and_still_refuses_a_true_duplicat
 
 
 @pytest.fixture
-def ingest(index):
-    if not _ingestion_works():
-        pytest.skip("l'ingestion ne marche pas sur ce schéma : rien à mesurer ici")
+def ingest(index, engine):
     from api.sources import _ingest_doc_direct
 
     def _ingest(title, doi, ext):
@@ -136,7 +110,6 @@ def test_the_link_dedup_follows_the_same_rule(index, db_conn):
         (9874, upd, None, f"arxiv:{tag}", long_abstract),           # deux DOI pour ce titre : seule
     ]
     with db_conn.cursor() as cur:
-        main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9870 AND 9879")
         for doc_id, title, doi, ext, abstract in rows:

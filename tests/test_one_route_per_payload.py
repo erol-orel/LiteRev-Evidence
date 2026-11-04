@@ -22,12 +22,7 @@ pytest.importorskip("httpx")
 
 import main
 from api import gesica_routes as GR
-from conftest import patch_app
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
+from conftest import patch_app, app_client as _client
 
 
 def test_the_root_alias_is_gone():

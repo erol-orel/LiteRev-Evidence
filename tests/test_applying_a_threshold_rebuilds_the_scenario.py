@@ -16,7 +16,6 @@ import inspect
 
 import pytest
 
-import main
 from api import pipeline as P
 from api import relevance as R
 
@@ -48,17 +47,7 @@ def test_an_unknown_scenario_has_no_corpus_and_starts_nothing():
 
 @pytest.fixture()
 def scenario(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "

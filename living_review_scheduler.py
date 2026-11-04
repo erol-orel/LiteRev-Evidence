@@ -79,10 +79,16 @@ if not DB_URL:
 # Le volume reste borné par la fenêtre elle-même, et l'ingestion standard ne crée pas de
 # doublon : seul un article réellement nouveau devient un chunk à vectoriser.
 # Réglable sans redéploiement via LIVING_REVIEW_MAX_RESULTS.
-try:
-    MAX_RESULTS_PER_QUERY = max(1, int(os.environ.get("LIVING_REVIEW_MAX_RESULTS", "5000")))
-except (TypeError, ValueError):
-    MAX_RESULTS_PER_QUERY = 5000
+def max_results_from_env() -> int:
+    """LIVING_REVIEW_MAX_RESULTS tel que l'environnement le donne, lu à l'appel (5 000 par
+    défaut ou illisible) : la constante ci-dessous le lit une fois, à l'import."""
+    try:
+        return max(1, int(os.environ.get("LIVING_REVIEW_MAX_RESULTS", "5000")))
+    except (TypeError, ValueError):
+        return 5000
+
+
+MAX_RESULTS_PER_QUERY = max_results_from_env()
 
 #: La fenêtre, en jours, quand ni l'appelant ni le préréglage n'en donnent une.
 DEFAULT_LOOKBACK_DAYS = 30

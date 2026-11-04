@@ -42,7 +42,6 @@ from api import alerts as A
 from api import enrichment as E
 from api import schema_boot as SB
 from api import sources as SRC
-from conftest import ensure_document_columns
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -247,13 +246,6 @@ def test_the_two_reads_have_their_indexes_and_the_stale_ones_go():
 
 # ── Against a database: the planner reads the new indexes ────────────────────
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
 
 @contextmanager
 def _statements():
@@ -271,43 +263,23 @@ def _statements():
 
 
 @pytest.fixture()
-def indexed(db_conn):
-    """The worker's and the two reads' indexes, built on the suite's tables, dropped after."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
-    with db_conn.cursor() as cur:
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunks = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("doi", "TEXT"), ("external_id", "TEXT"),
-                         ("scenario_type", "VARCHAR(128)"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("abstract_backfill_attempted", "BOOLEAN DEFAULT FALSE"),
-                         ("pico_fulltext_attempted", "BOOLEAN DEFAULT FALSE"),
-                         ("pico_attempts", "INTEGER DEFAULT 0"), ("title_norm", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("assigned_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("embedding", "TEXT"), ("embedding_attempts", "INTEGER DEFAULT 0"),
-                         ("content", "TEXT"), ("chunk_type", "TEXT")):
-            cur.execute(f"ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            SB._ensure_scenario_settings_table()
+def indexed(db_conn, engine):
+    """The worker's and the two reads' indexes, as the startup built them on the session's
+    tables: each one is there and valid (`_ensure_concurrent_index` finds it, "ok")."""
     built = [(n, d) for n, d, _p in SB.worker_indexes()] + list(SB.LIBRARY_INDEXES)
     built.append((SB.DOI_LOWER_INDEX, SB._DOI_LOWER_INDEX_SQL))
     for name, ddl in built:
         assert SB._ensure_concurrent_index(name, ddl) == "ok", name
     with db_conn.cursor() as cur:
+        # A library, not an empty table: on an empty one every index costs the same, and the
+        # planner may answer a read through any index its WHERE can use (the title index on
+        # `project_context`, say) instead of the one built for it.
+        cur.execute("INSERT INTO literature_document (id, title, source, project_context, external_id,"
+                    " doi, title_norm) SELECT g, 'Paper ' || g, 'pubmed', 'literev', 'pmid:' || g,"
+                    " '10.1/' || g, 'paper ' || g FROM generate_series(1000001, 1003000) g")
         cur.execute("ANALYZE literature_document")
         cur.execute("ANALYZE document_chunk")
-    yield db_conn
-    with db_conn.cursor() as cur:
-        for name, _ddl in built:
-            if name != SB.DOI_LOWER_INDEX:
-                cur.execute(f"DROP INDEX IF EXISTS {name}")
-        if created_chunks:
-            cur.execute("DROP TABLE document_chunk")
+    return db_conn
 
 
 def _plan(sql: str, params: dict) -> str:
@@ -359,8 +331,6 @@ def test_the_title_backfill_reads_one_index_when_there_is_nothing_to_fill(indexe
     finally:
         with main.engine.begin() as c:
             c.execute(text("DELETE FROM literature_document WHERE id = :d"), {"d": doc})
-        with indexed.cursor() as cur:
-            cur.execute("DROP INDEX IF EXISTS ix_litdoc_title_norm_missing")
 
 
 def test_a_stale_index_is_dropped_and_a_superseded_rule_index_too(indexed):

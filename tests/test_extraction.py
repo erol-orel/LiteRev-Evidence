@@ -16,13 +16,11 @@ pytest.importorskip("fastapi")
 
 import main
 from api import extraction
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app, WRITE_HEADERS as HDR
 
 SID = "usr-extraction-test"
 OTHER = "usr-extraction-other"
 IDS = (9701, 9702, 9703, 9704, 9705, 9706)
-HDR = {"X-API-Key": "test-write-key"}
-
 PAPER = ("Outbreak of HPAI A(H5N1) in poultry and cats, Germany. Seventeen exposed persons were "
          "identified. Among veterinary authority staff, 7 of 7 were not vaccinated against "
          "seasonal influenza. No antibodies against H5N1 were detected in 11 sera.")
@@ -297,35 +295,9 @@ def test_the_first_author_is_the_family_name_when_the_stored_form_says_so():
 
 
 # ── Integration: the whole map step, LLM stubbed ────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS metadata_json JSONB")
-        main._ensure_extraction_columns()
         for sid in (SID, OTHER):
             cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (sid,))
             cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (sid,))
@@ -365,8 +337,6 @@ def seeded(db_conn):
             cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _run(client):

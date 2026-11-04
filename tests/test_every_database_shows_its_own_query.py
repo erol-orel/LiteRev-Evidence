@@ -33,6 +33,7 @@ pytest.importorskip("fastapi")
 
 import main
 from api import search as S
+from conftest import app_client as _client, WRITE_HEADERS
 
 #: A strategy with an exclusion, so the sources that cannot write a NOT show their fallback,
 #: and short enough that the sources that can take it whole do.
@@ -173,24 +174,12 @@ def test_the_federation_list_covers_every_source_the_plan_names():
 
 # ── The scenario endpoint: the strategy, not the question that was typed ─────
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
 
 @pytest.fixture()
-def scenario(db_conn):
+def scenario(db_conn, engine):
     """A scenario whose typed query is a question and whose strategy is a boolean: the shape
     the plan used to misread."""
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute(
             "INSERT INTO user_scenarios (id, name, query, mode, filters, search_strategy) "
@@ -204,11 +193,6 @@ def scenario(db_conn):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
     db_conn.commit()
     main._user_scenario_populate_jobs.pop(SID, None)
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_plan_describes_the_strategy_the_search_sends_not_the_question_typed(scenario):
@@ -247,7 +231,7 @@ def test_saving_a_strategy_keeps_it_exactly_as_typed(scenario, db_conn):
     edited = '("avian influenza" OR "H5N1") AND ("poultry worker" OR "culler")'
     r = _client().put(f"/user-scenarios/{SID}/search-strategy",
                       json={"general": edited},
-                      headers={"X-API-Key": "test-write-key"})
+                      headers=WRITE_HEADERS)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["saved"] is True and body["planned_from"] == "strategy"
@@ -267,7 +251,7 @@ def test_saving_a_strategy_says_the_corpus_has_not_moved_yet(scenario):
     changes what the next search will do, not what the corpus holds now."""
     r = _client().put(f"/user-scenarios/{SID}/search-strategy",
                       json={"general": '("avian influenza") AND ("poultry worker")'},
-                      headers={"X-API-Key": "test-write-key"})
+                      headers=WRITE_HEADERS)
     assert r.json()["corpus_stale"] is True
 
 
@@ -286,7 +270,7 @@ def test_saving_a_strategy_forgets_the_answers_cached_for_the_old_one(scenario, 
         assert cur.fetchone()[0] == 2, "the fixture really did cache two answers"
     r = _client().put(f"/user-scenarios/{SID}/search-strategy",
                       json={"general": '("avian influenza") AND ("culler")'},
-                      headers={"X-API-Key": "test-write-key"})
+                      headers=WRITE_HEADERS)
     assert r.json()["forgotten_source_answers"] == 2
     with db_conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM source_query_cache WHERE query_hash = %s", (h,))
@@ -300,7 +284,7 @@ def test_an_unbalanced_boolean_is_saved_as_typed_with_a_correction_proposed(scen
     broken = '("avian influenza" OR "H5N1")) AND ("poultry worker")'
     body = _client().put(f"/user-scenarios/{SID}/search-strategy",
                          json={"general": broken},
-                         headers={"X-API-Key": "test-write-key"}).json()
+                         headers=WRITE_HEADERS).json()
     assert body["issues"], "a real imbalance is reported"
     assert body["fixed"] and body["fixed"] != broken, "and a correction is offered"
     with db_conn.cursor() as cur:
@@ -310,7 +294,7 @@ def test_an_unbalanced_boolean_is_saved_as_typed_with_a_correction_proposed(scen
 
 def test_an_empty_strategy_is_refused(scenario):
     r = _client().put(f"/user-scenarios/{SID}/search-strategy", json={"general": "   "},
-                      headers={"X-API-Key": "test-write-key"})
+                      headers=WRITE_HEADERS)
     assert r.status_code == 422
 
 
@@ -328,7 +312,7 @@ def test_rerunning_one_source_forgets_its_answer_and_keeps_the_others(scenario, 
     monkeypatch.setattr(SC, "_launch_populate_job",
                         lambda *a, **k: (launched.append((a, k)), "started")[1])
     body = _client().post(f"/user-scenarios/{SID}/sources/openalex/rerun",
-                          headers={"X-API-Key": "test-write-key"}).json()
+                          headers=WRITE_HEADERS).json()
     assert body["status"] == "started" and body["source"] == "openalex"
     assert body["forgot_cached_answer"] is True
     assert set(body["replayed_from_cache"]) == {"pubmed", "doaj"}, "the others are not re-queried"
@@ -345,7 +329,7 @@ def test_rerunning_a_source_that_never_answered_queries_it_anyway(scenario, monk
     from api import scenarios as SC
     monkeypatch.setattr(SC, "_launch_populate_job", lambda *a, **k: "started")
     body = _client().post(f"/user-scenarios/{SID}/sources/europepmc/rerun",
-                          headers={"X-API-Key": "test-write-key"}).json()
+                          headers=WRITE_HEADERS).json()
     assert body["status"] == "started" and body["forgot_cached_answer"] is False
 
 
@@ -360,18 +344,18 @@ def test_a_cut_source_resumes_where_it_stopped_unless_told_to_start_over(scenari
     assert P._load_fetch_cursors(SID, h).get("_fetch_openalex"), "the fixture wrote a position"
 
     _client().post(f"/user-scenarios/{SID}/sources/openalex/rerun",
-                   headers={"X-API-Key": "test-write-key"})
+                   headers=WRITE_HEADERS)
     assert P._load_fetch_cursors(SID, h).get("_fetch_openalex"), "resume keeps the position"
 
     _client().post(f"/user-scenarios/{SID}/sources/openalex/rerun?resume=false",
-                   headers={"X-API-Key": "test-write-key"})
+                   headers=WRITE_HEADERS)
     assert not P._load_fetch_cursors(SID, h).get("_fetch_openalex"), "starting over forgets it"
 
 
 def test_rerunning_a_source_the_federation_does_not_query_is_refused(scenario):
     """Named sources only: a typo must not silently launch a thirteen-source search."""
     r = _client().post(f"/user-scenarios/{SID}/sources/scopus/rerun",
-                       headers={"X-API-Key": "test-write-key"})
+                       headers=WRITE_HEADERS)
     assert r.status_code == 404
     assert "openalex" in r.json()["detail"], "the answer names what is accepted"
 
@@ -381,7 +365,7 @@ def test_rerunning_while_a_search_is_running_is_refused(scenario):
     main._user_scenario_populate_jobs[SID] = {"status": "running"}
     try:
         r = _client().post(f"/user-scenarios/{SID}/sources/openalex/rerun",
-                           headers={"X-API-Key": "test-write-key"})
+                           headers=WRITE_HEADERS)
         assert r.status_code == 409
     finally:
         main._user_scenario_populate_jobs.pop(SID, None)

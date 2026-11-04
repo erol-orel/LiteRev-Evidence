@@ -327,36 +327,13 @@ class _FakeFederation:
         return [str(p.get("term", "")) for p in self.esearch]
 
 
-def _ingestion_works() -> bool:
-    from api.sources import _ingest_doc_direct
-    probe = "crossref:probe-yearsplit-0001"
-    try:
-        did, _new = _ingest_doc_direct(
-            source="crossref", title="Ingestion probe for the PubMed year split test",
-            abstract="A probe document, inserted then deleted by the test.", year=2021,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with main.engine.begin() as c:
-            if did is not None:
-                c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
-
-
 @pytest.fixture
-def federation(monkeypatch):
-    if not _ingestion_works():
-        pytest.skip("ingestion does not work on this schema: nothing to measure here")
+def federation(monkeypatch, engine):
     import requests as _real_requests
 
     from api import pipeline as P
     from api import relevance as R
 
-    main._ensure_user_scenarios_table()
     tag = str(int(time.time() * 1000))[-8:]
     state: dict = {}
 

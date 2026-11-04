@@ -10,6 +10,7 @@ pytest.importorskip("openpyxl")
 from openpyxl import load_workbook
 
 import model_export
+from conftest import WRITE_HEADERS
 
 
 def _bundle():
@@ -98,14 +99,10 @@ SID = "usr-model-export-cap"
 def _seed_dataset(db_conn, tmp_path, n_rows):
     import pandas as pd
 
-    import main
     path = tmp_path / "data.csv"
     pd.DataFrame({"date": [f"2024-01-{1 + i % 28:02d}" for i in range(n_rows)],
                   "cases": list(range(n_rows)), "temp": [0.5] * n_rows}).to_csv(path, index=False)
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
         cur.execute("DELETE FROM scenario_model_dataset WHERE scenario_id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, created_at, updated_at) VALUES "
                     "(%s, 'Model export', 'q', NOW(), NOW()) ON CONFLICT (id) DO NOTHING", (SID,))
@@ -142,7 +139,7 @@ def test_the_export_carries_the_first_rows_and_says_it_was_cut(db_conn, tmp_path
     monkeypatch.setattr(M, "_monitor_model", lambda sid, window=7, lang=None, frame=None: (
         handed.append(frame) or real_monitor(sid, window, lang, frame=frame)))
     client = TestClient(main.app)
-    key = {"X-API-Key": "test-write-key"}
+    key = WRITE_HEADERS
     try:
         r = client.get(f"/scenarios/{SID}/model/export", headers=key)
         assert r.status_code == 200, r.text
@@ -177,6 +174,6 @@ def test_a_prediction_request_is_bounded():
 
     import main
     from api import model_training as M
-    r = TestClient(main.app).post(f"/scenarios/{SID}/model/predict", headers={"X-API-Key": "test-write-key"},
+    r = TestClient(main.app).post(f"/scenarios/{SID}/model/predict", headers=WRITE_HEADERS,
                                   json={"rows": [{"x": 1}] * (M.MODEL_PREDICT_MAX_ROWS + 1)})
     assert r.status_code == 413 and str(M.MODEL_PREDICT_MAX_ROWS) in r.json()["detail"]
