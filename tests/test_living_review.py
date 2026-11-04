@@ -334,12 +334,62 @@ def test_a_preset_without_a_scenario_is_ingested_reported_and_linked_to_nothing(
     assert json.loads((tmp_path / L.REPORT_FILE).read_text())["presets_without_scenario"] == [preset]
 
 
-def test_the_three_presets_without_a_scenario_are_the_known_ones():
-    """undertriage-risk, trauma-care and mass-casualty match no GESICA scenario; the other
-    seven do. Pinned so that a renamed scenario does not silently stop being linked."""
+def test_every_preset_is_a_scenario_of_the_catalogue():
+    """undertriage-risk, trauma-care and mass-casualty matched no scenario of the catalogue:
+    every run ingested their articles linked to nothing, and paid the embedding of their chunks
+    (audit A7-26). They carry the catalogue's ids now, and the set of presets outside the
+    catalogue is empty. Pinned so that a renamed scenario does not silently stop being linked."""
     from gesica_scenario_enriched_metadata import GESICA_ENRICHED
-    assert sorted(set(L.SCENARIO_QUERIES) - set(GESICA_ENRICHED)) == [
-        "mass-casualty", "trauma-care", "undertriage-risk"]
+    assert set(L.SCENARIO_QUERIES) - set(GESICA_ENRICHED) == set()
+    assert set(L.SCENARIO_QUERIES) - set(main.GESICA_SCENARIO_METADATA) == set()
+
+
+def test_a_dry_run_reports_no_preset_without_a_scenario(monkeypatch, tmp_path):
+    """The dry run's `presets_without_scenario`, on a database that holds the catalogue (as
+    production does, one `user_scenarios` row per catalogue id): empty. It listed three."""
+    from gesica_scenario_enriched_metadata import GESICA_ENRICHED
+    monkeypatch.setenv("LIVING_REVIEW_REPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(L, "_db_ready", lambda: None)
+    monkeypatch.setattr(L.time, "sleep", lambda s: None)
+    monkeypatch.setattr(L, "_existing_scenario",
+                        lambda sid: {"id": sid, "filters": {}} if sid in GESICA_ENRICHED else None)
+    monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: _empty_search())
+    monkeypatch.setattr(L, "search_preprints", lambda q, days, max_results=0: _empty_search())
+    monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
+    assert L.run_once(all_scenarios=True, dry_run=True) == 0
+    report = json.loads((tmp_path / L.REPORT_FILE).read_text())
+    assert len(report["scenarios"]) == len(L.SCENARIO_QUERIES)
+    assert report["presets_without_scenario"] == []
+    assert L.read_run_state()["presets_without_scenario"] == []
+
+
+def test_an_old_preset_key_still_names_its_preset(monkeypatch, tmp_path):
+    """A command line, a scheduled call or a stored subscription that names a preset by its
+    old key keeps reaching the same preset, now linked to its scenario."""
+    assert set(L.PRESET_RENAMES.values()) <= set(L.SCENARIO_QUERIES)
+    assert not set(L.PRESET_RENAMES) & set(L.SCENARIO_QUERIES)
+    assert L.canonical_preset_id("stroke-detection") == "stroke-detection"
+    assert L.canonical_preset_id("usr-0123456789ab") == "usr-0123456789ab"
+    targets = []
+    monkeypatch.setattr(L, "_existing_scenario", lambda sid: targets.append(sid) or None)
+    monkeypatch.setattr(L, "search_pubmed", lambda q, days, max_results=0: _empty_search())
+    monkeypatch.setattr(L, "search_preprints", lambda q, days, max_results=0: _empty_search())
+    monkeypatch.setattr(L, "_known_pmids", lambda ids: {})
+    for old, new in L.PRESET_RENAMES.items():
+        out = L.run_living_review_for_scenario(old, dry_run=True)
+        assert out["scenario_id"] == new and out["requested_as"] == old and "error" not in out
+    assert targets == list(L.PRESET_RENAMES.values())
+    # `--scenario <old key>` runs the preset, not the user scenarios.
+    monkeypatch.setenv("LIVING_REVIEW_REPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(L, "_db_ready", lambda: None)
+
+    def no_user_scenarios(**kw):
+        raise AssertionError("an old preset key is not a user scenario")
+
+    monkeypatch.setattr(L, "run_user_scenarios", no_user_scenarios)
+    assert L.run_once(scenario="mass-casualty", dry_run=True) == 0
+    report = json.loads((tmp_path / L.REPORT_FILE).read_text())
+    assert [r["scenario_id"] for r in report["scenarios"]] == ["mass-casualty-triage"]
 
 
 def test_a_scenario_that_leaves_preprints_out_gets_none(monkeypatch, preset):

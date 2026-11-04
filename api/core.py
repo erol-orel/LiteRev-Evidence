@@ -486,6 +486,27 @@ def _route_path(request: Request) -> str:
     return path
 
 
+#: The only routes that answer without a key, as (method, path); None for any method. Each
+#: one is here on purpose, and nothing else is:
+#:  - /health, read by the deploy and the monitors;
+#:  - the unsubscribe link of an alert digest (WP-33): a subscriber clicks it from a mail
+#:    client and has no key. Its token, signed by the server, is its credential, and the
+#:    route keeps its own limits (api/alerts.py, `unsubscribe_by_token`). The keyed
+#:    DELETE on the same path stays behind the gate.
+#: A handler of an open route never reads the caller (`caller_of`): the gate did not set
+#: one. tests/test_an_alert_can_be_left_without_a_key.py pins this list.
+OPEN_ROUTES: tuple[tuple[str | None, str], ...] = (
+    (None, "/health"),
+    ("GET", "/alerts/unsubscribe"),
+    ("POST", "/alerts/unsubscribe"),
+)
+
+
+def is_open_route(request: Request) -> bool:
+    path, method = _route_path(request), request.method.upper()
+    return any(p == path and (m is None or m == method) for m, p in OPEN_ROUTES)
+
+
 # ─── Compressed answers (audit A0-07) ────────────────────────────────────────────────
 #: An answer of at least this many bytes leaves gzip-compressed when the client accepts it.
 #: Nothing was: 311 KB of JSON for the scenario list on every page.
@@ -621,9 +642,9 @@ async def rate_limit_middleware(request: Request, call_next):
             status, detail, headers = refused
             return _JSONResponse(status_code=status, content={"detail": detail}, headers=headers or None)
 
-    # Every other route needs a key, the master one or a user's (`access_refusal`): only
-    # /health answers without one, and the admin routes passed their own gate just above.
-    elif access_gate_enabled() and request.method != "OPTIONS" and _route_path(request) != "/health":
+    # Every other route needs a key, the master one or a user's (`access_refusal`): only the
+    # OPEN_ROUTES answer without one, and the admin routes passed their own gate just above.
+    elif access_gate_enabled() and request.method != "OPTIONS" and not is_open_route(request):
         from starlette.concurrency import run_in_threadpool as _in_thread
         from starlette.responses import JSONResponse as _JSONResponse
         refused = await _in_thread(access_refusal, request)

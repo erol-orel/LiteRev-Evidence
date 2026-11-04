@@ -25,7 +25,7 @@ import {
   Shield, Terminal, Zap, AlertTriangle, Radio,
   Globe, Upload, CheckCircle2, AlertCircle, Info,
   Microscope, Loader2, Download, Table2, BookOpen,
-  Network, Bell, Users, Rss, Sparkles, ClipboardList,
+  Network, Bell, BellOff, Users, Rss, Sparkles, ClipboardList,
   TrendingUp, X, Plus, Sliders, Activity, Target, ListTree
 } from "lucide-react";
 import {
@@ -137,6 +137,7 @@ import {
   changeDoubleBlindDecision,
   fetchMyDoubleBlindDecisions,
   subscribeAlerts,
+  unsubscribeAlerts,
   triggerLivingReview,
   startEnrichmentBatch,
   fetchEnrichmentJobs,
@@ -7763,11 +7764,15 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
   // A refusal is said next to its button: it was an `alert()` that stopped the page.
   const [subscribeError, setSubscribeError] = React.useState<string | null>(null);
   const [dryRunError, setDryRunError] = React.useState<string | null>(null);
+  // The way out of the alerts from the app: what a digest without an unsubscribe link names.
+  const [unsubscribing, setUnsubscribing] = React.useState(false);
+  const [unsubscribed, setUnsubscribed] = React.useState(false);
 
   const handleSubscribe = async () => {
     if (!email.trim()) return;
     setSubscribing(true);
     setSubscribeError(null);
+    setUnsubscribed(false);
     try {
       const res = await subscribeAlerts(email, scenarioId, frequency);
       setSubscribed(true);
@@ -7778,6 +7783,31 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
       setSubscribing(false);
     }
   };
+
+  const handleUnsubscribe = async () => {
+    if (!email.trim()) return;
+    setUnsubscribing(true);
+    setSubscribeError(null);
+    try {
+      await unsubscribeAlerts(email, scenarioId);
+      setSubscribed(false);
+      setOwnerCovered(false);
+      setUnsubscribed(true);
+    } catch (e) {
+      setSubscribeError(errorText(e));
+    } finally {
+      setUnsubscribing(false);
+    }
+  };
+
+  const unsubscribeButton = (
+    <button onClick={handleUnsubscribe} disabled={unsubscribing || !email.trim()}
+      className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-white/60 hover:text-white hover:bg-white/8 transition disabled:opacity-50"
+    >
+      {unsubscribing ? <Loader2 size={11} className="animate-spin"/> : <BellOff size={11}/>}
+      {t("scenarioDetail.alerts.unsubscribeButton")}
+    </button>
+  );
 
   const handleDryRun = async () => {
     setLrLoading(true);
@@ -7819,11 +7849,12 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
                 {t("scenarioDetail.alerts.ownerCovered")}
               </div>
             )}
+            {unsubscribeButton}
           </div>
         ) : (
           <div className="space-y-3">
             <input
-              type="email" value={email} onChange={e => setEmail(e.target.value)}
+              type="email" value={email} onChange={e => { setEmail(e.target.value); setUnsubscribed(false); }}
               placeholder={t("scenarioDetail.alerts.emailPlaceholder")}
               className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500/50"
             />
@@ -7844,6 +7875,9 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
               {subscribing ? <Loader2 size={12} className="animate-spin"/> : <Bell size={12}/>}
               {t("scenarioDetail.alerts.subscribeButton")}
             </button>
+            {unsubscribed ? (
+              <p className="text-[11px] text-white/60" role="status">{t("scenarioDetail.alerts.unsubscribed")}</p>
+            ) : unsubscribeButton}
           </div>
         )}
         <ActionError error={subscribeError} className="block" />

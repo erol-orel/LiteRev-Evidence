@@ -3658,6 +3658,22 @@ export async function subscribeAlerts(
   return r.json();
 }
 
+/** Stops the alerts of one address for this scenario: the way out a digest names when it
+ *  carries no unsubscribe link (the server has no signing secret). 404 when the address
+ *  holds no subscription here. */
+export async function unsubscribeAlerts(
+  email: string,
+  scenarioId: string,
+): Promise<{ status: string; email: string; scenario_id: string }> {
+  const params = new URLSearchParams({ email, scenario_id: scenarioId, lang: currentLang() });
+  const r = await safeFetch(`${API_BASE_URL}/alerts/unsubscribe?${params}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 // ─── Living Review ────────────────────────────────────────────────────────────
 
 export async function triggerLivingReview(

@@ -139,7 +139,8 @@ def _drive(monkeypatch, *, listed, total, smtp, dry_run, last_notified="set"):
     captured = {}
 
     def _fake_render(sid, articles, total_new, scenario_name=None, first_digest=False,
-                     n_relevant=None, n_linked=None, signals=None, can_model=True):
+                     n_relevant=None, n_linked=None, signals=None, can_model=True,
+                     unsubscribe_url=None):
         captured["listed"], captured["total"] = len(articles), total_new
         captured["first_digest"] = first_digest
         captured["n_relevant"], captured["signals"] = n_relevant, signals

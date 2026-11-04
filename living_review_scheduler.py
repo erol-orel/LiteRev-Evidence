@@ -170,7 +170,9 @@ SCENARIO_QUERIES: dict[str, dict] = {
         ],
         "days_lookback": 30,
     },
-    "undertriage-risk": {
+    # Les trois préréglages suivants portaient des clés qu'aucun scénario du catalogue ne
+    # porte (undertriage-risk, trauma-care, mass-casualty) : cf. PRESET_RENAMES.
+    "undertriage-detection": {
         "label": "Risque de sous-triage",
         "pubmed_queries": [
             '(undertriage OR "under-triage") AND (EMS OR ambulance OR prehospital OR emergency) AND (risk OR prediction OR detection) AND (2018:3000[dp])',
@@ -179,7 +181,7 @@ SCENARIO_QUERIES: dict[str, dict] = {
         ],
         "days_lookback": 60,
     },
-    "trauma-care": {
+    "trauma-severity-assessment": {
         "label": "Prise en charge trauma",
         "pubmed_queries": [
             '("injury severity score" OR ISS OR TRISS OR RTS) AND (prehospital OR EMS OR ambulance) AND (outcome OR survival OR mortality) AND (2020:3000[dp])',
@@ -188,7 +190,7 @@ SCENARIO_QUERIES: dict[str, dict] = {
         ],
         "days_lookback": 30,
     },
-    "mass-casualty": {
+    "mass-casualty-triage": {
         "label": "Événement à victimes multiples",
         "pubmed_queries": [
             '("mass casualty" OR "multiple casualty" OR MCI OR MCE) AND (EMS OR ambulance OR prehospital) AND (triage OR management OR response) AND (2018:3000[dp])',
@@ -198,6 +200,26 @@ SCENARIO_QUERIES: dict[str, dict] = {
         "days_lookback": 60,
     },
 }
+
+#: Les clés que trois préréglages portaient jusqu'au 4 novembre 2026, et que ne portait aucun
+#: scénario du catalogue (gesica_scenario_enriched_metadata) : leurs articles entraient dans la
+#: bibliothèque liés à aucun scénario, et chaque passage payait l'embedding de leurs morceaux
+#: pour rien (audit A7-26). Chacun porte maintenant l'identifiant du scénario du catalogue
+#: qu'il cherche, et ses articles y sont liés. Une ancienne clé nomme encore son préréglage :
+#: une ligne de commande, un appel planifié ou un abonnement aux alertes enregistré sous
+#: l'ancien nom vise le même corpus (api/alerts.py, `canonical_scenario_id`).
+PRESET_RENAMES: dict[str, str] = {
+    "undertriage-risk": "undertriage-detection",
+    "trauma-care": "trauma-severity-assessment",
+    "mass-casualty": "mass-casualty-triage",
+}
+
+
+def canonical_preset_id(scenario_id):
+    """L'identifiant d'aujourd'hui d'un préréglage nommé par son ancienne clé ; tout autre
+    identifiant tel quel."""
+    return PRESET_RENAMES.get(scenario_id, scenario_id) if isinstance(scenario_id, str) else scenario_id
+
 
 # ─── La base et les sources : celles de l'API ─────────────────────────────────
 
@@ -825,24 +847,33 @@ def run_living_review_for_scenario(
     Lance la living review pour un scénario préréglé.
     Retourne un résumé des nouvelles publications.
     """
+    requested = scenario_id
+    scenario_id = canonical_preset_id(scenario_id)
+    if scenario_id != requested:
+        logger.info(f"[{requested}] ancienne clé du préréglage {scenario_id}")
     config = SCENARIO_QUERIES.get(scenario_id)
     if not config:
         return {"scenario_id": scenario_id, "error": f"Scénario '{scenario_id}' inconnu"}
 
     label = config["label"]
     # Fenêtre : celle de l'appelant s'il en donne une, sinon celle du préréglage
-    # (days_lookback=60 pour undertriage-risk / mass-casualty), sinon 30 jours.
+    # (days_lookback=60 pour undertriage-detection / mass-casualty-triage), sinon 30 jours.
     window = _window_days(days, config.get("days_lookback"))
     logger.info(f"[{scenario_id}] Living review - {label} (fenêtre {window} j)")
-    # Le scénario auquel le préréglage appartient : celui qui porte son identifiant.
-    # Trois préréglages (undertriage-risk, trauma-care, mass-casualty) n'en ont aucun :
-    # leurs articles entrent dans la bibliothèque sans lien, et le rapport le dit.
+    # Le scénario auquel le préréglage appartient : celui qui porte son identifiant, un
+    # scénario du catalogue pour chacun (test_every_preset_is_a_scenario_of_the_catalogue).
+    # Trois n'en avaient aucun jusqu'au renommage (PRESET_RENAMES). Sur une base où ce
+    # scénario manque, les articles entrent sans lien, et le rapport le dit
+    # (presets_without_scenario).
     target = _existing_scenario(scenario_id)
     if target is None:
         logger.warning(f"[{scenario_id}] aucun scénario ne porte cet identifiant : "
                        f"articles ingérés dans la bibliothèque, liés à aucun scénario")
-    return _review(scenario_id, label=label, queries=config.get("pubmed_queries", []),
-                   window=window, target=target, dry_run=dry_run, with_preprints=True)
+    out = _review(scenario_id, label=label, queries=config.get("pubmed_queries", []),
+                  window=window, target=target, dry_run=dry_run, with_preprints=True)
+    if scenario_id != requested:
+        out["requested_as"] = requested
+    return out
 
 
 def run_all_scenarios(dry_run: bool = False, days: Optional[int] = None) -> list[dict]:
@@ -941,7 +972,7 @@ def run_once(*, scenario: Optional[str] = None, all_scenarios: bool = False,
         _db_ready()
         results: list[dict] = []
         if scenario:
-            if scenario in SCENARIO_QUERIES:
+            if canonical_preset_id(scenario) in SCENARIO_QUERIES:
                 results.append(run_living_review_for_scenario(scenario, dry_run=dry_run, days=days))
             else:
                 # Un scénario utilisateur : `--scenario` ne connaissait que les préréglages,

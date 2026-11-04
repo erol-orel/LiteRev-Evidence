@@ -432,6 +432,29 @@ skipped (`not_due`, `smtp_not_configured`). Nothing is sent and `last_notified_a
 touched on a dry run. `POST /alerts/subscribe` returns a `delivery` block saying which of
 the two prerequisites is in place.
 
+**Leaving the alerts (WP-33, 4 November 2026).** Each digest ends with a link that
+unsubscribes without a key, once `ALERT_UNSUBSCRIBE_SECRET` is set (section 10):
+`https://literev-scenario.com/api/alerts/unsubscribe?token=<id>.<signature>`, an HMAC-SHA256
+under that secret over the subscription's id and its address (the address itself is not in
+the link). Opening it shows a page, in the subscriber's language (`?lang=`, else the
+browser's), that asks; its button sends a POST to the same address, which unsubscribes. The
+GET changes nothing on purpose: mail services open the links of an email to scan them, and a
+GET that unsubscribed would drop subscribers who never clicked. The email also carries the
+`List-Unsubscribe` and `List-Unsubscribe-Post` headers, so a mail client can offer its own
+button (one POST). A token that does not verify answers 400, the same answer whatever part
+is wrong; past 20 of them in 10 minutes from one address, 429 for 10 minutes; the route also
+takes at most 30 requests a minute per address. Without the secret, the route answers 404
+and the digest's last lines tell the subscriber to unsubscribe from the scenario's Alerts tab
+(a button there, `DELETE /alerts/unsubscribe` with a key), or to ask whoever gave them
+access. The dry run says which of the two the emails will carry (`unsubscribe_link`).
+`GET /alerts/unsubscribe` and `POST /alerts/unsubscribe` are the only routes besides
+`/health` that answer without a key (`OPEN_ROUTES`, `api/core.py`); the keyed `DELETE` and
+the list stay behind the gate.
+
+`GET /alerts/subscriptions?email=` needs a key of its own now (it had none and relied on the
+gate), and lists only the subscriptions of the scenarios the key sees: everything for the
+master key; a user key is refused it at the gate (403), and would see only its own scenarios.
+
 ## 8. Tests (backend, frontend, browser)
 
 Three layers, all run by CI on every pull request (`.github/workflows/deploy.yml`,
@@ -597,6 +620,23 @@ GitHub holds the keys that reach the server through a workflow:
 Checking a key without seeing it: `GET /sources/health` (`config.*_api_key`: true or
 false), or on the server `sudo python3 scripts/env_audit.py --live`. A workflow log shows
 a secret it can read as `***`, and an empty one as blank.
+
+**`ALERT_UNSUBSCRIBE_SECRET`** (WP-33) signs the unsubscribe link of the alert digests
+(section 7d). It is not a GitHub secret and no workflow writes it: set it once, by hand, in
+`/etc/literev-api.env` (a line the deploy leaves as it is), then restart the API:
+
+```bash
+# on the server, as root; prints nothing
+grep -q '^ALERT_UNSUBSCRIBE_SECRET=' /etc/literev-api.env \
+  || printf 'ALERT_UNSUBSCRIBE_SECRET=%s\n' "$(openssl rand -hex 32)" >> /etc/literev-api.env
+systemctl restart literev-api
+```
+
+At least 32 characters; empty or shorter, the digests carry no link and the route answers
+404. Check its presence without its value: a dry run of the digests answers
+`"unsubscribe_link": true` once it is read (`POST /alerts/run-digests?dry_run=true` with the
+master key). Changing it voids every link already sent (they answer 400, and the Alerts tab
+remains); there is no reason to rotate it unless it leaked.
 
 Every line the API logs, and every traceback, passes `redact_keys` before it is written
 (`install_log_redaction` in `api/core.py`, on every handler, uvicorn's included): the
@@ -1492,8 +1532,9 @@ The owner asked for a key on everything and one key per user, the scenarios not 
 - Every list or count over several scenarios (the list, the folders and their counts,
   `/activity`, `/gesica/scenarios`, the Stats tab's matrices) keeps a user key's own scenarios
   through one condition, `visible_scenarios_sql` (`api/core.py`).
-- Without a key, or with a wrong or revoked one, every route but `/health` answers 401, and the
-  interface shows its access key screen.
+- Without a key, or with a wrong or revoked one, every route but `/health` and the signed
+  unsubscribe link of the alert digests (`GET`/`POST /alerts/unsubscribe?token=`, section 7d)
+  answers 401, and the interface shows its access key screen.
 
 **Who decided.** Every write a reviewer makes records the key behind it (WP-39): the user's id,
 or `master` (`api/core.py`, `actor_of`): `article_scenarios.screened_by`, `reviewer_1_by`,
@@ -1709,6 +1750,25 @@ subscribed to user scenarios, so without it no subscriber could ever receive a n
 (their log read `no_new_articles` every day). It searches PubMed for the user scenarios that
 have an owner's address, links what is new to them with no score yet, and pays nothing itself:
 the worker embeds the new chunks and the next scoring scores them (WP-33).
+
+**Every preset of the living review is a scenario of the catalogue** (WP-33, audit A7-26).
+Three presets carried keys no scenario bears, so every night ingested their articles linked
+to nothing and paid the embedding of their chunks: `undertriage-risk`, `trauma-care` and
+`mass-casualty` are now `undertriage-detection`, `trauma-severity-assessment` and
+`mass-casualty-triage`, and their articles are linked to those scenarios (with no score until
+the next scoring; two of the three are marked hidden in the catalogue). The run report's
+`presets_without_scenario` is empty on a database that holds the catalogue. An old key still
+works (`PRESET_RENAMES` in `living_review_scheduler.py`): `--scenario mass-casualty` runs the
+renamed preset, and an alert subscription stored under an old key is served as the scenario
+of today, its row and its `last_notified_at` untouched. Nothing is rewritten in the database.
+To see whether any stored row names an old key (read-only):
+
+```sql
+SELECT scenario_id, count(*) FROM alert_subscriptions
+ WHERE scenario_id IN ('undertriage-risk', 'trauma-care', 'mass-casualty') GROUP BY 1;
+SELECT scenario_id, count(*) FROM article_scenarios
+ WHERE scenario_id IN ('undertriage-risk', 'trauma-care', 'mass-casualty') GROUP BY 1;
+```
 
 **What this backup does not cover.** It lives on the app server: losing that machine loses the
 dumps. And it leaves the 110 GB of chunks out. The Hetzner backup of `literev-db-01` (a daily
