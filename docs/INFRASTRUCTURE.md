@@ -17,42 +17,53 @@ PGPASSWORD='...' psql -h 10.10.1.10 -U literev -d literev
 
 ### Automatique (CI/CD - GitHub Actions)
 
-Deux workflows GitHub Actions :
+Trois workflows GitHub Actions :
 
-1. **`deploy.yml`** - sur chaque PR : CI (syntaxe Python `compileall` + résolution `requirements.txt` aux versions de `constraints.txt` + tests dans l'environnement de `requirements-dev.txt` aux mêmes versions + build frontend `npm ci && npm run build`). Sur chaque push/merge sur `main` : déploiement SSH (exécute `deploy.sh` : git pull, deps aux versions figées de `constraints.txt`, migrations, build, bascule nginx atomique, restart + health check bloquant).
-2. **`server-command.yml`** - déclenchement manuel (onglet *Actions* → *Server command (manual)* → *Run workflow*) pour lancer une commande ponctuelle et journalisée sur le serveur : `diagnose`, `migrate`, `restart`, `logs`, `deploy`, ou une commande libre (`custom`).
+1. **`deploy.yml`** - sur chaque PR et chaque push sur `main`, le job CI « Build & checks »
+   (Ubuntu 24.04, un service PostgreSQL 14 avec pgvector, la version de la production) :
+   syntaxe Python (`compileall` du backend, des scripts et des outils), lint (`ruff check api
+   tests scripts`), résolution de `requirements.txt` aux versions de `constraints.txt`, toute
+   la suite `pytest` dans l'environnement de `requirements-dev.txt` aux mêmes versions, refus
+   d'un test sauté dont la raison n'est pas dans `tests/skip_reasons.txt`
+   (`scripts/check_skips.py`), rapport `pip-audit` (rapport seulement), puis frontend
+   (`npm ci`, `npm run build`, `npm run lint`, `npm test`) et test de fumée navigateur
+   (`scripts/smoke_e2e.py`, Playwright, sur une base jetable). Sur un push sur `main`, le job
+   « Deploy to production » (environnement GitHub « production ») écrit dans le fichier
+   d'environnement du serveur les clés que cet environnement garde, exécute `deploy.sh` par
+   SSH sur le commit que la CI a testé (`DEPLOY_SHA`), avec le frontend que la CI a construit,
+   puis un test de fumée (`/health` lu par `scripts/check_health.py`, et
+   `/corpus/fulltext-stats` avec la clé maîtresse) ; s'il échoue, `deploy.sh --rollback`.
+   Le détail : `docs/ops-runbook.md`, section 24.
+2. **`server-command.yml`** - déclenchement manuel (onglet *Actions* → *Server command (manual)* → *Run workflow*), dans l'environnement « production-admin », pour lancer une commande ponctuelle et journalisée sur le serveur : `diagnose` (en mode public : états et comptes, sans journal), `migrate`, `restart`, `deploy`, ou une commande libre (`custom`). Les options `logs` et `pipeline-status` n'existent plus : le journal public d'un workflow ne doit rien en montrer.
+3. **`demo-video.yml`** - déclenchement manuel : tourne la vidéo de démonstration (`docs/demo-video.md`).
 
 #### Configuration initiale (une seule fois)
 
 1. **Clé SSH** : la clé publique `claude-code-session` est déjà installée dans `/root/.ssh/authorized_keys` sur app-01. La clé privée correspondante sert de secret GitHub. *(Pour une rotation propre, régénérer une paire `ssh-keygen -t ed25519`, remplacer la ligne dans `authorized_keys`, et mettre à jour le secret.)*
 
-2. Dans GitHub → repo → **Settings → Secrets and variables → Actions → New repository secret**, créer 3 secrets :
+2. Dans GitHub → repo → **Settings → Environments**, les environnements « production » (le déploiement) et « production-admin » (la commande serveur) portent chacun ces secrets :
 
    | Secret | Valeur |
    |--------|--------|
    | `DEPLOY_SSH_KEY` | clé privée correspondant à `claude-code-session` (bloc complet `-----BEGIN...END-----`) |
    | `DEPLOY_HOST` | `62.238.39.50` |
    | `DEPLOY_USER` | `root` |
+   | `DEPLOY_HOST_KEY` | (secret ou variable, recommandé) la clé d'hôte du serveur, que `scripts/ssh_to_server.sh` exige : `docs/ops-runbook.md`, section 24 |
 
    > La clé n'est volontairement PAS restreinte à `deploy.sh` (pas de `command=`) car le workflow manuel a besoin d'exécuter `migrate`/`logs`/`custom`. Toute commande passe donc par GitHub Actions et y est journalisée.
 
-#### Secrets serveur (env)
+#### Configuration et clés du serveur
 
-Le service `literev-api` lit ses secrets depuis `/opt/literev-api/secrets.env` (mode 600), chargé par l'unité systemd. Variables attendues :
-
-| Variable | Rôle |
-|----------|------|
-| `DB_URL` | `postgresql+psycopg://literev:<pass>@10.10.1.10:5432/literev` |
-| `WRITE_API_KEY` | clé d'authentification des endpoints de mutation |
-| `OPENAI_API_KEY` | embeddings RAG + triage LLM |
-| `CDS_API_KEY` | (optionnel) Copernicus Climate Data Store |
-
-Après modification : `systemctl restart literev-api`.
+Le fichier que lit le service, la place de chaque clé (ce fichier, les environnements GitHub
+qui y écrivent) et la façon d'en vérifier une sans la voir sont décrits à un seul endroit :
+`docs/ops-runbook.md`, section 10 (« Keys: where each one lives »). Chaque nom de variable que
+le code lit, avec sa valeur par défaut, est dans `.env.example`. Jamais une valeur de clé dans
+ce dépôt.
 
 ### Manuel (secours)
 
 ```bash
-cd /opt/literev-api && ./deploy.sh
+cd /opt/literev-api && sudo bash deploy.sh             # la tête de main ; --rollback : la version d'avant
 ```
 
 ## nginx, le proxy de l'API et les en-têtes
@@ -279,7 +290,7 @@ curl -sI "https://literev-scenario.com/$JS" | grep -i '^strict-transport\|^x-con
 
 - **Backend** : FastAPI + SQLAlchemy + pgvector (Python 3.10)
 - **Frontend** : React 19 + Vite 8 + Tailwind 3 + TypeScript
-- **DB** : PostgreSQL 15 + pgvector
+- **DB** : PostgreSQL 14 + pgvector
 - **Web** : Nginx (reverse proxy + static files)
 - **Embeddings** : OpenAI `text-embedding-3-small`
 - **LLM (chat)** : OpenAI par défaut, ou Claude (Anthropic) quand le panneau d'administration le
@@ -288,11 +299,12 @@ curl -sI "https://literev-scenario.com/$JS" | grep -i '^strict-transport\|^x-con
 
 ## Tables DB
 
-| Table | Description |
-|-------|-------------|
-| `literature_document` | Documents indexés (96 docs, 3 projets) |
-| `document_chunk` | Chunks vectorisés |
-| `alembic_version` | Migrations |
+Le code crée 35 tables : `schema.sql`, le DDL de démarrage (`api/schema_boot.py`) et quelques
+modules. La liste, avec le fichier qui crée chacune : `docs/ARCHITECTURE.md`, section 3
+(« Schema note »). Les plus lues : `literature_document` (une ligne par article de la
+bibliothèque partagée), `document_chunk` (les morceaux de texte et leurs embeddings),
+`article_scenarios` (le lien entre un article et un scénario, son score et la décision de
+relecture), `user_scenarios` et `scenario_settings`.
 
 ## Structure du dépôt
 
@@ -301,19 +313,20 @@ chemin d'un fichier `.py` dans le dépôt = son chemin sur le serveur.
 
 | Emplacement | Contenu | Règle |
 |-------------|---------|-------|
-| **racine** (`/opt/literev-api/*.py`) | Modules applicatifs **importés par `main.py`** (`main.py`, `data_connectors.py`, `model_trainer.py`, `gesica_scenario_enriched_metadata.py`) **+** scripts câblés au runtime/cron | Ne PAS déplacer : cela casserait un `import`, un `subprocess`, ou une tâche cron. |
-| `scripts/` | Outils **manuels / hors-ligne** : ingestion en masse, backfills, maintenance, génération de schéma. Lancés à la main (`python3 scripts/<x>.py …`). | Aucun import applicatif, aucun cron ne les vise. |
+| `api/` | Le backend : un module par domaine, dans l'ordre de `api.MODULES` (`docs/ARCHITECTURE.md`, section 5). `main.py` n'est que le point d'entrée (`uvicorn main:app`). | - |
+| **racine** (`/opt/literev-api/*.py`) | Modules **importés par l'API** (`main.py`, `env_files.py`, `llm_usage.py`, `runtime_settings.py`, `claude_provider.py`, `lexical_search.py`, `data_connectors.py`, `model_trainer.py`, `model_export.py`, `outcome_templates.py`, `seir_model.py`, `reliefweb_source.py`, `gesica_i18n.py`, `gesica_scenario_enriched_metadata.py`, `demo_seed.py`) **+** scripts câblés au runtime ou au cron (ci-dessous) | Ne PAS déplacer : cela casserait un `import`, un `subprocess`, ou une tâche cron. |
+| `scripts/` | Outils **manuels / hors-ligne** (ingestion en masse, backfills, maintenance, mesures), lancés à la main (`.venv/bin/python scripts/<x>.py …`), **et** quelques scripts que l'outillage appelle : `check_health.py` (test de fumée du déploiement), `nginx_site_headers.py` (`deploy.sh`), `ssh_to_server.sh` (les workflows), `smoke_e2e.py` et `check_skips.py` (la CI), `literev_backup.sh` (la sauvegarde de nuit, installé comme `/usr/local/sbin/literev-backup.sh`, unités dans `scripts/systemd/`). | Aucun n'est importé par l'API ; un script que l'outillage appelle ne se déplace qu'avec son appelant. |
 | `scripts/archive/` | Backfills historiques (one-shot déjà exécutés). | Conservés pour référence, non maintenus. |
 | `tools/` | Scripts de **diagnostic / vérification** des sources (voir en-têtes). Lancés sous le venv : `.venv/bin/python tools/<x>.py`. | - |
-| `tests/` | Suite `pytest` (72 tests purs + intégration Postgres). | - |
-| `alembic/` | Migrations de schéma. | - |
+| `tests/` | Suite `pytest` : tests purs et tests d'intégration sur la base de `DB_URL` (qui suppriment et recréent des tables : jamais une base dont les données comptent). | - |
+| `alembic/` | Migrations de schéma historiques ; le DDL de démarrage garantit le schéma. | - |
 
 ### Pourquoi certains scripts restent à la racine (câblage serveur)
 
 Déplacer ces fichiers casserait une invocation *invisible depuis le code applicatif* :
 
-- **`living_review_scheduler.py`** - (1) lancé par `main.py` via `Path(__file__).parent / "living_review_scheduler.py"` (doit être voisin de `main.py`) ; (2) tâche **cron** quotidienne (`crontab -e`, voir GESICA_User_Guide).
-- **`embed_corpus.py`** - tâche **cron** quotidienne (`… && python3 embed_corpus.py --project gesica`).
-- **`ingest_pubmed.py`** - appelé en `subprocess` par `main.py` (endpoint Living Review) et par `scripts/ingest_gesica.py`.
+- **`living_review_scheduler.py`** - (1) importé par `api/living_review.py` (l'état de la revue vivante) et lancé par lui en processus détaché, au chemin `Path(__file__).resolve().parent.parent / "living_review_scheduler.py"` (la racine du dépôt) ; (2) tâche **cron** quotidienne de minuit, avec l'interpréteur du venv (`docs/GESICA_User_Guide.md`, section 13, et `docs/ops-runbook.md`, section 25).
+- **`embed_corpus.py`** - la même ligne de cron, après la revue vivante. Il embarque tous les morceaux qui n'ont pas encore de vecteur, quel que soit le projet : l'option `--project gesica` qu'il reçoit n'est pas lue. Le worker de l'API fait déjà ce travail toutes les 30 s (audit A7-41).
+- **`ingest_pubmed.py`** - n'est lancé que par `scripts/ingest_gesica.py` (en `subprocess`), et vise la route `POST /search`, retirée : ce couple ne marche plus (audit A7-40). L'API ne lance aucun `subprocess` de ce script.
 
-> Pour déplacer l'un d'eux plus tard : mettre à jour **en même temps** le `crontab` du serveur et/ou le chemin dans `main.py`, sinon la fonction concernée échoue silencieusement.
+> Pour déplacer l'un d'eux plus tard : mettre à jour **en même temps** le `crontab` du serveur et/ou le chemin dans `api/living_review.py`, sinon la fonction concernée échoue silencieusement.
