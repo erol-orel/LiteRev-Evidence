@@ -291,6 +291,24 @@ def has_pgvector() -> bool:
 
 
 @pytest.fixture(autouse=True)
+def _rate_limits_start_empty():
+    """Each test starts with empty rate-limit windows and no refused-key count.
+
+    The limiters are process-wide (`api.core`) and every TestClient request comes from the same
+    address, "testclient": a suite that runs faster puts more of them in one 60 s window, and a
+    test that made three requests met the 429 earned by the tests before it."""
+    try:
+        from api import core
+    except Exception:                                        # pragma: no cover - no fastapi
+        yield
+        return
+    for limiter in (core.general_limiter, core.expensive_limiter, core.global_expensive_limiter):
+        limiter.history.clear()
+    core.user_key_failures.clear()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_openai_pause_carried_over():
     """Each test starts with no OpenAI pause, and leaves none behind.
 
