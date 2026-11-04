@@ -485,7 +485,7 @@ def collect_rows(scenario_id: str, reviewed_only: bool = False, verified_only: b
             FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id
             WHERE ars.scenario_id = :sid AND {gate} AND jsonb_typeof(d.extraction_json->'observations') = 'array'
         """), {"sid": scenario_id, "thr": thr}).mappings().all()
-    reviews = load_reviews([int(a["id"]) for a in arts])
+    reviews = load_reviews([int(a["id"]) for a in arts], scenario_id)
     excl = {"rejected": 0, "conflict": 0, "not_reviewed": 0, "quote_not_found": 0, "missing_counts": 0, "invalid_counts": 0}
     rows: list[dict] = []
     for a in arts:
