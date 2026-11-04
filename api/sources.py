@@ -792,6 +792,8 @@ def fetch_openalex(query: str, cursor: Any = "*", size: int = 25, *, mode: str =
     `size` its `per-page`. Raises for an HTTP error: a 429 or a 500 is not "no results".
     Through `openalex_params`: `mailto`, and the key in the URL when the server has one."""
     import requests as _req
+    if mode not in OPENALEX_MODES:
+        raise ValueError(f"OpenAlex mode {mode!r}: one of {OPENALEX_MODES}")
     if mode == "relevance":
         # sort=relevance_score:desc : au plafond, les plus pertinents (BM25 d'OpenAlex), pas
         # les plus récents. `per-page`, avec un TRAIT D'UNION : `per_page` était refusé.
