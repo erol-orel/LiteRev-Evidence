@@ -27,6 +27,10 @@ os.environ.setdefault("WARM_ON_STARTUP", "0")
 # Nor the background enrichment worker: its abstract backfill no longer waits for an OpenAI
 # key (WP-17), so a test entering the app's lifespan would query Europe PMC behind its back.
 os.environ.setdefault("ENRICHMENT_WORKER_ON_STARTUP", "0")
+# Nor the document_search worker (lexical_search.worker_loop), which loops for the life of the
+# process once a test has entered the lifespan: it backfilled under the lexical tests, which
+# drive refresh_once themselves and count what each pass does.
+os.environ.setdefault("LEXICAL_WORKER_ON_STARTUP", "0")
 os.environ.setdefault("AUTO_PIPELINE_AFTER_SEARCH", "0")
 # Nor the demo scenario a startup seeds in a thread (api/model_training.py), which trains a
 # model first: with the tables emptied after each test, every test entering the app's lifespan
@@ -338,9 +342,9 @@ def _no_openai_pause_carried_over():
 #: their own. `ensure-perf-indexes` checks the indexes (several CONCURRENTLY, which wait for
 #: every older transaction; the session built them all before the first test, so it finds
 #: them); `param-terms-backfill` (api/param_terms.py, WP-18) and `release-extraction-claims`
-#: write rows in batches. The others: `document-search` and `bg-enrichment` loop for the life
-#: of the process (the latter is off, ENRICHMENT_WORKER_ON_STARTUP=0), `seed-demo` and
-#: `warm-umap` are off (SEED_DEMO_SCENARIO=0, WARM_ON_STARTUP=0).
+#: write rows in batches. The others are off: `document-search` and `bg-enrichment` loop for
+#: the life of the process (LEXICAL_WORKER_ON_STARTUP=0, ENRICHMENT_WORKER_ON_STARTUP=0),
+#: `seed-demo` and `warm-umap` run once (SEED_DEMO_SCENARIO=0, WARM_ON_STARTUP=0).
 _STARTUP_THREADS = ("ensure-perf-indexes", "param-terms-backfill", "release-extraction-claims")
 #: Seconds to wait for them, all together, before warning and moving on. Generous: the test
 #: database's tables are small, and the threads end in a second or two.
