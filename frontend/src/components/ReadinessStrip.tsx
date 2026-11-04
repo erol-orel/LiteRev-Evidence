@@ -1,6 +1,7 @@
 import React from "react";
 import { AlertTriangle, Check, Clock, HelpCircle, Loader2, Minus, RefreshCw } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
+import { formatDate } from "../lib/formatDate";
 import {
   errorText, fetchRebuildStatus, fetchScenarioOutputs, hasApiKey, rebuildScenarioOutputs,
 } from "../lib/api";
@@ -196,7 +197,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
                       {o.shape === "coverage" && o.of != null
                         ? `${(o.n ?? 0).toLocaleString()} / ${o.of.toLocaleString()}`
                         : o.generated_at
-                        ? new Date(o.generated_at).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US")
+                        ? formatDate(o.generated_at, lang)
                         : ""}
                     </td>
                     <td className="px-1.5 py-1 text-muted">

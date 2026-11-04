@@ -15,8 +15,11 @@ export function fmtOr(v: number | null | undefined): string {
   return v >= 100 ? String(Math.round(v)) : String(Number(v.toPrecision(3)));
 }
 
-export function intervalText(lo: number | null | undefined, hi: number | null | undefined, f: (n: number | null | undefined) => string): string {
-  return lo == null || hi == null ? "-" : `${f(lo)} to ${f(hi)}`;
+/** "10% to 35%", or the interface's own words: `template` is `pooled.interval` of the locale
+ *  files ("{lo} à {hi}" in French), which the English-only "to" of the panel ignored. */
+export function intervalText(lo: number | null | undefined, hi: number | null | undefined,
+  f: (n: number | null | undefined) => string, template = "{lo} to {hi}"): string {
+  return lo == null || hi == null ? "-" : template.replace("{lo}", f(lo)).replace("{hi}", f(hi));
 }
 
 /** The horizontal scale of a forest plot: value -> x in [0, width]. A log scale for odds ratios. */

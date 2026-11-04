@@ -32,6 +32,19 @@ def _msg(lang, fr: str, en: str) -> str:
     messages d'état renvoyés par l'API et affichés tels quels par l'interface."""
     return en if (isinstance(lang, str) and lang.strip().lower().startswith("en")) else fr
 
+
+def coded(code: str, message: str, **params: Any) -> dict[str, Any]:
+    """Un refus que l'interface traduit (WP-25, audit A6-26, A3-31) : `code` le nomme dans
+    les fichiers de langue (`errors.api.<code>`, et `params` en remplit les `{noms}`), et
+    `message` est la phrase française qu'un onglet resté ouvert sur l'ancienne interface lit
+    encore (elle lit `detail.message`). Les routes prédictives répondaient une phrase
+    française à l'interface anglaise. À passer en `detail=` d'une HTTPException."""
+    out: dict[str, Any] = {"code": code, "message": message}
+    given = {k: v for k, v in params.items() if v is not None}
+    if given:
+        out["params"] = given
+    return out
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("literev-api")
 

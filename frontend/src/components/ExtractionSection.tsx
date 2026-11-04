@@ -4,6 +4,7 @@ import {
   RotateCcw, Sparkles, Table2,
 } from "lucide-react";
 import { currentLang, useI18n } from "../i18n/LanguageProvider";
+import { DATE_TIME, formatDate } from "../lib/formatDate";
 import { CodebookPanel } from "./CodebookPanel";
 import { GeographyPanel } from "./GeographyPanel";
 import { ObservationPanel } from "./ObservationPanel";
@@ -29,7 +30,7 @@ const POLL_MS = 4000;
 /** Structured extraction: what each relevant paper reports, in the review template's shape,
  *  with the exact quote behind every value. Counts always say out of how many papers. */
 export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const T = (k: string) => t(`scenarioDetail.extraction.${k}`);
 
   const [status, setStatus] = React.useState<ExtractionStatus | null>(null);
@@ -283,7 +284,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
             // The scoring question changed: the subset is the previous question's until the
             // corpus is scored again, and nothing is paid on it.
             <span className="text-[10px] text-amber-300/80">
-              {T("scoresStale").replace("{date}", new Date(status.scores_stale_since).toLocaleString())}
+              {T("scoresStale").replace("{date}", formatDate(status.scores_stale_since, lang, DATE_TIME))}
             </span>
           ) : (status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0) && hasApiKey() ? (
             <button onClick={() => run()}

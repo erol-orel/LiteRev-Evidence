@@ -137,7 +137,7 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
                   <input type="checkbox" checked={picked.includes(c.iso2)}
                     onChange={() => toggle(c.iso2)}
                     aria-label={T("narrowPick").replace("{country}", c.name)}
-                    className="h-3 w-3 shrink-0 accent-[rgb(var(--brand-500))]" />
+                    className="h-3 w-3 shrink-0 accent-brand-500" />
                   <span className={`truncate ${picked.includes(c.iso2) ? "text-brand-300" : "text-white/80"}`}>{c.name}</span>
                 </label>
                 <div className="h-3 flex-1 overflow-hidden rounded-sm bg-white/5">

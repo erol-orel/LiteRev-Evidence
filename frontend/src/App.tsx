@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ScenarioDetailPage, EnrichmentSection } from "./components/ScenarioDetailPage";
 import { RecommendedActions } from "./components/RecommendedActions";
+import { TerrainView } from "./components/TerrainView";
+import { DATE_TIME, formatDate } from "./lib/formatDate";
 import { ActionError } from "./components/ActionError";
 import { useAction } from "./lib/useAction";
 import { fetchActivity } from "./lib/api";
 import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
 import { stillKept, type Kept } from "./lib/keptFor";
-import { Activity, BarChart2, BookOpen, Cloud, Download, ExternalLink, FolderOpen, MapPin, AlertTriangle, Users, Pill, Radio, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap, Lock, KeyRound, Wrench, Trash2, PlayCircle, X } from "lucide-react";
+import { Activity, BarChart2, BookOpen, Cloud, Download, ExternalLink, FolderOpen, AlertTriangle, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap, Lock, KeyRound, Wrench, Trash2, PlayCircle, X } from "lucide-react";
 
 import {
   fetchDocumentDetail,
@@ -16,13 +18,6 @@ import {
   getYearBounds,
   getReadableExcerpt,
 
-  fetchTerrainMeteo,
-  fetchTerrainGeo,
-  fetchTerrainEpidemic,
-  fetchTerrainDemographics,
-  fetchTerrainPharmacies,
-  fetchTerrainInformalSignals,
-  fetchTerrainClimate,
   fetchFulltextStats,
   corpusMaintenance,
   embedPending,
@@ -33,13 +28,6 @@ import {
   type FilterOptions,
   type GesicaScenario,
 
-  type TerrainMeteo,
-  type TerrainGeo,
-  type TerrainEpidemic,
-  type TerrainDemographics,
-  type TerrainPharmacies,
-  type TerrainInformalSignals,
-  type TerrainClimate,
   type FulltextStats,
   type CorpusMaintenanceReport,
   fetchSearchStrategy,
@@ -291,428 +279,6 @@ type DetailView = {
   doi: string;
   country: string;
 };
-
-// ─── TerrainView ─────────────────────────────────────────────────────────────
-function TerrainView() {
-  const { t } = useI18n();
-  const [meteo, setMeteo] = useState<TerrainMeteo | null>(null);
-  const [geo, setGeo] = useState<TerrainGeo | null>(null);
-  const [epidemic, setEpidemic] = useState<TerrainEpidemic | null>(null);
-  const [demographics, setDemographics] = useState<TerrainDemographics | null>(null);
-  const [pharmacies, setPharmacies] = useState<TerrainPharmacies | null>(null);
-  const [informalSignals, setInformalSignals] = useState<TerrainInformalSignals | null>(null);
-  const [climate, setClimate] = useState<TerrainClimate | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [lastRefresh, setLastRefresh] = useState<Date>(new Date());
-
-  // Every state change of a read happens once its answers are in. The first read, on mount,
-  // has nothing to reset (`loading` starts true, `error` null); a refresh resets first.
-  const fetchAll = () => {
-    Promise.all([
-      fetchTerrainMeteo(),
-      fetchTerrainGeo(),
-      fetchTerrainEpidemic(),
-      fetchTerrainDemographics(),
-      fetchTerrainPharmacies(),
-      fetchTerrainInformalSignals(),
-      fetchTerrainClimate(),
-    ])
-      .then(([m, g, e, d, p, s, c]) => {
-        setMeteo(m);
-        setGeo(g);
-        setEpidemic(e);
-        setDemographics(d);
-        setPharmacies(p);
-        setInformalSignals(s);
-        setClimate(c);
-        setLastRefresh(new Date());
-      })
-      .catch((err) => setError(err.message || t("terrain.loadError")))
-      .finally(() => setLoading(false));
-  };
-
-  const loadAll = () => {
-    setLoading(true);
-    setError(null);
-    fetchAll();
-  };
-
-  useEffect(() => {
-    fetchAll();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on mount: fetchAll is a new function at every render
-  }, []);
-
-  const alertColors: Record<string, string> = {
-    none: "border-brand-500/30 bg-brand-500/10 text-brand-300",
-    warning: "border-gold-500/30 bg-gold-500/10 text-gold-300",
-    danger: "border-rose-500/30 bg-rose-500/10 text-rose-300",
-  };
-  const riskColors: Record<string, string> = {
-    low: "text-brand-300",
-    moderate: "text-gold-300",
-    high: "text-rose-300",
-  };
-  const statusColors: Record<string, string> = {
-    under_threshold: "bg-brand-500/10 text-brand-300 border-brand-500/30",
-    warning: "bg-gold-500/10 text-gold-300 border-gold-500/30",
-    epidemic: "bg-rose-500/10 text-rose-300 border-rose-500/30",
-  };
-  const trendIcons: Record<string, string> = {
-    increasing: "↑",
-    stable: "→",
-    decreasing: "↓",
-  };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-16 text-forest-400">
-        <RotateCcw size={18} className="mr-2 animate-spin" />
-        {t("terrain.loading")}
-      </div>
-    );
-  }
-  if (error) {
-    return (
-      <div className="rounded-3xl border border-rose-500/30 bg-rose-500/10 p-6 text-rose-300">
-        <AlertTriangle size={18} className="mb-2" />
-        {error}
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <Cloud size={20} className="text-brand-400" />
-          <div>
-            <h2 className="text-xl font-semibold text-white">{t("terrain.title")}</h2>
-            <p className="text-xs text-forest-400 mt-0.5">
-              {t("terrain.subtitle")}
-            </p>
-          </div>
-        </div>
-        <div className="flex items-center gap-3">
-          <span className="text-xs text-forest-500">{t("terrain.refreshedAt")} {lastRefresh.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</span>
-          <button
-            onClick={loadAll}
-            className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-forest-300 hover:bg-white/10 transition"
-          >
-            <RefreshCw size={12} />
-            {t("common.refresh")}
-          </button>
-        </div>
-      </div>
-
-      {/* Grille de KPIs sources */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
-        {[
-          { id: "meteo", label: t("terrain.kpi.meteo"), icon: <Cloud size={14} />, color: "text-brand-400", active: !!meteo },
-          { id: "routing", label: t("terrain.kpi.routing"), icon: <MapPin size={14} />, color: "text-violet-400", active: !!geo },
-          { id: "epidemic", label: t("terrain.kpi.epidemic"), icon: <Activity size={14} />, color: "text-brand-400", active: !!epidemic },
-          { id: "demographics", label: t("terrain.kpi.demographics"), icon: <Users size={14} />, color: "text-gold-400", active: !!demographics },
-          { id: "pharmacies", label: t("terrain.kpi.pharmacies"), icon: <Pill size={14} />, color: "text-rose-400", active: !!pharmacies },
-          { id: "signals", label: t("terrain.kpi.signals"), icon: <Radio size={14} />, color: "text-brand-400", active: !!informalSignals },
-          { id: "copernicus", label: t("terrain.kpi.copernicus"), icon: <Zap size={14} />, color: "text-gold-400", active: !!climate },
-        ].map((s) => (
-          <div key={s.id} className={`rounded-2xl border p-3 text-center transition ${
-            s.active ? "border-white/10 bg-white/5" : "border-white/5 bg-white/2 opacity-40"
-          }`}>
-            <div className={`flex justify-center mb-1 ${s.color}`}>{s.icon}</div>
-            <p className="text-xs text-forest-300 font-medium">{s.label}</p>
-            <p className={`text-[10px] mt-0.5 ${s.active ? "text-brand-400" : "text-forest-500"}`}>
-              {s.active ? t("terrain.active") : t("terrain.inactive")}
-            </p>
-          </div>
-        ))}
-      </div>
-
-      {/* Météo */}
-      {meteo && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="flex items-center gap-2 text-lg font-semibold text-white">
-              <Cloud size={16} className="text-brand-400" />
-              {t("terrain.meteo.heading")} {meteo.station}
-            </h3>
-            <span className={`rounded-full border px-3 py-1 text-xs font-medium ${alertColors[meteo.alert_level] ?? alertColors.none}`}>
-              {meteo.alert_level === "none" ? t("terrain.meteo.alertNone") : meteo.alert_level === "warning" ? t("terrain.meteo.alertWarning") : t("terrain.meteo.alertDanger")}
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-brand-300">{meteo.temperature}°C</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.meteo.temperature")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-brand-300">{meteo.apparent_temperature}°C</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.meteo.apparent")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-brand-300">{meteo.humidity}%</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.meteo.humidity")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-brand-300">{meteo.wind_speed} km/h</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.meteo.wind")}</p>
-            </div>
-          </div>
-          <div className={`rounded-2xl border p-3 text-sm ${alertColors[meteo.alert_level] ?? alertColors.none}`}>
-            <p className="font-medium">{meteo.alert_description}</p>
-            <p className="mt-1 opacity-80">{meteo.impact_on_ems}</p>
-          </div>
-          <p className="mt-2 text-xs text-forest-500 italic">{meteo.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Géo / Routage */}
-      {geo && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white mb-4">
-            <MapPin size={16} className="text-violet-400" />
-            {t("terrain.geo.heading")} {geo.origin.label} → {geo.destination.label}
-          </h3>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-violet-300">{geo.distance_km} km</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.geo.distance")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-violet-300">{geo.base_duration_min} min</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.geo.baseDuration")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{geo.cross_border_delay_min} min</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.geo.customsDelay")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-rose-300">{geo.total_estimated_response_time_min} min</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.geo.totalEstimated")}</p>
-            </div>
-          </div>
-          <div className="rounded-2xl border border-violet-500/30 bg-violet-500/10 p-3 text-sm text-violet-300">
-            <p className="font-medium">{t("terrain.geo.coordinationAction")}</p>
-            <p className="mt-1 opacity-80">{geo.coordination_action}</p>
-          </div>
-          <p className="mt-2 text-xs text-forest-500 italic">{geo.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Épidémie */}
-      {epidemic && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="flex items-center gap-2 text-lg font-semibold text-white">
-              <Activity size={16} className="text-brand-400" />
-              {t("terrain.epidemic.heading")} {epidemic.region}
-            </h3>
-            <span className={`text-lg font-bold ${riskColors[epidemic.global_ems_impact_risk] ?? "text-white"}`}>
-              {t("terrain.epidemic.emsRisk")} {epidemic.global_ems_impact_risk.toUpperCase()}
-            </span>
-          </div>
-          <div className="space-y-3 mb-4">
-            {epidemic.diseases.map((d) => (
-              <div key={d.name} className="rounded-2xl border border-white/10 bg-forest-900/60 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-white text-sm">{d.name}</span>
-                  <div className="flex items-center gap-2">
-                    <span className={`rounded-full border px-2 py-0.5 text-xs ${statusColors[d.status] ?? ""}`}>
-                      {d.status === "under_threshold" ? t("terrain.epidemic.statusUnderThreshold") : d.status === "warning" ? t("terrain.epidemic.statusWarning") : t("terrain.epidemic.statusEpidemic")}
-                    </span>
-                    <span className={`text-sm font-bold ${
-                      d.trend === "increasing" ? "text-rose-300" : d.trend === "decreasing" ? "text-brand-300" : "text-forest-300"
-                    }`}>{trendIcons[d.trend]}</span>
-                  </div>
-                </div>
-                <div className="mt-2 grid grid-cols-3 gap-2 text-xs text-forest-400">
-                  <span>{t("terrain.epidemic.france")} <span className="text-white font-medium">{d.incidence_per_100k_france}{t("terrain.epidemic.perThreshold")}</span></span>
-                  <span>{t("terrain.epidemic.switzerland")} <span className="text-white font-medium">{d.incidence_per_100k_switzerland}{t("terrain.epidemic.perThreshold")}</span></span>
-                  <span>{t("terrain.epidemic.threshold")} <span className="text-white font-medium">{d.epidemic_threshold}{t("terrain.epidemic.perThreshold")}</span></span>
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="rounded-2xl border border-brand-500/30 bg-brand-500/10 p-3 text-sm text-brand-300">
-            <p className="font-medium">{t("terrain.epidemic.recommendation")}</p>
-            <p className="mt-1 opacity-80">{epidemic.recommended_action}</p>
-          </div>
-          <p className="mt-2 text-xs text-forest-500 italic">{epidemic.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Démographie */}
-      {demographics && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white mb-4">
-            <Users size={16} className="text-gold-400" />
-            {t("terrain.demographics.heading")} {demographics.commune} ({demographics.postal_code})
-          </h3>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{demographics.population.toLocaleString("fr-FR")}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.demographics.population")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{demographics.density_per_km2}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.demographics.density")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{demographics.age_over_65_pct}%</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.demographics.over65")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-rose-300">×{demographics.ems_risk_multiplier}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.demographics.emsRiskMultiplier")}</p>
-            </div>
-          </div>
-          <p className="text-xs text-forest-500 italic">{demographics.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Pharmacies & Médicaments */}
-      {pharmacies && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white mb-4">
-            <Pill size={16} className="text-rose-400" />
-            {t("terrain.pharmacies.heading")}
-          </h3>
-          {pharmacies.critical_medication_alerts.length > 0 && (
-            <div className="mb-4 space-y-2">
-              <h4 className="text-xs font-semibold uppercase tracking-wider text-forest-400">{t("terrain.pharmacies.criticalAlerts")}</h4>
-              {pharmacies.critical_medication_alerts.map((alert, i) => (
-                <div key={i} className={`rounded-2xl border p-3 text-sm ${
-                  alert.status === "rupture" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" :
-                  alert.status === "tension" ? "border-gold-500/30 bg-gold-500/10 text-gold-300" :
-                  "border-brand-500/30 bg-brand-500/10 text-brand-300"
-                }`}>
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold">{alert.medication}</span>
-                    <span className="text-xs uppercase font-bold">{alert.status}</span>
-                  </div>
-                  <p className="mt-1 text-xs opacity-80">{alert.recommendation}</p>
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="space-y-2">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-forest-400">{t("terrain.pharmacies.nearby")} ({pharmacies.pharmacies_nearby.length})</h4>
-            {pharmacies.pharmacies_nearby.map((ph, i) => (
-              <div key={i} className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 flex items-center justify-between">
-                <div>
-                  <p className="text-sm font-medium text-white">{ph.name}</p>
-                  <p className="text-xs text-forest-400">{ph.street}, {ph.city}</p>
-                </div>
-                <div className="text-right">
-                  <span className={`text-xs font-medium ${
-                    ph.is_dispensary ? "text-brand-300" : "text-forest-400"
-                  }`}>{ph.is_dispensary ? t("terrain.pharmacies.dispensary") : t("terrain.pharmacies.pharmacy")}</span>
-                  <p className="text-xs text-forest-500">{ph.opening_hours}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-          <p className="mt-3 text-xs text-forest-500 italic">{pharmacies.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Signaux Informels */}
-      {informalSignals && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white mb-4">
-            <Radio size={16} className="text-brand-400" />
-            {t("terrain.signals.heading")}
-          </h3>
-          <div className="space-y-3">
-            {informalSignals.active_signals.map((sig) => (
-              <div key={sig.id} className={`rounded-2xl border p-4 ${
-                sig.severity === "high" ? "border-rose-500/30 bg-rose-500/5" :
-                sig.severity === "moderate" ? "border-gold-500/30 bg-gold-500/5" :
-                "border-white/10 bg-white/5"
-              }`}>
-                <div className="flex items-start justify-between gap-3 mb-2">
-                  <div>
-                    <p className="text-sm font-semibold text-white">{sig.title}</p>
-                    <p className="text-xs text-forest-400 mt-0.5">{sig.source} · {sig.date} · {sig.geo_scope}</p>
-                  </div>
-                  <div className="flex flex-col items-end gap-1 shrink-0">
-                    <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
-                      sig.severity === "high" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" :
-                      sig.severity === "moderate" ? "border-gold-500/30 bg-gold-500/10 text-gold-300" :
-                      "border-brand-500/30 bg-brand-500/10 text-brand-300"
-                    }`}>{sig.severity.toUpperCase()}</span>
-                    <span className="text-xs text-forest-500">{t("terrain.signals.reliability")} {Math.round(sig.reliability_score * 100)}%</span>
-                  </div>
-                </div>
-                <p className="text-sm text-forest-300 leading-5">{sig.content}</p>
-                {sig.impact_on_ems && (
-                  <p className="mt-2 text-xs text-brand-300 italic">{t("terrain.signals.impactEms")} {sig.impact_on_ems}</p>
-                )}
-                {sig.impact_on_hospital && (
-                  <p className="mt-1 text-xs text-violet-300 italic">{t("terrain.signals.impactHospital")} {sig.impact_on_hospital}</p>
-                )}
-              </div>
-            ))}
-          </div>
-          <p className="mt-3 text-xs text-forest-500 italic">{informalSignals.architecture_note}</p>
-        </div>
-      )}
-
-      {/* Copernicus Climate Data Store (CDS) */}
-      {climate && (
-        <div className="rounded-3xl border border-white/10 bg-white/5 p-5 shadow-2xl">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="flex items-center gap-2 text-lg font-semibold text-white">
-              <Zap size={16} className="text-gold-400" />
-              {t("terrain.climate.heading")}
-            </h3>
-            <span className={`rounded-full border px-3 py-1 text-xs font-medium ${
-              climate.api_status.includes("verified") ? "border-brand-500/30 bg-brand-500/10 text-brand-300" : "border-gold-500/30 bg-gold-500/10 text-gold-300"
-            }`}>
-              {climate.api_status === "connected_verified" ? t("terrain.climate.apiConnected") : t("terrain.climate.apiSimulated")}
-            </span>
-          </div>
-          
-          {climate.message && (
-            <div className="mb-4 rounded-2xl border border-gold-500/20 bg-gold-500/5 p-3 text-xs text-gold-300">
-              {climate.message}
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 mb-4">
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{climate.climatology.historical_mean_temp_may_c}°C</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.climate.historicalMeanMay")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">+{climate.climatology.current_anomaly_c}°C</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.climate.thermalAnomaly")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-gold-300">{climate.climatology.soil_moisture_deficit_percent}%</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.climate.soilMoistureDeficit")}</p>
-            </div>
-            <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-3 text-center">
-              <p className="text-2xl font-bold text-rose-300">{climate.climatology.heatwave_hazard_index.toUpperCase()}</p>
-              <p className="mt-1 text-xs text-forest-400">{t("terrain.climate.heatwaveRisk")}</p>
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-white/10 bg-forest-900/60 p-4">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-forest-400 mb-2">{t("terrain.climate.projectionsTitle")}</h4>
-            <ul className="space-y-1.5 text-xs text-forest-300">
-              <li>• {t("terrain.climate.heatwaveDaysIncrease")} <span className="text-white font-medium">+{climate.projections_2030.expected_heatwave_days_increase_per_year} {t("terrain.climate.daysPerYear")}</span></li>
-              <li>• {t("terrain.climate.heavyPrecipitationIncrease")} <span className="text-white font-medium">+{climate.projections_2030.expected_heavy_precipitation_increase_percent}%</span></li>
-              <li>• {t("terrain.climate.emsVulnerabilityFactor")} <span className="text-white font-medium">{climate.projections_2030.ems_vulnerability_factor.replace(/_/g, " ")}</span></li>
-            </ul>
-          </div>
-          
-          <p className="mt-3 text-xs text-forest-500 italic">{climate.source}</p>
-        </div>
-      )}
-    </div>
-  );
-}
 
 function ForceIndexButton({ onDone }: { onDone?: () => void }) {
   const { t } = useI18n();
@@ -1113,12 +679,16 @@ function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefre
                           const val = cell?.total ?? 0;
                           const ft = cell?.fulltext ?? 0;
                           const intensity = globalMax > 0 ? val / globalMax : 0;
-                          const bg = val > 0 ? `rgba(52, 211, 153, ${Math.max(0.08, intensity * 0.85)})` : 'transparent';
+                          // The theme's emerald, not a fixed one: the cell was mint text on
+                          // bright green in the dark theme and the same on white in the light
+                          // one (audit A9-13). The tint stops at 55 % so that the ink of the
+                          // theme, white or near black, reads on the strongest cell too.
+                          const bg = val > 0 ? `rgb(var(--c-emerald-400) / ${Math.max(0.08, intensity * 0.55)})` : undefined;
                           return (
                             <td
                               key={src}
-                              className="text-center py-1 px-1 font-mono rounded leading-tight align-middle"
-                              style={{ backgroundColor: bg, color: val > 0 ? '#d1fae5' : '#374151' }}
+                              className={`text-center py-1 px-1 font-mono rounded leading-tight align-middle ${val > 0 ? "text-white" : "text-faint"}`}
+                              style={bg ? { backgroundColor: bg } : undefined}
                               title={val > 0 ? `${val} ${t("stats.heatmapCellTooltip")} ${ft} ${t("stats.heatmapFulltextTooltip")}` : undefined}
                             >
                               {val > 0 ? (
@@ -1234,7 +804,7 @@ function ScenariosView({
   onRenameFolder?: (folderId: string, name: string, color: string) => Promise<void>;
   onAssignFolder?: (scenarioId: string, folderId: string | null) => Promise<void>;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [detailScenarioId, setDetailScenarioId] = useState<string | null>(null);
   const [detailInitialTab, setDetailInitialTab] = useState<"model" | undefined>(undefined);
@@ -1577,7 +1147,7 @@ function ScenariosView({
             {user?.created_at && (
               <p className="text-[11px] text-faint font-mono">
                 {t("scenarios.createdOn")
-                  .replace("{date}", new Date(user.created_at).toLocaleString())}
+                  .replace("{date}", formatDate(user.created_at, lang, DATE_TIME))}
               </p>
             )}
 
@@ -1931,11 +1501,25 @@ export default function App() {
   const [searchLimits, setSearchLimits] = useState<SearchLimits>({
     per_source: 20000, ranked_per_source: 2000, budget_s: 2700,
   });
+  // L'onglet Terrain, au choix du propriétaire (TERRAIN_TAB sur le serveur, décision 5 de
+  // l'audit), lu dans la même réponse : montré sous son bandeau « données illustratives »,
+  // ou retiré. Tant que le serveur n'a pas répondu, l'onglet n'est pas montré : un onglet
+  // caché ne doit pas apparaître puis disparaître. Un serveur qui ne dit rien (plus ancien,
+  // injoignable) le montre, avec son bandeau.
+  const [terrainTab, setTerrainTab] = useState<"banner" | "hidden" | null>(null);
   useEffect(() => {
     let alive = true;
-    fetchSearchLimits().then((l) => { if (alive && l) setSearchLimits(l); });
+    fetchSearchLimits().then((l) => {
+      if (!alive) return;
+      if (l) setSearchLimits(l);
+      const hidden = l?.terrain_tab === "hidden";
+      setTerrainTab(hidden ? "hidden" : "banner");
+      // A link to `?tab=terrain` on a server that hides the tab opens the search page.
+      if (hidden) setActiveTab((tab) => (tab === "terrain" ? "search" : tab));
+    });
     return () => { alive = false; };
   }, []);
+  const terrainShown = terrainTab === "banner";
   // L'interrupteur du cross-encoder, lu dans la même réponse (lib/crossEncoder.ts). Éteint,
   // la page ne dit rien d'un rerank : ni l'étape d'affinage, ni l'avis d'un classement
   // encore affiné, ni le score de rerank d'un article, même stocké avant l'extinction.
@@ -2897,7 +2481,9 @@ export default function App() {
   const tabs: Array<{ id: AppTab; label: string; icon: React.ReactNode }> = [
     { id: "search", label: t("nav.search"), icon: <BookOpen size={14} /> },
     { id: "scenarios", label: t("nav.scenarios"), icon: <Activity size={14} /> },
-    { id: "terrain", label: t("nav.terrain"), icon: <Cloud size={14} className="text-brand-400" /> },
+    ...(terrainShown
+      ? [{ id: "terrain" as const, label: t("nav.terrain"), icon: <Cloud size={14} className="text-brand-400" /> }]
+      : []),
     { id: "stats", label: t("nav.stats"), icon: <BarChart2 size={14} /> },
   ];
 
@@ -3095,7 +2681,7 @@ export default function App() {
         )}
 
 
-        {activeTab === "terrain" && (
+        {activeTab === "terrain" && terrainShown && (
           <TerrainView />
         )}
 

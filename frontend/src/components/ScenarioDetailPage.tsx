@@ -14,6 +14,8 @@ import { formatEpiInterval, formatEpiNumber } from "../lib/epiFormat";
 import { levelBadge, levelText } from "../lib/gradeLevels";
 import { useI18n } from "../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../theme/ThemeProvider";
+import { DATE_TIME, LONG_DATE, SHORT_DAY, formatDate, localeOf } from "../lib/formatDate";
+import { tOr } from "../i18n/tOr";
 import { buildBriefHtml } from "../lib/briefPdf";
 import { CrossEncoderContext, crossEncoderOnIn, useCrossEncoderOn } from "../lib/crossEncoder";
 import { useAction } from "../lib/useAction";
@@ -1258,7 +1260,7 @@ function SpecEditor({ scenarioId, spec, onApplied }: { scenarioId: string; spec:
           ))}
           {err && <p className="text-[11px] text-rose-300">{err}</p>}
           <button onClick={apply} disabled={busy || !dirty || remainingCount === 0}
-            className="w-full flex items-center justify-center gap-1.5 rounded-xl bg-brand-600 text-white font-semibold py-2 text-xs hover:bg-brand-500 transition disabled:opacity-40">
+            className="w-full flex items-center justify-center gap-1.5 rounded-xl bg-brand-500 text-onsolid font-semibold py-2 text-xs hover:brightness-90 transition disabled:opacity-40">
             <RotateCcw size={12} className={busy ? "animate-spin" : ""} />
             {busy ? t("scenarioDetail.specEditor.applying") : t("scenarioDetail.specEditor.applyRetrain")}
           </button>
@@ -1274,6 +1276,9 @@ function SpecEditor({ scenarioId, spec, onApplied }: { scenarioId: string; spec:
 // modèle actif est un forecaster (task_type === "forecast").
 function ForecastPanel({ run }: { run: ModelRun }) {
   const { t, lang } = useI18n();
+  // The observed line and the seam were white on the chart's white surface in the light
+  // theme, and the two dashed lines sky and amber 400, about 2:1 on white (audit A8-07).
+  const chart = chartColors(useResolvedTheme());
   const s = (run.summary ?? {}) as any;
   const hist = s.history_tail ?? { dates: [], actual: [] };
   const hold = s.holdout ?? { dates: [], actual: [], predicted: [] };
@@ -1313,11 +1318,7 @@ function ForecastPanel({ run }: { run: ModelRun }) {
   const foreLineStart = Lh - 1 >= 0 ? [actual[Lh - 1], ...foreVals] : foreVals;
   const foreLineStartIdx = Lh - 1 >= 0 ? Lh - 1 : Lh;
 
-  const fmtDate = (iso?: string) => {
-    if (!iso) return "";
-    const d = new Date(iso);
-    return isNaN(d.getTime()) ? "" : d.toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US", { month: "short", day: "numeric" });
-  };
+  const fmtDate = (iso?: string) => formatDate(iso, lang, SHORT_DAY);
   const firstDate = fmtDate(hist.dates?.[0]);
   const seamDate = fmtDate(hold.dates?.[0] ?? fore.dates?.[0]);
   const lastDate = fmtDate(fore.dates?.[fore.dates.length - 1]);
@@ -1335,23 +1336,23 @@ function ForecastPanel({ run }: { run: ModelRun }) {
         </span>
       </div>
       <svg viewBox={`0 0 ${W} ${H}`} className="mt-2 w-full" style={{ height: "auto" }} preserveAspectRatio="none">
-        {bandPts && <polygon points={bandPts} fill="rgba(56,189,248,0.12)" stroke="none" />}
+        {bandPts && <polygon points={bandPts} fill={chart.forecast} fillOpacity={0.12} stroke="none" />}
         {/* seam between observed and forecast */}
-        <line x1={xAt(Lh - 1)} y1={padT} x2={xAt(Lh - 1)} y2={H - padB} stroke="rgba(255,255,255,0.12)" strokeDasharray="3 3" />
+        <line x1={xAt(Lh - 1)} y1={padT} x2={xAt(Lh - 1)} y2={H - padB} stroke={chart.ink} strokeOpacity={0.12} strokeDasharray="3 3" />
         {/* actual (observed history incl. holdout) */}
-        <path d={line(actual, 0)} fill="none" stroke="rgba(255,255,255,0.75)" strokeWidth={1.6} />
+        <path d={line(actual, 0)} fill="none" stroke={chart.ink} strokeOpacity={0.75} strokeWidth={1.6} />
         {/* holdout predicted (model fit on held-out window) */}
-        {Hh > 0 && <path d={line(holdPred, Lh - Hh)} fill="none" stroke="#fbbf24" strokeWidth={1.4} strokeDasharray="4 2" />}
+        {Hh > 0 && <path d={line(holdPred, Lh - Hh)} fill="none" stroke={chart.holdout} strokeWidth={1.4} strokeDasharray="4 2" />}
         {/* forward forecast */}
-        <path d={line(foreLineStart, foreLineStartIdx)} fill="none" stroke="#38bdf8" strokeWidth={1.6} strokeDasharray="4 2" />
+        <path d={line(foreLineStart, foreLineStartIdx)} fill="none" stroke={chart.forecast} strokeWidth={1.6} strokeDasharray="4 2" />
       </svg>
       <div className="flex items-center justify-between text-[9px] text-faint font-mono">
         <span>{firstDate}</span><span>{seamDate}</span><span>{lastDate}</span>
       </div>
       <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[9px]">
         <span className="flex items-center gap-1"><span className="inline-block w-3 h-[2px] bg-white/70" />{t("scenarioDetail.model.forecastObserved")}</span>
-        <span className="flex items-center gap-1"><span className="inline-block w-3 h-[2px]" style={{ background: "#fbbf24" }} />{t("scenarioDetail.model.forecastHoldout")}</span>
-        <span className="flex items-center gap-1"><span className="inline-block w-3 h-[2px]" style={{ background: "#38bdf8" }} />{t("scenarioDetail.model.forecastFuture")}</span>
+        <span className="flex items-center gap-1"><span className="inline-block w-3 h-[2px] bg-amber-400" />{t("scenarioDetail.model.forecastHoldout")}</span>
+        <span className="flex items-center gap-1"><span className="inline-block w-3 h-[2px] bg-sky-400" />{t("scenarioDetail.model.forecastFuture")}</span>
       </div>
     </div>
   );
@@ -1369,11 +1370,21 @@ const _SEIR_COLOR: Record<SeirSeriesKey, string> = {
   incidence: "#38bdf8", prevalence: "#a78bfa", cumulative: "#34d399", deaths: "#f87171",
   vaccinated: "#2dd4bf", quarantined: "#fbbf24", r_eff: "#f0abfc",
 };
-const _SEIR_PARAM_LABEL: Record<string, string> = {
-  r0: "R₀", beta: "β", infectious_period_days: "Infectious (d)", incubation_period_days: "Incubation (d)",
-  cfr: "CFR", immunity_duration_days: "Immunity (d)", serial_interval_days: "Serial (d)",
-  vaccination_rate: "Vaccination rate", vaccine_efficacy: "Vaccine efficacy", quarantine_rate: "Quarantine rate",
-};
+// The parameter table's names, symbols and units are in the locale files
+// (`scenarioDetail.seir.params`, `.symbols`): they were English constants here, and the French
+// interface showed "Infectious (d)" and "Vaccination rate" (audit A9-18).
+/** The name of a SEIR parameter in the interface language, or its key for an unknown one. */
+function seirParamLabel(t: (k: string) => string, key: string): string {
+  return tOr(t, `scenarioDetail.seir.params.${key}`, key);
+}
+/** Its symbol in the equations ("σ = 1/incub."), or "" when it has none. */
+function seirSymbol(t: (k: string) => string, key: string): string {
+  return tOr(t, `scenarioDetail.seir.symbols.${key}`, "");
+}
+/** A unit the API writes in English ("days", "ratio"), in the interface language. */
+function unitLabel(t: (k: string) => string, unit: string): string {
+  return tOr(t, `scenarioDetail.epiParams.units.${unit}`, unit);
+}
 
 // ─── Onglet SEIR : modèle · formule · paramètres éditables (liés aux articles) ─
 const _SEIR_PARAM_ORDER = ["r0", "incubation_period_days", "infectious_period_days", "cfr", "immunity_duration_days", "serial_interval_days"];
@@ -1389,13 +1400,9 @@ function _med(band?: { median?: number } | null): number | null {
   return typeof band?.median === "number" && Number.isFinite(band.median) ? band.median : null;
 }
 const _SEIR_MANUAL_KEYS = ["r0", "incubation_period_days", "infectious_period_days", "cfr"];
-const _SEIR_MANUAL_PLACEHOLDER: Record<string, string> = {
-  r0: "e.g. 1.3", incubation_period_days: "e.g. 2", infectious_period_days: "e.g. 5", cfr: "e.g. 0.01",
-};
-const _SEIR_SYMBOL: Record<string, string> = {
-  r0: "R₀ = β/γ", incubation_period_days: "σ = 1/incub.", infectious_period_days: "γ = 1/infect.",
-  cfr: "f (CFR)", immunity_duration_days: "ω = 1/immun.", serial_interval_days: "-",
-  vaccination_rate: "ν (/day)", vaccine_efficacy: "ε (0–1)", quarantine_rate: "κ (/day)",
+/** An order of magnitude for each manual field, shown as "e.g. 1.3" / "ex. 1.3". */
+const _SEIR_MANUAL_EXAMPLE: Record<string, string> = {
+  r0: "1.3", incubation_period_days: "2", infectious_period_days: "5", cfr: "0.01",
 };
 // Équations du membre de droite selon les compartiments actifs du modèle sélectionné.
 function _seirEquations(model: string): { compartments: string; eqs: string[] } {
@@ -1427,10 +1434,11 @@ function _fmtCompact(v: number): string {
   return v === 0 ? "0" : v.toFixed(2);
 }
 
-function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColor }: {
+function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColor, label }: {
   band: SeirBand; dates: (string | number)[]; color: string; lang: string; yUnit?: string;
-  observed?: { day: number; value: number }[]; observedColor?: string;
+  observed?: { day: number; value: number }[]; observedColor?: string; label?: string;
 }) {
+  const { t } = useI18n();
   const median = (band?.median ?? []).map(Number);
   const lower = (band?.lower ?? []).map(Number);
   const upper = (band?.upper ?? []).map(Number);
@@ -1470,8 +1478,8 @@ function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColo
     : "";
   const fmtX = (d: string | number | undefined) => {
     if (d == null) return "";
-    if (typeof d === "number") return `${lang === "fr" ? "J" : "D"}${d}`;   // jour/day depuis le début
-    const dt = new Date(d); return isNaN(dt.getTime()) ? String(d) : dt.toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US", { month: "short", day: "numeric" });
+    if (typeof d === "number") return t("scenarioDetail.seir.dayN").replace("{n}", String(d));   // jour depuis le début
+    return formatDate(d, lang, SHORT_DAY, String(d));
   };
   // Une série entièrement plate (souvent nulle : compartiment inactif) donnait des
   // graduations « 0.25 personne ». Sur une plage inférieure à quelques unités on
@@ -1487,10 +1495,11 @@ function SeirBandChart({ band, dates, color, lang, yUnit, observed, observedColo
   const xTicks = Array.from({ length: nX }, (_v, i) => Math.round((i * (N - 1)) / (nX - 1)));
   const peakI = median.reduce((bi, v, i) => (v > median[bi] ? i : bi), 0);   // pic de la médiane
   const xAxisLabel = typeof dates[0] === "number"
-    ? (lang === "fr" ? "Jours depuis le début" : "Days from start")
-    : (lang === "fr" ? "Date" : "Date");
+    ? t("scenarioDetail.seir.axisDaysFromStart")
+    : t("scenarioDetail.seir.axisDate");
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="mt-2 w-full text-white/70" style={{ height: "auto" }} role="img" aria-label="SEIR projection">
+    <svg viewBox={`0 0 ${W} ${H}`} className="mt-2 w-full text-white/70" style={{ height: "auto" }} role="img"
+      aria-label={t("scenarioDetail.seir.chartAria").replace("{series}", label ?? "")}>
       {/* y gridlines + value labels */}
       {yTicks.map((v, i) => (
         <g key={`y${i}`}>
@@ -1652,9 +1661,9 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
               {_SEIR_MANUAL_KEYS.map(k => (
                 <label key={k} className="space-y-1 block">
-                  <span className="text-muted">{_SEIR_PARAM_LABEL[k] ?? k}</span>
+                  <span className="text-muted">{seirParamLabel(t, k)}</span>
                   <input type="number" step="any" value={edits[k] ?? ""}
-                    placeholder={_SEIR_MANUAL_PLACEHOLDER[k] ?? ""}
+                    placeholder={_SEIR_MANUAL_EXAMPLE[k] ? t("scenarioDetail.seir.example").replace("{v}", _SEIR_MANUAL_EXAMPLE[k]) : ""}
                     onChange={e => setEdits(prev => ({ ...prev, [k]: e.target.value }))}
                     className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono outline-none focus:border-brand-400/50" />
                 </label>
@@ -1761,12 +1770,12 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
     vaccinated: t("scenarioDetail.seir.seriesVaccinated"), quarantined: t("scenarioDetail.seir.seriesQuarantined"),
     r_eff: t("scenarioDetail.seir.seriesReff"),
   };
-  const perDay = lang === "fr" ? "personnes/j" : "people/day";
-  const people = lang === "fr" ? "personnes" : "people";
+  const perDay = t("scenarioDetail.seir.unitPeoplePerDay");
+  const people = t("scenarioDetail.seir.unitPeople");
   const seriesUnit: Record<SeirSeriesKey, string> = {
     incidence: perDay, prevalence: people, cumulative: people, deaths: people,
     vaccinated: people, quarantined: people,
-    r_eff: lang === "fr" ? "R (sans unité)" : "R (dimensionless)",
+    r_eff: t("scenarioDetail.seir.unitReff"),
   };
   // Séries de base + celles des compartiments V/Q seulement si le modèle les possède.
   // Le backend renvoie TOUJOURS les séries vaccinated/quarantined ; les proposer sur un
@@ -1818,7 +1827,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
                 {r0Note !== "" ? " " : ""}
                 {t("scenarioDetail.seirTab.parametersAssumed")
                   .replace("{params}", assumed
-                    .map(k => _SEIR_PARAM_LABEL[k] ?? k).join(", "))
+                    .map(k => seirParamLabel(t, k)).join(", "))
                   .replace("{value}", proj.infectious_period_days != null
                     ? String(proj.infectious_period_days) : "?")}
               </>
@@ -1869,6 +1878,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
           ))}
         </div>
         {band && <SeirBandChart band={band} dates={proj.dates ?? []} color={_SEIR_COLOR[activeSeries]} lang={lang} yUnit={seriesUnit[activeSeries]}
+          label={seriesLabel[activeSeries]}
           observed={proj.observed && proj.observed.column === activeSeries ? proj.observed.points : undefined} observedColor="#f472b6" />}
         {proj.observed && (
           <p className="text-[9px] text-faint mt-1">
@@ -1885,7 +1895,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
                 TOUT l'onglet SEIR dans l'ErrorBoundary - un panneau d'erreur à la
                 place du modèle, pour une statistique manquante. On affiche « - ». */}
             <div><div className="text-muted">{t("scenarioDetail.seir.peakPrevalence")}</div><div className="font-mono text-white/80">{_med(sm.peak_prevalence) != null ? fmtPop(_med(sm.peak_prevalence)!) : "-"}</div></div>
-            <div><div className="text-muted">{t("scenarioDetail.seir.peakDay")}</div><div className="font-mono text-white/80">{_med(sm.peak_prevalence_day) != null ? `${lang === "fr" ? "J" : "D"}${_med(sm.peak_prevalence_day)}` : "-"}</div></div>
+            <div><div className="text-muted">{t("scenarioDetail.seir.peakDay")}</div><div className="font-mono text-white/80">{_med(sm.peak_prevalence_day) != null ? t("scenarioDetail.seir.dayN").replace("{n}", String(_med(sm.peak_prevalence_day))) : "-"}</div></div>
             <div><div className="text-muted">{t("scenarioDetail.seir.attackRate")}</div><div className="font-mono text-white/80">{_med(sm.attack_rate) != null ? `${(_med(sm.attack_rate)! * 100).toFixed(1)}%` : "-"}</div></div>
             <div><div className="text-muted">{t("scenarioDetail.seir.deaths")}</div><div className="font-mono text-white/80">{_med(sm.total_deaths) ?? "-"}</div></div>
             {(_med(sm.total_vaccinated) ?? 0) > 0 && (
@@ -1908,19 +1918,19 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
             return (
               <div key={k} className="grid grid-cols-12 items-center gap-2 text-[11px] border-b border-white/5 pb-2">
                 <div className="col-span-4 sm:col-span-3">
-                  <div className="text-white/80 font-medium">{_SEIR_PARAM_LABEL[k] ?? k}</div>
-                  <div className="text-[9px] text-faint font-mono">{_SEIR_SYMBOL[k] ?? ""}</div>
+                  <div className="text-white/80 font-medium">{seirParamLabel(t, k)}</div>
+                  <div className="text-[9px] text-faint font-mono">{seirSymbol(t, k)}</div>
                 </div>
                 <div className="col-span-4 sm:col-span-3">
                   <input type="number" step="any" value={edits[k] ?? ""} placeholder={String(p.value)}
-                    aria-label={_SEIR_PARAM_LABEL[k] ?? k}
+                    aria-label={seirParamLabel(t, k)}
                     onChange={e => setEdits(prev => ({ ...prev, [k]: e.target.value }))}
                     className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono focus:border-brand-400/50 outline-none" />
                   {p.overridden && <span className="text-[8px] text-gold-300">{t("scenarioDetail.seirTab.overridden")}</span>}
                 </div>
                 <div className="col-span-4 sm:col-span-3 font-mono text-muted">
                   {p.ci_low != null && p.ci_high != null ? `[${p.ci_low}–${p.ci_high}]` : (p.n_studies ? `${p.n_studies} ${t("scenarioDetail.seir.studies")}` : "-")}
-                  {p.unit ? ` ${p.unit}` : ""}
+                  {p.unit ? ` ${unitLabel(t, p.unit)}` : ""}
                 </div>
                 <div className="hidden sm:flex col-span-3 flex-wrap gap-1 justify-end">
                   <MoreList items={arts} initial={3}
@@ -1951,7 +1961,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
               const cur = params[k] as SeirParamValue | undefined;
               return (
                 <label key={k} className="space-y-1 block">
-                  <span className="text-white/55">{_SEIR_PARAM_LABEL[k]} <span className="text-faint font-mono">{_SEIR_SYMBOL[k]}</span></span>
+                  <span className="text-white/55">{seirParamLabel(t, k)} <span className="text-faint font-mono">{seirSymbol(t, k)}</span></span>
                   <input type="number" step="any" min="0" value={edits[k] ?? ""}
                     placeholder={cur ? String(cur.value) : (k === "vaccine_efficacy" ? "1.0" : "0")}
                     onChange={e => setEdits(prev => ({ ...prev, [k]: e.target.value }))}
@@ -1965,7 +1975,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
 
         <div className="flex items-center gap-2 flex-wrap">
           <button type="button" onClick={recompute} disabled={busy || !hasEdits}
-            className="flex items-center gap-1.5 rounded-xl bg-brand-600 text-white font-semibold py-1.5 px-4 text-xs hover:bg-brand-500 transition disabled:opacity-50">
+            className="flex items-center gap-1.5 rounded-xl bg-brand-500 text-onsolid font-semibold py-1.5 px-4 text-xs hover:brightness-90 transition disabled:opacity-50">
             {busy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}{t("scenarioDetail.seirTab.recompute")}</button>
           {(hasEdits || hasOverrides) && (
             <button type="button" onClick={reset} disabled={busy}
@@ -2000,11 +2010,11 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
               <div className="truncate"><div className="text-muted">{t("scenarioDetail.seirTab.obsSource")}</div><div className="font-mono text-white/80 truncate" title={proj.observed.label ?? ""}>{proj.observed.label ?? proj.observed.source ?? "-"}</div></div>
               <div><div className="text-muted">{t("scenarioDetail.seirTab.obsSeries")}</div><div className="font-mono text-white/80">{seriesLabel[proj.observed.column as SeirSeriesKey] ?? proj.observed.column}</div></div>
               <div><div className="text-muted">{t("scenarioDetail.seirTab.obsFit")}</div><div className="font-mono text-white/80">{proj.observed.fit_r2 != null ? `R²=${proj.observed.fit_r2}` : "-"}</div></div>
-              <div><div className="text-muted">{t("scenarioDetail.seirTab.obsShift")}</div><div className="font-mono text-white/80">{proj.observed.shift_days != null ? `${proj.observed.shift_days} ${lang === "fr" ? "j" : "d"}` : "-"}</div></div>
+              <div><div className="text-muted">{t("scenarioDetail.seirTab.obsShift")}</div><div className="font-mono text-white/80">{proj.observed.shift_days != null ? t("scenarioDetail.seir.shiftDays").replace("{n}", String(proj.observed.shift_days)) : "-"}</div></div>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
               <button type="button" onClick={runCalibrate} disabled={obsBusy}
-                className="flex items-center gap-1.5 rounded-xl bg-teal-600 text-white font-semibold py-1.5 px-4 text-xs hover:bg-teal-500 transition disabled:opacity-50">
+                className="flex items-center gap-1.5 rounded-xl border border-teal-400/40 bg-teal-500/20 text-teal-100 font-semibold py-1.5 px-4 text-xs hover:bg-teal-500/30 transition disabled:opacity-50">
                 {obsBusy ? <Loader2 size={12} className="animate-spin" /> : <Target size={12} />}{t("scenarioDetail.seirTab.calibrate")}</button>
               <button type="button" onClick={clearObserved} disabled={obsBusy}
                 className="rounded-xl border border-white/15 text-white/60 py-1.5 px-3 text-xs hover:bg-white/5 transition disabled:opacity-50">{t("scenarioDetail.seirTab.obsClear")}</button>
@@ -2015,10 +2025,10 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
                   <span className="text-white/60">{t("scenarioDetail.seirTab.fittedR0")}: <span className="font-mono text-teal-300 font-semibold">{calib.fitted_r0}</span></span>
                   {calib.literature_r0 != null && <span className="text-white/60">{t("scenarioDetail.seirTab.literatureR0")}: <span className="font-mono text-white/80">{calib.literature_r0}</span></span>}
                   <span className="text-white/60">R²: <span className="font-mono text-white/80">{calib.r2}</span></span>
-                  {calib.shift_days != null && <span className="text-white/60">{t("scenarioDetail.seirTab.obsShift")}: <span className="font-mono text-white/80">{calib.shift_days} {lang === "fr" ? "j" : "d"}</span></span>}
+                  {calib.shift_days != null && <span className="text-white/60">{t("scenarioDetail.seirTab.obsShift")}: <span className="font-mono text-white/80">{t("scenarioDetail.seir.shiftDays").replace("{n}", String(calib.shift_days))}</span></span>}
                 </div>
                 <button type="button" onClick={applyFitted} disabled={busy}
-                  className="rounded-lg bg-teal-600/80 text-white py-1 px-3 text-[11px] hover:bg-teal-500 transition disabled:opacity-50">{t("scenarioDetail.seirTab.applyFitted")}</button>
+                  className="rounded-lg border border-teal-400/40 bg-teal-500/15 text-teal-100 py-1 px-3 text-[11px] hover:bg-teal-500/25 transition disabled:opacity-50">{t("scenarioDetail.seirTab.applyFitted")}</button>
               </div>
             )}
           </div>
@@ -2064,7 +2074,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
             )}
             <button type="button" onClick={attachObserved}
               disabled={obsBusy || (obsConnector ? !obsVariable : parseObsText(obsText).length < 3)}
-              className="flex items-center gap-1.5 rounded-xl bg-teal-600 text-white font-semibold py-1.5 px-4 text-xs hover:bg-teal-500 transition disabled:opacity-50">
+              className="flex items-center gap-1.5 rounded-xl border border-teal-400/40 bg-teal-500/20 text-teal-100 font-semibold py-1.5 px-4 text-xs hover:bg-teal-500/30 transition disabled:opacity-50">
               {obsBusy ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}{t("scenarioDetail.seirTab.obsAttach")}</button>
           </div>
         )}
@@ -2107,7 +2117,7 @@ function OutcomeTemplatePicker({ scenarioId, onApplied }: { scenarioId: string; 
             <div className="flex items-center justify-between gap-2">
               <span className="text-[8px] font-mono text-faint truncate">{tpl.algorithm.family}{tpl.algorithm.quantile ? ` · q${tpl.algorithm.quantile}` : ""}</span>
               <button type="button" onClick={() => apply(tpl.id)} disabled={applying !== null}
-                className="flex items-center gap-1 shrink-0 rounded-lg bg-brand-600 text-white font-semibold px-2.5 py-1 text-[10px] hover:bg-brand-500 transition disabled:opacity-50">
+                className="flex items-center gap-1 shrink-0 rounded-lg bg-brand-500 text-onsolid font-semibold px-2.5 py-1 text-[10px] hover:brightness-90 transition disabled:opacity-50">
                 {applying === tpl.id ? <Loader2 size={10} className="animate-spin" /> : <Plus size={10} />}
                 {applied === tpl.id ? t("scenarioDetail.outcomeTemplates.applied") : t("scenarioDetail.outcomeTemplates.apply")}
               </button>
@@ -2352,7 +2362,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
         <div className="rounded-2xl border border-brand-500/20 bg-brand-500/5 px-4 py-2.5 flex items-center gap-2">
           <CheckCircle2 size={12} className="text-brand-400 shrink-0" />
           <p className="text-[10px] text-brand-300">
-            {t("scenarioDetail.variables.validatedBannerPrefix")} {llmVars._generated_at ? new Date(llmVars._generated_at).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US") : ''}.
+            {t("scenarioDetail.variables.validatedBannerPrefix")} {formatDate(llmVars._generated_at, lang)}.
           </p>
         </div>
       )}
@@ -4489,7 +4499,7 @@ function SubsetNarrowPanel({ scenarioId, selection, enabled, onApplied }: {
   };
 
   return (
-    <div className="rounded-xl border border-white/8 bg-black/20 px-3 py-2.5 space-y-2 text-[11px]">
+    <div className="rounded-xl border border-white/8 bg-white/5 px-3 py-2.5 space-y-2 text-[11px]">
       <div className="flex items-center gap-1.5 font-medium text-white/70">
         <Sliders size={11} className="text-brand-400" />
         {t("scenarioDetail.subset.title")}
@@ -4603,8 +4613,8 @@ function UmapScatterPlot({clusters,selectedCluster,onSelectCluster}:{clusters:Cl
       </defs>
       {[0.25,0.5,0.75].map(f=>(
         <React.Fragment key={f}>
-          <line x1={PAD} y1={PAD+f*(H-2*PAD)} x2={W-PAD} y2={PAD+f*(H-2*PAD)} stroke="rgba(255,255,255,0.04)" strokeDasharray="4,4"/>
-          <line x1={PAD+f*(W-2*PAD)} y1={PAD} x2={PAD+f*(W-2*PAD)} y2={H-PAD} stroke="rgba(255,255,255,0.04)" strokeDasharray="4,4"/>
+          <line x1={PAD} y1={PAD+f*(H-2*PAD)} x2={W-PAD} y2={PAD+f*(H-2*PAD)} stroke={chart.ink} strokeOpacity={0.06} strokeDasharray="4,4"/>
+          <line x1={PAD+f*(W-2*PAD)} y1={PAD} x2={PAD+f*(W-2*PAD)} y2={H-PAD} stroke={chart.ink} strokeOpacity={0.06} strokeDasharray="4,4"/>
         </React.Fragment>
       ))}
       {Object.entries(hulls).map(([cid,pts])=>{
@@ -4660,7 +4670,7 @@ const QUESTIONS_PAGE = 50;
 
 function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
   { scenarioId: string; refreshKey: number; onReask: (q: string) => void; canAdopt: boolean }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [page, setPage] = useState<ScenarioQuestionsPage | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -4738,7 +4748,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                 <div className="flex-1 min-w-0">
                   <p className="text-sm text-white leading-5">{q.question}</p>
                   <p className="mt-1 text-[11px] text-muted font-mono">
-                    {(q.created_at ?? "").slice(0, 16).replace("T", " ")}
+                    {formatDate(q.created_at, lang, DATE_TIME)}
                     {"  ·  "}{q.scope_label}
                     {q.papers_used != null && `  ·  ${q.papers_used.toLocaleString()} ${t("scenarioDetail.rag.historyArticles")}`}
                   </p>
@@ -5472,7 +5482,7 @@ function PrismaConnector() {
 }
 
 function PrismaSection({ scenarioId }: { scenarioId: string }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   // Le seuil de rerank, même stocké, ne figure pas au PRISMA tant que le cross-encoder est
   // éteint : la porte le lit 0, il ne retire rien.
   const ceOn = useCrossEncoderOn();
@@ -5651,7 +5661,7 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
               {t("scenarioDetail.prisma.rebuiltFromLibrary")}
               {ident.last_search?.computed_at
                 ? " " + t("scenarioDetail.prisma.lastRealSearch")
-                    .replace("{date}", new Date(ident.last_search.computed_at).toLocaleDateString())
+                    .replace("{date}", formatDate(ident.last_search.computed_at, lang))
                     .replace("{sources}", String(ident.last_search.sources_searched ?? 0))
                     .replace("{records}", (ident.last_search.records_identified_databases ?? 0).toLocaleString())
                 : ""}
@@ -5748,7 +5758,7 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
                   const nSkipped = skipped.reduce((acc, [, n]) => acc + n, 0);
                   return (
                     <span key={i} className="rounded px-2 py-0.5 text-[10px] font-mono text-white/60 bg-white/5">
-                      {r.computed_at ? new Date(r.computed_at).toLocaleDateString() : `#${i + 1}`}
+                      {formatDate(r.computed_at, lang, undefined, `#${i + 1}`)}
                       {" "}{(r.records_identified_databases + r.records_identified_library).toLocaleString()}
                       {nSkipped > 0 && (
                         <span className="text-muted">
@@ -6014,7 +6024,7 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
               la demande, et c'est sur cette carte qu'on la cherche. */}
           {ident.method !== "rebuild" && ident.computed_at && (
             <div className="text-center text-[9px] text-emerald-300/40">
-              {t("scenarioDetail.prisma.searchedOn").replace("{date}", new Date(ident.computed_at).toLocaleDateString())}
+              {t("scenarioDetail.prisma.searchedOn").replace("{date}", formatDate(ident.computed_at, lang))}
             </div>
           )}
           </>)}
@@ -6413,6 +6423,19 @@ const CONCEPT_TYPE_COLORS: Record<ConceptType, string> = {
   exposure: "#a78bfa", intervention: "#60a5fa", outcome: "#22c55e", method: "#e879f9",
   place: "#38bdf8", setting: "#c084fc", design: "#94a3b8", topic: "#4ade80",
 };
+/** The theme hue of each type, the same colours as above as Tailwind names them. The node
+ *  and its legend dot keep the fixed mid tone (a series colour, legible on both surfaces);
+ *  the type's badge is text on a tint of it, so it reads the theme's variables: its 400 tint
+ *  was 1.7:1 on the white surface of the light theme (audit A8-07). */
+const CONCEPT_TYPE_HUE: Record<ConceptType, string> = {
+  pathogen: "pink", vector: "orange", host: "amber", population: "emerald",
+  exposure: "violet", intervention: "blue", outcome: "green", method: "fuchsia",
+  place: "sky", setting: "purple", design: "slate", topic: "green",
+};
+/** A shade of a theme hue as a CSS colour: the light theme gives it the opposite shade. */
+function themedHue(hue: string, shade: number, alpha = 1): string {
+  return `rgb(var(--c-${hue}-${shade}) / ${alpha})`;
+}
 
 /** Label of a concept in the interface language; a place is an ISO2 code localised by the browser. */
 function conceptLabel(n: ConceptNode, lang: string): string {
@@ -6423,7 +6446,7 @@ function conceptLabel(n: ConceptNode, lang: string): string {
     } catch { /* unknown code: keep it */ }
     return n.label.en;
   }
-  const l = lang === "fr" ? n.label.fr : n.label.en;
+  const l = lang === "en" ? n.label.en : n.label.fr;
   return l || n.label.en || n.label.fr;
 }
 
@@ -6601,7 +6624,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
   // A render helper, not a component: one declared here would be a new type at every render.
   const badge = (ty: ConceptType) => (
     <span className="rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider"
-      style={{ background: `${CONCEPT_TYPE_COLORS[ty]}22`, color: CONCEPT_TYPE_COLORS[ty] }}>
+      style={{ background: themedHue(CONCEPT_TYPE_HUE[ty], 400, 0.13), color: themedHue(CONCEPT_TYPE_HUE[ty], 300) }}>
       {typeName(ty)}
     </span>
   );
@@ -6740,7 +6763,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
             {types.map((ty, ci) => (
               <g key={ty}>
                 <circle cx={colW * ci + 14} cy={18} r={3} fill={CONCEPT_TYPE_COLORS[ty]} />
-                <text x={colW * ci + 22} y={21} fontSize="9.5" fontWeight="700" fill="rgba(255,255,255,0.55)"
+                <text x={colW * ci + 22} y={21} fontSize="9.5" fontWeight="700" fill={chart.ink} fillOpacity={0.6}
                   className="uppercase select-none" style={{ letterSpacing: 0.8 }}>{typeName(ty)}</text>
               </g>
             ))}
@@ -6774,12 +6797,12 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
                   onMouseEnter={() => setHovered(n.id)} onMouseLeave={() => setHovered(null)}>
                   <title>{`${txt} · ${n.count}`}</title>
                   {isSel && <circle cx={p.x} cy={p.y} r={r + 5} fill="none" stroke={chart.ink} strokeWidth="1.2" strokeDasharray="3,2" opacity={0.8} />}
-                  {latestOnly && n.new_count > 0 && <circle cx={p.x} cy={p.y} r={r + 3} fill="none" stroke="#fbbf24" strokeWidth="1.5" />}
+                  {latestOnly && n.new_count > 0 && <circle cx={p.x} cy={p.y} r={r + 3} fill="none" stroke={chart.highlight} strokeWidth="1.5" />}
                   <circle cx={p.x} cy={p.y} r={r} fill={color} fillOpacity={0.85} stroke={isSel ? chart.ink : color} strokeWidth={isSel ? 1.5 : 0.6} />
-                  <text x={rightSide ? p.x + r + 4 : p.x - r - 4} y={p.y + 3} fontSize="9" fill="rgba(255,255,255,0.85)"
+                  <text x={rightSide ? p.x + r + 4 : p.x - r - 4} y={p.y + 3} fontSize="9" fill={chart.ink} fillOpacity={0.85}
                     textAnchor={rightSide ? "start" : "end"} className="select-none">
                     {txt.length > 26 ? `${txt.slice(0, 25)}…` : txt}
-                    <tspan fill="rgba(255,255,255,0.35)" fontSize="7.5"> {n.count}</tspan>
+                    <tspan fill={chart.ink} fillOpacity={0.6} fontSize="7.5"> {n.count}</tspan>
                   </text>
                 </g>
               );
@@ -7093,7 +7116,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
               return (
                 <line key={i}
                   x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y}
-                  stroke={highlighted ? "rgba(255,255,255,0.4)" : "rgba(255,255,255,0.06)"}
+                  stroke={chart.ink} strokeOpacity={highlighted ? 0.4 : 0.08}
                   strokeWidth={highlighted ? e.weight * 2 : e.weight * 0.5}
                   opacity={active ? 1 : 0.1}
                 />
@@ -7144,10 +7167,10 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
               return (
                 <g>
                   <rect x={tx - tw/2} y={ty - 22} width={tw} height={28}
-                    rx="5" fill="rgba(7,15,10,0.95)" stroke="rgba(255,255,255,0.15)" strokeWidth="0.8"/>
-                  <text x={tx} y={ty - 10} textAnchor="middle" fontSize="7.5" fill="rgba(255,255,255,0.9)"
+                    rx="5" fill={chart.surface} fillOpacity={0.95} stroke={chart.ink} strokeOpacity={0.15} strokeWidth="0.8"/>
+                  <text x={tx} y={ty - 10} textAnchor="middle" fontSize="7.5" fill={chart.ink} fillOpacity={0.9}
                     className="pointer-events-none select-none" fontWeight="600">{title}</text>
-                  <text x={tx} y={ty + 1} textAnchor="middle" fontSize="6.5" fill="rgba(255,255,255,0.45)"
+                  <text x={tx} y={ty + 1} textAnchor="middle" fontSize="6.5" fill={chart.ink} fillOpacity={0.6}
                     className="pointer-events-none select-none">{meta}</text>
                 </g>
               );
@@ -7249,7 +7272,7 @@ const EXCLUSION_REASONS = ["population", "exposure", "outcome", "design",
                            "setting", "language", "duplicate", "notRetrievable"] as const;
 
 function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   // Le score de rerank d'un article de la file, seulement cross-encoder allumé.
   const ceOn = useCrossEncoderOn();
   const [kappa, setKappa] = React.useState<KappaStats | null>(null);
@@ -7453,7 +7476,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
               className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white placeholder-faint focus:outline-none focus:border-brand-500/50"
             />
             <button onClick={handleCodeSubmit}
-              className="rounded-xl bg-brand-500 hover:bg-brand-400 text-onsolid font-semibold px-4 py-2 text-xs transition">
+              className="rounded-xl bg-brand-500 hover:brightness-90 text-onsolid font-semibold px-4 py-2 text-xs transition">
               {t("scenarioDetail.doubleBlind.confirm")}
             </button>
           </div>
@@ -7502,7 +7525,11 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
         <div className="rounded-xl border border-white/5 bg-white/2 p-3 flex items-center gap-3">
           <div className={`text-sm font-bold ${kappaColor}`}>{kappa.kappa.toFixed(3)}</div>
           <div>
-            <div className="text-xs font-semibold text-white/70">{kappa.interpretation}</div>
+            <div className="text-xs font-semibold text-white/70">
+              {kappa.interpretation_code
+                ? tOr(t, `scenarioDetail.doubleBlind.kappaBands.${kappa.interpretation_code}`, kappa.interpretation)
+                : kappa.interpretation}
+            </div>
             <div className="text-[10px] text-faint">{t("scenarioDetail.doubleBlind.expectedByChance")} {Math.round((kappa.pe_expected || 0) * 100)}%</div>
           </div>
         </div>
@@ -7749,7 +7776,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                       {t(`scenarioDetail.doubleBlind.status.${d.my_status}`)}
                     </span>
                     {d.my_reason ? <span className="text-muted font-sans">{d.my_reason}</span> : null}
-                    {d.decided_at ? <span>{new Date(d.decided_at).toLocaleString()}</span> : null}
+                    {d.decided_at ? <span>{formatDate(d.decided_at, lang, DATE_TIME)}</span> : null}
                     {d.changes ? <span className="text-gold-300/80 font-sans">
                       {t("scenarioDetail.doubleBlind.changedTimes").replace("{n}", String(d.changes))}
                     </span> : null}
@@ -7907,7 +7934,7 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
               ))}
             </div>
             <button onClick={handleSubscribe} disabled={subscribing || !email.trim()}
-              className="flex items-center gap-2 rounded-xl bg-brand-500 hover:bg-brand-400 text-onsolid font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
+              className="flex items-center gap-2 rounded-xl bg-brand-500 hover:brightness-90 text-onsolid font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
             >
               {subscribing ? <Loader2 size={12} className="animate-spin"/> : <Bell size={12}/>}
               {t("scenarioDetail.alerts.subscribeButton")}
@@ -8769,7 +8796,7 @@ function StudyDesignLegend() {
   }, [open, loaded, lang, attempt]);
 
   return (
-    <div className="rounded-xl border border-white/8 bg-black/20">
+    <div className="rounded-xl border border-white/8 bg-white/5">
       <button onClick={() => setOpen(v => !v)}
         className="flex w-full items-center gap-1.5 px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-muted hover:text-white/80 transition">
         {open ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
@@ -8872,7 +8899,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
             value={data.row_type}
             aria-label={t("a11y.rowAxis")}
             onChange={e => load(e.target.value, data.col_type)}
-            className="rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 text-[10px] text-white/70"
+            className="rounded-md border border-white/10 bg-white/10 px-1.5 py-0.5 text-[10px] text-white/70"
           >
             {types.map(x => <option key={x.value} value={x.value}>{x.value} ({x.n})</option>)}
           </select>
@@ -8881,7 +8908,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
             value={data.col_type}
             aria-label={t("a11y.columnAxis")}
             onChange={e => load(data.row_type, e.target.value)}
-            className="rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 text-[10px] text-white/70"
+            className="rounded-md border border-white/10 bg-white/10 px-1.5 py-0.5 text-[10px] text-white/70"
           >
             {types.map(x => <option key={x.value} value={x.value}>{x.value} ({x.n})</option>)}
           </select>
@@ -8923,7 +8950,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
                             n === 0
                               ? "bg-rose-500/10 text-rose-300/50"
                               : "text-brand-200"}`}
-                          style={n > 0 ? { backgroundColor: `rgba(45, 212, 191, ${0.08 + 0.3 * (n / max)})` } : undefined}
+                          style={n > 0 ? { backgroundColor: `rgb(var(--c-teal-400) / ${0.08 + 0.3 * (n / max)})` } : undefined}
                         >
                           {n === 0 ? "·" : n}
                         </td>
@@ -8988,7 +9015,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
   const pick = (v: number) => (data?.score === "rerank" ? onPickRerank?.(v) : onPick(v));
 
   return (
-    <div className="w-full rounded-xl border border-white/8 bg-black/20 px-3 py-2.5 space-y-2">
+    <div className="w-full rounded-xl border border-white/8 bg-white/5 px-3 py-2.5 space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-white/60">
         <span className="font-medium text-white/70">{t("scenarioDetail.seuil.curve.targetLabel")}</span>
         <input
@@ -9394,7 +9421,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           )}
           {!meta && briefData && (
             <p className="text-[10px] text-faint mt-1">
-              {t("scenarioDetail.evidences.generatedOn")} {new Date(briefData.generated_at).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US",{year:'numeric',month:'long',day:'numeric'})}
+              {t("scenarioDetail.evidences.generatedOn")} {formatDate(briefData.generated_at, lang, LONG_DATE)}
               {" · "}
               <button type="button" onClick={() => loadBrief(true)} disabled={briefLoading}
                 title={t("scenarioDetail.evidences.recountPortraitHint")}
@@ -9418,7 +9445,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           </button>
           {briefData && (
             <button onClick={handleExport} disabled={exporting}
-              className="flex items-center gap-2 rounded-2xl bg-brand-500 hover:bg-brand-400 text-onsolid font-semibold px-4 py-2 text-xs transition disabled:opacity-50">
+              className="flex items-center gap-2 rounded-2xl bg-brand-500 hover:brightness-90 text-onsolid font-semibold px-4 py-2 text-xs transition disabled:opacity-50">
               {exporting ? <Loader2 size={12} className="animate-spin"/> : <Download size={12}/>}
               {exporting ? t("scenarioDetail.evidences.generating") : t("scenarioDetail.evidences.exportPdf")}
             </button>
@@ -9684,7 +9711,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
               <p className="text-[11px] leading-5 text-gold-200/90">
                 {t("scenarioDetail.evidences.briefStale")
                   .replace("{when}", llmData._generated_at
-                    ? new Date(llmData._generated_at).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US")
+                    ? formatDate(llmData._generated_at, lang)
                     : "?")
                   .replace("{written}", llmData._corpus_n != null ? String(llmData._corpus_n) : "?")
                   .replace("{now}", llmData._corpus_now != null ? String(llmData._corpus_now) : "?")}
@@ -10028,7 +10055,7 @@ function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) {
             <div key={k} className="grid grid-cols-12 items-baseline gap-2 text-[11px] border-b border-white/5 pb-1.5">
               <code className="col-span-4 sm:col-span-3 font-mono text-white/75">{k}</code>
               <span className="col-span-3 sm:col-span-2 font-mono text-white/90">
-                {formatEpiNumber(p.value, p.unit)}{p.unit && p.unit !== "proportion" ? ` ${p.unit}` : ""}
+                {formatEpiNumber(p.value, p.unit)}{p.unit && p.unit !== "proportion" ? ` ${unitLabel(t, p.unit)}` : ""}
               </span>
               <span className="col-span-5 sm:col-span-4 font-mono text-muted">
                 {formatEpiInterval(p.ci_low, p.ci_high, p.unit)}
@@ -10140,8 +10167,8 @@ function modelStatus(color: unknown): ModelStatus {
 
 function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string; run: ModelRun; monitor: ModelMonitor | null; spec: ModelSpecResponse | null }) {
   const { t, lang } = useI18n();
-  const locale = lang === "fr" ? "fr-FR" : "en-US";
-  const fmtDate = (d?: string | null) => (d ? new Date(d).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) : "-");
+  const locale = localeOf(lang);
+  const fmtDate = (d?: string | null) => formatDate(d, lang, DATE_TIME, "-");
   const [exporting, setExporting] = useState(false);
   const [exportingXlsx, setExportingXlsx] = useState(false);
   // Un export qui échoue doit le DIRE. Le catch vide avalait un message déjà traduit
@@ -10517,7 +10544,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                     {monitor.unit && <span className="text-sm font-normal ml-1 text-white/50">{monitor.unit}</span>}
                   </p>
                   {monitor.generated_at && (
-                    <p className="text-[10px] text-faint mt-1.5 font-mono">{t("scenarioDetail.model.computedOn")} {new Date(monitor.generated_at).toLocaleString(lang === "fr" ? "fr-FR" : "en-US")}</p>
+                    <p className="text-[10px] text-faint mt-1.5 font-mono">{t("scenarioDetail.model.computedOn")} {formatDate(monitor.generated_at, lang, DATE_TIME)}</p>
                   )}
                 </div>
               </>
@@ -10779,7 +10806,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
               )}
               <div className="flex gap-2">
                 <button onClick={() => doValidate('accept')} disabled={busy !== null}
-                  className="flex items-center gap-1.5 rounded-xl bg-brand-600 text-white font-semibold py-2 px-4 text-xs hover:bg-brand-500 transition disabled:opacity-50">
+                  className="flex items-center gap-1.5 rounded-xl bg-brand-500 text-onsolid font-semibold py-2 px-4 text-xs hover:brightness-90 transition disabled:opacity-50">
                   <CheckCircle2 size={13} />{busy === "accept" ? t("scenarioDetail.model.applying") : t("scenarioDetail.model.validateRetrain")}
                 </button>
                 <button onClick={() => doValidate('reject')} disabled={busy !== null}
@@ -10814,7 +10841,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
 const SITREP_PAGE = 50;
 
 function SituationReportsSection({ scenarioId }: { scenarioId: string }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [page, setPage] = useState<SituationReportsPage | null>(null);
   const [status, setStatus] = useState<ReliefWebStatus | null>(null);
   const [q, setQ] = useState("");
@@ -10925,7 +10952,7 @@ function SituationReportsSection({ scenarioId }: { scenarioId: string }) {
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted">
-                  {r.published_at && <span className="font-mono">{r.published_at.slice(0, 10)}</span>}
+                  {r.published_at && <span className="font-mono">{formatDate(r.published_at, lang, undefined, r.published_at.slice(0, 10))}</span>}
                   {r.sources.length > 0 && (
                     <span title={r.sources.join(", ")}>
                       · {r.sources.slice(0, 2).join(", ")}

@@ -2,6 +2,7 @@ import React from "react";
 import { AlertTriangle, BookOpen, Check, CheckCheck, CheckCircle2, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import { SourceTextDrawer } from "./SourceTextDrawer";
 import { useI18n } from "../i18n/LanguageProvider";
+import { formatDate } from "../lib/formatDate";
 import { errorText, hasApiKey, reviewBulk, reviewObservation } from "../lib/api";
 import type { ArticleExtraction, ExtractionObservation, ReviewStatus } from "../lib/api";
 import { editIsValid, editPayload } from "../lib/extraction";
@@ -24,7 +25,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
   scenarioId: string; articleId: number; detail: Detail | undefined; reviewer: string;
   onUpdated: (updated: ExtractionObservation | null) => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const T = (k: string) => t(`scenarioDetail.extraction.${k}`);
   const [editing, setEditing] = React.useState<string | null>(null);
   const [form, setForm] = React.useState({ value: "", n_cases: "", pop_risk: "", covariate: "" });
@@ -89,7 +90,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
       {ex.model && (
         <p className="text-[10px] text-faint">
           {T("provenance").replace("{model}", ex.model).replace("{prompt}", ex.prompt_sha ?? "?")
-            .replace("{date}", (ex.extracted_at ?? "").slice(0, 10) || "?")}
+            .replace("{date}", formatDate(ex.extracted_at, lang, undefined, "?"))}
         </p>
       )}
       {obs.length > 0 && (

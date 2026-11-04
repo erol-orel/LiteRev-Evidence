@@ -25,6 +25,7 @@ function Forest({ studies, pooled, domain, log, nullLine, T }: {
   const rows = studies.length;
   const H = (rows + 3) * ROW + 24;
   const fmt = (v: number) => (log ? fmtOr(v) : pct(v));
+  const span = (lo: number | null, hi: number | null) => intervalText(lo, hi, (v) => (v == null ? "-" : fmt(v)), T("interval"));
   const ticks = log ? [0.25, 0.5, 1, 2, 4].filter((t) => t > domain[0] && t < domain[1]) : [0, 0.25, 0.5, 0.75, 1].filter((t) => t <= domain[1] + 1e-9);
   const wmax = Math.max(...studies.map((s) => s.w), 1);
   return (
@@ -45,7 +46,7 @@ function Forest({ studies, pooled, domain, log, nullLine, T }: {
               <text x={-6} y={y + 3} textAnchor="end" className="fill-white/60" fontSize="9">{s.label}</text>
               <line x1={x(s.lo)} x2={x(s.hi)} y1={y} y2={y} stroke="currentColor" className="text-muted" />
               <rect x={x(s.est) - side} y={y - side} width={side * 2} height={side * 2} className="fill-brand-400" />
-              <text x={W + 8} y={y + 3} className="fill-white/50" fontSize="8.5">{fmt(s.est)} ({fmt(s.lo)} to {fmt(s.hi)})</text>
+              <text x={W + 8} y={y + 3} className="fill-white/50" fontSize="8.5">{fmt(s.est)} ({span(s.lo, s.hi)})</text>
               <text x={W + 140} y={y + 3} className="fill-white/35" fontSize="8.5">{s.n}</text>
             </g>
           );
@@ -56,12 +57,12 @@ function Forest({ studies, pooled, domain, log, nullLine, T }: {
             <g>
               <text x={-6} y={y + 3} textAnchor="end" className="fill-white font-semibold" fontSize="9">{T("pooledLabel")}</text>
               <polygon points={`${x(pooled.lo)},${y} ${x(pooled.est)},${y - 6} ${x(pooled.hi)},${y} ${x(pooled.est)},${y + 6}`} className="fill-gold-400" />
-              <text x={W + 8} y={y + 3} className="fill-white" fontSize="8.5" fontWeight="600">{fmt(pooled.est)} ({fmt(pooled.lo)} to {fmt(pooled.hi)})</text>
+              <text x={W + 8} y={y + 3} className="fill-white" fontSize="8.5" fontWeight="600">{fmt(pooled.est)} ({span(pooled.lo, pooled.hi)})</text>
               {pooled.pLo != null && pooled.pHi != null && (
                 <g>
                   <text x={-6} y={y + ROW + 3} textAnchor="end" className="fill-white/50" fontSize="9">{T("predictionLabel")}</text>
                   <line x1={x(pooled.pLo)} x2={x(pooled.pHi)} y1={y + ROW} y2={y + ROW} stroke="currentColor" className="text-gold-400/70" strokeWidth="2" strokeLinecap="round" />
-                  <text x={W + 8} y={y + ROW + 3} className="fill-white/50" fontSize="8.5">{fmt(pooled.pLo)} to {fmt(pooled.pHi)}</text>
+                  <text x={W + 8} y={y + ROW + 3} className="fill-white/50" fontSize="8.5">{span(pooled.pLo, pooled.pHi)}</text>
                 </g>
               )}
             </g>
@@ -95,7 +96,7 @@ function DiseaseName({ disease, spellings, T, line = false }: {
 
 function HetChip({ g, T }: { g: { I2: number; band: string; tau2: number }; T: (k: string) => string }) {
   return (
-    <span className={`font-mono ${bandTone(g.band)}`} title={`tau2 ${g.tau2}`}>
+    <span className={`font-mono ${bandTone(g.band)}`} title={`τ² = ${g.tau2}`}>
       I2 {Math.round(g.I2)}% <span className="font-sans text-[9px]">({T(`band.${g.band}`)})</span>
     </span>
   );
@@ -209,8 +210,8 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                       <td className="px-3 py-2 text-white/50"><DiseaseName disease={g.disease} spellings={g.disease_spellings} T={T} line /></td>
                       <td className="px-3 py-2 font-mono text-white/65">{g.k}</td>
                       <td className="px-3 py-2 font-mono text-white/55">{g.events_total}/{g.n_total}</td>
-                      <td className="px-3 py-2 font-mono text-white whitespace-nowrap">{pct(g.pooled!.p)} <span className="text-muted">({intervalText(g.pooled!.ci_low, g.pooled!.ci_high, pct)})</span></td>
-                      <td className="px-3 py-2 font-mono text-muted whitespace-nowrap">{intervalText(g.pooled!.pi_low, g.pooled!.pi_high, pct)}</td>
+                      <td className="px-3 py-2 font-mono text-white whitespace-nowrap">{pct(g.pooled!.p)} <span className="text-muted">({intervalText(g.pooled!.ci_low, g.pooled!.ci_high, pct, T("interval"))})</span></td>
+                      <td className="px-3 py-2 font-mono text-muted whitespace-nowrap">{intervalText(g.pooled!.pi_low, g.pooled!.pi_high, pct, T("interval"))}</td>
                       <td className="px-3 py-2 whitespace-nowrap">{g.heterogeneity && <HetChip g={g.heterogeneity} T={T} />}</td>
                     </tr>
                     {isOpen && (
@@ -257,7 +258,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                     <span className="text-white/80">{c.a_display ?? c.a.replace(/_/g, " ")} <span className="text-faint">{T("versus")}</span> {c.b_display ?? c.b.replace(/_/g, " ")}
                       <span className="ml-2 text-muted"><DiseaseName disease={c.disease} spellings={c.disease_spellings} T={T} />, {T("papers").replace("{n}", String(c.k))}
                         {(c.excluded_composition ?? 0) > 0 && `, ${T("papersLeftOut").replace("{n}", String(c.excluded_composition))}`}</span></span>
-                    <span className="font-mono text-white">OR {fmtOr(c.pooled.or)} <span className="text-muted">({intervalText(c.pooled.ci_low, c.pooled.ci_high, fmtOr)})</span>
+                    <span className="font-mono text-white">OR {fmtOr(c.pooled.or)} <span className="text-muted">({intervalText(c.pooled.ci_low, c.pooled.ci_high, fmtOr, T("interval"))})</span>
                       {" "}<HetChip g={c.heterogeneity} T={T} /></span>
                   </button>
                   {isOpen && (

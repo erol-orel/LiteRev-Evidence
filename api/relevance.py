@@ -1224,7 +1224,9 @@ def _cohere_rerank(query: str, docs: list[str], model: str = "rerank-v3.5",
     l'interrupteur est à zéro."""
     if not CROSS_ENCODER_ENABLED:
         if failure is not None:
-            failure.update({"status": None, "permanent": True,
+            # `code` pour l'interface, qui le dit dans sa langue (WP-25, audit A3-31) ; la
+            # phrase française reste dans `message` une version.
+            failure.update({"status": None, "permanent": True, "code": "cross_encoder_disabled",
                             "message": "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
                                        "Mesuré sur les décisions de l'ISS, il classe moins "
                                        "bien que le score sémantique, qui est gratuit."})
@@ -2032,6 +2034,7 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
             if scores is None or len(scores) != len(batch):
                 ce["failed"] += 1
                 ce["last_error"] = redact_keys(str(failure.get("message") or ""))[:200] or None
+                ce["last_error_code"] = failure.get("code")
                 if failure.get("permanent"):
                     break
                 continue

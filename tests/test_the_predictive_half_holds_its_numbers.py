@@ -476,7 +476,10 @@ def test_a_nan_population_is_a_422_and_the_key_is_asked(review_scenario):
     url = f"/scenarios/{review_scenario}/seir/projection"
     assert c.get(f"{url}?population=nan").status_code == 401, "a projection on demand without the key"
     r = c.get(f"{url}?population=nan", headers=KEY)
-    assert r.status_code == 422 and "population" in r.json()["detail"], r.text
+    # A code the interface translates, and the old sentence beside it (WP-25, A6-26).
+    detail = r.json()["detail"]
+    assert r.status_code == 422 and detail["code"] == "seir_out_of_range", r.text
+    assert detail["params"]["name"] == "population" and "population" in detail["message"]
     assert c.get(f"{url}?population=-5", headers=KEY).status_code == 422
     assert c.get(f"{url}?population=1000&initial_infected=5000", headers=KEY).status_code == 422
     assert c.post(url, json={"days": 30}).status_code == 401

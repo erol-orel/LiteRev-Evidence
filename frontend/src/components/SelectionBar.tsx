@@ -126,7 +126,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input type="checkbox" checked={dropUnjudged}
                 onChange={(e) => setDropUnjudged(e.target.checked)}
-                className="h-3 w-3 accent-[rgb(var(--brand-500))]" />
+                className="h-3 w-3 accent-brand-500" />
               {T("dropUnjudged")}
             </label>
           </div>
@@ -162,7 +162,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
         {plan && plan.exclude > 0 && (
           <button onClick={apply} disabled={busy || !keyed}
             title={keyed ? undefined : T("needsKey")}
-            className="rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-semibold text-onsolid disabled:opacity-40">
+            className="rounded-lg bg-brand-500 px-2.5 py-1 text-[11px] font-semibold text-onsolid disabled:opacity-40">
             {busy ? <Loader2 size={11} className="inline animate-spin mr-1" /> : null}
             {T("apply").replace("{n}", plan.exclude.toLocaleString())}
           </button>

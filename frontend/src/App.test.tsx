@@ -257,3 +257,37 @@ describe("the scoring question of the search page (WP-23)", () => {
     expect(calls(fetchMock, "POST", "/scoring-question")).toHaveLength(1);
   });
 });
+
+// The Terrain tab is the owner's choice (decision 5 of the audit, WP-25), made on the server
+// with TERRAIN_TAB and read in /search/limits: shown under its banner, or not shown at all.
+describe("the Terrain tab follows the server's switch", () => {
+  const limits = (terrain_tab?: string) => (url: string) =>
+    url.includes("/search/limits")
+      ? answer({ per_source: 20000, ranked_per_source: 2000, budget_s: 2700, ...(terrain_tab ? { terrain_tab } : {}) })
+      : undefined;
+
+  it("shows the tab, and its banner, by default", async () => {
+    stubApi(limits("banner"));
+    showApp();
+    fireEvent.click(await screen.findByRole("tab", { name: en.nav.terrain }));
+    expect(await screen.findByTestId("terrain-banner")).toHaveTextContent(en.terrain.banner.title);
+  });
+
+  it("shows it with its banner when the server does not say (an older API)", async () => {
+    stubApi(limits());
+    showApp();
+    expect(await screen.findByRole("tab", { name: en.nav.terrain })).toBeInTheDocument();
+  });
+
+  it("takes the tab out when the server hides it, and a link to it opens the search page", async () => {
+    window.history.replaceState({}, "", "/?tab=terrain");
+    const fetchMock = stubApi(limits("hidden"));
+    showApp();
+    expect(await screen.findByPlaceholderText(QUERY_PLACEHOLDER)).toBeInTheDocument();
+    await waitFor(() => expect(calls(fetchMock, "GET", "/search/limits").length).toBeGreaterThan(0));
+    expect(screen.queryByRole("tab", { name: en.nav.terrain })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("terrain-banner")).not.toBeInTheDocument();
+    expect(calls(fetchMock, "GET", "/terrain/")).toHaveLength(0);
+    expect(tab(en.nav.search)).toHaveAttribute("aria-selected", "true");
+  });
+});

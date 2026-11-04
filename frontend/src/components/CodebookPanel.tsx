@@ -265,7 +265,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                         <td className="px-2 py-1 whitespace-nowrap text-white/50">{t(`scenarioDetail.extraction.sheet.${n.sheet}`)}</td>
                         <td className="px-2 py-1 text-white/60">{n.l1.replace(/_/g, " ")}</td>
                         <td className="px-2 py-1 text-white/80">
-                          {n.l2 ? ((lang === "fr" ? n.label_fr : n.label_en) || n.l2.replace(/_/g, " ")) : T("annexTheVariable")}
+                          {n.l2 ? ((lang === "en" ? n.label_en : n.label_fr) || n.l2.replace(/_/g, " ")) : T("annexTheVariable")}
                         </td>
                         <td className="px-2 py-1 text-muted">{n.synonyms.join(", ") || "-"}</td>
                       </tr>

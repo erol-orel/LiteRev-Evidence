@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query
 from sqlalchemy import text
 
-from .core import _msg, app, engine, logger, require_api_key, register_job_registry
+from .core import _msg, app, coded, engine, logger, require_api_key, register_job_registry
 from .variables import _TS_ALGO_FAMILIES
 from .model_data import (
     MODEL_DATA_DIR,
@@ -308,13 +308,13 @@ def train_scenario_model(scenario_id: str, n_trials: int = 25,
         return {"status": "already_running", "scenario_id": scenario_id}
 
     if not _get_model_spec(scenario_id):
-        raise HTTPException(status_code=400, detail="Aucun model_spec. Générez puis validez les Variables & Modèle.")
+        raise HTTPException(status_code=400, detail=coded("no_model_spec", "Aucun model_spec. Générez puis validez les Variables & Modèle."))
     with engine.connect() as conn:
         ds = conn.execute(text(
             "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
         ), {"sid": scenario_id}).first()
     if not ds:
-        raise HTTPException(status_code=400, detail="Aucun dataset branché. Uploadez un CSV/XLSX d'abord.")
+        raise HTTPException(status_code=400, detail=coded("no_dataset", "Aucun dataset branché. Uploadez un CSV/XLSX d'abord."))
 
     n_trials = max(5, min(int(n_trials or 25), 100))
     if not _claim_model_train(scenario_id):
@@ -335,13 +335,13 @@ def compare_scenario_models(scenario_id: str, n_trials: int = 15,
         return {"status": "already_running", "scenario_id": scenario_id}
 
     if not _get_model_spec(scenario_id):
-        raise HTTPException(status_code=400, detail="Aucun model_spec. Générez puis validez les Variables & Modèle.")
+        raise HTTPException(status_code=400, detail=coded("no_model_spec", "Aucun model_spec. Générez puis validez les Variables & Modèle."))
     with engine.connect() as conn:
         ds = conn.execute(text(
             "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
         ), {"sid": scenario_id}).first()
     if not ds:
-        raise HTTPException(status_code=400, detail="Aucun dataset branché. Uploadez un CSV/XLSX d'abord.")
+        raise HTTPException(status_code=400, detail=coded("no_dataset", "Aucun dataset branché. Uploadez un CSV/XLSX d'abord."))
 
     # La comparaison entraîne N familles → on limite le budget d'essais par famille
     # (défaut 15) pour garder un temps de calcul raisonnable.
@@ -447,7 +447,7 @@ def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
 
     rows = payload.get("rows")
     if not isinstance(rows, list) or not rows:
-        raise HTTPException(status_code=400, detail="Body attendu: {\"rows\": [ {feature: value, ...} ]}")
+        raise HTTPException(status_code=400, detail=coded("predict_rows_expected", "Body attendu: {\"rows\": [ {feature: value, ...} ]}"))
     # Rien ne bornait les lignes à scorer (audit A6-28) : la forêt quantile les score par
     # paquets bornés, mais une requête synchrone garde une borne à elle.
     if len(rows) > MODEL_PREDICT_MAX_ROWS:
@@ -461,7 +461,7 @@ def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
             ORDER BY created_at DESC LIMIT 1
         """), {"sid": scenario_id}).mappings().first()
     if not run:
-        raise HTTPException(status_code=400, detail="Aucun modèle entraîné disponible. Entraînez d'abord le modèle.")
+        raise HTTPException(status_code=400, detail=coded("no_trained_model", "Aucun modèle entraîné disponible. Entraînez d'abord le modèle."))
 
     # Modèle de prévision : pas de prédiction ligne-à-ligne (la sortie est la
     # prévision temporelle, disponible dans l'onglet Modèle / le monitoring).
@@ -474,7 +474,7 @@ def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
         pipeline = joblib.load(run["artifact_path"])
     except Exception as e:
         logger.error(f"Model load failed: {e}", exc_info=True)   # détail journalisé serveur, pas renvoyé
-        raise HTTPException(status_code=500, detail="Chargement du modèle impossible.") from e
+        raise HTTPException(status_code=500, detail=coded("model_load_failed", "Chargement du modèle impossible.")) from e
 
     df = pd.DataFrame(rows)
     classes = (run["summary_json"] or {}).get("classes")
@@ -507,7 +507,8 @@ def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
             out["explanations"] = explanations
         return out
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Prédiction impossible (colonnes manquantes ?) : {e}") from e
+        raise HTTPException(status_code=400, detail=coded("predict_failed", f"Prédiction impossible (colonnes manquantes ?) : {e}",
+                                                         error=str(e)[:200])) from e
 
 
 def _jsonable(v):
@@ -694,7 +695,7 @@ def export_model_xlsx(scenario_id: str, lang: str | None = Query(None), _: None 
     try:
         data = model_export.build_model_xlsx(bundle, rows=rows)
     except ModuleNotFoundError:
-        raise HTTPException(status_code=501, detail="Export Excel indisponible (openpyxl absent).") from None
+        raise HTTPException(status_code=501, detail=coded("excel_unavailable", "Export Excel indisponible (openpyxl absent).")) from None
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

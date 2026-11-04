@@ -227,10 +227,28 @@ export class ApiError extends Error {
   }
 }
 
+/** A refusal the API names by a code (`api/core.py`, `coded`): our sentence for it from
+ *  `errors.api.<code>`, its `{placeholders}` filled from `params`, or "" for a code this
+ *  interface does not know yet (the API's own `message` then speaks). The predictive routes
+ *  answered French sentences to the English interface (audit A6-26). */
+export function codedReason(detail: unknown): string {
+  const d = detail as { code?: unknown; params?: unknown } | null;
+  if (!d || typeof d !== "object" || typeof d.code !== "string") return "";
+  const key = `errors.api.${d.code}`;
+  let text = tStandalone(key);
+  if (text === key) return "";
+  const params = (d.params && typeof d.params === "object" ? d.params : {}) as Record<string, unknown>;
+  for (const [name, value] of Object.entries(params)) {
+    text = text.split(`{${name}}`).join(String(value));
+  }
+  return text;
+}
+
 /** The API's own reason, or "" when it gave none worth showing. FastAPI answers JSON with a
  *  `detail`: a sentence, a validation list (its first message says enough), or an object
- *  with a `message`. A proxy that refuses the request answers its own HTML page, and a body
- *  that is not JSON carries nothing worth showing: the status speaks instead. */
+ *  with a `code` (translated here) or a `message`. A proxy that refuses the request answers
+ *  its own HTML page, and a body that is not JSON carries nothing worth showing: the status
+ *  speaks instead. */
 async function _apiReason(response: Response): Promise<string> {
   let body: unknown;
   try {
@@ -246,6 +264,8 @@ async function _apiReason(response: Response): Promise<string> {
     const first = detail[0] as { msg?: unknown } | undefined;
     return typeof first?.msg === "string" ? first.msg : "";
   }
+  const ours = codedReason(detail);
+  if (ours) return ours;
   const message = (detail as { message?: unknown } | null)?.message;
   return typeof message === "string" ? message : "";
 }
@@ -679,17 +699,26 @@ export function getReadableExcerpt(
 }
 
 // ─── P5 TERRAIN DATA TYPES ───────────────────────────────────────────────────
+// A demonstration connected to no operational feed (api/terrain.py): a source that did not
+// answer gives null fields and `data_status: "unavailable"`, never example values, and the
+// screen reads codes, not the API's French sentences (kept beside them for one release).
+
+/** live, live_fr, live_partial, unavailable, not_connected, illustrative, static_reference */
+export type TerrainDataStatus = string;
 
 export interface TerrainMeteo {
   source: string;
+  data_status?: TerrainDataStatus;
   coordinates: { latitude: number; longitude: number };
   station: string;
-  temperature: number;
-  apparent_temperature: number;
-  humidity: number;
-  wind_speed: number;
-  precipitation: number;
-  alert_level: "none" | "warning" | "danger";
+  temperature: number | null;
+  apparent_temperature: number | null;
+  humidity: number | null;
+  wind_speed: number | null;
+  precipitation: number | null;
+  alert_level: "none" | "warning" | "danger" | "unknown";
+  /** heat_extreme, heat, frost, wind: what the measure triggers. */
+  alert_codes?: string[];
   alert_description: string;
   impact_on_ems: string;
   architecture_note: string;
@@ -697,33 +726,44 @@ export interface TerrainMeteo {
 
 export interface TerrainGeo {
   source: string;
+  data_status?: TerrainDataStatus;
   origin: { latitude: number; longitude: number; label: string };
   destination: { latitude: number; longitude: number; label: string };
-  distance_km: number;
-  base_duration_min: number;
-  traffic_congestion_factor: number;
-  cross_border_delay_min: number;
-  total_estimated_response_time_min: number;
+  distance_km: number | null;
+  base_duration_min: number | null;
+  /** Assumed constants, not measured (`assumed` names them). */
+  traffic_congestion_factor: number | null;
+  cross_border_delay_min: number | null;
+  total_estimated_response_time_min: number | null;
+  assumed?: string[];
   routing_status: string;
+  /** estimate_only or unavailable: nothing is ever sent to anyone. */
+  coordination_action_code?: string;
   coordination_action: string;
   architecture_note: string;
 }
 
 export interface TerrainEpidemicDisease {
   name: string;
-  incidence_per_100k_france: number;
-  incidence_per_100k_switzerland: number;
+  incidence_per_100k_france: number | null;
+  incidence_per_100k_switzerland: number | null;
   epidemic_threshold: number;
+  /** The demonstration's own threshold, not the Sentinelles network's. */
+  threshold_status?: "illustrative";
   status: "under_threshold" | "warning" | "epidemic";
-  trend: "increasing" | "stable" | "decreasing";
-  last_update: string;
+  /** From the last two published weeks; null without them. */
+  trend: "increasing" | "stable" | "decreasing" | null;
+  data_status?: TerrainDataStatus;
 }
 
 export interface TerrainEpidemic {
   source: string;
+  data_status?: TerrainDataStatus;
   region: string;
   diseases: TerrainEpidemicDisease[];
-  global_ems_impact_risk: "low" | "moderate" | "high";
+  global_ems_impact_risk: "low" | "moderate" | "high" | "unknown";
+  /** joint_watch, heightened_watch, routine, no_data */
+  recommended_action_code?: string;
   recommended_action: string;
   architecture_note: string;
 }
@@ -755,6 +795,7 @@ export async function fetchTerrainEpidemic(region = "transborder"): Promise<Terr
 // ─── P5 TERRAIN EXTENDED TYPES ────────────────────────────────────────────────
 
 export interface TerrainDemographics {
+  data_status?: TerrainDataStatus;
   postal_code: string;
   commune: string;
   country: string;
@@ -785,8 +826,11 @@ export interface TerrainMedicationAlert {
 
 export interface TerrainPharmacies {
   source: string;
+  data_status?: TerrainDataStatus;
   pharmacies_nearby: TerrainPharmacy[];
+  /** Empty: no shortage feed is connected (`medication_alerts_status`). */
   critical_medication_alerts: TerrainMedicationAlert[];
+  medication_alerts_status?: TerrainDataStatus;
   architecture_note: string;
 }
 
@@ -807,6 +851,8 @@ export interface TerrainSignal {
 
 export interface TerrainInformalSignals {
   source: string;
+  /** not_connected: no ProMED or GDELT feed, so no signal. */
+  data_status?: TerrainDataStatus;
   active_signals: TerrainSignal[];
   architecture_note: string;
 }
@@ -835,6 +881,7 @@ export async function fetchTerrainInformalSignals(): Promise<TerrainInformalSign
 
 export interface TerrainClimate {
   source: string;
+  data_status?: TerrainDataStatus;
   region: string;
   coordinates: { latitude: number; longitude: number };
   climatology: {
@@ -2651,12 +2698,17 @@ export interface KappaStratum {
   kappa: number | null;
   po_observed?: number;
   pe_expected?: number;
+  /** The Landis and Koch band: almost_perfect, substantial, moderate, fair, slight, none.
+   *  Translated by the interface; `interpretation` is the API's French sentence. */
+  interpretation_code?: string;
   interpretation: string;
   conflicts: number;
   agreements: Record<string, number>;
   matrix?: Record<string, Record<string, number>>;
   /** What the stratum covers, in words: a kappa must say what it is computed on. */
   covers?: string;
+  /** relevant, suggested or audit_sample: the stratum, for the interface to name. */
+  covers_code?: string;
 }
 
 export interface KappaStats {
@@ -2665,6 +2717,7 @@ export interface KappaStats {
   kappa: number | null;
   po_observed: number;
   pe_expected: number;
+  interpretation_code?: string;
   interpretation: string;
   conflicts: number;
   agreements: Record<string, number>;
@@ -3332,6 +3385,10 @@ export interface SearchLimits {
   /** The server's cross-encoder switch: while it is off the search page shows no rerank
    *  step, notice or score (lib/crossEncoder.ts). */
   cross_encoder_enabled?: boolean;
+  /** The Terrain tab, the owner's choice (TERRAIN_TAB on the server): `banner` shows it under
+   *  an "illustrative data, no live feed" banner, `hidden` takes it out of the tab bar. An
+   *  older API that does not say means `banner`. */
+  terrain_tab?: "banner" | "hidden";
 }
 
 /** null when the server cannot say (older API, network): the screen keeps its defaults. */
