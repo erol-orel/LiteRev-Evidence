@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import contextvars as _contextvars
 import hashlib as _hashlib
 import secrets as _secrets
 import threading
@@ -651,6 +652,10 @@ async def rate_limit_middleware(request: Request, call_next):
         if refused is not None:
             status, detail = refused
             return _JSONResponse(status_code=status, content={"detail": detail})
+        # Set on every request the gate passes, so that nothing carries over: the route runs
+        # in a copy of this context (the thread pool included), and `may_spend` reads it.
+        _caller = getattr(request.state, "caller", None)
+        _read_only_request.set(bool(_caller is not None and _caller.read_only))
 
     # Le plafond du processus sur les routes coûteuses : une adresse qui change ne le remet
     # pas à zéro. La clé d'écriture en dispense (le travail de l'exploitant n'attend pas
@@ -1254,6 +1259,22 @@ user_key_failures = _FailedAttempts(50, 600)
 #: What a read-only key may send: reads. Everything else is refused before the router.
 _READ_METHODS = frozenset({"GET", "HEAD"})
 READ_ONLY_REFUSAL = "This key is read-only: it can open and read, not change anything."
+#: True while the request being served carries a read-only key (set by the gate in
+#: `rate_limit_middleware`). Read through `may_spend`.
+_read_only_request: _contextvars.ContextVar[bool] = _contextvars.ContextVar(
+    "literev_read_only_request", default=False)
+
+
+def may_spend() -> bool:
+    """False while a read-only key's request is served.
+
+    A few reads produce on a cache miss what they show, and pay for it: the recommended
+    actions, the variables in the other language, the cluster summaries in the other
+    language, the automatic scoring of a corpus page. A read-only key (the public demo tour's)
+    opens and reads, and changes nothing: those reads serve what is stored, as they do when
+    the model is unavailable, and start nothing. A background job never sees a request's
+    context, so it is never refused here."""
+    return not _read_only_request.get()
 
 
 def access_refusal(request: Request) -> tuple[int, str] | None:

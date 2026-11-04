@@ -1527,8 +1527,11 @@ The owner asked for a key on everything and one key per user, the scenarios not 
   a scenario's own route stays the master key's).
 - A **read-only** user key (the box "Read only" when issuing it, `api_users.read_only`) sees
   the same, and can only read: every request but a GET is refused 403 before the router, and so
-  is a GET that asks a recomputation (`?refresh=true`, `?force_refresh=true`). The key of the
-  public demo tour.
+  is a GET that asks a recomputation (`?refresh=true`, `?force_refresh=true`). A plain GET that
+  would produce on a cache miss what it shows, and pay for it (the recommended actions, the
+  variables or the cluster summaries in the other language, the clustering, a corpus page's
+  scoring pass), serves it what is stored and starts nothing (`may_spend` in `api/core.py`,
+  pinned by `tests/test_a_read_only_key_spends_nothing.py`). The key of the public demo tour.
 - Every list or count over several scenarios (the list, the folders and their counts,
   `/activity`, `/gesica/scenarios`, the Stats tab's matrices) keeps a user key's own scenarios
   through one condition, `visible_scenarios_sql` (`api/core.py`).

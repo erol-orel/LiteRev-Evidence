@@ -27,7 +27,10 @@ its credential) alone answer without one. The key goes in the **`X-API-Key`** he
   living review) answers 403. The lists and counts over several scenarios (the home page, the
   Stats tab's matrices, the folders, `/activity`) keep its own. A **read-only** user key
   (`read_only`, the public demo tour's) is refused 403 on every request but a GET, and on a GET
-  that asks a recomputation. Only the key's SHA-256 is stored (`api_users`).
+  that asks a recomputation. A plain GET that would produce on a cache miss what it shows
+  (the recommended actions, the variables or the cluster summaries in the other language, the
+  clustering, a corpus page's scoring pass) serves what is stored to it and starts nothing
+  (`may_spend`, `api/core.py`). Only the key's SHA-256 is stored (`api_users`).
 
 In the tables below, **open** therefore means *any valid key*, and **key** means *the master
 key, or a user key on its own scenario*. Without a key, or with a wrong or revoked one: `401`.

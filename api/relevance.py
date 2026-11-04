@@ -21,6 +21,7 @@ from .core import (
     _job_is_active,
     _msg,
     _openai_pause_reason,
+    may_spend,
     _pause_after_llm_error,
     app,
     engine,
@@ -2384,6 +2385,9 @@ def _maybe_autorerank(scenario_id: str) -> bool:
     import threading
     import time as _t
 
+    if not may_spend():
+        # A read-only key reads the page as it is: the scoring pass is paid, and writes.
+        return False
     # `_job_is_active`, comme les autres gardes : lire `status == "running"` nu
     # traitait une entrée laissée par un fil tué au redémarrage comme vivante (donc
     # blocage définitif), et une entrée POSÉE SANS HORODATAGE comme morte (donc un
