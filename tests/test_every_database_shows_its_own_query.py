@@ -31,8 +31,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import search as S  # noqa: E402
+import main
+from api import search as S
 
 #: A strategy with an exclusion, so the sources that cannot write a NOT show their fallback,
 #: and short enough that the sources that can take it whole do.

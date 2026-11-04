@@ -11,8 +11,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402,F401
-from api import pipeline as P  # noqa: E402
+import main  # noqa: F401
+from api import pipeline as P
 
 
 def test_an_article_without_a_text_is_one_without_a_full_text_chunk():

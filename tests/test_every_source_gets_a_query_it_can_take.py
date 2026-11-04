@@ -13,7 +13,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import search as S  # noqa: E402
+from api import search as S
 
 #: The shape that failed: many quoted phrases joined by OR, then ANDed with another block.
 #: Every term is distinct, so nothing is folded away, and the rendering is long.

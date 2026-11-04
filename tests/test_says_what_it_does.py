@@ -7,7 +7,6 @@ which is exactly the kind of thing that silently rots between two commits.
 """
 import pytest
 
-import main
 from conftest import patch_app
 
 

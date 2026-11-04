@@ -23,8 +23,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.pipeline import _run_user_scenario_populate  # noqa: E402
-from api.search import (  # noqa: E402
+from api.pipeline import _run_user_scenario_populate
+from api.search import (
     SOURCE_RECORD_KEYS,
     _prisma_identification_figures,
     source_record_keys,

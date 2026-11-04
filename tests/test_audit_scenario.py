@@ -3,7 +3,6 @@ scenario across endpoints. Pure test: the endpoints are canned."""
 import importlib.util
 import os
 
-import pytest
 
 _PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "audit_scenario.py")
 _spec = importlib.util.spec_from_file_location("audit_scenario", _PATH)

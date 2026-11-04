@@ -27,16 +27,16 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api import actions as A  # noqa: E402
-from api import evidence as EV  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api import scenarios as S  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
-from api import variables as V  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import llm_usage
+import main
+from api import actions as A
+from api import evidence as EV
+from api import pipeline as P
+from api import relevance as R
+from api import scenarios as S
+from api import schema_boot as SB
+from api import variables as V
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-wp08-one-pass"
 IDS = (9901, 9902, 9903)

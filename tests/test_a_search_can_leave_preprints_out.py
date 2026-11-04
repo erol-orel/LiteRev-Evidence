@@ -28,10 +28,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.search import (_build_where, _prisma_identification_figures,  # noqa: E402
+import main
+from api.search import (_build_where, _prisma_identification_figures,
                         _reconcile_prisma_identification, excludes_preprints, preprint_sql)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent

@@ -11,7 +11,7 @@ best-effort and logged when the database is unreachable).
 import time
 
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app
 
 
 def test_launch_populate_job_marks_a_crash_as_error(monkeypatch):

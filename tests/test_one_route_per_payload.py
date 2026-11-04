@@ -20,9 +20,9 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
-from api import gesica_routes as GR  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+from api import gesica_routes as GR
+from conftest import patch_app
 
 
 def _client():

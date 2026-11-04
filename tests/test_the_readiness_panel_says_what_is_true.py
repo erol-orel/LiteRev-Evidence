@@ -56,7 +56,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
+import main
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -128,7 +128,7 @@ def designs(db_conn):
         raw = ["Retrospective cohort study", "cohort", "A prospective cohort of 200 workers",
                "cross-sectional survey", "systematic review of cohort studies",
                "mixed-methods evaluation", None]
-        for doc, design in zip(IDS, raw):
+        for doc, design in zip(IDS, raw, strict=True):
             cur.execute("INSERT INTO literature_document (id, title, abstract, source, is_duplicate,"
                         " project_context, study_design) VALUES (%s, 't',"
                         " 'An abstract long enough to pass the relevance gate, twice over.',"
@@ -263,7 +263,7 @@ class _Embeddings:
 
     def _create(self, model=None, input=None, **kw):
         import types
-        item = lambda v, i: types.SimpleNamespace(embedding=v, index=i)  # noqa: E731
+        item = lambda v, i: types.SimpleNamespace(embedding=v, index=i)
         if isinstance(input, str):
             return types.SimpleNamespace(data=[item(self.qvec, 0)])
         return types.SimpleNamespace(data=[item(self.dvec, i) for i in range(len(input))])

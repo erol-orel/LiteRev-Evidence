@@ -22,9 +22,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as R  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import main
+from api import relevance as R
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-probe-test"
 IDS = (9971, 9972, 9973)

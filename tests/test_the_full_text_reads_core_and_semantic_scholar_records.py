@@ -15,8 +15,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import pipeline as P  # noqa: E402
-from conftest import patch_app  # noqa: E402
+from api import pipeline as P
+from conftest import patch_app
 
 CORE_PDF = "https://core.ac.uk/download/144159216.pdf"
 TEXT = "Highly pathogenic avian influenza in poultry workers. " * 40

@@ -34,10 +34,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-from api import core  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import relevance as R  # noqa: E402
+import llm_usage
+from api import core
+from api import pipeline as P
+from api import relevance as R
 
 KEY = "sk-test-unranked-0123456789"
 CEILING = "daily OpenAI budget reached ($10.02 of $10.00 today); calls resume at midnight Geneva time"

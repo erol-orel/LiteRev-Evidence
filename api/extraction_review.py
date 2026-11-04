@@ -241,7 +241,7 @@ def overlay(doc_id: int, observations: list[dict], reviews: dict | None = None) 
         reviews = load_reviews([doc_id])
     keys = observation_keys(observations)
     out = []
-    for o, k in zip(observations, keys):
+    for o, k in zip(observations, keys, strict=True):
         rs = reviews.get((doc_id, k), [])
         c = combine(rs)
         out.append({**o, "obs_key": k, "review_status": c["status"],
@@ -261,7 +261,7 @@ def overlay_annotated(doc_id: int, stored: list[dict], index, reviews: dict | No
     codebook. The key comes from the STORED fields; the codebook position of the corrected values
     is recomputed, since a reviewer's edit may move a label."""
     obs, stale = overlay(doc_id, stored, reviews)
-    for o, raw in zip(obs, stored):
+    for o, raw in zip(obs, stored, strict=True):
         o.update({k: v for k, v in annotate(index, raw).items() if k not in o})
         o["effective"] = annotate(index, o["effective"])
     return obs, stale
@@ -344,7 +344,7 @@ def review_bulk(scenario_id: str, article_id: int, payload: dict[str, Any],
     if isinstance(wanted, list):
         chosen = [k for k in keys if k in set(map(str, wanted))]
     elif payload.get("verified_only"):
-        chosen = [k for o, k in zip(obs, keys) if o.get("quote_verified") is True]
+        chosen = [k for o, k in zip(obs, keys, strict=True) if o.get("quote_verified") is True]
     else:
         raise HTTPException(status_code=422, detail="give obs_keys or verified_only")
     reviews = load_reviews([article_id])

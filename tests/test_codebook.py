@@ -5,16 +5,15 @@ Pure tests cover the folding and the matching (the cases that go wrong in a naiv
 with a matched one); the integration tests run the endpoints against the test database and
 check that editing the codebook corrects extractions already stored."""
 import json
-import types
 
 import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import codebook, extraction  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from test_extraction import SID, HDR, PAPER, _fake_client, extracted, seeded  # noqa: E402,F401
+import main
+from api import codebook, extraction
+from conftest import patch_app
+from test_extraction import SID, HDR, PAPER, _fake_client, extracted, seeded  # noqa: F401
 
 IDX = codebook.Index(codebook.DEFAULT_NODES)
 

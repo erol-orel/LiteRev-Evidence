@@ -18,14 +18,14 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.core import logger as api_logger, redact_keys  # noqa: E402
-from api.sources import OPENALEX_MAILTO, openalex_params  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
-from test_a_long_query_is_split_not_cut import _EmptySources, _Resp  # noqa: E402
+import main
+from api.core import logger as api_logger, redact_keys
+from api.sources import OPENALEX_MAILTO, openalex_params
+from conftest import patch_app
+from search_tables import ensure_search_tables
+from test_a_long_query_is_split_not_cut import _EmptySources, _Resp
 
 KEY = "oa-test-key-0123456789"
 API = Path(__file__).resolve().parents[1] / "api"

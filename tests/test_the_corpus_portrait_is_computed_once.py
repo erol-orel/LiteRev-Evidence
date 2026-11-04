@@ -18,10 +18,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import evidence as E  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api.scenario_store import FREE_CACHE_RESET  # noqa: E402
+import main
+from api import evidence as E
+from api import pipeline as P
+from api.scenario_store import FREE_CACHE_RESET
 
 SID = "usr-brief-cache-test"
 

@@ -38,7 +38,6 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import Depends, HTTPException, Query
-from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger, require_api_key, register_job_registry
 from .digest import _rows
@@ -702,7 +701,7 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
         # Le fil n'a pas démarré : le travail ne doit pas rester « en cours » pour autant.
         _REBUILD_JOBS[scenario_id]["status"] = "error"
         _REBUILD_JOBS[scenario_id]["error"] = str(e)[:300]
-        raise HTTPException(status_code=503, detail=f"Rebuild non démarré : {e}")
+        raise HTTPException(status_code=503, detail=f"Rebuild non démarré : {e}") from e
     return {"scenario_id": scenario_id, "status": "started", "started": run,
             "refused": refused, "spend": spend, "n_relevant": state["n_relevant"]}
 

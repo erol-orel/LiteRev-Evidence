@@ -30,10 +30,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api.codebook import codebook_template, merge_nodes, validate_nodes  # noqa: E402
-from api.codebook_reader import (  # noqa: E402
+import llm_usage
+import main
+from api.codebook import codebook_template, merge_nodes, validate_nodes
+from api.codebook_reader import (
     ANNEX_MAX_CHARS,
     _EXISTING_MAX_CHARS,
     _READ_SYSTEM,

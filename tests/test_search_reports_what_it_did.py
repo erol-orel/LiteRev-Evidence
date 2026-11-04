@@ -25,7 +25,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.search import (  # noqa: E402
+from api.search import (
     SOURCE_OUTCOMES,
     SOURCE_OUTCOMES_COUNTED,
     _coverage_caveat,

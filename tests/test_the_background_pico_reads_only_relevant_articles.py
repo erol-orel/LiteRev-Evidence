@@ -11,10 +11,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.scenario_store import scenario_scope_sql  # noqa: E402
+import main
+from api.scenario_store import scenario_scope_sql
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
 
 # ── the statement (pure) ─────────────────────────────────────────────────────

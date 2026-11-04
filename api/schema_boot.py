@@ -30,9 +30,8 @@ from .core import (
 #: The model roles the background worker calls: the embeddings, then the PICO's chat. Its
 #: record names the pause of either (`openai_pause_summary`), not the "bulk" role's alone.
 _WORKER_ROLES = ("embedding", "bulk")
-from .documents import EmbeddingStopped, _embed_chunks_resilient
-from .param_terms import param_terms_ddl, start_param_terms_backfill
-from llm_usage import model_for as _model
+from .documents import EmbeddingStopped, _embed_chunks_resilient  # noqa: E402
+from .param_terms import param_terms_ddl, start_param_terms_backfill  # noqa: E402
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Index de performance
@@ -443,7 +442,7 @@ _SCENARIO_ROW_TABLES = (("scenario_additions", "addition_moved"),
 #: un morceau de texte intégral déplacé ('document_chunk', son id), une relecture d'extraction
 #: déplacée ('extraction_review', son id), un doublon plus ancien rattaché à la notice gardée
 #: ('canonical_id', son id). Avec `document_merge_log` et `document_merge_link_log`, assez pour
-#: tout défaire (docs/ops-runbook.md, section 25).
+#: tout défaire (docs/ops-runbook.md, section 26).
 _MERGE_REF_LOG_DDL = """CREATE TABLE IF NOT EXISTS document_merge_ref_log (
         merged_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
         rule         TEXT   NOT NULL,

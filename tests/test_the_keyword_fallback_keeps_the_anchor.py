@@ -33,14 +33,13 @@ Et le repli lui-même était MUET : le tableau d'identification présentait les 
 ces sources comme le produit de la requête booléenne affichée au-dessus, alors que
 PRISMA-S exige la stratégie réellement soumise à chaque base.
 """
-import json
 import pathlib
 
 import pytest
 
 pytest.importorskip("fastapi")
 
-from api.search import (  # noqa: E402
+from api.search import (
     _boolean_to_arxiv,
     _plain_keywords,
     _prisma_identification_figures,

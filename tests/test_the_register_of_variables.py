@@ -25,19 +25,18 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.variables_of_interest import (  # noqa: E402
+import main
+from api.variables_of_interest import (
     COST_FREE,
     crosstab,
     FAMILIES,
     OF_EXTRACTED,
-    OF_RELEVANT,
     STANDARD,
     STANDARD_KEYS,
     _cut,
     variables_of_interest,
 )
-from conftest import ensure_document_columns  # noqa: E402
+from conftest import ensure_document_columns
 
 SID = "usr-register-test"
 OTHER = "usr-register-other"

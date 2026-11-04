@@ -16,9 +16,9 @@ import pytest
 pytest.importorskip("sqlalchemy")
 pytest.importorskip("fastapi")
 
-import lexical_search as lex  # noqa: E402
-import main  # noqa: E402
-from sqlalchemy import text  # noqa: E402
+import lexical_search as lex
+import main
+from sqlalchemy import text
 
 
 def _ast(q):

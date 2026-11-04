@@ -16,9 +16,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.relevance import _floor4, threshold_curve  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api.relevance import _floor4, threshold_curve
+from conftest import ensure_document_columns
 
 SID = "usr-threshold-curve-test"
 IDS = (9401, 9402, 9403, 9404, 9405, 9406, 9407, 9408, 9409)

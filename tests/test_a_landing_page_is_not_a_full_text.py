@@ -15,10 +15,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import fulltext_check as F  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api import fulltext_check as F
+from api import pipeline as P
+from conftest import ensure_document_columns
 
 TITLE = "Seroprevalence of avian influenza A(H5N1) antibodies among poultry workers in the Nile Delta"
 ABSTRACT = (

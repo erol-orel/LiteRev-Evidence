@@ -27,17 +27,17 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-import runtime_settings as RS  # noqa: E402
-from api import admin as AD  # noqa: E402
-from api import core as C  # noqa: E402
-from api import extraction as EX  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import scenarios as SC  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
+import llm_usage
+import main
+import runtime_settings as RS
+from api import admin as AD
+from api import core as C
+from api import extraction as EX
+from api import pipeline as P
+from api import scenarios as SC
+from api import schema_boot as SB
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = secrets.token_hex(32)
@@ -645,7 +645,6 @@ def test_the_age_of_a_new_scenario_changed_from_the_panel_relaunches_nothing(pau
     steps, though their cards and the panel said "relaunch it from the scenario". Lowered, it
     dropped those whose cards promised "resumes on its own". Each keeps the decision written at
     its refusal; the setting applies to the next restart and the next refusal."""
-    conn = paused_scenarios
     started: list = []
     monkeypatch.setattr(SB, "_start_full_pipeline", lambda sid, lang: started.append(sid) or "started")
     # Both stopped by the ceiling 30 hours ago, on an earlier day: OLD ten days old then.
@@ -830,7 +829,7 @@ def test_the_limits_say_how_many_papers_a_higher_text_limit_reads_again(admin):
     before = counted()
     try:
         with admin.cursor() as cur:
-            for i, (js,) in zip(ids, rows):
+            for i, (js,) in zip(ids, rows, strict=True):
                 cur.execute("INSERT INTO literature_document (id, title, source, project_context, extraction_json) "
                             "VALUES (%s, 'cut', 'test', 'literev', CAST(%s AS jsonb))", (i, js))
         after = counted()

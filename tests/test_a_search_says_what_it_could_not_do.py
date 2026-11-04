@@ -16,10 +16,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.sources import _live_dedup_key  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from api.sources import _live_dedup_key
+from conftest import patch_app
+from search_tables import ensure_search_tables
 
 
 @pytest.fixture()

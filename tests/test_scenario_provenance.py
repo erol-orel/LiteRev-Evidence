@@ -18,8 +18,8 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
-from api.core import client_ip  # noqa: E402
+import main
+from api.core import client_ip
 
 
 class _Req:

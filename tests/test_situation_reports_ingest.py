@@ -18,13 +18,13 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi import HTTPException  # noqa: E402
-from pydantic import ValidationError  # noqa: E402
+from fastapi import HTTPException
+from pydantic import ValidationError
 
-import main  # noqa: E402,F401  (loads the API modules in order)
-import reliefweb_source as rw  # noqa: E402
-from api import situation_reports as SR  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main  # noqa: F401  (loads the API modules in order)
+import reliefweb_source as rw
+from api import situation_reports as SR
+from conftest import patch_app
 
 
 def _item(rid, title, source="WHO", date="2026-03-05T00:00:00+00:00", lang="fr"):

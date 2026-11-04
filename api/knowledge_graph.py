@@ -44,8 +44,8 @@ _KG_STOPWORDS: set[str] = {
     "case", "cases", "cohort", "prospective", "retrospective", "evidence",
     # français courant
     "les", "des", "une", "dans", "pour", "avec", "sur", "par", "aux", "leur",
-    "étude", "étude", "analyse", "revue", "résultats", "méthode", "méthodes",
-    "patients", "patient", "effet", "effets", "entre", "chez", "selon", "lors",
+    "étude", "analyse", "revue", "résultats", "méthode", "méthodes",
+    "effet", "effets", "entre", "chez", "selon", "lors",
 }
 
 
@@ -119,7 +119,7 @@ def _build_knowledge_graph(
     edges = []
     iu, ju = np.triu_indices(n, k=1)
     mask = sim_matrix[iu, ju] >= min_similarity
-    for i, j, w in zip(iu[mask], ju[mask], sim_matrix[iu, ju][mask]):
+    for i, j, w in zip(iu[mask], ju[mask], sim_matrix[iu, ju][mask], strict=True):
         edges.append({
             "source": nodes_data[int(i)]["id"],
             "target": nodes_data[int(j)]["id"],
@@ -146,7 +146,7 @@ def _build_knowledge_graph(
         if ra != rb:
             parent[max(ra, rb)] = min(ra, rb)
 
-    for i, j in zip(iu[mask], ju[mask]):
+    for i, j in zip(iu[mask], ju[mask], strict=True):
         _union(int(i), int(j))
     _root_to_cluster: dict[int, int] = {}
     cluster_ids = [-1] * n
@@ -155,7 +155,6 @@ def _build_knowledge_graph(
         if r not in _root_to_cluster:
             _root_to_cluster[r] = len(_root_to_cluster)
         cluster_ids[i] = _root_to_cluster[r]
-    cluster_counter = len(_root_to_cluster)
 
     # Degré (centralité) par nœud
     degree: dict[int, int] = {nd["id"]: 0 for nd in nodes_data}

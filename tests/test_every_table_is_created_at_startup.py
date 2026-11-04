@@ -36,12 +36,12 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import alerts as A  # noqa: E402
-from api import enrichment as E  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
-from api import sources as SRC  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api import alerts as A
+from api import enrichment as E
+from api import schema_boot as SB
+from api import sources as SRC
+from conftest import ensure_document_columns
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 

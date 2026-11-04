@@ -1090,7 +1090,7 @@ def export_scenario_concept_subset(
         wanted = parse_concept_refs((concepts or "").split("|"))
         removed = parse_concept_refs((exclude or "").split("|"))
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if not wanted and not composed:
         raise HTTPException(status_code=400, detail="Aucun concept demandé.")
 
@@ -1154,7 +1154,7 @@ def export_scenario_article_ids(
     try:
         wanted = [int(x) for x in (ids or "").replace(" ", "").split(",") if x]
     except ValueError:
-        raise HTTPException(status_code=400, detail="`ids` doit être une liste d'entiers séparés par des virgules.")
+        raise HTTPException(status_code=400, detail="`ids` doit être une liste d'entiers séparés par des virgules.") from None
     return _article_ids_export(scenario_id, wanted, format, label, include_abstract)
 
 
@@ -1170,7 +1170,7 @@ def export_scenario_article_ids_post(scenario_id: str, payload: dict[str, Any]) 
     try:
         wanted = [int(x) for x in (raw or []) if str(x).strip()]
     except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="`ids` doit être une liste d'entiers.")
+        raise HTTPException(status_code=400, detail="`ids` doit être une liste d'entiers.") from None
     return _article_ids_export(scenario_id, wanted, str(payload.get("format") or "csv"),
                                str(payload.get("label") or "selection"),
                                payload.get("include_abstract") is not False)

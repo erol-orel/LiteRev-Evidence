@@ -21,10 +21,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-import main  # noqa: E402
-from api import additions as A  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from api import additions as A
+from api import pipeline as P
+from conftest import ensure_document_columns
 
 SID = "usr-wp10-fulltext-memory"
 IDS = (9861, 9862, 9863)
@@ -265,7 +265,7 @@ def test_a_service_that_does_not_answer_is_an_error_and_is_asked_again(seeded, m
     asked = _services(monkeypatch, _outage)
     assert P.rows_without_fulltext(SID, "all") == []
     rows = [{"id": i, "external_id": f"crossref:wp10-{n}", "doi": f"10.5555/wp10.{n}", "pmid": None}
-            for i, n in zip(IDS, ("one", "two", "three"))]
+            for i, n in zip(IDS, ("one", "two", "three"), strict=True)]
     out = P.download_fulltext(rows)
     assert (out["fetched"], out["failed"], out["errors"], out["skipped_recent"]) == (0, 0, 0, 3)
     assert asked == []

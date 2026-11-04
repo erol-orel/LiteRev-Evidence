@@ -40,8 +40,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from env_files import (CANONICAL, LOCAL, SEARCH_PATH, SECONDARY,  # noqa: E402
-                       _fingerprint, _parse, secondary_files, sources)
+from env_files import (CANONICAL, SEARCH_PATH, _fingerprint, _parse, secondary_files, sources)
 
 #: `os.getenv("X")` and `os.environ.get("X")` (group 1) against `os.environ["X"]` (group
 #: 2). The distinction decides whether a variable being undefined is a FINDING: a

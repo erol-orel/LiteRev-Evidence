@@ -9,8 +9,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from conftest import ensure_document_columns
 
 SID = "usr-corpus-sort"
 # id: (year, similarity). The most relevant article is the oldest; the newest is the

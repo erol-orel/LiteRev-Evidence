@@ -36,8 +36,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import pipeline as P  # noqa: E402
-from api.search import SOURCE_OUTCOMES, SOURCE_OUTCOMES_COUNTED  # noqa: E402
+from api import pipeline as P
+from api.search import SOURCE_OUTCOMES, SOURCE_OUTCOMES_COUNTED
 
 SRC = inspect.getsource(P._run_user_scenario_populate)
 TREE = ast.parse(textwrap.dedent(SRC))

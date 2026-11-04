@@ -34,8 +34,8 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-import main  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from search_tables import ensure_search_tables
 
 IDS = (9700, 9729)
 KEPT_A, KEPT_B, KEPT_C = 9702, 9704, 9711

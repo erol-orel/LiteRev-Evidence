@@ -19,7 +19,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api import additions as A  # noqa: E402
+from api import additions as A
 
 DEPLOY = Path(__file__).resolve().parent.parent / "deploy.sh"
 #: `client_max_body_size 32m;`, in bytes, whatever unit the script writes it in.

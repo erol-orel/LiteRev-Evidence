@@ -14,11 +14,11 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api import extraction  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from test_extraction import HDR, PAPER, SID, _fake_client, _raw, _run, _stored, extracted, seeded  # noqa: E402,F401
+import llm_usage
+import main
+from api import extraction
+from conftest import patch_app
+from test_extraction import HDR, PAPER, SID, _fake_client, _raw, _run, _stored, extracted, seeded  # noqa: F401
 
 LIG_FI = chr(0xFB01)
 SOFT = chr(0x00AD)
@@ -390,7 +390,7 @@ def test_the_exports_flag_cut_and_condensed_papers(extracted):
     assert "1 papers were read from a text cut at the size limit" in readme
     assert "1 papers held more data than one answer" in readme
     head = [x.value for x in wb["REF"][1]]
-    rows = {x[0].value: dict(zip(head, (y.value for y in x))) for x in wb["REF"].iter_rows(min_row=2)}
+    rows = {x[0].value: dict(zip(head, (y.value for y in x), strict=True)) for x in wb["REF"].iter_rows(min_row=2)}
     assert rows["LR9701"]["Condensed answer (Y/N)"] == "Y" and rows["LR9701"]["Text cut at the size limit (Y/N)"] == "N"
     assert rows["LR9702"]["Text cut at the size limit (Y/N)"] == "Y" and rows["LR9702"]["Characters read"] == 60000
     import csv

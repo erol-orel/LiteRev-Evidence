@@ -16,9 +16,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import relevance as R  # noqa: E402
-from api.documents import _truncate_to_tokens  # noqa: E402
+import main
+from api import relevance as R
+from api.documents import _truncate_to_tokens
 
 SID = "usr-tascore-0001"
 DIM = 1536
@@ -107,7 +107,7 @@ def vector_corpus(db_conn, monkeypatch):
     if not _vector_ready(db_conn):
         pytest.skip("pgvector is not installed with a vector document_chunk.embedding here")
     monkeypatch.setattr(R, "_schedule_autoscore", lambda sid, delay: None)
-    vec = lambda v: "[" + ",".join(str(x) for x in v) + "]"  # noqa: E731
+    vec = lambda v: "[" + ",".join(str(x) for x in v) + "]"
     with db_conn.cursor() as cur:
         cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
         if cur.fetchone()[0]:

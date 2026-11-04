@@ -18,7 +18,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
+import main
 
 SYS_ID = "sys-list-payload"
 USR_ID = "usr-list-payload"
@@ -120,8 +120,8 @@ def test_the_list_carries_counts_but_no_articles(seeded):
 # four times (`query`, `combined_query`, `description`, and the title for a short query),
 # with fields no card shows. A boolean strategy of three thousand characters is ordinary.
 
-from contextlib import contextmanager  # noqa: E402
-import json  # noqa: E402
+from contextlib import contextmanager
+import json
 
 LONG_QUERY = ("(" + " OR ".join(f'"avian influenza term {i}"[tiab]' for i in range(60)) + ") AND poultry")
 FACET_ID = "usr-list-facets"
