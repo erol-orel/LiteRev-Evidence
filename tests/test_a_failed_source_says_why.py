@@ -22,8 +22,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.pipeline import _run_user_scenario_populate  # noqa: E402
-from api.search import _prisma_identification_figures  # noqa: E402
+from api.pipeline import _run_user_scenario_populate
+from api.search import _prisma_identification_figures
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = inspect.getsource(_run_user_scenario_populate)

@@ -14,9 +14,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
-from sqlalchemy import text  # noqa: E402
+import main
+from conftest import ensure_document_columns
+from sqlalchemy import text
 
 SID = "usr-wp18-heavy-reads"
 DOCS = range(9610, 9660)
@@ -649,7 +649,7 @@ def test_the_vector_scan_returns_what_the_wide_scan_returned(db_conn):
         floor = sorted(float(r["distance"]) for r in raw)[len(raw) // 2]
         floored = _key(c.execute(text(new), {**params, "max_dist": floor}).mappings().all())
         assert floored and all(d <= floor + 1e-9 for _, _, d in floored)
-        assert set(floored) >= {k for k, r in zip(ref, raw) if float(r["distance"]) <= floor}
+        assert set(floored) >= {k for k, r in zip(ref, raw, strict=True) if float(r["distance"]) <= floor}
         c.rollback()
 
 

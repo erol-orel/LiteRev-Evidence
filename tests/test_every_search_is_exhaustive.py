@@ -18,10 +18,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+from conftest import patch_app
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SID = "usr-depthscreen01"

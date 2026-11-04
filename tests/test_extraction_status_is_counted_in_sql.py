@@ -25,9 +25,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import extraction as X  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import main
+from api import extraction as X
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-status-in-sql"
 FROM = 97000

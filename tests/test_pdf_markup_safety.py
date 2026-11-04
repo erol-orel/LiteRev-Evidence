@@ -24,11 +24,11 @@ import pytest
 pytest.importorskip("reportlab")
 pytest.importorskip("fastapi")
 
-from reportlab.lib.pagesizes import A4  # noqa: E402
-from reportlab.lib.styles import getSampleStyleSheet  # noqa: E402
-from reportlab.platypus import Paragraph, SimpleDocTemplate  # noqa: E402
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import Paragraph, SimpleDocTemplate
 
-from api.evidence import _pdf_text  # noqa: E402
+from api.evidence import _pdf_text
 
 # Le vrai titre de l'article 133623, celui qui cassait l'export.
 CANDIDA = ("Infection Prevention and Control Strategies According to the Type of "
@@ -63,7 +63,7 @@ def test_the_exact_title_that_broke_production_builds_now():
 
 def test_the_old_code_really_did_break_on_it():
     """Sans quoi ce fichier ne prouverait rien : on montre la panne d'origine."""
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         _builds(f"<b>1. {CANDIDA[:120]}</b>")       # exactement l'ancien code
 
 

@@ -224,11 +224,11 @@ def fetch_data_connector(
     try:
         rows = data_connectors.fetch_series(connector_id, params)
     except ValueError as _ve:
-        raise HTTPException(status_code=422, detail=str(_ve))
+        raise HTTPException(status_code=422, detail=str(_ve)) from _ve
     except Exception as _fe:
         logger.warning(f"Connector {connector_id} fetch failed: {_fe}")
         raise HTTPException(status_code=502,
-                            detail=f"Échec de récupération depuis la source publique : {_fe}")
+                            detail=f"Échec de récupération depuis la source publique : {_fe}") from _fe
     meta = data_connectors.CONNECTORS[connector_id].metadata()
     return {
         "connector_id": connector_id, "provider": meta["provider"], "license": meta["license"],
@@ -348,7 +348,7 @@ async def upload_model_dataset(
             df = pd.read_csv(io.BytesIO(content))
     except Exception as e:
         raise HTTPException(status_code=400, detail=_msg(
-            lang, f"Lecture du fichier impossible : {e}", f"The file cannot be read: {e}"))
+            lang, f"Lecture du fichier impossible : {e}", f"The file cannot be read: {e}")) from e
 
     if len(df) == 0:
         raise HTTPException(status_code=400, detail=_msg(
@@ -692,7 +692,7 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
         logger.error(f"Synthetic gen {scenario_id}: {e}", exc_info=True)
         # Message générique côté client : l'exception (chemins/internes) est journalisée
         # serveur, pas renvoyée à l'appelant.
-        raise HTTPException(status_code=500, detail="Génération synthétique impossible.")
+        raise HTTPException(status_code=500, detail="Génération synthétique impossible.") from e
 
     report = _validate_dataset_against_template(list(df.columns), spec["data_template"], _dataframe_dtype_kinds(df))
 

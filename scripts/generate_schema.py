@@ -8,7 +8,6 @@ Usage:
 """
 
 import os
-import sys
 from sqlalchemy import create_engine, inspect, text
 
 DB_URL = os.getenv("DB_URL") or os.getenv("DATABASE_URL")
@@ -44,9 +43,9 @@ def main() -> None:
         indexes = inspector.get_indexes(table)
         unique_constraints = inspector.get_unique_constraints(table)
 
-        lines.append(f"-- ──────────────────────────────────────────────────────────")
+        lines.append("-- ──────────────────────────────────────────────────────────")
         lines.append(f"-- Table: {table}")
-        lines.append(f"-- ──────────────────────────────────────────────────────────")
+        lines.append("-- ──────────────────────────────────────────────────────────")
         lines.append(f"CREATE TABLE IF NOT EXISTS {table} (")
 
         col_defs: list[str] = []

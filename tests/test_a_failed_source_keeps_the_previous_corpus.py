@@ -24,12 +24,12 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.scenario_store import relevant_gate_sql, reviewer_decision_sql  # noqa: E402
-from conftest import patch_app  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from api.scenario_store import relevant_gate_sql, reviewer_decision_sql
+from conftest import patch_app
+from search_tables import ensure_search_tables
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SID = "usr-keepprev-0001"

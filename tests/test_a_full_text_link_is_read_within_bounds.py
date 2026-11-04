@@ -21,7 +21,7 @@ import pytest
 pytest.importorskip("fastapi")
 requests = pytest.importorskip("requests")
 
-from api import pipeline as P  # noqa: E402
+from api import pipeline as P
 
 ROOT = Path(__file__).resolve().parent.parent
 

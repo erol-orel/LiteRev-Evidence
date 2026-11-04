@@ -77,7 +77,7 @@ def t975(df: int) -> float:
         raise ValueError("degrees of freedom must be at least 1")
     if df in _T975:
         return _T975[df]
-    for (d0, t0), (d1, t1) in zip(_T_TAIL, _T_TAIL[1:]):
+    for (d0, t0), (d1, t1) in zip(_T_TAIL, _T_TAIL[1:], strict=False):
         if d0 <= df <= d1:
             f = (1 / df - 1 / d0) / (1 / d1 - 1 / d0)
             return t0 + f * (t1 - t0)
@@ -172,16 +172,16 @@ def pool_effects(ys: list[float], vs: list[float]) -> dict[str, Any]:
         raise ValueError("pooling needs at least two effects with positive variances")
     w = [1.0 / v for v in vs]
     sw = sum(w)
-    y_fe = sum(wi * yi for wi, yi in zip(w, ys)) / sw
-    q = sum(wi * (yi - y_fe) ** 2 for wi, yi in zip(w, ys))
+    y_fe = sum(wi * yi for wi, yi in zip(w, ys, strict=True)) / sw
+    q = sum(wi * (yi - y_fe) ** 2 for wi, yi in zip(w, ys, strict=True))
     df = k - 1
     c = sw - sum(wi * wi for wi in w) / sw
     tau2 = max(0.0, (q - df) / c) if c > 0 else 0.0
     ws = [1.0 / (v + tau2) for v in vs]
     sws = sum(ws)
-    mu = sum(wi * yi for wi, yi in zip(ws, ys)) / sws
+    mu = sum(wi * yi for wi, yi in zip(ws, ys, strict=True)) / sws
     se_dl = math.sqrt(1.0 / sws)
-    q_hk = sum(wi * (yi - mu) ** 2 for wi, yi in zip(ws, ys)) / df
+    q_hk = sum(wi * (yi - mu) ** 2 for wi, yi in zip(ws, ys, strict=True)) / df
     se = math.sqrt(max(q_hk, 1.0) / sws)
     tc = t975(df)
     out: dict[str, Any] = {
@@ -214,14 +214,14 @@ def pool_proportions(studies: list[dict[str, Any]]) -> dict[str, Any]:
     """Pool studies carrying `x` (cases) and `n` (group size). Returns the pooled proportion with
     its interval and prediction interval, the heterogeneity, and each study with its own Wilson
     interval and weight."""
-    ys, vs = zip(*(logit_proportion(s["x"], s["n"]) for s in studies))
+    ys, vs = zip(*(logit_proportion(s["x"], s["n"]) for s in studies), strict=True)
     p = pool_effects(list(ys), list(vs))
     lo, hi = p["ci"]
     pooled = {"p": _expit(p["mu"]), "ci_low": _expit(lo), "ci_high": _expit(hi),
               "pi_low": _expit(p["pi"][0]) if p["pi"] else None,
               "pi_high": _expit(p["pi"][1]) if p["pi"] else None}
     rows = []
-    for s, wt in zip(studies, p["weights_pct"]):
+    for s, wt in zip(studies, p["weights_pct"], strict=True):
         l, h = wilson(s["x"], s["n"])
         rows.append({**s, "p": s["x"] / s["n"], "ci_low": l, "ci_high": h, "weight_pct": wt})
     return {"pooled": pooled, "heterogeneity": _het(p), "studies": rows}
@@ -229,14 +229,14 @@ def pool_proportions(studies: list[dict[str, Any]]) -> dict[str, Any]:
 
 def pool_odds_ratios(studies: list[dict[str, Any]]) -> dict[str, Any]:
     """Pool studies carrying (`x1`, `n1`) and (`x2`, `n2`): the odds ratio of group 1 against 2."""
-    ys, vs = zip(*(log_odds_ratio(s["x1"], s["n1"], s["x2"], s["n2"]) for s in studies))
+    ys, vs = zip(*(log_odds_ratio(s["x1"], s["n1"], s["x2"], s["n2"]) for s in studies), strict=True)
     p = pool_effects(list(ys), list(vs))
     lo, hi = p["ci"]
     pooled = {"or": math.exp(p["mu"]), "ci_low": math.exp(lo), "ci_high": math.exp(hi),
               "pi_low": math.exp(p["pi"][0]) if p["pi"] else None,
               "pi_high": math.exp(p["pi"][1]) if p["pi"] else None}
     rows = []
-    for s, y, v, wt in zip(studies, ys, vs, p["weights_pct"]):
+    for s, y, v, wt in zip(studies, ys, vs, p["weights_pct"], strict=True):
         se = math.sqrt(v)
         rows.append({**s, "or": math.exp(y), "ci_low": math.exp(y - 1.96 * se), "ci_high": math.exp(y + 1.96 * se),
                      "weight_pct": wt})

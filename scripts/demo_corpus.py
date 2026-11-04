@@ -972,17 +972,17 @@ def screen(api: str, api_key: str, sid: str, records: list[Record], ids: dict[in
     for code in REVIEWERS:
         _post(api, f"/user-scenarios/{sid}/double-blind/register", api_key, {"reviewer_code": code})
     votes = ["included"] * 16 + ["excluded"] * 5 + ["conflict"] * 3
-    for r, vote in zip(blind, votes):
+    for r, vote in zip(blind, votes, strict=False):
         first, second = ("included", "excluded") if vote == "conflict" else (vote, vote)
         reason = d.pick(EXCLUSION_REASONS)
-        for code, status in zip(REVIEWERS, (first, second)):
+        for code, status in zip(REVIEWERS, (first, second), strict=True):
             body = {"article_id": ids[r.key], "status": status, "reviewer_code": code}
             if status == "excluded":
                 body["reason"] = reason
             _post(api, f"/user-scenarios/{sid}/double-blind/decision", api_key, body=body)
         if vote == "excluded":
             _post(api, f"{base}/{ids[r.key]}/screen", api_key, {"status": "excluded", "reason": reason})
-    disagree = [r for r, vote in zip(blind, votes) if vote == "conflict"]
+    disagree = [r for r, vote in zip(blind, votes, strict=False) if vote == "conflict"]
     return {"included": len(included), "vetoed": len(vetoed), "rescued": len(rescued),
             "double_blind": len(blind), "disagreements": len(disagree)}
 

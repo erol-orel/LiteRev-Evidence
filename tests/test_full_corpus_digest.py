@@ -11,7 +11,7 @@ generators' prompts actually carry it (the LLM client is stubbed)."""
 import json
 
 import main
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-digest-test"
 

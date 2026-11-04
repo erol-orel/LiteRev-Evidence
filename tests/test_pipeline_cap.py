@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
+import main
 
 
 def _default(fn, name):

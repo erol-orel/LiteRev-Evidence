@@ -1,0 +1,8 @@
+[Unit]
+Description=LiteRev nightly database backup at 02:30 UTC
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+[Install]
+WantedBy=timers.target

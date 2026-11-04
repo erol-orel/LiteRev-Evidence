@@ -8,8 +8,8 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
-import main  # noqa: E402
-from conftest import patch_app  # noqa: E402
+import main
+from conftest import patch_app
 
 
 def _engine_ok() -> bool:

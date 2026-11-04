@@ -13,7 +13,6 @@ The DESIGN rules themselves (which design is which level, and why) live in
 the generated SQL. This file tests only what is specific to a CLAIM: the three rules that
 turn a set of cited designs into one label, and the verification of the citations.
 """
-import pytest
 
 from api.evidence import attach_claim_strength, claim_strength, corpus_ceiling
 from api.study_design import (LEVEL_HIGH, LEVEL_LOW, LEVEL_MODERATE, LEVEL_NA,

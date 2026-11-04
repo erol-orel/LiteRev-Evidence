@@ -10,8 +10,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from conftest import ensure_document_columns  # noqa: E402
+import main
+from conftest import ensure_document_columns
 
 SID = "usr-relevant-articles-test"
 IDS = (9201, 9202, 9203, 9204)

@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
+import main
 
 QUERY = "occupational exposure of poultry workers to avian influenza, a question cut short 7d1e"
 

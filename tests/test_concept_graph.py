@@ -3,7 +3,7 @@
 Pure: `_build_concept_graph` works on rows already read from the database. The endpoint
 test stubs the row reader and the cache."""
 import main
-from conftest import patch_app  # noqa: E402
+from conftest import patch_app
 
 
 def _row(i, year=2024, concepts=None, country=None, design=None, keywords=None, pico=None, meta=None, q=0.5):

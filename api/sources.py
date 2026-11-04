@@ -309,7 +309,7 @@ def pubmed_slice_quotas(counts: list[int], cap: int, total: int,
         return avail
     weight = sum(counts) or 1
     raw = [cap * c / weight for c in counts]
-    quota = [min(a, int(r)) for a, r in zip(avail, raw)]
+    quota = [min(a, int(r)) for a, r in zip(avail, raw, strict=True)]
     left = cap - sum(quota)
     order = sorted(range(len(counts)), key=lambda i: (-(raw[i] - int(raw[i])), i))
     while left > 0:
@@ -425,7 +425,7 @@ def pubmed_esearch_by_years(esearch, render, *, total: int, cap: int,
 
     quotas = pubmed_slice_quotas([c for _r, c, _k in leaves], cap, total, ceiling)
     lists: list[list[str]] = []
-    for (rng, c, capped), want in zip(leaves, quotas):
+    for (rng, c, capped), want in zip(leaves, quotas, strict=True):
         got: list[str] = []
         while len(got) < want and not out["stopped"]:
             if stop is not None and stop():
@@ -982,7 +982,7 @@ def _federated_live_search(
         if not a or not b:
             return 0.0
         import math as _m
-        dot = sum(x * y for x, y in zip(a, b))
+        dot = sum(x * y for x, y in zip(a, b, strict=False))
         na = _m.sqrt(sum(x * x for x in a)); nb = _m.sqrt(sum(y * y for y in b))
         return dot / (na * nb) if na and nb else 0.0
 
@@ -1154,7 +1154,7 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
     # inclusion (chacune dans sa transaction) ne doit pas leur faire perdre la marque.
     change = CORPUS_KEPT
     try:
-        for i, rec in enumerate(records or []):
+        for rec in records or []:
             if not isinstance(rec, dict):
                 continue
             rec = {k: rec.get(k) for k in _LIVE_RECORD_FIELDS}

@@ -20,7 +20,6 @@ import ast
 import pathlib
 import re
 
-import pytest
 
 API = pathlib.Path(__file__).resolve().parent.parent / "api"
 

@@ -37,8 +37,8 @@ from .study_design import design_case, raw_design_sql
 #: Le devis brut d'un article, écrit une seule fois.
 _raw_design_d = raw_design_sql("d")
 
-from .scenario_store import (_get_scenario_threshold, has_fulltext_chunk_sql,
-                             relevance_order_sql, relevant_gate_sql, screening_status_sql)
+from .scenario_store import (_get_scenario_threshold, has_fulltext_chunk_sql,  # noqa: E402
+                             relevant_gate_sql, screening_status_sql)
 
 # Sous-ensemble PERTINENT : même porte que partout ailleurs (jamais les exclus ; inclus
 # manuellement OU au-dessus du seuil). Une seule définition, reprise par chaque agrégat.

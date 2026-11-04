@@ -18,19 +18,19 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import llm_usage  # noqa: E402
-import main  # noqa: E402
-from api import clustering as CL  # noqa: E402
-from api import core as C  # noqa: E402
-from api import enrichment as E  # noqa: E402
-from api import extraction as X  # noqa: E402
-from api import knowledge_graph as KG  # noqa: E402
-from api import pipeline as P  # noqa: E402
-from api import schema_boot as SB  # noqa: E402
-from api import search as S  # noqa: E402
-from api import variables as V  # noqa: E402
-from api.pico_map import PicoUnreadable  # noqa: E402
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+import llm_usage
+import main
+from api import clustering as CL
+from api import core as C
+from api import enrichment as E
+from api import extraction as X
+from api import knowledge_graph as KG
+from api import pipeline as P
+from api import schema_boot as SB
+from api import search as S
+from api import variables as V
+from api.pico_map import PicoUnreadable
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-wp07-gives-up"
 IDS = (9801, 9802, 9803, 9804)

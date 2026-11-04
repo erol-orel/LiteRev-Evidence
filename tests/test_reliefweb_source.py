@@ -142,7 +142,7 @@ def test_country_and_date_and_changed_filters():
     tag = rw.build_reports_query(countries=["COD", "SDN"], date_from="2026-01-01",
                                  date_to="2026-06-30", changed_since="2026-06-01",
                                  languages=["en"], branch=rw.BRANCH_TAG)
-    strip = lambda cs: [c for c in cs if c.get("field") != "disaster_type.name"]  # noqa: E731
+    strip = lambda cs: [c for c in cs if c.get("field") != "disaster_type.name"]
     assert strip(tag["filter"]["conditions"]) == strip(conds)
 
 

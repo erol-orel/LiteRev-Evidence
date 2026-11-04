@@ -12,9 +12,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api import geography as G  # noqa: E402
-from test_extraction import HDR, SID, extracted, seeded  # noqa: E402,F401
+import main
+from api import geography as G
+from test_extraction import HDR, SID, extracted, seeded  # noqa: F401
 
 BUILTIN = G.NutsIndex(G._builtin_entries(), "builtin")
 
@@ -533,7 +533,7 @@ def test_the_ref_sheet_carries_the_nuts_codes(nuts_clean):
     _set_places(nuts_clean, {9701: ("Lombardy, Italy", None)})
     wb = openpyxl.load_workbook(io.BytesIO(_client().get(f"/user-scenarios/{SID}/extraction/export").content))
     head = [x.value for x in wb["REF"][1]]
-    rows = {r[0].value: {h: x.value for h, x in zip(head, r)} for r in wb["REF"].iter_rows(min_row=2)}
+    rows = {r[0].value: {h: x.value for h, x in zip(head, r, strict=True)} for r in wb["REF"].iter_rows(min_row=2)}
     assert rows["LR9701"]["study area NUTS level 1 "] == "ITC" and rows["LR9701"]["study area NUTS level 2 "] == "ITC4"
     assert rows["LR9701"]["study area NUTS level 3"] is None and rows["LR9701"]["geographic location and area"] == "Lombardy, Italy"
     readme = " ".join(str(r[0].value) for r in wb["README"].iter_rows())

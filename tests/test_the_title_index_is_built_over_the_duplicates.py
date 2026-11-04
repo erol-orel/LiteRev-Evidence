@@ -26,8 +26,8 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-import main  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from search_tables import ensure_search_tables
 
 LONG = "Rapid assessment of hospital surge capacity during an outbreak"
 OTHER = "Wastewater surveillance of respiratory viruses in a large city"

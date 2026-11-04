@@ -17,8 +17,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.codebook import (  # noqa: E402
+import main
+from api.codebook import (
     DEFAULT_NODES,
     DEFAULT_TEMPLATE,
     TEMPLATES,

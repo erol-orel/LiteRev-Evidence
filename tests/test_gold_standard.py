@@ -108,7 +108,7 @@ def test_kappa_is_not_percent_agreement():
     a = [True] * 2 + [False] * 98
     b = [True] * 1 + [False] * 1 + [False] * 98        # they agree on one of the two
     assert gs._kappa(a, b) == pytest.approx(0.656, abs=0.01)
-    assert sum(1 for x, y in zip(a, b) if x == y) / 100 == 0.99
+    assert sum(1 for x, y in zip(a, b, strict=True) if x == y) / 100 == 0.99
 
 
 def test_kappa_is_undefined_rather_than_perfect_when_nobody_ever_said_yes():

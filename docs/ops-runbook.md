@@ -1608,3 +1608,91 @@ nginx: step 6 copies `dist/*`, without hidden files. The `frontend_build` block 
 **What stays.** The server command's free `custom` option, run by the repository owner only: a
 private repository on the current GitHub plan offers no required reviewer on an environment.
 Node stays installed on the server for the manual `deploy` command and a fallback build.
+
+## 25. The server is closed to passwords, behind a firewall, and backed up every night (3 November 2026)
+
+What was found on the app server (`literev-app-01`) that day, through the server command, and
+what was changed. Every change was made with the API running and nothing in progress
+(`/activity` count 0), and the site answered 200 after each one.
+
+**SSH, keys only.** Password logins were still accepted: 169,426 failed password attempts in
+the 14 days before, while every one of the 202 real logins used a key. The file
+`/etc/ssh/sshd_config.d/10-literev-keys-only.conf` now sets `PasswordAuthentication no`,
+`KbdInteractiveAuthentication no` and `PermitRootLogin prohibit-password`; `sshd -t` checked it
+before `systemctl reload ssh`, and `sshd -T` reads `passwordauthentication no` since. The deploy
+and the server command log in with a key, so nothing else changed. To undo: delete the file,
+then `systemctl reload ssh`. A console session from the Hetzner panel still takes the root
+password if ever needed.
+
+**A firewall.** ufw was inactive and the `INPUT` policy `ACCEPT`. Only 22, 80 and 443 listened
+on public addresses (the API listens on `127.0.0.1:8000` since #441), so nothing was open by
+mistake, but nothing would have stopped the next service that binds `0.0.0.0`. ufw is now
+active: incoming denied by default, 22, 80 and 443 allowed (IPv4 and IPv6), outgoing allowed.
+The database is reached outward on the private network, which the outgoing rule covers. Read it
+with `ufw status verbose`; to undo, `ufw disable`.
+
+**The database server.** PostgreSQL 14 on `literev-db-01` listens on `0.0.0.0`, but its public
+port does not answer, even from the app server: something in front of it filters (the Hetzner
+firewall or the host's own). The application role is neither superuser nor allowed to create a
+database, so it cannot read `pg_hba.conf` nor check more. The database holds 132 GB, of which
+110 GB are `document_chunk` (full-text chunks and their embeddings).
+
+**nginx.** The blocks `location = /health` and `location = /embed-info` of
+`/etc/nginx/sites-enabled/literev-frontend` now set `X-Real-IP`, `X-Forwarded-For` and
+`X-Forwarded-Proto` like the other blocks, so these two routes see the visitor's address and
+each visitor has its own rate limit (the two `ATTENTION` lines of the proxy reading in
+`docs/INFRASTRUCTURE.md`). `nginx -t` checked the file before each reload; the copies before
+are in `/root/nginx-site-*.bak`.
+
+**The machine-learning packages.** The venv held torch, its CUDA libraries, triton,
+transformers and sentence-transformers (5 of its 6 GB), which no file of the code imports and
+no requirements file asks for. They are uninstalled, with tokenizers, safetensors,
+huggingface-hub, sympy, mpmath and networkx that only they used; `pip check` finds nothing
+broken, every core and predictive package imports, and the venv is 1.2 GB. `nvidia-nccl-cu12`
+stays: xgboost requires it. The list before is in
+`/var/backups/literev/pip-freeze-before-ml-cleanup.txt`; to put one back,
+`.venv/bin/pip install -c constraints.txt <name>==<version from that file>`.
+
+**The nightly backup.** There was none. `scripts/literev_backup.sh` (installed as
+`/usr/local/sbin/literev-backup.sh`) runs at 02:30 UTC from the systemd units
+`scripts/systemd/literev-backup.{service,timer}` (in `/etc/systemd/system/`):
+
+- what: `pg_dump -Fc -Z 6 --no-owner` of the whole database except the ROWS of
+  `document_chunk` (its table, indexes and constraints are in the dump, empty). Everything people
+  wrote is in it: scenarios and their settings, screening decisions, imports, extractions and
+  their reviews, codebooks, users and keys (hashed), and the articles with their metadata;
+- where: `/var/backups/literev/literev-<UTC stamp>.dump`, folder `700`, root only; the newest 7
+  are kept, and a dump is refused when less than 40 GB would be left;
+- checked: the archive is read back in full (`pg_restore -f /dev/null` decompresses every
+  block) and its table-data entries counted; `/var/backups/literev/last-status.json` says
+  `ok`, the file, its size, the time it took and the count, or the step that failed;
+- the first one, on 3 November 2026 at 22:44 UTC: 4.6 GB, 12 minutes, 40 tables with data,
+  read back in full; seven nights take about 32 GB of the 120 GB free;
+- read it: `cat /var/backups/literev/last-status.json`, `systemctl list-timers literev-backup.timer`,
+  `journalctl -u literev-backup.service`; run one now: `systemctl start literev-backup.service`.
+
+To restore, into an EMPTY database (never over the live one): create it with the pgvector
+extension, then `pg_restore --no-owner -d <that database> /var/backups/literev/<file>`, then
+point a copy of the API at it. The chunks are not in the dump: the full-text step and the
+embedding worker rebuild them from the sources, at the price of the embeddings. A full
+restore drill needs a database the application role may create, which it cannot: do it on
+the database server, or on a scratch PostgreSQL.
+
+**The living review had stopped.** The root crontab ran it at midnight with the system
+`python3`, which has none of the API's packages: since at least 1 November 2026 every night
+ended on `No module named 'fastapi'` in `/var/log/literev-living-review.log`, and no daily
+PubMed update ran. Both commands of that line (`living_review_scheduler.py` and
+`embed_corpus.py`) now run with `/opt/literev-api/.venv/bin/python`; the crontab before is in
+`/root/crontab-*.bak`, and `.venv/bin/python living_review_scheduler.py --list-scenarios`
+starts with it. The line now also passes `--user-scenarios`: `--all-scenarios` takes only the
+preset scenarios, while the alert digests (`/usr/local/bin/literev-alerts`, 07:10) are
+subscribed to user scenarios, so without it no subscriber could ever receive a new article
+(their log read `no_new_articles` every day). It searches PubMed for the user scenarios that
+have an owner's address, links what is new to them with no score yet, and pays nothing itself:
+the worker embeds the new chunks and the next scoring scores them (WP-33).
+
+**What this backup does not cover.** It lives on the app server: losing that machine loses the
+dumps. And it leaves the 110 GB of chunks out. The Hetzner backup of `literev-db-01` (a daily
+image of the whole server, kept 7 days, enabled in the Hetzner console) covers both, and a
+copy of the nightly dump to another place (a Hetzner Storage Box, by `rsync` after the dump)
+covers the app server.

@@ -22,7 +22,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from api.search import _clean_boolean, _plain_keywords, _strip_field_tags  # noqa: E402
+from api.search import _clean_boolean, _plain_keywords, _strip_field_tags
 
 V4_LIKE = (
     '( "Occupational Exposure"[mh] OR "occupational*"[tiab] OR "farm worker*"[tiab] '

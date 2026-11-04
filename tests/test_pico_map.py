@@ -21,7 +21,7 @@ import pytest
 import llm_usage
 import main
 from api import pico_map
-from conftest import ensure_document_columns, patch_app  # noqa: E402
+from conftest import ensure_document_columns, patch_app
 
 SID = "usr-findings-test"
 IDS = (8601, 8602, 8603, 8604, 8605, 8606)

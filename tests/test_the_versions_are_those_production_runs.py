@@ -72,8 +72,8 @@ def test_every_requirement_is_pinned_and_its_pin_meets_the_floor(req_file):
 def test_the_dev_requirements_start_from_production():
     lines = _lines(ROOT / "requirements-dev.txt")
     assert lines[0] == "-r requirements.txt", "CI tests what production installs, then adds its tools"
-    prod = {_norm(re.split(r"[\[<>=!~; ]", line, 1)[0]) for line in _requirements(ROOT / "requirements.txt")}
-    dev = {_norm(re.split(r"[\[<>=!~; ]", line, 1)[0]) for line in _requirements(ROOT / "requirements-dev.txt")}
+    prod = {_norm(re.split(r"[\[<>=!~; ]", line, maxsplit=1)[0]) for line in _requirements(ROOT / "requirements.txt")}
+    dev = {_norm(re.split(r"[\[<>=!~; ]", line, maxsplit=1)[0]) for line in _requirements(ROOT / "requirements-dev.txt")}
     assert not prod & dev, f"declared in both files: {sorted(prod & dev)}"
 
 

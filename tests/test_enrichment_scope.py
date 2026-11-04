@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.scenario_store import SCOPES, relevant_gate_sql, scenario_scope_sql  # noqa: E402
+import main
+from api.scenario_store import SCOPES, relevant_gate_sql, scenario_scope_sql
 
 
 # ── the predicate (pure) ─────────────────────────────────────────────────────

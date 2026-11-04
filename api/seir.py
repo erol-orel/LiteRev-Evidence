@@ -134,7 +134,7 @@ def _finite(name: str, value, *, low: float = 0.0, high: float | None = None,
     try:
         v = float(value)
     except (TypeError, ValueError):
-        raise HTTPException(status_code=422, detail=f"{name} : nombre attendu.")
+        raise HTTPException(status_code=422, detail=f"{name} : nombre attendu.") from None
     if not math.isfinite(v) or v < low or (strict_low and v == low) or (high is not None and v > high):
         _range = f"]{low:g}" if strict_low else f"[{low:g}"
         _range += f", {high:g}]" if high is not None else ", +inf["
@@ -303,7 +303,7 @@ def _seir_projection_payload(
     except (ValueError, ArithmeticError) as e:
         # Des paramètres que le simulateur refuse (un intervalle inversé, une durée nulle) :
         # la saisie est en cause, pas le serveur. C'était un 500 (audit A6-07).
-        raise HTTPException(status_code=422, detail=f"Projection impossible avec ces paramètres : {e}")
+        raise HTTPException(status_code=422, detail=f"Projection impossible avec ces paramètres : {e}") from e
 
     d0 = None
     if start_date:
@@ -520,7 +520,8 @@ def post_seir_observed(scenario_id: str, payload: SeirObservedIn,
     """Attache une série OBSERVÉE (réelle) au SEIR - upload de points {date|jour, valeur}
     OU tirage d'un connecteur - pour la superposer au graphe et calibrer le modèle dessus.
     Stockée par scénario (scenario_settings.seir_observed_json). Au moins 3 points."""
-    import seir_model, data_connectors
+    import seir_model
+    import data_connectors
     pts: list[dict] = []
     source, label = "upload", payload.label
     if payload.connector_id and payload.connector_variable:
@@ -529,7 +530,7 @@ def post_seir_observed(scenario_id: str, payload: SeirObservedIn,
         try:
             rows = data_connectors.fetch_series(payload.connector_id, prm)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"connecteur: {e}")
+            raise HTTPException(status_code=400, detail=f"connecteur: {e}") from e
         for r in rows:
             v = seir_model._num_or_none(r.get(payload.connector_variable))
             if v is not None and r.get("date"):

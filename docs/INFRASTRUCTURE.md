@@ -243,6 +243,16 @@ blocs `location = /health` et `location = /embed-info` du site ne posent ni
 `X-Forwarded-For` ni `X-Forwarded-Proto`. Les régler dans le site, hors présentation, en
 ajoutant à chacun les deux `proxy_set_header` des autres blocs (ou `include proxy_params;`).
 
+**Mise à jour du 3 novembre 2026** (détail et retour arrière : `docs/ops-runbook.md`, section 25).
+Les deux lignes `nginx : ATTENTION` sont réglées : `location = /health` et `location = /embed-info`
+posent désormais `X-Real-IP`, `X-Forwarded-For` et `X-Forwarded-Proto` comme les autres blocs.
+ufw est actif (entrées refusées par défaut, 22, 80 et 443 ouverts, sorties permises), SSH
+n'accepte plus que les clés (`/etc/ssh/sshd_config.d/10-literev-keys-only.conf`), les paquets
+d'apprentissage automatique que rien n'importait (torch, CUDA, transformers) ont quitté le venv,
+la base est sauvegardée chaque nuit à 02:30 UTC (`scripts/literev_backup.sh`, unités
+`scripts/systemd/literev-backup.*`) et la revue vivante de minuit tourne avec l'interpréteur du
+venv (elle échouait depuis au moins le 1er novembre avec le `python3` du système).
+
 ### CORS
 
 Le navigateur appelle l'API sur l'origine du site (`/api`), sans CORS. La liste ne sert

@@ -13,10 +13,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.search import (  # noqa: E402
+import main
+from api.search import (
     OPENALEX_MAX_OPERATORS,
     OPENALEX_SPLIT_MAX_PARTS,
     URL_QUERY_MAX_ENCODED,
@@ -26,8 +26,8 @@ from api.search import (  # noqa: E402
     _split_boolean,
     _url_encoded_len,
 )
-from search_tables import ensure_search_tables  # noqa: E402
-from test_a_long_query_is_split_not_cut import _EmptySources, _Resp  # noqa: E402
+from search_tables import ensure_search_tables
+from test_a_long_query_is_split_not_cut import _EmptySources, _Resp
 
 #: Sixty exposures and a virus block: about 63 operators, short enough for one URL.
 _EXP = [f"exposure{i:02d}" for i in range(60)]

@@ -1,4 +1,5 @@
-import os, sys, json
+import os
+import sys
 from sqlalchemy import create_engine, text
 
 url = os.environ.get("DB_URL") or os.environ.get("DATABASE_URL")
@@ -12,7 +13,7 @@ def q(conn, sql, params=None):
 with eng.connect() as c:
     print("== VERSION =="); print(q(c,"select version()")[0][0])
     try:
-        print("== EXTENSIONS ==");
+        print("== EXTENSIONS ==")
         for r in q(c,"select extname, extversion from pg_extension order by 1"): print(" ",r[0],r[1])
     except Exception as e: print("ext err",e)
 

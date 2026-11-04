@@ -19,8 +19,8 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.subsets import NOISE_CLUSTER, plan_subset  # noqa: E402
+import main
+from api.subsets import NOISE_CLUSTER, plan_subset
 
 SID = "usr-mapsorder-0001"
 KEY = {"X-API-Key": "test-write-key"}

@@ -16,9 +16,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main  # noqa: E402
-from api.pipeline import _crossref_year, _pubmed_authors, _pubmed_year  # noqa: E402
-from search_tables import ensure_search_tables  # noqa: E402
+import main
+from api.pipeline import _crossref_year, _pubmed_authors, _pubmed_year
+from search_tables import ensure_search_tables
 
 
 def _article(pubdate: str = "", article_date: str = "", authors: int = 0):

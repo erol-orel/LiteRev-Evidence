@@ -19,10 +19,10 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import text
 
-import main  # noqa: E402
-from api.search import (  # noqa: E402
+import main
+from api.search import (
     FACET_WIDEN_MAX_CHARS,
     OPENAIRE_MAX_OPERATORS,
     URL_QUERY_MAX_ENCODED,
@@ -35,7 +35,7 @@ from api.search import (  # noqa: E402
     _widen_boolean_for_or_facets,
 )
 
-from search_tables import ensure_search_tables  # noqa: E402
+from search_tables import ensure_search_tables
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
