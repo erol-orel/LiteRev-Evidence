@@ -104,6 +104,9 @@ import {
 } from "./lib/searchText";
 import type { SearchResult } from "./types/search";
 import { AccessKeyScreen } from "./components/AccessKeyScreen";
+import { Backdrop } from "./components/Backdrop";
+import { moveFocusAmongTabs } from "./lib/a11y";
+import { useEscape } from "./lib/useEscape";
 
 // Les cinq listes de filtres GESICA (type de source, maladie, type de scénario, zone,
 // catégorie de preuve) ont été retirées de la page de recherche : elles filtraient des
@@ -913,7 +916,7 @@ function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefre
           {/* Couverture texte intégral (fusion de l'ancien panneau "Couverture textuelle") */}
           {fulltextStats && (
             <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-forest-400">
-              <span>{t("stats.fulltextLabel")} <span className="text-blue-300 font-semibold">{fulltextStats.corpus.docs_with_fulltext.toLocaleString()}</span> / {corpusStats.totalDocuments.toLocaleString()} <span className="text-white/40">({fulltextStats.corpus.fulltext_coverage_pct.toFixed(1)}%)</span></span>
+              <span>{t("stats.fulltextLabel")} <span className="text-blue-300 font-semibold">{fulltextStats.corpus.docs_with_fulltext.toLocaleString()}</span> / {corpusStats.totalDocuments.toLocaleString()} <span className="text-muted">({fulltextStats.corpus.fulltext_coverage_pct.toFixed(1)}%)</span></span>
               <span>{t("stats.abstractOnlyLabel")} <span className="text-white/70 font-semibold">{fulltextStats.corpus.docs_abstract_only.toLocaleString()}</span></span>
               {typeof fulltextStats.corpus.duplicates === "number" && fulltextStats.corpus.duplicates > 0 && (
                 <span>{t("stats.duplicatesLabel")} <span className="text-white/70 font-semibold">{fulltextStats.corpus.duplicates.toLocaleString()}</span></span>
@@ -943,7 +946,7 @@ function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefre
                       <div key={r.label}>
                         <div className="flex items-center justify-between text-xs mb-0.5">
                           <span className="text-white/70">{r.label}</span>
-                          <span className="font-mono text-white/60">{r.value.toLocaleString()} <span className="text-white/30">({Math.round(r.value / tot * 100)}%)</span></span>
+                          <span className="font-mono text-white/60">{r.value.toLocaleString()} <span className="text-faint">({Math.round(r.value / tot * 100)}%)</span></span>
                         </div>
                         <div className="h-1.5 w-full rounded-full bg-white/5 overflow-hidden">
                           <div className={`h-full rounded-full bg-gradient-to-r ${r.cls}`} style={{ width: `${Math.round(r.value / tot * 100)}%` }} />
@@ -990,7 +993,7 @@ function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefre
                     <div key={r.source}>
                       <div className="flex items-center justify-between text-xs mb-0.5">
                         <span className="text-white/70 capitalize">{r.source}</span>
-                        <span className="font-mono"><span className="text-blue-300">{r.ft.toLocaleString()}</span><span className="text-white/30"> / {r.total.toLocaleString()}</span></span>
+                        <span className="font-mono"><span className="text-blue-300">{r.ft.toLocaleString()}</span><span className="text-faint"> / {r.total.toLocaleString()}</span></span>
                       </div>
                       <div className="h-1.5 w-full rounded-full bg-white/5 overflow-hidden flex">
                         <div className="h-full bg-blue-400 transition-all" style={{ width: `${Math.round((r.ft / maxVal) * 100)}%` }} title={t("stats.fulltextBarTitle")} />
@@ -1165,7 +1168,7 @@ function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefre
                     <div className="flex items-center gap-3 text-[10px] shrink-0">
                       <span className="text-brand-300">{included} {t("stats.included")}</span>
                       <span className="text-red-400">{excluded} {t("stats.excluded")}</span>
-                      <span className="text-white/35">{pending} {t("stats.pending")}</span>
+                      <span className="text-faint">{pending} {t("stats.pending")}</span>
                       <span className="text-white/50 font-mono">{total} {t("stats.total")}</span>
                     </div>
                   </div>
@@ -1174,11 +1177,11 @@ function StatsView({ corpusStats, fulltextStats, scenarios, statsByYear, onRefre
                     <div className="h-full bg-red-500/60 transition-all" style={{width:`${pctExcluded}%`}}/>
                     <div className="h-full bg-white/10 transition-all" style={{width:`${pctPending}%`}}/>
                   </div>
-                  <div className="flex gap-3 mt-1 text-[9px] text-white/30">
+                  <div className="flex gap-3 mt-1 text-[9px] text-faint">
                     <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-brand-500 inline-block"/>{t("stats.includedPct")} {pctIncluded}%</span>
                     <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-red-500/60 inline-block"/>{t("stats.excludedPct")} {pctExcluded}%</span>
                     <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-white/10 inline-block"/>{t("stats.pendingPct")} {pctPending}%</span>
-                    {s.kappa_score != null && <span className="ml-auto text-white/40">{t("stats.kappa")} <span className="font-mono">{s.kappa_score.toFixed(2)}</span></span>}
+                    {s.kappa_score != null && <span className="ml-auto text-muted">{t("stats.kappa")} <span className="font-mono">{s.kappa_score.toFixed(2)}</span></span>}
                   </div>
                 </div>
               );
@@ -1352,6 +1355,9 @@ function ScenariosView({
       <div key={scenario.id} data-testid="scenario-card" data-scenario-id={scenario.id} className={`rounded-3xl border p-5 shadow-xl transition ${
         hasArticles ? "border-white/10 bg-white/5" : "border-white/5 bg-white/2 opacity-60"
       }`}>
+        {/* The whole header opens the card for a mouse; the keyboard and a screen reader use
+            the chevron button at its end, which says what it does and whether it is open. */}
+        {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- a mouse shortcut for the chevron button below */}
         <div
           className="flex items-start gap-3 cursor-pointer"
           onClick={() => setExpandedId(isExpanded ? null : scenario.id)}
@@ -1408,37 +1414,44 @@ function ScenariosView({
                   <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onPopulateUserScenario(scenario.id)); }}
                     disabled={cardAction.busyOn(scenario.id)}
                     className="rounded-xl border border-forest-500/30 px-2 py-1 text-[10px] text-forest-300 hover:bg-forest-500/10 transition disabled:opacity-50"
-                    title={t("scenarios.ingestArticlesTooltip")}>
+                    title={t("scenarios.ingestArticlesTooltip")} aria-label={t("scenarios.ingestArticlesTooltip")}>
                     {cardAction.busyOn(scenario.id) ? <RotateCcw size={11} className="animate-spin" /> : <Zap size={11} />}
                   </button>
                 )}
                 {onReplaySearch && (
                   <button type="button" onClick={(e) => { e.stopPropagation(); const saved = savedSearches.find(ss => ss.id === scenario.id); if (saved) onReplaySearch(saved); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/40 hover:text-white hover:bg-white/10 transition" title={t("scenarios.replaySearchTooltip")}>↻</button>
+                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-muted hover:text-white hover:bg-white/10 transition" title={t("scenarios.replaySearchTooltip")} aria-label={t("scenarios.replaySearchTooltip")}>↻</button>
                 )}
                 {onAssignFolder && (
                   <button type="button" onClick={(e) => { e.stopPropagation(); setAssigningScenarioId(scenario.id); }}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-white hover:bg-white/10 transition" title={t("scenarios.assignFolderTooltip")}><FolderOpen size={11} /></button>
+                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-white hover:bg-white/10 transition" title={t("scenarios.assignFolderTooltip")} aria-label={t("scenarios.assignFolderTooltip")}><FolderOpen size={11} /></button>
                 )}
                 {onTogglePin && (
                   <button type="button" onClick={(e) => { e.stopPropagation(); void cardAction.runOn(scenario.id, () => onTogglePin(scenario.id)); }}
                     disabled={cardAction.busyOn(scenario.id)}
-                    className={`rounded-xl border px-2 py-1 text-[10px] transition disabled:opacity-50 ${user?.pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-white/30 hover:text-gold-300 hover:bg-white/10"}`}
-                    title={user?.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
+                    className={`rounded-xl border px-2 py-1 text-[10px] transition disabled:opacity-50 ${user?.pinned ? "border-gold-400/30 text-gold-400 hover:bg-gold-500/10" : "border-white/10 text-faint hover:text-gold-300 hover:bg-white/10"}`}
+                    aria-pressed={!!user?.pinned}
+                    title={user?.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}
+                    aria-label={user?.pinned ? t("scenarios.unpinTooltip") : t("scenarios.pinTooltip")}>★</button>
                 )}
                 {onDeleteSearch && (
                   <button type="button" onClick={(e) => { e.stopPropagation(); deleteFromCard(scenario); }}
                     disabled={cardAction.busyOn(scenario.id)}
-                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")}>✕</button>
+                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>
                 )}
               </>
             )}
             {!isUser && onDeleteSearch && (
               <button type="button" onClick={(e) => { e.stopPropagation(); deleteFromCard(scenario); }}
                 disabled={cardAction.busyOn(scenario.id)}
-                className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-white/30 hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")}>✕</button>
+                className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-red-400 hover:border-red-500/20 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>
             )}
-            {isExpanded ? <ChevronUp size={16} className="text-forest-500" /> : <ChevronDown size={16} className="text-forest-500" />}
+            <button type="button" aria-expanded={isExpanded}
+              aria-label={t(isExpanded ? "a11y.collapseScenario" : "a11y.expandScenario")}
+              onClick={(e) => { e.stopPropagation(); setExpandedId(isExpanded ? null : scenario.id); }}
+              className="rounded-lg text-forest-500 hover:text-white">
+              {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </button>
           </div>
         </div>
         <ActionError error={cardAction.errorOn(scenario.id)} className="mt-2 block pl-12" />
@@ -1456,13 +1469,13 @@ function ScenariosView({
                   style={{ borderColor: f.color + '60', backgroundColor: f.color + '20', color: f.color }}>{f.name}</button>
               ))}
               <button type="button" onClick={(e) => { e.stopPropagation(); setAssigningScenarioId(null); setFolderError(null); }}
-                className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-white/30 hover:text-white transition">{t("common.cancel")}</button>
+                className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-faint hover:text-white transition">{t("common.cancel")}</button>
             </div>
             {/* Créer un dossier ET y placer ce scénario en un clic */}
             <div className="flex items-center gap-2 pt-2 border-t border-white/10">
               <input type="text" value={newFolderName} onChange={e => setNewFolderName(e.target.value)} onClick={e => e.stopPropagation()}
-                placeholder={t("scenarios.newFolderPlaceholder")}
-                className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white placeholder-white/30 focus:outline-none focus:border-brand-400" />
+                placeholder={t("scenarios.newFolderPlaceholder")} aria-label={t("scenarios.newFolderName")}
+                className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white placeholder-faint focus:outline-none focus:border-brand-400" />
               <button type="button" disabled={!newFolderName.trim()}
                 onClick={async (e) => {
                   e.stopPropagation();
@@ -1492,7 +1505,7 @@ function ScenariosView({
             {pipelineStatuses[scenario.id].overall_status !== 'error' && (
               // Le nombre d'articles de la carte est une copie mise à jour par étapes
               // pendant la recherche : le dire, plutôt que laisser lire un total.
-              <span className="text-[11px] text-white/40">· {t("scenarios.pipelineCountsProvisional")}</span>
+              <span className="text-[11px] text-muted">· {t("scenarios.pipelineCountsProvisional")}</span>
             )}
           </div>
         )}
@@ -1552,7 +1565,7 @@ function ScenariosView({
           <div className="mt-2 flex items-center gap-2 pl-12">
             <RotateCcw size={10} className="text-brand-400 animate-spin shrink-0" />
             <span className="text-xs text-brand-300">{t("scenarios.searchRunning")}</span>
-            <span className="text-[11px] text-white/40">· {t("scenarios.pipelineCountsProvisional")}</span>
+            <span className="text-[11px] text-muted">· {t("scenarios.pipelineCountsProvisional")}</span>
           </div>
         )}
 
@@ -1562,7 +1575,7 @@ function ScenariosView({
                 plutôt que sur la carte fermée. L'adresse du poste qui l'a créée ne s'affiche
                 plus ici : elle ne se lit que par la clé d'administration, dans le moniteur. */}
             {user?.created_at && (
-              <p className="text-[11px] text-white/35 font-mono">
+              <p className="text-[11px] text-faint font-mono">
                 {t("scenarios.createdOn")
                   .replace("{date}", new Date(user.created_at).toLocaleString())}
               </p>
@@ -1670,13 +1683,14 @@ function ScenariosView({
       {/* Chercher parmi les scénarios */}
       <div className="flex items-center gap-2 flex-wrap">
         <div className="relative flex-1 min-w-[240px]">
-          <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-white/30" />
+          <Search size={13} aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 text-white/30" />
           <input
             type="search"
             value={scenarioQuery}
             onChange={e => setScenarioQuery(e.target.value)}
             placeholder={t("scenarios.searchPlaceholder")}
-            className="w-full rounded-xl border border-white/10 bg-white/5 pl-9 pr-3 py-2 text-xs text-white placeholder:text-white/30 focus:border-brand-500/40 focus:outline-none"
+            aria-label={t("scenarios.searchPlaceholder")}
+            className="w-full rounded-xl border border-white/10 bg-white/5 pl-9 pr-3 py-2 text-xs text-white placeholder:text-faint focus:border-brand-500/40 focus:outline-none"
           />
         </div>
         {(["all", "review", "predictive"] as const).map(k => (
@@ -1684,6 +1698,7 @@ function ScenariosView({
             key={k}
             type="button"
             onClick={() => setKindFilter(k)}
+            aria-pressed={kindFilter === k}
             className={`rounded-xl border px-3 py-1.5 text-xs transition ${
               kindFilter === k
                 ? "border-brand-500/40 bg-brand-500/15 text-brand-200"
@@ -1697,7 +1712,7 @@ function ScenariosView({
         ))}
         {scenarioTerms.length > 0 && (
           <>
-            <span className="text-[11px] text-white/45 font-mono">
+            <span className="text-[11px] text-muted font-mono">
               {t("scenarios.searchMatches")
                 .replace("{n}", String(matchingScenarios))
                 .replace("{total}", String(totalScenarios))}
@@ -1705,7 +1720,7 @@ function ScenariosView({
             <button
               type="button"
               onClick={() => setScenarioQuery('')}
-              className="text-[11px] text-white/40 hover:text-white/70 underline underline-offset-2"
+              className="text-[11px] text-muted hover:text-white/70 underline underline-offset-2"
             >
               {t("scenarios.searchClear")}
             </button>
@@ -1713,7 +1728,7 @@ function ScenariosView({
         )}
       </div>
       {scenarioTerms.length > 0 && matchingScenarios === 0 && (
-        <p className="rounded-2xl border border-white/10 bg-white/3 px-4 py-6 text-center text-xs text-white/40">
+        <p className="rounded-2xl border border-white/10 bg-white/3 px-4 py-6 text-center text-xs text-muted">
           {t("scenarios.searchNoMatch").replace("{q}", scenarioQuery.trim())}
         </p>
       )}
@@ -1753,7 +1768,8 @@ function ScenariosView({
                   value={newFolderName}
                   onChange={e => setNewFolderName(e.target.value)}
                   placeholder={t("scenarios.newFolderName")}
-                  className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-white placeholder-white/30 focus:outline-none focus:border-brand-400"
+                  aria-label={t("scenarios.newFolderName")}
+                  className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-white placeholder-faint focus:outline-none focus:border-brand-400"
                 />
                 <input
                   type="color"
@@ -1761,6 +1777,7 @@ function ScenariosView({
                   onChange={e => setNewFolderColor(e.target.value)}
                   className="w-10 h-9 rounded-xl border border-white/10 bg-white/5 cursor-pointer"
                   title={t("scenarios.folderColorTitle")}
+                  aria-label={t("scenarios.folderColorTitle")}
                 />
               </div>
               {folderError && <p className="text-[11px] text-rose-300">{folderError}</p>}
@@ -1783,7 +1800,7 @@ function ScenariosView({
                 >
                   {t("common.create")}
                 </button>
-                <button type="button" onClick={() => { setShowNewFolderDialog(false); setFolderError(null); }} className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-white/40 hover:text-white transition">
+                <button type="button" onClick={() => { setShowNewFolderDialog(false); setFolderError(null); }} className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-muted hover:text-white transition">
                   {t("common.cancel")}
                 </button>
               </div>
@@ -1799,10 +1816,10 @@ function ScenariosView({
                 <div className="flex items-center justify-between">
                   {editingFolderId === folder.id ? (
                     <div className="flex gap-2 flex-1">
-                      <input type="text" value={editFolderName} onChange={e => setEditFolderName(e.target.value)} className="flex-1 rounded-xl border border-white/10 bg-white/5 px-2 py-1 text-sm text-white focus:outline-none focus:border-brand-400" />
-                      <input type="color" value={editFolderColor} onChange={e => setEditFolderColor(e.target.value)} className="w-8 h-8 rounded border border-white/10 bg-white/5 cursor-pointer" />
+                      <input type="text" value={editFolderName} onChange={e => setEditFolderName(e.target.value)} aria-label={t("scenarios.newFolderName")} className="flex-1 rounded-xl border border-white/10 bg-white/5 px-2 py-1 text-sm text-white focus:outline-none focus:border-brand-400" />
+                      <input type="color" value={editFolderColor} onChange={e => setEditFolderColor(e.target.value)} aria-label={t("scenarios.folderColorTitle")} title={t("scenarios.folderColorTitle")} className="w-8 h-8 rounded border border-white/10 bg-white/5 cursor-pointer" />
                       <button type="button" disabled={folderAction.busyOn(folder.id)} onClick={() => { if (!onRenameFolder) return; void folderAction.runOn(folder.id, async () => { await onRenameFolder(folder.id, editFolderName, editFolderColor); setEditingFolderId(null); }); }} className="rounded-xl bg-brand-500/20 border border-brand-500/30 px-2 py-1 text-xs text-brand-300 disabled:opacity-50">OK</button>
-                      <button type="button" onClick={() => setEditingFolderId(null)} className="rounded-xl border border-white/10 px-2 py-1 text-xs text-white/30">✕</button>
+                      <button type="button" onClick={() => setEditingFolderId(null)} aria-label={t("common.cancel")} className="rounded-xl border border-white/10 px-2 py-1 text-xs text-faint">✕</button>
                     </div>
                   ) : (
                     <h3 className="text-sm font-semibold flex items-center gap-1.5" style={{ color: folder.color }}>
@@ -1812,19 +1829,19 @@ function ScenariosView({
                   )}
                   {editingFolderId !== folder.id && (
                     <div className="flex gap-1">
-                      <button type="button" onClick={() => { setEditingFolderId(folder.id); setEditFolderName(folder.name); setEditFolderColor(folder.color); }} className="rounded-lg border border-white/10 px-2 py-1 text-xs text-white/30 hover:text-white transition" title={t("scenarios.renameTooltip")}>✏</button>
+                      <button type="button" onClick={() => { setEditingFolderId(folder.id); setEditFolderName(folder.name); setEditFolderColor(folder.color); }} className="rounded-lg border border-white/10 px-2 py-1 text-xs text-faint hover:text-white transition" title={t("scenarios.renameTooltip")} aria-label={t("scenarios.renameTooltip")}>✏</button>
                       <button type="button" disabled={folderAction.busyOn(folder.id)}
                         onClick={() => {
                           if (!onDeleteFolder || !confirmFolderDelete(folder)) return;
                           void folderAction.runOn(folder.id, () => onDeleteFolder(folder.id));
                         }}
-                        className="rounded-lg border border-white/10 px-2 py-1 text-xs text-white/30 hover:text-red-400 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")}>✕</button>
+                        className="rounded-lg border border-white/10 px-2 py-1 text-xs text-faint hover:text-red-400 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>
                     </div>
                   )}
                 </div>
                 <ActionError error={folderAction.errorOn(folder.id)} className="block" />
                 {folderScenarios.length === 0 && (
-                  <p className="text-xs text-white/30 italic">{t("scenarios.noScenarioInFolder")}</p>
+                  <p className="text-xs text-faint italic">{t("scenarios.noScenarioInFolder")}</p>
                 )}
                 {folderScenarios.map(s => (
                   renderScenarioCard(s)
@@ -1847,7 +1864,7 @@ function ScenariosView({
               dédupliqué des scénarios sauvegardés (cf. recentScenarios). */}
           {recentScenarios.length > 0 && (
             <div className="space-y-2">
-              <h3 className="text-xs font-semibold text-white/40 uppercase tracking-widest">{t("scenarios.recentSearches")}</h3>
+              <h3 className="text-xs font-semibold text-muted uppercase tracking-widest">{t("scenarios.recentSearches")}</h3>
               {recentScenarios.map(s => (
                 renderScenarioCard(s)
               ))}
@@ -2738,6 +2755,10 @@ export default function App() {
   // Saving a search as a scenario answers in its dialog: the dialog closed at once and a
   // refused save went to the console.
   const saveAction = useAction(() => saveAsScenario());
+  const closeSaveDialog = () => { setShowSaveDialog(false); setSaveSearchName(""); saveAction.clear(); };
+  // Escape closes the two dialogs of the page, the way their close and Cancel buttons do.
+  useEscape(showDemo, () => setShowDemo(false));
+  useEscape(showSaveDialog, closeSaveDialog);
 
   async function saveAsScenario() {
     if (!query.trim()) return;
@@ -2905,7 +2926,8 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-6">
+            {/* Wraps at phone width: in one row the toolbar ran 150 px past a 390 px screen. */}
+            <div className="flex min-w-0 flex-wrap items-center gap-3 sm:gap-6">
               {/* The demo video (docs/demo-video.md), served under /demo/ by the build. */}
               <button
                 type="button"
@@ -2915,12 +2937,14 @@ export default function App() {
                 <PlayCircle size={14} />
                 {t("header.demoVideo")}
               </button>
-              <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 p-0.5 text-xs" title={t("header.languageLabel")}>
+              <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 p-0.5 text-xs" title={t("header.languageLabel")}
+                role="group" aria-label={t("header.languageLabel")}>
                 {(["fr", "en"] as const).map((l) => (
                   <button
                     key={l}
                     type="button"
                     onClick={() => setLang(l)}
+                    aria-pressed={lang === l}
                     className={`rounded-lg px-2 py-1 font-semibold transition ${
                       lang === l ? "bg-pill text-onpill" : "text-white/50 hover:text-white"
                     }`}
@@ -2955,8 +2979,8 @@ export default function App() {
                   <RotateCcw size={12} className="animate-spin text-amber-300 shrink-0" />
                   <span className="font-medium">{a.kind === "pipeline" ? t("activity.pipelineRunning") : t("activity.searchRunning")}</span>
                   <span className="truncate max-w-[28rem] text-white/80">«{a.query}»</span>
-                  {a.step && <span className="text-white/45">· {t("activity.step")} {a.step}</span>}
-                  <span className="text-white/45">· {t("activity.provisional")}</span>
+                  {a.step && <span className="text-muted">· {t("activity.step")} {a.step}</span>}
+                  <span className="text-muted">· {t("activity.provisional")}</span>
                   <button type="button" onClick={() => openActivity(a)} className="ml-auto rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/80 hover:bg-white/10">
                     {a.scenario_id === currentSearchSid ? t("activity.viewResults") : t("activity.openScenario")}
                   </button>
@@ -2970,17 +2994,24 @@ export default function App() {
                   <button type="button" onClick={() => openActivity(a)} className="ml-auto rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-white/80 hover:bg-white/10">
                     {a.scenario_id === currentSearchSid ? t("activity.viewResults") : t("activity.openScenario")}
                   </button>
-                  <button type="button" onClick={() => setFinishedActivity((prev) => prev.filter((x) => x.scenario_id !== a.scenario_id))} className="text-white/40 hover:text-white/80" aria-label="close">×</button>
+                  <button type="button" onClick={() => setFinishedActivity((prev) => prev.filter((x) => x.scenario_id !== a.scenario_id))} className="text-muted hover:text-white/80" aria-label={t("a11y.dismiss")}>×</button>
                 </div>
               ))}
             </div>
           )}
 
-          <div className="mt-6 flex gap-1 rounded-2xl border border-white/10 bg-forest-900/60 p-1 w-fit">
+          {/* The pages, as tabs: a screen reader hears which one is open, the arrow keys move
+              along them, and the bar wraps at phone width instead of running off the screen. */}
+          <div role="tablist" aria-label={t("a11y.mainTabs")}
+            className="mt-6 flex max-w-full flex-wrap gap-1 rounded-2xl border border-white/10 bg-forest-900/60 p-1 w-fit">
             {tabs.map((tab) => (
               <button
                 key={tab.id}
                 type="button"
+                role="tab"
+                aria-selected={activeTab === tab.id}
+                tabIndex={activeTab === tab.id ? 0 : -1}
+                onKeyDown={moveFocusAmongTabs}
                 onClick={() => setActiveTab(tab.id)}
                   className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm transition ${
                   activeTab === tab.id
@@ -3001,19 +3032,16 @@ export default function App() {
       <AdminMonitor />
 
       {showDemo && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={t("header.demoVideoTitleShort")}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
-          onClick={() => setShowDemo(false)}
-        >
+        <Backdrop onClose={() => setShowDemo(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="demo-dialog-title"
             className="w-full max-w-5xl rounded-2xl border border-white/10 bg-forest-950 p-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center justify-between gap-4">
-              <h2 className="text-sm font-semibold text-white">
+              <h2 id="demo-dialog-title" className="text-sm font-semibold text-white">
                 {demoMinutes
                   ? t("header.demoVideoTitle").replace("{minutes}", String(demoMinutes))
                   : t("header.demoVideoTitleShort")}
@@ -3039,7 +3067,12 @@ export default function App() {
                 setDemoMinutes(Number.isFinite(seconds) && seconds > 0 ? Math.max(1, Math.round(seconds / 60)) : null);
               }}
               className="w-full rounded-xl bg-black"
-            />
+            >
+              {/* The subtitles the recording writes beside the video (docs/demo-video.md),
+                  offered in the player's menu and off by default. */}
+              <track kind="captions" src={`/demo/literev-demo-${lang}.vtt`} srcLang={lang}
+                label={t("header.demoVideoSubtitles")} />
+            </video>
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-white/50">
               <span>{t("header.demoVideoNote")}</span>
               <a
@@ -3052,7 +3085,7 @@ export default function App() {
               </a>
             </div>
           </div>
-        </div>
+        </Backdrop>
       )}
 
       <main className="mx-auto max-w-[1380px] px-6 py-8">
@@ -3150,6 +3183,7 @@ export default function App() {
                             type="range"
                             min={minYear} max={maxYear}
                             value={yearRange[0]}
+                            aria-label={t("a11y.yearFrom")}
                             onChange={(e) => {
                               const v = Number(e.target.value);
                               if (v <= yearRange[1]) setYearRange([v, yearRange[1]]);
@@ -3161,6 +3195,7 @@ export default function App() {
                             type="range"
                             min={minYear} max={maxYear}
                             value={yearRange[1]}
+                            aria-label={t("a11y.yearTo")}
                             onChange={(e) => {
                               const v = Number(e.target.value);
                               if (v >= yearRange[0]) setYearRange([yearRange[0], v]);
@@ -3171,11 +3206,11 @@ export default function App() {
                         </div>
                       );
                     })()}
-                    <div className="flex justify-between text-[10px] text-white/30 mt-1">
+                    <div className="flex justify-between text-[10px] text-faint mt-1">
                       <span>{yearSliderBounds(filterOptions?.year).min}</span>
                       <span>{yearSliderBounds(filterOptions?.year).max}</span>
                     </div>
-                    <p className="mt-2 text-[10px] leading-snug text-white/35">{t("search.yearsHint")}</p>
+                    <p className="mt-2 text-[10px] leading-snug text-faint">{t("search.yearsHint")}</p>
                   </div>
                   )}
                 </div>
@@ -3202,6 +3237,7 @@ export default function App() {
                     onBlur={() => { void askScoringQuestion(query); }}
                     onKeyDown={(e) => e.key === "Enter" && handleSearch()}
                     placeholder={t("search.queryPlaceholder")}
+                    aria-label={t("a11y.searchQuery")}
                     className="min-h-14 flex-1 rounded-2xl border border-white/10 bg-forest-950/80 px-4 text-white outline-none placeholder:text-forest-500 focus:border-brand-400"
                   />
                   <button
@@ -3276,7 +3312,7 @@ export default function App() {
                     className="mt-0.5 h-4 w-4 accent-brand-400 shrink-0"
                   />
                   <span>
-                    <span>{t("search.excludePreprints")}</span>
+                    {t("search.excludePreprints")}
                     <span className="block text-forest-500 mt-0.5">{t("search.excludePreprintsHint")}</span>
                   </span>
                 </label>
@@ -3303,6 +3339,7 @@ export default function App() {
                             key={c}
                             type="button"
                             onClick={() => setCombinator(c)}
+                            aria-pressed={combinator === c}
                             className={`rounded-full border px-2 py-0.5 transition ${
                               combinator === c
                                 ? "border-brand-400/60 bg-brand-500/20 text-brand-300"
@@ -3375,6 +3412,7 @@ export default function App() {
                                 }
                                 onKeyDown={(e) => e.key === "Enter" && handleSearch()}
                                 placeholder={t("search.subQueryPlaceholder")}
+                                aria-label={t("search.subQueryPlaceholder")}
                                 className="min-w-0 flex-1 rounded-xl border border-white/10 bg-forest-950/80 px-3 py-2 text-sm text-white outline-none placeholder:text-forest-500 focus:border-brand-400"
                               />
                               <button
@@ -3423,7 +3461,7 @@ export default function App() {
                   <div className="mt-3 rounded-2xl border border-brand-400/20 bg-brand-400/5 p-3 text-xs">
                     <div className="flex items-center gap-2 text-brand-300/80">
                       <span>{t("search.facetBreakdown")}</span>
-                      {facetPreviewLoading && <span className="text-white/40">{t("search.translating")}</span>}
+                      {facetPreviewLoading && <span className="text-muted">{t("search.translating")}</span>}
                     </div>
                     <div className="mt-1.5 space-y-0.5 text-forest-300">
                       {facetPreview.facets.map((f, idx) => (
@@ -3473,7 +3511,7 @@ export default function App() {
                   <div className="mt-3 rounded-2xl border border-brand-400/20 bg-brand-400/5 p-3">
                     <div className="flex items-center gap-2 text-xs text-brand-300/80">
                       <span>{t("search.booleanQuery")}</span>
-                      {translatingQuery && <span className="text-white/40">{t("search.translating")}</span>}
+                      {translatingQuery && <span className="text-muted">{t("search.translating")}</span>}
                     </div>
                     {booleanStrategy?.general && (
                       <code className="mt-1.5 block break-words font-mono text-xs text-white/80">
@@ -3497,10 +3535,10 @@ export default function App() {
                     <div className="flex flex-wrap items-center gap-2 text-xs text-brand-300/80">
                       <span>{t("search.scoringQuestion")}</span>
                       {scoringQuestionLoading && (
-                        <span className="text-white/40">{t("search.scoringQuestionWriting")}</span>
+                        <span className="text-muted">{t("search.scoringQuestionWriting")}</span>
                       )}
                       {scoringQuestion && !scoringQuestionLoading && (
-                        <span className="text-[10px] text-white/35">
+                        <span className="text-[10px] text-faint">
                           {questionByReviewer
                             ? t("search.scoringQuestionByReviewer")
                             : t("search.scoringQuestionByModel")}
@@ -3536,6 +3574,7 @@ export default function App() {
                           value={questionDraft}
                           onChange={e => setQuestionDraft(e.target.value)}
                           rows={4}
+                          aria-label={t("search.scoringQuestion")}
                           className="w-full rounded-xl border border-white/15 bg-white/[0.03] p-2 text-[12px]
                                      leading-5 text-white/85 outline-none focus:border-brand-400/50"
                         />
@@ -3566,7 +3605,7 @@ export default function App() {
                         {scoringQuestion}
                       </p>
                     ) : null}
-                    <p className="mt-1.5 text-[11px] text-white/40 leading-5">
+                    <p className="mt-1.5 text-[11px] text-muted leading-5">
                       {t(crossEncoderOn ? "search.scoringQuestionHint" : "search.scoringQuestionHintSemantic")}
                     </p>
                   </div>
@@ -3639,7 +3678,7 @@ export default function App() {
                   <div className="rounded-3xl border border-brand-400/20 bg-white/5 p-6">
                     <div className="flex items-center justify-between">
                       <p className="text-sm font-semibold text-white">{t("search.buildingCorpus")}</p>
-                      <span className="font-mono text-xs text-white/40">{searchElapsed}s</span>
+                      <span className="font-mono text-xs text-muted">{searchElapsed}s</span>
                     </div>
                     <ul className="mt-4 space-y-2.5">
                       {steps.map((s, i) => (
@@ -3653,9 +3692,9 @@ export default function App() {
                               <span className="h-1.5 w-1.5 rounded-full bg-white/20" />
                             )}
                           </span>
-                          <span className={s.done ? "text-white/40 line-through decoration-white/20" : s.active ? "text-white" : "text-white/40"}>
+                          <span className={s.done ? "text-muted line-through decoration-white/20" : s.active ? "text-white" : "text-muted"}>
                             {s.label}
-                            {s.hint && <span className="ml-1.5 text-emerald-300/70">· {s.hint}</span>}
+                            {s.hint && <span className="ml-1.5 text-emerald-300/70 tabular-nums">· {s.hint}</span>}
                           </span>
                         </li>
                       ))}
@@ -3664,7 +3703,7 @@ export default function App() {
                     {includeLive && (searchCachedSources?.length ?? 0) > 0 && (
                       <p className="mt-3 text-[11px] text-brand-300/80">
                         {t("search.sourcesFromCache").replace("{n}", String(searchCachedSources!.length))}
-                        <span className="text-white/35"> · {searchCachedSources!.join(", ")}</span>
+                        <span className="text-faint"> · {searchCachedSources!.join(", ")}</span>
                       </p>
                     )}
                     {/* Détail live par source pendant la fédération */}
@@ -3672,12 +3711,14 @@ export default function App() {
                       <div className="mt-3 flex flex-wrap gap-1.5">
                         {srcEntries.map(([src, n]) => (
                           <span key={src} className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2 py-0.5 text-[10px] text-emerald-300/80">
-                            {src}: <span className="font-semibold">{n as number}</span>
+                            {/* Figures of one width: the counts climb while the sources answer,
+                                and proportional digits made every chip jitter. */}
+                            {src}: <span className="font-semibold tabular-nums">{n as number}</span>
                           </span>
                         ))}
                       </div>
                     )}
-                    <p className="mt-4 text-[11px] leading-snug text-white/30">
+                    <p className="mt-4 text-[11px] leading-snug text-faint">
                       {t("search.resultsWillAppear")}
                     </p>
                   </div>
@@ -3754,7 +3795,7 @@ export default function App() {
                           <>
                             {localEntries.length > 0 && (
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[10px] text-white/25 uppercase tracking-wider">{t("search.localBase")}</span>
+                                <span className="text-[10px] text-faint uppercase tracking-wider">{t("search.localBase")}</span>
                                 {localEntries.map(([src, count]) => (
                                   <span key={src} className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-xs text-white/50">
                                     {src}: <span className="font-semibold text-white/70">{count}</span>
@@ -3780,7 +3821,7 @@ export default function App() {
                       })()}
                       {(searchFulltextDocs != null || searchAbstractDocs != null) && (
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[10px] text-white/25 uppercase tracking-wider">{t("search.content")}</span>
+                          <span className="text-[10px] text-faint uppercase tracking-wider">{t("search.content")}</span>
                           <span className="rounded-lg border border-brand-500/20 bg-brand-500/10 px-2 py-0.5 text-xs text-brand-300">
                             {t("search.fulltext")} <span className="font-semibold">{(searchFulltextDocs ?? 0).toLocaleString()}</span>
                           </span>
@@ -3808,23 +3849,27 @@ export default function App() {
                   {/* Modal de sauvegarde comme scénario */}
                   {showSaveDialog && (
                     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-                      <div className="w-full max-w-md rounded-3xl border border-gold-400/30 bg-[rgb(var(--surface))] p-6 shadow-2xl">
-                        <h3 className="text-lg font-bold text-white mb-1">{t("search.saveAsScenario")}</h3>
-                        <p className="text-sm text-white/60 mb-4">{t("search.saveDialogDesc")}</p>
+                      <div role="dialog" aria-modal="true" aria-labelledby="save-dialog-title" aria-describedby="save-dialog-desc"
+                        className="w-full max-w-md rounded-3xl border border-gold-400/30 bg-[rgb(var(--surface))] p-6 shadow-2xl">
+                        <h3 id="save-dialog-title" className="text-lg font-bold text-white mb-1">{t("search.saveAsScenario")}</h3>
+                        <p id="save-dialog-desc" className="text-sm text-white/60 mb-4">{t("search.saveDialogDesc")}</p>
                         <input
                           type="text"
                           value={saveSearchName}
                           onChange={e => setSaveSearchName(e.target.value)}
                           onKeyDown={e => { if (e.key === "Enter") void saveAction.run(); }}
                           placeholder={query}
+                          aria-labelledby="save-dialog-title"
                           className="w-full rounded-2xl border border-white/10 bg-forest-950/80 px-4 py-3 text-white outline-none placeholder:text-forest-500 focus:border-gold-400 mb-4"
+                          // The dialog was just opened to type this name: the focus goes there.
+                          // eslint-disable-next-line jsx-a11y/no-autofocus
                           autoFocus
                         />
                         <ActionError error={saveAction.error} className="mb-3 block" />
                         <div className="flex gap-3 justify-end">
                           <button
                             type="button"
-                            onClick={() => { setShowSaveDialog(false); setSaveSearchName(""); saveAction.clear(); }}
+                            onClick={closeSaveDialog}
                             className="rounded-xl border border-white/10 px-4 py-2 text-sm text-white/60 hover:text-white transition"
                           >
                             {t("common.cancel")}
@@ -3854,6 +3899,7 @@ export default function App() {
                         key={val}
                         type="button"
                         onClick={() => { setSortBy(val); setPage(1); }}
+                        aria-pressed={sortBy === val}
                         className={`rounded-full border px-2.5 py-1 text-xs transition ${
                           sortBy === val
                             ? "border-brand-400/60 bg-brand-500/20 text-brand-300"

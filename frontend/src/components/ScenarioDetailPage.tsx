@@ -17,6 +17,7 @@ import { chartColors, useResolvedTheme } from "../theme/ThemeProvider";
 import { buildBriefHtml } from "../lib/briefPdf";
 import { CrossEncoderContext, crossEncoderOnIn, useCrossEncoderOn } from "../lib/crossEncoder";
 import { useAction } from "../lib/useAction";
+import { isActivationKey, moveFocusAmongTabs } from "../lib/a11y";
 import { ActionError } from "./ActionError";
 import {
   ArrowLeft, Brain,
@@ -481,7 +482,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
             <span className="text-xs font-semibold text-brand-300 uppercase tracking-wider">
               {t("scenarioDetail.queries.scenarioQuery")}
             </span>
-            <span className="text-[10px] text-white/35">
+            <span className="text-[10px] text-faint">
               {t("scenarioDetail.queries.queryChars")
                 .replace("{chars}", (detail.combined_query || detail.query || "").length.toLocaleString())}
             </span>
@@ -502,7 +503,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
               cette ligne, deux requêtes s'affichent l'une au-dessus de l'autre sans dire
               laquelle les bases reçoivent. */}
           {plan?.query && plan.query !== (detail.combined_query || detail.query || "") && (
-            <p className="text-[11px] text-white/45 leading-5">
+            <p className="text-[11px] text-muted leading-5">
               {t("scenarioDetail.queries.strategyIsWhatIsSent")}
             </p>
           )}
@@ -521,7 +522,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
             </span>
             {strategy?.scoring_question && (
               <>
-                <span className="text-[10px] text-white/35">
+                <span className="text-[10px] text-faint">
                   {t("scenarioDetail.queries.queryChars")
                     .replace("{chars}", strategy.scoring_question.length.toLocaleString())}
                 </span>
@@ -567,7 +568,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
               </div>
             )}
           </div>
-          <p className="text-[11px] text-white/45 leading-5">
+          <p className="text-[11px] text-muted leading-5">
             {t(ceOn ? "scenarioDetail.queries.scoringQuestionHint" : "scenarioDetail.queries.scoringQuestionHintSemantic")}
           </p>
           {qEditing ? (
@@ -576,10 +577,11 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                 value={qDraft}
                 onChange={e => setQDraft(e.target.value)}
                 rows={5}
+                aria-label={t("scenarioDetail.queries.scoringQuestion")}
                 className="w-full rounded-xl border border-white/15 bg-white/[0.03] p-2 text-[12px]
                            leading-5 text-white/85 outline-none focus:border-brand-400/50"
               />
-              <p className="text-[11px] text-white/40 leading-5">
+              <p className="text-[11px] text-muted leading-5">
                 {t("scenarioDetail.queries.scoringQuestionEditHint")}
               </p>
               <div className="flex gap-2">
@@ -607,7 +609,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
               {strategy.scoring_question}
             </p>
           ) : (
-            <p className="text-[11px] text-white/40 leading-5">
+            <p className="text-[11px] text-muted leading-5">
               {t(ceOn ? "scenarioDetail.queries.scoringQuestionNone" : "scenarioDetail.queries.scoringQuestionNoneSemantic")
                 .replace("{chars}", (strategy?.general || detail.query || "").length.toLocaleString())}
             </p>
@@ -650,7 +652,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
               {t("scenarioDetail.queries.combinedTitle")} ({detail.facets.length})
             </span>
           </div>
-          <p className="text-[11px] text-white/45 leading-4">{t("scenarioDetail.queries.combinedHint")}</p>
+          <p className="text-[11px] text-muted leading-4">{t("scenarioDetail.queries.combinedHint")}</p>
           <div className="space-y-1.5">
             {detail.facets.map((f, i) => (
               <div key={i} className="flex items-start gap-2">
@@ -668,7 +670,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                     : f.op === "and" ? t("search.interShort") : t("search.unionShort")}
                 </span>
                 <code className="text-xs text-brand-200 font-mono break-all leading-5">{f.text}</code>
-                <span className="shrink-0 mt-0.5 text-[10px] text-white/35">
+                <span className="shrink-0 mt-0.5 text-[10px] text-faint">
                   {f.kind === "boolean" ? t("scenarioDetail.queries.facetBoolean") : t("scenarioDetail.queries.facetNatural")}
                 </span>
               </div>
@@ -676,7 +678,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
           </div>
           {detail.combined_query && (
             <div className="border-t border-white/10 pt-2">
-              <span className="text-[10px] uppercase tracking-wider text-white/40">{t("scenarioDetail.queries.combinedExpression")}</span>
+              <span className="text-[10px] uppercase tracking-wider text-muted">{t("scenarioDetail.queries.combinedExpression")}</span>
               <code className="mt-1 block break-words font-mono text-xs text-gold-200">{detail.combined_query}</code>
             </div>
           )}
@@ -705,7 +707,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                   className="text-brand-400 hover:text-brand-300 text-[9px] font-mono"
                   title={t("scenarioDetail.queries.openInPubmed")}
                 >PubMed</a>
-                <span className="text-white/20">|</span>
+                <span aria-hidden="true" className="text-white/20">|</span>
                 <a
                   href={`https://scholar.google.com/scholar?q=${encodeURIComponent(q)}`}
                   target="_blank"
@@ -713,7 +715,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                   className="text-brand-400 hover:text-brand-300 text-[9px] font-mono"
                   title={t("scenarioDetail.queries.openInScholar")}
                 >Scholar</a>
-                <span className="text-white/20">|</span>
+                <span aria-hidden="true" className="text-white/20">|</span>
                 <a
                   href={`https://europepmc.org/search?query=${encodeURIComponent(q)}`}
                   target="_blank"
@@ -724,7 +726,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
               </div>
             </div>
           )) : (
-            <p className="text-xs text-white/35 italic">{t("scenarioDetail.queries.noBooleanQuery")}</p>
+            <p className="text-xs text-faint italic">{t("scenarioDetail.queries.noBooleanQuery")}</p>
           )}
         </div>
       </div>
@@ -745,7 +747,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
               </div>
             </div>
           )) : (
-            <p className="text-xs text-white/35 italic">{t("scenarioDetail.queries.noNlQuery")}</p>
+            <p className="text-xs text-faint italic">{t("scenarioDetail.queries.noNlQuery")}</p>
           )}
         </div>
       </div>
@@ -803,7 +805,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
           </div>
           {strategyError && <p className="text-xs text-rose-400">{strategyError}</p>}
           {strategyLoading && !strategy && (
-            <p className="text-xs text-white/40">{t("scenarioDetail.queries.strategyLoading")}</p>
+            <p className="text-xs text-muted">{t("scenarioDetail.queries.strategyLoading")}</p>
           )}
           {/* Une requête sauvegardée en langage naturel a été TRADUITE avant d'interroger
               les bases : c'est cette traduction, ci-dessous, qui a défini le corpus. */}
@@ -839,12 +841,13 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                       value={draft}
                       onChange={e => setDraft(e.target.value)}
                       rows={8}
+                      aria-label={t("scenarioDetail.queries.generalQuery")}
                       spellCheck={false}
                       className="w-full rounded-lg border border-violet-500/25 bg-[rgb(var(--surface))] p-2
                                  font-mono text-[11px] leading-5 text-violet-100 outline-none
                                  focus:border-violet-400/50"
                     />
-                    <p className="text-[11px] text-white/45 leading-5">
+                    <p className="text-[11px] text-muted leading-5">
                       {t("scenarioDetail.queries.strategyEditHint")}
                     </p>
                     <div className="flex items-center gap-2">
@@ -859,7 +862,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                         {saving ? <Loader2 size={10} className="animate-spin inline" />
                                 : t("scenarioDetail.queries.strategySave")}
                       </button>
-                      <span className="text-[10px] text-white/35">
+                      <span className="text-[10px] text-faint">
                         {t("scenarioDetail.queries.queryChars").replace("{chars}", draft.length.toLocaleString())}
                       </span>
                     </div>
@@ -1019,7 +1022,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                      title={t("scenarioDetail.queries.corpusTooltip")}>
                   {t("scenarioDetail.queries.corpusPrefix")} <span className="font-semibold text-white">{liveData.corpus_total.toLocaleString()}</span> {t("scenarioDetail.queries.corpusDocuments")}
                   {" · "}<span className="text-brand-300">{(liveData.corpus_above_threshold ?? 0).toLocaleString()} {t("scenarioDetail.queries.corpusAboveThresholdPrefix")} {liveData.threshold ?? DEFAULT_SIMILARITY_THRESHOLD}</span>
-                  {" "}<span className="text-white/40">{t("scenarioDetail.queries.corpusLexicalNote")}</span>
+                  {" "}<span className="text-muted">{t("scenarioDetail.queries.corpusLexicalNote")}</span>
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -1034,6 +1037,7 @@ function QueriesSection({ detail, scenarioId }: { detail: ScenarioDetail; scenar
                     key={val}
                     type="button"
                     onClick={() => setLiveSort(val)}
+                    aria-pressed={liveSort === val}
                     className={`rounded-full border px-2 py-0.5 transition ${
                       liveSort === val
                         ? "border-brand-400/60 bg-brand-500/20 text-brand-300"
@@ -1106,7 +1110,7 @@ function ArticleSourceLink({ a, label }: { a?: ProvArticle | null; label?: strin
     <span className="inline-flex items-center gap-1 text-[10px] text-brand-300/80 hover:text-brand-300">
       <FileText size={9} /> {resolvedLabel} : {text}
       {typeof a.citation_count === 'number' && a.citation_count > 0 && (
-        <span className="text-white/30">· {a.citation_count} {t("scenarioDetail.articleSourceLink.citations")}</span>
+        <span className="text-faint">· {a.citation_count} {t("scenarioDetail.articleSourceLink.citations")}</span>
       )}
     </span>
   );
@@ -1181,17 +1185,17 @@ function SpecEditor({ scenarioId, spec, onApplied }: { scenarioId: string; spec:
   return (
     <div className="rounded-2xl border border-white/8 bg-white/3 p-4 space-y-3">
       <button onClick={() => setOpen(o => !o)} className="w-full flex items-center justify-between">
-        <span className="text-[10px] font-bold uppercase tracking-wider text-white/35 flex items-center gap-1.5">
+        <span className="text-[10px] font-bold uppercase tracking-wider text-faint flex items-center gap-1.5">
           <Sliders size={12} /> {t("scenarioDetail.specEditor.title")}
         </span>
-        {open ? <ChevronUp size={14} className="text-white/40" /> : <ChevronDown size={14} className="text-white/40" />}
+        {open ? <ChevronUp size={14} className="text-muted" /> : <ChevronDown size={14} className="text-muted" />}
       </button>
       {open && (
         <div className="space-y-3">
-          <p className="text-[11px] text-white/45">{t("scenarioDetail.specEditor.subtitle")}</p>
+          <p className="text-[11px] text-muted">{t("scenarioDetail.specEditor.subtitle")}</p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block">
-              <span className="text-[10px] text-white/40 uppercase tracking-wider">{t("scenarioDetail.specEditor.algorithm")}</span>
+              <span className="text-[10px] text-muted uppercase tracking-wider">{t("scenarioDetail.specEditor.algorithm")}</span>
               <select value={family} onChange={e => setFamily(e.target.value)}
                 className="mt-1 w-full rounded-lg bg-forest-950/60 border border-white/10 px-2 py-1.5 text-xs text-white">
                 {familyOptions.map(f => (
@@ -1200,7 +1204,7 @@ function SpecEditor({ scenarioId, spec, onApplied }: { scenarioId: string; spec:
               </select>
             </label>
             <label className="block">
-              <span className="text-[10px] text-white/40 uppercase tracking-wider">{t("scenarioDetail.specEditor.taskType")}</span>
+              <span className="text-[10px] text-muted uppercase tracking-wider">{t("scenarioDetail.specEditor.taskType")}</span>
               <select value={taskType} onChange={e => setTaskType(e.target.value)}
                 className="mt-1 w-full rounded-lg bg-forest-950/60 border border-white/10 px-2 py-1.5 text-xs text-white">
                 {TASK_TYPE_OPTIONS.map(tt => <option key={tt} value={tt}>{t(`scenarioDetail.specEditor.task_${tt}`)}</option>)}
@@ -1208,16 +1212,17 @@ function SpecEditor({ scenarioId, spec, onApplied }: { scenarioId: string; spec:
             </label>
           </div>
           <div>
-            <span className="text-[10px] text-white/40 uppercase tracking-wider">{t("scenarioDetail.specEditor.variables")} ({remainingCount})</span>
+            <span className="text-[10px] text-muted uppercase tracking-wider">{t("scenarioDetail.specEditor.variables")} ({remainingCount})</span>
             <div className="mt-1.5 space-y-1">
               {feats.map(f => {
                 const gone = f.machine_name ? removed.has(f.machine_name) : false;
                 return (
                   <div key={f.machine_name} className={`flex items-center gap-2 text-[11px] rounded-lg px-2 py-1 border ${gone ? "border-rose-500/20 bg-rose-500/5" : "border-white/8 bg-white/2"}`}>
-                    <span className={`flex-1 truncate ${gone ? "line-through text-white/40" : "text-white/70"}`} title={f.name || f.machine_name}>{f.name || f.machine_name}</span>
-                    <span className="text-[9px] text-white/30 font-mono">{f.dtype}</span>
-                    <button onClick={() => toggleRemove(f.machine_name)} className="text-white/40 hover:text-rose-300"
-                      title={gone ? t("scenarioDetail.specEditor.restore") : t("scenarioDetail.specEditor.remove")}>
+                    <span className={`flex-1 truncate ${gone ? "line-through text-muted" : "text-white/70"}`} title={f.name || f.machine_name}>{f.name || f.machine_name}</span>
+                    <span className="text-[9px] text-faint font-mono">{f.dtype}</span>
+                    <button onClick={() => toggleRemove(f.machine_name)} className="text-muted hover:text-rose-300"
+                      title={gone ? t("scenarioDetail.specEditor.restore") : t("scenarioDetail.specEditor.remove")}
+                      aria-label={`${gone ? t("scenarioDetail.specEditor.restore") : t("scenarioDetail.specEditor.remove")} ${f.name || f.machine_name}`}>
                       {gone ? <RotateCcw size={12} /> : <X size={12} />}
                     </button>
                   </div>
@@ -1226,18 +1231,20 @@ function SpecEditor({ scenarioId, spec, onApplied }: { scenarioId: string; spec:
               {added.map((a, i) => (
                 <div key={`add-${i}`} className="flex items-center gap-2 text-[11px] rounded-lg px-2 py-1 border border-brand-500/25 bg-brand-500/5">
                   <span className="flex-1 truncate text-brand-200" title={a.name}>{a.name}</span>
-                  <span className="text-[9px] text-white/30 font-mono">{a.dtype}</span>
+                  <span className="text-[9px] text-faint font-mono">{a.dtype}</span>
                   <span className="text-[9px] text-brand-300/60">{t("scenarioDetail.specEditor.new")}</span>
-                  <button onClick={() => setAdded(prev => prev.filter((_, j) => j !== i))} className="text-white/40 hover:text-rose-300"><X size={12} /></button>
+                  <button onClick={() => setAdded(prev => prev.filter((_, j) => j !== i))} className="text-muted hover:text-rose-300"
+                    aria-label={`${t("scenarioDetail.specEditor.remove")} ${a.name}`}><X size={12} /></button>
                 </div>
               ))}
             </div>
           </div>
           <div className="flex flex-wrap items-end gap-2">
             <input value={addName} onChange={e => setAddName(e.target.value)} placeholder={t("scenarioDetail.specEditor.newVarName")}
+              aria-label={t("scenarioDetail.specEditor.newVarName")}
               onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); addFeature(); } }}
               className="flex-1 min-w-[120px] rounded-lg bg-forest-950/60 border border-white/10 px-2 py-1.5 text-xs text-white" />
-            <select value={addDtype} onChange={e => setAddDtype(e.target.value)}
+            <select value={addDtype} onChange={e => setAddDtype(e.target.value)} aria-label={t("a11y.variableType")}
               className="rounded-lg bg-forest-950/60 border border-white/10 px-2 py-1.5 text-xs text-white">
               {DTYPE_OPTIONS.map(d => <option key={d} value={d}>{d}</option>)}
             </select>
@@ -1319,10 +1326,10 @@ function ForecastPanel({ run }: { run: ModelRun }) {
   return (
     <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2.5">
       <div className="flex items-center justify-between flex-wrap gap-2">
-        <span className="text-[10px] text-white/35 uppercase tracking-wider flex items-center gap-1">
+        <span className="text-[10px] text-faint uppercase tracking-wider flex items-center gap-1">
           <TrendingUp size={11} /> {t("scenarioDetail.model.forecastTitle")}
         </span>
-        <span className="text-[10px] text-white/40">
+        <span className="text-[10px] text-muted">
           {t("scenarioDetail.model.forecastHorizon")}: {s.horizon ?? Hf} · {run.metrics?.rmse != null ? `RMSE ${Number(run.metrics.rmse).toFixed(2)}` : ""}
           {typeof mape === "number" ? ` · MAPE ${mape.toFixed(1)}%` : ""}
         </span>
@@ -1338,7 +1345,7 @@ function ForecastPanel({ run }: { run: ModelRun }) {
         {/* forward forecast */}
         <path d={line(foreLineStart, foreLineStartIdx)} fill="none" stroke="#38bdf8" strokeWidth={1.6} strokeDasharray="4 2" />
       </svg>
-      <div className="flex items-center justify-between text-[9px] text-white/30 font-mono">
+      <div className="flex items-center justify-between text-[9px] text-faint font-mono">
         <span>{firstDate}</span><span>{seamDate}</span><span>{lastDate}</span>
       </div>
       <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[9px]">
@@ -1622,10 +1629,10 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
         <div className="rounded-2xl border border-white/8 bg-white/2 px-5 py-8 text-center space-y-2">
           {failed
             ? <AlertTriangle size={22} className="mx-auto text-rose-300/70" />
-            : <TrendingUp size={22} className="mx-auto text-white/25" />}
+            : <TrendingUp size={22} aria-hidden="true" className="mx-auto text-white/25" />}
           <p className="text-sm font-medium text-white/70">
             {failed ? t("scenarioDetail.seirTab.loadFailed") : t("scenarioDetail.seirTab.notApplicableTitle")}</p>
-          <p className="text-[12px] text-white/45 max-w-md mx-auto leading-relaxed">
+          <p className="text-[12px] text-muted max-w-md mx-auto leading-relaxed">
             {failed ? loadError : seirReasonText(proj, t)}</p>
           {failed && (
             <button onClick={() => setReloadKey(k => k + 1)}
@@ -1639,23 +1646,23 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
         {!failed && (
           <div className="rounded-2xl border border-white/8 bg-white/2 p-4 space-y-3">
             <div>
-              <p className="text-[10px] uppercase tracking-wider text-white/40">{t("scenarioDetail.seirTab.manualTitle")}</p>
-              <p className="text-[11px] text-white/45 leading-relaxed mt-1">{t("scenarioDetail.seirTab.manualHint")}</p>
+              <p className="text-[10px] uppercase tracking-wider text-muted">{t("scenarioDetail.seirTab.manualTitle")}</p>
+              <p className="text-[11px] text-muted leading-relaxed mt-1">{t("scenarioDetail.seirTab.manualHint")}</p>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
               {_SEIR_MANUAL_KEYS.map(k => (
                 <label key={k} className="space-y-1 block">
-                  <span className="text-white/45">{_SEIR_PARAM_LABEL[k] ?? k}</span>
+                  <span className="text-muted">{_SEIR_PARAM_LABEL[k] ?? k}</span>
                   <input type="number" step="any" value={edits[k] ?? ""}
                     placeholder={_SEIR_MANUAL_PLACEHOLDER[k] ?? ""}
                     onChange={e => setEdits(prev => ({ ...prev, [k]: e.target.value }))}
                     className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono outline-none focus:border-brand-400/50" />
                 </label>
               ))}
-              <label className="space-y-1 block"><span className="text-white/45">{t("scenarioDetail.seir.population")}</span>
+              <label className="space-y-1 block"><span className="text-muted">{t("scenarioDetail.seir.population")}</span>
                 <input type="number" step="any" value={popEdit} onChange={e => setPopEdit(e.target.value)}
                   className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono outline-none focus:border-brand-400/50" /></label>
-              <label className="space-y-1 block"><span className="text-white/45">{t("scenarioDetail.seirTab.initialInfected")}</span>
+              <label className="space-y-1 block"><span className="text-muted">{t("scenarioDetail.seirTab.initialInfected")}</span>
                 <input type="number" step="any" value={i0Edit} onChange={e => setI0Edit(e.target.value)}
                   className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono outline-none focus:border-brand-400/50" /></label>
             </div>
@@ -1665,7 +1672,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
                 className="rounded-lg border border-brand-400/30 bg-brand-400/10 px-3 py-1.5 text-[11px] text-brand-100 disabled:opacity-40 hover:bg-brand-400/20">
                 {busy ? t("scenarioDetail.seirTab.recomputing") : t("scenarioDetail.seirTab.runManual")}
               </button>
-              <span className="text-[10px] text-white/30">{t("scenarioDetail.seirTab.manualRequired")}</span>
+              <span className="text-[10px] text-faint">{t("scenarioDetail.seirTab.manualRequired")}</span>
             </div>
           </div>
         )}
@@ -1825,7 +1832,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
             <span className="rounded-lg bg-brand-500/15 border border-brand-500/30 text-brand-300 px-2.5 py-1 text-sm font-bold font-mono">{model}</span>
             {proj.disease && <span className="text-sm text-white/70">{proj.disease}</span>}
           </div>
-          <p className="text-[11px] text-white/40 mt-1">{t("scenarioDetail.seirTab.compartments")}: <span className="font-mono text-white/60">{compartments}</span></p>
+          <p className="text-[11px] text-muted mt-1">{t("scenarioDetail.seirTab.compartments")}: <span className="font-mono text-white/60">{compartments}</span></p>
         </div>
         <div className="text-right text-[11px] text-white/50">
           {/* L'export Excel - qui contient désormais la feuille « SEIR parameters » -
@@ -1838,16 +1845,16 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
           </button>
           <ActionError error={exportError} className="mb-1 block" />
           <p>{t("scenarioDetail.seir.population")}: <span className="font-mono text-white/80">{fmtPop(proj.population)}</span>{proj.geography ? ` · ${proj.geography}` : ""}</p>
-          <p className="text-white/35">{proj.n_samples} {t("scenarioDetail.seir.draws")}</p>
+          <p className="text-faint">{proj.n_samples} {t("scenarioDetail.seir.draws")}</p>
         </div>
       </div>
 
       <div className="rounded-2xl border border-white/8 bg-white/2 p-4">
-        <p className="text-[10px] uppercase tracking-wider text-white/40 mb-2">{t("scenarioDetail.seirTab.equations")}</p>
+        <p className="text-[10px] uppercase tracking-wider text-muted mb-2">{t("scenarioDetail.seirTab.equations")}</p>
         <div className="font-mono text-[13px] text-white/80 space-y-1 overflow-x-auto">
           {eqs.map((e, i) => <div key={i}>{e}</div>)}
         </div>
-        <p className="text-[10px] text-white/35 mt-2 leading-relaxed">
+        <p className="text-[10px] text-faint mt-2 leading-relaxed">
           β = {t("scenarioDetail.seirTab.beta")}, σ = 1/{t("scenarioDetail.seirTab.incubation")}, γ = 1/{t("scenarioDetail.seirTab.infectious")}
           {model.includes("D") ? `, f = ${t("scenarioDetail.seirTab.cfr")}` : ""}{model.endsWith("S") ? `, ω = 1/${t("scenarioDetail.seirTab.immunity")}` : ""}
           {model.includes("V") ? `, ν = ${t("scenarioDetail.seirTab.vaccination")}` : ""}{model.includes("Q") ? `, κ = ${t("scenarioDetail.seirTab.quarantine")}` : ""}
@@ -1857,14 +1864,14 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
       <div className="rounded-2xl border border-white/5 bg-white/2 p-3">
         <div className="flex flex-wrap gap-1.5">
           {availableSeries.map(k => (
-            <button key={k} type="button" onClick={() => setSeries(k)}
+            <button key={k} type="button" onClick={() => setSeries(k)} aria-pressed={activeSeries === k}
               className={`rounded-full px-2 py-0.5 text-[10px] border transition ${activeSeries === k ? "border-white/30 bg-white/10 text-white" : "border-white/10 text-white/50 hover:bg-white/5"}`}>{seriesLabel[k]}</button>
           ))}
         </div>
         {band && <SeirBandChart band={band} dates={proj.dates ?? []} color={_SEIR_COLOR[activeSeries]} lang={lang} yUnit={seriesUnit[activeSeries]}
           observed={proj.observed && proj.observed.column === activeSeries ? proj.observed.points : undefined} observedColor="#f472b6" />}
         {proj.observed && (
-          <p className="text-[9px] text-white/35 mt-1">
+          <p className="text-[9px] text-faint mt-1">
             <span className="inline-block w-2 h-2 rounded-full bg-pink-400 mr-1 align-middle" />
             {t("scenarioDetail.seirTab.observedLegend")}{proj.observed.column !== activeSeries ? ` (${seriesLabel[proj.observed.column as SeirSeriesKey] ?? proj.observed.column})` : ""}
             {proj.observed.fit_r2 != null ? ` · R²=${proj.observed.fit_r2}` : ""}
@@ -1877,22 +1884,22 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
                 (payload plus ancien, champ retiré côté serveur) faisait donc tomber
                 TOUT l'onglet SEIR dans l'ErrorBoundary - un panneau d'erreur à la
                 place du modèle, pour une statistique manquante. On affiche « - ». */}
-            <div><div className="text-white/40">{t("scenarioDetail.seir.peakPrevalence")}</div><div className="font-mono text-white/80">{_med(sm.peak_prevalence) != null ? fmtPop(_med(sm.peak_prevalence)!) : "-"}</div></div>
-            <div><div className="text-white/40">{t("scenarioDetail.seir.peakDay")}</div><div className="font-mono text-white/80">{_med(sm.peak_prevalence_day) != null ? `${lang === "fr" ? "J" : "D"}${_med(sm.peak_prevalence_day)}` : "-"}</div></div>
-            <div><div className="text-white/40">{t("scenarioDetail.seir.attackRate")}</div><div className="font-mono text-white/80">{_med(sm.attack_rate) != null ? `${(_med(sm.attack_rate)! * 100).toFixed(1)}%` : "-"}</div></div>
-            <div><div className="text-white/40">{t("scenarioDetail.seir.deaths")}</div><div className="font-mono text-white/80">{_med(sm.total_deaths) ?? "-"}</div></div>
+            <div><div className="text-muted">{t("scenarioDetail.seir.peakPrevalence")}</div><div className="font-mono text-white/80">{_med(sm.peak_prevalence) != null ? fmtPop(_med(sm.peak_prevalence)!) : "-"}</div></div>
+            <div><div className="text-muted">{t("scenarioDetail.seir.peakDay")}</div><div className="font-mono text-white/80">{_med(sm.peak_prevalence_day) != null ? `${lang === "fr" ? "J" : "D"}${_med(sm.peak_prevalence_day)}` : "-"}</div></div>
+            <div><div className="text-muted">{t("scenarioDetail.seir.attackRate")}</div><div className="font-mono text-white/80">{_med(sm.attack_rate) != null ? `${(_med(sm.attack_rate)! * 100).toFixed(1)}%` : "-"}</div></div>
+            <div><div className="text-muted">{t("scenarioDetail.seir.deaths")}</div><div className="font-mono text-white/80">{_med(sm.total_deaths) ?? "-"}</div></div>
             {(_med(sm.total_vaccinated) ?? 0) > 0 && (
-              <div><div className="text-white/40">{t("scenarioDetail.seir.totalVaccinated")}</div><div className="font-mono text-teal-300">{fmtPop(_med(sm.total_vaccinated)!)}</div></div>)}
+              <div><div className="text-muted">{t("scenarioDetail.seir.totalVaccinated")}</div><div className="font-mono text-teal-300">{fmtPop(_med(sm.total_vaccinated)!)}</div></div>)}
             {(_med(sm.peak_quarantine) ?? 0) > 0 && (
-              <div><div className="text-white/40">{t("scenarioDetail.seir.peakQuarantine")}</div><div className="font-mono text-amber-300">{fmtPop(_med(sm.peak_quarantine)!)}</div></div>)}
+              <div><div className="text-muted">{t("scenarioDetail.seir.peakQuarantine")}</div><div className="font-mono text-amber-300">{fmtPop(_med(sm.peak_quarantine)!)}</div></div>)}
           </div>
         )}
       </div>
 
       <div className="rounded-2xl border border-white/8 bg-white/2 p-4 space-y-3">
         <div className="flex items-center justify-between">
-          <p className="text-[10px] uppercase tracking-wider text-white/40">{t("scenarioDetail.seirTab.parameters")}</p>
-          <p className="text-[9px] text-white/30">{t("scenarioDetail.seirTab.editHint")}</p>
+          <p className="text-[10px] uppercase tracking-wider text-muted">{t("scenarioDetail.seirTab.parameters")}</p>
+          <p className="text-[9px] text-faint">{t("scenarioDetail.seirTab.editHint")}</p>
         </div>
         <div className="space-y-2">
           {orderedKeys.map(k => {
@@ -1902,15 +1909,16 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
               <div key={k} className="grid grid-cols-12 items-center gap-2 text-[11px] border-b border-white/5 pb-2">
                 <div className="col-span-4 sm:col-span-3">
                   <div className="text-white/80 font-medium">{_SEIR_PARAM_LABEL[k] ?? k}</div>
-                  <div className="text-[9px] text-white/35 font-mono">{_SEIR_SYMBOL[k] ?? ""}</div>
+                  <div className="text-[9px] text-faint font-mono">{_SEIR_SYMBOL[k] ?? ""}</div>
                 </div>
                 <div className="col-span-4 sm:col-span-3">
                   <input type="number" step="any" value={edits[k] ?? ""} placeholder={String(p.value)}
+                    aria-label={_SEIR_PARAM_LABEL[k] ?? k}
                     onChange={e => setEdits(prev => ({ ...prev, [k]: e.target.value }))}
                     className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono focus:border-brand-400/50 outline-none" />
                   {p.overridden && <span className="text-[8px] text-gold-300">{t("scenarioDetail.seirTab.overridden")}</span>}
                 </div>
-                <div className="col-span-4 sm:col-span-3 font-mono text-white/45">
+                <div className="col-span-4 sm:col-span-3 font-mono text-muted">
                   {p.ci_low != null && p.ci_high != null ? `[${p.ci_low}–${p.ci_high}]` : (p.n_studies ? `${p.n_studies} ${t("scenarioDetail.seir.studies")}` : "-")}
                   {p.unit ? ` ${p.unit}` : ""}
                 </div>
@@ -1923,10 +1931,10 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
           })}
         </div>
         <div className="grid grid-cols-2 gap-2 text-[11px]">
-          <label className="space-y-1 block"><span className="text-white/40">{t("scenarioDetail.seir.population")}</span>
+          <label className="space-y-1 block"><span className="text-muted">{t("scenarioDetail.seir.population")}</span>
             <input type="number" step="any" value={popEdit} placeholder={String(Math.round(proj.population ?? 0))}
               onChange={e => setPopEdit(e.target.value)} className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono outline-none focus:border-brand-400/50" /></label>
-          <label className="space-y-1 block"><span className="text-white/40">{t("scenarioDetail.seirTab.initialInfected")}</span>
+          <label className="space-y-1 block"><span className="text-muted">{t("scenarioDetail.seirTab.initialInfected")}</span>
             <input type="number" step="any" value={i0Edit} placeholder={String(Math.round(proj.initial_infected ?? 0))}
               onChange={e => setI0Edit(e.target.value)} className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono outline-none focus:border-brand-400/50" /></label>
         </div>
@@ -1935,15 +1943,15 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
         <div className="rounded-xl border border-dashed border-white/12 bg-white/2 p-3 space-y-2">
           <div className="flex items-center gap-1.5">
             <Sliders size={12} className="text-teal-300/80" />
-            <p className="text-[10px] uppercase tracking-wider text-white/45">{t("scenarioDetail.seirTab.interventions")}</p>
+            <p className="text-[10px] uppercase tracking-wider text-muted">{t("scenarioDetail.seirTab.interventions")}</p>
           </div>
-          <p className="text-[9px] text-white/30 leading-relaxed">{t("scenarioDetail.seirTab.interventionsHint")}</p>
+          <p className="text-[9px] text-faint leading-relaxed">{t("scenarioDetail.seirTab.interventionsHint")}</p>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
             {_SEIR_INTERVENTION_KEYS.map(k => {
               const cur = params[k] as SeirParamValue | undefined;
               return (
                 <label key={k} className="space-y-1 block">
-                  <span className="text-white/55">{_SEIR_PARAM_LABEL[k]} <span className="text-white/30 font-mono">{_SEIR_SYMBOL[k]}</span></span>
+                  <span className="text-white/55">{_SEIR_PARAM_LABEL[k]} <span className="text-faint font-mono">{_SEIR_SYMBOL[k]}</span></span>
                   <input type="number" step="any" min="0" value={edits[k] ?? ""}
                     placeholder={cur ? String(cur.value) : (k === "vaccine_efficacy" ? "1.0" : "0")}
                     onChange={e => setEdits(prev => ({ ...prev, [k]: e.target.value }))}
@@ -1981,18 +1989,18 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5">
             <Target size={12} className="text-pink-300/80" />
-            <p className="text-[10px] uppercase tracking-wider text-white/45">{t("scenarioDetail.seirTab.observed")}</p>
+            <p className="text-[10px] uppercase tracking-wider text-muted">{t("scenarioDetail.seirTab.observed")}</p>
           </div>
-          {proj.observed && <span className="text-[9px] text-white/40">{proj.observed.n} {t("scenarioDetail.seirTab.obsPoints")}</span>}
+          {proj.observed && <span className="text-[9px] text-muted">{proj.observed.n} {t("scenarioDetail.seirTab.obsPoints")}</span>}
         </div>
 
         {proj.observed ? (
           <div className="space-y-3">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
-              <div className="truncate"><div className="text-white/40">{t("scenarioDetail.seirTab.obsSource")}</div><div className="font-mono text-white/80 truncate" title={proj.observed.label ?? ""}>{proj.observed.label ?? proj.observed.source ?? "-"}</div></div>
-              <div><div className="text-white/40">{t("scenarioDetail.seirTab.obsSeries")}</div><div className="font-mono text-white/80">{seriesLabel[proj.observed.column as SeirSeriesKey] ?? proj.observed.column}</div></div>
-              <div><div className="text-white/40">{t("scenarioDetail.seirTab.obsFit")}</div><div className="font-mono text-white/80">{proj.observed.fit_r2 != null ? `R²=${proj.observed.fit_r2}` : "-"}</div></div>
-              <div><div className="text-white/40">{t("scenarioDetail.seirTab.obsShift")}</div><div className="font-mono text-white/80">{proj.observed.shift_days != null ? `${proj.observed.shift_days} ${lang === "fr" ? "j" : "d"}` : "-"}</div></div>
+              <div className="truncate"><div className="text-muted">{t("scenarioDetail.seirTab.obsSource")}</div><div className="font-mono text-white/80 truncate" title={proj.observed.label ?? ""}>{proj.observed.label ?? proj.observed.source ?? "-"}</div></div>
+              <div><div className="text-muted">{t("scenarioDetail.seirTab.obsSeries")}</div><div className="font-mono text-white/80">{seriesLabel[proj.observed.column as SeirSeriesKey] ?? proj.observed.column}</div></div>
+              <div><div className="text-muted">{t("scenarioDetail.seirTab.obsFit")}</div><div className="font-mono text-white/80">{proj.observed.fit_r2 != null ? `R²=${proj.observed.fit_r2}` : "-"}</div></div>
+              <div><div className="text-muted">{t("scenarioDetail.seirTab.obsShift")}</div><div className="font-mono text-white/80">{proj.observed.shift_days != null ? `${proj.observed.shift_days} ${lang === "fr" ? "j" : "d"}` : "-"}</div></div>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
               <button type="button" onClick={runCalibrate} disabled={obsBusy}
@@ -2016,9 +2024,10 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
           </div>
         ) : (
           <div className="space-y-2">
-            <p className="text-[9px] text-white/30 leading-relaxed">{t("scenarioDetail.seirTab.observedHint")}</p>
+            <p className="text-[9px] text-faint leading-relaxed">{t("scenarioDetail.seirTab.observedHint")}</p>
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-[11px]">
               <select value={obsConnector} onChange={e => { setObsConnector(e.target.value); setObsVariable(""); }}
+                aria-label={t("a11y.dataSource")}
                 className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 outline-none focus:border-teal-400/50">
                 <option value="" className="bg-slate-800">{t("scenarioDetail.seirTab.obsUpload")}</option>
                 {/* Le connecteur SEIR est exclu ICI (et seulement ici) : la série
@@ -2032,20 +2041,24 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
               </select>
               {obsConnector && (
                 <select value={obsVariable} onChange={e => setObsVariable(e.target.value)}
+                  aria-label={t("scenarioDetail.seirTab.obsVariable")}
                   className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 outline-none focus:border-teal-400/50">
                   <option value="" className="bg-slate-800">{t("scenarioDetail.seirTab.obsVariable")}</option>
                   {(connectors.find(c => c.id === obsConnector)?.variables ?? []).map(v => <option key={v.machine_name} value={v.machine_name} className="bg-slate-800">{v.label}</option>)}
                 </select>
               )}
               {obsConnector && <input value={obsRegion} onChange={e => setObsRegion(e.target.value)} placeholder={t("scenarioDetail.seirTab.obsRegion")}
+                aria-label={t("scenarioDetail.seirTab.obsRegion")}
                 className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 outline-none focus:border-teal-400/50" />}
               <select value={obsColumn} onChange={e => setObsColumn(e.target.value as SeirSeriesKey)}
+                aria-label={t("a11y.observedSeries")}
                 className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 outline-none focus:border-teal-400/50">
                 {(["incidence", "prevalence", "cumulative", "deaths"] as SeirSeriesKey[]).map(k => <option key={k} value={k} className="bg-slate-800">{seriesLabel[k]}</option>)}
               </select>
             </div>
             {!obsConnector && (
               <textarea value={obsText} onChange={e => setObsText(e.target.value)} rows={3}
+                aria-label={t("scenarioDetail.seirTab.obsUpload")}
                 placeholder={"2023-01-08, 12.4\n2023-01-15, 15.1\n2023-01-22, 18.2"}
                 className="w-full rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/90 font-mono text-[11px] outline-none focus:border-teal-400/50" />
             )}
@@ -2058,7 +2071,7 @@ function SeirModelView({ scenarioId }: { scenarioId: string }) {
         {obsError && <p className="text-[10px] text-rose-300">{obsError}</p>}
       </div>
 
-      <p className="text-[9px] text-white/25 leading-tight">{t("scenarioDetail.seirTab.note")}</p>
+      <p className="text-[9px] text-faint leading-tight">{t("scenarioDetail.seirTab.note")}</p>
     </div>
   );
 }
@@ -2082,7 +2095,7 @@ function OutcomeTemplatePicker({ scenarioId, onApplied }: { scenarioId: string; 
         <ClipboardList size={13} className="text-brand-400" />
         <span className="text-[11px] font-semibold text-white/75 uppercase tracking-wider">{t("scenarioDetail.outcomeTemplates.title")}</span>
       </div>
-      <p className="text-[10px] text-white/40 leading-snug">{t("scenarioDetail.outcomeTemplates.hint")}</p>
+      <p className="text-[10px] text-muted leading-snug">{t("scenarioDetail.outcomeTemplates.hint")}</p>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
         {templates.map(tpl => (
           <div key={tpl.id} className="rounded-xl border border-white/8 bg-white/3 p-3 space-y-1.5">
@@ -2090,9 +2103,9 @@ function OutcomeTemplatePicker({ scenarioId, onApplied }: { scenarioId: string; 
               <span className="text-[11px] font-semibold text-white/85">{tpl.name}</span>
               <span className="rounded bg-brand-500/15 text-brand-300 px-1.5 py-0.5 text-[8px] font-mono uppercase">{tpl.outcome.task_type}</span>
             </div>
-            <p className="text-[10px] text-white/45 leading-snug">{tpl.description}</p>
+            <p className="text-[10px] text-muted leading-snug">{tpl.description}</p>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[8px] font-mono text-white/30 truncate">{tpl.algorithm.family}{tpl.algorithm.quantile ? ` · q${tpl.algorithm.quantile}` : ""}</span>
+              <span className="text-[8px] font-mono text-faint truncate">{tpl.algorithm.family}{tpl.algorithm.quantile ? ` · q${tpl.algorithm.quantile}` : ""}</span>
               <button type="button" onClick={() => apply(tpl.id)} disabled={applying !== null}
                 className="flex items-center gap-1 shrink-0 rounded-lg bg-brand-600 text-white font-semibold px-2.5 py-1 text-[10px] hover:bg-brand-500 transition disabled:opacity-50">
                 {applying === tpl.id ? <Loader2 size={10} className="animate-spin" /> : <Plus size={10} />}
@@ -2403,12 +2416,12 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
               <span className={`h-1.5 w-1.5 rounded-full ${llmVars._validated ? 'bg-brand-400' : 'bg-gold-400'}`} />
               {llmVars._validated ? t("scenarioDetail.variables.specValidated") : t("scenarioDetail.variables.specToValidate")}
             </span>
-            <span className="text-white/20">·</span>
+            <span aria-hidden="true" className="text-white/20">·</span>
             <span className="flex items-center gap-1.5 text-white/60">
               <Database size={11} />
               {modelDataset?.status === 'ready' ? `${modelDataset.n_rows?.toLocaleString() ?? '?'} ${t("scenarioDetail.variables.rowsPlugged")}` : t("scenarioDetail.variables.noDataPlugged")}
             </span>
-            <span className="text-white/20">·</span>
+            <span aria-hidden="true" className="text-white/20">·</span>
             <span className="flex items-center gap-1.5 text-white/60">
               <Brain size={11} />
               {trained ? `${t("scenarioDetail.variables.modelPrefix")} ${modelRun?.family}${trainedMetricValue != null ? ` · ${modelRun?.metric} ${trainedMetricValue.toFixed(3)}` : ''}` : t("scenarioDetail.variables.modelNotTrained")}
@@ -2427,7 +2440,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
               <p className="text-[10px] font-bold uppercase tracking-wider text-gold-400">{t("scenarioDetail.variables.primaryOutcome")}</p>
               <p className="text-sm font-medium text-gold-200">{llmVars.primary_outcome.name}</p>
               <p className="text-xs text-white/55">{llmVars.primary_outcome.definition}</p>
-              <p className="text-[10px] text-white/35">{t("scenarioDetail.variables.measurement")} {llmVars.primary_outcome.measurement} - {t("scenarioDetail.variables.timeframe")} {llmVars.primary_outcome.timeframe}{llmVars.primary_outcome.unit ? ` · ${t("scenarioDetail.variables.unit")} ${llmVars.primary_outcome.unit}` : ''}</p>
+              <p className="text-[10px] text-faint">{t("scenarioDetail.variables.measurement")} {llmVars.primary_outcome.measurement} - {t("scenarioDetail.variables.timeframe")} {llmVars.primary_outcome.timeframe}{llmVars.primary_outcome.unit ? ` · ${t("scenarioDetail.variables.unit")} ${llmVars.primary_outcome.unit}` : ''}</p>
               <ArticleSourceLink a={modelSpec?.outcome?.best_article} />
             </div>
           )}
@@ -2436,7 +2449,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
           {llmVars.alert_thresholds && (
             <div className="rounded-2xl border border-white/10 bg-white/3 p-4 space-y-2.5">
               <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">
-                {t("scenarioDetail.variables.outcomeThresholdsTitle")} <span className="text-white/30 normal-case font-normal">{t("scenarioDetail.variables.outcomeThresholdsSubtitle")}</span>
+                {t("scenarioDetail.variables.outcomeThresholdsTitle")} <span className="text-faint normal-case font-normal">{t("scenarioDetail.variables.outcomeThresholdsSubtitle")}</span>
               </p>
               {(["green", "orange", "red"] as const).map((lvl) => {
                 const band0 = llmVars.alert_thresholds?.[lvl];
@@ -2460,7 +2473,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
                         {band0.range && <span className="ml-2 font-mono text-white/70">{band0.range}</span>}
                       </p>
                       {(band0.rationale || band0.description) && (
-                        <p className="text-[10px] text-white/40 leading-snug">{band0.rationale || band0.description}</p>
+                        <p className="text-[10px] text-muted leading-snug">{band0.rationale || band0.description}</p>
                       )}
                       <MoreList items={srcArts} initial={3}
                         render={(a, i) => <ArticleSourceLink key={i} a={a} label={t("scenarioDetail.common.ref")} />} />
@@ -2489,7 +2502,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
                   <tr key={i} className="hover:bg-white/1">
                     <td className="py-3 px-3">
                       <p className="font-mono text-brand-300 font-medium">{v.name}</p>
-                      {v.machine_name && <p className="text-[10px] text-white/35 font-mono mt-0.5">{t("scenarioDetail.variables.columnPrefix")} {v.machine_name}</p>}
+                      {v.machine_name && <p className="text-[10px] text-faint font-mono mt-0.5">{t("scenarioDetail.variables.columnPrefix")} {v.machine_name}</p>}
                       {v.machine_name && <ArticleSourceLink a={sourceByVar[v.machine_name]} />}
                     </td>
                     <td className="py-3 px-3">
@@ -2524,9 +2537,9 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
                             <span title={`${ev.register_name || ev.register_variable}${top ? ` - ${top}` : ""}`}
                               className="inline-flex flex-col items-center gap-0.5">
                               <span className="font-mono text-[11px] text-brand-300">
-                                {ev.register_level} <span className="text-[9px] uppercase tracking-wider text-white/35">{t("scenarioDetail.variables.evidenceRead")}</span>
+                                {ev.register_level} <span className="text-[9px] uppercase tracking-wider text-faint">{t("scenarioDetail.variables.evidenceRead")}</span>
                               </span>
-                              <span className="max-w-[120px] truncate text-[9.5px] text-white/45">{ev.register_name || ev.register_variable}</span>
+                              <span className="max-w-[120px] truncate text-[9.5px] text-muted">{ev.register_name || ev.register_variable}</span>
                             </span>
                           );
                         }
@@ -2535,12 +2548,12 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
                             <span title={t("scenarioDetail.variables.evidenceMentionedHint")}
                               className="inline-flex flex-col items-center gap-0.5">
                               <span className="font-mono text-[11px] text-white/55">
-                                {v.evidence_level ?? v.evidence_count} <span className="text-[9px] uppercase tracking-wider text-white/35">{t("scenarioDetail.variables.evidenceMentioned")}</span>
+                                {v.evidence_level ?? v.evidence_count} <span className="text-[9px] uppercase tracking-wider text-faint">{t("scenarioDetail.variables.evidenceMentioned")}</span>
                               </span>
                             </span>
                           );
                         }
-                        return <span className="text-white/25">-</span>;
+                        return <span className="text-faint">-</span>;
                       })()}
                     </td>
                     <td className="py-3 px-3 text-center">
@@ -2550,7 +2563,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
                         // feature du prédicteur (il alimente le SEIR).
                         if (v._seir_role === 'parameter') {
                           return (
-                            <span title={t("scenarioDetail.variables.tipSeirParam")} className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-white/40">
+                            <span title={t("scenarioDetail.variables.tipSeirParam")} className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-muted">
                               <span className="h-1.5 w-1.5 rounded-full bg-white/30" />{t("scenarioDetail.variables.statusSeirParam")}
                             </span>
                           );
@@ -2592,7 +2605,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
                       <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                         v.importance === 'high' ? 'bg-brand-500/15 text-brand-300' :
                         v.importance === 'medium' ? 'bg-gold-500/15 text-gold-300' :
-                        'bg-white/5 text-white/40'
+                        'bg-white/5 text-muted'
                       }`}>{v.importance}</span>
                     </td>
                   </tr>
@@ -2603,7 +2616,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
           {/* Les deux dénominateurs, dits une fois sous le tableau : « lu » se compte sur
               les articles que l'extraction a lus, « mentionné » sur les pertinents. */}
           {modelEv?.status === "ok" && (
-            <p className="text-[10px] leading-4 text-white/35">
+            <p className="text-[10px] leading-4 text-faint">
               {t("scenarioDetail.variables.evidenceNote")
                 .replace("{matched}", String(modelEv.matched))
                 .replace("{total}", String(modelEv.n_variables))
@@ -2616,7 +2629,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
           {llmVars.recommended_algorithm && (
             <div className="rounded-2xl border border-white/8 bg-white/3 p-4 space-y-2">
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.variables.recommendedAlgorithm")}</p>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.variables.recommendedAlgorithm")}</p>
                 {trained && (
                   <span className="rounded-full bg-brand-500/15 text-brand-300 px-2 py-0.5 text-[10px] font-semibold">
                     {t("scenarioDetail.variables.trainedPrefix")} {modelRun?.family}{trainedMetricValue != null ? ` · ${modelRun?.metric} ${trainedMetricValue.toFixed(3)}` : ''}
@@ -2626,7 +2639,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
               <p className="text-sm font-semibold text-white">{llmVars.recommended_algorithm.primary}</p>
               <p className="text-xs text-white/55">{llmVars.recommended_algorithm.rationale}</p>
               {llmVars.recommended_algorithm.alternatives?.length > 0 && (
-                <p className="text-[10px] text-white/35">{t("scenarioDetail.variables.alternatives")} {llmVars.recommended_algorithm.alternatives.join(', ')}</p>
+                <p className="text-[10px] text-faint">{t("scenarioDetail.variables.alternatives")} {llmVars.recommended_algorithm.alternatives.join(', ')}</p>
               )}
               <ArticleSourceLink a={modelSpec?.algorithm?.best_article} />
             </div>
@@ -2673,7 +2686,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
                 ))}
               </div>
             ) : (
-              <p className="text-xs text-white/35 italic">{t("scenarioDetail.variables.requiredSourcesEmpty")}</p>
+              <p className="text-xs text-faint italic">{t("scenarioDetail.variables.requiredSourcesEmpty")}</p>
             );
           })()}
         </div>
@@ -2694,9 +2707,12 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
           />
 
           <div
+            role="button"
+            tabIndex={0}
             onDragOver={handleDragOver}
             onDrop={handleDrop}
             onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => { if (isActivationKey(e)) fileInputRef.current?.click(); }}
             className="border-2 border-dashed border-white/10 hover:border-brand-500/30 bg-white/2 hover:bg-white/5 rounded-2xl p-6 text-center cursor-pointer transition flex flex-col items-center gap-2"
           >
             <input
@@ -2706,9 +2722,9 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
               accept=".csv,.xlsx,.xls"
               className="hidden"
             />
-            <Upload size={24} className="text-white/35" />
+            <Upload size={24} aria-hidden="true" className="text-white/35" />
             <p className="text-xs text-white/70 font-medium">{t("scenarioDetail.variables.dropHere")}</p>
-            <p className="text-[10px] text-white/35">{t("scenarioDetail.variables.acceptedFormats")}</p>
+            <p className="text-[10px] text-faint">{t("scenarioDetail.variables.acceptedFormats")}</p>
             {file && (
               <div className="mt-2 rounded-lg bg-brand-500/10 border border-brand-500/20 px-2.5 py-1 text-[11px] text-brand-300 font-mono">
                 {file.name} ({(file.size / 1024).toFixed(1)} KB)
@@ -2749,7 +2765,7 @@ function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: Scenari
                   <span>{t("scenarioDetail.variables.trainingStartedPrefix")} <strong>{t("scenarioDetail.variables.trainingStartedTab")}</strong>.</span>
                 </div>
               ) : (
-                <div className="flex items-start gap-1 text-[10px] text-white/45">
+                <div className="flex items-start gap-1 text-[10px] text-muted">
                   <Info size={10} className="shrink-0 mt-0.5" />
                   <span>{uploadResult.validation?.readiness?.reasons?.[0] ?? t("scenarioDetail.variables.insufficientData")}</span>
                 </div>
@@ -2877,7 +2893,7 @@ function YearHistogram({ distribution }: { distribution: { year: number; count: 
   }, [distribution]);
 
   if (!bars.length) {
-    return <p className="text-xs text-white/40">{t("scenarioDetail.corpus.yearHistogramEmpty")}</p>;
+    return <p className="text-xs text-muted">{t("scenarioDetail.corpus.yearHistogramEmpty")}</p>;
   }
 
   const max = Math.max(...bars.map(b => b.count), 1);
@@ -2891,7 +2907,7 @@ function YearHistogram({ distribution }: { distribution: { year: number; count: 
 
   return (
     <div className="space-y-2">
-      <div className="flex items-baseline justify-between text-[10px] text-white/40 font-mono">
+      <div className="flex items-baseline justify-between text-[10px] text-muted font-mono">
         <span>
           {t("scenarioDetail.corpus.yearHistogramSpan")
             .replace("{from}", String(from))
@@ -2927,7 +2943,7 @@ function YearHistogram({ distribution }: { distribution: { year: number; count: 
             ))}
           </div>
           <div className="h-px bg-white/10" />
-          <div className="flex gap-px text-[9px] text-white/35 font-mono">
+          <div className="flex gap-px text-[9px] text-faint font-mono">
             {bars.map(b => (
               <div key={b.year} className="flex-1 min-w-[4px] text-center overflow-visible whitespace-nowrap">
                 {labelled(b.year) ? <span className="inline-block -rotate-90 origin-center mt-3">{b.year}</span> : null}
@@ -2984,8 +3000,8 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
             {fmt("scenarioDetail.corpus.addPapersHelp", { files: 50, mb: 30 })}
           </p>
         </div>
-        <button type="button" onClick={onClose} className="text-white/40 hover:text-white/80"
-                title={t("scenarioDetail.corpus.addPapersClose")}>
+        <button type="button" onClick={onClose} className="text-muted hover:text-white/80"
+                title={t("scenarioDetail.corpus.addPapersClose")} aria-label={t("scenarioDetail.corpus.addPapersClose")}>
           <X size={14} />
         </button>
       </div>
@@ -3053,7 +3069,7 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
                   <span className="min-w-0">
                     {a.title}{a.year ? ` (${a.year})` : ""}
                     {a.metadata_from && (
-                      <span className="text-white/35"> · {t(a.metadata_from === "crossref"
+                      <span className="text-faint"> · {t(a.metadata_from === "crossref"
                         ? "scenarioDetail.corpus.addPapersFromCrossref" : "scenarioDetail.corpus.addPapersFromText")}</span>
                     )}
                     {a.error && <span className="text-rose-300/80"> · {a.error}</span>}
@@ -3131,7 +3147,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
           </p>
           <p className="text-[11px] text-white/55 leading-relaxed mt-1 max-w-[760px]">{t(K("importHelp"))}</p>
         </div>
-        <button type="button" onClick={onClose} className="text-white/40 hover:text-white/80">
+        <button type="button" onClick={onClose} className="text-muted hover:text-white/80" aria-label={t("common.close")}>
           <X size={14} />
         </button>
       </div>
@@ -3159,7 +3175,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
           {t(K("importOverwrite"))}
         </label>
         <button type="button" onClick={() => void undo()} disabled={busy !== null}
-          className="text-[11px] text-white/40 underline underline-offset-2 hover:text-white/70 disabled:opacity-50">
+          className="text-[11px] text-muted underline underline-offset-2 hover:text-white/70 disabled:opacity-50">
           {busy === "undo" ? <Loader2 size={11} className="animate-spin inline" /> : t(K("importUndo"))}
         </button>
       </div>
@@ -3170,7 +3186,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
           {report.unreadable ? (
             <>
               <p className="text-gold-300/90">{fmt("importUnreadable", { error: report.unreadable })}</p>
-              <p className="text-white/45">{fmt("importHeader", { columns: report.header.join(", ") })}</p>
+              <p className="text-muted">{fmt("importHeader", { columns: report.header.join(", ") })}</p>
               {Object.keys(report.suggested_mapping ?? {}).length > 0 && (
                 <p className="text-brand-300">{fmt("importMappingSuggested", { pairs: pairs(report.suggested_mapping) })}</p>
               )}
@@ -3182,8 +3198,8 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
               {line("importWouldAdd", c.add_and_include ?? 0, "text-brand-300")}
               {line("importAlready", c.already ?? 0, "text-white/50")}
               {line("importConflicts", c.conflict ?? 0, "text-gold-300/90")}
-              {line("importNoDecision", c.no_decision ?? 0, "text-white/45")}
-              {line("importNotInCorpus", c.not_in_corpus ?? 0, "text-white/45")}
+              {line("importNoDecision", c.no_decision ?? 0, "text-muted")}
+              {line("importNotInCorpus", c.not_in_corpus ?? 0, "text-muted")}
             </>
           )}
         </div>
@@ -3200,7 +3216,7 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
             <ul className="max-h-40 overflow-y-auto space-y-0.5 text-white/60">
               {result.conflicts.slice(0, 50).map((r) => (
                 <li key={r.id ?? r.title}>
-                  {r.title} <span className="text-white/35">({r.current_status} → {r.decision})</span>
+                  {r.title} <span className="text-faint">({r.current_status} → {r.decision})</span>
                 </li>
               ))}
             </ul>
@@ -3426,7 +3442,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
         // Voyant tri-état : vert (prêt) / ambre (en cours ou partiel) / gris (indisponible).
         type S = 'on' | 'pending' | 'off';
         const dot = (s: S) => s === 'on' ? 'bg-brand-400' : s === 'pending' ? 'bg-gold-400' : 'bg-white/20';
-        const txt = (s: S) => s === 'on' ? 'text-forest-400' : s === 'pending' ? 'text-gold-300' : 'text-white/25';
+        const txt = (s: S) => s === 'on' ? 'text-forest-400' : s === 'pending' ? 'text-gold-300' : 'text-faint';
         const semanticState: S = semanticReady ? 'on' : (scored > 0 ? 'pending' : 'off');
         const cohereState: S = cohereReady ? 'on' : (cohereConfigured ? 'pending' : 'off');
         // Les deux scores, chacun avec SON compte. Le compte affiché était celui de la
@@ -3531,7 +3547,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
               </span>
             )}
             {n.below_threshold > 0 && (
-              <span className="rounded-full bg-white/5 border border-white/10 px-3 py-1 text-[10px] text-white/40">
+              <span className="rounded-full bg-white/5 border border-white/10 px-3 py-1 text-[10px] text-muted">
                 {n.below_threshold.toLocaleString()} {t("scenarioDetail.corpus.belowThresholdKept")}
               </span>
             )}
@@ -3630,13 +3646,14 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
             est affiché n'aurait cherché que là-dedans. */}
         <div className="flex items-center gap-2 flex-wrap">
           <div className="relative flex-1 min-w-[220px]">
-            <Search size={12} className="absolute left-3 top-1/2 -translate-y-1/2 text-white/30" />
+            <Search size={12} aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 text-white/30" />
             <input
               type="search"
               value={query}
               onChange={e => setQuery(e.target.value)}
               placeholder={t("scenarioDetail.corpus.searchPlaceholder")}
-              className="w-full rounded-xl border border-white/10 bg-white/5 pl-8 pr-8 py-2 text-xs text-white placeholder:text-white/30 focus:border-brand-500/40 focus:outline-none"
+              aria-label={t("scenarioDetail.corpus.searchPlaceholder")}
+              className="w-full rounded-xl border border-white/10 bg-white/5 pl-8 pr-8 py-2 text-xs text-white placeholder:text-faint focus:border-brand-500/40 focus:outline-none"
             />
             {searching && (
               <Loader2 size={12} className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-brand-400" />
@@ -3645,6 +3662,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
           <button
             type="button"
             onClick={() => setRelevantOnly(v => !v)}
+            aria-pressed={relevantOnly}
             title={t("scenarioDetail.corpus.searchRelevantOnlyHint")}
             className={`rounded-xl border px-3 py-2 text-[11px] font-medium transition ${
               relevantOnly
@@ -3655,7 +3673,7 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
             {t("scenarioDetail.corpus.searchRelevantOnly")}
           </button>
           {data.filtered_total != null && (
-            <span className="text-[11px] text-white/45 font-mono">
+            <span className="text-[11px] text-muted font-mono">
               {t("scenarioDetail.corpus.searchMatches")
                 .replace("{n}", data.filtered_total.toLocaleString())
                 .replace("{total}", n.total.toLocaleString())}
@@ -3665,14 +3683,14 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
             <button
               type="button"
               onClick={() => { setQuery(""); setRelevantOnly(false); setNoAbstractOnly(false); }}
-              className="text-[11px] text-white/40 hover:text-white/70 underline underline-offset-2"
+              className="text-[11px] text-muted hover:text-white/70 underline underline-offset-2"
             >
               {t("scenarioDetail.corpus.searchClear")}
             </button>
           )}
         </div>
         {typeof data.from_local === "number" && (
-          <p className="text-[11px] text-white/40"
+          <p className="text-[11px] text-muted"
              title={t("scenarioDetail.corpus.fromLocalTooltip")}>
             {data.from_local.toLocaleString()} {t("scenarioDetail.corpus.alreadyInLocal")} · {(data.newly_fetched ?? 0).toLocaleString()} {t("scenarioDetail.corpus.fetchedForScenario")}
           </p>
@@ -3690,10 +3708,10 @@ function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold, onCorp
               onScreeningChange={onScreened}
             />
           )) : (
-            <p className="text-xs text-white/35 italic">{t("scenarioDetail.corpus.noArticles")}</p>
+            <p className="text-xs text-faint italic">{t("scenarioDetail.corpus.noArticles")}</p>
           )}
           {data.articles.length > 0 && (
-            <div className="flex items-center justify-between gap-3 pt-1 text-[11px] text-white/40">
+            <div className="flex items-center justify-between gap-3 pt-1 text-[11px] text-muted">
               {/* Les deux nombres comptent la VUE : pendant une recherche dans le corpus,
                   « 200 sur 6 031 » et « charger 200 de plus » parlaient du corpus entier
                   alors que la liste n'en retenait que 37. */}
@@ -3784,6 +3802,7 @@ export function ArticleRow({
   onScreeningChange?: (id: number, status: string) => void;
 }) {
   const { t } = useI18n();
+  const detailsId = React.useId();
   // Le score de rerank d'un article, même stocké, ne s'affiche que cross-encoder allumé.
   const ceOn = useCrossEncoderOn();
   // The badge is the article's, as the list holds it: it was a copy taken when the row first
@@ -3855,6 +3874,10 @@ export function ArticleRow({
       screeningStatus === 'excluded' ? 'border-rose-500/15 bg-rose-500/3 opacity-60' :
       'border-white/5 bg-white/2 hover:bg-white/3'
     }`}>
+      {/* The whole header opens the row for a mouse. It holds buttons of its own (the
+          scores), so it cannot be one: the keyboard and a screen reader use the chevron
+          button at its end, named by the article and saying whether it is open. */}
+      {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- a mouse shortcut for the chevron button below */}
       <div onClick={onToggle} className="p-4 flex items-start gap-3 cursor-pointer">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
@@ -3862,7 +3885,7 @@ export function ArticleRow({
               {article.source}
             </span>
             {article.year && (
-              <span className="text-[10px] font-mono text-white/35">{article.year}</span>
+              <span className="text-[10px] font-mono text-faint">{article.year}</span>
             )}
             {article.has_fulltext && (
               <span className="rounded-full bg-brand-500/10 border border-brand-500/20 px-2 py-0.5 text-[9px] text-brand-300 font-medium">
@@ -3899,7 +3922,7 @@ export function ArticleRow({
                 className={`rounded-full px-2 py-0.5 text-[9px] font-medium transition ${
                   article.similarity_score >= threshold
                     ? 'bg-brand-500/15 border border-brand-500/30 text-brand-300 enabled:hover:bg-brand-500/30'
-                    : 'bg-white/5 border border-white/10 text-white/30 enabled:hover:bg-white/10'
+                    : 'bg-white/5 border border-white/10 text-faint enabled:hover:bg-white/10'
                 }`}
                 title={onUseAsThreshold
                   ? t("scenarioDetail.articleRow.cutHereSimilarity")
@@ -3915,16 +3938,18 @@ export function ArticleRow({
           {/* La liste complète des auteurs quand l'article est déplié : elle n'était
               lisible nulle part. */}
           {article.authors && (
-            <p className={`text-xs text-white/35 mt-1 ${isExpanded ? "" : "truncate"}`} title={article.authors}>{article.authors}</p>
+            <p className={`text-xs text-faint mt-1 ${isExpanded ? "" : "truncate"}`} title={article.authors}>{article.authors}</p>
           )}
         </div>
-        <button className="text-white/35 hover:text-white shrink-0 mt-1">
+        <button type="button" className="text-faint hover:text-white shrink-0 mt-1"
+          aria-expanded={isExpanded} aria-controls={isExpanded ? detailsId : undefined}
+          aria-label={`${t(isExpanded ? "a11y.collapseArticle" : "a11y.expandArticle")}: ${article.title}`}>
           {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
         </button>
       </div>
 
       {isExpanded && (
-        <div className="border-t border-white/5 bg-white/1 p-4 text-xs space-y-4">
+        <div id={detailsId} className="border-t border-white/5 bg-white/1 p-4 text-xs space-y-4">
           {/* Screening PRISMA : Interface avancée */}
           <div className="rounded-xl border border-white/8 bg-white/3 p-3 space-y-3">
             <h5 className="text-[10px] font-semibold text-white/50 uppercase tracking-wider flex items-center gap-1">
@@ -3932,8 +3957,9 @@ export function ArticleRow({
             </h5>
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-[10px] text-white/40 mb-1">{t("scenarioDetail.articleRow.exclusionReasonLabel")}</label>
+                <label htmlFor={`${detailsId}-reason`} className="block text-[10px] text-muted mb-1">{t("scenarioDetail.articleRow.exclusionReasonLabel")}</label>
                 <select
+                  id={`${detailsId}-reason`}
                   value={exclusionReason}
                   onChange={(e) => { e.stopPropagation(); setExclusionReason(e.target.value); }}
                   onClick={(e) => e.stopPropagation()}
@@ -3949,8 +3975,9 @@ export function ArticleRow({
                 </select>
               </div>
               <div>
-                <label className="block text-[10px] text-white/40 mb-1">{t("scenarioDetail.articleRow.screeningNotesLabel")}</label>
+                <label htmlFor={`${detailsId}-notes`} className="block text-[10px] text-muted mb-1">{t("scenarioDetail.articleRow.screeningNotesLabel")}</label>
                 <input
+                  id={`${detailsId}-notes`}
                   value={screeningNotes}
                   onChange={(e) => { e.stopPropagation(); setScreeningNotes(e.target.value); }}
                   onClick={(e) => e.stopPropagation()}
@@ -3960,7 +3987,7 @@ export function ArticleRow({
               </div>
             </div>
             {screeningLoading ? (
-              <div className="flex items-center gap-2 text-white/40 text-xs">
+              <div className="flex items-center gap-2 text-muted text-xs">
                 <Loader2 size={12} className="animate-spin" />{t("scenarioDetail.articleRow.saving")}
               </div>
             ) : (
@@ -3968,6 +3995,7 @@ export function ArticleRow({
                 <button
                   onClick={(e) => { e.stopPropagation(); handleScreen('excluded'); }}
                   disabled={!exclusionReason}
+                  aria-pressed={screeningStatus === 'excluded'}
                   className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
                     screeningStatus === 'excluded'
                       ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
@@ -3978,6 +4006,7 @@ export function ArticleRow({
                 </button>
                 <button
                   onClick={(e) => { e.stopPropagation(); handleScreen('included'); }}
+                  aria-pressed={screeningStatus === 'included'}
                   className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
                     screeningStatus === 'included'
                       ? 'border-brand-500/50 bg-brand-500/20 text-brand-200'
@@ -3988,6 +4017,7 @@ export function ArticleRow({
                 </button>
                 <button
                   onClick={(e) => { e.stopPropagation(); handleScreen('pending'); }}
+                  aria-pressed={screeningStatus === 'pending'}
                   className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
                     screeningStatus === 'pending'
                       ? 'border-gold-500/30 bg-gold-500/15 text-gold-300'
@@ -4006,7 +4036,7 @@ export function ArticleRow({
 
           {/* PICO */}
           {picoLoading ? (
-            <div className="flex items-center gap-2 text-white/35">
+            <div className="flex items-center gap-2 text-faint">
               <Loader2 size={12} className="animate-spin" />
               <span>{t("scenarioDetail.articleRow.loadingPico")}</span>
             </div>
@@ -4015,7 +4045,7 @@ export function ArticleRow({
               <p className="text-[10px] font-semibold text-white/50 uppercase tracking-wider flex items-center gap-1">
                 <Microscope size={10} />PICO
                 {pico.pico_confidence != null && (
-                  <span className="ml-auto font-mono text-white/35">{t("scenarioDetail.articleRow.confidence")} {Math.round(pico.pico_confidence * 100)}%</span>
+                  <span className="ml-auto font-mono text-faint">{t("scenarioDetail.articleRow.confidence")} {Math.round(pico.pico_confidence * 100)}%</span>
                 )}
               </p>
               <div className="grid grid-cols-2 gap-2">
@@ -4027,11 +4057,11 @@ export function ArticleRow({
                 ))}
               </div>
               {pico.study_design && (
-                <p className="text-[10px] text-white/35">{t("scenarioDetail.articleRow.studyType")} <span className="text-white/70">{pico.study_design}</span></p>
+                <p className="text-[10px] text-faint">{t("scenarioDetail.articleRow.studyType")} <span className="text-white/70">{pico.study_design}</span></p>
               )}
             </div>
           ) : picoLoaded ? (
-            <p className="text-[10px] text-white/25 italic">{t("scenarioDetail.articleRow.picoNotExtracted")}</p>
+            <p className="text-[10px] text-faint italic">{t("scenarioDetail.articleRow.picoNotExtracted")}</p>
           ) : null}
 
           {abstractShown && (
@@ -4066,7 +4096,7 @@ export function ArticleRow({
               </a>
             )}
             {article.country && (
-              <span className="text-[10px] text-white/35 border border-white/5 rounded px-1.5 py-0.5">
+              <span className="text-[10px] text-faint border border-white/5 rounded px-1.5 py-0.5">
                 <Globe size={9} className="inline mr-0.5" />{article.country}
               </span>
             )}
@@ -4075,7 +4105,7 @@ export function ArticleRow({
                 <MoreList items={article.keywords.split(",").filter(kw => kw.trim())} initial={5}
                   buttonClassName="text-[10px] text-brand-300/80 hover:text-brand-300 px-1"
                   render={(kw, i) => (
-                    <span key={i} className="text-[10px] text-white/35 bg-forest-800/50 px-1 rounded">
+                    <span key={i} className="text-[10px] text-faint bg-forest-800/50 px-1 rounded">
                       #{kw.trim()}
                     </span>
                   )} />
@@ -4227,7 +4257,7 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-gold-400">
                     {t(data.projection?.method === "pca" ? "scenarioDetail.clustering.pcaProjection" : "scenarioDetail.clustering.umapProjection")}
                   </span>
-                  <p className="text-[10px] text-white/40 leading-4">{t("scenarioDetail.clustering.umapCaption")}</p>
+                  <p className="text-[10px] text-muted leading-4">{t("scenarioDetail.clustering.umapCaption")}</p>
                   {(() => {
                     // The map says how it was drawn when UMAP did not draw it (WP-19).
                     const note = projectionNote(data.projection);
@@ -4241,7 +4271,7 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
                   <div className="w-full bg-[rgb(var(--surface))] rounded-xl border border-white/5 overflow-hidden">
                     <UmapScatterPlot clusters={data.clusters} selectedCluster={selectedCluster} onSelectCluster={setSelectedCluster}/>
                   </div>
-                  <div className="flex items-center justify-between text-[10px] text-white/25 font-mono">
+                  <div className="flex items-center justify-between text-[10px] text-faint font-mono">
                     <span>← {data.projection?.method === "pca" ? "PCA" : "UMAP"} dim 1 →</span>
                     <span>
                       {data.n_docs} {t("scenarioDetail.clustering.articles")} · {data.n_clusters} {t("scenarioDetail.clustering.articlesClustersSeparator")}
@@ -4368,7 +4398,7 @@ function ClusteringSection({ scenarioId }: { scenarioId: string }) {
                       <div className="space-y-2 border-t border-white/5 pt-4">
                         <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.clustering.representativeArticle")}</p>
                         <div className="rounded-xl border border-white/5 bg-white/3 p-3">
-                          <div className="flex items-center gap-1.5 text-[10px] text-white/35 font-mono">
+                          <div className="flex items-center gap-1.5 text-[10px] text-faint font-mono">
                             <span>ID: #{activeClusterData.representative_doc.id}</span>
                             {activeClusterData.representative_doc.year && <span>• {activeClusterData.representative_doc.year}</span>}
                             {activeClusterData.representative_doc.journal && <span>• {activeClusterData.representative_doc.journal}</span>}
@@ -4471,7 +4501,7 @@ function SubsetNarrowPanel({ scenarioId, selection, enabled, onApplied }: {
             {t("scenarioDetail.subset.inForce").replace("{n}", state.excluded_by_scope.toLocaleString())}
           </p>
           {state.steps.map(s => (
-            <p key={s.reason} className="text-[10px] text-white/40 truncate" title={s.reason}>
+            <p key={s.reason} className="text-[10px] text-muted truncate" title={s.reason}>
               {s.articles.toLocaleString()} · {s.reason}
             </p>
           ))}
@@ -4482,7 +4512,7 @@ function SubsetNarrowPanel({ scenarioId, selection, enabled, onApplied }: {
         </div>
       )}
 
-      {!enabled && <p className="text-white/35">{t("scenarioDetail.subset.pickSome")}</p>}
+      {!enabled && <p className="text-faint">{t("scenarioDetail.subset.pickSome")}</p>}
       {error && <p className="text-red-300">{error}</p>}
 
       {enabled && plan && !error && (
@@ -4501,7 +4531,7 @@ function SubsetNarrowPanel({ scenarioId, selection, enabled, onApplied }: {
               <span>{t("scenarioDetail.subset.unjudged").replace("{n}", plan.undecided.toLocaleString())}</span>
             </label>
           )}
-          <p className="text-[10px] text-white/30">{t("scenarioDetail.subset.caveat")}</p>
+          <p className="text-[10px] text-faint">{t("scenarioDetail.subset.caveat")}</p>
           <button onClick={apply} disabled={busy || plan.exclude === 0}
             className="flex items-center gap-1 rounded-lg bg-brand-500/15 hover:bg-brand-500/25 border border-brand-500/20 text-brand-300 px-2.5 py-1 font-medium transition disabled:opacity-40">
             {busy ? <Loader2 size={10} className="animate-spin" /> : <Sliders size={10} />}
@@ -4553,7 +4583,7 @@ function UmapScatterPlot({clusters,selectedCluster,onSelectCluster}:{clusters:Cl
   const chart = chartColors(useResolvedTheme());
   const allPoints: Array<ClusterPoint&{cluster_id:number;is_noise:boolean}>=[];
   clusters.forEach(c=>{if(c.points) c.points.forEach(p=>allPoints.push({...p,cluster_id:c.cluster_id,is_noise:c.is_noise}));});
-  if(!allPoints.length) return <span className="text-xs text-white/40">{t("scenarioDetail.clustering.noPoint")}</span>;
+  if(!allPoints.length) return <span className="text-xs text-muted">{t("scenarioDetail.clustering.noPoint")}</span>;
   const xs=allPoints.map(p=>p.x),ys=allPoints.map(p=>p.y);
   const minX=Math.min(...xs),maxX=Math.max(...xs),minY=Math.min(...ys),maxY=Math.max(...ys);
   const rX=maxX-minX||1,rY=maxY-minY||1;
@@ -4707,7 +4737,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
               >
                 <div className="flex-1 min-w-0">
                   <p className="text-sm text-white leading-5">{q.question}</p>
-                  <p className="mt-1 text-[11px] text-white/40 font-mono">
+                  <p className="mt-1 text-[11px] text-muted font-mono">
                     {(q.created_at ?? "").slice(0, 16).replace("T", " ")}
                     {"  ·  "}{q.scope_label}
                     {q.papers_used != null && `  ·  ${q.papers_used.toLocaleString()} ${t("scenarioDetail.rag.historyArticles")}`}
@@ -4725,8 +4755,8 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                       {t("scenarioDetail.rag.historyProposals").replace("{n}", String(pending.length))}
                     </span>
                   )}
-                  {open ? <ChevronUp size={14} className="text-white/30" />
-                        : <ChevronDown size={14} className="text-white/30" />}
+                  {open ? <ChevronUp size={14} className="text-faint" />
+                        : <ChevronDown size={14} className="text-faint" />}
                 </div>
               </button>
               {open && (
@@ -4738,7 +4768,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                       <p className="text-[10px] font-semibold uppercase tracking-wider text-gold-300">
                         {t("scenarioDetail.rag.proposalsTitle")}
                       </p>
-                      <p className="text-[11px] text-white/45 leading-4">
+                      <p className="text-[11px] text-muted leading-4">
                         {t(canAdopt
                           ? "scenarioDetail.rag.proposalsHint"
                           : "scenarioDetail.rag.proposalsHintReview")}
@@ -4751,7 +4781,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                             {prop.low != null && prop.high != null && ` (${prop.low}\u2013${prop.high})`}
                             {prop.unit ? ` ${prop.unit}` : ""}
                           </span>
-                          <span className="text-white/35">
+                          <span className="text-faint">
                             {prop.current != null
                               ? t("scenarioDetail.rag.proposalCurrent").replace("{v}", String(prop.current))
                               : t("scenarioDetail.rag.proposalNew")}
@@ -4760,7 +4790,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                             <span className={`rounded-full border px-2 py-0.5 ${
                               prop.decision === "accepted"
                                 ? "border-forest-400/40 bg-forest-500/10 text-forest-300"
-                                : "border-white/10 bg-white/5 text-white/35"}`}>
+                                : "border-white/10 bg-white/5 text-faint"}`}>
                               {prop.decision === "accepted"
                                 ? t("scenarioDetail.rag.proposalAccepted")
                                 : t("scenarioDetail.rag.proposalRejected")}
@@ -4776,7 +4806,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                               )}
                               <button type="button" disabled={busy === `${q.id}:${prop.key}`}
                                 onClick={() => decide(q.id, prop.key, "rejected")}
-                                className="rounded-lg border border-white/10 px-2 py-0.5 text-white/40 hover:text-white/70 transition disabled:opacity-50">
+                                className="rounded-lg border border-white/10 px-2 py-0.5 text-muted hover:text-white/70 transition disabled:opacity-50">
                                 {t("scenarioDetail.rag.proposalReject")}
                               </button>
                             </span>
@@ -4791,7 +4821,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                       className="rounded-xl border border-brand-500/30 bg-brand-500/10 px-2.5 py-1 text-brand-300 hover:bg-brand-500/20 transition">
                       {t("scenarioDetail.rag.historyReask")}
                     </button>
-                    <span className="text-white/25">{t("scenarioDetail.rag.historyExport")}</span>
+                    <span className="text-faint">{t("scenarioDetail.rag.historyExport")}</span>
                     {(["pdf", "docx", "md"] as const).map(fmt => (
                       <KeyedDownloadLink key={fmt} href={questionExportUrl(scenarioId, q.id, fmt)}
                          className="rounded-xl border border-white/10 px-2.5 py-1 text-white/50 hover:text-white hover:bg-white/10 transition font-mono uppercase">
@@ -4800,7 +4830,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
                     ))}
                     <button type="button" disabled={busy === `del:${q.id}`}
                       onClick={() => remove(q.id)}
-                      className="ml-auto rounded-xl border border-white/10 px-2.5 py-1 text-white/30 hover:text-rose-300 hover:border-rose-500/25 transition disabled:opacity-50">
+                      className="ml-auto rounded-xl border border-white/10 px-2.5 py-1 text-faint hover:text-rose-300 hover:border-rose-500/25 transition disabled:opacity-50">
                       {t("common.delete")}
                     </button>
                   </div>
@@ -4811,7 +4841,7 @@ function QuestionHistory({ scenarioId, refreshKey, onReask, canAdopt }:
         })}
       </div>
       {page.total > page.items.length && (
-        <div className="flex items-center justify-between gap-3 text-[11px] text-white/40">
+        <div className="flex items-center justify-between gap-3 text-[11px] text-muted">
           <span>{t("scenarioDetail.rag.historyShownOf")
             .replace("{shown}", page.items.length.toLocaleString())
             .replace("{total}", page.total.toLocaleString())}</span>
@@ -4977,7 +5007,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
                 <span className="text-white font-semibold">{indexedDocs}</span> / {total} {t("scenarioDetail.rag.documentsIndexed")}
                 {pendingDocs > 0 && ` · ${pendingDocs} ${t("scenarioDetail.rag.docsInProgressSuffix")}`}
                 {(embeddingStatus.fulltext?.total_docs ?? 0) > 0 && (
-                  <span className="text-white/40">{t("scenarioDetail.rag.inFulltextPrefix")}{embeddingStatus.fulltext?.docs_fully_embedded}/{embeddingStatus.fulltext?.total_docs}{t("scenarioDetail.rag.inFulltextSuffix")}</span>
+                  <span className="text-muted">{t("scenarioDetail.rag.inFulltextPrefix")}{embeddingStatus.fulltext?.docs_fully_embedded}/{embeddingStatus.fulltext?.total_docs}{t("scenarioDetail.rag.inFulltextSuffix")}</span>
                 )}
               </p>
               {givenUpDocs > 0 && (
@@ -4991,7 +5021,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
               {complete ? (
                 <p className="text-[10px] text-forest-400">{t("scenarioDetail.rag.coverageComplete")}</p>
               ) : (
-                <p className="text-[10px] text-white/40">
+                <p className="text-[10px] text-muted">
                   {t("scenarioDetail.rag.coverageExpandingPrefix")}{pendingChunks > 0 ? `${t("scenarioDetail.rag.chunksRemainingPrefix")}${pendingChunks}${t("scenarioDetail.rag.chunksRemainingSuffix")}` : ''}.
                 </p>
               )}
@@ -5004,7 +5034,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
       {/* Questions suggérées */}
       {suggestedQuestions.length > 0 && !streamedText && !streaming && (
         <div className="space-y-2">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.rag.suggestedQuestions")}</p>
+          <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.rag.suggestedQuestions")}</p>
           <div className="flex flex-wrap gap-2">
             {suggestedQuestions.map((q, i) => (
               <button
@@ -5028,6 +5058,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
           onChange={(e) => setQuestion(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && ask(question)}
           placeholder={t("scenarioDetail.rag.questionPlaceholder")}
+          aria-label={t("scenarioDetail.rag.questionPlaceholder")}
           disabled={streaming}
           className="flex-1 rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-xs text-white focus:outline-none focus:border-brand-500/50 transition disabled:opacity-50"
         />
@@ -5059,7 +5090,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
                 </div>
               )}
               {done && (
-                <button onClick={reset} className="text-[10px] text-white/30 hover:text-white transition">{t("scenarioDetail.rag.newQuestion")}</button>
+                <button onClick={reset} className="text-[10px] text-faint hover:text-white transition">{t("scenarioDetail.rag.newQuestion")}</button>
               )}
             </div>
             <div
@@ -5079,7 +5110,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
                 écrite sur une vingtaine d'extraits. Les chiffres de la réponse, eux,
                 viennent du portrait du corpus entier, d'où la seconde ligne. */}
             {meta && meta.papers_used > 0 && (
-              <div className="mt-2 space-y-0.5 text-[10px] text-white/40">
+              <div className="mt-2 space-y-0.5 text-[10px] text-muted">
                 <p>
                   {meta.papers_used} {t("scenarioDetail.rag.papersSearchedSuffix")} (≥ {meta.threshold})
                 </p>
@@ -5099,13 +5130,13 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
                       .replace("{total}", meta.chunks_total.toLocaleString())}
                   </p>
                 ) : null}
-                <p className={meta.digest_complete ? "text-white/30" : "text-gold-400/70"}>
+                <p className={meta.digest_complete ? "text-faint" : "text-gold-400/70"}>
                   {meta.digest_complete
                     ? t("scenarioDetail.rag.digestCovers")
                     : t("scenarioDetail.rag.digestMissing")}
                 </p>
                 {meta.digest_complete ? (
-                  <p className="text-white/30">{t("scenarioDetail.rag.alsoReads")}</p>
+                  <p className="text-faint">{t("scenarioDetail.rag.alsoReads")}</p>
                 ) : null}
               </div>
             )}
@@ -5133,10 +5164,10 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
                       <span className="rounded bg-brand-500/10 border border-brand-500/20 px-1.5 py-0.5 text-[9px] text-brand-300 font-mono">
                         {t("scenarioDetail.rag.sourceLabel")} {i + 1}
                       </span>
-                      <span className="text-[10px] text-white/35 font-mono">{t("scenarioDetail.rag.relevance")} {(src.score * 100).toFixed(0)}%</span>
+                      <span className="text-[10px] text-faint font-mono">{t("scenarioDetail.rag.relevance")} {(src.score * 100).toFixed(0)}%</span>
                     </div>
                     <h5 className="font-semibold text-white mt-1.5 leading-4 line-clamp-2" title={src.title}>{src.title}</h5>
-                    <p className="text-[10px] text-white/35 mt-1 truncate" title={`${src.authors ?? ""} • ${src.year || "N/A"}`}>
+                    <p className="text-[10px] text-faint mt-1 truncate" title={`${src.authors ?? ""} • ${src.year || "N/A"}`}>
                       {src.authors} • {src.year || "N/A"}
                     </p>
                   </div>
@@ -5147,7 +5178,7 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
           {streaming && sources.length === 0 && (
             <div className="space-y-2">
               <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.rag.citedSources")}</p>
-              <div className="rounded-xl border border-white/5 bg-white/2 p-3 text-center text-[10px] text-white/30">
+              <div className="rounded-xl border border-white/5 bg-white/2 p-3 text-center text-[10px] text-faint">
                 <Loader2 size={12} className="animate-spin mx-auto mb-1"/>
                 {t("scenarioDetail.rag.loadingSources")}
               </div>
@@ -5284,14 +5315,17 @@ function AutoFetchPanel({ scenarioId, spec, onFetched }: {
           const mn = f.machine_name!; const s = sel[mn] ?? { enabled: false, connectorId: "", variable: "" };
           return (
             <div key={mn} className="flex items-center gap-2 rounded-xl border border-white/5 bg-white/3 px-2.5 py-2 text-[11px]">
-              <input type="checkbox" checked={s.enabled} onChange={e => setRow(mn, { enabled: e.target.checked })} className="accent-brand-500" />
+              <input type="checkbox" checked={s.enabled} onChange={e => setRow(mn, { enabled: e.target.checked })} className="accent-brand-500"
+                aria-label={f.name || mn} />
               <span className="w-28 shrink-0 truncate text-white/70" title={f.name || mn}>{f.name || mn}</span>
               <select value={s.connectorId} onChange={e => setRow(mn, { connectorId: e.target.value, variable: varsFor(e.target.value)[0]?.machine_name ?? "" })}
+                aria-label={`${f.name || mn}: ${t(`${AF}.pickConnector`)}`}
                 className="flex-1 min-w-0 rounded-lg bg-forest-900/60 border border-white/10 px-1.5 py-1 text-white/80">
                 <option value="">{t(`${AF}.pickConnector`)}</option>
                 {connectors.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
               <select value={s.variable} onChange={e => setRow(mn, { variable: e.target.value })} disabled={!s.connectorId}
+                aria-label={`${f.name || mn}: ${t(`${AF}.pickVariable`)}`}
                 className="flex-1 min-w-0 rounded-lg bg-forest-900/60 border border-white/10 px-1.5 py-1 text-white/80 disabled:opacity-40">
                 <option value="">{t(`${AF}.pickVariable`)}</option>
                 {varsFor(s.connectorId).map(v => <option key={v.machine_name} value={v.machine_name}>{v.label}</option>)}
@@ -5696,14 +5730,14 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
               <PrismaRow
                 label={t("scenarioDetail.prisma.identifiedAllSearches").replace("{n}", String(num(ident.rounds_count)))}
                 value={num(ident.records_identified_databases_all) + num(ident.records_identified_library_all)} />
-              <p className="text-[11px] text-white/45 leading-5">
+              <p className="text-[11px] text-muted leading-5">
                 {t("scenarioDetail.prisma.identifiedAllSearchesHint")}
               </p>
               {/* Une source rejouée du cache, déjà comptée par une recherche précédente de
                   la même requête, n'est pas recomptée : les recherches ci-dessous, chacune
                   entière, totalisent alors plus que la somme, et la carte dit de combien. */}
               {num(ident.records_replayed_not_counted) > 0 && (
-                <p className="text-[11px] text-white/45 leading-5">
+                <p className="text-[11px] text-muted leading-5">
                   {t("scenarioDetail.prisma.identifiedAllSearchesReplayed")
                     .replace("{n}", num(ident.records_replayed_not_counted).toLocaleString())}
                 </p>
@@ -5717,7 +5751,7 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
                       {r.computed_at ? new Date(r.computed_at).toLocaleDateString() : `#${i + 1}`}
                       {" "}{(r.records_identified_databases + r.records_identified_library).toLocaleString()}
                       {nSkipped > 0 && (
-                        <span className="text-white/40">
+                        <span className="text-muted">
                           {" · "}{t("scenarioDetail.prisma.identifiedRoundReplayed")
                             .replace("{n}", nSkipped.toLocaleString())
                             .replace("{sources}", skipped.map(([s]) => s).join(", "))}
@@ -5733,7 +5767,7 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
             <div className="space-y-1 rounded-xl border border-gold-500/20 bg-gold-500/5 p-2">
               <PrismaRow label={t("scenarioDetail.prisma.identifiedFloor")}
                          value={num(ident.records_identified_floor)} />
-              <p className="text-[11px] text-white/45 leading-5">
+              <p className="text-[11px] text-muted leading-5">
                 {t("scenarioDetail.prisma.identifiedFloorHint")}
               </p>
             </div>
@@ -5803,7 +5837,7 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
                     {t("scenarioDetail.prisma.retryFailed")
                       .replace("{sources}", failedSources.map((s) => SOURCE_LABELS_MAP[s] ?? s).join(", "))}
                   </button>
-                  <span className="text-[10px] text-white/35">{t("scenarioDetail.prisma.retryHint")}</span>
+                  <span className="text-[10px] text-faint">{t("scenarioDetail.prisma.retryHint")}</span>
                   {retry.msg && (
                     <span className={retry.error ? "text-[10px] text-rose-300" : "text-[10px] text-brand-300"}>{retry.msg}</span>
                   )}
@@ -6085,14 +6119,14 @@ function PrismaSection({ scenarioId }: { scenarioId: string }) {
               section Méthodes. */}
           {(mc.excluded_by_reason?.length ?? 0) > 0 && (
             <div className="space-y-0.5 border-t border-white/5 pt-2">
-              <p className="text-[9px] font-bold uppercase tracking-wider text-white/40">
+              <p className="text-[9px] font-bold uppercase tracking-wider text-muted">
                 {t("scenarioDetail.prisma.exclusionReasons")}
               </p>
               {/* La dernière ligne regroupe, quand il y en a, les motifs au-delà des douze
                   premiers : la liste somme ainsi au total des exclus. */}
               {mc.excluded_by_reason!.map(r => (
                 <div key={r.other ? "__other" : r.reason} className="flex items-start justify-between gap-2 text-[10px]">
-                  <span className={`break-words min-w-0 ${r.other ? "text-white/40 italic" : "text-white/50"}`}>
+                  <span className={`break-words min-w-0 ${r.other ? "text-muted italic" : "text-white/50"}`}>
                     {r.other
                       ? t("scenarioDetail.prisma.otherReasons").replace("{n}", String(r.reasons ?? 0))
                       : r.reason}
@@ -6214,7 +6248,7 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
         ].map(s=>(
           <div key={s.label} className="rounded-2xl border border-white/5 bg-white/3 p-3 text-center">
             <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
-            <div className="text-[10px] text-white/40 mt-0.5">{s.label}</div>
+            <div className="text-[10px] text-muted mt-0.5">{s.label}</div>
           </div>
         ))}
       </div>
@@ -6237,7 +6271,7 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
       </p>
       {/* Coverage bar */}
       <div className="rounded-xl border border-white/5 bg-white/2 p-3">
-        <div className="flex justify-between text-[10px] text-white/40 mb-1.5">
+        <div className="flex justify-between text-[10px] text-muted mb-1.5">
           <span>{t("scenarioDetail.pico.coverageLabel")}</span><span>{data.with_pico}/{data.total}</span>
         </div>
         <div className="h-2 bg-white/5 rounded-full overflow-hidden">
@@ -6257,12 +6291,13 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
       <div className="flex flex-wrap gap-2 items-center">
         <input
           type="text" placeholder={t("scenarioDetail.pico.searchArticlePlaceholder")} value={search}
+          aria-label={t("scenarioDetail.pico.searchArticlePlaceholder")}
           onChange={e=>setSearch(e.target.value)}
           className="flex-1 min-w-[200px] rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-brand-500/50"
         />
         <div className="flex gap-1">
           {(['all','with_pico','without_pico'] as const).map(f=>(
-            <button key={f} onClick={()=>setFilter(f)}
+            <button key={f} onClick={()=>setFilter(f)} aria-pressed={filter===f}
               className={`px-2.5 py-1.5 rounded-lg text-[10px] font-medium transition ${
                 filter===f?'bg-pill text-onpill font-semibold':'text-white/60 hover:text-white hover:bg-white/8'
               }`}
@@ -6271,7 +6306,7 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
             </button>
           ))}
         </div>
-        <select value={sortBy} onChange={e=>setSortBy(e.target.value as PicoSort)}
+        <select value={sortBy} onChange={e=>setSortBy(e.target.value as PicoSort)} aria-label={t("a11y.sortOrder")}
           className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-[10px] text-white/70 focus:outline-none"
         >
           <option value="year">{t("scenarioDetail.pico.sortByYear")}</option>
@@ -6288,7 +6323,7 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
           <thead>
             <tr className="border-b border-white/5 bg-white/3">
               {[t("scenarioDetail.pico.colTitle"),t("scenarioDetail.pico.colYear"),t("scenarioDetail.pico.colStudyType"),t("scenarioDetail.pico.colConfidence"),t("scenarioDetail.pico.colPopulation"),t("scenarioDetail.pico.colIntervention"),t("scenarioDetail.pico.colComparator"),t("scenarioDetail.pico.colOutcome")].map(h=>(
-                <th key={h} className="text-left px-3 py-2 text-white/40 font-semibold uppercase tracking-wider whitespace-nowrap">{h}</th>
+                <th key={h} className="text-left px-3 py-2 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{h}</th>
               ))}
             </tr>
           </thead>
@@ -6308,14 +6343,18 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
                       ? <span className="mt-0.5 h-1.5 w-1.5 rounded-full bg-brand-400 shrink-0"/>
                       : <span className="mt-0.5 h-1.5 w-1.5 rounded-full bg-white/20 shrink-0"/>
                     }
-                    <span className={`text-white/70 leading-4 ${open ? "" : "line-clamp-2"}`}>{a.title}</span>
+                    {/* The row opens on a click anywhere; the title is the button a
+                        keyboard and a screen reader use, and it says whether it is open. */}
+                    <button type="button" aria-expanded={open}
+                      onClick={(e) => { e.stopPropagation(); toggleRow(a.id); }}
+                      className={`text-left text-white/70 leading-4 ${open ? "" : "line-clamp-2"}`}>{a.title}</button>
                   </div>
                 </td>
                 <td className="px-3 py-2 text-white/50 font-mono whitespace-nowrap">{a.year||'-'}</td>
                 <td className="px-3 py-2 whitespace-nowrap">
                   {a.study_design
                     ? <span className="rounded-md bg-brand-500/10 border border-brand-500/20 px-1.5 py-0.5 text-brand-300">{a.study_design}</span>
-                    : <span className="text-white/25"> - </span>
+                    : <span className="text-faint"> - </span>
                   }
                 </td>
                 <td className="px-3 py-2 whitespace-nowrap">
@@ -6323,12 +6362,12 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
                     ? <span className={`font-mono font-semibold ${a.pico_confidence>0.7?'text-brand-300':a.pico_confidence>0.4?'text-gold-400':'text-rose-300'}`}>
                         {Math.round(a.pico_confidence*100)}%
                       </span>
-                    : <span className="text-white/25"> - </span>
+                    : <span className="text-faint"> - </span>
                   }
                 </td>
                 {(['P','I','C','O'] as const).map(key=>(
                   <td key={key} className="px-3 py-2 max-w-[160px]">
-                    <span className={`text-white/60 leading-4 ${open ? "whitespace-pre-line" : "line-clamp-3"}`}>{(a as any)[key]||<span className="text-white/20"> - </span>}</span>
+                    <span className={`text-white/60 leading-4 ${open ? "whitespace-pre-line" : "line-clamp-3"}`}>{(a as any)[key]||<span className="text-faint"> - </span>}</span>
                   </td>
                 ))}
               </tr>
@@ -6337,7 +6376,7 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
           </tbody>
         </table>
         {filtered.length > visible && (
-          <div className="text-center py-3 text-[10px] text-white/45">
+          <div className="text-center py-3 text-[10px] text-muted">
             {t("scenarioDetail.pico.showingFirst")
               .replace("{n}", visible.toLocaleString())
               .replace("{total}", filtered.length.toLocaleString())}{" "}
@@ -6348,7 +6387,7 @@ function PicoSection({ scenarioId }: { scenarioId: string }) {
           </div>
         )}
         {filtered.length === 0 && (
-          <div className="text-center py-8 text-xs text-white/35">{t("scenarioDetail.pico.noArticleMatch")}</div>
+          <div className="text-center py-8 text-xs text-faint">{t("scenarioDetail.pico.noArticleMatch")}</div>
         )}
       </div>
     </div>
@@ -6395,7 +6434,7 @@ function KnowledgeGraphSection({ scenarioId }: { scenarioId: string }) {
     <div className="space-y-4">
       <div className="flex flex-wrap gap-2">
         {(["concepts", "articles"] as const).map(m => (
-          <button key={m} type="button" onClick={() => setMode(m)}
+          <button key={m} type="button" onClick={() => setMode(m)} aria-pressed={mode === m}
             className={`rounded-lg border px-3 py-1.5 text-xs transition ${mode === m
               ? "border-brand-500/40 bg-brand-500/15 text-brand-200"
               : "border-white/10 bg-white/3 text-white/50 hover:text-white/80"}`}>
@@ -6494,7 +6533,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
   if (error || !data) return <ErrorBox message={error ?? t("scenarioDetail.common.errorKnowledgeGraph")} />;
   if (!data.nodes.length) {
     return (
-      <div className="space-y-2 p-4 text-xs text-white/40">
+      <div className="space-y-2 p-4 text-xs text-muted">
         <p>{t("scenarioDetail.knowledgeGraph.noConcepts")}</p>
         {data.enriching && <p className="flex items-center gap-2 text-brand-300"><Loader2 size={12} className="animate-spin" />{t("scenarioDetail.knowledgeGraph.enriching")}</p>}
         <ConceptAnnotationStatus scenarioId={scenarioId} data={data} onStarted={() => setReloadKey(k => k + 1)} />
@@ -6590,7 +6629,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
 
       <div className="flex flex-wrap items-center gap-3">
         {data.latest_year !== null && (
-          <button type="button" onClick={() => setLatestOnly(v => !v)}
+          <button type="button" onClick={() => setLatestOnly(v => !v)} aria-pressed={latestOnly}
             className={`rounded-lg border px-2.5 py-1 text-[11px] transition ${latestOnly
               ? "border-amber-400/40 bg-amber-400/15 text-amber-200" : "border-white/10 bg-white/3 text-white/50 hover:text-white/80"}`}>
             {t("scenarioDetail.knowledgeGraph.highlightYear").replace("{year}", String(data.latest_year))}
@@ -6601,16 +6640,16 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
           {presentTypes.map(ty => {
             const off = hiddenTypes.has(ty);
             return (
-              <button key={ty} type="button" onClick={() => toggleType(ty)}
+              <button key={ty} type="button" onClick={() => toggleType(ty)} aria-pressed={!off}
                 title={t(off ? "scenarioDetail.knowledgeGraph.includeType" : "scenarioDetail.knowledgeGraph.excludeType")
                   .replace("{type}", typeName(ty))}
                 className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] transition ${off
-                  ? "border-white/5 bg-transparent text-white/25 line-through"
+                  ? "border-white/5 bg-transparent text-faint line-through"
                   : "border-white/10 bg-white/5 text-white/70 hover:border-white/25"}`}>
                 <span className="h-2 w-2 rounded-full shrink-0"
                   style={{ background: off ? "transparent" : CONCEPT_TYPE_COLORS[ty],
                            border: off ? `1px solid ${CONCEPT_TYPE_COLORS[ty]}66` : undefined }} />
-                {typeName(ty)} <span className="font-mono text-white/30">{countInType(ty)}</span>
+                {typeName(ty)} <span className="font-mono text-faint">{countInType(ty)}</span>
               </button>
             );
           })}
@@ -6627,7 +6666,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
           <span className="font-mono text-brand-300">{minArticles}</span>
         </label>
         {hiddenNodes.size > 0 && (
-          <span className="text-[11px] text-white/40">
+          <span className="text-[11px] text-muted">
             {t("scenarioDetail.knowledgeGraph.removedConcepts").replace("{n}", String(hiddenNodes.size))}
           </span>
         )}
@@ -6654,7 +6693,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
           noeuds que le serveur garde pour la carte. L'export et la restriction n'en
           tiennent pas compte. */}
       {(cutTypes.length > 0 || (data.concepts_total ?? 0) > data.nodes.length || pollLost) && (
-        <div className="rounded-xl border border-white/8 bg-white/2 px-3 py-2 text-[10px] leading-4 text-white/45 space-y-0.5">
+        <div className="rounded-xl border border-white/8 bg-white/2 px-3 py-2 text-[10px] leading-4 text-muted space-y-0.5">
           {cutTypes.length > 0 && (
             <p>
               {t("scenarioDetail.knowledgeGraph.drawnPerType")
@@ -6773,15 +6812,15 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
                   />
                   <button type="button" onClick={() => { hideNode(sel.id); setSelected(null); }}
                     title={t("scenarioDetail.knowledgeGraph.removeConcept")}
-                    className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-white/40 hover:border-rose-400/40 hover:text-rose-300">
+                    className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-muted hover:border-rose-400/40 hover:text-rose-300">
                     {t("scenarioDetail.knowledgeGraph.removeConcept")}
                   </button>
-                  <button type="button" onClick={() => setSelected(null)} className="text-white/30 hover:text-white text-xs">✕</button>
+                  <button type="button" onClick={() => setSelected(null)} aria-label={t("common.close")} className="text-faint hover:text-white text-xs">✕</button>
                 </div>
               </div>
               {neighbours.length > 0 && (
                 <div className="space-y-1">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.knowledgeGraph.connectedConcepts")}</p>
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.connectedConcepts")}</p>
                   {(neighboursOpenFor === sel.id ? neighbours : neighbours.slice(0, 8)).map(({ n, w }) => (
                     <button key={n.id} type="button" onClick={() => setSelected(n.id)}
                       className="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left text-[10px] hover:bg-white/3">
@@ -6803,12 +6842,12 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
                 </div>
               )}
               <div className="space-y-1">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.knowledgeGraph.articlesOf")}</p>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.articlesOf")}</p>
                 {(showAll ? selArticles : selArticles.slice(0, 8)).map(({ id, a }) => {
                   const href = a.doi ? `https://doi.org/${a.doi}` : a.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${a.pmid}/` : null;
                   return (
                     <div key={id} className="flex items-start gap-1.5 text-[10px]">
-                      <span className="font-mono text-white/30 shrink-0 w-8">{a.y ?? "-"}</span>
+                      <span className="font-mono text-faint shrink-0 w-8">{a.y ?? "-"}</span>
                       <span className="text-white/65 leading-3 line-clamp-2 flex-1" title={a.t}>{a.t}</span>
                       {href && <a href={href} target="_blank" rel="noreferrer" className="text-brand-300 shrink-0"><ExternalLink size={10} /></a>}
                     </div>
@@ -6823,7 +6862,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
                     concept très fréquent. Le dire ICI : l'entête annonce le total (1 200)
                     et « Tout afficher » en listait 40 sans que rien n'explique l'écart. */}
                 {(sel.articles_listed ?? sel.articles.length) < sel.count && (
-                  <p className="text-[9px] text-white/35 leading-3">
+                  <p className="text-[9px] text-faint leading-3">
                     {t("scenarioDetail.knowledgeGraph.articlesTruncated")
                       .replace("{listed}", String(sel.articles_listed ?? sel.articles.length))
                       .replace("{total}", String(sel.count))}
@@ -6833,18 +6872,18 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
             </div>
           ) : (
             <div className="rounded-2xl border border-white/5 bg-white/2 p-4 text-center">
-              <Network size={20} className="text-white/20 mx-auto mb-2" />
-              <p className="text-[10px] text-white/35">{t("scenarioDetail.knowledgeGraph.clickConcept")}</p>
+              <Network size={20} aria-hidden="true" className="text-white/20 mx-auto mb-2" />
+              <p className="text-[10px] text-faint">{t("scenarioDetail.knowledgeGraph.clickConcept")}</p>
             </div>
           )}
 
           {links.length > 0 && (
             <div className="rounded-2xl border border-white/5 bg-white/2 p-3 space-y-1.5">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.knowledgeGraph.strongestLinks")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.strongestLinks")}</p>
               {links.map((e, i) => (
                 <button key={i} type="button" onClick={() => setSelected(e.source)}
                   className="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left text-[10px] hover:bg-white/3">
-                  <span className="truncate text-white/65" title={`${nameOf(e.source)} - ${nameOf(e.target)}`}>{nameOf(e.source)} <span className="text-white/30"> - </span> {nameOf(e.target)}</span>
+                  <span className="truncate text-white/65" title={`${nameOf(e.source)} - ${nameOf(e.target)}`}>{nameOf(e.source)} <span className="text-faint"> - </span> {nameOf(e.target)}</span>
                   <span className="font-mono text-brand-300 shrink-0">{e.weight}</span>
                 </button>
               ))}
@@ -6853,7 +6892,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
 
           {data.triples.length > 0 && (
             <div className="rounded-2xl border border-white/5 bg-white/2 p-3 space-y-1.5">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.knowledgeGraph.documentedChains")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.documentedChains")}</p>
               {data.triples.map((tr, i) => (
                 <div key={i} className="flex items-center justify-between gap-2 text-[10px]">
                   <span className="truncate text-white/65" title={tr.nodes.map(nameOf).join(" › ")}>{tr.nodes.map(nameOf).join(" › ")}</span>
@@ -6866,7 +6905,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
           {data.gaps.length > 0 && (
             <div className="rounded-2xl border border-amber-400/15 bg-amber-400/5 p-3 space-y-1.5">
               <p className="text-[10px] font-bold uppercase tracking-wider text-amber-200/70">{t("scenarioDetail.knowledgeGraph.evidenceGaps")}</p>
-              <p className="text-[9px] text-white/35">{t("scenarioDetail.knowledgeGraph.gapsHint")}</p>
+              <p className="text-[9px] text-faint">{t("scenarioDetail.knowledgeGraph.gapsHint")}</p>
               {data.gaps.map((g, i) => (
                 <div key={i} className="text-[10px] text-white/65 truncate" title={`${nameOf(g.nodes[0])} × ${nameOf(g.nodes[1])}`}>{nameOf(g.nodes[0])} <span className="text-amber-300/70">×</span> {nameOf(g.nodes[1])}</div>
               ))}
@@ -6914,7 +6953,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
       </button>
     </div>
   );
-  if (!data.nodes.length) return <div className="text-xs text-white/40 p-4">{t("scenarioDetail.knowledgeGraph.noArticleEmbeddings")}</div>;
+  if (!data.nodes.length) return <div className="text-xs text-muted p-4">{t("scenarioDetail.knowledgeGraph.noArticleEmbeddings")}</div>;
 
   const W = 700, H = 500;
   const CLUSTER_COLORS = [
@@ -6988,6 +7027,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
         <div className="flex items-center gap-2 text-xs text-white/50">
           <span>{t("scenarioDetail.knowledgeGraph.similarityThreshold")}</span>
           <input type="range" min={0.2} max={0.7} step={0.05} value={minSim}
+            aria-label={t("scenarioDetail.knowledgeGraph.similarityThreshold")}
             onChange={e => setMinSim(parseFloat(e.target.value))}
             className="w-28 accent-brand-500"
           />
@@ -7002,7 +7042,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
               >
                 <span className="h-2 w-2 rounded-full shrink-0" style={{background: CLUSTER_COLORS[i % CLUSTER_COLORS.length]}}/>
                 <span className="text-white/70">{c.label || `${t("scenarioDetail.knowledgeGraph.groupFallback")} ${c.id + 1}`}</span>
-                <span className="text-white/30 font-mono">· {c.size}</span>
+                <span className="text-faint font-mono">· {c.size}</span>
               </span>
             );
           })}
@@ -7121,7 +7161,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
             <div className="rounded-2xl border border-white/10 bg-white/3 p-4 space-y-3">
               <div className="flex items-start justify-between gap-2">
                 <p className="text-xs font-bold text-white leading-4">{selectedNodeData.title}</p>
-                <button onClick={() => setSelectedNode(null)} className="text-white/30 hover:text-white text-xs shrink-0">✕</button>
+                <button onClick={() => setSelectedNode(null)} aria-label={t("common.close")} className="text-faint hover:text-white text-xs shrink-0">✕</button>
               </div>
               <div className="space-y-1.5 text-[10px] text-white/50">
                 <div className="flex justify-between"><span>{t("scenarioDetail.knowledgeGraph.year")}</span><span className="text-white/70">{selectedNodeData.year || 'N/A'}</span></div>
@@ -7133,8 +7173,8 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
             </div>
           ) : (
             <div className="rounded-2xl border border-white/5 bg-white/2 p-4 text-center">
-              <Network size={20} className="text-white/20 mx-auto mb-2"/>
-              <p className="text-[10px] text-white/35">{t("scenarioDetail.knowledgeGraph.clickNode")}</p>
+              <Network size={20} aria-hidden="true" className="text-white/20 mx-auto mb-2"/>
+              <p className="text-[10px] text-faint">{t("scenarioDetail.knowledgeGraph.clickNode")}</p>
             </div>
           )}
 
@@ -7144,7 +7184,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
             if (!hubs.length) return null;
             return (
               <div className="rounded-2xl border border-white/5 bg-white/2 p-3 space-y-2">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.knowledgeGraph.hubArticles")}</p>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.hubArticles")}</p>
                 {hubs.map(n => (
                   <button key={n.id} onClick={() => setSelectedNode(n.id)}
                     className="w-full text-left flex items-start gap-2 text-[10px] hover:bg-white/3 rounded px-1 py-0.5 transition">
@@ -7158,7 +7198,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
 
           {/* Légende des communautés thématiques */}
           <div className="rounded-2xl border border-white/5 bg-white/2 p-3 space-y-2">
-            <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.knowledgeGraph.thematicCommunities")}</p>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.thematicCommunities")}</p>
             {[...data.clusters].filter(c => c.size > 1).sort((a,b)=>b.size-a.size).slice(0, 8).map((c) => {
               const i = uniqueClusters.indexOf(c.id);
               return (
@@ -7167,7 +7207,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
                     <span className="h-2 w-2 rounded-full shrink-0" style={{background: CLUSTER_COLORS[i % CLUSTER_COLORS.length]}}/>
                     <span className="text-white/60 truncate">{c.label || `${t("scenarioDetail.knowledgeGraph.groupFallback")} ${c.id + 1}`}</span>
                   </div>
-                  <span className="text-white/40 font-mono shrink-0">{c.size}</span>
+                  <span className="text-muted font-mono shrink-0">{c.size}</span>
                 </div>
               );
             })}
@@ -7183,7 +7223,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
             ].map(s => (
               <div key={s.label} className="rounded-xl border border-white/5 bg-white/2 p-2 text-center">
                 <div className="text-sm font-bold text-brand-300">{s.value}</div>
-                <div className="text-[9px] text-white/35">{s.label}</div>
+                <div className="text-[9px] text-faint">{s.label}</div>
               </div>
             ))}
           </div>
@@ -7357,20 +7397,20 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
 
   if (loading) return <LoadingSpinner text={t("scenarioDetail.doubleBlind.loading")} />;
 
-  const kappaColor = !kappa?.kappa ? 'text-white/40'
+  const kappaColor = !kappa?.kappa ? 'text-muted'
     : kappa.kappa >= 0.61 ? 'text-brand-300'
     : kappa.kappa >= 0.41 ? 'text-gold-400'
     : 'text-rose-300';
   const audit = kappa?.strata?.audit_sample ?? null;
   const auditSize = kappa?.audit_sample_size ?? 0;
-  const auditColor = !audit?.kappa ? 'text-white/40'
+  const auditColor = !audit?.kappa ? 'text-muted'
     : audit.kappa >= 0.61 ? 'text-brand-300'
     : audit.kappa >= 0.41 ? 'text-gold-400'
     : 'text-rose-300';
   // Les suggestions du modèle, servies sous le seuil : leur kappa est à part, sinon leurs
   // paires tombaient dans le sous-ensemble pertinent, dont le libellé les exclut.
   const suggested = kappa?.strata?.suggested ?? null;
-  const suggestedColor = !suggested?.kappa ? 'text-white/40'
+  const suggestedColor = !suggested?.kappa ? 'text-muted'
     : suggested.kappa >= 0.61 ? 'text-brand-300'
     : suggested.kappa >= 0.41 ? 'text-gold-400'
     : 'text-rose-300';
@@ -7398,7 +7438,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
       {!reviewerCode ? (
         <div className="rounded-2xl border border-white/10 bg-white/3 p-5 space-y-3">
           <p className="text-xs font-semibold text-white/70">{t("scenarioDetail.doubleBlind.reviewerIdentification")}</p>
-          <p className="text-[10px] text-white/40 leading-relaxed">
+          <p className="text-[10px] text-muted leading-relaxed">
             {t("scenarioDetail.doubleBlind.reviewerIdentificationHint")}
           </p>
           <div className="flex gap-2">
@@ -7408,16 +7448,17 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
               onChange={e => { setCodeInput(e.target.value); setCodeError(''); }}
               onKeyDown={e => e.key === 'Enter' && handleCodeSubmit()}
               placeholder={t("scenarioDetail.doubleBlind.codePlaceholder")}
+              aria-label={t("scenarioDetail.doubleBlind.codePlaceholder")}
               maxLength={7}
-              className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white placeholder-white/25 focus:outline-none focus:border-brand-500/50"
+              className="flex-1 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white placeholder-faint focus:outline-none focus:border-brand-500/50"
             />
             <button onClick={handleCodeSubmit}
-              className="rounded-xl bg-brand-500 hover:bg-brand-400 text-white font-semibold px-4 py-2 text-xs transition">
+              className="rounded-xl bg-brand-500 hover:bg-brand-400 text-onsolid font-semibold px-4 py-2 text-xs transition">
               {t("scenarioDetail.doubleBlind.confirm")}
             </button>
           </div>
           {codeError && <p className="text-[10px] text-red-400">{codeError}</p>}
-          <p className="text-[9px] text-white/25 italic">{t("scenarioDetail.doubleBlind.codeSavedLocally")}</p>
+          <p className="text-[9px] text-faint italic">{t("scenarioDetail.doubleBlind.codeSavedLocally")}</p>
         </div>
       ) : (
         <div className="flex items-center justify-between gap-3 rounded-2xl border border-brand-500/20 bg-brand-500/5 px-4 py-3">
@@ -7427,10 +7468,10 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
             </div>
             <div>
               <p className="text-xs font-semibold text-white/80">{t("scenarioDetail.doubleBlind.reviewerPrefix")} {reviewer} : <span className="font-mono text-brand-300">{reviewerCode}</span></p>
-              <p className="text-[9px] text-white/35">{t("scenarioDetail.doubleBlind.identitySaved")}</p>
+              <p className="text-[9px] text-faint">{t("scenarioDetail.doubleBlind.identitySaved")}</p>
             </div>
           </div>
-          <button onClick={handleResetCode} className="text-[9px] text-white/25 hover:text-white/50 transition">{t("scenarioDetail.doubleBlind.change")}</button>
+          <button onClick={handleResetCode} className="text-[9px] text-faint hover:text-white/80 transition">{t("scenarioDetail.doubleBlind.change")}</button>
         </div>
       )}
 
@@ -7439,7 +7480,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
       {kappa && (
         <div className="space-y-0.5">
           <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.doubleBlind.strataRelevant")}</p>
-          <p className="text-[10px] text-white/35">{t("scenarioDetail.doubleBlind.strataRelevantNote")}</p>
+          <p className="text-[10px] text-faint">{t("scenarioDetail.doubleBlind.strataRelevantNote")}</p>
         </div>
       )}
       {kappa && (
@@ -7448,11 +7489,11 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
             {label: t("scenarioDetail.doubleBlind.statEvaluated"), value: kappa.n_evaluated, color: 'text-white'},
             {label: t("scenarioDetail.doubleBlind.statKappa"), value: kappa.kappa != null ? kappa.kappa.toFixed(3) : 'N/A', color: kappaColor},
             {label: t("scenarioDetail.doubleBlind.statAgreement"), value: kappa.po_observed != null ? Math.round(kappa.po_observed * 100) + '%' : 'N/A', color: 'text-brand-300'},
-            {label: t("scenarioDetail.doubleBlind.statConflicts"), value: kappa.conflicts, color: kappa.conflicts > 0 ? 'text-gold-400' : 'text-white/40'},
+            {label: t("scenarioDetail.doubleBlind.statConflicts"), value: kappa.conflicts, color: kappa.conflicts > 0 ? 'text-gold-400' : 'text-muted'},
           ].map(s => (
             <div key={s.label} className="rounded-2xl border border-white/5 bg-white/3 p-3 text-center">
               <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
-              <div className="text-[10px] text-white/35 mt-0.5">{s.label}</div>
+              <div className="text-[10px] text-faint mt-0.5">{s.label}</div>
             </div>
           ))}
         </div>
@@ -7462,7 +7503,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
           <div className={`text-sm font-bold ${kappaColor}`}>{kappa.kappa.toFixed(3)}</div>
           <div>
             <div className="text-xs font-semibold text-white/70">{kappa.interpretation}</div>
-            <div className="text-[10px] text-white/35">{t("scenarioDetail.doubleBlind.expectedByChance")} {Math.round((kappa.pe_expected || 0) * 100)}%</div>
+            <div className="text-[10px] text-faint">{t("scenarioDetail.doubleBlind.expectedByChance")} {Math.round((kappa.pe_expected || 0) * 100)}%</div>
           </div>
         </div>
       )}
@@ -7475,18 +7516,18 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
         <div className="rounded-2xl border border-white/8 bg-white/2 px-4 py-3 space-y-2">
           <div className="space-y-0.5">
             <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.doubleBlind.strataSuggested")}</p>
-            <p className="text-[10px] text-white/35">{t("scenarioDetail.doubleBlind.strataSuggestedNote")}</p>
+            <p className="text-[10px] text-faint">{t("scenarioDetail.doubleBlind.strataSuggestedNote")}</p>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {[
               {label: t("scenarioDetail.doubleBlind.statEvaluated"), value: suggested.n_evaluated, color: 'text-white'},
               {label: t("scenarioDetail.doubleBlind.statKappa"), value: suggested.kappa != null ? suggested.kappa.toFixed(3) : 'N/A', color: suggestedColor},
               {label: t("scenarioDetail.doubleBlind.statAgreement"), value: suggested.po_observed != null ? Math.round(suggested.po_observed * 100) + '%' : 'N/A', color: 'text-brand-300'},
-              {label: t("scenarioDetail.doubleBlind.statConflicts"), value: suggested.conflicts, color: suggested.conflicts > 0 ? 'text-gold-400' : 'text-white/40'},
+              {label: t("scenarioDetail.doubleBlind.statConflicts"), value: suggested.conflicts, color: suggested.conflicts > 0 ? 'text-gold-400' : 'text-muted'},
             ].map(s => (
               <div key={s.label} className="rounded-2xl border border-white/5 bg-white/3 p-3 text-center">
                 <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
-                <div className="text-[10px] text-white/35 mt-0.5">{s.label}</div>
+                <div className="text-[10px] text-faint mt-0.5">{s.label}</div>
               </div>
             ))}
           </div>
@@ -7504,7 +7545,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
               className="accent-brand-500 mt-0.5 shrink-0" />
             <span>
               {t("scenarioDetail.doubleBlind.auditToggle").replace("{n}", String(auditSize || AUDIT_SAMPLE_SIZE))}
-              <span className="block text-[10px] text-white/35">{t("scenarioDetail.doubleBlind.auditToggleHint")}</span>
+              <span className="block text-[10px] text-faint">{t("scenarioDetail.doubleBlind.auditToggleHint")}</span>
             </span>
           </label>
           {auditError && <p className="text-[10px] text-rose-400">{auditError}</p>}
@@ -7514,18 +7555,18 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                 {t("scenarioDetail.doubleBlind.strataAudit").replace("{n}", String(auditSize || AUDIT_SAMPLE_SIZE))}
               </p>
               {audit.n_evaluated === 0 ? (
-                <p className="text-[10px] text-white/35">{t("scenarioDetail.doubleBlind.strataAuditEmpty")}</p>
+                <p className="text-[10px] text-faint">{t("scenarioDetail.doubleBlind.strataAuditEmpty")}</p>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   {[
                     {label: t("scenarioDetail.doubleBlind.statEvaluated"), value: audit.n_evaluated, color: 'text-white'},
                     {label: t("scenarioDetail.doubleBlind.statKappa"), value: audit.kappa != null ? audit.kappa.toFixed(3) : 'N/A', color: auditColor},
                     {label: t("scenarioDetail.doubleBlind.statAgreement"), value: audit.po_observed != null ? Math.round(audit.po_observed * 100) + '%' : 'N/A', color: 'text-brand-300'},
-                    {label: t("scenarioDetail.doubleBlind.statConflicts"), value: audit.conflicts, color: audit.conflicts > 0 ? 'text-gold-400' : 'text-white/40'},
+                    {label: t("scenarioDetail.doubleBlind.statConflicts"), value: audit.conflicts, color: audit.conflicts > 0 ? 'text-gold-400' : 'text-muted'},
                   ].map(s => (
                     <div key={s.label} className="rounded-2xl border border-white/5 bg-white/3 p-3 text-center">
                       <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
-                      <div className="text-[10px] text-white/35 mt-0.5">{s.label}</div>
+                      <div className="text-[10px] text-faint mt-0.5">{s.label}</div>
                     </div>
                   ))}
                 </div>
@@ -7572,7 +7613,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                       .replace("{above}", (queue.learning.above_threshold_suggested ?? 0).toLocaleString())
                       .replace("{below}", (queue.learning.below_threshold_suggested ?? 0).toLocaleString())}
                   </p>
-                  <p className="text-white/40">
+                  <p className="text-muted">
                     {t("scenarioDetail.doubleBlind.learningTrainedShort")
                       .replace("{included}", String(queue.learning.n_included))
                       .replace("{excluded}", String(queue.learning.n_excluded))}
@@ -7597,7 +7638,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
             </div>
           )}
           {queue.articles.length === 0 ? (
-            <p className="text-[10px] text-white/35">{t("scenarioDetail.doubleBlind.queueEmpty")}</p>
+            <p className="text-[10px] text-faint">{t("scenarioDetail.doubleBlind.queueEmpty")}</p>
           ) : (
             <div className="space-y-2 max-h-[400px] overflow-y-auto">
               {queue.articles.map(art => (
@@ -7612,7 +7653,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                         : <><ChevronUp size={10} />{t("scenarioDetail.doubleBlind.collapseAbstract")}</>}
                     </button>
                   )}
-                  <div className="flex items-center gap-3 text-[9px] text-white/30 font-mono">
+                  <div className="flex items-center gap-3 text-[9px] text-faint font-mono">
                     {art.year ? <span>{art.year}</span> : null}
                     {art.journal ? <span className="truncate">{art.journal}</span> : null}
                     {/* LES TROIS scores, pas un seul : le rerank seul s'affichait quand il
@@ -7632,7 +7673,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                         pouvait se lire comme « au-dessus » ou comme « on ne sait pas ». */}
                     {art.below_threshold
                       ? <span className="rounded bg-brand-500/15 border border-brand-500/30 px-1.5 text-brand-200">{t("scenarioDetail.doubleBlind.suggestedBadge")}</span>
-                      : <span className="rounded bg-white/5 border border-white/10 px-1.5 text-white/45">{t("scenarioDetail.doubleBlind.aboveBadge")}</span>}
+                      : <span className="rounded bg-white/5 border border-white/10 px-1.5 text-muted">{t("scenarioDetail.doubleBlind.aboveBadge")}</span>}
                   </div>
                   <div className="flex gap-2">
                     <button onClick={() => decide(art.id, 'included')} disabled={submitting === art.id}
@@ -7667,6 +7708,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                       <div className="flex gap-1">
                         <input value={otherReason} onChange={e => setOtherReason(e.target.value)}
                           placeholder={t("scenarioDetail.doubleBlind.reasonOtherPlaceholder")}
+                          aria-label={t("scenarioDetail.doubleBlind.reasonOtherPlaceholder")}
                           className="flex-1 rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] text-white/80" />
                         <button onClick={() => { void decide(art.id, 'excluded', otherReason.trim() || null); setOtherReason(""); setReasonFor(null); }}
                           className="rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/20">
@@ -7701,12 +7743,12 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
               {myDecisions.decisions.map(d => (
                 <div key={d.id} className="rounded-xl border border-white/5 bg-white/2 p-2.5 space-y-1.5">
                   <p className="text-[11px] text-white/75 leading-4">{d.title}</p>
-                  <div className="flex items-center gap-2 flex-wrap text-[9px] font-mono text-white/35">
+                  <div className="flex items-center gap-2 flex-wrap text-[9px] font-mono text-faint">
                     <span className={d.my_status === "included" ? "text-brand-300"
                                      : d.my_status === "excluded" ? "text-rose-300" : "text-white/50"}>
                       {t(`scenarioDetail.doubleBlind.status.${d.my_status}`)}
                     </span>
-                    {d.my_reason ? <span className="text-white/45 font-sans">{d.my_reason}</span> : null}
+                    {d.my_reason ? <span className="text-muted font-sans">{d.my_reason}</span> : null}
                     {d.decided_at ? <span>{new Date(d.decided_at).toLocaleString()}</span> : null}
                     {d.changes ? <span className="text-gold-300/80 font-sans">
                       {t("scenarioDetail.doubleBlind.changedTimes").replace("{n}", String(d.changes))}
@@ -7714,7 +7756,7 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                     {d.kappa_final_status
                       ? <span className="text-gold-300/70 font-sans">{t("scenarioDetail.doubleBlind.arbitrated")}</span>
                       : null}
-                    <span className={d.above_threshold ? "text-white/35" : "text-brand-200"}>
+                    <span className={d.above_threshold ? "text-faint" : "text-brand-200"}>
                       {t(d.above_threshold ? "scenarioDetail.doubleBlind.aboveBadge"
                                            : "scenarioDetail.doubleBlind.suggestedBadge")}
                     </span>
@@ -7749,8 +7791,8 @@ function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
               <div key={art.id} className="rounded-xl border border-gold-500/20 bg-gold-500/5 p-3 space-y-2">
                 <p className="text-xs font-semibold text-white/80 leading-4">{art.title}</p>
                 <div className="flex items-center gap-4 text-[10px] text-white/50">
-                  <span>R1 {art.reviewer_1_code ? <span className="font-mono text-white/40">[{art.reviewer_1_code}]</span> : ''} : <span className={art.reviewer_1_status === 'included' ? 'text-brand-300' : 'text-rose-300'}>{art.reviewer_1_status}</span>{actorLabel(t, art.reviewer_1_by_name) ? <span className="text-white/35"> · {actorLabel(t, art.reviewer_1_by_name)}</span> : null}</span>
-                  <span>R2 {art.reviewer_2_code ? <span className="font-mono text-white/40">[{art.reviewer_2_code}]</span> : ''} : <span className={art.reviewer_2_status === 'included' ? 'text-brand-300' : 'text-rose-300'}>{art.reviewer_2_status}</span>{actorLabel(t, art.reviewer_2_by_name) ? <span className="text-white/35"> · {actorLabel(t, art.reviewer_2_by_name)}</span> : null}</span>
+                  <span>R1 {art.reviewer_1_code ? <span className="font-mono text-muted">[{art.reviewer_1_code}]</span> : ''} : <span className={art.reviewer_1_status === 'included' ? 'text-brand-300' : 'text-rose-300'}>{art.reviewer_1_status}</span>{actorLabel(t, art.reviewer_1_by_name) ? <span className="text-faint"> · {actorLabel(t, art.reviewer_1_by_name)}</span> : null}</span>
+                  <span>R2 {art.reviewer_2_code ? <span className="font-mono text-muted">[{art.reviewer_2_code}]</span> : ''} : <span className={art.reviewer_2_status === 'included' ? 'text-brand-300' : 'text-rose-300'}>{art.reviewer_2_status}</span>{actorLabel(t, art.reviewer_2_by_name) ? <span className="text-faint"> · {actorLabel(t, art.reviewer_2_by_name)}</span> : null}</span>
                 </div>
                 {/* ARBITRAGE, pas un vote : ces boutons appelaient l'endpoint de
                     décision, qui réécrivait le vote d'un relecteur. r1 == r2 devenait
@@ -7850,11 +7892,12 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
             <input
               type="email" value={email} onChange={e => setEmail(e.target.value)}
               placeholder={t("scenarioDetail.alerts.emailPlaceholder")}
+              aria-label={t("scenarioDetail.alerts.emailPlaceholder")}
               className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500/50"
             />
             <div className="flex gap-2">
               {(['immediate','daily','weekly'] as const).map(f => (
-                <button key={f} onClick={() => setFrequency(f)}
+                <button key={f} onClick={() => setFrequency(f)} aria-pressed={frequency === f}
                   className={`px-3 py-1.5 rounded-lg text-[10px] font-medium transition ${
                     frequency === f
                       ? 'bg-pill text-onpill font-semibold'
@@ -7883,7 +7926,7 @@ function AlertsSection({ scenarioId }: { scenarioId: string }) {
         <p className="text-xs text-white/50">
           {t("scenarioDetail.alerts.livingReviewDesc")}
         </p>
-        <div className="rounded-xl border border-white/5 bg-white/2 p-3 space-y-1.5 text-[10px] text-white/40">
+        <div className="rounded-xl border border-white/5 bg-white/2 p-3 space-y-1.5 text-[10px] text-muted">
           {/* Les étapes que la veille FAIT. Le panneau en annonçait sept, dont les
               embeddings, le PICO, les textes intégraux, le clustering et le rerank : le
               planificateur en fait deux (interroger PubMed, insérer), plus
@@ -8097,6 +8140,7 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
                 <button
                   key={opt}
                   onClick={() => setScope(opt)}
+                  aria-pressed={on}
                   disabled={anyRunning || starting !== null}
                   className={`rounded-xl border px-3 py-1.5 text-xs transition disabled:opacity-50 ${
                     on
@@ -8112,7 +8156,7 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
               );
             })}
           </div>
-          <p className="text-[11px] text-white/35 leading-relaxed">
+          <p className="text-[11px] text-faint leading-relaxed">
             {t(scope === "relevant"
               ? "scenarioDetail.enrichment.scopeRelevantHint"
               : "scenarioDetail.enrichment.scopeAllHint")}
@@ -8128,13 +8172,14 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
           min={1} step={100}
           value={limit ?? ""}
           placeholder={t("scenarioDetail.enrichment.batchSizeAll")}
+          aria-label={t("scenarioDetail.enrichment.batchSizeLabel")}
           onChange={e => {
             const v = Math.floor(Number(e.target.value));
             setLimit(e.target.value === "" || !Number.isFinite(v) || v <= 0 ? null : v);
           }}
-          className="w-24 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-xs text-white text-center placeholder:text-white/35 focus:outline-none focus:border-brand-500/50"
+          className="w-24 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-xs text-white text-center placeholder:text-faint focus:outline-none focus:border-brand-500/50"
         />
-        <span className="text-xs text-white/30">{t("scenarioDetail.enrichment.articlesPerRun")}</span>
+        <span className="text-xs text-faint">{t("scenarioDetail.enrichment.articlesPerRun")}</span>
         <button
           onClick={loadStatus}
           disabled={loadingStatus}
@@ -8153,13 +8198,13 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
               {job.icon}
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-semibold text-white">{job.label}</p>
-                <p className="text-xs text-white/40 mt-0.5 leading-relaxed">{job.desc}</p>
+                <p className="text-xs text-muted mt-0.5 leading-relaxed">{job.desc}</p>
               </div>
             </div>
 
             {/* Barre de progression */}
             <div className="space-y-1">
-              <div className="flex justify-between text-[10px] text-white/40">
+              <div className="flex justify-between text-[10px] text-muted">
                 <span>{t("scenarioDetail.enrichment.coverage")}</span>
                 <span>{job.stat}</span>
               </div>
@@ -8171,7 +8216,7 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
               </div>
               {/* Ce que CE bouton traiterait, annoncé avant qu'on le presse. */}
               {typeof job.todo === "number" && (
-                <p className="text-[10px] text-white/35">
+                <p className="text-[10px] text-faint">
                   {job.todo > 0
                     ? t("scenarioDetail.enrichment.toProcess")
                         .replace("{n}", Math.min(job.todo, job.cap).toLocaleString())
@@ -8508,12 +8553,13 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
 
   return (
     <div className="rounded-2xl border border-white/8 bg-white/2 px-4 py-3 flex flex-wrap items-center gap-4">
-      <div className="flex items-center gap-2 text-xs text-white/60">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-white/60">
         <Zap size={12} className="text-brand-400 shrink-0" />
         <span className="font-medium text-white/70">{t("scenarioDetail.seuil.thresholdLabel")}</span>
         <input
           type="range" min={0} max={1} step={0.0001}
           value={threshold}
+          aria-label={t("a11y.sliderOf").replace("{label}", t("scenarioDetail.seuil.thresholdLabel"))}
           onChange={e => { const v = parseFloat(e.target.value); setThreshold(v); onThresholdChange?.(v); }}
           className="w-28 accent-brand-500"
         />
@@ -8545,13 +8591,14 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           reste en base, intact, et revient en vigueur si l'on rallume : la section n'en
           dit rien, elle ne parle que du score sémantique. */}
       {ceOn && (
-      <div className="flex items-center gap-2 text-xs text-white/60"
+      <div className="flex flex-wrap items-center gap-2 text-xs text-white/60"
            title={t("scenarioDetail.seuil.rerankHelp")}>
         <Target size={12} className="text-gold-400 shrink-0" />
         <span className="font-medium text-white/70">{t("scenarioDetail.seuil.rerankLabel")}</span>
         <input
           type="range" min={0} max={1} step={0.0001}
           value={rerankThreshold}
+          aria-label={t("a11y.sliderOf").replace("{label}", t("scenarioDetail.seuil.rerankLabel"))}
           onChange={e => setRerankThreshold(parseFloat(e.target.value))}
           className="w-28 accent-gold-400"
         />
@@ -8566,7 +8613,7 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           aria-label={t("scenarioDetail.seuil.rerankLabel")}
           className="w-20 rounded-lg border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-gold-300 text-center"
         />
-        <span className="text-[10px] text-white/30 w-6">
+        <span className="text-[10px] text-faint w-6">
           {rerankThreshold > 0 ? "" : t("scenarioDetail.seuil.rerankOff")}
         </span>
       </div>
@@ -8584,7 +8631,7 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
             canApply
               ? "bg-brand-500/15 hover:bg-brand-500/25 border-brand-500/20 text-brand-300"
-              : "bg-white/5 border-white/10 text-white/35 cursor-default"
+              : "bg-white/5 border-white/10 text-faint cursor-default"
           } disabled:opacity-100`}>
           {saving || settingsRead === "loading" ? (<Loader2 size={10} className="animate-spin" />) : (<CheckCircle2 size={10} />)}
           {saved ? t("scenarioDetail.seuil.saved")
@@ -8608,7 +8655,7 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
             {t("scenarioDetail.seuil.scoreMissing").replace("{n}", coverage.missing.toLocaleString())}
           </button>
         )}
-        <button onClick={() => setShowCurve(v => !v)}
+        <button onClick={() => setShowCurve(v => !v)} aria-pressed={showCurve}
           className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
             showCurve
               ? "bg-brand-500/15 border-brand-500/20 text-brand-300"
@@ -8638,22 +8685,22 @@ function SeuilSection({ scenarioId, onSaved, onThresholdChange, incoming }: {
           </button>
         </p>
       )}
-      <p className="text-[10px] text-white/30 w-full">
+      <p className="text-[10px] text-faint w-full">
         {t("scenarioDetail.seuil.footerMain")}
-        <span className="ml-1 text-white/20">{t("scenarioDetail.seuil.footerLegend")}</span>
+        <span className="ml-1 text-faint">{t("scenarioDetail.seuil.footerLegend")}</span>
       </p>
       {ceOn && (
-        <p className="text-[10px] text-white/30 w-full -mt-2">{t("scenarioDetail.seuil.rerankFooter")}</p>
+        <p className="text-[10px] text-faint w-full -mt-2">{t("scenarioDetail.seuil.rerankFooter")}</p>
       )}
       {ceOn && coverage && (
         <p className="text-[10px] w-full -mt-2">
-          <span className={coverage.missing > 0 ? "text-gold-400/80" : "text-white/30"}>
+          <span className={coverage.missing > 0 ? "text-gold-400/80" : "text-faint"}>
             {t("scenarioDetail.seuil.coverageLine")
               .replace("{scored}", (coverage.scorable - coverage.missing).toLocaleString())
               .replace("{scorable}", coverage.scorable.toLocaleString())}
           </span>
           {coverage.unscorable > 0 && (
-            <span className="ml-1 text-white/25">
+            <span className="ml-1 text-faint">
               {t("scenarioDetail.seuil.coverageUnscorable").replace("{n}", coverage.unscorable.toLocaleString())}
             </span>
           )}
@@ -8695,8 +8742,8 @@ const LEVEL_TONE: Record<string, string> = {
   "Modérée": "text-brand-300",
   "Faible": "text-gold-300",
   "Très faible": "text-gold-400/80",
-  "Non applicable": "text-white/45",
-  "Non évaluée": "text-white/40",
+  "Non applicable": "text-muted",
+  "Non évaluée": "text-muted",
 };
 
 function StudyDesignLegend() {
@@ -8724,7 +8771,7 @@ function StudyDesignLegend() {
   return (
     <div className="rounded-xl border border-white/8 bg-black/20">
       <button onClick={() => setOpen(v => !v)}
-        className="flex w-full items-center gap-1.5 px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-white/40 hover:text-white/60 transition">
+        className="flex w-full items-center gap-1.5 px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-muted hover:text-white/80 transition">
         {open ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
         {t("scenarioDetail.evidences.legend.title")}
       </button>
@@ -8737,7 +8784,7 @@ function StudyDesignLegend() {
                 className="underline underline-offset-2 hover:text-rose-200">{t("common.retry")}</button>
             </p>
           ) : !data ? (
-            <p className="text-[10px] text-white/35">{t("common.loadingEllipsis")}</p>
+            <p className="text-[10px] text-faint">{t("common.loadingEllipsis")}</p>
           ) : (
             <>
               {/* Groupé par NIVEAU : la règle une fois, puis les devis qu'elle
@@ -8752,7 +8799,7 @@ function StudyDesignLegend() {
                         g.level === null ? "text-white/50" : LEVEL_TONE[g.level] ?? "text-white/60"}`}>
                         {g.label}
                       </span>
-                      <span className="text-[10px] text-white/45 leading-snug flex-1 min-w-[16rem]">
+                      <span className="text-[10px] text-muted leading-snug flex-1 min-w-[16rem]">
                         {g.why}
                       </span>
                     </div>
@@ -8767,8 +8814,8 @@ function StudyDesignLegend() {
                   </div>
                 ))}
               </div>
-              <p className="text-[10px] text-white/40 leading-relaxed">{data.note}</p>
-              <p className="text-[10px] text-white/25 leading-relaxed">
+              <p className="text-[10px] text-muted leading-relaxed">{data.note}</p>
+              <p className="text-[10px] text-faint leading-relaxed">
                 {t("scenarioDetail.evidences.legend.sources")} {data.sources.join(" · ")}
               </p>
             </>
@@ -8802,7 +8849,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
     return m;
   }, [data]);
 
-  if (loading && !data) return <p className="text-[11px] text-white/40">{t("common.loadingEllipsis")}</p>;
+  if (loading && !data) return <p className="text-[11px] text-muted">{t("common.loadingEllipsis")}</p>;
   if (error) return <p className="text-[11px] text-rose-300/70">{error}</p>;
   if (!data) return null;
 
@@ -8812,10 +8859,10 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
 
   return (
     <div className="space-y-2">
-      <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">
+      <p className="text-[10px] font-bold uppercase tracking-wider text-faint">
         {t("scenarioDetail.evidences.gaps.title")}
       </p>
-      <p className="text-[10px] text-white/40 leading-relaxed">
+      <p className="text-[10px] text-muted leading-relaxed">
         {t("scenarioDetail.evidences.gaps.explain")}
       </p>
       {types.length > 1 && (
@@ -8823,6 +8870,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
           <span>{t("scenarioDetail.evidences.gaps.axes")}</span>
           <select
             value={data.row_type}
+            aria-label={t("a11y.rowAxis")}
             onChange={e => load(e.target.value, data.col_type)}
             className="rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 text-[10px] text-white/70"
           >
@@ -8831,6 +8879,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
           <span>×</span>
           <select
             value={data.col_type}
+            aria-label={t("a11y.columnAxis")}
             onChange={e => load(data.row_type, e.target.value)}
             className="rounded-md border border-white/10 bg-black/30 px-1.5 py-0.5 text-[10px] text-white/70"
           >
@@ -8839,7 +8888,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
         </div>
       )}
       {!hasGrid ? (
-        <p className="text-[11px] text-white/45">
+        <p className="text-[11px] text-muted">
           {data.note || t("scenarioDetail.evidences.gaps.empty")}
         </p>
       ) : (
@@ -8885,7 +8934,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
               </tbody>
             </table>
           </div>
-          <p className="text-[10px] text-white/35 leading-relaxed">
+          <p className="text-[10px] text-faint leading-relaxed">
             {t("scenarioDetail.evidences.gaps.summary")
               .replace("{gaps}", String(data.gaps.length))
               .replace("{cells}", String(data.cells_shown))}
@@ -8896,7 +8945,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
                 .replace("{cols}", String(data.cols.length))
                 .replace("{colsTotal}", String(data.cols_total))}`}
           </p>
-          <p className="text-[10px] text-white/35 leading-relaxed">
+          <p className="text-[10px] text-faint leading-relaxed">
             {t("scenarioDetail.evidences.gaps.coverage")
               .replace("{with}", String(data.coverage.with_concepts))
               .replace("{total}", String(data.coverage.relevant))}
@@ -8944,12 +8993,13 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
         <span className="font-medium text-white/70">{t("scenarioDetail.seuil.curve.targetLabel")}</span>
         <input
           type="number" min={1} step={25} value={target}
+          aria-label={t("scenarioDetail.seuil.curve.targetLabel")}
           onChange={e => setTarget(e.target.value)}
           onKeyDown={e => { if (e.key === "Enter" && askedFor > 0) load(askedFor); }}
           placeholder="100"
           className="w-20 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-white/80 font-mono"
         />
-        <span className="text-white/40">{t("scenarioDetail.seuil.curve.targetUnit")}</span>
+        <span className="text-muted">{t("scenarioDetail.seuil.curve.targetUnit")}</span>
         {ceOn && (
         <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 p-0.5">
           {(["similarity", "rerank"] as CurveScore[]).map(k => (
@@ -8957,8 +9007,9 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
               // One read per switch: the curve follows `score` (the effect above). Reading it
               // here as well asked for every curve twice (audit A8-22).
               onClick={() => setScore(k)}
+              aria-pressed={score === k}
               className={`rounded-md px-2 py-0.5 text-[10px] transition ${
-                score === k ? "bg-pill text-onpill font-semibold" : "text-white/45 hover:text-white"
+                score === k ? "bg-pill text-onpill font-semibold" : "text-muted hover:text-white"
               }`}>
               {t(k === "rerank" ? "scenarioDetail.seuil.curve.scoreRerank" : "scenarioDetail.seuil.curve.scoreSimilarity")}
             </button>
@@ -8970,7 +9021,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
           className="rounded-lg bg-brand-500/15 hover:bg-brand-500/25 border border-brand-500/20 text-brand-300 px-2.5 py-1 font-medium transition">
           {t("scenarioDetail.seuil.curve.find")}
         </button>
-        {loading && <Loader2 size={11} className="animate-spin text-white/40" />}
+        {loading && <Loader2 size={11} className="animate-spin text-muted" />}
       </div>
 
       {error && <p className="text-[10px] text-red-300">{error}</p>}
@@ -8978,7 +9029,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
       {data && !error && (
         <>
           {/* Ce que la courbe ne peut pas deviner, dit explicitement plutôt que tu. */}
-          <div className="space-y-0.5 text-[10px] text-white/35">
+          <div className="space-y-0.5 text-[10px] text-faint">
             <p>{t("scenarioDetail.seuil.curve.corpusLine")
               .replace("{corpus}", data.corpus.toLocaleString())
               .replace("{param}", data.with_parameter_total.toLocaleString())}</p>
@@ -9008,11 +9059,11 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
           </div>
 
           {rows.length === 0 ? (
-            <p className="text-[10px] text-white/40">{t("scenarioDetail.seuil.curve.empty")}</p>
+            <p className="text-[10px] text-muted">{t("scenarioDetail.seuil.curve.empty")}</p>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-[10px] text-white/60">
-                <thead className="text-white/35">
+                <thead className="text-faint">
                   <tr className="text-left">
                     <th className="py-1 pr-3 font-medium">{t("scenarioDetail.seuil.curve.colThreshold")}</th>
                     <th className="py-1 pr-3 font-medium">{t("scenarioDetail.seuil.curve.colKept")}</th>
@@ -9037,7 +9088,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                       <td className="py-1 pr-3 font-mono text-white/80">
                         {p.kept.toLocaleString()}
                         {p.is_current && (
-                          <span className="ml-1 text-white/30">{t("scenarioDetail.seuil.curve.currentTag")}</span>
+                          <span className="ml-1 text-faint">{t("scenarioDetail.seuil.curve.currentTag")}</span>
                         )}
                         {p.exact === false && (
                           <span className="ml-1 text-gold-400/70">
@@ -9046,7 +9097,7 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                         )}
                       </td>
                       <td className="py-1 pr-3 font-mono">{p.with_parameter_kept.toLocaleString()}</td>
-                      <td className={`py-1 pr-3 font-mono ${p.with_parameter_cut > 0 ? "text-gold-400/70" : "text-white/30"}`}>
+                      <td className={`py-1 pr-3 font-mono ${p.with_parameter_cut > 0 ? "text-gold-400/70" : "text-faint"}`}>
                         {p.with_parameter_cut.toLocaleString()}
                       </td>
                       {data.decided && data.decided.included > 0 && (
@@ -9055,9 +9106,9 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
                             ? "text-brand-300" : "text-rose-300"}>
                             {(p.found ?? 0).toLocaleString()}
                           </span>
-                          <span className="text-white/30">/{(p.found_of ?? 0).toLocaleString()}</span>
+                          <span className="text-faint">/{(p.found_of ?? 0).toLocaleString()}</span>
                           {p.found_rejected !== null && (
-                            <span className="ml-1 text-white/25">
+                            <span className="ml-1 text-faint">
                               {t("scenarioDetail.seuil.curve.foundRejected")
                                 .replace("{n}", p.found_rejected.toLocaleString())}
                             </span>
@@ -9088,16 +9139,39 @@ function ThresholdCurvePanel({ scenarioId, onPick, onPickRerank }: { scenarioId:
           )}
           {/* Le taux de base, sans lequel « 11 retenus au-dessus du seuil » ne se lit pas. */}
           {data.decided && data.decided.included > 0 && (
-            <p className="text-[10px] text-white/30">
+            <p className="text-[10px] text-faint">
               {t("scenarioDetail.seuil.curve.decidedNote")
                 .replace("{included}", data.decided.included.toLocaleString())
                 .replace("{total}", data.decided.total.toLocaleString())
                 .replace("{rate}", (data.decided.included / data.decided.total * 100).toFixed(1))}
             </p>
           )}
-          <p className="text-[10px] text-white/25">{t("scenarioDetail.seuil.curve.pickNote")}</p>
+          <p className="text-[10px] text-faint">{t("scenarioDetail.seuil.curve.pickNote")}</p>
         </>
       )}
+    </div>
+  );
+}
+
+/** The bar of sub-tabs of a section: a tab list named after the section, the open tab
+ *  marked for a screen reader (it was said by colour only), the arrow keys moving along it,
+ *  and wrapping at phone width instead of running off the screen. */
+function SubTabs<K extends string>({ items, current, onSelect, label }: {
+  items: { key: K; label: string; icon: React.ReactNode }[];
+  current: K; onSelect: (key: K) => void; label: string;
+}) {
+  return (
+    <div role="tablist" aria-label={label} className="flex flex-wrap gap-1.5 border-b border-white/5 pb-3">
+      {items.map(s => (
+        <button key={s.key} type="button" role="tab" aria-selected={current === s.key}
+          tabIndex={current === s.key ? 0 : -1} onKeyDown={moveFocusAmongTabs}
+          onClick={() => onSelect(s.key)}
+          className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
+            current === s.key ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"
+          }`}>
+          {s.icon}{s.label}
+        </button>
+      ))}
     </div>
   );
 }
@@ -9124,16 +9198,7 @@ export function ReviewTab({ scenarioId, counts, onRefreshCounts }: { scenarioId:
   ];
   return (
     <div className="space-y-4">
-      <div className="flex gap-1.5 border-b border-white/5 pb-3">
-        {SUB.map(s => (
-          <button key={s.key} onClick={() => showSub(s.key)}
-            className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-              sub === s.key ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"
-            }`}>
-            {s.icon}{s.label}
-          </button>
-        ))}
-      </div>
+      <SubTabs items={SUB} current={sub} onSelect={showSub} label={t("scenarioDetail.page.sections.review")} />
       {sub === "corpus" && (
         <div className="space-y-4">
           <SeuilSection
@@ -9322,13 +9387,13 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
             subtitle={t("scenarioDetail.evidences.subtitle")}
           />
           {meta && (
-            <p className="text-[10px] text-white/35 mt-1">
+            <p className="text-[10px] text-faint mt-1">
               {meta.articles_used} {t("scenarioDetail.evidences.metaArticlesAnalyzed")} {meta.threshold?.toFixed(2)} · {meta.human_validated} {t("scenarioDetail.evidences.metaHumanValidated")}
               {meta.year_range ? ` · ${meta.year_range}` : ''}
             </p>
           )}
           {!meta && briefData && (
-            <p className="text-[10px] text-white/35 mt-1">
+            <p className="text-[10px] text-faint mt-1">
               {t("scenarioDetail.evidences.generatedOn")} {new Date(briefData.generated_at).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US",{year:'numeric',month:'long',day:'numeric'})}
               {" · "}
               <button type="button" onClick={() => loadBrief(true)} disabled={briefLoading}
@@ -9353,7 +9418,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           </button>
           {briefData && (
             <button onClick={handleExport} disabled={exporting}
-              className="flex items-center gap-2 rounded-2xl bg-brand-500 hover:bg-brand-400 text-white font-semibold px-4 py-2 text-xs transition disabled:opacity-50">
+              className="flex items-center gap-2 rounded-2xl bg-brand-500 hover:bg-brand-400 text-onsolid font-semibold px-4 py-2 text-xs transition disabled:opacity-50">
               {exporting ? <Loader2 size={12} className="animate-spin"/> : <Download size={12}/>}
               {exporting ? t("scenarioDetail.evidences.generating") : t("scenarioDetail.evidences.exportPdf")}
             </button>
@@ -9428,8 +9493,8 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                 {boxes.map(s=>(
                   <div key={s.label} className="rounded-2xl border border-white/5 bg-white/2 p-3 text-center">
                     <div className={`text-xl font-bold ${s.color}`}>{s.value}</div>
-                    {s.sub && <div className="text-[9px] text-white/30 font-mono">{s.sub}</div>}
-                    <div className="text-[9px] text-white/35 mt-0.5 leading-tight">{s.label}</div>
+                    {s.sub && <div className="text-[9px] text-faint font-mono">{s.sub}</div>}
+                    <div className="text-[9px] text-faint mt-0.5 leading-tight">{s.label}</div>
                   </div>
                 ))}
               </div>
@@ -9446,7 +9511,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                   {/* Le dénominateur : « moyenne 24,0 · max 24 » pouvait décrire UN
                       article sur quatre cent soixante-sept sans le dire. */}
                   {briefData.corpus_stats.citations_known != null && (
-                    <span className="text-white/35">{" "}
+                    <span className="text-faint">{" "}
                       {t("scenarioDetail.evidences.citationsOver").replace("{n}", String(briefData.corpus_stats.citations_known))}
                     </span>
                   )}
@@ -9459,7 +9524,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           {/* Distributions */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.evidences.studyTypes")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.studyTypes")}</p>
               <div className="space-y-1.5">
                 {(() => {
                   // Toutes les catégories + « Autres » (reste) pour que la somme corresponde au corpus
@@ -9469,6 +9534,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                     ...top.map(d=>(
                   <button key={d.design} type="button"
                     onClick={() => toggle(keptDesigns, setKeptDesigns, d.design)}
+                    aria-pressed={keptDesigns.has(d.design)}
                     title={t("scenarioDetail.subset.byDesign.hint")}
                     className={`flex w-full items-center gap-2 text-[10px] rounded px-1 -mx-1 transition ${keptDesigns.has(d.design) ? "bg-brand-500/15" : "hover:bg-white/5"}`}>
                     <span className={`w-28 truncate text-left ${keptDesigns.has(d.design) ? "text-brand-200" : "text-white/60"}`}
@@ -9476,7 +9542,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                     <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
                       <div className={`h-full rounded-full ${keptDesigns.has(d.design) ? "bg-brand-300" : "bg-brand-500"}`} style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
                     </div>
-                    <span className="w-7 text-right text-white/40 font-mono">{d.count}</span>
+                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
                   </button>
                     )),
                     // Le reste n'est PAS un devis : un clic le passait au serveur comme
@@ -9485,11 +9551,11 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                     remainder > 0 && (
                   <div key="__other" className="flex w-full items-center gap-2 text-[10px] px-1 -mx-1"
                     title={t("scenarioDetail.evidences.otherNotSelectable")}>
-                    <span className="w-28 truncate text-left text-white/40 italic">{t("scenarioDetail.evidences.other")}</span>
+                    <span className="w-28 truncate text-left text-muted italic">{t("scenarioDetail.evidences.other")}</span>
                     <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
                       <div className="h-full rounded-full bg-white/20" style={{width:`${Math.round(remainder/relevant*100)}%`}}/>
                     </div>
-                    <span className="w-7 text-right text-white/40 font-mono">{remainder}</span>
+                    <span className="w-7 text-right text-muted font-mono">{remainder}</span>
                   </div>
                     ),
                   ];
@@ -9497,7 +9563,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
               </div>
             </div>
             <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.evidences.sources")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.sources")}</p>
               <div className="space-y-1.5">
                 {(() => {
                   const top = (briefData.source_distribution ?? []);
@@ -9509,20 +9575,21 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                     <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
                       <div className="h-full bg-blue-500/60 rounded-full" style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
                     </div>
-                    <span className="w-7 text-right text-white/40 font-mono">{d.count}</span>
+                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
                   </div>
                   ));
                 })()}
               </div>
             </div>
             <div className="rounded-2xl border border-white/5 bg-white/2 p-4 space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">{t("scenarioDetail.evidences.evidenceLevels")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.evidences.evidenceLevels")}</p>
               <div className="space-y-1.5">
                 {/* Tous les niveaux : la distribution est complète côté serveur, et la
                     coupe à six aurait fait disparaître le septième sans le dire. */}
                 {(briefData.evidence_level_distribution ?? []).map(d=>(
                   <button key={d.level} type="button"
                     onClick={() => toggle(keptLevels, setKeptLevels, d.level)}
+                    aria-pressed={keptLevels.has(d.level)}
                     title={t("scenarioDetail.subset.byLevel.hint")}
                     className={`flex w-full items-center gap-2 text-[10px] rounded px-1 -mx-1 transition ${keptLevels.has(d.level) ? "bg-gold-500/15" : "hover:bg-white/5"}`}>
                     <span className={`w-28 truncate text-left ${keptLevels.has(d.level) ? "text-gold-200" : "text-white/60"}`}
@@ -9530,7 +9597,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                     <div className="flex-1 h-1 bg-white/5 rounded-full overflow-hidden">
                       <div className={`h-full rounded-full ${keptLevels.has(d.level) ? "bg-gold-300" : "bg-gold-400/60"}`} style={{width:`${Math.round(d.count/relevant*100)}%`}}/>
                     </div>
-                    <span className="w-7 text-right text-white/40 font-mono">{d.count}</span>
+                    <span className="w-7 text-right text-muted font-mono">{d.count}</span>
                   </button>
                 ))}
               </div>
@@ -9601,7 +9668,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
         </div>
       )}
       {llmData && !llmData.status && !hasLlmContent && (
-        <div className="rounded-2xl border border-white/10 bg-white/3 px-4 py-6 text-center text-xs text-white/40">
+        <div className="rounded-2xl border border-white/10 bg-white/3 px-4 py-6 text-center text-xs text-muted">
           {t("scenarioDetail.evidences.noBriefAvailable")}
         </div>
       )}
@@ -9623,7 +9690,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                   .replace("{now}", llmData._corpus_now != null ? String(llmData._corpus_now) : "?")}
                 {llmData._lang_mismatch && " " + t("scenarioDetail.evidences.briefOtherLanguage")}
               </p>
-              <p className="mt-0.5 text-[10px] text-white/45">{t("scenarioDetail.evidences.briefStaleHow")}</p>
+              <p className="mt-0.5 text-[10px] text-muted">{t("scenarioDetail.evidences.briefStaleHow")}</p>
             </div>
           )}
           {/* Niveau de preuve + Grade */}
@@ -9653,14 +9720,14 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           {/* Contexte clinique */}
           {llmData.clinical_context && (
             <div className="space-y-1">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.evidences.clinicalContext")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.evidences.clinicalContext")}</p>
               <p className="text-xs text-white/65 leading-relaxed">{llmData.clinical_context}</p>
             </div>
           )}
           {/* Résultats clés */}
           {llmData.key_findings && llmData.key_findings.length > 0 && (
             <div className="space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.evidences.keyFindings")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.evidences.keyFindings")}</p>
               <ul className="space-y-1.5">
                 {llmData.key_findings.map((f, i) => (
                   <li key={i} className="flex items-start gap-2 text-xs text-white/70">
@@ -9674,7 +9741,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           {/* Synthèse des évidences */}
           {llmData.evidence_synthesis && (
             <div className="space-y-1">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.evidences.evidenceSynthesis")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.evidences.evidenceSynthesis")}</p>
               <p className="text-xs text-white/65 leading-relaxed whitespace-pre-line">{llmData.evidence_synthesis}</p>
             </div>
           )}
@@ -9683,10 +9750,10 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
               note sans ses entrées ne se discute pas. */}
           {llmData.claims && llmData.claims.length > 0 && (
             <div className="space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-faint">
                 {t("scenarioDetail.evidences.claims.title")}
               </p>
-              <p className="text-[10px] text-white/40 leading-relaxed">
+              <p className="text-[10px] text-muted leading-relaxed">
                 {t("scenarioDetail.evidences.claims.computed")}
               </p>
               <div className="space-y-2">
@@ -9703,7 +9770,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                     {c.reasoning && (
                       <p className="text-[11px] text-white/55 leading-relaxed pl-1">{c.reasoning}</p>
                     )}
-                    <p className="text-[10px] text-white/35 pl-1">
+                    <p className="text-[10px] text-faint pl-1">
                       {t("scenarioDetail.evidences.claims.basis")
                         .replace("{n}", String(c.basis.n_articles))
                         .replace("{designs}", Object.entries(c.basis.designs)
@@ -9714,7 +9781,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
                     {c.articles.length > 0 && (
                       <ul className="pl-1 space-y-0.5">
                         {c.articles.map((a) => (
-                          <li key={a.id} className="text-[10px] text-white/45 leading-snug">
+                          <li key={a.id} className="text-[10px] text-muted leading-snug">
                             [{a.id}] {a.title}{a.year ? ` (${a.year})` : ""}
                             {a.study_design ? ` · ${a.study_design}` : ""}
                           </li>
@@ -9737,19 +9804,19 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               {llmData.population_summary && (
                 <div className="rounded-xl border border-white/8 bg-white/3 p-3">
-                  <p className="text-[9px] font-bold uppercase tracking-wider text-white/30 mb-1">{t("scenarioDetail.evidences.population")}</p>
+                  <p className="text-[9px] font-bold uppercase tracking-wider text-faint mb-1">{t("scenarioDetail.evidences.population")}</p>
                   <p className="text-xs text-white/60 leading-relaxed">{llmData.population_summary}</p>
                 </div>
               )}
               {llmData.intervention_summary && (
                 <div className="rounded-xl border border-white/8 bg-white/3 p-3">
-                  <p className="text-[9px] font-bold uppercase tracking-wider text-white/30 mb-1">{t("scenarioDetail.evidences.intervention")}</p>
+                  <p className="text-[9px] font-bold uppercase tracking-wider text-faint mb-1">{t("scenarioDetail.evidences.intervention")}</p>
                   <p className="text-xs text-white/60 leading-relaxed">{llmData.intervention_summary}</p>
                 </div>
               )}
               {llmData.outcome_summary && (
                 <div className="rounded-xl border border-white/8 bg-white/3 p-3">
-                  <p className="text-[9px] font-bold uppercase tracking-wider text-white/30 mb-1">{t("scenarioDetail.evidences.outcome")}</p>
+                  <p className="text-[9px] font-bold uppercase tracking-wider text-faint mb-1">{t("scenarioDetail.evidences.outcome")}</p>
                   <p className="text-xs text-white/60 leading-relaxed">{llmData.outcome_summary}</p>
                 </div>
               )}
@@ -9772,14 +9839,14 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           {/* Implications cliniques */}
           {llmData.clinical_implications && (
             <div className="space-y-1">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.evidences.clinicalImplications")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.evidences.clinicalImplications")}</p>
               <p className="text-xs text-white/65 leading-relaxed">{llmData.clinical_implications}</p>
             </div>
           )}
           {/* Recommandations d'implémentation */}
           {llmData.implementation_recommendations && llmData.implementation_recommendations.length > 0 && (
             <div className="space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.evidences.implementationRecommendations")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.evidences.implementationRecommendations")}</p>
               <ul className="space-y-1">
                 {llmData.implementation_recommendations.map((r, i) => (
                   <li key={i} className="flex items-start gap-2 text-xs text-white/60">
@@ -9794,7 +9861,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             {llmData.limitations && llmData.limitations.length > 0 && (
               <div className="space-y-1.5">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.evidences.limitations")}</p>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.evidences.limitations")}</p>
                 <ul className="space-y-1">
                   {llmData.limitations.map((l, i) => (
                     <li key={i} className="flex items-start gap-1.5 text-xs text-white/50">
@@ -9807,7 +9874,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
             )}
             {llmData.research_gaps && llmData.research_gaps.length > 0 && (
               <div className="space-y-1.5">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.evidences.researchGaps")}</p>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.evidences.researchGaps")}</p>
                 <ul className="space-y-1">
                   {llmData.research_gaps.map((g, i) => (
                     <li key={i} className="flex items-start gap-1.5 text-xs text-white/50">
@@ -9825,7 +9892,7 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
           {/* Recherches futures */}
           {llmData.future_research && (
             <div className="space-y-1">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">{t("scenarioDetail.evidences.futureResearch")}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-faint">{t("scenarioDetail.evidences.futureResearch")}</p>
               <p className="text-xs text-white/55 leading-relaxed">{llmData.future_research}</p>
             </div>
           )}
@@ -9836,13 +9903,13 @@ function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: 
               que celles du rapport citable, et cliquables. */}
           {(llmData.references?.length ?? 0) > 0 && (
             <div className="space-y-1.5 pt-1">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-faint">
                 {t("scenarioDetail.evidences.references")} ({llmData.references!.length})
               </p>
               <ol className="space-y-1">
                 {llmData.references!.map(r => (
                   <li key={r.n} className="flex gap-2 text-[11px] leading-snug">
-                    <span className="shrink-0 w-5 text-right text-white/30 font-mono">{r.n}.</span>
+                    <span className="shrink-0 w-5 text-right text-faint font-mono">{r.n}.</span>
                     <span className="text-white/55">
                       {r.authors ? `${r.authors.replace(/\.$/, "")}. ` : ""}
                       {r.url ? (
@@ -9925,7 +9992,7 @@ function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) {
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
           <p className="text-sm font-semibold text-white">{t("scenarioDetail.epiParams.title")}</p>
-          <p className="text-[11px] text-white/40 mt-0.5 leading-relaxed">
+          <p className="text-[11px] text-muted mt-0.5 leading-relaxed">
             {t("scenarioDetail.epiParams.subtitle")}
           </p>
         </div>
@@ -9938,14 +10005,14 @@ function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) {
             {running ? t("common.loadingEllipsis") : t("scenarioDetail.epiParams.recompute")}
           </button>
         ) : (
-          <span className="shrink-0 max-w-[220px] text-right text-[10px] leading-4 text-white/35">
+          <span className="shrink-0 max-w-[220px] text-right text-[10px] leading-4 text-faint">
             {t("scenarioDetail.epiParams.needsKey")}
           </span>
         )}
       </div>
 
       {cands && (
-        <p className="text-[11px] text-white/45">
+        <p className="text-[11px] text-muted">
           {t("scenarioDetail.epiParams.candidates").replace("{n}", String(cands.n_candidates))}
           {Object.keys(cands.by_parameter).length > 0
             ? " · " + Object.entries(cands.by_parameter)
@@ -9963,10 +10030,10 @@ function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) {
               <span className="col-span-3 sm:col-span-2 font-mono text-white/90">
                 {formatEpiNumber(p.value, p.unit)}{p.unit && p.unit !== "proportion" ? ` ${p.unit}` : ""}
               </span>
-              <span className="col-span-5 sm:col-span-4 font-mono text-white/40">
+              <span className="col-span-5 sm:col-span-4 font-mono text-muted">
                 {formatEpiInterval(p.ci_low, p.ci_high, p.unit)}
               </span>
-              <span className="hidden sm:block col-span-3 text-right text-white/40">
+              <span className="hidden sm:block col-span-3 text-right text-muted">
                 {p.n_studies != null
                   ? t("scenarioDetail.epiParams.studies").replace("{n}", String(p.n_studies))
                   : ""}
@@ -9975,7 +10042,7 @@ function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) {
           ))}
         </div>
       ) : (
-        <p className="text-[11px] text-white/35">{t("scenarioDetail.epiParams.notYet")}</p>
+        <p className="text-[11px] text-faint">{t("scenarioDetail.epiParams.notYet")}</p>
       )}
 
       {note && <p className="text-[11px] text-gold-300/80">{note}</p>}
@@ -9996,16 +10063,7 @@ function EvidenceTab({ scenarioId, detail }: { scenarioId: string; detail: Scena
   ];
   return (
     <div className="space-y-4">
-      <div className="flex gap-1.5 border-b border-white/5 pb-3">
-        {SUB.map(s => (
-          <button key={s.key} onClick={() => setSub(s.key)}
-            className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-              sub === s.key ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"
-            }`}>
-            {s.icon}{s.label}
-          </button>
-        ))}
-      </div>
+      <SubTabs items={SUB} current={sub} onSelect={setSub} label={t("scenarioDetail.page.sections.evidence")} />
       {sub === "evidences" && (
         <>
           <EpidemicParametersPanel scenarioId={scenarioId} />
@@ -10029,16 +10087,7 @@ function VizTab({ scenarioId }: { scenarioId: string }) {
   ];
   return (
     <div className="space-y-4">
-      <div className="flex gap-1.5 border-b border-white/5 pb-3">
-        {SUB.map(s => (
-          <button key={s.key} onClick={() => setSub(s.key)}
-            className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-              sub === s.key ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"
-            }`}>
-            {s.icon}{s.label}
-          </button>
-        ))}
-      </div>
+      <SubTabs items={SUB} current={sub} onSelect={setSub} label={t("scenarioDetail.page.sections.viz")} />
       {sub === "clustering" && <ClusteringSection scenarioId={scenarioId} />}
       {sub === "kg" && <KnowledgeGraphSection scenarioId={scenarioId} />}
     </div>
@@ -10063,16 +10112,7 @@ function VariablesModelTab({ scenarioId, detail, initialSub }: { scenarioId: str
   ];
   return (
     <div className="space-y-4">
-      <div className="flex gap-1.5 border-b border-white/5 pb-3">
-        {SUB.map(s => (
-          <button key={s.key} onClick={() => setSub(s.key)}
-            className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
-              sub === s.key ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"
-            }`}>
-            {s.icon}{s.label}
-          </button>
-        ))}
-      </div>
+      <SubTabs items={SUB} current={sub} onSelect={setSub} label={t("scenarioDetail.page.sections.variables")} />
       {sub === "variables" && <VariablesSection detail={detail} scenarioId={scenarioId} onGoToModel={() => setSub("monitor")} />}
       {sub === "monitor" && <ModelMonitorSection scenarioId={scenarioId} />}
       {sub === "seir" && <SeirModelView scenarioId={scenarioId} />}
@@ -10214,7 +10254,7 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
 
       {/* Prédiction actuelle (héros) */}
       <div className="rounded-2xl border border-white/5 bg-white/2 px-4 py-3">
-        <p className="text-[10px] uppercase tracking-wider text-white/40">
+        <p className="text-[10px] uppercase tracking-wider text-muted">
           {monitor?.kind === "probability"
             ? `${t("scenarioDetail.model.dashboard.currentRisk")}${monitor?.positive_class ? ` (${monitor.positive_class})` : ""}`
             : t("scenarioDetail.model.dashboard.currentPrediction")}
@@ -10224,10 +10264,10 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
           {hasPrediction && unit && <span className="text-sm font-normal text-white/50">{unit}</span>}
         </div>
         {!hasPrediction && (
-          <p className="text-[11px] text-white/45 mt-1.5">{t("scenarioDetail.model.dashboard.awaitingData")}</p>
+          <p className="text-[11px] text-muted mt-1.5">{t("scenarioDetail.model.dashboard.awaitingData")}</p>
         )}
         {typeof monitor?.n_scored === "number" && monitor.n_scored > 0 && (
-          <p className="text-[10px] text-white/35 mt-1 font-mono">
+          <p className="text-[10px] text-faint mt-1 font-mono">
             {monitor.n_scored.toLocaleString(locale)} {t("scenarioDetail.model.dashboard.scored")}
             {typeof monitor.window === "number" ? ` · ${t("scenarioDetail.model.dashboard.window")} ${monitor.window}` : ""}
           </p>
@@ -10257,19 +10297,19 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
       {/* Méta : algorithme · métrique · dernier entraînement · dernier calcul */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
         <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
-          <div className="text-white/40">{t("scenarioDetail.model.algorithm")}</div>
+          <div className="text-muted">{t("scenarioDetail.model.algorithm")}</div>
           <div className="font-semibold text-white mt-0.5 font-mono truncate">{run.family ?? "-"}</div>
         </div>
         <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
-          <div className="text-white/40 uppercase">{metricKey ?? t("scenarioDetail.model.dashboard.metric")}</div>
+          <div className="text-muted uppercase">{metricKey ?? t("scenarioDetail.model.dashboard.metric")}</div>
           <div className="font-semibold text-brand-300 mt-0.5 font-mono">{metricVal != null ? metricVal.toFixed(3) : "-"}</div>
         </div>
         <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
-          <div className="text-white/40">{t("scenarioDetail.model.dashboard.trainedOn")}</div>
+          <div className="text-muted">{t("scenarioDetail.model.dashboard.trainedOn")}</div>
           <div className="font-medium text-white/80 mt-0.5">{fmtDate(run.created_at)}</div>
         </div>
         <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
-          <div className="text-white/40">{t("scenarioDetail.model.dashboard.computedOn")}</div>
+          <div className="text-muted">{t("scenarioDetail.model.dashboard.computedOn")}</div>
           <div className="font-medium text-white/80 mt-0.5">{fmtDate(monitor?.generated_at)}</div>
         </div>
       </div>
@@ -10277,7 +10317,7 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
       {/* Facteurs clés (importances) */}
       {drivers.length > 0 && (
         <div className="rounded-2xl border border-white/5 bg-white/2 px-4 py-3">
-          <p className="text-[10px] uppercase tracking-wider text-white/40 flex items-center gap-1 mb-2">
+          <p className="text-[10px] uppercase tracking-wider text-muted flex items-center gap-1 mb-2">
             <TrendingUp size={11} /> {t("scenarioDetail.model.dashboard.keyDrivers")}
           </p>
           <div className="space-y-1.5">
@@ -10287,7 +10327,7 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
                 <span className="flex-1 h-1.5 rounded-full bg-white/5 overflow-hidden">
                   <span className="block h-full rounded-full bg-brand-400/70" style={{ width: `${Math.max(4, (Math.abs(d.value) / maxDriver) * 100)}%` }} />
                 </span>
-                <span className="w-12 text-right font-mono text-white/45">{d.value.toFixed(3)}</span>
+                <span className="w-12 text-right font-mono text-muted">{d.value.toFixed(3)}</span>
               </div>
             ))}
           </div>
@@ -10477,7 +10517,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                     {monitor.unit && <span className="text-sm font-normal ml-1 text-white/50">{monitor.unit}</span>}
                   </p>
                   {monitor.generated_at && (
-                    <p className="text-[10px] text-white/35 mt-1.5 font-mono">{t("scenarioDetail.model.computedOn")} {new Date(monitor.generated_at).toLocaleString(lang === "fr" ? "fr-FR" : "en-US")}</p>
+                    <p className="text-[10px] text-faint mt-1.5 font-mono">{t("scenarioDetail.model.computedOn")} {new Date(monitor.generated_at).toLocaleString(lang === "fr" ? "fr-FR" : "en-US")}</p>
                   )}
                 </div>
               </>
@@ -10501,15 +10541,15 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 text-xs">
                 <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
-                  <span className="text-white/35">{t("scenarioDetail.model.algorithm")}</span>
+                  <span className="text-faint">{t("scenarioDetail.model.algorithm")}</span>
                   <p className="font-semibold text-white mt-1">{run.family}</p>
                 </div>
                 <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
-                  <span className="text-white/35">{t("scenarioDetail.model.task")}</span>
+                  <span className="text-faint">{t("scenarioDetail.model.task")}</span>
                   <p className="font-semibold text-white mt-1">{run.task_type}</p>
                 </div>
                 <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
-                  <span className="text-white/35">{t("scenarioDetail.model.metricPrefix")}{run.metric})</span>
+                  <span className="text-faint">{t("scenarioDetail.model.metricPrefix")}{run.metric})</span>
                   <p className="font-semibold text-brand-300 mt-1 font-mono">
                     {run.metrics && run.metric && typeof run.metrics[run.metric] === "number"
                       ? run.metrics[run.metric].toFixed(3)
@@ -10520,7 +10560,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
               {run.task_type === "forecast" && <ForecastPanel run={run} />}
               {topImportances.length > 0 && (
                 <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2.5">
-                  <span className="text-[10px] text-white/35 uppercase tracking-wider flex items-center gap-1"><TrendingUp size={11} /> {t("scenarioDetail.model.influentialVariables")}</span>
+                  <span className="text-[10px] text-faint uppercase tracking-wider flex items-center gap-1"><TrendingUp size={11} /> {t("scenarioDetail.model.influentialVariables")}</span>
                   <div className="mt-2 space-y-1.5">
                     {topImportances.map((fi) => (
                       <div key={fi.label} className="flex items-center gap-2">
@@ -10533,7 +10573,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
               )}
               {run.best_params && Object.keys(run.best_params).length > 0 && (
                 <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2.5">
-                  <span className="text-[10px] text-white/35 uppercase tracking-wider">{t("scenarioDetail.model.hyperparameters")}</span>
+                  <span className="text-[10px] text-faint uppercase tracking-wider">{t("scenarioDetail.model.hyperparameters")}</span>
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {Object.entries(run.best_params).map(([k, v]) => (
                       <span key={k} className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-mono text-white/70">
@@ -10547,7 +10587,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                   autocorrélation, normalité des résidus. Uniquement pour les tâches de régression. */}
               {(((run.summary as any)?.assumptions?.checks?.length ?? 0) > 0) && (
                 <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2.5">
-                  <span className="text-[10px] text-white/35 uppercase tracking-wider">{t("scenarioDetail.model.assumptions")}</span>
+                  <span className="text-[10px] text-faint uppercase tracking-wider">{t("scenarioDetail.model.assumptions")}</span>
                   <div className="mt-2 space-y-1.5">
                     {(run.summary as any).assumptions.checks.map((c: any) => (
                       <div key={c.key} className="flex items-start gap-2 text-[10px]" title={c.detail || ""}>
@@ -10559,14 +10599,14 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                         </span>
                         <span className="text-white/60">
                           <span className="text-white/80">{c.name}</span>
-                          {typeof c.p_value === "number" && <span className="text-white/40"> · p={c.p_value}</span>}
-                          {typeof c.statistic === "number" && <span className="text-white/40"> · {c.statistic}</span>}
+                          {typeof c.p_value === "number" && <span className="text-muted"> · p={c.p_value}</span>}
+                          {typeof c.statistic === "number" && <span className="text-muted"> · {c.statistic}</span>}
                         </span>
                       </div>
                     ))}
                   </div>
                   {(run.summary as any).assumptions.applies === false && (
-                    <p className="mt-1.5 text-[9px] text-white/30 leading-snug">{t("scenarioDetail.model.assumptionsTreeNote")}</p>
+                    <p className="mt-1.5 text-[9px] text-faint leading-snug">{t("scenarioDetail.model.assumptionsTreeNote")}</p>
                   )}
                 </div>
               )}
@@ -10577,7 +10617,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                 const ci = gr.metric_ci;
                 return (
                   <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2.5">
-                    <span className="text-[10px] text-white/35 uppercase tracking-wider flex items-center gap-1"><Shield size={11} /> {t("scenarioDetail.model.guardrails")}</span>
+                    <span className="text-[10px] text-faint uppercase tracking-wider flex items-center gap-1"><Shield size={11} /> {t("scenarioDetail.model.guardrails")}</span>
                     <div className="mt-2 space-y-1.5">
                       {gr.checks.map((c: any) => (
                         <div key={c.key} className="flex items-start gap-2 text-[10px]" title={c.detail || ""}>
@@ -10589,15 +10629,15 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                           </span>
                           <span className="text-white/60">
                             <span className="text-white/80">{c.name}</span>
-                            {typeof c.statistic === "number" && <span className="text-white/40"> · {c.statistic}</span>}
-                            {c.detail && <span className="text-white/40"> - {c.detail}</span>}
+                            {typeof c.statistic === "number" && <span className="text-muted"> · {c.statistic}</span>}
+                            {c.detail && <span className="text-muted"> - {c.detail}</span>}
                           </span>
                         </div>
                       ))}
                     </div>
                     {ci && typeof ci.low === "number" && (
                       <p className="mt-2 text-[10px] text-white/50">
-                        {t("scenarioDetail.model.metricCi")} ({ci.metric}) : <span className="font-mono text-white/70">[{ci.low.toFixed(3)}, {ci.high.toFixed(3)}]</span> <span className="text-white/30">· 95% · {ci.n_boot} bootstraps</span>
+                        {t("scenarioDetail.model.metricCi")} ({ci.metric}) : <span className="font-mono text-white/70">[{ci.low.toFixed(3)}, {ci.high.toFixed(3)}]</span> <span className="text-faint">· 95% · {ci.n_boot} bootstraps</span>
                       </p>
                     )}
                   </div>
@@ -10617,9 +10657,9 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                 const lowerBetter = (run.summary as any).leaderboard_lower_is_better === true;
                 return (
                   <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2.5">
-                    <span className="text-[10px] text-white/35 uppercase tracking-wider flex items-center gap-1">
+                    <span className="text-[10px] text-faint uppercase tracking-wider flex items-center gap-1">
                       <TrendingUp size={11} /> {t("scenarioDetail.model.leaderboardTitle")}
-                      <span className="text-white/25 normal-case tracking-normal">
+                      <span className="text-faint normal-case tracking-normal">
                         · {run.metric} {lowerBetter ? t("scenarioDetail.model.leaderboardLower") : t("scenarioDetail.model.leaderboardHigher")}
                         {onCv && <> · {t("scenarioDetail.model.leaderboardRankedOnCv")}</>}
                       </span>
@@ -10628,7 +10668,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                       {scored.map((e) => (
                         <div key={e.family} className={`flex items-center gap-2 text-[11px] rounded-lg px-2 py-1 ${
                           e.rank === 1 ? "bg-brand-500/10 border border-brand-500/25" : ""}`}>
-                          <span className="w-4 shrink-0 text-white/35 font-mono">{e.rank}</span>
+                          <span className="w-4 shrink-0 text-faint font-mono">{e.rank}</span>
                           <span className={`flex-1 truncate ${e.rank === 1 ? "text-brand-200 font-semibold" : "text-white/70"}`}>
                             {e.family}
                             {e.rank === 1 && <span className="ml-1.5 text-[9px] text-brand-300/70">{t("scenarioDetail.model.leaderboardActive")}</span>}
@@ -10638,7 +10678,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                               {typeof e.cv_value === "number" ? e.cv_value.toFixed(3) : "-"}
                             </span>
                           )}
-                          <span className={`font-mono ${onCv ? "text-white/40" : "text-white/70"}`}
+                          <span className={`font-mono ${onCv ? "text-muted" : "text-white/70"}`}
                             title={onCv ? t("scenarioDetail.model.leaderboardHoldout") : undefined}>
                             {typeof e.value === "number" ? e.value.toFixed(3) : "-"}
                           </span>
@@ -10646,9 +10686,9 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                       ))}
                       {failed.map((e) => (
                         <div key={e.family} className="flex items-center gap-2 text-[11px] px-2 py-1 opacity-40" title={e.error || ""}>
-                          <span className="w-4 shrink-0 text-white/25">·</span>
+                          <span aria-hidden="true" className="w-4 shrink-0 text-white/25">·</span>
                           <span className="flex-1 truncate text-white/50">{e.family}</span>
-                          <span className="text-[9px] text-white/40">{t("scenarioDetail.model.leaderboardUnavailable")}</span>
+                          <span className="text-[9px] text-muted">{t("scenarioDetail.model.leaderboardUnavailable")}</span>
                         </div>
                       ))}
                     </div>
@@ -10724,7 +10764,7 @@ function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
                       <p key={s.param} className="text-gold-200">
                         {s.param}: {String(s.old ?? "?")} → {String(s.new ?? "?")}
                         {typeof s.relative === "number" && (
-                          <span className="text-white/35"> ({(s.relative * 100).toFixed(0)}%)</span>
+                          <span className="text-faint"> ({(s.relative * 100).toFixed(0)}%)</span>
                         )}
                       </p>
                     ))}
@@ -10832,13 +10872,14 @@ function SituationReportsSection({ scenarioId }: { scenarioId: string }) {
         <input value={q} onChange={e => setQ(e.target.value)}
           onKeyDown={e => { if (e.key === "Enter") load(q); }}
           placeholder={t("scenarioDetail.reports.searchPlaceholder")}
+          aria-label={t("scenarioDetail.reports.searchPlaceholder")}
           className="flex-1 min-w-[180px] rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-[12px] text-white/90 outline-none focus:border-brand-400/50" />
         <button onClick={() => load(q)} disabled={loading}
           className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-[11px] text-white/80 hover:bg-white/10 disabled:opacity-40">
           {t("scenarioDetail.reports.search")}
         </button>
         {status?.configured && (
-          <span className="text-[10px] text-white/35 font-mono">
+          <span className="text-[10px] text-faint font-mono">
             {status.calls_remaining_today}/{status.quota_calls_per_day} {t("scenarioDetail.reports.quotaLeft")}
           </span>
         )}
@@ -10855,15 +10896,15 @@ function SituationReportsSection({ scenarioId }: { scenarioId: string }) {
 
       {!loading && reports.length === 0 && !err && (
         <div className="rounded-2xl border border-white/8 bg-white/2 px-5 py-10 text-center space-y-2">
-          <Radio size={22} className="mx-auto text-white/25" />
+          <Radio size={22} aria-hidden="true" className="mx-auto text-white/25" />
           <p className="text-sm font-medium text-white/70">{t("scenarioDetail.reports.emptyTitle")}</p>
-          <p className="text-[12px] text-white/45 max-w-md mx-auto leading-relaxed">{t("scenarioDetail.reports.empty")}</p>
+          <p className="text-[12px] text-muted max-w-md mx-auto leading-relaxed">{t("scenarioDetail.reports.empty")}</p>
         </div>
       )}
 
       {reports.length > 0 && (
         <>
-          <p className="text-[10px] uppercase tracking-wider text-white/35">
+          <p className="text-[10px] uppercase tracking-wider text-faint">
             {(page?.total ?? 0) > reports.length
               ? t("scenarioDetail.reports.shownOf")
                   .replace("{shown}", reports.length.toLocaleString())
@@ -10883,7 +10924,7 @@ function SituationReportsSection({ scenarioId }: { scenarioId: string }) {
                     {r.credibility.toFixed(2)}
                   </span>
                 </div>
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-white/40">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted">
                   {r.published_at && <span className="font-mono">{r.published_at.slice(0, 10)}</span>}
                   {r.sources.length > 0 && (
                     <span title={r.sources.join(", ")}>
@@ -10893,7 +10934,7 @@ function SituationReportsSection({ scenarioId }: { scenarioId: string }) {
                   )}
                   {r.format && <span>· {r.format}</span>}
                   {r.primary_country && <span>· {r.primary_country}</span>}
-                  {r.glide && <span className="font-mono text-white/30">· {r.glide}</span>}
+                  {r.glide && <span className="font-mono text-faint">· {r.glide}</span>}
                 </div>
                 {r.excerpt && <p className="text-[11px] text-white/50 leading-relaxed line-clamp-2" title={r.excerpt}>{r.excerpt}</p>}
               </article>
@@ -11114,7 +11155,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
                     className={`rounded-lg px-2.5 py-1 text-[11px] transition disabled:opacity-50 ${
                       (detail.kind ?? "predictive") === k
                         ? "bg-pill text-onpill font-semibold"
-                        : "text-white/45 hover:text-white hover:bg-white/8"
+                        : "text-muted hover:text-white hover:bg-white/8"
                     }`}
                   >
                     {t(k === "review"
@@ -11142,7 +11183,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
           {!isUserScenario(scenarioId) && detail.keywords && detail.keywords.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1.5">
               {detail.keywords.map((kw, i) => (
-                <span key={i} className="rounded-md border border-white/5 bg-white/2 px-1.5 py-0.5 text-[10px] text-white/40 font-medium tracking-wide">
+                <span key={i} className="rounded-md border border-white/5 bg-white/2 px-1.5 py-0.5 text-[10px] text-muted font-medium tracking-wide">
                   #{kw}
                 </span>
               ))}
@@ -11214,7 +11255,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
       {counts && !counts.in_progress && counts.consistent && justFinished && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-3 text-xs text-emerald-200/90">
           <span>{t("scenarioDetail.page.pipelineDoneConsistent").replace("{n}", counts.corpus_links.toLocaleString())}</span>
-          <button onClick={() => setJustFinished(false)} className="text-white/40 hover:text-white/80" aria-label="close">×</button>
+          <button onClick={() => setJustFinished(false)} className="text-muted hover:text-white/80" aria-label={t("a11y.dismiss")}>×</button>
         </div>
       )}
 
@@ -11227,10 +11268,15 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
 
       {/* Navigation par onglets - filtrée par la nature de la question. Un onglet
           qu'un scénario n'utilise jamais ne s'affiche pas grisé : il n'est pas là. */}
-      <div className="flex flex-wrap gap-1.5 border-b border-white/5 pb-4">
+      <div role="tablist" aria-label={t("a11y.scenarioSections")} className="flex flex-wrap gap-1.5 border-b border-white/5 pb-4">
         {visibleSections.map((section) => (
           <button
             key={section.key}
+            type="button"
+            role="tab"
+            aria-selected={activeSection === section.key}
+            tabIndex={activeSection === section.key ? 0 : -1}
+            onKeyDown={moveFocusAmongTabs}
             onClick={() => setActiveSection(section.key)}
             className={`flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition ${
               activeSection === section.key

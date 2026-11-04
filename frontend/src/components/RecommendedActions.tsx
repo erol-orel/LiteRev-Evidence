@@ -93,7 +93,7 @@ export function RecommendedActions({ scenario, isUser }: { scenario: GesicaScena
           ))}
         </ul>
       ) : lostWhileGenerating ? (
-        <p className="text-xs text-white/45">{t("common.recommendedActionsStillRunning")}</p>
+        <p className="text-xs text-muted">{t("common.recommendedActionsStillRunning")}</p>
       ) : (
         <p className="text-xs text-forest-400 flex items-center gap-1.5">
           <RefreshCw size={11} className="animate-spin" /> {t("common.generatingRecommendedActions")}

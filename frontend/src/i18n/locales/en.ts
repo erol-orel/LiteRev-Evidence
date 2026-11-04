@@ -301,6 +301,7 @@ export const en: Translations = {
     demoVideoNote: "Filmed on the live site, on the HPAI_last scenario, read-only.",
     demoVideoOpen: "Open the video file",
     demoVideoClose: "Close",
+    demoVideoSubtitles: "Subtitles",
     removeKeyConfirm:
       "Remove your access key from this device? LiteRev will ask for it again.",
     setKeyPrompt:
@@ -335,6 +336,26 @@ export const en: Translations = {
       "daily LLM budget spent: ${spent} of ${budget} today, calls resume at midnight, Geneva time",
     adminPaused:
       "LLM calls paused from the admin panel: they resume when the brake is released",
+  },
+  // The names a screen reader reads for what has no visible text (WP-24).
+  a11y: {
+    mainTabs: "Application pages",
+    scenarioSections: "Scenario sections",
+    expandArticle: "Expand the article",
+    collapseArticle: "Collapse the article",
+    expandScenario: "Expand the scenario",
+    collapseScenario: "Collapse the scenario",
+    dismiss: "Dismiss this message",
+    yearFrom: "First year",
+    yearTo: "Last year",
+    searchQuery: "Search query",
+    sortOrder: "Sort order",
+    variableType: "Variable type",
+    dataSource: "Data source",
+    observedSeries: "Observed series",
+    rowAxis: "Row axis",
+    columnAxis: "Column axis",
+    sliderOf: "{label} (slider)",
   },
   errors: {
     tooManyRequests: "Too many requests - please wait a moment and try again.",

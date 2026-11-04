@@ -133,14 +133,14 @@ export function AdminUsers() {
             <li key={u.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5">
               <span className="font-medium text-white">{u.name}</span>
               {u.email && <span className="text-white/50">{u.email}</span>}
-              <code className="text-white/40">{u.key_prefix}…</code>
+              <code className="text-muted">{u.key_prefix}…</code>
               {u.read_only && (
                 <span className="rounded border border-sky-500/40 px-1.5 text-sky-300" title={U("readOnlyHint")}>
                   {U("readOnlyBadge")}
                 </span>
               )}
               <span className="text-white/50">{U("scenarios", { n: u.scenarios })}</span>
-              <span className="text-white/40">
+              <span className="text-muted">
                 {u.last_used_at ? U("lastUsed", { when: new Date(u.last_used_at).toLocaleString() }) : U("never")}
               </span>
               {u.revoked_at ? (

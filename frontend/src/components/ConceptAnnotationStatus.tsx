@@ -66,7 +66,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
           {T("retry")}
         </button>
       )}
-      {!hasApiKey() && missing > 0 && <span className="text-white/35">{T("needsKey")}</span>}
+      {!hasApiKey() && missing > 0 && <span className="text-faint">{T("needsKey")}</span>}
       {msg && <span className="text-rose-300">{msg}</span>}
     </div>
   );

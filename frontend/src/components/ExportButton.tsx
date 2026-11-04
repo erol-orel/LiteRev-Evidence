@@ -30,7 +30,7 @@ export function ExportButton({ href, onClick, label, title, disabled, className 
     + " text-[11px] transition-colors";
   const live = "border-brand-400/30 bg-brand-400/[0.07] text-brand-200"
     + " hover:border-brand-400/60 hover:bg-brand-400/15";
-  const off = "border-white/10 text-white/30 cursor-not-allowed";
+  const off = "border-white/10 text-faint cursor-not-allowed";
 
   const action = onClick ?? (href ? () => downloadUrl(href) : undefined);
   const run = async () => {

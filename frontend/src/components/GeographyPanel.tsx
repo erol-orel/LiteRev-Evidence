@@ -105,7 +105,7 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
     <div className="space-y-3">
       <div>
         <h4 className="text-xs font-semibold text-white/80 uppercase tracking-wider">{T("title")}</h4>
-        <p className="text-[10px] text-white/40 mt-0.5 max-w-[680px] leading-4">
+        <p className="text-[10px] text-muted mt-0.5 max-w-[680px] leading-4">
           {T("subtitle").replace("{n}", String(g.n_resolved)).replace("{total}", String(g.n_papers))}
         </p>
         {/* La question qu'un relecteur pose en premier, et qu'un compte par pays ne sait pas
@@ -126,7 +126,7 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
         )}
       </div>
 
-      {top.length === 0 ? <p className="text-[11px] text-white/40">{T("none")}</p> : (
+      {top.length === 0 ? <p className="text-[11px] text-muted">{T("none")}</p> : (
         <div className="space-y-2 rounded-2xl border border-white/5 bg-white/2 p-4">
           {top.map((c) => (
             <div key={c.iso2}>
@@ -144,15 +144,15 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
                   <div className="h-full rounded-sm bg-brand-500" style={{ width: `${share(c.n_papers, max)}%` }} />
                 </div>
                 <span className="w-28 shrink-0 text-right font-mono text-white/60">
-                  {c.n_papers} <span className="text-white/35">{T("papers")}</span>
+                  {c.n_papers} <span className="text-faint">{T("papers")}</span>
                 </span>
-                <span className="hidden w-14 shrink-0 text-right font-mono text-[10px] text-white/35 sm:block" title="NUTS 0">{c.nuts0 ?? "-"}</span>
+                <span className="hidden w-14 shrink-0 text-right font-mono text-[10px] text-faint sm:block" title="NUTS 0">{c.nuts0 ?? "-"}</span>
               </div>
               {c.regions.length > 0 && (
                 <div className="ml-[10.5rem] mt-1 flex flex-wrap gap-1">
                   {(showAll ? c.regions : c.regions.slice(0, 10)).map((r) => (
                     <span key={r.code} className="rounded bg-white/5 px-1.5 py-px text-[9px] text-white/55" title={r.code}>
-                      {r.name} <span className="font-mono text-white/35">{r.code}</span> {r.n_papers}
+                      {r.name} <span className="font-mono text-faint">{r.code}</span> {r.n_papers}
                     </span>
                   ))}
                 </div>
@@ -181,16 +181,16 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
                     className="flex items-center gap-1.5 rounded-lg border border-brand-500/40 bg-brand-500/15 px-2.5 py-1 text-[11px] font-medium text-brand-300 hover:bg-brand-500/25 transition disabled:opacity-50">
                     {busy && <Loader2 size={11} className="animate-spin" />}{T("narrowApply")}
                   </button>
-                ) : <span className="text-[10px] text-white/40">{T("narrowNeedsKey")}</span>}
+                ) : <span className="text-[10px] text-muted">{T("narrowNeedsKey")}</span>}
                 <button onClick={() => { setPicked([]); setPlan(null); }}
-                  className="text-[10px] text-white/45 underline hover:text-white">{T("narrowClear")}</button>
+                  className="text-[10px] text-muted underline hover:text-white">{T("narrowClear")}</button>
               </div>
-              <p className="text-[10px] text-white/35 leading-4">{T("narrowHint")}</p>
+              <p className="text-[10px] text-faint leading-4">{T("narrowHint")}</p>
             </div>
           )}
           {narrowNote && <p className="text-[10px] text-gold-300/80">{narrowNote}</p>}
           {(g.countries.length > TOP || g.countries.some((c) => c.regions.length > 10)) && (
-            <p className="text-[10px] text-white/35">
+            <p className="text-[10px] text-faint">
               {!showAll && g.countries.length > TOP && <>{T("more").replace("{n}", String(g.countries.length - TOP))} </>}
               <button onClick={() => setShowAll((v) => !v)} className="text-brand-300/80 underline hover:text-brand-300">
                 {showAll ? t("lists.showLess") : t("lists.showAll").replace("{n}", String(g.countries.length))}
@@ -205,13 +205,13 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
           grand, à côté du message « 1 932 régions chargées », comme s'il fallait recommencer.
           Une fois chargée, elle tient en une ligne, et le remplacement est un lien discret. */}
       {g.nuts_source === "loaded" ? (
-        <div className="flex flex-wrap items-center gap-2 text-[10px] text-white/40">
+        <div className="flex flex-wrap items-center gap-2 text-[10px] text-muted">
           <span className="text-white/55">{T("sourceLoaded").replace("{n}", String(regions ?? 0))}</span>
-          <span title={T("loadedHint")} className="cursor-help text-white/30">ⓘ</span>
+          <span title={T("loadedHint")} className="cursor-help text-faint">ⓘ</span>
           {keyed && (
             <>
               <button onClick={() => fileRef.current?.click()}
-                className="text-white/35 underline underline-offset-2 hover:text-white/70">
+                className="text-faint underline underline-offset-2 hover:text-white/70">
                 {T("replace")}
               </button>
               <input ref={fileRef} type="file" accept=".csv,text/csv" className="hidden"
@@ -222,7 +222,7 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
         </div>
       ) : (
         <>
-          <div className="flex flex-wrap items-center gap-3 text-[10px] text-white/40">
+          <div className="flex flex-wrap items-center gap-3 text-[10px] text-muted">
             <span className="rounded-md border border-white/10 bg-white/5 px-2 py-1 text-white/60">{T("sourceBuiltin")}</span>
             {keyed ? (
               <>
@@ -236,18 +236,18 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
             ) : <span>{T("needsKey")}</span>}
             {msg && <span className="text-gold-300/80">{msg}</span>}
           </div>
-          <p className="text-[10px] text-white/35 max-w-[680px] leading-4">{T("builtinHint")}</p>
+          <p className="text-[10px] text-faint max-w-[680px] leading-4">{T("builtinHint")}</p>
         </>
       )}
 
       {g.n_unresolved > 0 && (
         <div>
-          <button onClick={() => setShowUnres((v) => !v)} className="text-[10px] text-white/45 underline hover:text-white">
+          <button onClick={() => setShowUnres((v) => !v)} className="text-[10px] text-muted underline hover:text-white">
             {T("unresolved").replace("{n}", String(g.n_unresolved))}
           </button>
           {showUnres && (
             <>
-              <p className="mt-2 text-[10px] text-white/40">
+              <p className="mt-2 text-[10px] text-muted">
                 {REASONS.filter((r) => g.unresolved_by_reason?.[r]).map((r) => `${T(`reason.${r}`)} ${g.unresolved_by_reason[r]}`).join(" · ")}
               </p>
               <ul className="mt-2 space-y-0.5 text-[10px] text-white/50">
@@ -257,7 +257,7 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
                   return (
                     <li key={u.location}>
                       <span className="text-white/70">{empty ? T("reason.no_place") : u.location}</span>{" "}
-                      <span className="text-white/35">{u.n}{u.reason && !empty ? ` · ${T(`reason.${u.reason}`)}` : ""}</span>
+                      <span className="text-faint">{u.n}{u.reason && !empty ? ` · ${T(`reason.${u.reason}`)}` : ""}</span>
                     </li>
                   );
                 })}

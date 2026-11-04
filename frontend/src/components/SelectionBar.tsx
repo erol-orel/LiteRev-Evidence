@@ -107,7 +107,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
                 <span className="font-mono text-[10px] text-white/50">{c.variable}</span>
                 {c.values?.length ? c.values.join(", ") : `${c.min ?? ""}..${c.max ?? ""}`}
                 <button onClick={() => onRemove(c.variable)} aria-label={T("remove")}
-                  className="text-white/40 hover:text-rose-300"><X size={10} /></button>
+                  className="text-muted hover:text-rose-300"><X size={10} /></button>
               </span>
             ))}
           </div>
@@ -115,7 +115,7 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
             {conditions.length > 1 && (
               <span className="inline-flex items-center gap-1">
                 {(["all", "any"] as const).map((m) => (
-                  <button key={m} onClick={() => onCombine(m)}
+                  <button key={m} onClick={() => onCombine(m)} aria-pressed={combine === m}
                     className={`rounded px-1.5 py-px ${combine === m
                       ? "bg-pill text-onpill font-semibold" : "text-white/50 hover:text-white"}`}>
                     {T(m)}
@@ -177,16 +177,16 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
 
       {inForce && (
         <div className="space-y-0.5 border-t border-white/5 pt-1.5">
-          <p className="text-[10px] text-white/45">{T("inForce").replace("{n}", String(inForce.excluded_by_scope))}</p>
+          <p className="text-[10px] text-muted">{T("inForce").replace("{n}", String(inForce.excluded_by_scope))}</p>
           {inForce.steps.slice(0, 4).map((s) => (
-            <p key={s.reason} className="truncate font-mono text-[9.5px] text-white/35" title={s.reason}>
+            <p key={s.reason} className="truncate font-mono text-[9.5px] text-faint" title={s.reason}>
               {s.articles} &middot; {s.reason}
             </p>
           ))}
         </div>
       )}
 
-      <p className="text-[10px] leading-4 text-white/40">{T("caveat")}</p>
+      <p className="text-[10px] leading-4 text-muted">{T("caveat")}</p>
       {note && <p className="text-[10.5px] text-gold-300/90">{note}</p>}
     </div>
   );

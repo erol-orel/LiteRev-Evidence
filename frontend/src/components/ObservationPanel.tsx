@@ -87,7 +87,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
       {viewing && <SourceTextDrawer scenarioId={scenarioId} articleId={articleId} quote={viewing} onClose={() => setViewing(null)} />}
       {ex.ref?.description && <p className="text-[11px] text-white/60 leading-4">{ex.ref.description}</p>}
       {ex.model && (
-        <p className="text-[10px] text-white/35">
+        <p className="text-[10px] text-faint">
           {T("provenance").replace("{model}", ex.model).replace("{prompt}", ex.prompt_sha ?? "?")
             .replace("{date}", (ex.extracted_at ?? "").slice(0, 10) || "?")}
         </p>
@@ -98,7 +98,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
             className="flex items-center gap-1.5 rounded-lg border border-brand-500/30 bg-brand-500/10 px-2.5 py-1 text-[10px] text-brand-300 hover:bg-brand-500/20 transition disabled:opacity-40">
             <CheckCheck size={11} />{T("review.acceptVerified").replace("{n}", String(nVerified))}
           </button>
-          {hint && <span className="text-[10px] text-white/35">{hint}</span>}
+          {hint && <span className="text-[10px] text-faint">{hint}</span>}
           {msg && <span className="text-[10px] text-rose-300">{msg}</span>}
         </div>
       )}
@@ -109,14 +109,14 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
         </p>
       )}
       {obs.length === 0 ? (
-        <p className="text-[11px] text-white/40">{T("detailEmpty")}</p>
+        <p className="text-[11px] text-muted">{T("detailEmpty")}</p>
       ) : (
         <div className="overflow-x-auto rounded-xl border border-white/5">
           <table className="w-full text-[10px] border-collapse">
             <thead>
               <tr className="border-b border-white/5 bg-white/3">
                 {["obsSheet", "obsGroup", "obsCovariate", "obsValue", "obsCases", "obsPopulation", "obsWhere", "obsQuote", "obsReview"].map((h) => (
-                  <th key={h} className="text-left px-2.5 py-1.5 text-white/40 font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
+                  <th key={h} className="text-left px-2.5 py-1.5 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
                 ))}
               </tr>
             </thead>
@@ -129,7 +129,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
                 const num = (k: "value" | "n_cases" | "pop_risk") => (
                   <span className="font-mono">
                     {eff[k] ?? "-"}
-                    {changed(k) && <span className="ml-1 text-white/30 line-through">{o[k] ?? "-"}</span>}
+                    {changed(k) && <span className="ml-1 text-faint line-through">{o[k] ?? "-"}</span>}
                   </span>
                 );
                 return (
@@ -141,7 +141,7 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
                         ? <input aria-label={T("obsCovariate")} className={input} value={form.covariate} onChange={(e) => setForm({ ...form, covariate: e.target.value })} />
                         : <>
                             <span className={st === "rejected" ? "line-through" : ""}>{eff.covariate}</span>
-                            {st === "edited" && eff.covariate !== o.covariate && <span className="ml-1 text-white/30 line-through">{o.covariate}</span>}
+                            {st === "edited" && eff.covariate !== o.covariate && <span className="ml-1 text-faint line-through">{o.covariate}</span>}
                             {eff.label_path
                               ? <div className="text-[9px] text-brand-300/70">{eff.label_path.replace(/_/g, " ")}</div>
                               : <div className="text-[9px] text-gold-400/70">{T("unmapped")}</div>}
@@ -172,9 +172,9 @@ export function ObservationPanel({ scenarioId, articleId, detail, reviewer, onUp
                       )}
                     </td>
                     <td className="px-2.5 py-1.5 whitespace-nowrap">
-                      <div className="mb-1 text-[9px] uppercase tracking-wider text-white/45">
+                      <div className="mb-1 text-[9px] uppercase tracking-wider text-muted">
                         {T(`review.status.${st}`)}
-                        {(o.reviews?.length ?? 0) > 0 && <span className="ml-1 normal-case tracking-normal text-white/30">{o.reviews!.map((r) => { const by = actorLabel(t, r.by_name); return by ? `${r.reviewer} (${by})` : r.reviewer; }).join(", ")}</span>}
+                        {(o.reviews?.length ?? 0) > 0 && <span className="ml-1 normal-case tracking-normal text-faint">{o.reviews!.map((r) => { const by = actorLabel(t, r.by_name); return by ? `${r.reviewer} (${by})` : r.reviewer; }).join(", ")}</span>}
                       </div>
                       {isEdit ? (
                         <div className="flex gap-1">

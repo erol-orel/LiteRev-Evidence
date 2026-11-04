@@ -36,14 +36,14 @@ function Forest({ studies, pooled, domain, log, nullLine, T }: {
             <text x={x(t)} y={(rows + 2) * ROW + 12} textAnchor="middle" className="fill-white/35" fontSize="8">{fmt(t)}</text>
           </g>
         ))}
-        {nullLine != null && <line x1={x(nullLine)} x2={x(nullLine)} y1={0} y2={(rows + 2) * ROW} stroke="currentColor" className="text-white/40" strokeDasharray="3 3" />}
+        {nullLine != null && <line x1={x(nullLine)} x2={x(nullLine)} y1={0} y2={(rows + 2) * ROW} stroke="currentColor" className="text-muted" strokeDasharray="3 3" />}
         {studies.map((s, i) => {
           const y = i * ROW + ROW / 2;
           const side = 3 + (s.w / wmax) * 4;
           return (
             <g key={i}>
               <text x={-6} y={y + 3} textAnchor="end" className="fill-white/60" fontSize="9">{s.label}</text>
-              <line x1={x(s.lo)} x2={x(s.hi)} y1={y} y2={y} stroke="currentColor" className="text-white/45" />
+              <line x1={x(s.lo)} x2={x(s.hi)} y1={y} y2={y} stroke="currentColor" className="text-muted" />
               <rect x={x(s.est) - side} y={y - side} width={side * 2} height={side * 2} className="fill-brand-400" />
               <text x={W + 8} y={y + 3} className="fill-white/50" fontSize="8.5">{fmt(s.est)} ({fmt(s.lo)} to {fmt(s.hi)})</text>
               <text x={W + 140} y={y + 3} className="fill-white/35" fontSize="8.5">{s.n}</text>
@@ -88,7 +88,7 @@ function DiseaseName({ disease, spellings, T, line = false }: {
   return (
     <span title={written}>
       {name}
-      {line && written && <span className="block max-w-[240px] truncate text-[9px] leading-3 text-white/35">{written}</span>}
+      {line && written && <span className="block max-w-[240px] truncate text-[9px] leading-3 text-faint">{written}</span>}
     </span>
   );
 }
@@ -147,7 +147,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h4 className="text-xs font-semibold text-white/80 uppercase tracking-wider">{T("title")}</h4>
-          <p className="text-[10px] text-white/40 mt-0.5 max-w-[680px] leading-4">{T("subtitle")}</p>
+          <p className="text-[10px] text-muted mt-0.5 max-w-[680px] leading-4">{T("subtitle")}</p>
         </div>
         {big.length > 0 && (
           <button onClick={download} className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] text-white/70 hover:bg-white/10 transition">
@@ -171,7 +171,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
 
       {error && <p className="text-[11px] text-rose-300"><AlertTriangle size={11} className="inline mr-1" />{error}</p>}
 
-      {data && big.length === 0 && <p className="text-[11px] text-white/40">{T("none").replace("{n}", String(data.filters.min_studies))}</p>}
+      {data && big.length === 0 && <p className="text-[11px] text-muted">{T("none").replace("{n}", String(data.filters.min_studies))}</p>}
 
       {big.length > 0 && (
         <div className="overflow-x-auto rounded-2xl border border-white/5">
@@ -179,7 +179,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
             <thead>
               <tr className="border-b border-white/5 bg-white/3">
                 {["colLabel", "colDisease", "colStudies", "colPeople", "colPooled", "colPrediction", "colHet"].map((h) => (
-                  <th key={h} className="text-left px-3 py-2 text-white/40 font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
+                  <th key={h} className="text-left px-3 py-2 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
                 ))}
               </tr>
             </thead>
@@ -192,21 +192,25 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                   <React.Fragment key={id}>
                     <tr onClick={() => setOpen(isOpen ? null : id)} className="border-b border-white/5 cursor-pointer hover:bg-white/4">
                       <td className="px-3 py-2 text-white/80">
-                        <span className="inline-flex items-center gap-1.5">
-                          {isOpen ? <ChevronUp size={11} className="text-brand-300" /> : <ChevronDown size={11} className="text-white/40" />}
+                        {/* The row opens on a click anywhere; this is the button a keyboard and
+                            a screen reader use, and it says whether the row is open. */}
+                        <button type="button" aria-expanded={isOpen}
+                          onClick={(e) => { e.stopPropagation(); setOpen(isOpen ? null : id); }}
+                          className="inline-flex items-center gap-1.5 text-left">
+                          {isOpen ? <ChevronUp size={11} className="text-brand-300" /> : <ChevronDown size={11} className="text-muted" />}
                           {name(g)}{!g.mapped && <span className="text-gold-400/70"> ({t("scenarioDetail.extraction.unmapped")})</span>}
                           {(g.k_composition ?? 0) > 0 && (
                             <span className="text-gold-400/70">
                               {" "}({T("compositionMark").replace("{n}", String(g.k_composition)).replace("{k}", String(g.k))})
                             </span>
                           )}
-                        </span>
+                        </button>
                       </td>
                       <td className="px-3 py-2 text-white/50"><DiseaseName disease={g.disease} spellings={g.disease_spellings} T={T} line /></td>
                       <td className="px-3 py-2 font-mono text-white/65">{g.k}</td>
                       <td className="px-3 py-2 font-mono text-white/55">{g.events_total}/{g.n_total}</td>
-                      <td className="px-3 py-2 font-mono text-white whitespace-nowrap">{pct(g.pooled!.p)} <span className="text-white/40">({intervalText(g.pooled!.ci_low, g.pooled!.ci_high, pct)})</span></td>
-                      <td className="px-3 py-2 font-mono text-white/45 whitespace-nowrap">{intervalText(g.pooled!.pi_low, g.pooled!.pi_high, pct)}</td>
+                      <td className="px-3 py-2 font-mono text-white whitespace-nowrap">{pct(g.pooled!.p)} <span className="text-muted">({intervalText(g.pooled!.ci_low, g.pooled!.ci_high, pct)})</span></td>
+                      <td className="px-3 py-2 font-mono text-muted whitespace-nowrap">{intervalText(g.pooled!.pi_low, g.pooled!.pi_high, pct)}</td>
                       <td className="px-3 py-2 whitespace-nowrap">{g.heterogeneity && <HetChip g={g.heterogeneity} T={T} />}</td>
                     </tr>
                     {isOpen && (
@@ -221,12 +225,12 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                             </p>
                           )}
                           {g.heterogeneity && (
-                            <p className="mt-1 text-[10px] text-white/40">
+                            <p className="mt-1 text-[10px] text-muted">
                               {T("hetDetail").replace("{q}", String(g.heterogeneity.Q)).replace("{df}", String(g.heterogeneity.df))
                                 .replace("{p}", String(g.heterogeneity.p)).replace("{tau}", String(g.heterogeneity.tau2))}
                             </p>
                           )}
-                          {written && <p className="mt-1 text-[10px] text-white/40">{written}</p>}
+                          {written && <p className="mt-1 text-[10px] text-muted">{written}</p>}
                         </td>
                       </tr>
                     )}
@@ -241,7 +245,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
       {(data?.comparisons.length ?? 0) > 0 && (
         <div className="space-y-2">
           <h5 className="text-[10px] font-semibold text-white/60 uppercase tracking-wider">{T("comparisonsTitle")}</h5>
-          <p className="text-[10px] text-white/35">{T("comparisonsHint")}</p>
+          <p className="text-[10px] text-faint">{T("comparisonsHint")}</p>
           <div className="space-y-2">
             {data!.comparisons.map((c: PooledComparison) => {
               const id = `cmp|${c.sheet}|${c.group}|${c.a}|${c.b}|${c.disease}`;
@@ -250,10 +254,10 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
               return (
                 <div key={id} className="rounded-xl border border-white/5">
                   <button onClick={() => setOpen(isOpen ? null : id)} className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-[11px]">
-                    <span className="text-white/80">{c.a_display ?? c.a.replace(/_/g, " ")} <span className="text-white/35">{T("versus")}</span> {c.b_display ?? c.b.replace(/_/g, " ")}
-                      <span className="ml-2 text-white/40"><DiseaseName disease={c.disease} spellings={c.disease_spellings} T={T} />, {T("papers").replace("{n}", String(c.k))}
+                    <span className="text-white/80">{c.a_display ?? c.a.replace(/_/g, " ")} <span className="text-faint">{T("versus")}</span> {c.b_display ?? c.b.replace(/_/g, " ")}
+                      <span className="ml-2 text-muted"><DiseaseName disease={c.disease} spellings={c.disease_spellings} T={T} />, {T("papers").replace("{n}", String(c.k))}
                         {(c.excluded_composition ?? 0) > 0 && `, ${T("papersLeftOut").replace("{n}", String(c.excluded_composition))}`}</span></span>
-                    <span className="font-mono text-white">OR {fmtOr(c.pooled.or)} <span className="text-white/40">({intervalText(c.pooled.ci_low, c.pooled.ci_high, fmtOr)})</span>
+                    <span className="font-mono text-white">OR {fmtOr(c.pooled.or)} <span className="text-muted">({intervalText(c.pooled.ci_low, c.pooled.ci_high, fmtOr)})</span>
                       {" "}<HetChip g={c.heterogeneity} T={T} /></span>
                   </button>
                   {isOpen && (
@@ -261,7 +265,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                       <Forest T={T} log nullLine={1} domain={orDomain(c)}
                         studies={c.studies.map((s) => ({ label: studyLabel(s), est: s.or ?? 1, lo: s.ci_low ?? 1, hi: s.ci_high ?? 1, w: s.weight_pct ?? 1, n: `${s.x1}/${s.n1} vs ${s.x2}/${s.n2}` }))}
                         pooled={{ est: c.pooled.or, lo: c.pooled.ci_low, hi: c.pooled.ci_high, pLo: c.pooled.pi_low, pHi: c.pooled.pi_high }} />
-                      {written && <p className="mt-1 text-[10px] text-white/40">{written}</p>}
+                      {written && <p className="mt-1 text-[10px] text-muted">{written}</p>}
                     </div>
                   )}
                 </div>
@@ -281,7 +285,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
 
       {small.length > 0 && (
         <div>
-          <button onClick={() => setShowSmall((v) => !v)} className="text-[10px] text-white/45 underline hover:text-white">
+          <button onClick={() => setShowSmall((v) => !v)} className="text-[10px] text-muted underline hover:text-white">
             {/* Compté sur TOUT ce qui existe : ce bouton annonçait 120 pour 306,
                 parce qu'il comptait la liste déjà coupée par un plafond constant. */}
             {T("tooFew")
@@ -297,7 +301,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                 </li>
               ))}
               {small.length > 40 && (
-                <li className="text-white/40">
+                <li className="text-muted">
                   {T("tooFewShown").replace("{shown}", String(allSmall ? small.length : 40)).replace("{total}", String(small.length))}{" "}
                   <button onClick={() => setAllSmall((v) => !v)} className="text-brand-300/80 underline hover:text-brand-300">
                     {allSmall ? t("lists.showLess") : t("lists.showAll").replace("{n}", String(small.length))}
@@ -310,7 +314,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
       )}
 
       {data && (
-        <p className="text-[10px] text-white/35">
+        <p className="text-[10px] text-faint">
           {T("rowsUsed").replace("{n}", String(data.n_rows_used))}
           {/* La coupe, dite. Le CSV téléchargé ne portait que la page servie. */}
           {data.groups_truncated && (

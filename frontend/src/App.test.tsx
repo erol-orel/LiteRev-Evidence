@@ -60,8 +60,8 @@ function showApp() {
   return render(<LanguageProvider><App /></LanguageProvider>);
 }
 
-const tab = (label: string) =>
-  screen.getAllByRole("button", { name: label }).find((b) => b.id !== "search-btn")!;
+// The pages are tabs (WP-24): a screen reader hears which one is open.
+const tab = (label: string) => screen.getByRole("tab", { name: label });
 
 beforeEach(() => {
   localStorage.setItem("literev-lang", "en");

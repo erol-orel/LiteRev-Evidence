@@ -141,17 +141,17 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
         className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left">
         <div>
           <h4 className="text-xs font-semibold text-white/80 uppercase tracking-wider">{T("title")}</h4>
-          <p className="text-[10px] text-white/40 mt-0.5">
+          <p className="text-[10px] text-muted mt-0.5">
             {un ? T("summary").replace("{pct}", String(share)).replace("{n}", String(un.n_distinct_unmapped)) : T("subtitle")}
           </p>
         </div>
-        {open ? <ChevronUp size={14} className="text-white/40" /> : <ChevronDown size={14} className="text-white/40" />}
+        {open ? <ChevronUp size={14} className="text-muted" /> : <ChevronDown size={14} className="text-muted" />}
       </button>
 
       {open && (
         <div className="space-y-3 border-t border-white/5 px-4 py-3">
           {error && <p className="text-[11px] text-rose-300"><AlertTriangle size={11} className="inline mr-1" />{error}</p>}
-          <p className="text-[11px] text-white/45 leading-4">{T("subtitle")}</p>
+          <p className="text-[11px] text-muted leading-4">{T("subtitle")}</p>
 
           {cb && (
             <div className="flex flex-wrap items-center gap-2 text-[10px]">
@@ -171,11 +171,11 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                   <input ref={fileRef} type="file" accept=".csv,text/csv" className="hidden"
                     onChange={(e) => { void upload(e.target.files?.[0]); e.target.value = ""; }} />
                   {cb.source === "custom" && (
-                    <button onClick={reset} className="text-white/40 hover:text-white underline">{T("reset")}</button>
+                    <button onClick={reset} className="text-muted hover:text-white underline">{T("reset")}</button>
                   )}
                 </>
               ) : (
-                <span className="text-white/35">{T("needsKey")}</span>
+                <span className="text-faint">{T("needsKey")}</span>
               )}
             </div>
           )}
@@ -187,14 +187,14 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
           {templates && templates.length > 0 && keyed && (
             <div className="space-y-1.5 rounded-xl border border-white/5 bg-white/[0.02] px-3 py-2">
               <p className="text-[10.5px] font-semibold text-white/70">{T("templatesTitle")}</p>
-              <p className="text-[10px] leading-4 text-white/40">{T("templatesNote")}</p>
+              <p className="text-[10px] leading-4 text-muted">{T("templatesNote")}</p>
               <div className="flex flex-wrap gap-1.5">
                 {templates.map((tpl) => (
                   <button key={tpl.key} onClick={() => loadTemplate(tpl.key, tpl.name)}
                     title={`${tpl.note} (${tpl.n_groups} ${T("groups")}, ${tpl.n_nodes} ${T("nodes")})`}
                     className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-left text-[10px] text-white/75 hover:border-brand-400/50 hover:text-white transition">
                     {tpl.name}
-                    <span className="ml-1 font-mono text-[9px] text-white/35">{tpl.n_groups}</span>
+                    <span className="ml-1 font-mono text-[9px] text-faint">{tpl.n_groups}</span>
                     {tpl.is_default_for_new && (
                       <span className="ml-1 font-mono text-[9px] uppercase text-brand-300/80">{T("templateDefault")}</span>
                     )}
@@ -211,7 +211,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
           {keyed && (
             <div className="space-y-1.5 rounded-xl border border-white/5 bg-white/[0.02] px-3 py-2">
               <p className="text-[10.5px] font-semibold text-white/70">{T("annexTitle")}</p>
-              <p className="text-[10px] leading-4 text-white/40">{T("annexNote")}</p>
+              <p className="text-[10px] leading-4 text-muted">{T("annexNote")}</p>
               <div className="flex flex-wrap items-center gap-2">
                 <button onClick={() => annexRef.current?.click()} disabled={reading}
                   className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] text-white/75 hover:bg-white/10 transition disabled:opacity-40">
@@ -220,7 +220,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                 <input ref={annexRef} type="file" className="hidden"
                   accept=".docx,.xlsx,.xlsm,.pdf,.csv,.tsv,.txt,.md"
                   onChange={(e) => { void readAnnex(e.target.files?.[0]); e.target.value = ""; }} />
-                <span className="text-[9.5px] text-white/30">{T("annexFormats")}</span>
+                <span className="text-[9.5px] text-faint">{T("annexFormats")}</span>
               </div>
             </div>
           )}
@@ -231,13 +231,13 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                 {T("annexProposalTitle").replace("{n}", String(proposal.n_nodes))
                   .replace("{groups}", String(proposal.n_groups))}
               </p>
-              <p className="text-[10px] leading-4 text-white/45">
+              <p className="text-[10px] leading-4 text-muted">
                 {T("annexReadFrom").replace("{format}", proposal.format)
                   .replace("{chars}", proposal.n_chars_read.toLocaleString())}
                 {proposal.truncated && ` ${T("annexTruncated")}`}
               </p>
               {proposal.model_note && (
-                <p className="text-[10px] leading-4 text-white/40">
+                <p className="text-[10px] leading-4 text-muted">
                   {T("annexSkipped")} {proposal.model_note}
                 </p>
               )}
@@ -255,7 +255,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                   <thead className="sticky top-0 bg-[rgb(var(--surface))]">
                     <tr className="border-b border-white/5">
                       {["colSheet", "colGroup", "annexColValue", "annexColSynonyms"].map((h) => (
-                        <th key={h} className="whitespace-nowrap px-2 py-1 text-left font-semibold uppercase tracking-wider text-white/40">{T(h)}</th>
+                        <th key={h} className="whitespace-nowrap px-2 py-1 text-left font-semibold uppercase tracking-wider text-muted">{T(h)}</th>
                       ))}
                     </tr>
                   </thead>
@@ -267,20 +267,20 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                         <td className="px-2 py-1 text-white/80">
                           {n.l2 ? ((lang === "fr" ? n.label_fr : n.label_en) || n.l2.replace(/_/g, " ")) : T("annexTheVariable")}
                         </td>
-                        <td className="px-2 py-1 text-white/40">{n.synonyms.join(", ") || "-"}</td>
+                        <td className="px-2 py-1 text-muted">{n.synonyms.join(", ") || "-"}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
                 {proposal.nodes.length > PROPOSAL_ROWS && (
-                  <p className="border-t border-white/5 px-2 py-1 text-[9.5px] text-white/35">
+                  <p className="border-t border-white/5 px-2 py-1 text-[9.5px] text-faint">
                     {T("annexMoreRows").replace("{n}", String(proposal.nodes.length - PROPOSAL_ROWS))}
                   </p>
                 )}
               </div>
-              <details className="text-[10px] text-white/40">
-                <summary className="cursor-pointer hover:text-white/60">{T("annexSeeText")}</summary>
-                <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-lg bg-white/[0.03] px-2 py-1.5 text-[9.5px] leading-4 text-white/45">{proposal.text_preview}</pre>
+              <details className="text-[10px] text-muted">
+                <summary className="cursor-pointer hover:text-white/80">{T("annexSeeText")}</summary>
+                <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded-lg bg-white/[0.03] px-2 py-1.5 text-[9.5px] leading-4 text-muted">{proposal.text_preview}</pre>
               </details>
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <button disabled={approving} onClick={() => void approve("add")}
@@ -292,9 +292,9 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                   {T("annexApproveReplace")}
                 </button>
                 <button disabled={approving} onClick={() => setProposal(null)}
-                  className="text-[10px] text-white/40 underline hover:text-white">{T("annexDiscard")}</button>
+                  className="text-[10px] text-muted underline hover:text-white">{T("annexDiscard")}</button>
               </div>
-              <p className="text-[9.5px] leading-4 text-white/35">{T("annexNothingStored")}</p>
+              <p className="text-[9.5px] leading-4 text-faint">{T("annexNothingStored")}</p>
             </div>
           )}
 
@@ -308,7 +308,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                 <thead>
                   <tr className="border-b border-white/5 bg-white/3">
                     {["colSheet", "colGroup", "colLabel", "colRows", "colArticles", "colMapTo"].map((h) => (
-                      <th key={h} className="text-left px-2.5 py-1.5 text-white/40 font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
+                      <th key={h} className="text-left px-2.5 py-1.5 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
                     ))}
                   </tr>
                 </thead>
@@ -326,7 +326,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                         <td className="px-2.5 py-1.5">
                           {keyed ? (
                             <div className="flex items-center gap-1.5">
-                              <select value={pick[key] ?? ""} onChange={(e) => setPick((p) => ({ ...p, [key]: e.target.value }))}
+                              <select value={pick[key] ?? ""} onChange={(e) => setPick((p) => ({ ...p, [key]: e.target.value }))} aria-label={T("mapPlaceholder")}
                                 className="max-w-[180px] rounded-md border border-white/10 bg-white/5 px-1.5 py-1 text-[10px] text-white/70 focus:outline-none">
                                 <option value="">{T("mapPlaceholder")}</option>
                                 {opts.map((o) => <option key={o.value} value={o.value}>{o.l1.replace(/_/g, " ")} &gt; {o.label}</option>)}
@@ -336,7 +336,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                                 {T("map")}
                               </button>
                             </div>
-                          ) : <span className="text-white/25">-</span>}
+                          ) : <span className="text-faint">-</span>}
                         </td>
                       </tr>
                     );
@@ -344,7 +344,7 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
                 </tbody>
               </table>
               {un.n_distinct_unmapped > un.unmapped.length && (
-                <div className="flex items-center justify-between gap-2 border-t border-white/5 px-2.5 py-1.5 text-[10px] text-white/45">
+                <div className="flex items-center justify-between gap-2 border-t border-white/5 px-2.5 py-1.5 text-[10px] text-muted">
                   <span>{T("shownOf").replace("{shown}", String(un.unmapped.length)).replace("{total}", String(un.n_distinct_unmapped))}</span>
                   <button disabled={loadingMore} onClick={() => void showMore()}
                     className="text-brand-300 underline hover:text-brand-200 disabled:opacity-40">

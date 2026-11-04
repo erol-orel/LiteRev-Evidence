@@ -299,6 +299,7 @@ export const fr = {
     demoVideoNote: "Filmé sur le site en ligne, sur le scénario HPAI_last, en lecture seule.",
     demoVideoOpen: "Ouvrir le fichier vidéo",
     demoVideoClose: "Fermer",
+    demoVideoSubtitles: "Sous-titres",
     removeKeyConfirm:
       "Retirer votre clé d'accès de cet appareil ? LiteRev la redemandera.",
     setKeyPrompt:
@@ -333,6 +334,26 @@ export const fr = {
       "budget LLM du jour épuisé : {spent} $ sur {budget} $ aujourd'hui, les appels reprennent à minuit, heure de Genève",
     adminPaused:
       "appels LLM mis en pause depuis le panneau d'administration : ils reprennent quand le frein est desserré",
+  },
+  // Les noms que lit un lecteur d'écran pour ce qui n'a pas de texte visible (WP-24).
+  a11y: {
+    mainTabs: "Pages de l'application",
+    scenarioSections: "Sections du scénario",
+    expandArticle: "Déplier l'article",
+    collapseArticle: "Replier l'article",
+    expandScenario: "Déplier le scénario",
+    collapseScenario: "Replier le scénario",
+    dismiss: "Fermer ce message",
+    yearFrom: "Première année",
+    yearTo: "Dernière année",
+    searchQuery: "Requête de recherche",
+    sortOrder: "Ordre de tri",
+    variableType: "Type de la variable",
+    dataSource: "Source des données",
+    observedSeries: "Série observée",
+    rowAxis: "Axe des lignes",
+    columnAxis: "Axe des colonnes",
+    sliderOf: "{label} (curseur)",
   },
   errors: {
     tooManyRequests: "Trop de requêtes - patientez quelques instants puis réessayez.",

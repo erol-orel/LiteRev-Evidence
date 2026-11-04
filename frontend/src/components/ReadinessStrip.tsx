@@ -160,7 +160,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
 
       {open && (
         <div className="mt-2 space-y-1 border-t border-white/5 pt-2">
-          <p className="text-[10px] leading-4 text-white/40">
+          <p className="text-[10px] leading-4 text-muted">
             {T("note").replace("{relevant}", data.n_relevant.toLocaleString())
               .replace("{corpus}", data.n_corpus.toLocaleString())}
           </p>
@@ -199,11 +199,11 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
                         ? new Date(o.generated_at).toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US")
                         : ""}
                     </td>
-                    <td className="px-1.5 py-1 text-white/40">
+                    <td className="px-1.5 py-1 text-muted">
                       {T(`state.${o.state}`)}
                       {o.why && ` (${T(`why.${o.why}`)})`}
                     </td>
-                    <td className="px-1.5 py-1 text-white/35">{T(`cost.${o.cost}`)}</td>
+                    <td className="px-1.5 py-1 text-faint">{T(`cost.${o.cost}`)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -234,7 +234,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
                 </button>
               )}
               {priced > 0 && (
-                <span className="text-[10px] text-white/40">
+                <span className="text-[10px] text-muted">
                   {T("rebuild.perPaper").replace("{n}", String(priced))
                     .replace("{calls}", perPaperCalls.toLocaleString())}
                 </span>
@@ -242,7 +242,7 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
             </div>
           )}
           {note && <p className="text-[10.5px] leading-4 text-gold-300/90">{note}</p>}
-          <p className="text-[10px] leading-4 text-white/35">{T("footer")}</p>
+          <p className="text-[10px] leading-4 text-faint">{T("footer")}</p>
         </div>
       )}
     </div>
@@ -277,5 +277,5 @@ function Dot({ o }: { o: ScenarioOutput }) {
     return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-violet-500/15 text-violet-300"><HelpCircle size={9} /></span>;
   }
   // « sans objet » et « hors nature » : gris, discrets, et nommés dans l'infobulle.
-  return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-white/5 text-white/30"><Minus size={9} /></span>;
+  return <span title={label} className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-white/5 text-faint"><Minus size={9} /></span>;
 }
