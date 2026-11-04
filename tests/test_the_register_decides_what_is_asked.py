@@ -36,7 +36,7 @@ from api.extraction import (
     _vars_asked_of,
     variable_gap,
 )
-from conftest import ensure_document_columns
+from conftest import WRITE_HEADERS
 
 SID = "usr-asked-test"
 IDS = (9901, 9902, 9903, 9904)
@@ -110,14 +110,6 @@ def test_adding_a_variable_makes_no_paper_eligible_on_the_automatic_path():
 
 
 # ── Over the database ───────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 def _ex(vars_asked=None) -> str:
     body = {"source": "fulltext", "v": 1, "ref": {"location": "Italy"}, "coverage": {},
             "observations": [{"sheet": "human_susc", "group": "age", "covariate": "children",
@@ -128,25 +120,8 @@ def _ex(vars_asked=None) -> str:
 
 
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("extraction_json", "JSONB"),
-                         ("extraction_attempts", "INTEGER DEFAULT 0"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screening_notes", "TEXT"), ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -179,8 +154,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_the_bill_says_what_a_re_read_would_cost_and_what_it_cannot_know(seeded):
@@ -226,7 +199,7 @@ def test_loading_a_starter_changes_what_is_asked_without_re_reading_anything(see
     client = TestClient(main.app)
     before = variable_gap(SID)["n_papers_missing_a_variable"]
     r = client.post(f"/user-scenarios/{SID}/codebook/template/healthcare_capacity",
-                    headers={"X-API-Key": "test-write-key"})
+                    headers=WRITE_HEADERS)
     assert r.status_code == 200, r.text
     after = variable_gap(SID)
     assert after["n_papers_missing_a_variable"] == 2 > before

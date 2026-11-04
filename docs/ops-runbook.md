@@ -233,8 +233,10 @@ GESICA stubs vs any legitimately-new-but-unpopulated user scenario), then hand y
 
 ```bash
 curl -fsS http://localhost:8000/health
-curl -fsS -X POST http://localhost:8000/search -H 'Content-Type: application/json' \
-  -d '{"query_text":"test","mode":"hybrid","limit":1}' | head -c 200; echo
+# What the deploy's smoke test reads: a route that queries the database, with the master
+# key of the canonical file (never printed). POST /search, used here before, is retired.
+KEY=$(sudo sed -n 's/^WRITE_API_KEY=//p' /etc/literev-api.env | tail -n 1 | tr -d "\"'")
+curl -fsS -H "X-API-Key: $KEY" http://localhost:8000/corpus/fulltext-stats | head -c 200; echo
 journalctl -u literev-api -n 50 --no-pager        # recent service logs
 ```
 
@@ -462,9 +464,25 @@ job "Build & checks") before anything reaches production:
 
 | Layer | Command | What it covers |
 |---|---|---|
-| Backend | `pytest -q` (repo root) | pure logic + integration tests on the Postgres named by `DB_URL` (skipped without one). **The integration tests truncate and rewrite the tables of that database: point `DB_URL` at a scratch database, never at production or at a database whose data you want to keep** |
+| Backend | `pytest -q` (repo root) | pure logic + integration tests on the Postgres server named by `DB_URL` (skipped without one). The session creates a throwaway database next to the one `DB_URL` names (`<name>_t<hex>`, so the role needs the right to create databases), builds it with the real schema and drops it at the end. **Still point `DB_URL` at a scratch server, never at production** |
 | Frontend unit | `npm test` (in `frontend/`) | vitest + Testing Library: search-text helpers, API client (retries, URLs, admin key, error messages), locale files (same keys and placeholders in French and English), language provider, error boundary |
 | Browser smoke | `python3 scripts/smoke_e2e.py` (repo root) | Playwright drives the **built** interface against a **real API on a throwaway database**: scenario list and language toggle, scenario page (header, corpus, PRISMA, clustering), a two-facet local search that creates a scenario named with its AND |
+
+### The backend suite's database (`tests/conftest.py`, `tests/throwaway_db.py`)
+
+Before collection, the session creates `<DB_URL's database>_t<hex>` on the same server, applies
+`schema.sql`, runs the startup DDL (`import main`) and builds the indexes the app's startup
+builds, then points `DB_URL` at it: every test runs on the schema production has, which
+`tests/test_fresh_db_bootstrap.py` pins against a brand-new database. After each test, one
+`TRUNCATE ... RESTART IDENTITY CASCADE` empties the tables it wrote to, and a test that changed
+the schema (a table, column, index or trigger) fails at its teardown, naming what changed. A
+test that needs another schema takes `scratch_schema` (copies of tables in a schema of its own)
+or `scratch_database` (a database of its own, as a deploy finds it before its first start).
+`LITEREV_KEEP_TEST_DB=1` keeps the database after the run, to look at a failure.
+
+The suite does not depend on the order of its files: `LITEREV_TEST_ORDER=reverse pytest -q`
+runs them in reverse order (the tests of each file in their own), and passes as the forward run
+does. Run it after a change to a fixture or to what a test leaves behind.
 
 ### Running the browser smoke test locally
 ```bash
@@ -513,7 +531,7 @@ Then:
   (`no_parameters`), a scenario the extraction marked non-transmissible
   (`not_transmissible`), and parameters extracted but none that drives the dynamics
   (`no_transmission_parameter`). **An explicit user override reopens gates 1 and 2**:
-  `POST /scenarios/{id}/seir-projection` with `overrides` simulates anyway and marks the
+  `POST /scenarios/{id}/seir/projection` with `overrides` simulates anyway and marks the
   answer `forced: true`, with `r0_source: "user"`. That is a deliberate "what if", not a
   literature result, and it must not be presented as one. `GET
   /scenarios/{id}/epidemic-parameters/candidates` says what the corpus holds (no LLM,
@@ -533,7 +551,7 @@ Then:
   pipelines the restart interrupted (`RESUME_ON_STARTUP=1`) of NEW scenarios only:
   never through a full pipeline (`pipeline_done_at` empty) and created less than
   `RELAUNCH_NEW_SCENARIO_HOURS` (48) ago, within `PIPELINE_RESTART_BUDGET` (3)
-  relaunches. An existing scenario's interrupted pipeline or search is not relaunched:
+  relaunches (section 27). An existing scenario's interrupted pipeline or search is not relaunched:
   it is marked interrupted (a pipeline: `pipeline_status` failed and `pipeline_step`
   interrupted; a search: `populate_status` error and `populate_interrupted_at`, cleared by
   the next search or pipeline), leaves `/activity`, its card says so, and "Rebuild
@@ -548,7 +566,9 @@ Then:
   corpus is scored (`AUTO_PIPELINE_AFTER_SEARCH=1`); set it to 0 for a day of many
   throw-away searches if the OpenAI bill matters more than ready tabs;
 - **prefer pre-built scenarios** in the session; a live search can take up to the
-  federation budget (3 min) when a source is slow - keep a pre-built one as fallback;
+  federation budget (the larger of `EXHAUSTIVE_FEDERATION_BUDGET`, 2,700 s, and
+  `POPULATE_FEDERATION_BUDGET`, 600 s: every search is exhaustive) when a source is slow -
+  keep a pre-built one as fallback;
   a search already run in the last 12 hours replays the sources' answers from the
   cache (`SOURCE_CACHE_TTL_S`) and finishes in seconds; `force_live=true` on
   `/populate` asks the sources again;
@@ -1535,6 +1555,11 @@ The owner asked for a key on everything and one key per user, the scenarios not 
 - Every list or count over several scenarios (the list, the folders and their counts,
   `/activity`, `/gesica/scenarios`, the Stats tab's matrices) keeps a user key's own scenarios
   through one condition, `visible_scenarios_sql` (`api/core.py`).
+- A decision on an extracted observation (`extraction_review`) belongs to the scenario it was
+  made in, keyed (scenario, article, observation, reviewer) since 4 November 2026: an article
+  in two users' scenarios shows each only its own decisions. The rows keyed per article before
+  were moved at the first start to the user scenarios holding their article (4 rows, one owner
+  each; `tests/test_a_review_decision_belongs_to_its_scenario.py`).
 - Without a key, or with a wrong or revoked one, every route but `/health` and the signed
   unsubscribe link of the alert digests (`GET`/`POST /alerts/unsubscribe?token=`, section 7d)
   answers 401, and the interface shows its access key screen.
@@ -1646,7 +1671,7 @@ With `DEPLOY_HOST_KEY` set (a secret or a variable of the environments "producti
 you trust:
 
 ```bash
-ssh-keyscan -t ed25519 <the server's address>
+ssh-keyscan -t ed25519 SERVER_ADDRESS           # the server's public address
 ```
 
 compare the fingerprint (`ssh-keygen -lf -` on that output) with the server's own,
@@ -1667,6 +1692,15 @@ construit par CI pour <sha>`); otherwise, and always for the manual `deploy` com
 on the server as before (`NOTE - pas de frontend construit par CI`). The stamp never reaches
 nginx: step 6 copies `dist/*`, without hidden files. The `frontend_build` block is pinned by
 `tests/test_the_deploy_installs_the_frontend_ci_built.py`.
+
+**A fetch GitHub refuses is tried again.** On 4 November 2026 GitHub refused the server's
+valid key now and then (`ssh -T git@github.com` denied, `git ls-remote` accepted a second
+later), and two deploys stopped at step 1 with `Permission denied (publickey)`, before any
+restart: the API kept running the version before, with the new files on disk. `fetch_main`
+(`deploy.sh`, block `deploy_commit`) tries the fetch `DEPLOY_FETCH_TRIES` times (4), waiting
+`DEPLOY_FETCH_WAIT` seconds (10) then twice as long each time, 70 s at most, and says so in the
+log (`NOTE - git fetch refusé`). When every try fails, nothing is deployed: rerun the failed
+deploy job later, from the run's page or with the API's `rerun_failed_jobs`.
 
 **What stays.** The server command's free `custom` option, run by the repository owner only: a
 private repository on the current GitHub plan offers no required reviewer on an environment.
@@ -1837,3 +1871,112 @@ moved DOI back (clear it on `canonical_id` first, then set it on `duplicate_id`:
 index allows one holder); set each other logged `field` back to NULL on `canonical_id` (it was
 empty); move the scenario rows back and clear the copied decisions as in section 21; then
 unmark the notices listed in `document_merge_log`.
+
+## 27. Where things are written down, and the known issues (WP-35, 4 November 2026)
+
+The 28 October audit found the reference documents describing a backend that had moved on
+(A10-32 to A10-40). They were regenerated from the code, and
+`tests/test_the_docs_count_what_the_code_holds.py` now fails when one of their figures drifts:
+the routes and the modules (`docs/ARCHITECTURE.md`, `docs/ADMIN_API.md`), the tables, the line
+counts, the authentication flag of every route of `docs/ADMIN_API.md`, every `METHOD /path` the
+reference documents and this runbook name, the "Written once" helpers, and `.env.example`
+against every environment variable the code reads. A red run there is a sentence to update, and
+its message says which. The two finished migration plans are in `docs/archive/`, each with its
+status at the top.
+
+**The nginx snippets.** `deploy.sh` (step 7) writes three files and keeps them as they are
+written: `/etc/nginx/conf.d/literev-uploads.conf` (`client_max_body_size 32m;`),
+`/etc/nginx/conf.d/literev-headers.conf` (compression, `server_tokens off`, one `map` per
+security header) and `/etc/nginx/snippets/literev-headers.conf` (the five `add_header ...
+always;`), and includes the last in every block of the site that sets its own `add_header`. Their
+content, and why each line is there: `docs/INFRASTRUCTURE.md`, "nginx, le proxy de l'API et les
+en-têtes". The site file itself is not in the repository. A `location` that proxies to the API
+must pass the visitor's address, or every visitor shares one rate limit; the two blocks that did
+not were given these lines on 3 November 2026 (section 25), as the other blocks have them:
+
+```nginx
+location = /health {
+    proxy_pass http://127.0.0.1:8000/health;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Check a change with `sudo nginx -t` before `sudo systemctl reload nginx`, and read what every
+block passes with
+`/opt/literev-api/.venv/bin/python3 -I /opt/literev-api/scripts/nginx_site_headers.py proxy /etc/nginx/nginx.conf`
+(an `ATTENTION` line names a block that does not).
+
+**The budget names.** Six things are called a budget, and they are not the same thing:
+
+| Name | Unit | What it bounds | Where |
+|---|---|---|---|
+| `EXHAUSTIVE_FEDERATION_BUDGET` / `POPULATE_FEDERATION_BUDGET` | seconds (2,700 / 600) | how long a search federates the sources: the larger of the two | `.env.example`, section 12 |
+| `LLM_DAILY_COST_BUDGET_USD` | dollars a Geneva day (10) | the chat calls, never the embeddings | section 4, the admin panel |
+| `LLM_DAILY_TOKEN_BUDGET` | tokens a day (0, none) | the chat calls | section 4 |
+| `PIPELINE_RESTART_BUDGET` | relaunches (3) | what a start relaunches, below | `api/scenarios.py`, a constant |
+| `pipeline_budget_paused_at` | a date | a pipeline whose paid steps the ceiling or the brake refused, waiting | section 4, section 10a |
+| ReliefWeb's quota | calls a day (1,000) | the situation reports, counted in `reliefweb_quota` | `reliefweb_source.QUOTA_CALLS_PER_DAY` |
+
+**The restart budget.** At startup the API relaunches the interrupted search or pipeline of a NEW
+scenario only (section 9). Each relaunch adds one to `user_scenarios.pipeline_restarts`; at
+`PIPELINE_RESTART_BUDGET` (3, a constant of `api/scenarios.py`, not a setting) the scenario is
+marked failed instead, and the log says `déjà relancé N fois (budget 3)`: a pipeline that died
+the same way at every deploy used to restart for ever (audit A4-05). A pipeline that ends `done`
+puts the count back to zero, so a scenario gets its relaunches back once "Rebuild everything"
+on its card has run to the end. To read the counts:
+`SELECT id, pipeline_restarts FROM user_scenarios WHERE pipeline_restarts > 0;`.
+
+**The exports stream.** An export of a scenario's articles is read from one database snapshot
+over a server-side cursor and sent row by row (section 7a′): no cap, no file in memory, the count
+in the `X-Article-Count` header. To check one from the server without keeping the file:
+
+```bash
+curl -sS -D - -o /dev/null -H "X-API-Key: $KEY" \
+  "http://127.0.0.1:8000/user-scenarios/usr-xxxxxxxxxxxx/relevant/export?format=csv" | grep -i '^x-article-count'
+```
+
+A download nobody reads any more is ended by the database after 10 minutes idle
+(`EXPORT_IDLE_IN_TRANSACTION_S` in `api/exports.py`), so it never holds a lock a deploy waits
+behind.
+
+**The memory.** Every search and every pipeline step writes one `rss_mb=` line with the
+process's size, and `/admin/memory/tracemalloc` names the lines that hold what grew: section 7a′
+("Where the memory goes"). `/health` with the key carries `process.rss_mb` and
+`process.rss_peak_mb`.
+
+**Known issues.** The open items of `docs/test-checklist.md` (8 October 2026), checked against
+the code on 4 November 2026, and the ones the audit left to other packages. Closed since the
+checklist: the assistant's streams need a key (section 22); a paper stopped at the three-attempt
+ceiling is read again by `POST .../extraction/run?retry_given_up=true`; the pooled panel says
+when it lists only the first 120 groups (`groups_truncated`); the report says how many countries
+its table leaves out; the report's limitations and the workbook count the papers read from a
+text cut at the size limit, which is 300,000 characters now and a setting of the admin panel.
+Still open:
+
+- **Two PICO counts disagree, by definition.** The brief and the digest count every article that
+  has a PICO (`digest.py`, `n_with_pico`); the enrichment panel counts as done only a PICO whose
+  confidence is at least 0.5 (`enrichment.PICO_WEAK_CONFIDENCE`) and lists the others as still to
+  process. Both are right; one wording for both is still to choose.
+- **The labelled dataset is empty until someone reviews.** Its export takes the reviewed rows
+  only (`include_unreviewed=false` by default), and the button does not ask for the others: on a
+  scenario nobody has reviewed, it downloads an empty file.
+- **A study with no author reads "? 2013".** The first author comes from the library's author
+  field (`extraction._first_author`); a record that carries none still cites as "?".
+- **`/ask` and `/ask/stream` without a scenario read the legacy global screening column**
+  (`literature_document.screening_status`), which nothing writes any more: an exclusion made in a
+  review never reaches them. Dropping that column waits for them (`docs/ARCHITECTURE.md`,
+  section 8).
+- **`embed_corpus.py` runs every night for nothing new.** The midnight crontab line runs it after
+  the living review (section 25), while the API's background worker already embeds every chunk
+  without a vector every 30 s; it ignores the `--project gesica` it is given (audit A7-41).
+- **`scripts/ingest_gesica.py` cannot work.** It drives `ingest_pubmed.py`, which posts to the
+  retired `POST /search` (audit A7-40). Use a scenario's search, or the living review, instead.
+- **The index `ix_litdoc_scenario_type` is read by no request** since the alert digests read the
+  links alone (4 November 2026). It is small (only the legacy rows are in it) and goes with the
+  column.
+- **`CLAUDE.md` says the integration tests "truncate" the tables of `DB_URL`;** since WP-36
+  they run on a throwaway database the session creates next to it and drops at the end, and
+  never touch the tables of `DB_URL` itself (audit A10-12, section 8 above). It is the owner's
+  file.

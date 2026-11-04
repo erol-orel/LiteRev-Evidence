@@ -27,8 +27,6 @@ LISTED = ["Randomized controlled trial", "Systematic review", "Cohort study", "C
 
 
 # ── The comparisons ─────────────────────────────────────────────────────────────────────
-
-
 @pytest.mark.parametrize("value,absent", [
     (None, True), ("", True), ("NR", True), ("Not specified.", True), ("n/a", True),
     ("Adults with HIV", False), ("0", False),
@@ -91,8 +89,6 @@ def test_a_field_scores_unweighted_and_weighted():
 
 
 # ── The sampling ────────────────────────────────────────────────────────────────────────
-
-
 def test_the_sample_is_spread_over_the_designs_and_weighted_back():
     rows = ([{"id": i, "pico": {"study_design": "Cohort study"}} for i in range(90)]
             + [{"id": 100 + i, "pico": {"study_design": "Randomized controlled trial"}} for i in range(8)]
@@ -106,8 +102,6 @@ def test_the_sample_is_spread_over_the_designs_and_weighted_back():
 
 
 # ── The sheets and the score, on files ──────────────────────────────────────────────────
-
-
 def _sample(tmp_path) -> Path:
     out = tmp_path / "gold"
     out.mkdir()
@@ -215,23 +209,7 @@ BASE = 8_820_000
 @pytest.fixture()
 def seeded(db_conn):
     pytest.importorskip("fastapi")
-    import main
-    from conftest import ensure_document_columns
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        main._ensure_scenario_settings_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("doi", "TEXT"), ("pico_json", "JSONB"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE"), ("source", "TEXT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("rerank_score", "DOUBLE PRECISION"),
-                         ("screening_status", "TEXT")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         abstract = "We studied the accuracy of the assay in a cohort of adults over two years. " * 3
         rows = []
         for i in range(12):
@@ -241,13 +219,13 @@ def seeded(db_conn):
             rows.append((BASE + i, f"Article {i} on the accuracy of an assay", abstract,
                          json.dumps(pico) if pico else None))
         for i, t, ab, pico in rows:
-            cur.execute("INSERT INTO literature_document (id, title, abstract, source, pico_json)"
-                        " VALUES (%s,%s,%s,'test',%s)", (i, t, ab, pico))
+            cur.execute("INSERT INTO literature_document (id, title, abstract, source, pico_json, project_context)"
+                        " VALUES (%s,%s,%s,'test',%s, 'literev')", (i, t, ab, pico))
             cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
                         " VALUES (%s,%s,0.9)", (SID, i))
         # One below the threshold: not in the relevant subset, never drawn.
-        cur.execute("INSERT INTO literature_document (id, title, abstract, source, pico_json)"
-                    " VALUES (%s,'Below the threshold',%s,'test',%s)",
+        cur.execute("INSERT INTO literature_document (id, title, abstract, source, pico_json, project_context)"
+                    " VALUES (%s,'Below the threshold',%s,'test',%s, 'literev')",
                     (BASE + 50, abstract, json.dumps({"P": "x", "study_design": "Cohort study"})))
         cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
                     " VALUES (%s,%s,0.1)", (SID, BASE + 50))
@@ -258,8 +236,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN %s AND %s", (BASE, BASE + 99))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
-        if created:
-            cur.execute("DROP TABLE IF EXISTS document_chunk")
 
 
 def test_the_sample_is_drawn_from_the_relevant_abstract_extractions_and_frozen(seeded, tmp_path, monkeypatch):

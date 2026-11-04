@@ -150,17 +150,13 @@ def test_the_guard_stops_the_paging_and_says_so(monkeypatch):
 
 
 def test_the_guard_is_generous_and_still_configurable(monkeypatch):
-    import importlib
-    import inspect
-    assert 'os.environ.get("LIVING_REVIEW_MAX_RESULTS", "5000")' in inspect.getsource(L)
-    try:
-        monkeypatch.setenv("LIVING_REVIEW_MAX_RESULTS", "750")
-        assert importlib.reload(L).MAX_RESULTS_PER_QUERY == 750
-        monkeypatch.setenv("LIVING_REVIEW_MAX_RESULTS", "not a number")
-        assert importlib.reload(L).MAX_RESULTS_PER_QUERY == 5000
-    finally:
-        monkeypatch.undo()
-        importlib.reload(L)
+    # The constant is the reader's value at import (no LIVING_REVIEW_MAX_RESULTS in the tests).
+    monkeypatch.delenv("LIVING_REVIEW_MAX_RESULTS", raising=False)
+    assert L.MAX_RESULTS_PER_QUERY == L.max_results_from_env() == 5000
+    monkeypatch.setenv("LIVING_REVIEW_MAX_RESULTS", "750")
+    assert L.max_results_from_env() == 750
+    monkeypatch.setenv("LIVING_REVIEW_MAX_RESULTS", "not a number")
+    assert L.max_results_from_env() == 5000
 
 
 def test_a_failed_page_is_reported_not_swallowed(monkeypatch):
@@ -653,14 +649,6 @@ def _db_or_skip():
 @pytest.fixture
 def scenario_row(preset):
     _db_or_skip()
-    main._ensure_user_scenarios_table()      # article_scenarios, and its assigned_at default
-    # The link column the gate reads (`in_gate_sql`, WP-13), which the startup DDL adds and
-    # `_ensure_user_scenarios_table` does not: a file that ran before this one
-    # (tests/test_lexical_search.py) rebuilds article_scenarios without it.
-    with main.engine.begin() as c:
-        # TEXT, its type in schema.sql and the migrations: a VARCHAR left here made every later
-        # `SET screening_status = :status ... CAST(:status AS text)` ambiguous.
-        c.execute(text("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_status TEXT"))
 
     def _clean():
         with main.engine.begin() as c:
@@ -711,27 +699,7 @@ def test_the_links_are_written_with_their_date_and_only_once(monkeypatch, scenar
     assert again["linked_to_scenario"] == 0 and again["already_in_library"] == 1
 
 
-def _ingestion_works() -> bool:
-    probe = "pmid:livingreviewprobe"
-    try:
-        did, _new = S._ingest_doc_direct(
-            source="pubmed", title="Living review ingestion probe, inserted then deleted",
-            abstract="A probe document for the living review test.", year=2026,
-            url=None, external_id=probe, doi=None)
-    except Exception:                                    # noqa: BLE001
-        return False
-    try:
-        with main.engine.begin() as c:
-            c.execute(text("DELETE FROM document_chunk WHERE document_id = :d"), {"d": did})
-            c.execute(text("DELETE FROM literature_document WHERE external_id = :e"), {"e": probe})
-    except Exception:                                    # noqa: BLE001
-        pass
-    return did is not None
-
-
-def test_a_real_run_writes_one_literev_row_and_links_it(monkeypatch, scenario_row):
-    if not _ingestion_works():
-        pytest.skip("ingestion does not work on this schema: nothing to measure here")
+def test_a_real_run_writes_one_literev_row_and_links_it(monkeypatch, scenario_row, engine):
     pmid = str(int(time.time() * 1000))[-9:]
     monkeypatch.setattr(L, "_eutils", _FakePubMed([pmid]))
     monkeypatch.setattr(L, "search_preprints", _empty_search)

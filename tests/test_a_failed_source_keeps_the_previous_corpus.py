@@ -29,7 +29,6 @@ from sqlalchemy import text
 import main
 from api.scenario_store import relevant_gate_sql, reviewer_decision_sql
 from conftest import patch_app
-from search_tables import ensure_search_tables
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SID = "usr-keepprev-0001"
@@ -148,8 +147,6 @@ def scenario(db_conn, monkeypatch):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
-    main._ensure_scenario_settings_table()
     fake = _Sources()
     monkeypatch.setattr(_real_requests, "get", fake.get)
     monkeypatch.setattr(_real_requests, "post", fake.post)
@@ -193,8 +190,6 @@ def scenario(db_conn, monkeypatch):
     yield run, fake, db_conn
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
     main._RERANK_JOBS.pop(SID, None)
 
 
@@ -369,8 +364,12 @@ def test_under_a_zero_threshold_a_link_laid_during_the_federation_dates_itself(s
         cur.execute("INSERT INTO literature_document (id, title, abstract, year, source, project_context,"
                     " is_duplicate) VALUES (98909, 'Wombat fever among zookeeper apprentices', %s,"
                     " 2022, 'pubmed', 'literev', false)", ("Wombat fever" + LONG,))
+        # An upsert: a thread of the scenario's earlier runs may have written its settings
+        # row already (CI met the duplicate key once on the faster suite).
         cur.execute("INSERT INTO scenario_settings (scenario_id, similarity_threshold,"
-                    " similarity_threshold_set_at) VALUES (%s, 0, NOW())", (SID,))
+                    " similarity_threshold_set_at) VALUES (%s, 0, NOW())"
+                    " ON CONFLICT (scenario_id) DO UPDATE SET similarity_threshold = 0,"
+                    " similarity_threshold_set_at = NOW()", (SID,))
     run()
     assert 98909 in _linked(conn)
     assert _moved_at(conn) is not None, "a link laid inside the gate left the corpus undated"
@@ -424,7 +423,6 @@ def test_the_search_criteria_apply_with_the_semantics_of_the_old_deletes(db_conn
     """Years and preprints, now applied before the corpus is written: a document leaves only
     when the condition says so (an unknown year is not out of range, a preprint predicate
     that cannot decide is not a preprint)."""
-    ensure_search_tables(db_conn.cursor())
     rows = [  # (id, year, source, doi)
         (98911, 1987, "pubmed", "10.5555/old"),
         (98912, 2020, "pubmed", "10.5555/recent"),

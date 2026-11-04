@@ -29,64 +29,23 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("psycopg")
 
-import main
+from conftest import app_client as _client, WRITE_HEADERS as KEY
 
 SID = "double-blind-works"
 R1, R2 = "R-1111", "R-2222"
 
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:
-        return False
-
-
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS document_search")
-        cur.execute("DROP TABLE IF EXISTS document_chunk, article_scenarios, "
-                    "literature_document CASCADE")
-        cur.execute(
-            "CREATE TABLE literature_document ("
-            "id bigint PRIMARY KEY, title text NOT NULL, source text NOT NULL,"
-            "abstract text, doi text, year int, citation_count int, journal text, external_id text,"
-            "title_norm text, is_duplicate boolean DEFAULT false, screening_status text,"
-            "project_context text DEFAULT 'literev')")
-        cur.execute(
-            "CREATE TABLE article_scenarios (scenario_id text, document_id bigint,"
-            "similarity_score double precision, rerank_score double precision,"
-            "learned_score double precision,"
-            "screening_status text, screening_reason text, screening_notes text,"
-            "screened_at timestamp, reviewer_1_status varchar(20), reviewer_1_reason text,"
-            "reviewer_2_status varchar(20), reviewer_2_reason text,"
-            "kappa_resolved boolean DEFAULT false, kappa_final_status varchar(20),"
-            # When each reviewer voted and how often they changed it: created at startup
-            # (schema_boot._ensure_double_blind_columns), no longer added by the vote (WP-17).
-            "reviewer_1_decided_at timestamp, reviewer_2_decided_at timestamp,"
-            "reviewer_1_changes integer DEFAULT 0, reviewer_2_changes integer DEFAULT 0,"
-            # Who made each write (WP-39), created at startup like the columns above.
-            "screened_by varchar(40), reviewer_1_by varchar(40), reviewer_2_by varchar(40),"
-            "cluster_id integer, cluster_label text,"
-            "PRIMARY KEY (scenario_id, document_id))")
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         cur.execute("DELETE FROM scenario_reviewer WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters)"
                     " VALUES (%s, 'Double blind', 'avian influenza', 'boolean', '{}')", (SID,))
         cur.executemany(
-            "INSERT INTO literature_document (id, title, source, abstract, year)"
-            " VALUES (%s, %s, 'pubmed', %s, 2024)",
+            "INSERT INTO literature_document (id, title, source, abstract, year, project_context)"
+            " VALUES (%s, %s, 'pubmed', %s, 2024, 'literev')",
             [(700 + i, f"Paper {i}", "an abstract long enough to be screened") for i in range(4)])
         cur.executemany(
             "INSERT INTO article_scenarios (scenario_id, document_id, similarity_score)"
@@ -99,14 +58,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM double_blind_suggested WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         db_conn.commit()
-
-
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
-KEY = {"X-API-Key": "test-write-key"}
 
 
 def _vote(c, doc_id: int, status: str, code: str):

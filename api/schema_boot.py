@@ -619,18 +619,21 @@ def _merge_external_source_batch(conn, keys, rule: str, doc_cols: set[str],
             out["rows_moved"] += len(rows)
             _log_links(conn, rule, action, rows)
 
-    # 3. Les relectures d'une extraction (document, observation, relecteur) : celle d'un doublon
-    #    passe sur la notice gardée qui n'a pas la même. La clé d'une observation tient à son
-    #    contenu, la même observation lue dans le même article garde la même clé.
+    # 3. Les relectures d'une extraction (scénario, document, observation, relecteur) : celle
+    #    d'un doublon passe sur la notice gardée qui n'a pas la même DANS LE MÊME SCÉNARIO (la
+    #    relecture appartient au scénario où elle a été faite). La clé d'une observation tient
+    #    à son contenu, la même observation lue dans le même article garde la même clé.
     if conn.execute(text("SELECT to_regclass('extraction_review') IS NOT NULL")).scalar():
         rows = [tuple(r) for r in conn.execute(text(f"""
             WITH {m_cte}
-            SELECT DISTINCT ON (m.keep_id, r.obs_key, r.reviewer) r.id, r.document_id, m.keep_id
+            SELECT DISTINCT ON (r.scenario_id, m.keep_id, r.obs_key, r.reviewer)
+                   r.id, r.document_id, m.keep_id
             FROM extraction_review r JOIN m ON m.dup_id = r.document_id
             WHERE r.document_id = ANY(CAST(:dups AS bigint[]))
               AND NOT EXISTS (SELECT 1 FROM extraction_review b WHERE b.document_id = m.keep_id
+                              AND b.scenario_id IS NOT DISTINCT FROM r.scenario_id
                               AND b.obs_key = r.obs_key AND b.reviewer = r.reviewer)
-            ORDER BY m.keep_id, r.obs_key, r.reviewer, r.updated_at DESC, r.id"""), pair)]
+            ORDER BY r.scenario_id, m.keep_id, r.obs_key, r.reviewer, r.updated_at DESC, r.id"""), pair)]
         if rows:
             conn.execute(text("UPDATE extraction_review SET document_id = :k WHERE id = :i"),
                          [{"i": i, "k": k} for i, _, k in rows])
@@ -996,9 +999,12 @@ def worker_indexes() -> list[tuple[str, str, str | None]]:
 
 
 #: Two reads that scanned the library:
-#:  - `ix_litdoc_scenario_type`: the alert digests find the articles of a scenario by the
-#:    legacy `scenario_type` as well as by link (`alerts._ARRIVALS_CTE`), four times per
-#:    subscription; only the legacy rows carry it, hence the partial index (audit A7-29);
+#:  - `ix_litdoc_scenario_type`: the alert digests used to find the articles of a scenario
+#:    by the legacy `scenario_type` as well as by link, four times per subscription (audit
+#:    A7-29). They read the links alone now (`alerts._ARRIVALS_CTE`, audit A10-36), so no
+#:    request reads it; it stays, partial and small (only the legacy rows carry the column),
+#:    for the maintenance reads of that column (`scripts/migration1_scenario_type_diff.py`,
+#:    docs/ops-runbook.md section 5) until the column itself is dropped;
 #:  - `ix_litdoc_external_id_lower`: the live panel asks whether its results are already in
 #:    the library by their external id folded to lower case, as the panel compares them
 #:    (`sources._federated_live_search`); with `ix_litdoc_doi_lower` both halves of the
@@ -2214,10 +2220,14 @@ def startup_event() -> None:
     # Recherche plein texte : remplissage initial puis rafraîchissement de
     # document_search en arrière-plan (cf. lexical_search.py). Tant que le remplissage
     # n'est pas COMPLET, la recherche booléenne reste sur le chemin LIKE.
-    try:
-        _lex.start_worker()
-    except Exception as _e:
-        logger.warning(f"spawn document_search worker: {_e}")
+    # LEXICAL_WORKER_ON_STARTUP=0 pour désactiver (tests : un test qui passe par le cycle de
+    # vie de l'app laissait tourner le worker pour toute la session, en course avec les tests
+    # qui appellent refresh_once eux-mêmes).
+    if _startup_flag("LEXICAL_WORKER_ON_STARTUP"):
+        try:
+            _lex.start_worker()
+        except Exception as _e:
+            logger.warning(f"spawn document_search worker: {_e}")
 
     # The "reports a parameter" flag of the documents that have none yet, or one of an
     # older regex (api/param_terms.py): in the background, by batches. Until a document

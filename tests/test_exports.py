@@ -373,10 +373,8 @@ SID_REAL = "usr-export-realpath"
 
 
 def _seed_clustered_scenario(db_conn):
-    from conftest import ensure_document_columns
     import json as _json
 
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID_REAL,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9200 AND 9209")
@@ -448,10 +446,8 @@ def test_the_whole_corpus_export_has_every_article_and_says_which_are_relevant(d
     """The search page exported the 200 rows of its preview. Its whole-corpus choice is
     every article the search found: below the threshold and excluded at screening
     included, duplicates not; the file says how many of them the analyses read."""
-    from conftest import ensure_document_columns
     from fastapi.testclient import TestClient
 
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID_CORPUS,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9210 AND 9219")
@@ -733,10 +729,8 @@ def test_the_count_and_the_rows_are_read_in_one_snapshot(db_conn):
     """An article that enters the relevant subset between the count and the rows does not
     appear in a file whose header did not count it, and the connection goes back to the
     pool when the rows are read."""
-    from conftest import ensure_document_columns
 
     from api import exports
-    ensure_document_columns(db_conn.cursor())
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID_SNAPSHOT,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9230 AND 9239")
@@ -774,10 +768,8 @@ def test_a_snapshot_left_unread_is_ended_by_the_server(db_conn, monkeypatch):
     EXPORT_IDLE_IN_TRANSACTION_S, and its lock with it."""
     import time
 
-    from conftest import ensure_document_columns
 
     from api import exports
-    ensure_document_columns(db_conn.cursor())
     monkeypatch.setattr(exports, "EXPORT_IDLE_IN_TRANSACTION_S", 1)
     held = exports.open_relevant_rows("usr-export-nobody", 0.5)      # counted, never read
     assert held.count == 0

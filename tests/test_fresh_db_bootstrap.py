@@ -404,3 +404,50 @@ print("RESULT " + json.dumps({"failed": len(failed), "tables": tables}))
     got = __import__("json").loads(line[len("RESULT "):])
     assert got["failed"] == 1                       # exactly the bad statement
     assert got["tables"] == ["ddl_probe_a", "ddl_probe_b"]   # both survived
+
+
+#: The tables and columns of `public`, with type and NOT NULL: what the tests run on.
+_COLUMNS_SQL = """
+    SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped
+"""
+
+
+def test_the_tests_run_on_the_schema_a_fresh_database_gets(fresh_db, db_conn):
+    """The session's database (tests/conftest.py) has the tables and columns that schema.sql
+    and the startup DDL (`schema_boot`, run by `import main`) give a brand-new database: the
+    same tables, the same columns, of the same types. The tests used to build the corpus
+    tables themselves, nineteen files each with its own column set, and passed on a schema
+    production never had (audit A10-01). A test that changes the shared schema fails at its
+    teardown (conftest); this says the session started from the right one."""
+    _apply_schema(fresh_db)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = r"""
+import json, os, sys
+sys.path.insert(0, os.environ["REPO_ROOT"])
+import main
+from sqlalchemy import text
+with main.engine.connect() as c:
+    rows = [list(r) for r in c.execute(text(os.environ["COLUMNS_SQL"]))]
+print("RESULT " + json.dumps(rows))
+"""
+    env = {**os.environ, "REPO_ROOT": root, "COLUMNS_SQL": _COLUMNS_SQL,
+           "DB_URL": fresh_db.render_as_string(hide_password=False),
+           "WRITE_API_KEY": "k", "ADMIN_API_KEY": "", "OPENAI_API_KEY": ""}
+    proc = subprocess.run([os.sys.executable, "-c", script], env=env,
+                          capture_output=True, text=True, timeout=300)
+    line = next((l for l in proc.stdout.splitlines() if l.startswith("RESULT ")), None)
+    assert line, f"app failed to boot on a fresh database:\n{proc.stdout[-1500:]}\n{proc.stderr[-2000:]}"
+    fresh = {tuple(r) for r in __import__("json").loads(line[len("RESULT "):])}
+    with db_conn.cursor() as cur:
+        cur.execute(_COLUMNS_SQL)
+        session = {tuple(r) for r in cur.fetchall()}
+    session_tables, fresh_tables = {r[0] for r in session}, {r[0] for r in fresh}
+    assert session_tables == fresh_tables, (
+        f"the tables differ: only in the tests' database {sorted(session_tables - fresh_tables)}, "
+        f"only in a fresh one {sorted(fresh_tables - session_tables)}")
+    assert session == fresh, (f"the columns differ: only in the tests' database {sorted(session - fresh)}, "
+                              f"only in a fresh one {sorted(fresh - session)}")

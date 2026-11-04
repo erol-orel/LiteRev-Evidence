@@ -1,5 +1,17 @@
 # Migration plan - per-scenario `screening_status`
 
+> **Status, 4 November 2026: finished, archived.** A screening decision is read and written on
+> the scenario's link and nowhere else: `scenario_store.screening_status_sql` reads
+> `article_scenarios.screening_status` alone (no `COALESCE` with the global column any more,
+> since a decision taken in one review moved the corpus of every other), and
+> `double_blind._write_ars_screening` writes the link only. The decisions that lived only on
+> the global column were copied onto the links once per database
+> (`schema_boot._backfill_ars_screening_from_document`, run once). Of Phase 5, the column
+> drop alone remains: `literature_document.screening_status` stays in the schema, written by
+> nothing, read only by `/ask`, and by `/ask/stream` when it is given no scenario. The line
+> numbers below are those of the single `main.py` of June 2026: the code now lives in the
+> `api/` package (`docs/ARCHITECTURE.md`, section 5).
+
 **Status:** Phases 1–4 SHIPPED (2026-06-30). Only Phase 5 (cutover/drop) remains.
 - **Phase 1** - alembic `c8d4e2f1a9b3`: additive per-scenario screening columns on
   `article_scenarios` + option-A backfill from the global column, validated end-to-end

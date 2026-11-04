@@ -30,7 +30,7 @@ from api import schema_boot as SB
 from api import search as S
 from api import variables as V
 from api.pico_map import PicoUnreadable
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app, WRITE_HEADERS
 
 SID = "usr-wp07-gives-up"
 IDS = (9801, 9802, 9803, 9804)
@@ -215,42 +215,10 @@ def test_a_watch_stopped_by_the_pause_says_which_pause(monkeypatch):
 
 # ── The database fixture: one relevant scenario, four articles ───────────────
 
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect() as c:
-            c.exec_driver_sql("SELECT 1")
-        return True
-    except Exception:
-        return False
-
 
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("is_duplicate", "BOOLEAN DEFAULT FALSE"),
-                         ("metadata_attempts", "INTEGER DEFAULT 0"), ("pico_attempts", "INTEGER DEFAULT 0"),
-                         ("pico_fulltext_attempted", "BOOLEAN DEFAULT FALSE"), ("pico_json", "JSONB"),
-                         ("metadata_json", "JSONB"), ("pico_extracted_at", "TIMESTAMP"),
-                         ("has_fulltext", "BOOLEAN DEFAULT FALSE"), ("study_design", "TEXT"),
-                         ("sample_size", "INTEGER"), ("quality_score", "DOUBLE PRECISION"),
-                         ("citation_count", "INTEGER"), ("open_access", "BOOLEAN")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_status", "TEXT"),
-                         ("screening_reason", "TEXT"), ("screening_notes", "TEXT"),
-                         ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding_attempts INTEGER DEFAULT 0")
-        main._ensure_extraction_columns()
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -285,8 +253,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM document_chunk WHERE document_id = ANY(%s)", (list(IDS),))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _col(conn, table, col, i):
@@ -797,7 +763,7 @@ def test_the_admin_route_charges_no_chunk_for_a_refused_key(seeded, monkeypatch)
     def refused(client, rows, batch_size=100):
         raise D.EmbeddingStopped(_Http(401, "Error code: 401 - invalid api key"), 0, [])
     monkeypatch.setattr(CO, "_embed_chunks_resilient", refused)
-    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers={"X-API-Key": "test-write-key"}).json()
+    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers=WRITE_HEADERS).json()
     assert body["embedded"] == 0 and "401" in body["error"] and "quarantined" not in body
     assert _col(seeded, "document_chunk", "embedding_attempts", chunk) == 0
     assert "configuration" in C._openai_pause_reason(), "the refused key pauses the other passes shortly"
@@ -821,7 +787,7 @@ def test_the_admin_route_says_which_pause_holds_it(monkeypatch):
     calls: list = []
     monkeypatch.setattr(CO, "_embed_chunks_resilient", lambda *a, **k: calls.append(1) or (0, []))
     C._pause_after_llm_error(NotFoundError("The model `text-embedding-9` does not exist"), role="embedding")
-    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers={"X-API-Key": "test-write-key"}).json()
+    body = TestClient(main.app).post("/admin/embed-pending?limit=5", headers=WRITE_HEADERS).json()
     assert body["cooldown"] is True and body["embedded"] == 0 and calls == []
     assert "text-embedding-9" in body["reason"] and "quota" not in body["reason"]
     # The button shows that reason, and the cause of a stop met on the way, in both languages.
@@ -994,9 +960,7 @@ def test_the_global_metadata_batch_takes_what_the_global_status_counts():
 
 # ── A2-20: a refused scoring question and a failed translation are remembered ─
 
-def test_an_unusable_scoring_question_is_remembered_with_the_prompt_version(monkeypatch):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def test_an_unusable_scoring_question_is_remembered_with_the_prompt_version(monkeypatch, engine):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     strategy = f'("avian influenza"[tiab] OR H5N1[tiab]) AND exposure[tiab] AND wp07-{int(time.time())}[tiab]'
     seen: list = []
@@ -1101,13 +1065,11 @@ def claude_answers(monkeypatch):
     assert openai.chat_calls == [], "every chat call went to Claude"
 
 
-def test_an_unusable_scoring_question_from_claude_is_asked_again_not_remembered(claude_answers, monkeypatch):
+def test_an_unusable_scoring_question_from_claude_is_asked_again_not_remembered(claude_answers, monkeypatch, engine):
     """Claude is sent no temperature and no seed: one unusable answer (the strategy copied back)
     left the scenario ranked on its raw boolean string for good, though a second call would very
     likely have answered. Nothing is remembered, in memory or in the table; a good answer is."""
     from claude_fakes import message
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
     strategy = f'("avian influenza"[tiab] OR H5N1[tiab]) AND claude-{int(time.time())}[tiab]'
     key = S._scoring_question_cache_key(strategy)
     monkeypatch.setattr(S, "_SCORING_QUESTION_CACHE", {})

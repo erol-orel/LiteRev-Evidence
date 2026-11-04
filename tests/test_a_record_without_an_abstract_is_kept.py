@@ -22,7 +22,6 @@ pytest.importorskip("sqlalchemy")
 import main
 from api.scenario_store import has_abstract_sql, relevant_gate_sql, scenario_counts
 from conftest import patch_app
-from search_tables import ensure_search_tables
 
 SID = "usr-noabstract001"
 LONG = "Seroprevalence of H5N1 antibodies among exposed poultry workers in two provinces."
@@ -59,8 +58,6 @@ NO_ABSTRACT = {9811, 9812, 9813, 9816}
 
 @pytest.fixture()
 def corpus(db_conn, monkeypatch):
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
-    main._ensure_scenario_settings_table()
     # Le corpus a un article non scoré : la lecture du corpus lancerait le scoring.
     patch_app(monkeypatch, "_maybe_autorerank", lambda *a, **k: False)
     with db_conn.cursor() as cur:
@@ -82,8 +79,6 @@ def corpus(db_conn, monkeypatch):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9810 AND 9839")
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _relevant(conn, thr=0.45) -> set[int]:
@@ -276,17 +271,12 @@ def test_a_refused_batch_is_asked_again_one_value_at_a_time():
 
 @pytest.fixture()
 def backfill_rows(db_conn, monkeypatch):
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     from api import relevance as R
     # Le rattrapage GLOBAL des chunks manquants n'est pas l'objet ici : il toucherait toute
     # la bibliothèque de la base de test.
     monkeypatch.setattr(R, "_backfill_title_abstract_chunks", lambda *a, **k: 0)
     tag = str(int(time.time() * 1000))[-8:]
     with db_conn.cursor() as cur:
-        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS doi TEXT")
-        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS "
-                    "abstract_backfill_attempted BOOLEAN DEFAULT FALSE")
-        cur.execute("ALTER TABLE document_chunk ADD COLUMN IF NOT EXISTS embedding TEXT")
         cur.execute("DELETE FROM document_chunk WHERE document_id BETWEEN 9840 AND 9849")
         cur.execute("DELETE FROM article_scenarios WHERE document_id BETWEEN 9840 AND 9849")
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9840 AND 9849")
@@ -310,8 +300,6 @@ def backfill_rows(db_conn, monkeypatch):
         cur.execute("DELETE FROM document_chunk WHERE document_id BETWEEN 9840 AND 9849")
         cur.execute("DELETE FROM article_scenarios WHERE document_id BETWEEN 9840 AND 9849")
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9840 AND 9849")
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _state(conn, doc_id):

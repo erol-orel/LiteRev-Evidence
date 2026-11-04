@@ -19,7 +19,6 @@ from sqlalchemy import text
 import main
 from api import sources as S
 from conftest import patch_app
-from search_tables import ensure_search_tables
 from test_a_long_query_is_split_not_cut import _EmptySources, _Resp
 
 KEY = "s2-test-key-0123456789"
@@ -128,7 +127,6 @@ def _federation(db_conn, monkeypatch, fake):
     from api import pipeline as P
     from api import relevance as R
 
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
     monkeypatch.setattr(R, "_run_semantic_rerank_inline", lambda *a, **k: 0)
     monkeypatch.setattr(R, "_run_cross_encoder_rerank", lambda *a, **k: {})
     monkeypatch.setattr(P, "_run_clustering_background", lambda *a, **k: None)
@@ -148,9 +146,6 @@ def _federation(db_conn, monkeypatch, fake):
         c.execute(text("DELETE FROM article_scenarios WHERE scenario_id = :s"), {"s": SID})
         c.execute(text("DELETE FROM user_scenarios WHERE id = :s"), {"s": SID})
         c.execute(text("DELETE FROM source_query_cache"))
-    if created_chunk_table:
-        with db_conn.cursor() as cur:
-            cur.execute("DROP TABLE document_chunk")
 
 
 @pytest.fixture

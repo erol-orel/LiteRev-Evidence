@@ -27,28 +27,28 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
 import main
-from search_tables import ensure_search_tables
 
 LONG = "Rapid assessment of hospital surge capacity during an outbreak"
 OTHER = "Wastewater surveillance of respiratory viruses in a large city"
 
 
 @pytest.fixture
+def db_conn(scratch_database):
+    """A database of the test's own, as a deploy finds it before the start that builds the
+    index (the startup schema, none of the startup's indexes): the duplicates the index would
+    refuse can be written there, and the merge's logs are born there. The session's database
+    keeps its index."""
+    return scratch_database
+
+
+@pytest.fixture
 def corpus(db_conn):
-    """Two groups of duplicates and their bystanders, linked to two scenarios, with the
-    index dropped so the next start has to build it."""
-    from api import schema_boot as SB
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
-    SB._ensure_dedup_columns()
+    """Two groups of duplicates and their bystanders, linked to two scenarios, without the
+    index, so the next start has to build it."""
     tag = str(int(time.time() * 1000))[-8:]
     s1, s2 = f"usr-tdc1{tag}", f"usr-tdc2{tag}"
     a, b = f"{LONG} {tag}", f"{OTHER} {tag}"
     with db_conn.cursor() as cur:
-        for col, typ in (("project_context", "TEXT"), ("source", "TEXT"), ("canonical_id", "BIGINT")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_status TEXT")
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER")
-        cur.execute(f"DROP INDEX IF EXISTS {SB.TITLE_DOI_INDEX}")
         cur.execute("DELETE FROM article_scenarios WHERE document_id BETWEEN 9890 AND 9899")
         cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9890 AND 9899")
         rows = (
@@ -85,16 +85,7 @@ def corpus(db_conn):
         for sid, doc_id, status, score in links:
             cur.execute("INSERT INTO article_scenarios (scenario_id, document_id, screening_status, similarity_score) "
                         "VALUES (%s, %s, %s, %s)", (sid, doc_id, status, score))
-    yield {"s1": s1, "s2": s2, "tag": tag}
-    with db_conn.cursor() as cur:
-        cur.execute("DELETE FROM article_scenarios WHERE scenario_id = ANY(%s)", ([s1, s2],))
-        cur.execute("DELETE FROM user_scenarios WHERE id = ANY(%s)", ([s1, s2],))
-        cur.execute("DELETE FROM literature_document WHERE id BETWEEN 9890 AND 9899")
-        cur.execute("DELETE FROM document_merge_log WHERE duplicate_id BETWEEN 9890 AND 9899")
-        cur.execute("DELETE FROM document_merge_link_log WHERE scenario_id = ANY(%s)", ([s1, s2],))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
-    SB._ensure_title_doi_unique_index()
+    return {"s1": s1, "s2": s2, "tag": tag}
 
 
 def _docs(db_conn) -> dict[int, tuple]:

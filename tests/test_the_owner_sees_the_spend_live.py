@@ -25,7 +25,6 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient
 
 import llm_usage
 import main
@@ -35,6 +34,7 @@ from api import extraction as EX
 from api import pipeline as P
 from api import scenarios as SC
 from api import schema_boot as SB
+from conftest import app_client as _client
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = secrets.token_hex(32)
@@ -51,10 +51,6 @@ def admin_key(monkeypatch):
     yield KEY
     C.admin_failures.clear()
     AD.bust_monitor_cache()
-
-
-def _client() -> TestClient:
-    return TestClient(main.app)
 
 
 # ── The key ──────────────────────────────────────────────────────────────────
@@ -616,7 +612,6 @@ def test_the_payload_is_cached_a_few_seconds(admin_key, monkeypatch):
 
 @pytest.fixture()
 def a_scenario(db_conn):
-    main._ensure_user_scenarios_table()                     # idempotent: the columns read below too
     SC._ensure_pipeline_done_at()
     with db_conn.cursor() as cur:
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))

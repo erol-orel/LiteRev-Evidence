@@ -35,7 +35,6 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sqlalchemy")
 
 import main
-from search_tables import ensure_search_tables
 
 IDS = (9700, 9729)
 KEPT_A, KEPT_B, KEPT_C = 9702, 9704, 9711
@@ -46,34 +45,24 @@ def _ids_sql(col: str = "id") -> str:
 
 
 @pytest.fixture
+def db_conn(scratch_database):
+    """A database of the test's own, as a deploy finds it before the start that builds the
+    indexes (the startup schema, none of the startup's indexes): the duplicates the external-id
+    index would refuse can be written there, and the merge's logs are born there. The
+    session's database keeps its indexes."""
+    return scratch_database
+
+
+@pytest.fixture
 def corpus(db_conn):
     """Three groups of the same notice entered twice or more, their bystanders, and a reference
-    to the duplicates in every table that holds one; both indexes dropped."""
+    to the duplicates in every table that holds one; neither external-id index built yet."""
     from api import schema_boot as SB
-    from api import extraction_review as ER
-    from api.additions import _ensure_additions_table
-    from api.double_blind import _ensure_reviewer_registry
-    created_chunk_table = ensure_search_tables(db_conn.cursor())
-    SB._ensure_dedup_columns()
-    _ensure_additions_table()
-    _ensure_reviewer_registry()
-    SB._exec_ddl_isolated(ER._REVIEW_DDL, "test")
-    try:
-        SB._ensure_document_search()
-    except Exception:                                         # pragma: no cover - optional
-        pass
     tag = str(int(time.time() * 1000))[-8:]
     s1, s2, s3 = (f"usr-xsd{i}{tag}" for i in (1, 2, 3))
     eid_a, eid_b, eid_c = f"pmid:A{tag}", f"pmid:B{tag}", f"pmid:C{tag}"
     doi_a, doi_c = f"10.5555/xsd.a.{tag}", f"10.5555/xsd.c.{tag}"
     with db_conn.cursor() as cur:
-        # Plus the schema.sql columns `POST /documents` writes, which a suite-built table lacks.
-        for col, typ in (("project_context", "TEXT"), ("source", "TEXT"), ("canonical_id", "BIGINT"),
-                         ("disease_or_condition", "VARCHAR(128)"), ("scenario_type", "VARCHAR(128)"),
-                         ("geographic_scope", "VARCHAR(128)"), ("evidence_category", "VARCHAR(64)")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        cur.execute("ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_status TEXT")
-        cur.execute("ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS article_count INTEGER")
         assert SB._ensure_title_doi_unique_index() == "ok"
         cur.execute(f"DROP INDEX IF EXISTS {SB.EXTERNAL_SOURCE_INDEX}")
         cur.execute(f"DROP INDEX IF EXISTS {SB._OLD_EXTERNAL_SOURCE_INDEX}")
@@ -133,16 +122,14 @@ def corpus(db_conn):
                         (sid, doc_id, fn))
         cur.execute("INSERT INTO double_blind_audit (scenario_id, document_id) VALUES (%s, 9705)", (s3,))
         cur.execute("INSERT INTO double_blind_suggested (scenario_id, document_id) VALUES (%s, 9703)", (s1,))
+        # In s2, which holds both: a decision belongs to the scenario it was made in.
         for doc_id, key, status in ((9703, f"k1{tag}", "accepted"), (9702, f"k2{tag}", "edited"),
                                     (9703, f"k2{tag}", "rejected")):
-            cur.execute("INSERT INTO extraction_review (document_id, obs_key, reviewer, status) "
-                        "VALUES (%s, %s, 'R1', %s)", (doc_id, key, status))
+            cur.execute("INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status) "
+                        "VALUES (%s, %s, %s, 'R1', %s)", (s2, doc_id, key, status))
     yield {"s": (s1, s2, s3), "eid_a": eid_a, "doi_a": doi_a, "doi_c": doi_c, "tag": tag}
     with db_conn.cursor() as cur:
         _cleanup(cur, (s1, s2, s3))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
-    SB._ensure_external_source_unique_index()
 
 
 def _cleanup(cur, sids) -> None:
@@ -191,9 +178,16 @@ def _snapshot(db_conn, sids) -> tuple:
         _q(db_conn, f"SELECT id, document_id FROM extraction_review WHERE {_ids_sql('document_id')} ORDER BY id"),
         _q(db_conn, "SELECT scenario_id, document_id FROM scenario_additions WHERE scenario_id = ANY(%s) ORDER BY 1, 2",
            (list(sids),)),
-        _q(db_conn, "SELECT count(*) FROM document_merge_log"),
-        _q(db_conn, "SELECT count(*) FROM document_merge_ref_log"),
+        _logged(db_conn, "document_merge_log"),
+        _logged(db_conn, "document_merge_ref_log"),
     )
+
+
+def _logged(db_conn, table: str) -> int:
+    """The rows of a merge log, none before the first merge of the database creates it."""
+    if _q(db_conn, "SELECT to_regclass(%s) IS NULL", (table,)) == [(True,)]:
+        return 0
+    return _q(db_conn, f"SELECT count(*) FROM {table}")[0][0]
 
 
 def test_the_index_is_built_and_a_second_start_changes_nothing(corpus, db_conn):
@@ -272,6 +266,22 @@ def test_every_reference_moves_and_none_is_lost(corpus, db_conn):
 
     counts = dict(_q(db_conn, "SELECT id, article_count FROM user_scenarios WHERE id = ANY(%s)", (list(corpus['s']),)))
     assert counts == {s1: 1, s2: 2, s3: 1}, "recounted without the duplicates"
+
+
+def test_a_review_moves_within_its_own_scenario(corpus, db_conn):
+    """A decision belongs to the scenario it was made in: the duplicate's decision made in s1
+    moves to the kept notice even though R1 decided the same observation of the kept notice in
+    s2; in s2, where the kept notice has it, the duplicate's stays where it is."""
+    from api import schema_boot as SB
+    s1, s2, _s3 = corpus["s"]
+    key = f"k2{corpus['tag']}"
+    with db_conn.cursor() as cur:
+        cur.execute("INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status) "
+                    "VALUES (%s, 9703, %s, 'R1', 'accepted')", (s1, key))
+    SB.merge_external_source_duplicates()
+    rows = sorted(_q(db_conn, "SELECT scenario_id, document_id, status FROM extraction_review "
+                              "WHERE obs_key = %s AND reviewer = 'R1'", (key,)))
+    assert rows == sorted([(s1, KEPT_A, "accepted"), (s2, KEPT_A, "edited"), (s2, 9703, "rejected")]), rows
 
 
 def test_the_kept_notice_gets_what_it_lacked(corpus, db_conn):
@@ -395,8 +405,8 @@ def big_tables(db_conn):
         cur.execute(f"""INSERT INTO article_scenarios (scenario_id, document_id)
                         SELECT 'xsd-filler-' || (g / 100), {lo} + (g % {hi - lo + 1})
                         FROM generate_series(1, 30000) g ON CONFLICT DO NOTHING""")
-        cur.execute(f"""INSERT INTO extraction_review (document_id, obs_key, reviewer, status)
-                        SELECT {lo} + (g % {hi - lo + 1}), 'k' || g, 'R', 'accepted'
+        cur.execute(f"""INSERT INTO extraction_review (scenario_id, document_id, obs_key, reviewer, status)
+                        SELECT 'xsd-filler-0', {lo} + (g % {hi - lo + 1}), 'k' || g, 'R', 'accepted'
                         FROM generate_series(1, 10000) g""")
         for t in ("literature_document", "document_chunk", "article_scenarios", "extraction_review"):
             cur.execute(f"ANALYZE {t}")
@@ -485,22 +495,8 @@ def test_a_later_ingest_of_the_same_key_goes_to_the_kept_notice(corpus, db_conn)
     doc_id, is_new = _ingest_doc_direct(source="pubmed", title="A title", abstract=None, year=None, url=None,
                                         external_id=corpus["eid_a"], doi=None, project_context="literev")
     assert (doc_id, is_new) == (KEPT_A, False), "never the marked duplicate that keeps the identifier"
-    # POST /documents inserts without an id: a table built by the suite has no sequence behind
-    # it, so it gets one for the call (in our id range), and loses it after.
-    no_default = _q(db_conn, "SELECT column_default IS NULL FROM information_schema.columns "
-                             "WHERE table_schema = current_schema() AND table_name = 'literature_document' "
-                             "AND column_name = 'id'") == [(True,)]
-    with db_conn.cursor() as cur:
-        if no_default:
-            cur.execute(f"CREATE SEQUENCE IF NOT EXISTS xsd_test_seq START {IDS[1] - 4}")
-            cur.execute("ALTER TABLE literature_document ALTER COLUMN id SET DEFAULT nextval('xsd_test_seq')")
-        try:
-            out = create_document(DocumentIn(source="pubmed", title="A title", external_id=corpus["eid_a"],
-                                             project_context="literev"), None)
-        finally:
-            if no_default:
-                cur.execute("ALTER TABLE literature_document ALTER COLUMN id DROP DEFAULT")
-                cur.execute("DROP SEQUENCE IF EXISTS xsd_test_seq")
+    out = create_document(DocumentIn(source="pubmed", title="A title", external_id=corpus["eid_a"],
+                                     project_context="literev"), None)
     assert out == {"id": KEPT_A, "deduplicated": True}, out
     # The PubMed lookups that link a PMID already held without ingesting it (the living review
     # here; the populate reads the same way): the kept notice, not the first row met.

@@ -30,14 +30,13 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
 from api.codebook import DEFAULT_NODES, Index, find_variable, validate_nodes
 from api.variables_of_interest import (
     REGISTER_EVIDENCE_RULE,
     _join_terms,
     register_evidence,
 )
-from conftest import ensure_document_columns
+from conftest import app_client as _client
 
 SID = "usr-modelev-test"
 IDS = (9801, 9802, 9803, 9804)
@@ -118,14 +117,6 @@ def test_a_definition_is_a_sentence_and_never_joins_a_variable():
 
 
 # ── Over the database ───────────────────────────────────────────────────────
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
-
-
 def _extraction(obs: list[tuple[str, str, str]]) -> str:
     return json.dumps({
         "source": "fulltext", "version": 1, "ref": {"location": "Italy"},
@@ -152,24 +143,8 @@ _SPEC = {
 
 
 @pytest.fixture()
-def seeded(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def seeded(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("CREATE TABLE IF NOT EXISTS literature_document (id BIGINT PRIMARY KEY)")
-        cur.execute("CREATE TABLE IF NOT EXISTS article_scenarios ("
-                    "scenario_id TEXT, document_id BIGINT, PRIMARY KEY (scenario_id, document_id))")
-        created_chunk_table = ensure_document_columns(cur)
-        for col, typ in (("title", "TEXT"), ("abstract", "TEXT"), ("year", "INTEGER"),
-                         ("pico_json", "JSONB"), ("extraction_json", "JSONB"),
-                         ("is_duplicate", "BOOLEAN DEFAULT FALSE")):
-            cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-        for col, typ in (("similarity_score", "DOUBLE PRECISION"), ("screening_reason", "TEXT"),
-                         ("screened_at", "TIMESTAMP")):
-            cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
         cur.execute("DELETE FROM article_scenarios WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
@@ -206,8 +181,6 @@ def seeded(db_conn):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id = %s", (SID,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (SID,))
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(IDS),))
-        if created_chunk_table:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def test_a_joined_variable_counts_the_papers_that_reported_it(seeded):
@@ -290,9 +263,6 @@ def test_the_rule_says_what_each_of_the_two_numbers_counts():
 
 
 # ── The endpoint ────────────────────────────────────────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 def test_the_page_can_read_the_join_without_paying_for_a_generation(seeded):

@@ -27,8 +27,6 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi.testclient import TestClient
-
 import llm_usage
 import main
 import runtime_settings as RS
@@ -38,6 +36,7 @@ from api import extraction as EX
 from api import pipeline as P
 from api import scenarios as SC
 from api import schema_boot as SB
+from conftest import app_client as _client
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = secrets.token_hex(32)
@@ -77,10 +76,6 @@ def admin(monkeypatch, db_conn):
         cur.execute("DELETE FROM runtime_setting")
         cur.execute("DELETE FROM runtime_setting_change")
     _reset()
-
-
-def _client() -> TestClient:
-    return TestClient(main.app)
 
 
 def _put(changes, key=KEY, header="X-Admin-Key"):
@@ -368,7 +363,6 @@ def test_the_limits_list_says_value_source_fallback_bounds_and_effect(admin):
 def paused_scenarios(admin):
     """NEW (created now) and OLD (ten days old), both stopped by the ceiling a minute ago."""
     conn = admin
-    main._ensure_user_scenarios_table()                     # idempotent: the columns read below too
     SC._ensure_pipeline_done_at()
     with conn.cursor() as cur:
         for sid in (NEW, OLD):
@@ -824,7 +818,6 @@ def test_the_limits_say_how_many_papers_a_higher_text_limit_reads_again(admin):
         assert isinstance(got, list)
         return {g["max_chars"]: g["papers"] for g in got}
     with admin.cursor() as cur:
-        cur.execute("ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_json JSONB")
         cur.execute("DELETE FROM literature_document WHERE id = ANY(%s)", (list(ids),))
     before = counted()
     try:

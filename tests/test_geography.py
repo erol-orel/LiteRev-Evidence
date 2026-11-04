@@ -12,9 +12,9 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-import main
 from api import geography as G
 from test_extraction import HDR, SID, extracted, seeded  # noqa: F401
+from conftest import app_client as _client
 
 BUILTIN = G.NutsIndex(G._builtin_entries(), "builtin")
 
@@ -459,9 +459,6 @@ def test_bilingual_tagged_and_prefixed_official_names_match_as_papers_write_them
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
 
 
 @pytest.fixture()

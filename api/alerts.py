@@ -217,19 +217,20 @@ def list_subscriptions(email: str, request: Request = None,
 # lie ensuite au scénario, n'était donc jamais signalé, alors que c'est l'arrivée la plus
 # courante sur une bibliothèque de près d'un demi-million de documents. La date qui compte
 # est celle du LIEN (`article_scenarios.assigned_at`, désormais posée par défaut à
-# l'insertion) ; à défaut, pour un lien antérieur à ce défaut et pour l'appartenance par
-# `scenario_type`, celle de la création du document, comme avant. Un article présent par
-# les deux voies est arrivé à la PREMIÈRE : un lien posé après coup ne le refait pas neuf.
+# l'insertion) ; à défaut, pour un lien antérieur à ce défaut, celle de la création du
+# document, comme avant.
+#
+# Le corpus d'un scénario est l'ensemble de ses liens, et rien d'autre (la migration 1,
+# docs/archive/scenario-type-migration.md). Le digest lisait encore une seconde voie, la
+# colonne héritée `literature_document.scenario_type` posée à l'ingestion : il annonçait
+# donc comme nouveaux des articles que le corpus, les compteurs et le seuil ignorent, et il
+# était le dernier lecteur de cette colonne (audit A10-36). Il lit les liens seuls.
 _ARRIVALS_CTE = """
     WITH arrivals AS (
         SELECT a.document_id AS id, COALESCE(a.assigned_at, d.created_at) AS arrived_at
           FROM article_scenarios a
           JOIN literature_document d ON d.id = a.document_id
          WHERE a.scenario_id = :sid
-        UNION ALL
-        SELECT d.id, d.created_at
-          FROM literature_document d
-         WHERE d.scenario_type = :sid
     ), first_arrival AS (
         SELECT id, MIN(arrived_at) AS arrived_at FROM arrivals GROUP BY id
     )
@@ -238,10 +239,9 @@ _IS_NEW = "(CAST(:since AS timestamp) IS NULL OR f.arrived_at > CAST(:since AS t
 
 
 def _new_articles_for_scenario(conn, scenario_id: str, since, limit: int = 25) -> list[dict]:
-    """Articles ARRIVÉS dans le corpus d'un scénario après `since` (cf. _ARRIVALS_CTE).
-    Couvre les deux modèles d'appartenance : préréglé (literature_document.scenario_type)
-    ET lien (article_scenarios). since=None (1re notification) → les plus récents
-    (bornés)."""
+    """Articles ARRIVÉS dans le corpus d'un scénario après `since` (cf. _ARRIVALS_CTE) :
+    ses liens `article_scenarios`, la seule appartenance que l'application lit.
+    since=None (1re notification) → les plus récents (bornés)."""
     rows = conn.execute(text(f"""
         {_ARRIVALS_CTE}
         SELECT d.id, d.title, d.year, d.doi, d.url, d.created_at, f.arrived_at
@@ -257,15 +257,16 @@ def _new_articles_for_scenario(conn, scenario_id: str, since, limit: int = 25) -
 def _count_new_linked_articles(conn, scenario_id: str, since) -> int:
     """Combien de ces articles nouveaux sont LIÉS au scénario.
 
-    Deux populations se mélangeaient dans la même phrase. Le total annoncé compte les
+    Deux populations se mélangeaient dans la même phrase. Le total annoncé comptait les
     articles rattachés PAR L'UNE OU L'AUTRE voie : un lien `article_scenarios`, ou un
     `scenario_type` posé à l'ingestion. Le compte des pertinents, lui, JOINT
-    `article_scenarios` : il ne peut voir que les premiers. Les articles qu'un ancien
+    `article_scenarios` : il ne pouvait voir que les premiers. Les articles qu'un ancien
     passage de la living review a rangés par `scenario_type`, sans lien, comptaient
     dans le total et jamais dans les pertinents : l'email annonçait « 0 of 12 clear the
     relevance threshold » pour exactement les articles qu'une veille apporte.
-    On compte donc la population qui PEUT être scorée, et la phrase le dit. Même arrivée
-    que le total (_ARRIVALS_CTE), pour que l'une reste une partie de l'autre."""
+    Le total ne lit plus que les liens (_ARRIVALS_CTE) : les deux comptes portent sur la
+    même population, et celui-ci le vérifie encore, pour que l'un reste une partie de
+    l'autre si une seconde voie revenait."""
     return int(conn.execute(text(f"""
         {_ARRIVALS_CTE}
         SELECT COUNT(*)

@@ -1,11 +1,19 @@
 """Shared pytest setup for the LiteRev backend tests.
 
-`main.py` reads DB_URL and WRITE_API_KEY at import time (and raises if missing),
-but `create_engine(DB_URL)` is lazy - so importing `main` needs the env vars set
-but NOT a reachable database (its startup DDL is wrapped in try/except). Pure
-tests therefore run with a dummy DB_URL; integration tests use the `db_conn`
-fixture (a raw psycopg connection), which skips cleanly when no Postgres is
-reachable, so CI without a DB service still passes on the pure-logic tests.
+`main.py` reads DB_URL and WRITE_API_KEY at import time (and raises if missing), and its
+startup DDL runs at import against DB_URL. So the session's database is settled before any
+test module is collected (`pytest_configure` below). When the server `DB_URL` names can be
+reached, the session creates a throwaway database next to it (`<name>_t<hex>`), builds it with
+the real schema (schema.sql, the startup DDL `import main` runs, the indexes the app's startup
+builds: `tests/throwaway_db.py`) and points `DB_URL` at it, so that `main.engine` and every
+connection a test opens reach that database and never the one `DB_URL` named. It is dropped at
+the end of the session (`LITEREV_KEEP_TEST_DB=1` keeps it, to look at after a failure). After
+each test the tables it wrote to are emptied, and a test that changed the schema fails.
+Without a reachable server the pure tests still run and the integration tests skip
+(`db_conn`, `engine`).
+
+`LITEREV_TEST_ORDER=reverse` runs the test files in reverse order (the tests of one file keep
+theirs): the suite passes both ways, which is what says it does not depend on its order.
 """
 import os
 
@@ -19,7 +27,16 @@ os.environ.setdefault("WARM_ON_STARTUP", "0")
 # Nor the background enrichment worker: its abstract backfill no longer waits for an OpenAI
 # key (WP-17), so a test entering the app's lifespan would query Europe PMC behind its back.
 os.environ.setdefault("ENRICHMENT_WORKER_ON_STARTUP", "0")
+# Nor the document_search worker (lexical_search.worker_loop), which loops for the life of the
+# process once a test has entered the lifespan: it backfilled under the lexical tests, which
+# drive refresh_once themselves and count what each pass does.
+os.environ.setdefault("LEXICAL_WORKER_ON_STARTUP", "0")
 os.environ.setdefault("AUTO_PIPELINE_AFTER_SEARCH", "0")
+# Nor the demo scenario a startup seeds in a thread (api/model_training.py), which trains a
+# model first: with the tables emptied after each test, every test entering the app's lifespan
+# would train it again behind its back. tests/test_the_predictive_half_holds_its_numbers.py
+# turns it on where it tests it.
+os.environ.setdefault("SEED_DEMO_SCENARIO", "0")
 # The per-user key gate (api/core.py, `access_refusal`) is on in production; off here, so the
 # suite's many key-less reads keep testing what they test. The access tests turn it on.
 os.environ.setdefault("ACCESS_GATE", "0")
@@ -28,37 +45,271 @@ os.environ.setdefault("ACCESS_GATE", "0")
 # recorded today (tests/test_a_day_of_openai_costs_ten_dollars.py sets its own).
 os.environ.setdefault("LLM_DAILY_COST_BUDGET_USD", "0")
 
+from types import MappingProxyType
+
 import pytest
+
+import throwaway_db
+
+#: The key the suite writes with, and the header that carries it to every write route
+#: (read-only: a test that needs more headers writes `{**WRITE_HEADERS, ...}`).
+WRITE_KEY = os.environ["WRITE_API_KEY"]
+WRITE_HEADERS = MappingProxyType({"X-API-Key": WRITE_KEY})
+
+#: The session's throwaway database: its SQLAlchemy URL (None when no server was reachable),
+#: the URL `DB_URL` named before, whether pgvector is installed in it, why it could not be
+#: created, and the reset's connection once the session fixture opened it.
+_SESSION_DB: dict = {"url": None, "original": None, "has_vector": False, "error": None}
+
+
+def pytest_configure(config):
+    """Create the session's database before collection imports `main`, whose engine and
+    startup DDL bind to `DB_URL` at import."""
+    raw = os.environ["DB_URL"]
+    try:
+        url, has_vector = throwaway_db.create(raw)
+    except Exception as e:                                    # no server, or no right to create
+        _SESSION_DB["error"] = (str(e).splitlines() or [type(e).__name__])[0]
+        return
+    _SESSION_DB.update(url=url, original=raw, has_vector=has_vector)
+    os.environ["DB_URL"] = url.render_as_string(hide_password=False)
+
+
+def pytest_unconfigure(config):
+    """Drop it however the session ended (the session fixture has dropped it when it ran)."""
+    _drop_session_db()
+
+
+def _drop_session_db() -> None:
+    import sys
+
+    template = _SESSION_DB.pop("template", None)
+    if template is not None:
+        try:
+            throwaway_db.drop(template)
+        except Exception:                                     # pragma: no cover - server gone
+            pass
+    url = _SESSION_DB["url"]
+    if url is None or os.environ.get("LITEREV_KEEP_TEST_DB") == "1":
+        return
+    _SESSION_DB["url"] = None
+    main = sys.modules.get("main")
+    if main is not None:
+        try:
+            main.engine.dispose()
+        except Exception:                                     # pragma: no cover
+            pass
+    try:
+        throwaway_db.drop(url)
+    except Exception as e:                                    # pragma: no cover - server gone
+        import warnings
+        warnings.warn(f"could not drop the test database {url.database}: {e}", RuntimeWarning,
+                      stacklevel=2)
+
+
+def pytest_collection_modifyitems(session, config, items):
+    """`LITEREV_TEST_ORDER=reverse`: the files in reverse order, the tests of each in its own."""
+    if os.environ.get("LITEREV_TEST_ORDER", "").lower() != "reverse":
+        return
+    files: dict = {}
+    for item in items:
+        files.setdefault(str(item.path), []).append(item)
+    items[:] = [item for path in reversed(list(files)) for item in files[path]]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def test_database():
+    """The session's throwaway database (its SQLAlchemy URL), or None without a server.
+
+    Before the first test: `import main`, which runs the startup DDL when no test module
+    imported it at collection, then the indexes the app's startup builds in a thread
+    (`_ensure_performance_indexes`), so that the database is the one a booted server has from
+    the first test on, not from the first test that enters the app's lifespan. Then the
+    reset's own connection, which records the schema every test must leave as it found it."""
+    url = _SESSION_DB["url"]
+    if url is None:
+        yield None
+        return
+    try:
+        import main
+    except Exception:                                         # pragma: no cover - no fastapi
+        main = None
+    if main is not None:
+        bound = main.engine.url.database
+        assert bound == url.database, (
+            f"main.engine is bound to {bound!r}, not to the session's database {url.database!r}: "
+            "something imported main before conftest's pytest_configure")
+        from api.schema_boot import _ensure_performance_indexes
+        _ensure_performance_indexes()
+    _SESSION_DB["resetter"] = throwaway_db.Resetter(url)
+    try:
+        yield url
+    finally:
+        _SESSION_DB.pop("resetter").close()
+        _drop_session_db()
+
+
+def _no_database_skip():
+    pytest.skip(f"No reachable Postgres at DB_URL ({_SESSION_DB['error']}); "
+                "skipping integration tests.")
 
 
 @pytest.fixture()
-def db_conn():
-    """Raw psycopg connection to DB_URL, or skip the integration tests.
+def db_conn(test_database):
+    """Raw psycopg connection to the session's database, or skip the integration tests.
 
     Uses psycopg directly (not SQLAlchemy) so the test DB layer is independent
     of driver/ORM version quirks; `main`'s own SQL under test is still exercised
-    via the functions being tested.
+    via the functions being tested. Autocommit: what a test seeds through it is visible to
+    `main.engine` at once.
     """
-    import psycopg
-    from sqlalchemy.engine import make_url  # pure URL parse, no connection
-
-    url = make_url(os.environ["DB_URL"])
-    kwargs = {
-        "host": url.host or "localhost",
-        "port": url.port or 5432,
-        "dbname": url.database,
-        "user": url.username,
-        "password": url.password,
-        "connect_timeout": 5,
-    }
-    kwargs = {k: v for k, v in kwargs.items() if v is not None}
-    try:
-        conn = psycopg.connect(**kwargs)
-    except Exception as e:  # pragma: no cover - environment dependent
-        pytest.skip(f"No reachable Postgres at DB_URL ({e}); skipping integration tests.")
-    conn.autocommit = True
+    if test_database is None:
+        _no_database_skip()
+    conn = throwaway_db._connect(test_database)
     yield conn
     conn.close()
+
+
+@pytest.fixture()
+def engine(test_database):
+    """`main.engine`, bound to the session's database, or skip the test without a server."""
+    if test_database is None:
+        _no_database_skip()
+    import main
+    return main.engine
+
+
+def app_client():
+    """A TestClient of the app, without its lifespan (no startup thread is started). The
+    test files import it (`from conftest import app_client as _client`) instead of each
+    carrying its own copy."""
+    from fastapi.testclient import TestClient
+
+    import main
+    return TestClient(main.app)
+
+
+@pytest.fixture()
+def client():
+    """`app_client()`, as a fixture."""
+    return app_client()
+
+
+@pytest.fixture()
+def write_headers():
+    """The headers of a write: the suite's X-API-Key."""
+    return dict(WRITE_HEADERS)
+
+
+@pytest.fixture()
+def scratch_schema(test_database, monkeypatch):
+    """Copies of shared tables in a schema of the test's own, for a test that must change a
+    table's schema: drop the column a startup migration adds, or the ledger it writes.
+
+    `scratch_schema("user_scenarios", ...)` creates the copies (`LIKE ... INCLUDING ALL`, with
+    the rows the test has seeded so far),
+    points `main.engine` (and every module's binding, `patch_app`) at an engine whose search
+    path reads the scratch schema first, and returns a psycopg connection with the same path.
+    The test's DDL then lands on the copies, and the shared tables keep the schema the session
+    built. `public=False` leaves the shared tables out of the path altogether, for a test of a
+    database where a table does not exist yet (the ledger before its birth). The schema and
+    the engine go with the test."""
+    if test_database is None:
+        _no_database_skip()
+    import uuid
+
+    import sqlalchemy as sa
+
+    name = f"scratch_{uuid.uuid4().hex[:10]}"
+    admin = throwaway_db._connect(test_database)
+    admin.execute(f"CREATE SCHEMA {name}")
+    opened: list = []
+    engines: list = []
+
+    def make(*tables: str, public: bool = True):
+        for t in tables:
+            admin.execute(f"CREATE TABLE {name}.{t} (LIKE public.{t} INCLUDING ALL)")
+            admin.execute(f"INSERT INTO {name}.{t} SELECT * FROM public.{t}")
+        path = f"{name}, public" if public else name
+        eng = sa.create_engine(test_database.render_as_string(hide_password=False), pool_pre_ping=True,
+                               connect_args={"options": f"-c search_path={path.replace(' ', '')}"})
+        engines.append(eng)
+        patch_app(monkeypatch, "engine", eng)
+        conn = throwaway_db._connect(test_database)
+        conn.execute(f"SET search_path = {path}")
+        opened.append(conn)
+        return conn
+
+    yield make
+    for conn in opened:
+        conn.close()
+    for eng in engines:
+        eng.dispose()
+    admin.execute(f"DROP SCHEMA {name} CASCADE")
+    admin.close()
+
+
+@pytest.fixture()
+def scratch_database(test_database, monkeypatch):
+    """A database of the test's own, as a new deployment's is before its first start
+    (schema.sql, then the startup DDL of `import main`; none of the indexes the start builds),
+    with `main.engine` and every module's binding pointed at it for the test. Returns a
+    psycopg connection to it; dropped with the test. For a test that must take a database
+    back to before a startup step (no migration ledger, no title index over duplicates), where
+    `scratch_schema` cannot hide a table the code names with its schema
+    (`public.schema_migration`): what it changes there, the shared database never sees.
+
+    Copied from a template built once per session (CREATE DATABASE ... TEMPLATE)."""
+    if test_database is None:
+        _no_database_skip()
+    import sqlalchemy as sa
+
+    if _SESSION_DB.get("template") is None:
+        _SESSION_DB["template"] = throwaway_db.create_template(
+            test_database.render_as_string(hide_password=False))
+    url = throwaway_db.copy_of(_SESSION_DB["template"])
+    eng = sa.create_engine(url.render_as_string(hide_password=False), pool_pre_ping=True)
+    patch_app(monkeypatch, "engine", eng)
+    conn = throwaway_db._connect(url)
+    yield conn
+    conn.close()
+    eng.dispose()
+    throwaway_db.drop(url)
+
+
+#: The dimensions of `document_chunk.embedding` (`vector(1536)` in schema.sql).
+EMBEDDING_DIMS = 1536
+
+
+def vector_literal(*values: float, dims: int = EMBEDDING_DIMS) -> str:
+    """An embedding as the column takes it, `[v1,v2,...]` padded with zeros to its dimensions:
+    a vector where pgvector is installed, the same text where it is not."""
+    vals = list(values) + [0.0] * (dims - len(values))
+    return "[" + ",".join(repr(float(v)) for v in vals[:dims]) + "]"
+
+
+def has_pgvector() -> bool:
+    """Whether pgvector is installed in the session's database (`document_chunk.embedding` is a
+    vector there; text where the server has no pgvector)."""
+    return bool(_SESSION_DB["has_vector"])
+
+
+@pytest.fixture(autouse=True)
+def _rate_limits_start_empty():
+    """Each test starts with empty rate-limit windows and no refused-key count.
+
+    The limiters are process-wide (`api.core`) and every TestClient request comes from the same
+    address, "testclient": a suite that runs faster puts more of them in one 60 s window, and a
+    test that made three requests met the 429 earned by the tests before it."""
+    try:
+        from api import core
+    except Exception:                                        # pragma: no cover - no fastapi
+        yield
+        return
+    for limiter in (core.general_limiter, core.expensive_limiter, core.global_expensive_limiter):
+        limiter.history.clear()
+    core.user_key_failures.clear()
+    yield
 
 
 @pytest.fixture(autouse=True)
@@ -87,111 +338,72 @@ def _no_openai_pause_carried_over():
     _clear()
 
 
-#: The daemon threads the app's startup (`api/schema_boot.startup_event`) starts that write
-#: DDL. `ensure-perf-indexes` builds indexes (several CONCURRENTLY, which wait for every
-#: older transaction) and returns nothing; the others write no DDL: `document-search` and
-#: `bg-enrichment` loop for the life of the process on DML (the latter does nothing without
-#: an OpenAI key), `seed-demo` inserts rows once, and `warm-umap` is off (WARM_ON_STARTUP=0).
-_STARTUP_DDL_THREADS = ("ensure-perf-indexes",
-                        # The parameter flag's backfill (api/param_terms.py, WP-18): DML only,
-                        # but its batches read the documents table a fixture may be dropping.
-                        "param-terms-backfill")
+#: The daemon threads the app's startup (`api/schema_boot.startup_event`) starts that end on
+#: their own. `ensure-perf-indexes` checks the indexes (several CONCURRENTLY, which wait for
+#: every older transaction; the session built them all before the first test, so it finds
+#: them); `param-terms-backfill` (api/param_terms.py, WP-18) and `release-extraction-claims`
+#: write rows in batches. The others are off: `document-search` and `bg-enrichment` loop for
+#: the life of the process (LEXICAL_WORKER_ON_STARTUP=0, ENRICHMENT_WORKER_ON_STARTUP=0),
+#: `seed-demo` and `warm-umap` run once (SEED_DEMO_SCENARIO=0, WARM_ON_STARTUP=0).
+_STARTUP_THREADS = ("ensure-perf-indexes", "param-terms-backfill", "release-extraction-claims")
 #: Seconds to wait for them, all together, before warning and moving on. Generous: the test
 #: database's tables are small, and the threads end in a second or two.
-_STARTUP_DDL_JOIN_SECONDS = 120.0
+_STARTUP_JOIN_SECONDS = 120.0
 
 
-def _join_startup_ddl_threads() -> None:
+def _join_startup_threads() -> None:
     import threading
     import time
     import warnings
 
-    deadline = time.monotonic() + _STARTUP_DDL_JOIN_SECONDS
+    deadline = time.monotonic() + _STARTUP_JOIN_SECONDS
     for t in threading.enumerate():
-        if t.name in _STARTUP_DDL_THREADS and t is not threading.current_thread():
+        if t.name in _STARTUP_THREADS and t is not threading.current_thread():
             t.join(max(0.0, deadline - time.monotonic()))
             if t.is_alive():
                 warnings.warn(f"startup thread {t.name!r} still running after "
-                              f"{_STARTUP_DDL_JOIN_SECONDS:.0f} s; the next test may race it",
+                              f"{_STARTUP_JOIN_SECONDS:.0f} s; the next test may race it",
                               RuntimeWarning, stacklevel=2)
 
 
+def _reset_tables(when: str) -> None:
+    """Empty the tables the last test wrote to, and fail when it changed the schema."""
+    resetter = _SESSION_DB.get("resetter")
+    if resetter is None:
+        return
+    import psycopg
+
+    try:
+        fingerprint = resetter.reset()
+    except psycopg.errors.LockNotAvailable as e:
+        pytest.fail(f"the tables could not be emptied {when}: a session holds a lock on them "
+                    f"({e}); {resetter.blockers()}", pytrace=False)
+    if fingerprint != resetter.fingerprint:
+        now = resetter.rows()
+        gone = sorted(resetter.schema_rows - now)
+        new = sorted(now - resetter.schema_rows)
+        # Recorded as it is now, so that the tests after this one are judged on their own.
+        resetter.schema_rows, resetter.fingerprint = now, fingerprint
+        pytest.fail(f"the schema of the test database changed {when}; a test creates the "
+                    f"tables it needs as temporary tables, it never drops or alters a shared "
+                    f"one. Gone: {gone[:20]}; new: {new[:20]}", pytrace=False)
+
+
 @pytest.fixture(autouse=True)
-def _startup_ddl_ends_with_its_test():
-    """No test starts while a startup's DDL thread is still running.
+def _each_test_leaves_the_tables_empty(test_database):
+    """Every test starts on empty tables, with the schema the session built.
 
-    `with TestClient(main.app)` runs the startup event, which starts `ensure-perf-indexes`
-    and returns: the thread kept building indexes after the test, and the next test's
-    fixture that drops and recreates the tables met it, by a deadlock or "tuple concurrently
-    updated" on its DROP TABLE, about one run in three. Joined before the test (an app
-    started by a wider-scoped fixture) and after it (by the test itself), with a bounded
-    wait and a warning, never a hang."""
-    _join_startup_ddl_threads()
+    After the test, the startup threads it started are joined (`with TestClient(main.app)`
+    runs the startup event, which starts them and returns), then the tables it wrote to are
+    emptied by one TRUNCATE, their sequences restarted. Before the test too, for the rows a
+    thread of an earlier test wrote after its end (a test that leaves none costs one query).
+    A test that changed the schema (a dropped, created or altered table, index or trigger)
+    fails at its teardown, naming what changed."""
+    _join_startup_threads()
+    _reset_tables("before this test (by a thread of an earlier one?)")
     yield
-    _join_startup_ddl_threads()
-
-
-def ensure_document_columns(cur) -> bool:
-    """Give a suite-bootstrapped database the document/link columns production has.
-
-    On CI pgvector is unavailable, so schema.sql is not applied and the documents
-    table only carries the base columns; the boot DDL that adds the bibliographic,
-    screening and dedup columns ran before the table existed. Endpoints that read
-    those columns (corpus, relevant articles…) need them. Returns True when a minimal
-    `document_chunk` table had to be created (the caller drops it at teardown)."""
-    import main
-
-    cur.execute("SELECT to_regclass('document_chunk') IS NULL")
-    created_chunk_table = bool(cur.fetchone()[0])
-    if created_chunk_table:
-        cur.execute("""
-            CREATE TABLE document_chunk (
-                id BIGSERIAL PRIMARY KEY, document_id BIGINT NOT NULL,
-                chunk_index INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL DEFAULT '',
-                chunk_type TEXT, created_at TIMESTAMP DEFAULT now())""")
-    for ensure_name in ("_ensure_bibliographic_columns", "_ensure_double_blind_columns", "_ensure_dedup_columns",
-                        "_ensure_extraction_columns"):
-        ensure = getattr(main, ensure_name, None)
-        if ensure:
-            ensure()
-    for col, typ in (("created_at", "TIMESTAMP DEFAULT now()"), ("url", "TEXT"), ("pmid", "TEXT"),
-                     ("year", "INTEGER"), ("source", "TEXT"), ("keywords", "TEXT"), ("language", "TEXT"),
-                     ("open_access", "BOOLEAN"), ("sample_size", "INTEGER"), ("pico_json", "JSONB"),
-                     ("metadata_json", "JSONB"), ("concepts_json", "JSONB"), ("country", "TEXT"),
-                     ("study_design", "TEXT"), ("quality_score", "FLOAT"),
-                     ("epi_params_json", "JSONB"), ("epi_params_at", "TIMESTAMP"),
-                     ("oa_url", "TEXT"), ("oa_url_found_at", "TIMESTAMP"),
-                     # The date of the last full-text attempt (WP-10), read by the full-text
-                     # batch's selection, by the enrichment panel's `todo` and by the
-                     # readiness panel's full-text row (WP-13).
-                     ("fulltext_checked_at", "TIMESTAMP"),
-                     # Its outcome, and whether it is definitive (Cost PR C: read once).
-                     ("fulltext_outcome", "TEXT"), ("fulltext_errors", "INTEGER DEFAULT 0"),
-                     ("fulltext_refused_reason", "TEXT"),
-                     ("concepts_attempts", "INTEGER DEFAULT 0"),
-                     ("has_fulltext", "BOOLEAN"),
-                     ("project_context", "VARCHAR(32) DEFAULT 'literev'")):
-        cur.execute(f"ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS {col} {typ}")
-    for col, typ in (("rerank_score", "FLOAT"), ("screening_status", "TEXT"),
-                     ("reviewer_1_status", "VARCHAR(20)"),
-                     # L'état d'avant un découpage : `undo` écrivait littéralement
-                     # 'pending', ce qui détruisait les inclusions manuelles qu'une
-                     # restriction de portée avait recouvertes.
-                     ("prior_screening_status", "VARCHAR(20)"),
-                     ("prior_screening_reason", "TEXT"),
-                     # The score attempts of a link, created at startup only
-                     # (schema_boot._ensure_scoring_tables): relevance no longer adds them
-                     # on the fly when a test rebuilt the table without them (WP-17).
-                     ("score_attempts", "INTEGER DEFAULT 0"),
-                     ("score_failed_reason", "TEXT")):
-        cur.execute(f"ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS {col} {typ}")
-    # "We hold the full text" is a stored column the database keeps right through triggers on
-    # `document_chunk` (`has_fulltext_chunk`): a table created here, or by an earlier test,
-    # gets them now, and the reconcile marks what a fixture stored before they existed.
-    ensure_flag = getattr(main, "_ensure_fulltext_chunk_flag", None)
-    if ensure_flag:
-        ensure_flag(full=True)
-    return created_chunk_table
+    _join_startup_threads()
+    _reset_tables("during this test")
 
 
 def patch_app(monkeypatch, name: str, value) -> None:

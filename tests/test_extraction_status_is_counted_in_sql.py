@@ -27,20 +27,12 @@ pytest.importorskip("fastapi")
 
 import main
 from api import extraction as X
-from conftest import ensure_document_columns, patch_app
+from conftest import patch_app
 
 SID = "usr-status-in-sql"
 FROM = 97000
 LONG_ABSTRACT = ("Outbreak of avian influenza A(H5N1) in a poultry holding. Seventeen exposed persons were "
                  "identified; none seroconverted. Among the staff, 7 of 7 were not vaccinated.")
-
-
-def _engine_ok() -> bool:
-    try:
-        with main.engine.connect():
-            return True
-    except Exception:                                        # noqa: BLE001
-        return False
 
 
 def _extractions():
@@ -75,15 +67,8 @@ def _states():
 
 
 @pytest.fixture()
-def matrix(db_conn):
-    if not _engine_ok():
-        pytest.skip("main.engine cannot reach the database")
+def matrix(db_conn, engine):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        created = ensure_document_columns(cur)
-        main._ensure_extraction_columns()
         _clean(cur)
         cur.execute("INSERT INTO user_scenarios (id, name, query, mode, filters, pinned) "
                     "VALUES (%s, 'Status in SQL', 'h5n1', 'boolean', '{}', TRUE)", (SID,))
@@ -118,8 +103,6 @@ def matrix(db_conn):
     X._jobs.pop(SID, None)
     with db_conn.cursor() as cur:
         _clean(cur)
-        if created:
-            cur.execute("DROP TABLE document_chunk")
 
 
 def _clean(cur):

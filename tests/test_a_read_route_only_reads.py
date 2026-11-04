@@ -33,35 +33,18 @@ import main
 import api.relevance as R
 import api.variables as V
 from api.double_blind import _ensure_reviewer_registry
-from conftest import patch_app
+from conftest import patch_app, app_client as _client, WRITE_HEADERS as KEY
 
 SID = "usr-read-only-test"
-KEY = {"X-API-Key": "test-write-key"}
 WRONG = {"X-API-Key": "not-the-key"}
 BOOLEAN = '"avian influenza"[tiab] AND poultry[tiab]'
 TABLES = (("scenario_reviewer", "scenario_id"), ("scenario_settings", "scenario_id"),
           ("user_scenarios", "id"))
 
 
-def _client():
-    from fastapi.testclient import TestClient
-    return TestClient(main.app)
-
-
 @pytest.fixture()
 def scenario(db_conn):
-    try:
-        with main.engine.connect():
-            pass
-    except Exception:                                        # noqa: BLE001
-        pytest.skip("main.engine cannot reach the database")
     with db_conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('user_scenarios') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_user_scenarios_table()
-        cur.execute("SELECT to_regclass('scenario_settings') IS NULL")
-        if cur.fetchone()[0]:
-            main._ensure_scenario_settings_table()
         _ensure_reviewer_registry()
         for t, col in TABLES:
             cur.execute(f"DELETE FROM {t} WHERE {col} = %s", (SID,))
