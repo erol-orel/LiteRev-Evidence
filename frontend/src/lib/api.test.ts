@@ -589,3 +589,103 @@ describe("the cluster map says how it was drawn (audit A7-13)", () => {
     expect(projectionNote({ method: "pca", umap: { status: "unavailable" } })?.key).toBe("umapUnavailable");
   });
 });
+
+// ─── Every call answers with a reason a person can read (WP-21) ─────────────────
+// Each function used to build its own error: a status in English ("Terrain geo failed with
+// status 502"), the raw body of the answer (a proxy's HTML page, word for word), or the
+// bare status where the API had said why. They all go through `fail(r)` now.
+
+/** What a proxy in front of the API answers when it refuses a request: its own HTML. */
+function proxyPage(status: number): Response {
+  const html = `<html><head><title>${status}</title></head><body><center><h1>${status}</h1></center><hr><center>nginx</center></body></html>`;
+  return {
+    ok: false, status,
+    headers: new Headers({ "Content-Type": "text/html" }),
+    json: async () => { throw new SyntaxError("Unexpected token '<'"); },
+    text: async () => html,
+  } as unknown as Response;
+}
+
+describe("fail(r)", () => {
+  it("says the API's own reason when it gave one", async () => {
+    const { fail, ApiError } = await import("./api");
+    const err = await fail(reply(404, { detail: "Article non trouvé dans ce scénario" }));
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.message).toBe("Article non trouvé dans ce scénario");
+    expect(err.status).toBe(404);
+  });
+
+  it("reads the first message of a validation error, and the message of a structured one", async () => {
+    const { fail } = await import("./api");
+    expect((await fail(reply(422, { detail: [{ loc: ["query", "status"], msg: "Field required" }] }))).message)
+      .toBe("Field required");
+    expect((await fail(reply(422, { detail: { message: "Aucune donnée assemblée", fetch_errors: [] } }))).message)
+      .toBe("Aucune donnée assemblée");
+  });
+
+  it("puts the status in words when the body is a proxy's HTML page, never the page", async () => {
+    localStorage.setItem("literev-lang", "en");
+    const { fail } = await import("./api");
+    const err = await fail(proxyPage(502));
+    expect(err.message).toBe(en.errors.serviceUnavailable);
+    expect(err.message).not.toMatch(/<|nginx/);
+    // A detail that is not a sentence is not shown either.
+    expect((await fail(reply(500, { detail: { trace: [1, 2] } }))).message).toBe(en.errors.serverError);
+  });
+
+  it("is what a failed call throws: a terrain read no longer answers in English whatever the language", async () => {
+    localStorage.setItem("literev-lang", "fr");
+    const { fetchTerrainGeo } = await import("./api");
+    stubFetch(proxyPage(404));
+    await expect(fetchTerrainGeo()).rejects.toThrow("Ressource introuvable.");
+  });
+});
+
+describe("the upload calls never show a proxy's HTML page (WP-21)", () => {
+  const file = new File(["title,year\nA,2020\n"], "papers.csv", { type: "text/csv" });
+  type Api = typeof import("./api");
+
+  it.each([
+    ["uploadScenarioDataset", (api: Api) => api.uploadScenarioDataset("usr-abc", file)],
+    ["uploadScenarioPapers", (api: Api) => api.uploadScenarioPapers("usr-abc", [file], true)],
+    ["previewDecisions", (api: Api) => api.previewDecisions("usr-abc", file)],
+    ["importDecisions", (api: Api) => api.importDecisions("usr-abc", file)],
+    ["uploadModelData", (api: Api) => api.uploadModelData("usr-abc", file)],
+  ])("%s says the file was too large, in one sentence of its own", async (_name, call) => {
+    localStorage.setItem("literev-lang", "en");
+    const api = await import("./api");
+    stubFetch(proxyPage(413));
+    const err = await call(api).then(() => null, (e: Error) => e);
+    expect(err?.message).toBe(en.errors.fileTooLarge);
+  });
+
+  it("keeps the API's reason when the upload reached it", async () => {
+    const api = await import("./api");
+    stubFetch(reply(422, { detail: "No usable paper in papers.csv" }));
+    await expect(api.uploadScenarioPapers("usr-abc", [file], true)).rejects.toThrow("No usable paper in papers.csv");
+  });
+});
+
+describe("a read that hangs gives up and says so (WP-22)", () => {
+  it("gives every read a timeout of its own, and leaves writes, streams and files without one", async () => {
+    const { READ_TIMEOUT_MS } = await import("./api");
+    expect(READ_TIMEOUT_MS).toBe(120_000);
+    const fetchMock = stubFetch(reply(200), reply(200), reply(200), reply(200));
+    await safeFetch("/api/user-scenarios");
+    expect((fetchMock.mock.calls[0][1] as RequestInit | undefined)?.signal).toBeInstanceOf(AbortSignal);
+    await safeFetch("/api/user-scenarios/usr-abc", { method: "DELETE" });
+    expect((fetchMock.mock.calls[1][1] as RequestInit | undefined)?.signal).toBeUndefined();
+    const own = new AbortController();
+    await safeFetch("/api/ask/stream/filtered", { signal: own.signal });
+    expect((fetchMock.mock.calls[2][1] as RequestInit).signal).toBe(own.signal);
+    await safeFetch("/api/scenarios/usr-abc/relevant/export", undefined, { timeoutMs: 0 });
+    expect((fetchMock.mock.calls[3][1] as RequestInit | undefined)?.signal).toBeUndefined();
+  });
+
+  it("turns the timeout into a sentence in the interface language", async () => {
+    localStorage.setItem("literev-lang", "en");
+    const timedOut = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(timedOut));
+    await expect(safeFetch("/api/user-scenarios")).rejects.toThrow(en.errors.timeout);
+  });
+});
