@@ -3,6 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { LanguageProvider } from "./i18n/LanguageProvider";
 import { en } from "./i18n/locales/en";
+import { fetchActivity } from "./lib/api";
+import { pollJob } from "./lib/poll";
+
+// Every poll of the shell goes through `pollJob` (WP-23): the real one, watched.
+vi.mock("./lib/poll", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./lib/poll")>();
+  return { ...actual, pollJob: vi.fn(actual.pollJob) };
+});
 
 // The application shell (WP-21, WP-22): a delete asks first and names what goes, a write
 // on a card answers on the card, the scenario list names the read that failed, two Enters
@@ -24,7 +32,7 @@ const SCENARIO = {
 /** The search box, by its placeholder as the page shows it (runs of spaces read as one). */
 const QUERY_PLACEHOLDER = en.search.queryPlaceholder.replace(/\s+/g, " ").trim();
 
-type Route = (url: string, init?: RequestInit) => Response | Promise<Response> | undefined;
+type Route = (url: string, init?: RequestInit) => Response | undefined | Promise<Response | undefined>;
 
 /** The API as the shell reads it, with `route` answering first when it has something to say. */
 function stubApi(route: Route = () => undefined, scenarios = [SCENARIO], folders: unknown[] = []) {
@@ -52,8 +60,8 @@ function showApp() {
   return render(<LanguageProvider><App /></LanguageProvider>);
 }
 
-const tab = (label: string) =>
-  screen.getAllByRole("button", { name: label }).find((b) => b.id !== "search-btn")!;
+// The pages are tabs (WP-24): a screen reader hears which one is open.
+const tab = (label: string) => screen.getByRole("tab", { name: label });
 
 beforeEach(() => {
   localStorage.setItem("literev-lang", "en");
@@ -180,5 +188,153 @@ describe("the URL says where one is", () => {
     showApp();
     expect(await screen.findByPlaceholderText(QUERY_PLACEHOLDER)).toBeInTheDocument();
     expect(screen.queryByText(en.scenarioDetail.page.backToScenarios)).not.toBeInTheDocument();
+  });
+});
+
+describe("the shell polls by the rules of pollJob (WP-23)", () => {
+  beforeEach(() => { vi.mocked(pollJob).mockClear(); });
+
+  it("follows the activity of the header with pollJob, paused while the tab is hidden", async () => {
+    const fetchMock = stubApi();
+    showApp();
+    await waitFor(() => expect(calls(fetchMock, "GET", "/activity").length).toBeGreaterThan(0));
+    const activity = vi.mocked(pollJob).mock.calls.map((c) => c[0]).find((o) => o.read === fetchActivity);
+    expect(activity).toBeDefined();
+    expect(activity?.pauseWhileHidden).toBe(true);
+    // Every 5 s while something runs, every 30 s otherwise, and after a failed read.
+    expect(activity?.delayAfter?.({ running: [{ scenario_id: "usr-x" }] } as never)).toBe(5000);
+    expect(activity?.delayAfter?.({ running: [] } as never)).toBe(30_000);
+    expect(activity?.delayAfter?.(null)).toBe(30_000);
+  });
+
+  it("follows a pipeline already running when the list is read, with pollJob", async () => {
+    const fetchMock = stubApi((url) => (url.includes("/pipeline/status")
+      ? answer({ scenario_id: SCENARIO.id, overall_status: "running", current_step: "embed", steps: {} })
+      : undefined), [{ ...SCENARIO, pipeline_status: "running" } as typeof SCENARIO]);
+    showApp();
+    fireEvent.click(tab(en.nav.scenarios));
+    await screen.findByText(SCENARIO.name);
+    const pipelineReads = () => calls(fetchMock, "GET", "/pipeline/status").length;
+    let follow: Parameters<typeof pollJob>[0] | undefined;
+    for (const [o] of vi.mocked(pollJob).mock.calls) {
+      if (o.read === fetchActivity) continue;
+      const n = pipelineReads();
+      await o.read().catch(() => undefined);
+      if (pipelineReads() > n) follow = o;
+    }
+    expect(follow).toBeDefined();
+    expect(follow?.running({ overall_status: "running" } as never)).toBe(true);
+    expect(follow?.running({ overall_status: "done" } as never)).toBe(false);
+  });
+});
+
+describe("the scoring question of the search page (WP-23)", () => {
+  const BASE = "(influenza OR \"avian flu\") AND (poultry OR backyard) AND (worker* OR farmer*) "
+    + "AND (seroprevalence OR antibod* OR exposure) AND (\"risk factor\" OR occupational) "
+    + "NOT (vaccine trial) AND (H5N1 OR H7N9 OR H9N2) AND (Asia OR Africa OR Europe) AND human*";
+  /** A 300-character strategy. */
+  const STRATEGY = `${BASE} AND (${BASE})`.slice(0, 299) + "x";
+
+  it("is asked once for a 300-character strategy: when the field is left, not while it is typed", async () => {
+    const fetchMock = stubApi((url) => {
+      if (url.includes("/scoring-question")) return answer({ question: "Q?", chars: 2, strategy_chars: 300, input_kind: "boolean" });
+      if (url.includes("/source-query-plan")) return answer({ body: [], parts: {}, reduced: [] });
+      return undefined;
+    });
+    showApp();
+    const input = await screen.findByPlaceholderText(QUERY_PLACEHOLDER);
+    for (let i = 1; i <= STRATEGY.length; i++) fireEvent.change(input, { target: { value: STRATEGY.slice(0, i) } });
+    // Past the plan's 700 ms: the plan is asked, the question is not.
+    await waitFor(() => expect(calls(fetchMock, "POST", "/source-query-plan")).toHaveLength(1), { timeout: 2000 });
+    expect(calls(fetchMock, "POST", "/scoring-question")).toHaveLength(0);
+    fireEvent.blur(input);
+    await waitFor(() => expect(calls(fetchMock, "POST", "/scoring-question")).toHaveLength(1));
+    expect(await screen.findByText("Q?")).toBeInTheDocument();
+    // Left again, unchanged: nothing more is asked.
+    fireEvent.focus(input);
+    fireEvent.blur(input);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls(fetchMock, "POST", "/scoring-question")).toHaveLength(1);
+  });
+});
+
+// The Terrain tab is the owner's choice (decision 5 of the audit, WP-25), made on the server
+// with TERRAIN_TAB and read in /search/limits: shown under its banner, or not shown at all.
+describe("the Terrain tab follows the server's switch", () => {
+  const limits = (terrain_tab?: string) => (url: string) =>
+    url.includes("/search/limits")
+      ? answer({ per_source: 20000, ranked_per_source: 2000, budget_s: 2700, ...(terrain_tab ? { terrain_tab } : {}) })
+      : undefined;
+
+  it("shows the tab, and its banner, by default", async () => {
+    stubApi(limits("banner"));
+    showApp();
+    fireEvent.click(await screen.findByRole("tab", { name: en.nav.terrain }));
+    expect(await screen.findByTestId("terrain-banner")).toHaveTextContent(en.terrain.banner.title);
+  });
+
+  it("shows it with its banner when the server does not say (an older API)", async () => {
+    stubApi(limits());
+    showApp();
+    expect(await screen.findByRole("tab", { name: en.nav.terrain })).toBeInTheDocument();
+  });
+
+  it("takes the tab out when the server hides it, and a link to it opens the search page", async () => {
+    window.history.replaceState({}, "", "/?tab=terrain");
+    const fetchMock = stubApi(limits("hidden"));
+    showApp();
+    expect(await screen.findByPlaceholderText(QUERY_PLACEHOLDER)).toBeInTheDocument();
+    await waitFor(() => expect(calls(fetchMock, "GET", "/search/limits").length).toBeGreaterThan(0));
+    expect(screen.queryByRole("tab", { name: en.nav.terrain })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("terrain-banner")).not.toBeInTheDocument();
+    expect(calls(fetchMock, "GET", "/terrain/")).toHaveLength(0);
+    expect(tab(en.nav.search)).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+// The application's rendering model (WP-26).
+describe("a page that throws while rendering (A9-17)", () => {
+  it("is replaced by a message and a retry, and the tab bar stays to leave it", async () => {
+    // A malformed payload: the Stats page reads `total_documents` and finds nothing there.
+    stubApi((url) => (/\/corpus\/stats$/.test(url) ? answer({}) : undefined));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    showApp();
+    fireEvent.click(tab(en.nav.stats));
+    expect(await screen.findByText(
+      `${en.errorBoundary.title} ${en.errorBoundary.ofSection} « ${en.nav.stats} ».`)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: en.errorBoundary.retry })).toBeInTheDocument();
+    expect(consoleError).toHaveBeenCalled();
+    // The tab bar is there, and leads out of the broken page.
+    fireEvent.click(tab(en.nav.search));
+    expect(await screen.findByPlaceholderText(QUERY_PLACEHOLDER)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: en.errorBoundary.retry })).not.toBeInTheDocument();
+  });
+});
+
+describe("the scenario list read again (A9-20)", () => {
+  it("stays on screen, with a mark beside its count, while it is read again", async () => {
+    let gate: Promise<void> | null = null;
+    let release!: () => void;
+    stubApi(async (url) => {
+      if (url.endsWith("/user-scenarios") && gate) await gate;
+      return undefined;
+    });
+    showApp();
+    fireEvent.click(tab(en.nav.scenarios));
+    await screen.findByText(SCENARIO.name);
+    const refreshing = () => screen.queryByRole("img", { name: en.scenarios.loading });
+    expect(refreshing()).not.toBeInTheDocument();
+
+    // Away and back, with the next read held: the list stays, the spinner does not replace it.
+    gate = new Promise<void>((r) => { release = r; });
+    fireEvent.click(tab(en.nav.search));
+    fireEvent.click(tab(en.nav.scenarios));
+    expect(await screen.findByRole("img", { name: en.scenarios.loading })).toBeInTheDocument();
+    expect(screen.getByText(SCENARIO.name)).toBeInTheDocument();
+    expect(screen.queryByText(en.scenarios.loading)).not.toBeInTheDocument();
+
+    release();
+    await waitFor(() => expect(refreshing()).not.toBeInTheDocument());
+    expect(screen.getByText(SCENARIO.name)).toBeInTheDocument();
   });
 });

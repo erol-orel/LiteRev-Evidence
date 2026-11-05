@@ -1,7 +1,7 @@
 import React from "react";
 import { Loader2, Sparkles } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
-import { hasApiKey, startConceptAnnotation } from "../lib/api";
+import { errorText, hasApiKey, startConceptAnnotation } from "../lib/api";
 import type { ConceptGraphData } from "../lib/api";
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 
@@ -33,7 +33,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
       else if (r.status === "paused") setMsg(T("paused").replace("{reason}", pauseReasonText(r.reason, t)));
       else onStarted();
     } catch (e) {
-      setMsg(`${T("failed")} ${(e as Error).message}`);
+      setMsg(`${T("failed")} ${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -66,7 +66,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
           {T("retry")}
         </button>
       )}
-      {!hasApiKey() && missing > 0 && <span className="text-white/35">{T("needsKey")}</span>}
+      {!hasApiKey() && missing > 0 && <span className="text-faint">{T("needsKey")}</span>}
       {msg && <span className="text-rose-300">{msg}</span>}
     </div>
   );

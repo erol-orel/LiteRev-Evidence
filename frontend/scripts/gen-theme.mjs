@@ -70,6 +70,28 @@ for (const hue of BUILT_IN) {
   if (Object.keys(kept).length) scales[hue] = kept
 }
 
+/** L'encre et le fond de page de chaque thème, une seule fois : le gabarit plus bas les
+ *  écrit, et les encres secondaires en sont tirées. */
+const INK = { dark: [255, 255, 255], light: [9, 24, 17] }
+const PAGE = { dark: [10, 20, 16], light: [247, 250, 248] }
+
+/** L'encre posée à `alpha` sur le fond de page, en couleur pleine : ce que donnait
+ *  `text-white/<alpha>` sur la page, sans la transparence, donc un contraste qui se calcule. */
+const inkOver = (mode, alpha) =>
+  INK[mode].map((c, i) => Math.round(alpha * c + (1 - alpha) * PAGE[mode][i])).join(' ')
+
+/** Les deux encres secondaires (WP-24), lues par `text-muted` et `text-faint`.
+ *  `text-white/20` à `/45` donnaient du texte à 1,3:1 à 3,5:1 : sous le seuil WCAG de 4,5:1,
+ *  dans les deux thèmes. Chaque encre est la plus discrète qui tienne 4,5:1 sur tous les fonds
+ *  où se pose un libellé : la page, les deux bouts du dégradé de l'application, les surfaces,
+ *  et un panneau dans un panneau (8 % d'encre sur le bas du dégradé). Le mode clair demande
+ *  plus d'encre que le sombre pour le même contraste. Le calcul est refait par
+ *  tests/test_secondary_ink_reads_in_both_themes.py, qui échoue si une valeur passe sous 4,5:1. */
+const SECONDARY = {
+  dark: { muted: 0.60, faint: 0.56 },
+  light: { muted: 0.70, faint: 0.66 },
+}
+
 const mirror = (shade) => {
   const m = { 50: 950, 100: 900, 200: 800, 300: 700, 400: 600, 500: 500,
               600: 400, 700: 300, 800: 200, 900: 100, 950: 50 }
@@ -102,9 +124,12 @@ const header = `/* Fichier GÉNÉRÉ par scripts/gen-theme.mjs. Ne pas modifier 
 const text = `${header}
 :root {
   /* « white » dans ce code veut dire premier plan, pas la couleur blanche. */
-  --ink: 255 255 255;
+  --ink: ${INK.dark.join(' ')};
+  /* Les encres secondaires, à 4,5:1 au moins sur chaque fond (text-muted, text-faint). */
+  --ink-muted: ${inkOver('dark', SECONDARY.dark.muted)};
+  --ink-faint: ${inkOver('dark', SECONDARY.dark.faint)};
   /* Le fond de page et les surfaces, pour ce que le CSS pose hors de Tailwind. */
-  --page: 10 20 16;
+  --page: ${PAGE.dark.join(' ')};
   --chart-surface: 7 15 10;
   --chart-ink: 255 255 255;
   --chart-edge: 155 231 196;
@@ -130,8 +155,10 @@ ${block('dark')}
 :root[data-theme='light'] {
   color-scheme: light;
   /* Pas un noir pur : l'encre des textes reprend le vert très foncé du logo. */
-  --ink: 9 24 17;
-  --page: 247 250 248;
+  --ink: ${INK.light.join(' ')};
+  --ink-muted: ${inkOver('light', SECONDARY.light.muted)};
+  --ink-faint: ${inkOver('light', SECONDARY.light.faint)};
+  --page: ${PAGE.light.join(' ')};
   --chart-surface: 255 255 255;
   --chart-ink: 9 24 17;
   --chart-edge: 45 122 82;

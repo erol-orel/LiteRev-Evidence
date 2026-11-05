@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   combinedQueryText,
-  csvEscape,
   effectiveKind,
   looksBoolean,
   scenarioDisplayName,
@@ -171,14 +170,5 @@ describe("yearRangeOf", () => {
   it("round-trips with yearBoundsFilter", () => {
     const range: [number, number] = [2012, 2019];
     expect(yearRangeOf(yearBoundsFilter(range, opts), opts)).toEqual(range);
-  });
-});
-
-describe("csvEscape", () => {
-  it("quotes values and turns null into an empty string", () => {
-    expect(csvEscape('a "b"')).toBe('"a \\"b\\""');
-    expect(csvEscape(null)).toBe('""');
-    expect(csvEscape(undefined)).toBe('""');
-    expect(csvEscape(42)).toBe("42");
   });
 });

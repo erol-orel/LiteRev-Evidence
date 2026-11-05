@@ -1,12 +1,12 @@
 import React from "react";
 import { fetchUserScenarioEmbeddingStatus, type EmbeddingStatus } from "../lib/api";
 import { EMBEDDING_STATUS_POLL_MS, scoresPendingWhile } from "../lib/embeddingStatus";
-import { pollJob } from "../lib/poll";
+import { pageHidden, pollJob } from "../lib/poll";
 
 /** Whether the browser tab is shown: false while it sits in the background (another tab,
  *  a minimised window), where no panel is seen. True where the document cannot say. */
 function pageShown(): boolean {
-  return typeof document === "undefined" || document.visibilityState !== "hidden";
+  return !pageHidden();
 }
 
 /** The embedding status of a scenario, read by the panel that shows it, and only while

@@ -1,3 +1,4 @@
+import { LONG_DATE, formatDate } from "./formatDate";
 import type { EvidenceBriefData, LlmEvidenceBrief, ScenarioDetail } from "./api";
 
 /** The HTML document the "Export PDF" button opens and prints.
@@ -142,7 +143,7 @@ ${BRIEF_PDF_CSP}
 <h1>${t("scenarioDetail.evidences.pdf.heading")}</h1>
 <div class="meta">
   <strong>${esc(detail.title)}</strong> · LiteRev Evidence<br>
-  ${t("scenarioDetail.evidences.pdf.subheadingGeneratedOn")} ${esc(now.toLocaleDateString(lang === "fr" ? "fr-FR" : "en-US", { year: "numeric", month: "long", day: "numeric" }))}
+  ${t("scenarioDetail.evidences.pdf.subheadingGeneratedOn")} ${esc(formatDate(now, lang, LONG_DATE))}
   ${llm?._meta ? ` · ${esc(llm._meta.articles_used)} ${t("scenarioDetail.evidences.pdf.subheadingArticles")} ${esc(llm._meta.threshold?.toFixed(2))}` : ""}
 </div>
 

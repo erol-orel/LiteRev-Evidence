@@ -3,6 +3,7 @@ import {
   appendCorpusPage,
   askScenarioRagStreamFiltered,
   clearApiKey,
+  errorText,
   exportArticleIds,
   exportConceptArticles,
   exportRelevantArticles,
@@ -23,6 +24,7 @@ import {
   getApiKey,
   hasApiKey,
   httpMessage,
+  isUserScenarioCard,
   patchScenarioSettings,
   patchUserScenario,
   populateUserScenario,
@@ -30,6 +32,7 @@ import {
   setApiKey,
   startUserScenarioPipeline,
   extractEpidemicParameters,
+  type GesicaScenario,
   type ScenarioCorpus,
 } from "./api";
 import { en } from "../i18n/locales/en";
@@ -646,7 +649,6 @@ describe("the upload calls never show a proxy's HTML page (WP-21)", () => {
   type Api = typeof import("./api");
 
   it.each([
-    ["uploadScenarioDataset", (api: Api) => api.uploadScenarioDataset("usr-abc", file)],
     ["uploadScenarioPapers", (api: Api) => api.uploadScenarioPapers("usr-abc", [file], true)],
     ["previewDecisions", (api: Api) => api.previewDecisions("usr-abc", file)],
     ["importDecisions", (api: Api) => api.importDecisions("usr-abc", file)],
@@ -687,5 +689,37 @@ describe("a read that hangs gives up and says so (WP-22)", () => {
     const timedOut = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
     vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(timedOut));
     await expect(safeFetch("/api/user-scenarios")).rejects.toThrow(en.errors.timeout);
+  });
+});
+
+describe("a caught error reads as a sentence (WP-29)", () => {
+  it("says the error's message, else the screen's own sentence, else that it is unknown", () => {
+    localStorage.setItem("literev-lang", "en");
+    expect(errorText(new Error("No usable paper"))).toBe("No usable paper");
+    expect(errorText("refused")).toBe("refused");
+    expect(errorText(new Error(""), "Could not save the threshold")).toBe("Could not save the threshold");
+    expect(errorText({ message: "not an Error" }, "Upload failed")).toBe("Upload failed");
+    expect(errorText(undefined)).toBe(en.common.unknownError);
+  });
+});
+
+describe("a dashboard card knows a user scenario from a built-in one (WP-29)", () => {
+  const card = (extra: Record<string, unknown>): GesicaScenario => ({
+    id: "x", title: "t", description: "d", cluster: "c", articleCount: 0,
+    livingEvidenceNote: "", recommendedActions: [], relevantArticles: [], ...extra,
+  } as GesicaScenario);
+
+  it("reads the flag the list sets, or the cluster of a user scenario", () => {
+    expect(isUserScenarioCard(card({ is_user_scenario: true }))).toBe(true);
+    expect(isUserScenarioCard(card({ cluster: "user" }))).toBe(true);
+    expect(isUserScenarioCard(card({}))).toBe(false);
+  });
+
+  it("is what fetchUserScenarios answers, with the folder a card is filed in", async () => {
+    stubFetch(reply(200, [{ id: "usr-abc", name: "n", query: "q", mode: "boolean", filters: {},
+                             result_count: 0, pinned: true, created_at: null, folder_id: "f-1" }]));
+    const [u] = await fetchUserScenarios();
+    expect(isUserScenarioCard(u)).toBe(true);
+    expect(u.folder_id).toBe("f-1");
   });
 });

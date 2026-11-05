@@ -1,11 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ReviewTab } from "./ScenarioDetailPage";
+import { ReviewTab } from "./scenario/review/ReviewTab";
 import { ReadinessStrip } from "./ReadinessStrip";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { CrossEncoderContext } from "../lib/crossEncoder";
-import type { ScenarioDetail, ScenarioOutput, ScenarioOutputs } from "../lib/api";
+import type { ScenarioOutput, ScenarioOutputs } from "../lib/api";
 
 // The relevance section of a scenario (the "Relevance scores" card, the threshold section and
 // its curve, the article rows) while the cross-encoder is switched off on the server. The
@@ -84,7 +84,7 @@ async function show(on: boolean) {
   const view = render(
     <LanguageProvider>
       <CrossEncoderContext.Provider value={on}>
-        <ReviewTab scenarioId={SID} detail={{ id: SID } as unknown as ScenarioDetail} />
+        <ReviewTab scenarioId={SID} />
       </CrossEncoderContext.Provider>
     </LanguageProvider>,
   );

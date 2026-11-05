@@ -39,8 +39,15 @@ repository root. Its captions and narration are in `demo/storyboard.json`; see
 
 ## Layout
 
-- `src/App.tsx` - shell, navigation, search page, scenario list
-- `src/components/ScenarioDetailPage.tsx` - the scenario page and its sections
+- `src/App.tsx` - shell, navigation, search page; `src/components/search/` - the search
+  page's results, progress and sub-queries, cut from it
+- `src/components/ScenariosView.tsx` - the scenario list; `src/components/StatsView.tsx` - the
+  Corpus page (loaded on demand)
+- `src/components/ScenarioDetailPage.tsx` - the scenario page (loaded on demand): header, tab
+  bar, kept-alive tabs
+- `src/components/scenario/` - one module per tab of the scenario page and its sections
+  (`review/`, `evidence/`, `viz/`, `model/` loaded on demand, and one file per single-section
+  tab), what they share in `shared.tsx`, `palettes.ts` and `sharedValues.ts`
 - `src/lib/api.ts` - typed API client (retries, error messages, admin key)
 - `src/lib/searchText.ts` - pure search helpers (combined query text, facet kinds)
 - `src/i18n/` - language provider and the French/English locale files

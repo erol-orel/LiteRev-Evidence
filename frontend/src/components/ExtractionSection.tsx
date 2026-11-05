@@ -4,6 +4,7 @@ import {
   RotateCcw, Sparkles, Table2,
 } from "lucide-react";
 import { currentLang, useI18n } from "../i18n/LanguageProvider";
+import { DATE_TIME, formatDate } from "../lib/formatDate";
 import { CodebookPanel } from "./CodebookPanel";
 import { GeographyPanel } from "./GeographyPanel";
 import { ObservationPanel } from "./ObservationPanel";
@@ -11,7 +12,7 @@ import { PooledPanel } from "./PooledPanel";
 import type { Detail } from "./ObservationPanel";
 import { ReviewSummaryCard } from "./ReviewSummaryCard";
 import {
-  extractionExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction, fetchExtractionDigest,
+  errorText, extractionExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction, fetchExtractionDigest,
   fetchExtractionStatus, hasApiKey, reverifyExtractionQuotes, startExtraction,
 } from "../lib/api";
 import type {
@@ -21,6 +22,7 @@ import { COVERAGE_KEYS, SHEET_KEYS, filterArticles, listProgressKey, quotesToChe
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import type { CoverageKey, ExtractionFilter, ExtractionSort, ItemMode } from "../lib/extraction";
 import { KeyedDownloadLink } from "./KeyedDownloadLink";
+import { pollJob } from "../lib/poll";
 
 const PAGE = 100;
 const POLL_MS = 4000;
@@ -28,7 +30,7 @@ const POLL_MS = 4000;
 /** Structured extraction: what each relevant paper reports, in the review template's shape,
  *  with the exact quote behind every value. Counts always say out of how many papers. */
 export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const T = (k: string) => t(`scenarioDetail.extraction.${k}`);
 
   const [status, setStatus] = React.useState<ExtractionStatus | null>(null);
@@ -98,22 +100,27 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
   React.useEffect(() => {
     if (status && !status.running) listKey.current = listProgressKey(status);
   }, [status]);
+  // The rules of every poll (`pollJob`): every 4 s, every 15 s after five minutes, and
+  // several failed reads in a row say that the contact was lost rather than polling for ever.
   React.useEffect(() => {
     if (!running) return;
     let tick = 0;
-    const id = window.setInterval(() => {
-      tick += 1;
-      fetchExtractionStatus(scenarioId)
-        .then((st) => {
-          setStatus(st);
-          if (shouldReloadList(listKey.current, st, tick)) {
-            listKey.current = listProgressKey(st);
-            reload().catch(() => undefined);
-          }
-        })
-        .catch(() => undefined);
-    }, POLL_MS);
-    return () => window.clearInterval(id);
+    const job = pollJob({
+      intervalMs: POLL_MS,
+      read: () => fetchExtractionStatus(scenarioId),
+      running: (st) => !!st.running,
+      onStatus: (st) => {
+        tick += 1;
+        setStatus(st);
+        if (shouldReloadList(listKey.current, st, tick)) {
+          listKey.current = listProgressKey(st);
+          reload().catch(() => undefined);
+        }
+      },
+    });
+    void job.promise.then((end) => { if (end.kind === "lost") setNotice(t("jobs.lostContact")); });
+    return () => job.cancel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- t: the notice reads the language of the moment; a change of language does not restart the poll
   }, [running, scenarioId, reload]);
 
   const run = async (retryGivenUp = false, rereadFulltext = false) => {
@@ -134,7 +141,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
       // `scores_stale` included: the refreshed status carries the date, and the panel says it.
       else setStatus(await fetchExtractionStatus(scenarioId));
     } catch (e) {
-      setNotice(`${T("runFailed")} ${(e as Error).message}`);
+      setNotice(`${T("runFailed")} ${errorText(e)}`);
     }
   };
 
@@ -150,7 +157,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
       setReviewTick((n) => n + 1);
       reload().catch(() => undefined);
     } catch (e) {
-      setRecheck({ busy: false, text: `${T("recheckFailed")} ${(e as Error).message}` });
+      setRecheck({ busy: false, text: `${T("recheckFailed")} ${errorText(e)}` });
     }
   };
 
@@ -231,7 +238,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         ].map((s) => (
           <div key={s.label} className="rounded-2xl border border-white/5 bg-white/3 p-3 text-center">
             <div className={`text-xl font-bold ${s.color}`}>{s.value.toLocaleString()}</div>
-            <div className="text-[10px] text-white/40 mt-0.5">{s.label}</div>
+            <div className="text-[10px] text-muted mt-0.5">{s.label}</div>
           </div>
         ))}
       </div>
@@ -253,7 +260,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
       {/* Progress, run, downloads */}
       <div className="rounded-xl border border-white/5 bg-white/2 p-3 space-y-3">
         <div>
-          <div className="flex justify-between text-[10px] text-white/40 mb-1.5">
+          <div className="flex justify-between text-[10px] text-muted mb-1.5">
             <span>{T("progressLabel")}</span>
             <span>{extracted}/{status.n_relevant} ({progress}%)</span>
           </div>
@@ -277,7 +284,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
             // The scoring question changed: the subset is the previous question's until the
             // corpus is scored again, and nothing is paid on it.
             <span className="text-[10px] text-amber-300/80">
-              {T("scoresStale").replace("{date}", new Date(status.scores_stale_since).toLocaleString())}
+              {T("scoresStale").replace("{date}", formatDate(status.scores_stale_since, lang, DATE_TIME))}
             </span>
           ) : (status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0) && hasApiKey() ? (
             <button onClick={() => run()}
@@ -292,7 +299,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                   : T("runWaiting").replace("{n}", String(status.n_waiting_fulltext ?? 0))}
             </button>
           ) : status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0 ? (
-            <span className="text-[10px] text-white/40">{T("runNeedsKey")}</span>
+            <span className="text-[10px] text-muted">{T("runNeedsKey")}</span>
           ) : (
             <span className="flex items-center gap-1.5 text-[11px] text-brand-300">
               <CheckCircle2 size={12} />{T("runNothing")}
@@ -331,7 +338,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
           <p className="text-[10px] text-amber-300/80">{T("interrupted")}</p>
         )}
         {status.n_given_up > 0 && (
-          <p className="text-[10px] text-white/40">
+          <p className="text-[10px] text-muted">
             {T("givenUp").replace("{n}", String(status.n_given_up))}
             {(status.n_given_up_reread ?? 0) > 0 && (
               " " + T("givenUpReread").replace("{n}", String(status.n_given_up_reread))
@@ -348,35 +355,35 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
           </p>
         )}
         {(status.n_condensed ?? 0) > 0 && (
-          <p className="text-[10px] text-white/40">{T("condensedCount").replace("{n}", String(status.n_condensed))}</p>
+          <p className="text-[10px] text-muted">{T("condensedCount").replace("{n}", String(status.n_condensed))}</p>
         )}
         {(status.n_salvaged ?? 0) > 0 && (
-          <p className="text-[10px] text-white/40">{T("salvagedCount").replace("{n}", String(status.n_salvaged))}</p>
+          <p className="text-[10px] text-muted">{T("salvagedCount").replace("{n}", String(status.n_salvaged))}</p>
         )}
         {/* The relevant subset kept moving during the run: what it did not read waits for the next. */}
         {status.job?.stopped === "corpus_kept_moving" && !status.running && (
           <p className="text-[10px] text-amber-300/80">{T("corpusKeptMoving")}</p>
         )}
         {((status.job?.stale ?? 0) > 0 || (status.job?.busy ?? 0) > 0) && !status.running && (
-          <p className="text-[10px] text-white/40">
+          <p className="text-[10px] text-muted">
             {T("staleOrBusy").replace("{stale}", String(status.job?.stale ?? 0)).replace("{busy}", String(status.job?.busy ?? 0))}
           </p>
         )}
         {(status.n_truncated ?? 0) > 0 && (
-          <p className="text-[10px] text-white/40">
+          <p className="text-[10px] text-muted">
             {T("truncatedCount").replace("{n}", String(status.n_truncated)).replace("{max}", (status.max_chars ?? 0).toLocaleString())}
           </p>
         )}
         {(status.n_to_reread ?? 0) > 0 && !status.running && (
-          <p className="text-[10px] text-white/40">{T("rereadCount").replace("{n}", String(status.n_to_reread))}</p>
+          <p className="text-[10px] text-muted">{T("rereadCount").replace("{n}", String(status.n_to_reread))}</p>
         )}
         {/* Read once: an article whose full text is not settled waits for it, said here. */}
         {(status.n_waiting_fulltext ?? 0) > 0 && (
-          <p className="text-[10px] text-white/40">{T("waitingFulltext").replace("{n}", String(status.n_waiting_fulltext))}</p>
+          <p className="text-[10px] text-muted">{T("waitingFulltext").replace("{n}", String(status.n_waiting_fulltext))}</p>
         )}
         {/* Of them, those whose last attempt met an outage: asked again by itself after the delay. */}
         {(status.n_waiting_fulltext_error ?? 0) > 0 && (
-          <p className="text-[10px] text-white/40">
+          <p className="text-[10px] text-muted">
             {T("waitingFulltextError")
               .replace("{n}", String(status.n_waiting_fulltext_error))
               .replace("{hours}", String(status.fulltext_retry_hours ?? 6))}
@@ -384,7 +391,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         )}
         {/* Read from the abstract, a full text stored since: read again only on demand, priced. */}
         {(status.n_upgradable ?? 0) > 0 && !status.running && (
-          <p className="text-[10px] text-white/40">
+          <p className="text-[10px] text-muted">
             {T("upgradeFulltext").replace("{n}", String(status.n_upgradable))}
             {hasApiKey() && (
               <button onClick={() => run(false, true)} className="ml-2 underline text-brand-300 hover:text-brand-200">
@@ -394,13 +401,13 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
           </p>
         )}
         {(status.n_rows_dropped ?? 0) > 0 && (
-          <p className="text-[10px] text-white/40">{T("rowsDroppedCount").replace("{n}", String(status.n_rows_dropped))}</p>
+          <p className="text-[10px] text-muted">{T("rowsDroppedCount").replace("{n}", String(status.n_rows_dropped))}</p>
         )}
       </div>
 
 
       {extracted === 0 ? (
-        <div className="rounded-2xl border border-white/5 bg-white/2 px-4 py-8 text-center text-xs text-white/45">
+        <div className="rounded-2xl border border-white/5 bg-white/2 px-4 py-8 text-center text-xs text-muted">
           {T("nothingYet")}
         </div>
       ) : (
@@ -409,7 +416,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
           <div className="space-y-2">
             <div>
               <h4 className="text-xs font-semibold text-white/80 uppercase tracking-wider">{T("coverageTitle")}</h4>
-              <p className="text-[10px] text-white/40 mt-0.5">{T("coverageHint").replace("{n}", String(extracted))}</p>
+              <p className="text-[10px] text-muted mt-0.5">{T("coverageHint").replace("{n}", String(extracted))}</p>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
               {COVERAGE_KEYS.map((k) => {
@@ -423,13 +430,13 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                     <div className="text-[10px] text-white/55 leading-4 min-h-[2rem]">{T(`cov.${k}`)}</div>
                     <div className="mt-1 flex items-baseline gap-1.5">
                       <span className="text-xl font-bold text-white">{n}</span>
-                      <span className="text-[10px] text-white/40">{share(n, extracted)}%</span>
+                      <span className="text-[10px] text-muted">{share(n, extracted)}%</span>
                     </div>
                     <div className="mt-1.5 h-1.5 rounded-full bg-white/5 overflow-hidden flex">
                       <div className="h-full bg-brand-500" style={{ width: `${share(ft, extracted)}%` }} />
                       <div className="h-full bg-brand-500/35" style={{ width: `${share(n - ft, extracted)}%` }} />
                     </div>
-                    <div className="mt-1 text-[9px] text-white/35">
+                    <div className="mt-1 text-[9px] text-faint">
                       {T("coverageOf").replace("{n}", String(extracted))} · {T("coverageFulltext").replace("{n}", String(ft))}
                     </div>
                   </button>
@@ -440,13 +447,13 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
               <div className="flex flex-wrap items-center gap-2 text-[10px]">
                 <span className="text-white/50">{T(`cov.${item}`)}:</span>
                 {(["reports", "missing"] as const).map((m) => (
-                  <button key={m} onClick={() => setItemMode(m)}
+                  <button key={m} onClick={() => setItemMode(m)} aria-pressed={itemMode === m}
                     className={`px-2.5 py-1 rounded-lg font-medium transition ${
                       itemMode === m ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"}`}>
                     {m === "reports" ? T("modeReports") : T("modeMissing")}
                   </button>
                 ))}
-                <button onClick={() => setItem(null)} className="text-white/40 hover:text-white underline">{T("clearItem")}</button>
+                <button onClick={() => setItem(null)} className="text-muted hover:text-white underline">{T("clearItem")}</button>
               </div>
             )}
           </div>
@@ -468,7 +475,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                     <div key={k} className="rounded-2xl border border-white/5 bg-white/3 p-3">
                       <div className="text-[10px] text-white/55">{sheetName(k)}</div>
                       <div className="text-lg font-bold text-white mt-0.5">{(r?.n_rows ?? 0).toLocaleString()}</div>
-                      <div className="text-[9px] text-white/35">
+                      <div className="text-[9px] text-faint">
                         {T("sheetDetail")
                           .replace("{articles}", String(r?.n_articles ?? 0))
                           .replace("{pct}", String(share(r?.n_quote_found ?? 0, r?.n_rows ?? 0)))}
@@ -490,18 +497,18 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
 
       {/* Controls */}
       <div className="flex flex-wrap gap-2 items-center">
-        <input type="text" placeholder={T("searchPlaceholder")} value={search} onChange={(e) => setSearch(e.target.value)}
+        <input type="text" placeholder={T("searchPlaceholder")} aria-label={T("searchPlaceholder")} value={search} onChange={(e) => setSearch(e.target.value)}
           className="flex-1 min-w-[200px] rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-brand-500/50" />
-        <div className="flex gap-1">
+        <div className="flex flex-wrap gap-1">
           {(["all", "extracted", "pending", "quote_missing", "to_review", "conflict"] as const).map((f) => (
-            <button key={f} onClick={() => setFilter(f)}
+            <button key={f} onClick={() => setFilter(f)} aria-pressed={filter === f}
               className={`px-2.5 py-1.5 rounded-lg text-[10px] font-medium transition ${
                 filter === f ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"}`}>
               {T(`filter.${f}`)}{f === "quote_missing" && toCheck > 0 ? ` (${toCheck})` : ""}
             </button>
           ))}
         </div>
-        <select value={sortBy} onChange={(e) => setSortBy(e.target.value as ExtractionSort)}
+        <select value={sortBy} onChange={(e) => setSortBy(e.target.value as ExtractionSort)} aria-label={t("a11y.sortOrder")}
           className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-[10px] text-white/70 focus:outline-none">
           <option value="year">{T("sortYear")}</option>
           <option value="rows">{T("sortRows")}</option>
@@ -510,12 +517,14 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
       </div>
 
       {/* Table */}
-      <div className="overflow-x-auto rounded-2xl border border-white/5">
+      {/* A region the keyboard can reach: at phone width the table scrolls sideways, and a
+          row without an extraction has nothing else to focus (axe: scrollable-region-focusable). */}
+      <div role="region" aria-label={T("title")} tabIndex={0} className="overflow-x-auto rounded-2xl border border-white/5">
         <table className="w-full text-[10px] border-collapse">
           <thead>
             <tr className="border-b border-white/5 bg-white/3">
               {["colTitle", "colYear", "colSource", "colReports", "colRows", "colQuotes", "colReview"].map((h) => (
-                <th key={h} className="text-left px-3 py-2 text-white/40 font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
+                <th key={h} className="text-left px-3 py-2 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
               ))}
             </tr>
           </thead>
@@ -531,17 +540,23 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                     <td className="px-3 py-2 max-w-[260px]">
                       <div className="flex items-start gap-1.5">
                         {a.has_extraction
-                          ? (isOpen ? <ChevronUp size={11} className="mt-0.5 text-brand-300 shrink-0" /> : <ChevronDown size={11} className="mt-0.5 text-white/40 shrink-0" />)
+                          ? (isOpen ? <ChevronUp size={11} className="mt-0.5 text-brand-300 shrink-0" /> : <ChevronDown size={11} className="mt-0.5 text-muted shrink-0" />)
                           : <span className="mt-1 h-1.5 w-1.5 rounded-full bg-white/20 shrink-0" />}
-                        <span className="text-white/70 leading-4 line-clamp-2">{a.title}</span>
+                        {/* The row opens on a click anywhere; the title is the button a
+                            keyboard and a screen reader use, and it says whether it is open. */}
+                        {a.has_extraction
+                          ? <button type="button" aria-expanded={isOpen}
+                              onClick={(e) => { e.stopPropagation(); toggle(a); }}
+                              className="text-left text-white/70 leading-4 line-clamp-2">{a.title}</button>
+                          : <span className="text-white/70 leading-4 line-clamp-2">{a.title}</span>}
                       </div>
                     </td>
                     <td className="px-3 py-2 text-white/50 font-mono whitespace-nowrap">{a.year || "-"}</td>
                     <td className="px-3 py-2 whitespace-nowrap">
                       {a.source === "fulltext" && <span className="rounded-md bg-brand-500/10 border border-brand-500/20 px-1.5 py-0.5 text-brand-300">{T("sourceFulltext")}</span>}
                       {a.source === "abstract" && <span className="rounded-md bg-gold-400/10 border border-gold-400/20 px-1.5 py-0.5 text-gold-400">{T("sourceAbstract")}</span>}
-                      {!a.source && <span className="text-white/25">{T("sourceNone")}</span>}
-                      {a.text_truncated && <span className="ml-1 text-white/35" title={T("textTruncated")}>…</span>}
+                      {!a.source && <span className="text-faint">{T("sourceNone")}</span>}
+                      {a.text_truncated && <span className="ml-1 text-faint" title={T("textTruncated")}>…</span>}
                       {a.condensed && <span className="ml-1 text-gold-300/80" title={T("condensed")}>{T("condensedShort")}</span>}
                     </td>
                     <td className="px-3 py-2">
@@ -550,7 +565,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                           <span key={k} title={T(`cov.${k}`)}
                             className="rounded bg-brand-500/10 border border-brand-500/20 px-1 py-px text-brand-300">{T(`chip.${k}`)}</span>
                         ))}
-                        {a.has_extraction && !COVERAGE_KEYS.some((k) => a.coverage?.[k]) && <span className="text-white/25">-</span>}
+                        {a.has_extraction && !COVERAGE_KEYS.some((k) => a.coverage?.[k]) && <span className="text-faint">-</span>}
                       </div>
                     </td>
                     <td className="px-3 py-2 text-white/60 font-mono">{a.has_extraction ? a.n_observations : "-"}</td>
@@ -559,7 +574,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                         ? (check === 0
                           ? <span className="text-brand-300">{T("quotesOk")}</span>
                           : <span className="font-semibold text-gold-400">{T("quotesCheck").replace("{n}", String(check))}</span>)
-                        : <span className="text-white/25">-</span>}
+                        : <span className="text-faint">-</span>}
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">
                       {a.has_extraction && a.n_observations > 0 ? (
@@ -567,7 +582,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                           {a.n_reviewed}/{a.n_observations}
                           {a.n_conflict > 0 && <span className="ml-1.5 font-semibold text-gold-400">{T("review.conflicts").replace("{n}", String(a.n_conflict))}</span>}
                         </span>
-                      ) : <span className="text-white/25">-</span>}
+                      ) : <span className="text-faint">-</span>}
                     </td>
                   </tr>
                   {isOpen && (
@@ -584,12 +599,12 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
           </tbody>
         </table>
         {shown.length > visible && (
-          <div className="text-center py-3 text-[10px] text-white/45">
+          <div className="text-center py-3 text-[10px] text-muted">
             {T("showingFirst").replace("{n}", String(visible)).replace("{total}", String(shown.length))}{" "}
             <button onClick={() => setShownRows({ key: viewKey, n: visible + PAGE })} className="text-brand-300 underline">{T("showMore")}</button>
           </div>
         )}
-        {shown.length === 0 && <div className="text-center py-8 text-xs text-white/35">{T("noMatch")}</div>}
+        {shown.length === 0 && <div className="text-center py-8 text-xs text-faint">{T("noMatch")}</div>}
         {list?.truncated && (
           <div className="text-center pb-3 text-[10px] text-gold-300">
             {T("listTruncated").replace("{n}", String(list.articles.length)).replace("{total}", String(list.total))}

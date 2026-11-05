@@ -798,8 +798,9 @@ def test_the_admin_route_says_which_pause_holds_it(monkeypatch):
         stopped = next(ln for ln in lines if "forceIndexStopped:" in ln)
         assert "{reason}" in cooldown and "quota" not in cooldown.lower(), cooldown
         assert "{error}" in stopped, stopped
-    app = (root / "App.tsx").read_text(encoding="utf-8")
-    assert '.replace("{reason}", r.reason' in app and '.replace("{error}", r.error)' in app
+    # The button lives in the Corpus page's module since WP-37.
+    stats = (root / "components" / "StatsView.tsx").read_text(encoding="utf-8")
+    assert '.replace("{reason}", r.reason' in stats and '.replace("{error}", r.error)' in stats
     assert "reason?: string;" in (root / "lib" / "api.ts").read_text(encoding="utf-8")
 
 

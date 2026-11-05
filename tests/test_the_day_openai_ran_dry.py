@@ -83,8 +83,9 @@ def test_the_pipeline_reads_the_gate_and_says_unranked():
 
 
 def test_the_card_says_why_in_both_languages():
-    app = (ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert 't("scenarios.pipelineUnranked")' in app and 't("scenarios.pipelineWaitingThresholdLarge")' in app
+    # The scenario cards live in the Scenarios page's module since WP-37.
+    cards = (ROOT / "frontend" / "src" / "components" / "ScenariosView.tsx").read_text(encoding="utf-8")
+    assert 't("scenarios.pipelineUnranked")' in cards and 't("scenarios.pipelineWaitingThresholdLarge")' in cards
     for lang in ("fr", "en"):
         text = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{lang}.ts").read_text(encoding="utf-8")
         line = re.search(r'pipelineWaitingThresholdLarge: "([^"]*)"', text).group(1)

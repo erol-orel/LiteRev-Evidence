@@ -34,6 +34,9 @@ HUE_CLASS = re.compile(rf"\b{PREFIX}-([a-z]{{3,12}})-(?:50|[1-9]00|950)\b")
 #: Une couleur écrite en dur dans une classe : `bg-[#0a1410]`, `text-[#fff]`.
 FIXED_CLASS = re.compile(rf"\b{PREFIX}-\[#[0-9a-fA-F]{{3,8}}\]")
 
+#: Une teinte lue dans sa variable, dans un style en ligne : `rgb(var(--c-teal-400) / 0.2)`.
+HUE_VAR = re.compile(r"--c-([a-z]{3,12})-(?:50|[1-9]00|950)\b")
+
 #: Les noms qui ressemblent à une teinte sans en être une (`border-l-2`, `top-1/2`...).
 NOT_HUES = {"none", "transparent", "current", "inherit", "auto", "full", "screen"}
 
@@ -43,10 +46,12 @@ def _tsx_files() -> list[Path]:
 
 
 def _hues_in_use() -> dict[str, set[str]]:
-    """Teinte -> fichiers qui l'emploient."""
+    """Teinte -> fichiers qui l'emploient, en classe ou en variable (`rgb(var(--c-teal-400))`
+    dans un style en ligne)."""
     found: dict[str, set[str]] = {}
     for f in _tsx_files():
-        for hue in HUE_CLASS.findall(f.read_text(encoding="utf-8")):
+        text = f.read_text(encoding="utf-8")
+        for hue in HUE_CLASS.findall(text) + HUE_VAR.findall(text):
             if hue in NOT_HUES:
                 continue
             found.setdefault(hue, set()).add(str(f.relative_to(ROOT)))
@@ -121,3 +126,121 @@ def test_the_selected_pill_reads_in_both_themes():
         text = f.read_text(encoding="utf-8")
         assert "bg-brand-700 text-gold-400" not in text, (
             f"{f.relative_to(ROOT)} utilise encore l'ancienne pastille, illisible en clair")
+
+
+# ── Ce que la classe ne voit pas : les styles en ligne, le noir, le blanc écrit en rgba ──
+# (WP-25, audit A8-07, A8-28, A9-13.) La règle « aucune couleur gravée » ne lisait que les
+# classes. La carte de chaleur des Stats peignait ses cellules en `style={{ backgroundColor:
+# 'rgba(52, 211, 153, ...)', color: '#d1fae5' }}`, la légende de la prévision en
+# `style={{ background: "#fbbf24" }}`, et une douzaine de textes et de traits de SVG en
+# `rgba(255,255,255,a)` : blancs sur la surface blanche des graphiques du thème clair.
+
+#: Une couleur écrite en dur : `#d1fae5`, `rgba(52, 211, 153, 0.4)`, `rgb(0 0 0)`. Une
+#: variable du thème (`rgb(var(--c-teal-400) / 0.2)`) n'en est pas une.
+LITERAL_COLOUR = re.compile(r"#[0-9a-fA-F]{3,8}\b|\brgba?\(\s*\d")
+#: Le blanc du mode sombre écrit en toutes lettres : il ne suit aucun thème.
+WHITE_RGBA = re.compile(r"rgba?\(\s*255\s*,\s*255\s*,\s*255")
+#: Un attribut SVG blanc : `fill="#fff"`, `stroke="white"`.
+WHITE_ATTRIBUTE = re.compile(r"""\b(?:fill|stroke|stopColor)=["'](?:#fff|#ffffff|white)["']""", re.I)
+#: Un fond plein de couleur, sans transparence : `bg-brand-600`, pas `bg-brand-600/20`.
+SOLID_BG = re.compile(r"(?<![:\w-])bg-([a-z]{3,12})-([1-9]00)(?![/\w])")
+#: Un survol qui change de nuance : `hover:bg-brand-400`, pâle ou sombre selon le thème.
+HOVER_SHADE = re.compile(r"hover:bg-[a-z]{3,12}-(?!500)[1-9]00(?![/\w])")
+#: L'encre du thème (`text-white`, sans transparence) : presque noire en clair.
+INK_TEXT = re.compile(r"(?<![:\w-])text-white(?![/\w-])")
+
+
+def _style_blocks(text: str) -> list[tuple[int, str]]:
+    """Chaque `style={{ ... }}` du fichier, accolades équilibrées, avec sa ligne."""
+    out = []
+    for m in re.finditer(r"style=\{\{", text):
+        depth, i = 2, m.end()
+        while i < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            i += 1
+        out.append((text.count("\n", 0, m.start()) + 1, text[m.start():i]))
+    return out
+
+
+def _class_strings(text: str) -> list[tuple[int, str]]:
+    """Le texte de chaque `className=` (chaîne ou gabarit), avec sa ligne."""
+    out = []
+    for m in re.finditer(r"className=(\"[^\"]*\"|\{`[^`]*`\}|\{[^{}]*\})", text):
+        out.append((text.count("\n", 0, m.start()) + 1, m.group(1)))
+    return out
+
+
+def test_no_colour_is_written_in_stone_in_an_inline_style():
+    """Un style en ligne échappe à Tailwind, donc au thème : il lit une variable ou rien."""
+    offenders = []
+    for f in _tsx_files():
+        for line, block in _style_blocks(f.read_text(encoding="utf-8")):
+            found = LITERAL_COLOUR.findall(block)
+            if found:
+                offenders.append(f"{f.relative_to(ROOT)}:{line}: {sorted(set(found))}")
+    assert not offenders, (
+        "ces styles en ligne portent une couleur fixe ; lire une variable du thème "
+        "(`rgb(var(--c-emerald-400) / 0.4)`) ou passer par une classe :\n" + "\n".join(offenders))
+
+
+def test_no_white_is_written_out_for_a_chart():
+    """Le blanc d'un SVG vient de `chartColors(useResolvedTheme()).ink`, dosé par
+    `fillOpacity` ou `strokeOpacity` : `rgba(255,255,255,a)` restait blanc sur blanc."""
+    offenders = []
+    for f in sorted(p for p in SRC.rglob("*") if p.suffix in {".ts", ".tsx"} and ".test." not in p.name):
+        for n, line in enumerate(f.read_text(encoding="utf-8").split("\n"), 1):
+            if WHITE_RGBA.search(line) or WHITE_ATTRIBUTE.search(line):
+                offenders.append(f"{f.relative_to(ROOT)}:{n}: {line.strip()[:100]}")
+    assert not offenders, "du blanc écrit en dur, invisible en thème clair :\n" + "\n".join(offenders)
+
+
+def test_black_only_dims_the_page_behind_a_dialog():
+    """`bg-black/20` faisait un creux sombre en mode sombre et une tache grise en clair :
+    un panneau prend l'encre du thème (`bg-white/5`). Le noir reste pour le voile derrière
+    une boîte de dialogue (`fixed inset-0`), qui assombrit la page dans les deux thèmes, et
+    pour le fond d'une vidéo."""
+    offenders = []
+    for f in _tsx_files():
+        lines = f.read_text(encoding="utf-8").split("\n")
+        for n, line in enumerate(lines, 1):
+            if "bg-black" not in line:
+                continue
+            scrim = "fixed inset-0" in line
+            video = any("<video" in previous for previous in lines[max(0, n - 12):n])
+            if not (scrim or video):
+                offenders.append(f"{f.relative_to(ROOT)}:{n}: {line.strip()[:100]}")
+    assert not offenders, "du noir hors d'un voile ou d'une vidéo :\n" + "\n".join(offenders)
+
+
+def test_white_stays_white_only_on_the_shade_both_themes_share():
+    """Le thème clair donne à la nuance n la nuance 1000 - n : un fond plein `bg-brand-600`
+    y devient `brand-400`, pâle. L'encre (`text-white`) y devient presque noire, lisible, mais
+    sur un fond `500`, le seul qui ne bouge pas, elle donnait du vert foncé sur vert moyen.
+    Donc le blanc qui doit le rester (`text-onsolid`) se pose sur une nuance 500, et un fond
+    plein qui change de nuance ne porte pas `text-white` en guise de blanc."""
+    offenders = []
+    for f in _tsx_files():
+        for line, cls in _class_strings(f.read_text(encoding="utf-8")):
+            solids = SOLID_BG.findall(cls)
+            if "text-onsolid" in cls and not any(shade == "500" for _hue, shade in solids):
+                offenders.append(f"{f.relative_to(ROOT)}:{line}: text-onsolid hors d'un fond 500")
+            if "text-onsolid" in cls and HOVER_SHADE.search(cls):
+                offenders.append(f"{f.relative_to(ROOT)}:{line}: text-onsolid survolé sur une autre "
+                                 "nuance (hover:brightness-90 garde la teinte)")
+            if INK_TEXT.search(cls) and solids:
+                offenders.append(f"{f.relative_to(ROOT)}:{line}: text-white sur bg-{solids[0][0]}-{solids[0][1]}")
+    assert not offenders, (
+        "un bouton plein écrit en blanc : `bg-<teinte>-500 ... text-onsolid` :\n" + "\n".join(offenders))
+
+
+def test_the_inline_checks_see_what_they_forbid():
+    """Les motifs ci-dessus attrapent bien les formes que l'audit a relevées."""
+    assert LITERAL_COLOUR.search("style={{ backgroundColor: bg, color: '#d1fae5' }}")
+    assert LITERAL_COLOUR.search("style={{ background: `rgba(52, 211, 153, ${a})` }}")
+    assert not LITERAL_COLOUR.search("style={{ backgroundColor: `rgb(var(--c-teal-400) / ${a})` }}")
+    assert WHITE_RGBA.search('stroke="rgba(255,255,255,0.12)"')
+    assert WHITE_ATTRIBUTE.search('<text fill="#fff">')
+    assert SOLID_BG.findall("rounded bg-brand-600 hover:bg-brand-500 text-white") == [("brand", "600")]
+    assert not SOLID_BG.findall("bg-brand-500/20 text-white")
+    assert INK_TEXT.search("bg-teal-600 text-white font-semibold")
+    assert not INK_TEXT.search("bg-teal-600 text-white/70")

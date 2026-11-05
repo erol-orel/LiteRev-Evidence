@@ -33,7 +33,7 @@ export function ReviewSummaryCard({ scenarioId, reviewer, onReviewer, tick }: {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h4 className="text-xs font-semibold text-white/80 uppercase tracking-wider">{T("title")}</h4>
-          <p className="text-[10px] text-white/40 mt-0.5 max-w-[640px] leading-4">{T("subtitle")}</p>
+          <p className="text-[10px] text-muted mt-0.5 max-w-[640px] leading-4">{T("subtitle")}</p>
         </div>
         <label className="flex items-center gap-2 text-[10px] text-white/50">
           {T("yourName")}
@@ -45,7 +45,7 @@ export function ReviewSummaryCard({ scenarioId, reviewer, onReviewer, tick }: {
       {s && s.n_observations > 0 && (
         <>
           <div>
-            <div className="flex justify-between text-[10px] text-white/40 mb-1.5">
+            <div className="flex justify-between text-[10px] text-muted mb-1.5">
               <span>{T("progress").replace("{n}", String(s.n_reviewed)).replace("{total}", String(s.n_observations))}</span>
               <span>{Math.round(s.share_reviewed * 100)}%</span>
             </div>
@@ -66,22 +66,22 @@ export function ReviewSummaryCard({ scenarioId, reviewer, onReviewer, tick }: {
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <h5 className="text-[10px] font-semibold text-white/60 uppercase tracking-wider mb-1">{T("reviewersTitle")}</h5>
-              {s.reviewers.length === 0 ? <p className="text-[10px] text-white/35">-</p> : (
+              {s.reviewers.length === 0 ? <p className="text-[10px] text-faint">-</p> : (
                 <ul className="space-y-0.5 text-[11px] text-white/65">
-                  {s.reviewers.map((r) => <li key={r.reviewer}>{r.reviewer} <span className="text-white/35">{T("decisions").replace("{n}", String(r.n_decisions))}</span></li>)}
+                  {s.reviewers.map((r) => <li key={r.reviewer}>{r.reviewer} <span className="text-faint">{T("decisions").replace("{n}", String(r.n_decisions))}</span></li>)}
                 </ul>
               )}
             </div>
             <div>
               <h5 className="text-[10px] font-semibold text-white/60 uppercase tracking-wider mb-1">{T("agreementTitle")}</h5>
-              {s.agreement.length === 0 ? <p className="text-[10px] text-white/35">{T("noAgreement")}</p> : (
+              {s.agreement.length === 0 ? <p className="text-[10px] text-faint">{T("noAgreement")}</p> : (
                 <ul className="space-y-1 text-[11px] text-white/65">
                   {s.agreement.map((a) => (
                     <li key={a.reviewers.join("|")}>
                       {T("agreementRow").replace("{a}", a.reviewers[0]).replace("{b}", a.reviewers[1])
                         .replace("{n}", String(a.n_common)).replace("{pct}", String(Math.round((a.observed ?? 0) * 100)))
                         .replace("{k}", a.kappa == null ? "-" : a.kappa.toFixed(2))}
-                      {" "}<span className="text-white/40">({T(`kappaBand.${kappaBand(a.kappa)}`)})</span>
+                      {" "}<span className="text-muted">({T(`kappaBand.${kappaBand(a.kappa)}`)})</span>
                       {a.n_common < MIN_COMMON && <div className="text-[10px] text-gold-400/80">{T("fewRows")}</div>}
                     </li>
                   ))}
@@ -98,7 +98,7 @@ export function ReviewSummaryCard({ scenarioId, reviewer, onReviewer, tick }: {
           className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] text-white/70 hover:bg-white/10 transition">
           <Download size={10} />{T("dataset")}
         </KeyedDownloadLink>
-        <span className="text-[10px] text-white/35">{T("datasetHint")}</span>
+        <span className="text-[10px] text-faint">{T("datasetHint")}</span>
       </div>
     </div>
   );

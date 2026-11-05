@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
-from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, actor_of, app, engine, logger,
+from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, actor_of, app, coded, engine, logger,
                    require_api_key, register_job_registry)
 from .variables import (
     MODEL_SPEC_SCHEMA,
@@ -347,7 +347,7 @@ def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
 
     action = (payload.get("action") or "").strip().lower()
     if action not in ("accept", "reject"):
-        raise HTTPException(status_code=400, detail="action doit être 'accept' ou 'reject'.")
+        raise HTTPException(status_code=400, detail=coded("spec_action_invalid", "action doit être 'accept' ou 'reject'."))
 
     with engine.connect() as conn:
         row = conn.execute(text("""
@@ -355,7 +355,7 @@ def validate_scenario_spec_proposal(scenario_id: str, payload: dict[str, Any],
             FROM scenario_settings WHERE scenario_id = :sid
         """), {"sid": scenario_id}).mappings().first()
     if not (row and row["variables_proposal_json"]):
-        raise HTTPException(status_code=400, detail="Aucune proposition en attente.")
+        raise HTTPException(status_code=400, detail=coded("no_pending_proposal", "Aucune proposition en attente."))
 
     if action == "reject":
         with engine.begin() as conn:
@@ -484,7 +484,7 @@ def apply_outcome_template(scenario_id: str, payload: dict[str, Any],
     import outcome_templates
     tpl = outcome_templates.get(payload.get("template_id"))
     if not tpl:
-        raise HTTPException(status_code=404, detail="Modèle d'outcome inconnu.")
+        raise HTTPException(status_code=404, detail=coded("unknown_outcome_template", "Modèle d'outcome inconnu."))
     # Une revue de littérature n'a pas de modèle : le modèle d'outcome lui écrivait pourtant
     # un spec entier, outcome, variables et algorithme (audit A6-18). La même réponse que
     # les autres routes du modèle.
@@ -599,11 +599,11 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
             "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
         ), {"sid": scenario_id}).mappings().first()
     if not (row and row["variables_json"]):
-        raise HTTPException(status_code=400, detail="Aucune spécification de modèle à éditer. Générez d'abord les Variables & Modèle.")
+        raise HTTPException(status_code=400, detail=coded("no_spec_to_edit", "Aucune spécification de modèle à éditer. Générez d'abord les Variables & Modèle."))
     vj = dict(row["variables_json"])
     spec = vj.get("model_spec")
     if not spec:
-        raise HTTPException(status_code=400, detail="Spécification antérieure au schéma machine. Relancez la génération des Variables & Modèle.")
+        raise HTTPException(status_code=400, detail=coded("spec_outdated", "Spécification antérieure au schéma machine. Relancez la génération des Variables & Modèle."))
 
     spec = dict(spec)
     outcome = dict(spec.get("outcome") or {})
@@ -677,7 +677,7 @@ def edit_scenario_model_spec(scenario_id: str, payload: dict[str, Any],
         changed = True
 
     if not features:
-        raise HTTPException(status_code=400, detail="Le modèle doit conserver au moins une variable explicative.")
+        raise HTTPException(status_code=400, detail=coded("spec_needs_a_feature", "Le modèle doit conserver au moins une variable explicative."))
     if not changed:
         return {"status": "unchanged", "scenario_id": scenario_id}
 
