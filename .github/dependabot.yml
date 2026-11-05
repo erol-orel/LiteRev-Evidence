@@ -1,6 +1,8 @@
 # Dependabot opens pull requests that move a dependency; CI tests each one like any other, and
 # nothing merges on its own: every merge to main deploys to production (CLAUDE.md), so a person
-# merges, outside a presentation. A few at a time, once a week, so they are read.
+# merges, outside a presentation. Once a month, grouped: one pull request per ecosystem for
+# every minor and patch move, so CI and the deploy run once; a major version still comes alone.
+# Security updates are not held by this schedule.
 #
 # Python: production installs requirements.txt under the exact pins of constraints.txt, frozen
 # from the server. A version moves when its pin in constraints.txt moves (and its floor in
@@ -11,24 +13,37 @@ updates:
   - package-ecosystem: pip
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 3
-    # From 2.16, httpx2 and httpcore2 publish no build for Python 3.10, the server's: a pin
-    # there cannot install (pip finds no distribution). Lift this once the server moves on.
+    groups:
+      python-minor-and-patch:
+        update-types: ["minor", "patch"]
+    # The server runs Python 3.10. These versions publish no build for it, so a pin there
+    # cannot install (pip finds no distribution). Lift each once the server moves on.
     ignore:
       - dependency-name: "httpx2"
         versions: [">=2.16"]
       - dependency-name: "httpcore2"
         versions: [">=2.16"]
+      - dependency-name: "numpy"
+        versions: [">=2.3"]
+      - dependency-name: "starlette"
+        versions: [">=1.8"]
 
   - package-ecosystem: npm
     directory: "/frontend"
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 3
+    groups:
+      frontend-minor-and-patch:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 2
+    groups:
+      actions:
+        patterns: ["*"]
