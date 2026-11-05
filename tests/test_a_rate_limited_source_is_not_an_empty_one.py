@@ -122,7 +122,8 @@ def test_every_pagination_loop_checks_the_budget_through_the_marking_helper():
         + "; ".join(offenders))
     loops_with_check = [n for n in ast.walk(TREE) if isinstance(n, ast.While)
                         and _calls(n, "budget_exhausted")]
-    assert len(loops_with_check) >= 12, (
+    # Europe PMC and its preprint facet page through one reader (`_read_europepmc`).
+    assert len(loops_with_check) >= 11, (
         f"seulement {len(loops_with_check)} boucles de pagination passent par "
         "run.budget_exhausted() ; une source ajoutée sans ce garde se lira « vide » quand le "
         "budget la coupe")

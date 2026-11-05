@@ -85,6 +85,11 @@ def s2_headers_paced() -> dict:
 
 #: L'URL de base de la recherche Europe PMC, écrite une fois : quatre appels la répétaient.
 EPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+#: La même recherche, ses paramètres dans le CORPS d'un POST. `/search` ne prend que le GET :
+#: un POST y répond 405 (mesuré le 5 novembre 2026), si bien que toute requête longue
+#: retombait dans l'URL par le repli ci-dessous, et qu'au-delà de 8 Ko d'URL leur serveur
+#: répond 414. `/searchPOST` rend le même `hitCount` et le même curseur que le GET.
+EPMC_SEARCH_POST_URL = EPMC_SEARCH_URL + "POST"
 
 #: Au-delà de cette longueur de requête ENCODÉE, Europe PMC est interrogée en POST.
 #: Mesuré sur trois scénarios de production, la même stratégie envoyée en GET :
@@ -102,6 +107,12 @@ EPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 #: the COVID exposure run came back 503 on a GET whose query was under that, and the same
 #: query in a body had worked all week on HPAI. A long query has no business in a URL, so
 #: the threshold now sits where only short ones stay there.
+#: Measured on 5 November 2026, the 503 is not a URL limit: the body went to `/search`,
+#: which answered 405, and the call fell back to the URL. Europe PMC answers 503 ("Search
+#: service is temporarily unavailable") after about ten seconds when its engine cannot finish
+#: a query, in a body as in a URL; a long strategy is therefore split
+#: (`EPMC_MAX_QUERY_CHARS`, api/search.py) and a part refused that way is halved
+#: (`_fetch_europepmc`, api/pipeline.py).
 EPMC_POST_ABOVE_ENCODED = 1200
 
 
@@ -116,7 +127,7 @@ def epmc_send(requests_mod, params: dict, timeout: float = 20.0, headers: dict |
     encoded = len(_up.quote_plus(str(params.get("query") or "")))
     if encoded <= EPMC_POST_ABOVE_ENCODED:
         return requests_mod.get(EPMC_SEARCH_URL, params=params, timeout=timeout, headers=headers)
-    resp = requests_mod.post(EPMC_SEARCH_URL, data=params, timeout=timeout,
+    resp = requests_mod.post(EPMC_SEARCH_POST_URL, data=params, timeout=timeout,
                              headers={**(headers or {}), "Content-Type": "application/x-www-form-urlencoded"})
     if getattr(resp, "status_code", 0) in (405, 501):
         logger.warning("Europe PMC refuse le POST (%s) : nouvel essai en GET.", resp.status_code)
@@ -146,8 +157,27 @@ def epmc_query(boolean: str) -> str:
 
     Une entrée faite UNIQUEMENT de tags rend la chaîne vide, et non l'entrée : un repli
     « si le retrait ne laisse rien, garde l'original » rendait précisément le tag que
-    cette fonction existe pour enlever."""
-    return " ".join(_strip_field_tags(boolean or "").split())
+    cette fonction existe pour enlever.
+
+    Une étoile DANS une phrase part aussi : Europe PMC l'ignore (« "household contact*" »
+    rend exactement les notices de « "household contact" », mesuré le 5 novembre 2026), et
+    elle alourdit une requête que leur moteur doit finir en dix secondes. Un MOT seul entre
+    guillemets garde sa troncature, sans les guillemets, comme l'écrit le rendu des morceaux
+    (`_boolean_to_epmc`) : entre guillemets, Europe PMC l'ignore aussi (« "forecast*" » rend
+    122 290 notices comme « forecast », forecast* en rend 322 517), là où PubMed tronque
+    « "forecast*"[tiab] »."""
+    return " ".join(_PHRASE_RE.sub(_epmc_phrase, _strip_field_tags(boolean or "")).split())
+
+
+#: Une phrase entre guillemets droits.
+_PHRASE_RE = re.compile(r'"[^"]*"')
+_TRUNCATED_WORD_RE = re.compile(r"[\w-]+\*")
+
+
+def _epmc_phrase(m) -> str:
+    """Une phrase pour Europe PMC : sans étoile, sauf un mot seul tronqué, sans guillemets."""
+    inner = m.group(0)[1:-1].strip()
+    return inner if _TRUNCATED_WORD_RE.fullmatch(inner) else m.group(0).replace("*", "")
 
 
 #: Au-delà de cette longueur de paramètres encodés, eutils est interrogé en POST. NCBI
@@ -581,9 +611,48 @@ def pubmed_esearch(term: str, retstart: int = 0, retmax: int = 20, *, send=None,
     get = ncbi_get or _ncbi_get
     params = {"db": "pubmed", "term": term, "retstart": retstart, "retmax": retmax,
               "sort": "relevance", "retmode": "json", "email": pubmed_email()}
-    r = _send(send, lambda: get(f"{PUBMED_EUTILS}/esearch.fcgi", params, timeout=timeout), "PubMed")
+
+    def _request():
+        return _refuse_esearch_error(get(f"{PUBMED_EUTILS}/esearch.fcgi", params, timeout=timeout))
+    r = _send(send, _request, "PubMed")
     r.raise_for_status()
     return r.json()["esearchresult"]
+
+
+def _refuse_esearch_error(r):
+    """The esearch answer, or an HTTPError when eutils says, in a 200, that it did not search.
+
+    eutils answers HTTP 200 with `{"esearchresult": {"ERROR": "Search Backend failed: ...
+    Cannot connect to SOLR"}}` and no `count` when its search engine is down (measured on
+    5 November 2026). The populate read `count` with a default of 0, so PubMed was shown as
+    a source that answered and found nothing. Raised as an HTTP error, inside the request,
+    so the caller's retries (`with_retries`) try it again before the source is failed."""
+    if getattr(r, "status_code", None) != 200:
+        return r
+    try:
+        res = (r.json() or {}).get("esearchresult")
+    except Exception:                                        # noqa: BLE001 - read by the caller
+        return r
+    if isinstance(res, dict) and (res.get("ERROR") or "count" not in res):
+        raise _HTTPError(f"PubMed esearch did not search: {str(res.get('ERROR') or 'no count')[:160]}",
+                         response=r)
+    return r
+
+
+def pubmed_zero_reason(esearchresult: dict | None) -> str:
+    """What PubMed said about a search: the quoted phrases it does not know, the fields it
+    does not know, the phrases it ignored, its messages ("Unmatched double quote ignored.").
+    "" when it said nothing. PURE."""
+    res = esearchresult if isinstance(esearchresult, dict) else {}
+    said: list[str] = []
+    for box in ("errorlist", "warninglist"):
+        for key, items in ((res.get(box) or {}) if isinstance(res.get(box), dict) else {}).items():
+            if not isinstance(items, list):
+                continue
+            named = [str(i) for i in items if str(i).strip() and str(i).strip() != "No items found."]
+            if named:
+                said.append(f"{key}: {', '.join(named)[:120]}")
+    return "; ".join(said)[:200]
 
 
 def pubmed_efetch(ids: list[str], *, send=None, timeout: float = 90):

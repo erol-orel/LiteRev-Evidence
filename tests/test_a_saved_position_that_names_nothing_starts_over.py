@@ -237,7 +237,17 @@ def test_every_part_reading_source_checks_its_position_against_this_rounds_parts
     oa_calls = {ast.unparse(c.func) for c in ast.walk(fetchers["_fetch_openalex"]) if isinstance(c, ast.Call)}
     assert "openalex_resume_within" in oa_calls
     assert "_oa_total = [run.resume_fetched() if _oa_skip else 0]" in ast.unparse(fetchers["_fetch_openalex"])
-    assert "_pp_fetched = run.resume_fetched()" in ast.unparse(fetchers["_fetch_preprints"])
+    # Europe PMC and its preprint facet read through one reader, part by part: it checks the
+    # position against this round's parts, and its cap counts the earlier rounds.
+    import inspect
+
+    from api import pipeline as P
+    for name in ("_fetch_europepmc", "_fetch_preprints"):
+        assert "_read_europepmc" in {ast.unparse(c.func) for c in ast.walk(fetchers[name])
+                                     if isinstance(c, ast.Call)}, name
+    reader = ast.parse(textwrap.dedent(inspect.getsource(P._read_europepmc)))
+    assert "resume_within" in {ast.unparse(c.func) for c in ast.walk(reader) if isinstance(c, ast.Call)}
+    assert "total = run.resume_fetched() if skip else 0" in ast.unparse(reader)
     ct_src = ast.unparse(fetchers["_fetch_clinicaltrials"])
     assert "'q': _ctq" in ct_src and "'fetched_part': _ct_fetched" in ct_src
     assert "run.resume(None)" not in ct_src, "one token for every part"

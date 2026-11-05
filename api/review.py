@@ -462,6 +462,10 @@ def get_user_scenario_prisma(
                                                 if isinstance(n, (int, float))}
                                        for k, v in (_figures.get("year_slices_capped") or {}).items()
                                        if isinstance(v, dict) and v},
+                # Une source lue avec la stratégie générale parce que la variante du modèle
+                # trouvait moins qu'elle (PubMed) : la carte le dit à côté du compte.
+                "query_fallbacks": {str(k): dict(v) for k, v in
+                                    (_figures.get("query_fallbacks") or {}).items() if isinstance(v, dict)},
             })
         # La séparation « bases interrogées / bibliothèque locale » : prise telle quelle
         # si elle est stockée, sinon DÉDUITE de la ligne `db_cache` que les anciennes
