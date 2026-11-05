@@ -998,6 +998,11 @@ export interface CorpusArticle {
   journal: string | null;
   keywords: string | null;
   language: string | null;
+  /** The language as ISO 639-1 (api/languages.py), null when unknown. */
+  language_iso?: string | null;
+  /** How it is known: "source" (given by the source), "detected" (read in the title and
+   *  abstract), "none" (neither says), null (not classified yet). */
+  language_source?: "source" | "detected" | "none" | null;
   study_design: string | null;
   sample_size: number | null;
   country: string | null;
@@ -1373,6 +1378,10 @@ export interface ScenarioPrisma {
     to_screen?: number;
     manually_rescued: number;
     manually_vetoed: number;
+    /** Of `excluded`, those a bulk rule excluded before screening (no abstract, a language:
+     *  api/bulk_screening.py); their reasons are among `excluded_by_reason`. Absent from
+     *  older answers. */
+    excluded_by_rule?: number;
     /** Why the excluded were excluded. One scope narrowing can account for most of the
      *  total, and a total alone cannot be written into a methods section. The twelve most
      *  frequent reasons, then, when more exist, one `other` row grouping `reasons` reasons,
@@ -1449,6 +1458,12 @@ export async function fetchScenarioCorpus(
     relevantOnly?: boolean;
     /** Ne lister que les notices sans résumé, à juger sur leur titre. */
     noAbstract?: boolean;
+    /** Only the records with an abstract. */
+    withAbstract?: boolean;
+    /** Only the records in English, in another language, or of an unknown language. */
+    language?: CorpusLanguageFilter;
+    /** Only the records whose full text is NOT held (`fulltextOnly` for the others). */
+    noFulltext?: boolean;
     abstractChars?: number;   // truncate abstracts server-side (excerpt-only views)
     /** Order of the WHOLE corpus, on the server: a page sorted by year in the browser
      *  only re-sorted the rows it had downloaded. */
@@ -1473,6 +1488,9 @@ export async function fetchScenarioCorpus(
   if (options?.q && options.q.trim()) params.set('q', options.q.trim());
   if (options?.relevantOnly) params.set('relevant_only', 'true');
   if (options?.noAbstract) params.set('no_abstract', 'true');
+  if (options?.withAbstract) params.set('with_abstract', 'true');
+  if (options?.language) params.set('language', options.language);
+  if (options?.noFulltext) params.set('no_fulltext', 'true');
   // Truncate abstracts server-side when only an excerpt is displayed (search results
   // page): 10,000 full abstracts weighed tens of MB for a 600-character snippet.
   if (options?.abstractChars != null) params.set('abstract_chars', String(options.abstractChars));
@@ -1660,6 +1678,145 @@ export async function undoDecisionImport(
 ): Promise<{ import_id: number; restored: number }> {
   const base = scenarioBase(scenarioId);
   const r = await safeFetch(`${base}/${scenarioId}/decisions/undo`, {
+    method: "POST", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+// ─── Corpus filters and bulk exclusion by a rule (api/bulk_screening.py) ──────
+
+/** A value of the language filter: English, another language, or unknown. */
+export type CorpusLanguageFilter = "en" | "other" | "unknown";
+
+/** The corpus filters on a record's own properties; null leaves a property free. */
+export interface CorpusFilterState {
+  /** true: with an abstract; false: without one. */
+  abstract: boolean | null;
+  language: CorpusLanguageFilter | null;
+  /** true: a full text is held; false: none is. */
+  fulltext: boolean | null;
+}
+
+export const NO_CORPUS_FILTER: CorpusFilterState = { abstract: null, language: null, fulltext: null };
+
+/** The counts beside each filter value, and what the relevant subset is made of, at the
+ *  threshold they were counted at (`GET .../corpus/facets`). */
+export interface CorpusFacets {
+  scenario_id: string;
+  threshold: number;
+  total: number;
+  abstract: { yes: number; no: number };
+  language: {
+    en: number; other: number; unknown: number;
+    /** Of `unknown`, the records not classified yet, and whether a pass classifies them. */
+    unclassified: number; classifying: boolean;
+    /** Of `en` and `other`, those read in the title and abstract, not given by the source. */
+    detected: number;
+  };
+  fulltext: { yes: number; no: number };
+  /** The relevant subset: above the threshold or included by hand, never an excluded
+   *  record; read from the full text, else the abstract, else the title. */
+  relevant: { total: number; by_hand: number; by_threshold: number; fulltext: number;
+              abstract_only: number; title_only: number };
+  excluded: number;
+  excluded_by_rule: number;
+  double_blind: boolean;
+}
+
+export async function fetchCorpusFacets(scenarioId: string, threshold?: number): Promise<CorpusFacets> {
+  const q = threshold != null ? `?threshold=${encodeURIComponent(String(threshold))}` : "";
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/corpus/facets${q}`);
+  if (!r.ok) throw await fail(r);
+  const body = await r.json();
+  // An answer without its three filters is no count (an older server, a proxy's page).
+  if (!body?.abstract || !body?.language || !body?.fulltext || !body?.relevant) {
+    throw new ApiError(httpMessage(502), 502);
+  }
+  return body as CorpusFacets;
+}
+
+/** What excluding the records the filters hold would do (writes nothing). */
+export interface BulkExclusionPreview {
+  criteria: string[];
+  /** The PRISMA reason recorded, in English as PRISMA reports it. */
+  reason: string;
+  matching: number;
+  /** The number the exclusion writes: matching records no reviewer has decided. */
+  excludable: number;
+  kept_included: number;
+  already_excluded: number;
+  /** A double-blind vote or an arbitration without a final decision: left alone. */
+  kept_votes: number;
+  relevant_now: number;
+  language_detected: number;
+  double_blind: boolean;
+  languages_pending: number;
+  ready: boolean;
+  blocked: "no_criterion" | "languages_pending" | null;
+}
+
+export interface BulkExclusionResult {
+  batch_id: number;
+  excluded: number;
+  was_relevant: number;
+  reason: string;
+  criteria: string[];
+  double_blind: boolean;
+}
+
+export interface BulkExclusionAction {
+  id: number;
+  criteria: string[];
+  reason: string;
+  excluded: number;
+  created_at: string | null;
+  created_by: string | null;
+  created_by_name: string | null;
+  undone_at: string | null;
+  restored: number | null;
+  still_excluded: number;
+}
+
+function bulkParams(f: CorpusFilterState): URLSearchParams {
+  const p = new URLSearchParams();
+  if (f.abstract != null) p.set("abstract", String(f.abstract));
+  if (f.language) p.set("language", f.language);
+  if (f.fulltext != null) p.set("fulltext", String(f.fulltext));
+  return p;
+}
+
+export async function previewBulkExclusion(scenarioId: string, filters: CorpusFilterState): Promise<BulkExclusionPreview> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions/preview?${bulkParams(filters)}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Exclude the records the filters hold. `expected` is the number the confirmation stated:
+ *  when the corpus moved meanwhile, nothing is written and the API answers 409. */
+export async function applyBulkExclusion(
+  scenarioId: string, filters: CorpusFilterState, expected: number,
+): Promise<BulkExclusionResult> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ ...filters, expected }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function listBulkExclusions(scenarioId: string): Promise<BulkExclusionAction[]> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions`);
+  if (!r.ok) throw await fail(r);
+  const actions = (await r.json())?.actions;
+  return Array.isArray(actions) ? actions : [];
+}
+
+/** Put back exactly the records a bulk exclusion excluded; a decision made since is kept. */
+export async function undoBulkExclusion(
+  scenarioId: string, batchId: number,
+): Promise<{ restored: number; kept: number }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions/${batchId}/undo`, {
     method: "POST", headers: authHeaders(),
   });
   if (!r.ok) throw await fail(r);

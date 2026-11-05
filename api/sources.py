@@ -17,6 +17,7 @@ from sqlalchemy import text
 from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, actor_of,
                    app, engine, logger, redact_keys, require_api_key)
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
+from .languages import SOURCE_GIVEN, classify_language, source_language_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
 from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, LIVE_PANEL_SOURCES, RANKED_PASS_MAX,
@@ -658,6 +659,10 @@ def pubmed_page(xml) -> SourcePage:
             "authors": pubmed_author_names(article_elem),
             "journal": (article_elem.findtext(".//Journal/Title")
                         or article_elem.findtext(".//ISOAbbreviation") or None),
+            # The languages the article was published in (ISO 639-2: "eng", "fre"), one
+            # element each: kept as PubMed says them, normalised at ingestion.
+            "language": "; ".join(e.text.strip() for e in article_elem.findall(".//Article/Language")
+                                  if e.text and e.text.strip()) or None,
         })
     held = len(root.findall(".//PubmedArticle")) + len(root.findall(".//PubmedBookArticle"))
     return SourcePage(out, None, None, held)
@@ -779,6 +784,7 @@ def parse_openalex(payload: dict) -> list[dict]:
             "authors": [((a or {}).get("author") or {}).get("display_name", "")
                         for a in (work.get("authorships") or [])[:5]],
             "journal": (loc.get("source") or {}).get("display_name"),
+            "language": work.get("language") or None,
         })
     return out
 
@@ -888,6 +894,7 @@ def parse_crossref(payload: dict) -> list[dict]:
             "source_type": "article",
             "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
             "journal": (item.get("container-title") or [None])[0],
+            "language": item.get("language") or None,
         })
     return out
 
@@ -967,6 +974,7 @@ def parse_europepmc(payload: dict, preprints: bool = False) -> list[dict]:
             "source_type": "preprint" if preprints else "article",
             "authors": res.get("authorString", "").split(", ")[:5] if res.get("authorString") else [],
             "journal": res.get("journalTitle") or ("Preprint" if preprints else None),
+            "language": res.get("language") or None,
         })
     return out
 
@@ -1800,10 +1808,14 @@ def _parse_doaj(payload: dict) -> list[dict]:
             year = int(bj.get("year")) if bj.get("year") else None
         except (TypeError, ValueError):
             year = None
+        # DOAJ gives the JOURNAL's languages, not the article's: read only when the journal
+        # publishes in one language, which is then the article's.
+        _langs = (bj.get("journal") or {}).get("language") if isinstance(bj.get("journal"), dict) else None
         out.append({
             "title": title, "abstract": (bj.get("abstract") or None), "year": year,
             "url": url or (f"https://doi.org/{doi}" if doi else None), "doi": doi,
             "external_id": f"doaj:{did}", "source_type": "article",
+            "language": _langs[0] if isinstance(_langs, list) and len(_langs) == 1 else None,
         })
     return out
 
@@ -1851,6 +1863,8 @@ def _parse_core(payload: dict) -> list[dict]:
             "title": title, "abstract": (it.get("abstract") or None), "year": year,
             "url": it.get("downloadUrl") or (f"https://doi.org/{doi}" if doi else None),
             "doi": doi, "external_id": f"core:{cid}", "source_type": "article",
+            # {"code": "en", "name": "English"}, read by api/languages.py as it comes.
+            "language": it.get("language") or None,
         })
     return out
 
@@ -1942,6 +1956,7 @@ def _parse_openaire_graph(payload: dict) -> list[dict]:
             "title": title, "abstract": abstract, "year": year,
             "url": (f"https://doi.org/{doi}" if doi else None),
             "doi": doi, "external_id": f"openaire:{oid}", "source_type": "article",
+            "language": r.get("language") or None,
         })
     return out
 
@@ -2017,8 +2032,14 @@ def _ingest_doc_direct(
     journal: str | None = None,
     source_type: str = "article",
     project_context: str = "literev",
+    language: Any = None,
 ) -> tuple[int | None, bool]:
     """INSERT SQL direct d'un document + chunk title_abstract.
+
+    `language` : what the source says of the record's language ("eng", "en", a list, CORE's
+    mapping), kept as given in `language` and normalised to ISO 639-1 in `language_iso`
+    (api/languages.py); when the source says nothing, the language is read in the title and
+    abstract by the deterministic detector, and `language_source` says which it was.
     Évite les appels HTTP à l'API locale (POST /documents + POST /chunks).
     Retourne (id_document, is_new) : is_new=True si la ligne vient d'être INSÉRÉE,
     False si le document existait déjà (dédup pré-SELECT, ou course entre fetchers
@@ -2037,6 +2058,9 @@ def _ingest_doc_direct(
     doi = _normalize_doi(doi)
     title_norm = _normalize_title(title)
     content_text = f"{title}\n\n{abstract or ''}".strip()
+    language = sanitize_db_text(source_language_text(language))
+    lang_iso, lang_src = classify_language(language, title, abstract)
+    _lang_params = {"language": language, "liso": lang_iso, "lsrc": lang_src}
 
     # PMID dérivé de l'external_id (« pmid:123 » - format PubMed unifié, cf.
     # _live_fetch_pubmed et le populate) ou d'un external_id purement numérique
@@ -2106,7 +2130,7 @@ def _ingest_doc_direct(
         # corpus » l'écartait de toutes les recherches à venir, alors qu'Europe PMC ou
         # Crossref venaient précisément de le fournir dans la même fédération.
         # On ne REMPLACE rien : on ne comble que les champs vides.
-        if any((abstract, year, authors, journal, doi, _pmid)):
+        if any((abstract, year, authors, journal, doi, _pmid)) or lang_src == SOURCE_GIVEN:
             try:
                 with engine.begin() as _uc:
                     _uc.execute(text("""
@@ -2116,11 +2140,23 @@ def _ingest_doc_direct(
                             authors  = COALESCE(NULLIF(TRIM(COALESCE(authors, '')), ''), :authors),
                             journal  = COALESCE(NULLIF(TRIM(COALESCE(journal, '')), ''), :journal),
                             doi      = COALESCE(NULLIF(TRIM(COALESCE(doi, '')), ''), :doi),
-                            pmid     = COALESCE(NULLIF(TRIM(COALESCE(pmid, '')), ''), :pmid)
+                            pmid     = COALESCE(NULLIF(TRIM(COALESCE(pmid, '')), ''), :pmid),
+                            -- The language a source GIVES replaces one that was detected,
+                            -- undetermined, or stored before it was classified (an archived
+                            -- backfill wrote "en" for every record without one).
+                            language = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                             AND language_source IS DISTINCT FROM 'source'
+                                            THEN :language ELSE language END,
+                            language_iso = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                                 AND language_source IS DISTINCT FROM 'source'
+                                                THEN :liso ELSE language_iso END,
+                            language_source = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                                    AND language_source IS DISTINCT FROM 'source'
+                                                   THEN 'source' ELSE language_source END
                         WHERE id = :id
                     """), {"id": existing, "abstract": abstract, "year": year,
                            "authors": authors, "journal": journal, "doi": doi,
-                           "pmid": _pmid})
+                           "pmid": _pmid, **_lang_params})
                     # Résumé enfin présent : le chunk title_abstract doit exister, sinon
                     # le document reste invisible au scoring sémantique.
                     if abstract:
@@ -2151,10 +2187,12 @@ def _ingest_doc_direct(
         doc_id = _c.execute(text("""
             INSERT INTO literature_document (
                 source, title, abstract, year, url, external_id,
-                project_context, source_type, doi, authors, journal, title_norm, pmid
+                project_context, source_type, doi, authors, journal, title_norm, pmid,
+                language, language_iso, language_source
             ) VALUES (
                 :source, :title, :abstract, :year, :url, :external_id,
-                :project_context, :source_type, :doi, :authors, :journal, :title_norm, :pmid
+                :project_context, :source_type, :doi, :authors, :journal, :title_norm, :pmid,
+                :language, :liso, :lsrc
             )
             ON CONFLICT DO NOTHING
             RETURNING id
@@ -2163,7 +2201,7 @@ def _ingest_doc_direct(
             "year": year, "url": url, "external_id": external_id,
             "project_context": project_context, "source_type": source_type,
             "doi": doi, "authors": authors, "journal": journal,
-            "title_norm": (title_norm or None), "pmid": _pmid,
+            "title_norm": (title_norm or None), "pmid": _pmid, **_lang_params,
         }).scalar()
         is_new = doc_id is not None
         if doc_id is None:

@@ -197,6 +197,10 @@ def get_user_scenario_prisma(
                 -- manual curation
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'included' THEN 1 ELSE 0 END) AS manually_included,
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded' THEN 1 ELSE 0 END) AS manually_excluded,
+                -- Of them, excluded by a bulk rule (no abstract, a language: api/bulk_screening.py),
+                -- PRISMA's records excluded before screening: no reviewer judged them.
+                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded'
+                           AND ars.screening_batch_id IS NOT NULL THEN 1 ELSE 0 END) AS excluded_by_rule,
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND ({screening_status_sql('d', 'ars')} IS NULL OR {screening_status_sql('d', 'ars')} = 'pending')
                          THEN 1 ELSE 0 END) AS pending,
                 -- manually included but not pre-selected (below threshold, or no abstract)
@@ -240,6 +244,7 @@ def get_user_scenario_prisma(
     no_abstract     = int(stats["no_abstract"] or 0)    # gardées, à juger sur le titre
     man_included    = int(stats["manually_included"] or 0)
     man_excluded    = int(stats["manually_excluded"] or 0)
+    by_rule         = int(stats["excluded_by_rule"] or 0)    # of man_excluded, by a bulk rule
     pending         = int(stats["pending"] or 0)
     man_rescued     = int(stats["manually_rescued"] or 0)   # below threshold but manually included
     man_vetoed      = int(stats["manually_vetoed"] or 0)    # above threshold but manually excluded
@@ -545,6 +550,9 @@ def get_user_scenario_prisma(
         "manual_curation": {
             "included": man_included,
             "excluded": man_excluded,
+            # Of `excluded`, those a bulk rule excluded before screening (their reasons are
+            # among `excluded_by_reason`): the rest were judged by a reviewer.
+            "excluded_by_rule": by_rule,
             "pending": pending,
             "screening_complete": screening_done,
             # Ce que « terminé » veut dire, en chiffres, pour que l'interface puisse

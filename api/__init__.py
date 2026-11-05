@@ -5,6 +5,9 @@ functions). `main` at the repository root is the composition root and entry poin
 """
 MODULES = (
     "core",
+    # A record's language as ISO 639-1, from its source or its title and abstract. Pure: read
+    # by the ingestion (sources), the corpus filters and the bulk exclusion.
+    "languages",
     "study_design",
     "pico_map",
     # The terms of measure of an epidemiological parameter, and the flag kept per article
@@ -37,6 +40,8 @@ MODULES = (
     "learning",
     "additions",
     "review_import",
+    # The corpus filters on a record's properties and the bulk exclusion by a rule, undoable.
+    "bulk_screening",
     "subsets",
     "evidence",
     "report",

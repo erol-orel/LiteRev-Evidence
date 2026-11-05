@@ -718,6 +718,11 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
           <div className="space-y-1 border-t border-white/5 pt-2">
             <PrismaRow label={t("scenarioDetail.prisma.rescued")} value={num(mc.manually_rescued)} accent="text-green-400" />
             <PrismaRow label={t("scenarioDetail.prisma.vetoed")} value={num(mc.manually_vetoed)} accent="text-red-400" />
+            {/* Of the excluded, those a bulk rule excluded before screening (no abstract, a
+                language): no reviewer judged them, and PRISMA reports them apart. */}
+            {num(mc.excluded_by_rule) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.excludedByRule")} value={num(mc.excluded_by_rule)} />
+            )}
             {/* « Screening terminé » disait oui dès la PREMIÈRE décision : un article
                 hors sujet écarté sur 6 564 et la carte annonçait une revue achevée.
                 On affiche la couverture, qui est la seule chose qu'un lecteur peut

@@ -298,6 +298,43 @@ def has_fulltext_chunk_sql(doc: str = "d") -> str:
     return f"({doc}.has_fulltext_chunk IS TRUE)"
 
 
+#: The values of the corpus filter on the language (`corpus_filter_conditions`): English,
+#: another language, or unknown (no language given by the source, none detected, or not yet
+#: classified: api/languages.py).
+CORPUS_LANGUAGE_FILTERS = ("en", "other", "unknown")
+
+
+def language_filter_sql(language: str, doc: str = "d") -> str:
+    """The predicate of one value of the language filter, read on `doc` (literature_document)
+    and its `language_iso` (api/languages.py: the source's language, else the detected one).
+    "unknown" holds every record without one, those not yet classified included. Pure."""
+    if language == "en":
+        return f"{doc}.language_iso = 'en'"
+    if language == "other":
+        return f"({doc}.language_iso IS NOT NULL AND {doc}.language_iso <> 'en')"
+    if language == "unknown":
+        return f"{doc}.language_iso IS NULL"
+    raise ValueError(f"language filter {language!r}: one of {CORPUS_LANGUAGE_FILTERS}")
+
+
+def corpus_filter_conditions(abstract: bool | None = None, language: str | None = None,
+                             fulltext: bool | None = None, doc: str = "d") -> list[str]:
+    """The corpus filters on a record's own properties, as the conditions of a WHERE on `doc`
+    (literature_document): an abstract (`has_abstract_sql`) or none, a language
+    (`language_filter_sql`), a full text held (`has_fulltext_chunk_sql`) or none; None leaves
+    a property free. Written once for the corpus list (GET .../corpus) and the bulk exclusion
+    (api/bulk_screening.py), so that the number a confirmation states is the number of the
+    records the list shows. Pure."""
+    out: list[str] = []
+    if abstract is not None:
+        out.append(has_abstract_sql(doc) if abstract else f"NOT {has_abstract_sql(doc)}")
+    if language is not None:
+        out.append(language_filter_sql(language, doc))
+    if fulltext is not None:
+        out.append(has_fulltext_chunk_sql(doc) if fulltext else f"NOT {has_fulltext_chunk_sql(doc)}")
+    return out
+
+
 def title_abstract_cuttable_sql(doc: str = "d") -> str:
     """Can the chunker cut `doc` into its `title_abstract` chunk? The rule of the two
     writers of that chunk: the ingestion (api/sources.py, at least 30 characters of
@@ -923,6 +960,84 @@ def scenario_counts(scenario_id: str, threshold: float | None = None,
     return out
 
 
+# ── What the corpus filters count ────────────────────────────────────────────
+#: The counts of `corpus_facets_sql`, in its order.
+FACET_KEYS = ("total", "no_abstract", "with_fulltext", "lang_en", "lang_other", "lang_unclassified",
+              "lang_detected", "relevant", "relevant_by_hand", "relevant_fulltext",
+              "relevant_title_only", "excluded", "excluded_by_rule")
+
+
+def corpus_facets_sql() -> str:
+    """The statement that counts what the corpus filters show beside each of their values
+    (api/bulk_screening.py), and what the relevant subset is made of. Pure. Bound: `sid`,
+    and `thr` (a threshold being tried, NULL for the scenario's own, as `scenario_counts`).
+
+    Its own statement, and not `scenario_counts_sql` with more columns: that one carries
+    `COUNT(DISTINCT ...)` and a chunk probe per row, which keep PostgreSQL from a parallel
+    plan: on a seeded copy of 280,000 links (one scenario, 100,000 more documents in the
+    library), it took 7.3 s where this one takes 2 to 2.5 s, most of it the abstract test
+    of `no_abstract`, which reads every abstract once. Its predicates are the shared ones (the gate,
+    `has_abstract_sql`, `has_fulltext_chunk_sql`, `language_filter_sql`), so its `total`,
+    `no_abstract`, `with_fulltext`, `relevant` and `excluded` are those of `scenario_counts`
+    (tests/test_bulk_screening_filters.py pins it).
+
+    The relevant subset is split by what the analyses read of each article: its full text
+    when one is held (`relevant_fulltext`), its title alone for a record included by hand
+    without an abstract (`relevant_title_only`), its abstract otherwise (the rest). Each
+    FILTER tests its cheap column first, so that the gate, whose abstract test reads the
+    whole abstract, runs again only on the few rows it decides: the three are a partition."""
+    status = screening_status_sql("d", "ars")
+    gate = relevant_gate_sql(doc="d", link="ars", thr="s.thr")
+    fulltext = has_fulltext_chunk_sql("d")
+    has_abs = has_abstract_sql("d")
+    return f"""
+        WITH s AS (
+            SELECT COALESCE(CAST(:thr AS double precision), {scenario_threshold_sql(':sid')}) AS thr
+        )
+        SELECT
+            MIN(s.thr)                                                        AS threshold,
+            COUNT(*)                                                          AS total,
+            COUNT(*) FILTER (WHERE NOT {has_abs})                             AS no_abstract,
+            COUNT(*) FILTER (WHERE {fulltext})                                AS with_fulltext,
+            COUNT(*) FILTER (WHERE {language_filter_sql('en')})               AS lang_en,
+            COUNT(*) FILTER (WHERE {language_filter_sql('other')})            AS lang_other,
+            COUNT(*) FILTER (WHERE d.language_source IS NULL)                 AS lang_unclassified,
+            COUNT(*) FILTER (WHERE d.language_iso IS NOT NULL
+                               AND d.language_source = 'detected')            AS lang_detected,
+            COUNT(*) FILTER (WHERE {gate})                                    AS relevant,
+            COUNT(*) FILTER (WHERE {status} = 'included' AND {gate})          AS relevant_by_hand,
+            COUNT(*) FILTER (WHERE {fulltext} AND {gate})                     AS relevant_fulltext,
+            COUNT(*) FILTER (WHERE {status} = 'included' AND NOT {fulltext}
+                               AND NOT {has_abs} AND {gate})                  AS relevant_title_only,
+            COUNT(*) FILTER (WHERE {status} = 'excluded')                     AS excluded,
+            COUNT(*) FILTER (WHERE {status} = 'excluded'
+                               AND ars.screening_batch_id IS NOT NULL)        AS excluded_by_rule
+        FROM article_scenarios ars
+        JOIN literature_document d ON d.id = ars.document_id
+        CROSS JOIN s
+        WHERE ars.scenario_id = :sid
+          AND {not_duplicate_sql('d')}
+    """
+
+
+def corpus_facets(scenario_id: str, threshold: float | None = None, conn: Any = None) -> dict[str, Any]:
+    """`corpus_facets_sql`, read: FACET_KEYS and the threshold they were counted at. Without
+    JIT: its estimate crosses `jit_above_cost` on a large scenario, and compiling its
+    FILTERs cost 0.3 s of the 2.4 s it took on 280,000 links (SET LOCAL: this transaction
+    only, rolled back when the connection returns to the pool)."""
+    params = {"sid": scenario_id, "thr": float(threshold) if threshold is not None else None}
+    if conn is not None:
+        row = conn.execute(text(corpus_facets_sql()), params).mappings().first()
+    else:
+        with engine.connect() as _c:
+            _c.execute(text("SET LOCAL jit = off"))
+            row = _c.execute(text(corpus_facets_sql()), params).mappings().first()
+    out: dict[str, Any] = {k: int(row[k] or 0) for k in FACET_KEYS} if row else dict.fromkeys(FACET_KEYS, 0)
+    out["threshold"] = float(row["threshold"]) if row and row["threshold"] is not None else (
+        float(threshold) if threshold is not None else DEFAULT_SIMILARITY_THRESHOLD)
+    return out
+
+
 # ── Les articles que le scoring n'a pas (encore) atteints ────────────────────
 def unscored_sql(doc: str = "d", link: str = "ars") -> str:
     """Un article SANS score de similarité. La porte le compte pour 0 : il reste hors du
@@ -1397,6 +1512,9 @@ SCENARIO_CHILD_TABLES = (
     # Le journal des liens déplacés par la fusion titre + DOI (schema_boot,
     # merge_title_doi_duplicates) : sans le scénario, rien n'est à remettre.
     "document_merge_link_log",
+    # The bulk exclusions by a rule, and what each link said before (api/bulk_screening.py).
+    "screening_bulk_action",
+    "screening_bulk_prior",
 )
 
 
@@ -1463,6 +1581,10 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "alert_subscriptions": "never",
     # The undo journal of a title + DOI merge: the copy's links are already the merged ones.
     "document_merge_link_log": "never",
+    # A bulk exclusion's batch and the prior state it can restore are the original's own
+    # undo history: a copy taking the decisions gets the decisions, not that history.
+    "screening_bulk_action": "never",
+    "screening_bulk_prior": "never",
 }
 
 #: The columns of a link (`article_scenarios`): "always" the article set and its scores,
@@ -1473,6 +1595,8 @@ ARTICLE_LINK_COPY: dict[str, str] = {
     "assigned_at": "always", "score_attempts": "always", "score_failed_reason": "always",
     "cluster_id": "never", "cluster_label": "never",
     "screening_status": "decisions", "screening_reason": "decisions", "screening_notes": "decisions",
+    # The batch that excluded a link by rule: an undo handle of the original scenario only.
+    "screening_batch_id": "never",
     "screened_at": "decisions", "screened_by": "decisions",
     "prior_screening_status": "decisions", "prior_screening_reason": "decisions",
     "reviewer_1_status": "decisions", "reviewer_1_reason": "decisions", "reviewer_1_by": "decisions",
