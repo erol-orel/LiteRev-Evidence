@@ -138,7 +138,7 @@ def test_a_run_the_daily_ceiling_stops_resumes_by_itself_after_midnight_and_read
     assert _extracted() == set(IDS[:3])
     rec = _request()
     assert rec["stop"] == "ceiling" and rec["remaining"] == 5 and not rec["gave_up"]
-    assert X._parse_when(rec["resume_at"]) == llm_usage.budget_resets_at(), "the next midnight in Geneva"
+    assert X._request_when(rec["resume_at"]) == llm_usage.budget_resets_at(), "the next midnight in Geneva"
     st = X.extraction_status(SID)
     assert st["request"]["stop"] == "ceiling" and st["n_pending"] == 5
     assert st["n_failing"] == 0 and st["failure_kinds"] == {}, "a refusal by the ceiling is not the papers' failure"
@@ -199,7 +199,7 @@ def test_a_provider_that_never_answers_costs_no_attempt_and_the_request_gives_up
     rec = _request()
     assert rec["stop"] == "provider" and rec["remaining"] == len(IDS)
     assert X.extraction_status(SID)["failure_kinds"] == {"unavailable": llm_usage.TRANSIENT_STREAK_LIMIT}
-    waits = [X._parse_when(rec["resume_at"])]
+    waits = [X._request_when(rec["resume_at"])]
     for k in range(X.EXTRACTION_MAX_RESUMES):
         _clear_pauses()
         _due_now()
@@ -207,7 +207,7 @@ def test_a_provider_that_never_answers_costs_no_attempt_and_the_request_gives_up
         _wait()
         rec = _request()
         if k < X.EXTRACTION_MAX_RESUMES - 1:
-            waits.append(X._parse_when(rec["resume_at"]))
+            waits.append(X._request_when(rec["resume_at"]))
     assert rec["gave_up"] and rec["resume_at"] is None and rec["resumes"] == X.EXTRACTION_MAX_RESUMES
     n = len(calls)
     assert X.resume_requested_extractions(force=True)["started"] == 0 and len(calls) == n
@@ -268,7 +268,7 @@ def test_a_paused_start_keeps_the_request_and_says_when_it_starts(seeded, monkey
     C._pause_openai_roles(llm_usage.CHAT_ROLES, 3600, f"calls refused: {CEILING}")
     r = app_client().post(f"/user-scenarios/{SID}/extraction/run", headers=WRITE_HEADERS).json()
     assert r["status"] == "paused" and r["request"]["stop"] == "ceiling"
-    assert X._parse_when(r["request"]["resume_at"]) == llm_usage.budget_resets_at()
+    assert X._request_when(r["request"]["resume_at"]) == llm_usage.budget_resets_at()
     # A capped run is not carried: resuming it batch after batch would lift the cap.
     _clear_pauses()
     X._store_request(SID, None)

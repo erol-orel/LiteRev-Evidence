@@ -1883,7 +1883,7 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _parse_when(value: Any) -> datetime | None:
+def _request_when(value: Any) -> datetime | None:
     """A date of the record (ISO), aware (UTC when it names no zone), or None. Pure."""
     if not isinstance(value, str) or not value:
         return None
@@ -2074,7 +2074,7 @@ def resume_requested_extractions(force: bool = False) -> dict[str, int]:
         with _jobs_lock:
             if (_jobs.get(sid) or {}).get("running"):
                 continue
-        due = _parse_when(rec.get("resume_at"))
+        due = _request_when(rec.get("resume_at"))
         if due is not None and due > now:
             out["waiting"] += 1
             continue
