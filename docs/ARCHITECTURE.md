@@ -335,7 +335,7 @@ erDiagram
   too. PICO fields are extracted once per article in the article's language and
   are not translated per toggle.
 
-> **Schema note (real, worth knowing):** the code creates 39 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 40 tables, and no single file
 > holds them all. A fresh database gets 35 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -379,6 +379,7 @@ erDiagram
 > | `schema_migration` | `api/schema_boot.py` |
 > | `screening_bulk_action` | `api/bulk_screening.py` |
 > | `screening_bulk_prior` | `api/bulk_screening.py` |
+> | `search_returned_docs` | `api/schema_boot.py` |
 > | `search_strategy_cache` | `api/scenarios.py` |
 > | `situation_report` | `api/schema_boot.py` |
 > | `situation_report_scenarios` | `api/schema_boot.py` |

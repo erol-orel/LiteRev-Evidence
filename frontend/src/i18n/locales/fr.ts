@@ -3059,7 +3059,7 @@ copyQuery: "Copier",
       kindReview: "Revue de littérature",
       kindPredictive: "Scénario prédictif",
       kindHint:
-        "La nature de la question. Une revue de littérature se termine par une synthèse : la moitié prédictive de l'outil ne lui est pas proposée, et son pipeline ne la calcule pas. Réversible à tout moment, sans rien supprimer.",
+        "La nature de la question. Une revue de littérature se termine par une synthèse : la moitié prédictive de l'outil ne lui est pas proposée, et son pipeline ne la calcule pas. Sa recherche ne garde que ce que les bases renvoient, et les articles que vous ajoutez : jamais les notices d'autres revues trouvées dans la bibliothèque de LiteRev. Réversible à tout moment, sans rien supprimer.",
       loading: "Chargement du scénario...",
       backToScenarios: "Retour aux scénarios",
       scenarioNotFound: "Scénario introuvable",

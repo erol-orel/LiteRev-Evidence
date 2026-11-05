@@ -1134,6 +1134,7 @@ def _federated_live_search(
     general_query: str | None = None,
     filters: dict | None = None,
     cutoff_s: float = LIVE_FEDERATION_CUTOFF_S,
+    pubmed_widen: bool | None = None,
 ) -> tuple[list[dict], list[str], dict[str, int], dict[str, dict]]:
     """Interroge les sources externes en parallèle, déduplique (par DOI puis
     titre normalisé), marque in_local_db, et score chaque résultat
@@ -1154,7 +1155,7 @@ def _federated_live_search(
     from .search import live_source_queries  # lazy: circular at module level
     pubmed_query = pubmed_query or query
     general_query = general_query or query
-    _queries = live_source_queries(general_query, pubmed_query, filters)
+    _queries = live_source_queries(general_query, pubmed_query, filters, widen=pubmed_widen)
 
     # Les sources du panneau, écrites une fois (`LIVE_PANEL_SOURCES`), et le fetcher de
     # chacune lu au moment de l'appel. Les préprints (bioRxiv/medRxiv/…) passent par Europe
@@ -1418,6 +1419,7 @@ def search_live(
 
     all_results, sources_queried, raw_counts, source_status = _federated_live_search(
         query, max_per_source, pubmed_query=fed["pubmed"], general_query=fed["general"],
+        pubmed_widen=fed["pubmed_widen"],
         filters=row.get("filters") or {},
     )
     # Une facette que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.

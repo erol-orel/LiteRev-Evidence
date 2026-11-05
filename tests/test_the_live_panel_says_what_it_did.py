@@ -133,9 +133,9 @@ def test_each_live_source_receives_the_query_the_search_builds():
     q = S.live_source_queries(BOOLEAN, BOOLEAN, {"year_min": 2015, "year_max": 2020, "exclude_preprints": True})
     portable = " ".join(S._strip_field_tags(BOOLEAN).split())
     # PubMed: the populate's term, exactly. A pasted strategy is its own PubMed variant,
-    # and the search ORs it with the untagged boolean (its recall fix); the panel used to
-    # see `pubmed == boolean` and send the tagged boolean alone.
-    assert q["PubMed"]["query"] == f"((({BOOLEAN}) OR ({portable})) AND (2015:2020[dp])) NOT preprint[pt]"
+    # sent as written: the reviewer's strategy is never OR-ed with its untagged copy, which
+    # PubMed searches in all fields (`pubmed_source_query`).
+    assert q["PubMed"]["query"] == f"(({BOOLEAN}) AND (2015:2020[dp])) NOT preprint[pt]"
     assert q["PubMed"]["query"] == S.pubmed_source_term(S.pubmed_source_query(BOOLEAN, BOOLEAN), 2015, 2020, True)
     assert q["OpenAlex"] == {"query": S._clean_boolean(portable), "how": "whole", "param": "title_and_abstract"}
     assert q["Crossref"]["query"] == S._plain_keywords(BOOLEAN) and q["Crossref"]["how"] == "keywords"
@@ -648,7 +648,8 @@ def populate(db_conn, monkeypatch, engine):
         seen: dict = {}
 
         def _federation(query, max_per_source=50, pubmed_query=None, general_query=None, filters=None, **_k):
-            seen.update(general=general_query, pubmed=pubmed_query, filters=filters)
+            seen.update(general=general_query, pubmed=pubmed_query, filters=filters,
+                        widen=_k.get("pubmed_widen"))
             return [], [], {}, {}
         monkeypatch.setattr(SRC, "_federated_live_search", _federation)
         client = _client()
@@ -656,7 +657,8 @@ def populate(db_conn, monkeypatch, engine):
         assert plan.status_code == 200, plan.text
         live = client.post(f"/user-scenarios/{POP_SID}/search/live?max_per_source=5", headers=HDR)
         assert live.status_code == 200, live.text
-        return plan.json(), S.live_source_queries(seen["general"], seen["pubmed"], seen["filters"])
+        return plan.json(), S.live_source_queries(seen["general"], seen["pubmed"], seen["filters"],
+                                                  widen=seen["widen"])
 
     yield run, wire, preview
     _clean()
@@ -707,8 +709,8 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypat
     assert terms, wire.calls
     assert terms[0] == S.pubmed_source_term(plan["pubmed"]["sent"][0], lo, hi, no_pp) == live["PubMed"]["query"]
     if boolean == BOOLEAN:
-        portable = " ".join(S._strip_field_tags(BOOLEAN).split())
-        assert plan["pubmed"]["sent"] == [f"({BOOLEAN}) OR ({portable})"]
+        # A reviewer's strategy reaches PubMed as written.
+        assert plan["pubmed"]["sent"] == [BOOLEAN]
 
     # Europe PMC: the plan's queries (no filters there), the strategy whole or, too long for
     # its engine to finish, in parts (`europepmc_source_parts`); the panel's when it is one.

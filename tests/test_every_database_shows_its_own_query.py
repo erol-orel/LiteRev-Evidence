@@ -132,7 +132,6 @@ def test_the_plan_sends_what_the_search_derives_and_cannot_drift_from_it():
     the plan derives it again. The two must agree term for term, or the panel shows a query
     no database receives. Every pairing below is read off the search, not invented here."""
     portable = " ".join(S._strip_field_tags(LONG).split())
-    clean = S._clean_boolean(portable)
     plan = _plan(LONG, pubmed=LONG)
 
     # PubMed: the strategy's own variant, before the year bounds and the preprint exclusion.
@@ -141,8 +140,9 @@ def test_the_plan_sends_what_the_search_derives_and_cannot_drift_from_it():
     # its own renderer, as the search sends it (`europepmc_source_parts`).
     assert plan["europepmc"]["sent"] == S.europepmc_source_parts(LONG)
     assert len(plan["europepmc"]["sent"]) > 1
-    # CORE: the clean boolean in a POST body, whatever its length.
-    assert plan["core"]["sent"] == [clean]
+    # CORE: the whole boolean in a POST body, whatever its length, each phrase as its words
+    # joined by AND (`core_source_query`): a group of phrases alone made it answer 0.
+    assert plan["core"]["sent"] == [S.core_source_query(LONG)]
     # ClinicalTrials.gov: split on the URL limit with the generic renderer.
     assert plan["clinicaltrials"]["sent"] == S._split_boolean(
         portable, S.URL_QUERY_MAX_ENCODED, measure=S._url_encoded_len)
@@ -205,9 +205,9 @@ def test_the_plan_describes_the_strategy_the_search_sends_not_the_question_typed
     assert body["query_chars"] == len(SHORT)
     plan = {r["source"]: r for r in body["plan"]}
     assert plan["openalex"]["how"] == "whole", "the boolean reaches OpenAlex, not keywords"
-    # The pasted strategy is its own PubMed variant, OR-ed with its untagged form.
-    portable = " ".join(S._strip_field_tags(SHORT).split())
-    assert plan["pubmed"]["sent"] == [f"({SHORT}) OR ({portable})"]
+    # The pasted strategy is its own PubMed variant, sent as written: a reviewer's
+    # strategy is never OR-ed with its untagged form (`pubmed_source_query`).
+    assert plan["pubmed"]["sent"] == [SHORT]
     assert body["pubmed_query"] == SHORT
 
 

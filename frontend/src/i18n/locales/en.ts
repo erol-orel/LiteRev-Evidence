@@ -3059,7 +3059,7 @@ copyQuery: "Copy",
       kindReview: "Literature review",
       kindPredictive: "Predictive scenario",
       kindHint:
-        "The nature of the question. A literature review ends in a synthesis: the predictive half of the tool is not offered to it, and its pipeline does not compute it. Reversible at any time, and nothing is deleted.",
+        "The nature of the question. A literature review ends in a synthesis: the predictive half of the tool is not offered to it, and its pipeline does not compute it. Its search keeps only what the databases return, and the papers you add: never other reviews' records found in LiteRev's library. Reversible at any time, and nothing is deleted.",
       loading: "Loading the scenario...",
       backToScenarios: "Back to scenarios",
       scenarioNotFound: "Scenario not found",

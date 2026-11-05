@@ -3221,6 +3221,23 @@ def _ensure_source_query_cache() -> None:
 # pas toujours dans le budget d'une fédération : la source est coupée en route. La position
 # de lecture est gardée, par scénario, par source et par requête, et la reprise continue là
 # où la précédente s'est arrêtée (cf. pipeline.cursor_action).
+# What the databases returned for a scenario's search, round after round of the same
+# query (`pipeline._returned_by_databases`): a literature review is made of these records
+# (`scenario_store.databases_only`), and a search cut by its budget resumes without losing
+# what it had read. One row per record, `native` when a source that applied the real
+# boolean returned it (PubMed, Europe PMC).
+def _ensure_search_returned_docs() -> None:
+    _exec_ddl_isolated(["""
+        CREATE TABLE IF NOT EXISTS search_returned_docs (
+            scenario_id VARCHAR(64) NOT NULL,
+            query_hash  VARCHAR(40) NOT NULL,
+            document_id BIGINT NOT NULL,
+            native      BOOLEAN NOT NULL DEFAULT FALSE,
+            PRIMARY KEY (scenario_id, query_hash, document_id)
+        )
+    """], "_ensure_search_returned_docs")
+
+
 def _ensure_source_fetch_cursor() -> None:
     _exec_ddl_isolated(["""
         CREATE TABLE IF NOT EXISTS source_fetch_cursor (
@@ -3429,6 +3446,7 @@ STARTUP_SCHEMA = (
     _ensure_codebook_column,
     _ensure_source_query_cache,
     _ensure_source_fetch_cursor,
+    _ensure_search_returned_docs,
     _ensure_alert_subscriptions_table,
     _ensure_question_table,
     _ensure_geo_nuts,

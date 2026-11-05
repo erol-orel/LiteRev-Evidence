@@ -640,6 +640,30 @@ def kind_has(kind: Optional[str], capability: str) -> bool:
     return capability in capabilities_for(kind)
 
 
+def databases_only(filters: Optional[dict], kind: Optional[str], include_live: bool = True) -> bool:
+    """Does this search keep ONLY what the databases returned for it (plus the papers the
+    team uploads and those a reviewer judged)? PURE.
+
+    The library is every record any search on the server has downloaded, for every user and
+    topic. Matching a search against it adds records that no database returned for this
+    search, found by LiteRev's own engine on title, abstract and full text with the field
+    tags dropped: 85,524 of a systematic review's records on 5 November 2026, brought in by
+    other teams' searches. A systematic review reports the databases it searched and what
+    each returned, reproducibly; those records cannot be reported, so a literature review
+    (`KIND_REVIEW`) leaves them out. The library still stores, deduplicates and ranks every
+    record. `filters["databases_only"]`, a boolean, decides for any scenario; a search on
+    the library alone (`include_live` False) has no database to keep to, and keeps the
+    library."""
+    if not include_live:
+        return False
+    value = (filters or {}).get("databases_only") if isinstance(filters, dict) else None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return normalise_kind(kind) == KIND_REVIEW
+
+
 def scenario_kind(scenario_id: str, conn=None) -> str:
     """La nature enregistrée du scénario. Un scénario absent vaut l'ancien
     comportement : une porte ne doit pas être la première à signaler un 404."""
@@ -1498,6 +1522,7 @@ SCENARIO_CHILD_TABLES = (
     "scenario_model_run",
     "scenario_score_pass",
     "source_fetch_cursor",
+    "search_returned_docs",
     "scenario_additions",
     "scenario_decision_import",
     "scenario_learning",
@@ -1561,6 +1586,8 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "scenario_score_pass": "always",
     # Where a source cut by its budget stopped: the copy holds what was read up to there.
     "source_fetch_cursor": "always",
+    # What the databases returned for the search, read with the cursors above.
+    "search_returned_docs": "always",
     # The articles added by hand belong to the article set (and no search removes them).
     "scenario_additions": "always",
     # The field reports linked to the scenario, like its articles.

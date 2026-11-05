@@ -770,6 +770,61 @@ def _boolean_to_generic(ast, top: bool = True) -> str | None:
     return None
 
 
+#: Words of a phrase that CORE's parser would read as operators: dropped, not quoted.
+_CORE_STOPWORDS = frozenset({"and", "or", "not", "to"})
+
+
+def _boolean_to_core(ast, top: bool = True) -> str | None:
+    """AST booléen -> the query CORE can parse: each PHRASE becomes its words joined by AND,
+    every operator and group kept. PURE.
+
+    CORE's search engine refuses a query made of quoted phrases alone (HTTP 500, "Illegal
+    arguments in query request: abstract is not a searchable field..."), and a long query
+    holding a group of phrases only (a block of synonyms, "risk perception" OR "perceived
+    risk" OR ...) answers 0: measured on 5 November 2026 on the ISS strategies (MPOX and
+    Ebola, 0 records each), when "mpox" alone gave 4,481. A phrase mixed with words passed.
+    Its words joined by AND are the plainest form CORE reads; LiteRev then re-matches
+    CORE's records against the real strategy (`core_native` False), so the phrase's
+    precision is applied to what CORE returns. Words are letters and digits only (a hyphen
+    or a slash would be an operator), two characters at least unless a number, and
+    truncation is not sent."""
+    if ast is None:
+        return None
+    typ = ast[0]
+    if typ == "term":
+        words = [w for w in re.findall(r"[a-z0-9]+", _api_phrase(ast[1]).lower())
+                 if (len(w) >= 2 or w.isdigit()) and w not in _CORE_STOPWORDS]
+        if not words:
+            return None
+        return words[0] if len(words) == 1 else "(" + " AND ".join(words) + ")"
+    if typ == "not":
+        inner = _boolean_to_core(ast[1], top=False)
+        return f"NOT {inner}" if inner else None
+    if typ in ("and", "or"):
+        parts = [p for p in (_boolean_to_core(c, top=False) for c in ast[1]) if p]
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+        body = (" AND " if typ == "and" else " OR ").join(parts)
+        return body if top else "(" + body + ")"
+    return None
+
+
+def core_source_query(boolean: str) -> str:
+    """The query CORE receives for a strategy: its portable form (field tags stripped),
+    exclusions included, rendered by `_boolean_to_core`. "" when the strategy is not a
+    boolean. One function for the search and the plan. PURE."""
+    portable = _portable_boolean(boolean or "")
+    if not (portable and _looks_boolean(portable)):
+        return ""
+    try:
+        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=True)
+    except Exception:                                    # noqa: BLE001
+        return ""
+    return (_boolean_to_core(ast) or "") if ast is not None else ""
+
+
 def _boolean_to_epmc(ast, top: bool = True) -> str | None:
     """AST booléen → la syntaxe d'Europe PMC : celle des autres API (`_boolean_to_generic`),
     mais un MOT tronqué garde son étoile, qu'Europe PMC applique (« transmiss* »), et une
@@ -1395,8 +1450,14 @@ def _fold_facets_for_federation(boolean: str, pubmed_q: str, sub_queries: Any, c
             continue
         word = op.upper()
         new_bool = f"({main}) {word} ({portable})"
-        new_pub = (f"({_boolean_as_read(pubmed_q)}) {word} ({fp or portable})" if pubmed_q
-                   else (fp or portable))
+        # PubMed's part of the facet. A facet the reviewer typed as a boolean goes as typed.
+        # A natural facet goes as the model translated it for PubMed, OR its untagged form:
+        # the recall fix of `pubmed_source_query`, applied to the part the MODEL wrote only,
+        # since a reviewer's main strategy is no longer widened as a whole.
+        fpub = fp or portable
+        if facet["kind"] != "boolean" and fp and portable not in fp:
+            fpub = f"({fp}) OR ({portable})"
+        new_pub = (f"({_boolean_as_read(pubmed_q)}) {word} ({fpub})" if pubmed_q else fpub)
         if op == "or" and (len(new_bool) > max_len
                            or (max_pubmed_len is not None and len(new_pub) > max_pubmed_len)):
             logger.warning(f"facette OU « {facet['text'][:60]} » ignorée pour la fédération live : requête trop longue")
@@ -2574,12 +2635,13 @@ def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_len
     return out
 
 
-def _source_plan_payload(query: str, pubmed: str | None = None) -> dict[str, Any]:
+def _source_plan_payload(query: str, pubmed: str | None = None,
+                         widen: bool | None = None) -> dict[str, Any]:
     """The plan of a query, with the shortcuts a screen reads at a glance.
 
     One shape for both callers: the search page, which has a query and no scenario yet,
     and the scenario's strategy tab, which has a scenario."""
-    plan = source_query_plan(query, pubmed=pubmed)
+    plan = source_query_plan(query, pubmed=pubmed, widen=widen)
     return {
         "query_chars": len(query),
         "query": query,
@@ -2640,6 +2702,13 @@ def _federated_queries(row: dict, general: str | None = None, pubmed: str | None
     if general is None:
         general, pubmed, source = _federated_boolean(row)
     pubmed = pubmed or general
+    # Whether the search widens PubMed's query, read BEFORE the facets are folded: as the
+    # populate reads it (`_pubmed_written_by_model`), the main variant is the model's when
+    # it differs from the general strategy and the strategy was not pasted. A folded
+    # natural facet widens its own part (`_fold_facets_for_federation`).
+    _strategy = row.get("search_strategy") if isinstance(row.get("search_strategy"), dict) else {}
+    pubmed_widen = (str(_strategy.get("input_kind") or "").strip().lower() != "boolean"
+                    and " ".join(pubmed.split()) != " ".join(general.split()))
     combinator = row.get("combinator") if row.get("combinator") in ("union", "intersection") else "union"
     skipped: list[str] = []
     untranslated: list[str] = []
@@ -2658,7 +2727,8 @@ def _federated_queries(row: dict, general: str | None = None, pubmed: str | None
               f'search writes one with the model and adds it to this query' for t in untranslated]
              + [f'OR facet sent to no database, too long for the query: "{_facet_label(t)}" '
                 f'(matched in the library only)' for t in skipped])
-    return {"general": general, "pubmed": pubmed, "source": source, "facets": n_facets,
+    return {"general": general, "pubmed": pubmed, "pubmed_widen": pubmed_widen,
+            "source": source, "facets": n_facets,
             "and_facets": n_and, "skipped": skipped, "untranslated": untranslated,
             "note": "; ".join(notes)}
 
@@ -2705,7 +2775,7 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
     row = _get_user_scenario_or_404(scenario_id)
     general, pubmed, source = _federated_boolean(row)
     fed = _federated_queries(row, general, pubmed)
-    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"])
     _note_or_facets(out, fed)
     out["scenario_id"] = scenario_id
     # Which text was planned, so a screen never implies the typed question was federated.
@@ -3555,7 +3625,7 @@ def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
     # The plan the next search will follow, facets included: the one the strategy tab
     # reads afterwards (`get_source_query_plan`).
     fed = _federated_queries(row, general, pubmed)
-    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"])
     _note_or_facets(out, fed)
     # A question written from the PREVIOUS strategy still answers that one. The screen says
     # so and offers to write another: regenerating here would overwrite a sentence the
@@ -3886,19 +3956,34 @@ def _url_source_fits_whole(name: str, rendered: str) -> bool:
 #: folded with the scenario's facets as the populate folds it (the plan and the panel
 #: used to read the main boolean alone). `tests/test_the_live_panel_says_what_it_did.py`
 #: runs the populate and pins what it sends against the plan's route and the panel's route.
-def pubmed_source_query(boolean: str, pubmed: str | None = None) -> str:
+def pubmed_source_query(boolean: str, pubmed: str | None = None,
+                        widen: bool | None = None) -> str:
     """The query PubMed receives, before its year bounds and its preprint exclusion
     (`pubmed_source_term`): the strategy's PubMed variant (else the boolean), OR the
     portable boolean (field tags stripped) when that is a real boolean the variant does not
-    already contain. The search's recall fix: a MeSH variant alone found 35 records where
-    the same boolean pasted on PubMed's site found 306. Whatever the length: eutils takes a
-    long query in a POST body.
+    already contain. Whatever the length: eutils takes a long query in a POST body.
+
+    The OR is the recall fix for a PubMed variant the MODEL wrote: a MeSH translation of a
+    question found 35 records where the same boolean pasted on PubMed's site found 306.
+    It is never applied to a strategy a REVIEWER wrote (`widen` False): PubMed searches the
+    untagged copy in all fields, which turned a validated strategy into another one.
+    Measured on 5 November 2026 on a pasted systematic-review strategy, from 2015, without
+    preprints: 14,296 records as written, 55,492 with the OR. A review reports the strategy
+    it ran, so PubMed runs the one it was given. `widen` None: the variant is the model's
+    when it differs from the general strategy (a pasted strategy is both at once,
+    character for character, `_finish_strategy`); the populate passes what it knows
+    (`_pubmed_written_by_model`).
 
     Both halves as the search READS them (`_boolean_as_read`): a phrase in single quotes is
     sent in double quotes, the only phrase syntax PubMed knows, and an unbalanced
     parenthesis is balanced the way the local re-match reads it, so PubMed and the library
     answer the same query. A well-formed strategy is sent character for character. PURE."""
     pm = _boolean_as_read(pubmed or boolean or "")
+    if widen is None:
+        widen = bool((pubmed or "").strip()) and \
+            " ".join((pubmed or "").split()) != " ".join((boolean or "").split())
+    if not widen:
+        return pm
     portable = _portable_boolean(boolean or "")
     if portable and _looks_boolean(portable) and pm and portable not in pm:
         return f"({pm}) OR ({portable})"
@@ -4035,7 +4120,8 @@ def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
 #: the search it previews (OpenAlex got eight keywords where the search sends the clean
 #: boolean; no year bounds nor preprint exclusion for PubMed; preprints searched although
 #: the filters excluded them).
-def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict | None = None) -> dict[str, dict]:
+def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict | None = None,
+                        widen: bool | None = None) -> dict[str, dict]:
     """For each live source: the query it receives (`query`), how the search derives that
     source's query (`how`: `whole`, `parts`, `reduced`, `keywords`, `skipped`), and `note`.
     PURE: no network, no database.
@@ -4057,7 +4143,7 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
     lo, hi = pubmed_year_bounds(filters)
     out: dict[str, dict] = {}
     # PubMed: the populate's union, its year bounds and its preprint exclusion.
-    pm = pubmed_source_term(pubmed_source_query(boolean, pubmed), lo, hi, no_preprints)
+    pm = pubmed_source_term(pubmed_source_query(boolean, pubmed, widen=widen), lo, hi, no_preprints)
     out["PubMed"] = {"query": pm, "how": "whole", "years": [lo, hi], "preprints_excluded": no_preprints}
     # OpenAlex: what the search sends when that is one query OpenAlex accepts.
     oa = openalex_source_query(boolean, plain=plain)
@@ -4099,7 +4185,7 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
     return out
 
 
-def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
+def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | None = None) -> list[dict]:
     """For each source, what it will receive of `boolean`, and why.
 
     `how` is one of: `whole` (the query as written), `body` (whole, in the request body, so
@@ -4138,7 +4224,9 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
             # own PubMed variant when there is one, OR-ed with the portable boolean, as the
             # search sends it (`pubmed_source_query`). Its year bounds and the preprint
             # exclusion are appended per slice at search time (`pubmed_source_term`).
-            sent = pubmed_source_query(boolean, pubmed) if name == "pubmed" else (clean or portable)
+            sent = (pubmed_source_query(boolean, pubmed, widen=widen) if name == "pubmed"
+                    else (core_source_query(boolean) or clean or portable) if name == "core"
+                    else (clean or portable))
             row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
             # A PubMed variant of its own that PubMed cannot read (a quote left open makes the
             # whole query find nothing): said before the search, which checks it against the

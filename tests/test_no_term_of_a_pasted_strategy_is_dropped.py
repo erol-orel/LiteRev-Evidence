@@ -124,7 +124,9 @@ def test_every_planned_query_carries_the_mpox_block():
 ])
 def test_a_well_formed_query_is_sent_character_for_character(query):
     assert S._boolean_as_read(query) == query
-    assert S.pubmed_source_query(query, query) in (query, f"({query}) OR ({S._portable_boolean(query)})")
+    # A pasted strategy is the reviewer's: PubMed receives it as written, never widened.
+    assert S.pubmed_source_query(query, query) == query
+    assert S.pubmed_source_query(query, query, widen=False) == query
 
 
 def test_a_malformed_string_is_asked_again_and_a_well_formed_one_keeps_its_cache():
