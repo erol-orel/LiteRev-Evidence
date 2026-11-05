@@ -1305,6 +1305,38 @@ a run goes (the pipeline's extraction step after its full-text step settled a ne
 is queued on it (`status = running`, `queued`) and run by the same job once the current pass ends:
 the article that became readable after the last listing is not left to nobody.
 
+**One click is carried to its end.** A job lives in memory and ends at the first thing that stops
+it: the daily cost ceiling, a streak of `TRANSIENT_STREAK_LIMIT` (4) provider failures, an API
+restart (every merge deploys), or its list read to the end with papers failed (a job calls a paper
+once, above). What was left used to wait for a second click ("it leaves out some articles and only
+retrieves them after I ask again", ISS, November 2026). A run started with the button
+(`POST /user-scenarios/{id}/extraction/run`) is now written on the scenario
+(`scenario_settings.extraction_request`: the request, `stop`, `reason`, `remaining`, `resume_at`,
+`resumes`, `gave_up`), before the job starts, and also when no call can start now (`paused` or
+`scores_stale`, the answer's `request` says when it starts). When the job ends, `_settle_request`
+clears it if nothing is left for it (`n_pending`, or `n_upgradable` for a re-read), else records
+why it stopped and when it resumes: the ceiling at the next midnight in Geneva
+(`budget_resets_at`), the brake and a stale scoring question at every look (the start refuses them
+for free), anything else (an outage, failed papers, an error, a subset that kept moving) after 5
+minutes doubled per resume that extracted nothing (`EXTRACTION_RESUME_WAIT_S`, at most 6 h). The
+background worker (`resume_requested_extractions`, every `EXTRACTION_RESUME_EVERY_S`, 60 s, the
+first a minute after the start so the claims of a cut process are released first) starts the due
+requests again, with `persist="resume"`; a request whose job a restart cut (no `stop`, no job in
+memory) resumes at the first look. A resume pays only what is left, under the rules above: a paper
+that keeps failing is tried once per job and three times in all, then given up, and the request
+ends. After `EXTRACTION_MAX_RESUMES` (5) resumes in a row that extracted nothing the request stops
+resuming (`gave_up`) until the next click; the ceiling, the brake and a stale question never count
+toward that. `POST /user-scenarios/{id}/extraction/stop` ends it (a running job claims no further
+paper, `job.stopped = cancelled`). Not carried: a run capped by `max_articles` or by a positive
+`EXTRACTION_MAX_ARTICLES` (resuming it batch after batch would lift the operator's cap), the
+background follow-up's `only_ids` runs, and the pipeline's extraction step, which keeps the
+pipeline's own relaunch rules (section 4). The reason of each failed call is on the paper
+(`literature_document.extraction_error`, `kind: words`, redacted, cleared by a success): the
+status counts `n_failing` (failed, attempts left) and `failure_kinds` (failed and given up, by
+kind: `timeout`, `cut_off`, `unavailable`, `declined`, `cut_twice`, `unreadable`, `error`), the
+article list carries `error_kind` and `error`, and the panel says "X of Y relevant articles
+extracted, Z queued, W failed" with the reasons, and what the request waits for.
+
 **A scoring question changed.** `PUT /user-scenarios/{id}/scoring-question` rescores nothing and
 dates no move: until a full score pass answers the new question, the relevant subset is still the
 old question's, and a run paid for all of it (the bill's articles that no scenario counted as

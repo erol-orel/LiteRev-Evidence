@@ -1,7 +1,7 @@
 import React from "react";
 import {
   AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Download, Loader2,
-  RotateCcw, Sparkles, Table2,
+  RotateCcw, Sparkles, Square, Table2,
 } from "lucide-react";
 import { currentLang, useI18n } from "../i18n/LanguageProvider";
 import { DATE_TIME, formatDate } from "../lib/formatDate";
@@ -13,13 +13,14 @@ import type { Detail } from "./ObservationPanel";
 import { ReviewSummaryCard } from "./ReviewSummaryCard";
 import {
   errorText, extractionExportUrl, extractionItemExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction,
-  fetchExtractionDigest, fetchExtractionStatus, hasApiKey, reverifyExtractionQuotes, startExtraction,
+  fetchExtractionDigest, fetchExtractionStatus, hasApiKey, reverifyExtractionQuotes, startExtraction, stopExtraction,
 } from "../lib/api";
 import type {
   ExtractionArticle, ExtractionArticlesResponse, ExtractionDigest, ExtractionObservation, ExtractionStatus,
 } from "../lib/api";
 import { COVERAGE_KEYS, SHEET_KEYS, filterArticles, listProgressKey, quotesToCheck, share, shouldReloadList, sortArticles } from "../lib/extraction";
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
+import { FAILURE_KINDS, failureReasons, requestActive, requestSentence, tallyLine } from "../lib/extractionProgress";
 import type { CoverageKey, ExtractionFilter, ExtractionSort, ItemMode } from "../lib/extraction";
 import { KeyedDownloadLink } from "./KeyedDownloadLink";
 import { ArticleIdChip } from "./ArticleIdChip";
@@ -28,6 +29,10 @@ import { pollJob } from "../lib/poll";
 
 const PAGE = 100;
 const POLL_MS = 4000;
+/** After a request's resume time, the server's worker looks every minute: read the status again
+ *  a little after that, and never wait more than half an hour between two reads. */
+const RESUME_LOOK_MS = 75_000;
+const RESUME_LOOK_MAX_MS = 30 * 60_000;
 
 /** Structured extraction: what each relevant paper reports, in the review template's shape,
  *  with the exact quote behind every value. Counts always say out of how many papers. */
@@ -125,6 +130,21 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- t: the notice reads the language of the moment; a change of language does not restart the poll
   }, [running, scenarioId, reload]);
 
+  // A request waiting to resume: the server starts it again by itself (at `resume_at`, or at its
+  // next look, every minute), so a page left open reads the status once more a little after
+  // that moment, at most every 30 minutes; the poll above takes over when the run has started.
+  const awaitingResume = !!status && !status.running && requestActive(status);
+  const resumeAt = status?.request?.resume_at ?? null;
+  React.useEffect(() => {
+    if (!awaitingResume) return;
+    const at = resumeAt ? new Date(resumeAt).getTime() : 0;
+    const delay = Math.min(Math.max(at - Date.now(), 0) + RESUME_LOOK_MS, RESUME_LOOK_MAX_MS);
+    const id = window.setTimeout(() => {
+      fetchExtractionStatus(scenarioId).then(setStatus).catch(() => undefined);
+    }, delay);
+    return () => window.clearTimeout(id);
+  }, [awaitingResume, resumeAt, status, scenarioId]);
+
   const run = async (retryGivenUp = false, rereadFulltext = false) => {
     if (!status) return;
     // A run started here first fetches the full texts the waiting articles need, then reads
@@ -139,11 +159,26 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
     try {
       const r = await startExtraction(scenarioId, retryGivenUp, rereadFulltext);
       if (r.status === "no_llm") setNotice(T("runNoLlm"));
-      else if (r.status === "paused") setNotice(T("runPaused").replace("{reason}", pauseReasonText(r.reason, t)));
+      // Paused with a request kept: the server starts it by itself when calls are allowed
+      // again, and the refreshed status says when. Without one, nothing was started.
+      else if (r.status === "paused" && !r.request) setNotice(T("runPaused").replace("{reason}", pauseReasonText(r.reason, t)));
       // `scores_stale` included: the refreshed status carries the date, and the panel says it.
       else setStatus(await fetchExtractionStatus(scenarioId));
     } catch (e) {
       setNotice(`${T("runFailed")} ${errorText(e)}`);
+    }
+  };
+
+  // A request is carried to its end by the server: stopping it is the only way to end it early.
+  const stop = async () => {
+    if (!window.confirm(T("confirmStop"))) return;
+    setNotice(null);
+    try {
+      const r = await stopExtraction(scenarioId);
+      setNotice(r.status === "stopping" ? T("stopping") : T("stopped"));
+      setStatus(await fetchExtractionStatus(scenarioId));
+    } catch (e) {
+      setNotice(`${T("stopFailed")} ${errorText(e)}`);
     }
   };
 
@@ -214,6 +249,9 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
 
   const extracted = status.n_extracted;
   const progress = share(extracted, status.n_relevant);
+  const reasons = failureReasons(status, T);
+  const requestText = requestSentence(status, T, (iso) => formatDate(iso, lang, DATE_TIME));
+  const carried = !!status.request;
   const toCheck = list.articles.reduce((n, a) => n + quotesToCheck(a), 0);
   const sheetName = (k: string) => T(`sheet.${k}`);
 
@@ -232,13 +270,13 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
       {/* Stats */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         {[
-          { label: T("statRelevant"), value: status.n_relevant, color: "text-white" },
+          { label: T("statRelevant"), value: status.n_relevant, color: "text-white", hint: T("tallyHint") },
           { label: T("statExtracted"), value: extracted, color: "text-brand-300" },
           { label: T("statFulltext"), value: status.n_from_fulltext, color: "text-brand-300" },
           { label: T("statAbstract"), value: status.n_from_abstract, color: status.n_from_abstract ? "text-gold-400" : "text-white/50" },
           { label: T("statRows"), value: status.n_observations, color: "text-white" },
-        ].map((s) => (
-          <div key={s.label} className="rounded-2xl border border-white/5 bg-white/3 p-3 text-center">
+        ].map((s: { label: string; value: number; color: string; hint?: string }) => (
+          <div key={s.label} title={s.hint} className="rounded-2xl border border-white/5 bg-white/3 p-3 text-center">
             <div className={`text-xl font-bold ${s.color}`}>{s.value.toLocaleString()}</div>
             <div className="text-[10px] text-muted mt-0.5">{s.label}</div>
           </div>
@@ -269,6 +307,21 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
           <div className="h-2 bg-white/5 rounded-full overflow-hidden">
             <div className="h-full bg-brand-500 rounded-full transition-all" style={{ width: `${progress}%` }} />
           </div>
+          {/* X of Y relevant extracted, Z queued, W failed: the coverage below counts out of X,
+              and this says where the other relevant papers are. */}
+          <p className="mt-1.5 text-[11px] text-white/70" title={T("tallyHint")} data-testid="extraction-tally">
+            {tallyLine(status, T)}
+          </p>
+          {reasons && (
+            <p className="text-[10px] text-muted" data-testid="extraction-failures">
+              {T("failureReasons").replace("{list}", reasons)}
+              {(status.n_failing ?? 0) > 0 && " " + T("failingRetry").replace("{n}", String(status.n_failing))}
+            </p>
+          )}
+          {/* The request is carried to its end by the server: why it waits, and when it resumes. */}
+          {requestText && (
+            <p className="text-[10px] text-amber-300/80" data-testid="extraction-request">{requestText}</p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {status.running ? (
@@ -307,6 +360,12 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
               <CheckCircle2 size={12} />{T("runNothing")}
             </span>
           )}
+          {(status.running || requestActive(status)) && hasApiKey() && (
+            <button onClick={stop} title={T("stopHint")}
+              className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] text-white/70 hover:bg-white/10 transition">
+              <Square size={11} />{T("stop")}
+            </button>
+          )}
           {extracted > 0 && (["xlsx", "csv"] as const).map((f) => (
             <KeyedDownloadLink key={f} href={extractionExportUrl(scenarioId, f)}
               className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] text-white/70 hover:bg-white/10 transition">
@@ -329,14 +388,14 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         {notice && <p className="text-[11px] text-rose-300">{notice}</p>}
         {recheck.text && <p className="text-[10px] text-white/50">{recheck.text}</p>}
         {/* A run that stopped early because the provider looked down: no article was charged for it. */}
-        {status.job?.paused && !status.running && (
+        {status.job?.paused && !status.running && !carried && (
           <p className="text-[10px] text-amber-300/80">
             {ceilingSentence(status.job.paused, t, "scenarioDetail.extraction.pausedCeiling")
               ?? T("pausedProvider").replace("{reason}", pauseReasonText(status.job.paused, t))}
           </p>
         )}
         {/* A restart cut the run: its start is recorded, its end never was, no job runs. */}
-        {status.interrupted && !status.running && (
+        {status.interrupted && !status.running && !carried && (
           <p className="text-[10px] text-amber-300/80">{T("interrupted")}</p>
         )}
         {status.n_given_up > 0 && (
@@ -419,7 +478,9 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h4 className="text-xs font-semibold text-white/80 uppercase tracking-wider">{T("coverageTitle")}</h4>
-                <p className="text-[10px] text-muted mt-0.5">{T("coverageHint").replace("{n}", String(extracted))}</p>
+                <p className="text-[10px] text-muted mt-0.5">
+                  {T("coverageHint").replace("{n}", String(extracted)).replace("{relevant}", String(status.n_relevant))}
+                </p>
               </div>
               {/* Every card at once: one sheet per item, the server reading every extracted paper. */}
               <ItemExportMenu scenarioId={scenarioId} item="all" />
@@ -526,7 +587,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         <input type="text" placeholder={T("searchPlaceholder")} aria-label={T("searchPlaceholder")} value={search} onChange={(e) => setSearch(e.target.value)}
           className="flex-1 min-w-[200px] rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-brand-500/50" />
         <div className="flex flex-wrap gap-1">
-          {(["all", "extracted", "pending", "quote_missing", "to_review", "conflict"] as const).map((f) => (
+          {(["all", "extracted", "pending", "failed", "quote_missing", "to_review", "conflict"] as const).map((f) => (
             <button key={f} onClick={() => setFilter(f)} aria-pressed={filter === f}
               className={`px-2.5 py-1.5 rounded-lg text-[10px] font-medium transition ${
                 filter === f ? "bg-pill text-onpill font-semibold" : "text-white/60 hover:text-white hover:bg-white/8"}`}>
@@ -585,6 +646,13 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                       {a.source === "fulltext" && <span className="rounded-md bg-brand-500/10 border border-brand-500/20 px-1.5 py-0.5 text-brand-300">{T("sourceFulltext")}</span>}
                       {a.source === "abstract" && <span className="rounded-md bg-gold-400/10 border border-gold-400/20 px-1.5 py-0.5 text-gold-400">{T("sourceAbstract")}</span>}
                       {!a.source && <span className="text-faint">{T("sourceNone")}</span>}
+                      {/* Why its last call failed, the provider's words on hover. */}
+                      {a.error_kind && (
+                        <span title={a.error ?? undefined}
+                          className="ml-1 rounded-md bg-rose-500/10 border border-rose-500/20 px-1.5 py-0.5 text-rose-300">
+                          {T(`failureShort.${(FAILURE_KINDS as readonly string[]).includes(a.error_kind) ? a.error_kind : "error"}`)}
+                        </span>
+                      )}
                       {a.text_truncated && <span className="ml-1 text-faint" title={T("textTruncated")}>…</span>}
                       {a.condensed && <span className="ml-1 text-gold-300/80" title={T("condensed")}>{T("condensedShort")}</span>}
                     </td>

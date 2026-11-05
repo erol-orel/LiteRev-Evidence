@@ -1050,8 +1050,14 @@ DEFAULT_BUDGET_TIMEZONE = "Europe/Zurich"
 
 #: The words every refusal by the ceiling starts with. The interface recognises the
 #: ceiling's reason by them and says it in its own language (frontend/src/lib/llmPause.ts),
-#: so they do not change without that file.
-COST_CEILING_MARKER = "daily OpenAI budget reached"
+#: so they do not change without that file. The ceiling counts the chat calls of both
+#: providers since #423, so it is the LLM budget, no longer OpenAI's: a raw reason shown as
+#: the server wrote it named the wrong provider. Not "daily LLM budget reached", the start of
+#: the token budget's refusal (`LLMTokenBudgetReached`), which would then read as the ceiling.
+COST_CEILING_MARKER = "daily LLM cost budget reached"
+#: The words of the ceiling's refusal before that: a reason stored then (a pipeline's step, a
+#: pause, a job's `paused`) still reads as the ceiling's.
+LEGACY_COST_CEILING_MARKERS = ("daily OpenAI budget reached",)
 
 _warned: set[str] = set()
 _warned_lock = threading.Lock()
@@ -1618,7 +1624,7 @@ def is_cost_ceiling_reason(reason: object) -> bool:
     """True for the ceiling's refusal, or a reason that reports it (a paused job, the pause of
     the application after it)."""
     return isinstance(reason, LLMCostCeilingReached) or (
-        isinstance(reason, str) and COST_CEILING_MARKER in reason)
+        isinstance(reason, str) and any(m in reason for m in (COST_CEILING_MARKER, *LEGACY_COST_CEILING_MARKERS)))
 
 
 # ── recording ────────────────────────────────────────────────────────────────

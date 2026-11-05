@@ -16,7 +16,7 @@ export function share(n: number, d: number): number {
   return Math.max(0, Math.min(100, Math.round((n / d) * 100)));
 }
 
-export type ExtractionFilter = "all" | "extracted" | "pending" | "quote_missing" | "to_review" | "conflict";
+export type ExtractionFilter = "all" | "extracted" | "pending" | "failed" | "quote_missing" | "to_review" | "conflict";
 export type ItemMode = "reports" | "missing";
 export type ExtractionSort = "year" | "rows" | "quotes";
 
@@ -39,6 +39,8 @@ export function filterArticles(articles: ExtractionArticle[], v: ExtractionView)
   return articles.filter((a) => {
     if (v.filter === "extracted" && !a.has_extraction) return false;
     if (v.filter === "pending" && a.has_extraction) return false;
+    // Failed: its last call failed (a reason is recorded), whether it has attempts left or not.
+    if (v.filter === "failed" && !a.error_kind) return false;
     if (v.filter === "quote_missing" && quotesToCheck(a) === 0) return false;
     if (v.filter === "to_review" && !(a.has_extraction && a.n_observations > (a.n_reviewed ?? 0))) return false;
     if (v.filter === "conflict" && !((a.n_conflict ?? 0) > 0)) return false;

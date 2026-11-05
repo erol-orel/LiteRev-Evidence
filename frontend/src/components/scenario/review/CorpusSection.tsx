@@ -15,6 +15,7 @@ import {
   type CorpusCounts,
 } from "../../../lib/api";
 import { pollJob } from "../../../lib/poll";
+import { relevantFormula } from "../../../lib/extractionProgress";
 import { useResourceCache } from "../../../lib/scenarioResource";
 import { scoresWrittenMark } from "../../../lib/scoresWritten";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu } from "../shared";
@@ -855,7 +856,8 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
                 alors qu'elles en lisaient 190. Le vrai nombre vient du serveur : le
                 déduire d'une soustraction oubliait les articles repêchés sous le seuil. */}
             {n.relevant !== n.above_threshold && (
-              <span className="rounded-full bg-gold-400/10 border border-gold-400/30 px-3 py-1 text-[10px] font-semibold text-gold-300">
+              <span title={relevantFormula(n, t) ?? undefined}
+                className="rounded-full bg-gold-400/10 border border-gold-400/30 px-3 py-1 text-[10px] font-semibold text-gold-300">
                 {t("scenarioDetail.corpus.relevantUsed").replace("{n}", n.relevant.toLocaleString())}
               </span>
             )}
@@ -919,6 +921,14 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             </button>
           </div>
         </div>
+        {/* "1191 above the threshold" and "414 feed the analyses" side by side read as a
+            contradiction (ISS): the terms between them, as the server counts them. */}
+        {n.relevant !== n.above_threshold && relevantFormula(n, t) && (
+          <p className="text-[10px] text-muted" title={t("scenarioDetail.corpus.relevantFormulaHint")}
+            data-testid="relevant-formula">
+            {relevantFormula(n, t)}.
+          </p>
+        )}
 
         {showImport && (
           <ImportDecisionsPanel
