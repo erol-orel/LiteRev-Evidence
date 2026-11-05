@@ -1511,6 +1511,8 @@ SCENARIO_SETTINGS_COPY: dict[str, str] = {
     # The original's extraction passes: dated, they make the background follow-up start
     # extractions nobody asked for in the copy (pipeline.follow_up_fulltext_errors).
     "extraction_started_at": "never", "extraction_finished_at": "never",
+    # A pending extraction request is the original reviewer's: the copy starts with none.
+    "extraction_request": "never",
 }
 
 
