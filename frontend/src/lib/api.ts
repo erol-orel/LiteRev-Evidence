@@ -1322,6 +1322,12 @@ export interface ScenarioPrisma {
     /** Among those slices, the single years still over 10,000, with what they announced:
      *  only their 10,000 most relevant could be read. */
     year_slices_capped?: Record<string, Record<string, number>>;
+    /** The sources searched with the general strategy because the one the model wrote for
+     *  them found fewer records (PubMed): what that one found (`first_found`), what PubMed
+     *  said of it (`detail`), and what was sent instead (`sent`, `found`). */
+    query_fallbacks?: Record<string, {
+      why: string; detail?: string; first?: string; first_found?: number; sent: string; found: number;
+    }>;
     /** "populate" = sources were searched; "rebuild" = the boolean query was replayed
      *  over the local library and nothing was searched. The panel called both a search. */
     method?: string;

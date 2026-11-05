@@ -401,7 +401,8 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                       // et diagnostiquer « openalex : échec » demandait les journaux du
                       // serveur.
                       title={[outcomes[src] ? t(`scenarioDetail.prisma.outcome.${outcomes[src]}`) : null,
-                              ident.source_error_reasons?.[src] || null]
+                              ident.source_error_reasons?.[src] || null,
+                              ident.query_fallbacks?.[src]?.detail || null]
                         .filter(Boolean).join(" : ") || undefined}
                       className={`rounded px-2 py-0.5 text-[10px] font-mono ${outcomeStyle(outcomes[src])}`}>
                   {SOURCE_LABELS_MAP[src] ?? src.toUpperCase()} {cnt.toLocaleString()}
@@ -414,6 +415,13 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                   {outcomes[src] && !SEARCHED.has(outcomes[src])
                     ? ` · ${t(`scenarioDetail.prisma.outcome.${outcomes[src]}`)}`
                     : ""}
+                  {/* Beside the count, what it answers when it is not the whole strategy:
+                      a reduced form (an API limit), or the general strategy searched in
+                      place of the model's variant. A count alone read as the strategy's. */}
+                  {(ident.keyword_fallback_sources ?? []).includes(src)
+                    ? ` · ${t("scenarioDetail.prisma.reducedChip")}` : ""}
+                  {ident.query_fallbacks?.[src]
+                    ? ` · ${t("scenarioDetail.prisma.generalStrategyChip")}` : ""}
                 </span>
               ))}
             </div>
@@ -474,6 +482,20 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                 .replace("{sources}", keptBecause.map((s) => SOURCE_LABELS_MAP[s] ?? s).join(", "))}
             </p>
           )}
+          {/* A source searched with the general strategy because the one the model wrote
+              for it found less (PubMed): its count answers that strategy, said here and
+              not folded with the method notes. */}
+          {Object.entries(ident.query_fallbacks ?? {}).map(([src, fb]) => (
+            <p key={`fallback-${src}`} data-testid="query-fallback"
+               className="text-[10px] text-amber-300/80 pt-1 leading-relaxed break-words">
+              {t("scenarioDetail.prisma.queryFallbackNote")
+                .replace("{source}", SOURCE_LABELS_MAP[src] ?? src)
+                .replace("{first}", num(fb.first_found).toLocaleString())
+                .replace("{detail}", fb.detail ? ` (${fb.detail})` : "")
+                .replace("{found}", num(fb.found).toLocaleString())
+                .replace("{sent}", fb.sent)}
+            </p>
+          ))}
           {/* ── Les notes de MÉTHODE, repliées ───────────────────────────────────
               Comment la recherche a été faite : plafonds atteints, champs interrogés,
               requêtes découpées, tranches d'années, préprints, repli mots-clés, date.
