@@ -254,9 +254,9 @@ export function ScenariosView({
       }`}>
         {/* The whole header opens the card for a mouse; the keyboard and a screen reader use
             the chevron button at its end, which says what it does and whether it is open. */}
-        {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- a mouse shortcut for the chevron button below */}
         {/* On a phone the actions go under the title: eight buttons beside it scrolled the
             page sideways at 390 px once Rename and Duplicate joined them. */}
+        {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- a mouse shortcut for the chevron button below */}
         <div
           className="flex flex-wrap sm:flex-nowrap items-start gap-3 cursor-pointer"
           onClick={() => setExpandedId(isExpanded ? null : scenario.id)}
