@@ -14,7 +14,7 @@ from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import app, coded, engine, logger, require_api_key
 from .scenario_store import _get_scenario_threshold, relevant_gate_tail_sql
 from .model_data import _get_model_spec
 
@@ -134,11 +134,12 @@ def _finite(name: str, value, *, low: float = 0.0, high: float | None = None,
     try:
         v = float(value)
     except (TypeError, ValueError):
-        raise HTTPException(status_code=422, detail=f"{name} : nombre attendu.") from None
+        raise HTTPException(status_code=422, detail=coded("seir_number_expected", f"{name} : nombre attendu.", name=name)) from None
     if not math.isfinite(v) or v < low or (strict_low and v == low) or (high is not None and v > high):
         _range = f"]{low:g}" if strict_low else f"[{low:g}"
         _range += f", {high:g}]" if high is not None else ", +inf["
-        raise HTTPException(status_code=422, detail=f"{name} : nombre fini dans {_range} attendu.")
+        raise HTTPException(status_code=422, detail=coded("seir_out_of_range", f"{name} : nombre fini dans {_range} attendu.",
+                                                         name=name, range=_range))
     return v
 
 
@@ -147,7 +148,7 @@ def _check_projection_inputs(population, initial_infected, overrides) -> None:
     pop = _finite("population", population, low=0.0, high=SEIR_POPULATION_MAX, strict_low=True)
     i0 = _finite("initial_infected", initial_infected, low=0.0, high=SEIR_POPULATION_MAX)
     if pop is not None and i0 is not None and i0 > pop:
-        raise HTTPException(status_code=422, detail="initial_infected : au plus la population.")
+        raise HTTPException(status_code=422, detail=coded("seir_initial_infected", "initial_infected : au plus la population."))
     for name, ov in (overrides or {}).items():
         if isinstance(ov, dict):
             for k in ("value", "ci_low", "ci_high"):
@@ -303,7 +304,8 @@ def _seir_projection_payload(
     except (ValueError, ArithmeticError) as e:
         # Des paramètres que le simulateur refuse (un intervalle inversé, une durée nulle) :
         # la saisie est en cause, pas le serveur. C'était un 500 (audit A6-07).
-        raise HTTPException(status_code=422, detail=f"Projection impossible avec ces paramètres : {e}") from e
+        raise HTTPException(status_code=422, detail=coded("seir_projection_failed", f"Projection impossible avec ces paramètres : {e}",
+                                                         error=str(e)[:200])) from e
 
     d0 = None
     if start_date:
@@ -530,7 +532,7 @@ def post_seir_observed(scenario_id: str, payload: SeirObservedIn,
         try:
             rows = data_connectors.fetch_series(payload.connector_id, prm)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"connecteur: {e}") from e
+            raise HTTPException(status_code=400, detail=coded("connector_failed", f"connecteur: {e}", error=str(e)[:200])) from e
         for r in rows:
             v = seir_model._num_or_none(r.get(payload.connector_variable))
             if v is not None and r.get("date"):
@@ -579,7 +581,7 @@ def post_seir_calibrate(scenario_id: str, payload: SeirCalibrateIn,
     import seir_model
     obs = _get_seir_observed(scenario_id)
     if not obs or not obs.get("points"):
-        raise HTTPException(status_code=400, detail="Aucune série observée attachée à ce scénario.")
+        raise HTTPException(status_code=400, detail=coded("seir_no_observed", "Aucune série observée attachée à ce scénario."))
     spec = _get_model_spec(scenario_id) or {}
     epi = spec.get("epidemic_parameters") or {}
     eff = {k: dict(v) for k, v in (epi.get("params") or {}).items() if isinstance(v, dict)}
@@ -597,6 +599,7 @@ def post_seir_calibrate(scenario_id: str, payload: SeirCalibrateIn,
     al = seir_model.align_observed(obs["points"])
     fit = seir_model.calibrate_to_observed(al["points"], base, column=col, days=payload.days)
     if not fit.get("ok"):
-        raise HTTPException(status_code=400, detail=fit.get("reason", "calibration impossible"))
+        raise HTTPException(status_code=400, detail=coded("seir_calibration_failed", fit.get("reason", "calibration impossible"),
+                                                         error=fit.get("reason")))
     fit["literature_r0"] = base.get("r0")
     return fit

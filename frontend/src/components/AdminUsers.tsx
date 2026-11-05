@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Copy, KeyRound } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
+import { DATE_TIME, formatDate } from "../lib/formatDate";
 import {
   AdminKeyRefused,
   AdminNotConfigured,
@@ -20,7 +21,7 @@ import {
  *  the scenarios it creates or that the owner hands it, and the owner's key sees everything.
  *  A key is shown once, in the answer to its creation; the server keeps its hash only. */
 export function AdminUsers() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const U = (k: string, vars?: Record<string, string | number>) => {
     let s = t(`admin.users.${k}`);
     for (const [name, v] of Object.entries(vars ?? {})) s = s.replace(`{${name}}`, String(v));
@@ -104,7 +105,7 @@ export function AdminUsers() {
           onChange={(e) => setEmail(e.target.value)}
           className="min-w-0 flex-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-white" />
         <label className="inline-flex items-center gap-1 text-white/70" title={U("readOnlyHint")}>
-          <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
+          <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} className="accent-brand-500" />
           {U("readOnly")}
         </label>
         <button type="submit" disabled={!name.trim() || busy}
@@ -116,7 +117,7 @@ export function AdminUsers() {
         <div className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2">
           <p className="text-amber-200">{U("keyOnce", { name: issued.name })}</p>
           <div className="flex items-center gap-2">
-            <code className="min-w-0 flex-1 break-all rounded bg-black/20 px-2 py-1 text-white">{issued.key}</code>
+            <code className="min-w-0 flex-1 break-all rounded bg-white/5 px-2 py-1 text-white">{issued.key}</code>
             <button type="button"
               onClick={() => { void navigator.clipboard?.writeText(issued.key); setCopied(true); }}
               className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-white/80">
@@ -133,15 +134,15 @@ export function AdminUsers() {
             <li key={u.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5">
               <span className="font-medium text-white">{u.name}</span>
               {u.email && <span className="text-white/50">{u.email}</span>}
-              <code className="text-white/40">{u.key_prefix}…</code>
+              <code className="text-muted">{u.key_prefix}…</code>
               {u.read_only && (
                 <span className="rounded border border-sky-500/40 px-1.5 text-sky-300" title={U("readOnlyHint")}>
                   {U("readOnlyBadge")}
                 </span>
               )}
               <span className="text-white/50">{U("scenarios", { n: u.scenarios })}</span>
-              <span className="text-white/40">
-                {u.last_used_at ? U("lastUsed", { when: new Date(u.last_used_at).toLocaleString() }) : U("never")}
+              <span className="text-muted">
+                {u.last_used_at ? U("lastUsed", { when: formatDate(u.last_used_at, lang, DATE_TIME) }) : U("never")}
               </span>
               {u.revoked_at ? (
                 <span className="ml-auto text-rose-300">{U("revoked")}</span>

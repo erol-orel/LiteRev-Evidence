@@ -147,7 +147,7 @@ export function SettingRow({ setting: s, context, busy, error, onSave, onReset, 
         )}
       </div>
 
-      <p className="mt-1 text-[10px] text-white/40">
+      <p className="mt-1 text-[10px] text-muted">
         {s.min != null && s.max != null && (
           <>{T("bounds").replace("{min}", formatSettingValue(s, s.min, onOff)).replace("{max}", formatSettingValue(s, s.max, onOff))} · </>
         )}
@@ -196,7 +196,7 @@ function ChangeLine({ change, settings, timeZone }: { change: LimitChange; setti
     : t("admin.limits.historySet").replace("{name}", label).replace("{old}", fmt(change.old)).replace("{new}", fmt(change.new));
   return (
     <li className="flex gap-2 text-[11px] text-white/65">
-      <span className="shrink-0 tabular-nums text-white/40">
+      <span className="shrink-0 tabular-nums text-muted">
         {formatDay(change.changed_at, lang, timeZone)} {formatClock(change.changed_at, lang, timeZone)}
       </span>
       <span className="min-w-0 break-words">{text}</span>
@@ -220,7 +220,7 @@ export interface LimitsSectionProps {
  *  collapsed. */
 export function LimitsSection({ data, context, busyName, errors, generalError, onSave, onReset, timeZone }: LimitsSectionProps) {
   const { t } = useI18n();
-  if (!data) return <p className="text-[11px] text-white/40">{generalError ?? t("admin.loading")}</p>;
+  if (!data) return <p className="text-[11px] text-muted">{generalError ?? t("admin.loading")}</p>;
   const rows = data.settings.filter((s) => s.name !== "OPENAI_PAUSED");
   return (
     <div className="space-y-2">
@@ -236,7 +236,7 @@ export function LimitsSection({ data, context, busyName, errors, generalError, o
       <details className="rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2">
         <summary className="cursor-pointer text-[11px] font-medium text-white/70">{t("admin.limits.history")}</summary>
         {data.changes.length === 0
-          ? <p className="mt-2 text-[11px] text-white/40">{t("admin.limits.historyEmpty")}</p>
+          ? <p className="mt-2 text-[11px] text-muted">{t("admin.limits.historyEmpty")}</p>
           : <ul className="mt-2 space-y-1">{data.changes.map((c, i) => (
             <ChangeLine key={`${c.changed_at}-${i}`} change={c} settings={data.settings} timeZone={timeZone} />))}</ul>}
       </details>

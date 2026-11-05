@@ -491,7 +491,7 @@ async function shows(loc: Locator, ms = 15_000): Promise<boolean> {
  *  scenario's sections and sub-tabs in <main>. The scope matters: "Corpus" names both the
  *  corpus statistics tab of the header and the corpus sub-tab of a scenario. */
 const tabButton = (page: Page, label: string, where: "header" | "main" = "main") =>
-  page.locator(where).getByRole("button", { name: label, exact: true }).first();
+  page.locator(where).getByRole("tab", { name: label, exact: true }).first();
 
 async function openTab(page: Page, label: string, where: "header" | "main" = "main"): Promise<void> {
   const b = tabButton(page, label, where);

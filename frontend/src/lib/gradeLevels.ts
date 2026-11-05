@@ -22,9 +22,9 @@ const LEVEL_BADGE: Record<string, string> = {
   moderate: "bg-gold-500/20 text-gold-300",
   low: "bg-orange-500/20 text-orange-300",
   veryLow: "bg-rose-500/15 text-rose-300",
-  insufficient: "bg-white/10 text-white/45",
-  notApplicable: "bg-white/10 text-white/45",
-  notAssessed: "bg-white/10 text-white/40",
+  insufficient: "bg-white/10 text-muted",
+  notApplicable: "bg-white/10 text-muted",
+  notAssessed: "bg-white/10 text-muted",
 };
 
 /** The locale key of a server level, or null for a value this table does not know. */

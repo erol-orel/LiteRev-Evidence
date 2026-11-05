@@ -24,6 +24,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 from conftest import app_client as _client
+from frontend_sources import scenario_page_source
 
 SID = "usr-pico-scope-test"
 IDS = (9801, 9802, 9803, 9804)
@@ -118,6 +119,6 @@ def test_the_tab_asks_for_the_relevant_subset_and_can_ask_for_everything():
     api_ts = (root / "frontend" / "src" / "lib" / "api.ts").read_text(encoding="utf-8")
     assert 'scope: PicoScope = "relevant"' in api_ts, "the client's default is not the subset"
     assert "&scope=${scope}" in api_ts, "the scope never reaches the endpoint"
-    page = (root / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "fetchAllScenarioPico(scenarioId, 40, picoScope)" in page
     assert "corpus_total" in page, "the tab never says what it is showing out of"

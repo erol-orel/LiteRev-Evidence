@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import type { RagStreamCallbacks, ScenarioDetail } from "../lib/api";
-import { RagSection } from "./ScenarioDetailPage";
+import { RagSection } from "./scenario/RagSection";
 
 // The assistant's stream is driven by hand: the test holds the callbacks the section passes.
 const { askScenarioRagStreamFiltered, saveScenarioQuestion } = vi.hoisted(() => ({
