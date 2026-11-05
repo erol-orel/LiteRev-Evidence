@@ -15,7 +15,7 @@ requests>=2.31.0
 # `pip install -r requirements.txt`, and pip leaves an already-satisfied requirement
 # alone, so `>=1.0.0` would have kept whatever version the server happened to install
 # first. 1.99 is comfortably past both parameters.
-openai>=1.99.0
+openai>=3.42.1
 # Claude, when the admin panel's LLM_PROVIDER hands it the chat calls. Imported only by
 # claude_provider.py, inside its functions: the API boots, and every OpenAI path works, without
 # it. The floor is the release tested here: the first line to send API version 2026-10-21 (which
