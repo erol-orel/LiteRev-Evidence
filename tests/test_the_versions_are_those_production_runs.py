@@ -104,3 +104,6 @@ def test_every_workflow_install_reads_the_constraints():
     assert "pip install -r requirements-dev.txt -c constraints.txt" in ci
     # The CI Python is the server's (docs/INFRASTRUCTURE.md): the pins were frozen on it.
     assert re.search(r'python-version:\s*"3\.10"', ci)
+    # Dependabot resolves under the Python `.python-version` names: the server's, or it proposes
+    # pins that cannot install there (its first grouped run, 5 November 2026).
+    assert (ROOT / ".python-version").read_text(encoding="utf-8").strip() == "3.10"
