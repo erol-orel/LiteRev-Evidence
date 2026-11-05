@@ -13,6 +13,13 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
+    # From 2.16, httpx2 and httpcore2 publish no build for Python 3.10, the server's: a pin
+    # there cannot install (pip finds no distribution). Lift this once the server moves on.
+    ignore:
+      - dependency-name: "httpx2"
+        versions: [">=2.16"]
+      - dependency-name: "httpcore2"
+        versions: [">=2.16"]
 
   - package-ecosystem: npm
     directory: "/frontend"

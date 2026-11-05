@@ -5,7 +5,7 @@ pydantic>=2.0.0
 python-multipart>=0.0.6
 # ── Base de données ──────────────────────────────────────────────────────────
 sqlalchemy>=2.0.0
-psycopg>=3.1.0
+psycopg>=3.3.6
 # ── Clients externes / LLM ───────────────────────────────────────────────────
 requests>=2.31.0
 # The floor is not decorative. `chat.completions.create` in this SDK takes named
@@ -23,7 +23,7 @@ openai>=1.99.0
 # `output_config` (effort and format), `cache_control` and `transform_schema`. It requires Python
 # 3.10 or later, the server's version (docs/INFRASTRUCTURE.md, and the version CI tests with).
 anthropic>=2.3.0
-tiktoken>=0.5.0
+tiktoken>=0.14.0
 # ── Données & ML ─────────────────────────────────────────────────────────────
 numpy>=1.24.0
 scikit-learn>=1.2.0
