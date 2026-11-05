@@ -42,8 +42,9 @@ def get_user_scenario_screening_progress(scenario_id: str) -> dict[str, Any]:
                 -- (même base que `unique = total - duplicates`), sinon un doublon
                 -- marqué inclus/exclu faisait dépasser 100 % / rendait `pending` négatif.
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'included' THEN 1 ELSE 0 END) AS included,
-                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded' THEN 1 ELSE 0 END) AS excluded,
-                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND ({screening_status_sql('d', 'ars')} IS NULL OR {screening_status_sql('d', 'ars')} = 'pending') THEN 1 ELSE 0 END) AS pending
+                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded' THEN 1 ELSE 0 END) AS excluded
+                -- `pending` est `unique - screened`, plus bas : une colonne qui le recomptait
+                -- ici n'était pas lue (audit A4-30).
             FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid

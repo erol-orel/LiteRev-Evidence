@@ -14,12 +14,7 @@ from fastapi import Depends, HTTPException, Query
 
 from .core import _msg, app, engine, logger, require_api_key
 from .scenario_store import _get_user_scenario_or_404
-from .gesica import (
-    SCENARIO_LIVING_REVIEW_IDS,
-    _gesica_title,
-    _get_db_gesica_scenario_or_404,
-    _list_db_gesica_scenarios,
-)
+from .gesica import _gesica_title, _get_db_gesica_scenario_or_404, _list_db_gesica_scenarios
 
 # ─── Living Review Endpoints ──────────────────────────────────────────────────
 
@@ -104,23 +99,19 @@ def living_review_status(lang: str | None = Query(None)):
                     if running else
                     _msg(lang, "Aucune living review n'a encore été exécutée.", "No living review has run yet.")),
         "command": "python3 living_review_scheduler.py --all-scenarios",
-        # Ce que la veille peut RÉELLEMENT faire, pas une seconde liste tenue à la main.
-        # `SCENARIO_LIVING_REVIEW_IDS` en annonçait 27 ; le planificateur n'a de requêtes
-        # que pour 6 d'entre eux, et les 21 autres répondaient « scénario inconnu ».
+        # Ce que la veille peut RÉELLEMENT faire : les préréglages du planificateur, lus à
+        # leur source, et non une seconde liste tenue à la main.
         "scenarios_available": _scenarios_the_scheduler_can_run(),
-        "scenarios_listed_but_unsupported": sorted(
-            set(SCENARIO_LIVING_REVIEW_IDS) - set(_scenarios_the_scheduler_can_run())),
         "run": run,
     }
 
 
 def _scenarios_the_scheduler_can_run() -> list[str]:
-    """Les scénarios pour lesquels le PLANIFICATEUR a des requêtes.
+    """Les scénarios pour lesquels le PLANIFICATEUR a des requêtes
+    (`living_review_scheduler.SCENARIO_QUERIES`), lus à leur source.
 
-    Le statut annonçait `SCENARIO_LIVING_REVIEW_IDS`, une liste tenue à la main dans
-    api/gesica.py, qui comptait 27 identifiants là où `living_review_scheduler.
-    SCENARIO_QUERIES` en couvre 6 : les 21 autres étaient proposés à l'interface et
-    répondaient « scénario inconnu » au lancement. La capacité est lue à sa source."""
+    Le statut annonçait une liste tenue à la main dans api/gesica.py, dont la plupart des
+    identifiants répondaient « scénario inconnu » au lancement ; elle est supprimée."""
     try:
         import living_review_scheduler as _lrs
         return sorted(_lrs.SCENARIO_QUERIES)

@@ -248,38 +248,6 @@ def _fetch_eawag(params: dict) -> list[dict]:
 # downstream join therefore can never receive duplicate dates. Pass a column filter
 # (e.g. {"geoRegion": "GE"}) to narrow to a single region/plant before aggregation.
 _GENERIC_DATE_KEYS = {"date", "week", "yearweek", "year_week", "time", "datum", "temporal", "woche"}
-
-
-def _parse_generic_csv(csv_text: str) -> list[dict]:
-    """Best-effort CSV → tidy rows: pick a date/week column, keep numeric columns."""
-    import csv as _csv
-    import io as _io
-    try:
-        rows = list(_csv.DictReader(_io.StringIO(csv_text)))
-    except Exception:
-        return []
-    cols = [c for c in (rows[0].keys() if rows else []) if c]
-    if not cols:
-        return []
-    dcol = next((c for c in cols if c.strip().lower() in _GENERIC_DATE_KEYS), cols[0])
-    out: list[dict] = []
-    for r in rows:
-        d = (r.get(dcol) or "").strip()
-        if not d:
-            continue
-        row = {"date": d}
-        for c, v in r.items():
-            if c == dcol or v in (None, ""):
-                continue
-            try:
-                row[c.strip().lower().replace(" ", "_")] = float(v)
-            except (TypeError, ValueError):
-                pass
-        if len(row) > 1:
-            out.append(row)
-    return out
-
-
 _FOPH_WW_CKAN_ID = "influenza1"                 # opendata.swiss package (confirmed live)
 _FOPH_WW_SUM_COLS = {"pop", "flow"}             # extensive quantities → sum across plants
 # every other numeric column (value, valuemean7d, conc, …) is a rate/concentration → mean

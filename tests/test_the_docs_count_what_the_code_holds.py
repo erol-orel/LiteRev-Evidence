@@ -292,14 +292,12 @@ def test_every_written_once_helper_exists():
 
 #: Names the code reads that `.env.example` leaves out on purpose, each with its reason.
 NOT_IN_ENV_EXAMPLE = {
-    "API_BASE": "read by ingest_pubmed.py alone, a standalone script aimed at the retired "
-                "POST /search (audit A7-40), not by the API",
     "DATABASE_URL": "an alias of DB_URL that two standalone scripts accept "
                     "(embed_corpus.py, living_review_scheduler.py); the API reads DB_URL only",
 }
 
 #: The helpers whose first argument is the name of an environment variable.
-_ENV_HELPERS = {"getenv", "_env_int", "_flag", "_env_flag", "_env_choice", "_startup_flag"}
+_ENV_HELPERS = {"getenv", "_env_int", "_env_float", "_flag", "_env_flag", "_env_choice", "_startup_flag"}
 
 
 def _names_the_code_reads() -> set[str]:

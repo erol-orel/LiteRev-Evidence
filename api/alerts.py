@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key, require_scenario_access
+from .core import app, engine, logger, public_base_url, require_api_key, require_scenario_access
 from .gesica import _get_scenario_name
 from .scenario_store import _get_scenario_threshold, relevance_order_sql, relevant_gate_tail_sql
 
@@ -409,7 +409,7 @@ def _digest_is_due(frequency: str | None, last_notified, now) -> bool:
 
 
 def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
-                         base_url: str = "https://literev-scenario.com",
+                         base_url: str | None = None,
                          scenario_name: str | None = None,
                          first_digest: bool = False,
                          n_relevant: int | None = None,
@@ -445,7 +445,7 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
         noun = f"{total_new} {_n}"
         subj = f"[LiteRev] {noun} - {label}"
         intro = ""
-    scen_url = f"{base_url}/?scenario={_q(scenario_id, safe='')}"
+    scen_url = f"{(base_url or public_base_url()).rstrip('/')}/?scenario={_q(scenario_id, safe='')}"
 
     def _row(a):
         title = _html.escape(str(a.get("title") or "Article"))

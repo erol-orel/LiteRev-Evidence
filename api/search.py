@@ -1265,7 +1265,7 @@ def _multi_query_corpus_ids(sub_queries: list[dict], combinator: str, filters: d
             except Exception as _e:
                 logger.warning(f"_multi_query_corpus_ids: traduction naturel→booléen échouée ({_e}) ; repli lexical brut")
                 _boolean = sq["text"]
-        _ids = _search_local_doc_ids(_boolean, "boolean", filters, limit=LOCAL_MATCH_LIMIT)
+        _ids = _boolean_corpus_ids(_boolean, filters)
         capped = capped or bool(getattr(_ids, "capped", False))
         id_sets.append(set(_ids))
     if not id_sets:
@@ -3473,7 +3473,7 @@ def post_search_facets(payload: FacetPreviewIn, request: Request = None,
             except Exception as _e:
                 logger.warning(f"post_search_facets: traduction naturel→booléen échouée ({_e})")
                 boolean = sq["text"]
-        _found = _search_local_doc_ids(boolean, "boolean", filters, limit=LOCAL_MATCH_LIMIT)
+        _found = _boolean_corpus_ids(boolean, filters)
         ids = set(_found)
         id_sets.append(ids)
         facets.append({"kind": sq["kind"], "text": sq["text"],
@@ -3520,6 +3520,27 @@ SOURCE_QUERY_CARRIAGE = (
 #: restricted to the preprint servers and so has no query of its own to show. A fetcher is
 #: `_fetch_<name>`, which is what the source cache and the cursors are keyed by.
 FEDERATION_SOURCES = tuple(name for name, _c, _l in SOURCE_QUERY_CARRIAGE) + ("preprints",)
+
+#: The live panel's sources, written once: the name the panel shows each one under, and the
+#: source of the federation it previews. The panel's fetcher of each is
+#: `api.sources._live_fetch_<source>`, its query `live_source_queries`, and a record added
+#: from it is stored as the search stores that source's (`source_record_keys`). The panel's
+#: list was written in four places (audit A2-22).
+LIVE_PANEL_SOURCES = (("PubMed", "pubmed"), ("OpenAlex", "openalex"), ("Crossref", "crossref"),
+                      ("EuropePMC", "europepmc"), ("Preprints", "preprints"))
+
+
+def source_counters() -> dict[str, int]:
+    """The per-source counters of a search job, all at zero: the local database, then
+    every source of the federation under the key its records are counted by
+    (`source_record_keys`: the preprints under « preprint »). The launcher of a search and
+    the populate job each wrote the twelve keys by hand (audit A2-22). A new dict each
+    call."""
+    out = {"db_cache": 0}
+    for name in FEDERATION_SOURCES:
+        for key in source_record_keys(name):
+            out[key] = 0
+    return out
 
 
 #: The renderer each URL-carried source compiles the boolean with, and the measure its

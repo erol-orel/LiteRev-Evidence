@@ -49,8 +49,8 @@ from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
 from .pipeline import _chunk_text_ft, _insert_fulltext_chunks_ft
 from .relevance import score_new_links
-from .scenario_store import (CORPUS_KEPT, _get_user_scenario_or_404, corpus_change, in_gate_sql,
-                             mark_corpus_change)
+from .scenario_store import (CORPUS_KEPT, _get_user_scenario_or_404, corpus_change, has_abstract,
+                             has_abstract_sql, in_gate_sql, mark_corpus_change)
 from .sources import _ingest_doc_direct
 
 #: Files in one request, and bytes per file. A review's reference export is one file of
@@ -742,18 +742,6 @@ def _add_one_record(scenario_id: str, rec: dict, i: int, digest: str, filename: 
     return change
 
 
-def _process_upload(scenario_id: str, files: list[tuple[str, bytes]], include: bool,
-                    by: str | None = None) -> dict[str, Any]:
-    """The whole upload from files already in memory, for a caller that holds them; the route
-    reads and processes its files one at a time (`_process_one_file`, `_upload_summary`)."""
-    reports, articles = [], []
-    for name, data in files:
-        rep, done = _process_one_file(scenario_id, name, data, include, by)
-        reports.append(rep)
-        articles.extend(done)
-    return _upload_summary(scenario_id, include, reports, articles)
-
-
 def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool,
                       by: str | None = None) -> tuple[dict, list[dict]]:
     """One uploaded file read and its records added: its report and the reports of its
@@ -964,7 +952,6 @@ def _openalex_abstracts_by_dois(dois: list[str]) -> dict[str, str]:
 def _articles_missing_an_abstract(scenario_id: str) -> list[dict[str, Any]]:
     """Les articles de ce scénario sans résumé exploitable ET avec un DOI : les seuls
     qu'on puisse aller compléter."""
-    from .scenario_store import has_abstract_sql
     with engine.connect() as conn:
         return [dict(r) for r in conn.execute(text(f"""
             SELECT d.id, d.doi
@@ -1045,7 +1032,7 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
                     doi = (r.get("doi") or "").strip()
                     got = crossref_by_doi(doi, strict_429=True)
                     abstract = (got or {}).get("abstract") or None
-                    if abstract and len(abstract) > 30:
+                    if has_abstract(abstract):
                         found[int(r["id"])] = abstract
                     _t.sleep(ABSTRACT_FETCH_PAUSE_S)
             except SourceRateLimited as e:
@@ -1070,16 +1057,16 @@ def fetch_missing_abstracts(scenario_id: str, limit: int = 0) -> dict[str, Any]:
                                        f"Crossref continue")
                     for r in rest:
                         abstract = by_doi.get((r.get("doi") or "").strip().lower())
-                        if abstract and len(abstract) > 30:
+                        if has_abstract(abstract):
                             found[int(r["id"])] = abstract
             for r in page:
                 abstract = found.get(int(r["id"]))
                 if abstract:
                     try:
                         with engine.begin() as conn:
-                            n = conn.execute(text("""
-                                UPDATE literature_document SET abstract = :a
-                                WHERE id = :id AND (abstract IS NULL OR length(trim(abstract)) <= 30)
+                            n = conn.execute(text(f"""
+                                UPDATE literature_document d SET abstract = :a
+                                WHERE d.id = :id AND NOT {has_abstract_sql('d')}
                             """), {"a": abstract, "id": int(r["id"])}).rowcount
                         if n:
                             filled_ids.append(int(r["id"]))

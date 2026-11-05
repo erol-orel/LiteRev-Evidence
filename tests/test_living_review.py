@@ -333,8 +333,8 @@ def test_a_preset_without_a_scenario_is_ingested_reported_and_linked_to_nothing(
 def test_the_three_presets_without_a_scenario_are_the_known_ones():
     """undertriage-risk, trauma-care and mass-casualty match no GESICA scenario; the other
     seven do. Pinned so that a renamed scenario does not silently stop being linked."""
-    from gesica_scenario_enriched_metadata import GESICA_ENRICHED
-    assert sorted(set(L.SCENARIO_QUERIES) - set(GESICA_ENRICHED)) == [
+    from gesica_i18n import GESICA_EN            # one entry per catalogue scenario
+    assert sorted(set(L.SCENARIO_QUERIES) - set(GESICA_EN)) == [
         "mass-casualty", "trauma-care", "undertriage-risk"]
 
 

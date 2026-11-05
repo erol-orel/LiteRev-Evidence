@@ -108,9 +108,8 @@ def test_the_reconciled_figures_count_the_preprints_among_the_removals():
 # ── the federation (source pinned) ───────────────────────────────────────────
 
 def _populate_source() -> str:
-    import inspect
-    from api.pipeline import _run_user_scenario_populate
-    return inspect.getsource(_run_user_scenario_populate)
+    from conftest import populate_source
+    return populate_source()
 
 
 def test_biorxiv_and_medrxiv_are_no_longer_searched_directly():
@@ -130,9 +129,9 @@ def test_biorxiv_and_medrxiv_are_no_longer_searched_directly():
 
 def test_the_preprint_facet_ranks_by_relevance_and_says_its_total():
     src = _populate_source()
-    body = src[src.index("def _fetch_preprints"):src.index("def _ingest_parsed")]
+    body = src[src.index("def _fetch_preprints"):src.index("def _fetch_semantic_scholar")]
     assert "P_PDATE_D" not in body and '"sort"' not in body, "the facet still sorts by date"
-    assert '_note_total("preprints"' in body
+    assert 'run.note_total("preprints"' in body
 
 
 # ── the interface (source pinned) ────────────────────────────────────────────

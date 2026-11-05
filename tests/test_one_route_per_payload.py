@@ -102,7 +102,7 @@ def test_the_clustering_poll_only_reads(monkeypatch):
     patch_app(monkeypatch, "_load_viz_cache", lambda sid, col, ttl=None: None)
     started: list[str] = []
     patch_app(monkeypatch, "_run_clustering_background",
-              lambda sid, force, lang: started.append(sid))
+              lambda sid, lang: started.append(sid))
     sid = "usr-poll-test"
     c = _client()
     monkeypatch.setitem(CL._clustering_jobs, sid, {"status": "error", "error": "boom"})

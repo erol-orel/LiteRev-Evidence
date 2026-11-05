@@ -31,7 +31,7 @@ from fastapi.responses import Response
 from .codebook import get_codebook, unmapped_labels
 from .core import app
 from .diseases import NOT_STATED, fold_disease, spellings_text
-from .extraction import extraction_digest
+from .extraction import _CONDENSED_MAX_OBSERVATIONS, extraction_digest
 from .extraction_review import review_summary
 from .geography import geography
 from .pooling import pooled_estimates
@@ -82,7 +82,7 @@ _S = {
         "lim_unmapped": "{n} rows carry a label that is not in the codebook; they are pooled only with an identical spelling.",
         "lim_het": "{n} pooled estimates show substantial or considerable disagreement between studies (I2 of 50% or more). Read their prediction interval, not only the pooled value.",
         "lim_combine": "Studies that are combined may differ in population, setting and definition, which the pooled value cannot show.",
-        "lim_condensed": "{n} articles held more data than one answer of the model can carry and were read in a condensed form (at most 50 rows each, rows with counts first): some of their rows are missing.",
+        "lim_condensed": "{n} articles held more data than one answer of the model can carry and were read in a condensed form (at most {max_rows} rows each, rows with counts first): some of their rows are missing.",
         "lim_truncated": "{n} articles were read from a text cut at the size limit ({max} characters per article today): the end of their text, often tables and supplementary material, was not read.",
         "more_countries": "{n} more countries are not listed here: the Excel export of the extraction lists every country with its regions (sheet COUNTRIES).",
         "more_regions": "{n} more regions are not listed here: see the sheet COUNTRIES of the Excel export.",
@@ -135,7 +135,7 @@ _S = {
         "lim_unmapped": "{n} lignes portent un libellé absent du codebook ; elles ne sont combinées qu'à orthographe identique.",
         "lim_het": "{n} estimations combinées montrent un désaccord important ou considérable entre études (I2 d'au moins 50 %). Lisez leur intervalle de prédiction, pas seulement la valeur combinée.",
         "lim_combine": "Les études combinées peuvent différer par la population, le contexte et la définition, ce que la valeur combinée ne montre pas.",
-        "lim_condensed": "{n} articles contenaient plus de données qu'une réponse du modèle ne peut en porter et ont été lus sous forme condensée (au plus 50 lignes chacun, les lignes avec effectifs d'abord) : une partie de leurs lignes manque.",
+        "lim_condensed": "{n} articles contenaient plus de données qu'une réponse du modèle ne peut en porter et ont été lus sous forme condensée (au plus {max_rows} lignes chacun, les lignes avec effectifs d'abord) : une partie de leurs lignes manque.",
         "lim_truncated": "{n} articles ont été lus dans un texte coupé à la taille limite ({max} caractères par article aujourd'hui) : la fin de leur texte, souvent les tableaux et le matériel supplémentaire, n'a pas été lue.",
         "more_countries": "{n} autres pays ne sont pas listés ici : l'export Excel de l'extraction liste chaque pays avec ses régions (feuille COUNTRIES).",
         "more_regions": "{n} autres régions ne sont pas listées ici : voir la feuille COUNTRIES de l'export Excel.",
@@ -326,7 +326,7 @@ def build_extraction_report(scenario_id: str, lang: str = "en") -> dict[str, Any
         max_chars = f"{digest.get('max_chars') or 0:,}".replace(",", " " if S is _S["fr"] else ",")
         limits.append(S["lim_truncated"].format(n=digest["n_truncated"], max=max_chars))
     if digest.get("n_condensed"):
-        limits.append(S["lim_condensed"].format(n=digest["n_condensed"]))
+        limits.append(S["lim_condensed"].format(n=digest["n_condensed"], max_rows=_CONDENSED_MAX_OBSERVATIONS))
     if unreviewed_pct:
         limits.append(S["lim_review"].format(pct=unreviewed_pct))
     if un["rows_unmapped"]:

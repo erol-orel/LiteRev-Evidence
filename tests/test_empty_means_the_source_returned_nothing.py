@@ -17,20 +17,20 @@ l'application.
    ligne fantôme à zéro juste à côté de la vraie, et l'issue se décidait sur un compteur
    qui n'était pas celui de la source.
 """
-import inspect
 
 import pytest
 
 pytest.importorskip("fastapi")
 
-from api.pipeline import _run_user_scenario_populate
 from api.search import (
     SOURCE_RECORD_KEYS,
     _prisma_identification_figures,
     source_record_keys,
 )
+from conftest import populate_source
 
-SRC = inspect.getsource(_run_user_scenario_populate)
+# La recherche et sa fédération (`FederationRun`, les fetchers : du module depuis WP-38).
+SRC = populate_source()
 
 
 # ── L'issue se décide sur ce que la source a renvoyé ─────────────────────────
@@ -99,8 +99,8 @@ def test_the_fetcher_that_writes_under_another_name_is_mapped():
 def test_the_mapping_matches_what_the_fetchers_actually_write():
     """Épingle la correspondance contre le CODE, pour qu'un fetcher renommé la casse ici.
 
-    `_fetch_preprints` passe `source="preprint"`."""
-    assert 'source="preprint"' in SRC, (
+    `_fetch_preprints` ingère sous `source="preprint"` (`run.ingest_parsed("preprint", ...)`)."""
+    assert 'source="preprint"' in SRC or 'run.ingest_parsed("preprint"' in SRC, (
         "le fetcher préprints n'écrit plus sous « preprint » : la correspondance "
         "SOURCE_RECORD_KEYS doit suivre")
     assert set(SOURCE_RECORD_KEYS) == {"preprints"}, (

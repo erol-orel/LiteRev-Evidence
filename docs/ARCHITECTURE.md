@@ -65,7 +65,7 @@ graph TD
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
   60,000 lines of Python in the `api` package, 53 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 259 routes (one per method and path of `main.app.routes`),
+  `api/umap_projection.py`, 255 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -525,8 +525,8 @@ for the scripts, tools and tests.
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
 | `double_blind` | double-blind decisions, conflicts, Cohen's kappa, `_write_ars_screening` (every screening decision goes through it); the queue follows `learned_score` once a model is trained |
 | `alerts` | alert subscriptions, digests (the articles a scenario's links gained since the last one), SMTP |
-| `scenarios` | `user_scenarios` DDL, CRUD, folders, owners and user keys, detail, corpus endpoint, populate/pipeline launchers and job dicts, counts, activity, embedding status, model status, the failed sources and their reruns |
-| `pipeline` | `_run_user_scenario_populate`, `_run_user_scenario_full_pipeline`, the full-text download, the full-pipeline endpoint |
+| `scenarios` | `user_scenarios` DDL, CRUD, folders, owners and user keys, detail, corpus endpoint, populate/pipeline launchers and job dicts (their status routes answer from the scenario's row when no job is in memory, after a restart), counts, activity, embedding status, model status, the failed sources and their reruns |
+| `pipeline` | `_run_user_scenario_populate` and its federation (`FederationRun`, the state the fetchers share, and one module-level fetcher per source, `FETCHERS`, each runnable alone with a run built by hand), `_run_user_scenario_full_pipeline` (launched by `POST /user-scenarios/{id}/pipeline`), the full-text download |
 | `relevance` | semantic scoring, the Cohere cross-encoder rerank (off by default), `scenario_settings`, `_get_above_threshold_articles`, the threshold curve, rerank and settings endpoints, corpus rebuild, chunk backfill |
 | `digest` | `corpus_digest`: the whole-corpus aggregation in SQL (no LLM, no sampling) that every generator writes over, plus `digest_to_prompt` and `digest_coverage_note` |
 | `exports` | the relevant articles of a scenario, or a subset, as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export` and the subset exports; pure generator formatters, rows streamed from one snapshot, the workbook written to a spooled file) |
@@ -667,7 +667,7 @@ on restart - which is exactly why startup re-launches orphans.
 
 **Other cross-cutting facts:** in-memory **rate limiting** (600/min per IP in
 general; 30/min per IP on the expensive paths in `EXPENSIVE_PATHS`: `/ask*`, the two
-`/rag`, `/full-pipeline`, the SEIR projection, the strategy and scoring-question
+`/rag`, the SEIR projection, the strategy and scoring-question
 translations, the recommended actions, the three article exports and the epidemiological
 parameter candidates (cached per corpus fingerprint, a cold scan costs seconds); plus one ceiling
 for the whole process on those same paths, `RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN`, 120/min
@@ -690,6 +690,14 @@ helpers that exist today:
   `FREE_CACHE_RESET`) and what a deleted scenario leaves behind
   (`SCENARIO_CHILD_TABLES`, `delete_scenario_children`);
 - `api.search.FEDERATION_SOURCES`: the databases a search federates, in one tuple;
+- `api.search.LIVE_PANEL_SOURCES`: the live panel's sources and the federation source each
+  previews, in one tuple;
+- `api.sources`: the request and the reading of each source the live panel shares with the
+  populate, one page at a time, its retries passed in by the populate (`fetch_pubmed`,
+  `fetch_openalex`, `fetch_crossref`, `fetch_europepmc`, `parse_pubmed`, `parse_openalex`,
+  `parse_crossref`, `parse_europepmc`, `openalex_abstract`), PubMed's two halves that the
+  populate calls apart to fetch only what the library lacks (`pubmed_esearch`,
+  `pubmed_efetch`), and how authors are stored (`stored_authors`);
 - `api.core`: `EXPENSIVE_PATHS` (the paths of the expensive rate limit), `redact_keys`
   (every logged or stored error text), `register_job_registry` (the expiry of job
   records), `access_refusal` (the key gate);

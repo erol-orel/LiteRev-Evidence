@@ -311,7 +311,7 @@ KEY=$(sudo sed -n 's/^WRITE_API_KEY=//p' /etc/literev-api.env | tail -n 1 | tr -
 curl -fsS -X POST -H "X-API-Key: $KEY" "http://localhost:8000/fulltext/fetch?scenario_id=<id>&scope=relevant&limit=500"
 ```
 
-Les anciens scripts d'ingestion (`scripts/ingest_pipeline.py`, `scripts/ingest_gesica.py`) visent la route `POST /search`, retirée, et ne fonctionnent plus ; `fetch_fulltext_bulk.py` n'existe plus.
+Les anciens scripts d'ingestion (`scripts/ingest_pipeline.py`, `scripts/ingest_gesica.py`), qui visaient la route `POST /search`, retirée, et créaient des doublons, sont supprimés (audit A10-26) ; `fetch_fulltext_bulk.py` n'existe plus.
 
 ### Automatisation de la Living Review (Tâche Planifiée)
 Pour que la plateforme reçoive automatiquement les nouveaux articles scientifiques et mette à jour ses évidences chaque jour à minuit, ajoutez la tâche suivante dans le crontab du serveur :

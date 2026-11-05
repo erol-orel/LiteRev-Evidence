@@ -290,7 +290,7 @@ def run_compute(app_main, sid: str, query: str = "influenza surveillance", slow_
 
     def _clustering():
         app_main._clustering_jobs.pop(sid, None)
-        app_main._run_clustering_background(sid, True, "fr")
+        app_main._run_clustering_background(sid, "fr")
         job = app_main._clustering_jobs.get(sid) or {}
         res = job.get("result") or {}
         return f"status={job.get('status')} n_docs={res.get('n_docs')} method={res.get('method')} clusters={res.get('n_clusters')}"

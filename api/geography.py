@@ -339,6 +339,26 @@ _LIST_WORDS = frozenset({"and", "or", "versus", "vs", "plus", "with", "between",
 #: A country's name that leaves its territories out: never the address of one.
 _MAINLAND = frozenset({"mainland china", "chinese mainland"})
 
+#: The names of two capital letters the tables give ("US", "UK", "HK", "NZ", "EU"): read only
+#: when the place writes them in capitals too. Folded, "US" is the word "us", and "data shared
+#: with us" or "most of us" resolved to the United States (audit A7-46). Each is marked before
+#: the fold, in the tables and in the place alike (`_key`), so its lower-case twin matches
+#: nothing; "U.S." and "USA" are other names and read as before.
+_CAPITALS_ONLY = frozenset(
+    n for names in ([n for _iso, name, alts in _COUNTRIES for n in (name, *alts)],
+                    [n for _parent, names in _COUNTED_IN.values() for n in names],
+                    [n for names in _SUBDIVISIONS.values() for n in names],
+                    _AREAS, _HOMONYMS, _NOT_PLACES)
+    for n in names if re.fullmatch(r"[A-Z]{2}", n))
+_CAPITALS_RE = re.compile(r"\b(" + "|".join(sorted(_CAPITALS_ONLY)) + r")\b")
+
+
+def _key(name: Any) -> str:
+    """A table's name, or a place, folded (`fold`) with its two-capital names marked
+    (`_CAPITALS_ONLY`): "US" folds to "us0caps", which "us" never does."""
+    return fold(_CAPITALS_RE.sub(r"\g<1>0caps", str(name or "")))
+
+
 #: folded name -> (kind, iso): kind is "country", "subdivision", "homonym" (see _HOMONYMS), "area"
 #: (no country) or "none" (not a place). Built once from the tables above.
 _LEXICON: dict[str, tuple[str, str | None]] = {}
@@ -348,7 +368,7 @@ _CLAIMED_TWICE: list[str] = []
 
 def _claim(names: Iterable[str], kind: str, iso: str | None, reserved: frozenset[str] = frozenset()) -> None:
     for n in names:
-        key = fold(n)
+        key = _key(n)
         if key in reserved:
             continue
         if _LEXICON.setdefault(key, (kind, iso)) != (kind, iso):
@@ -357,7 +377,7 @@ def _claim(names: Iterable[str], kind: str, iso: str | None, reserved: frozenset
 
 _claim(_NOT_PLACES, "none", None)
 _claim(_HOMONYMS, "homonym", None)
-_RESERVED = frozenset(fold(n) for n in (*_NOT_PLACES, *_HOMONYMS))
+_RESERVED = frozenset(_key(n) for n in (*_NOT_PLACES, *_HOMONYMS))
 for _iso, _name, _alts in _COUNTRIES:
     _claim((_name, *_alts), "country", _iso, _RESERVED)
 for _iso, (_parent, _names) in _COUNTED_IN.items():
@@ -365,7 +385,7 @@ for _iso, (_parent, _names) in _COUNTED_IN.items():
 for _iso, _names in _SUBDIVISIONS.items():
     _claim(_names, "subdivision", _iso)
 _claim(_AREAS, "area", None)
-_HOMONYM_ISO = {fold(n): isos for n, isos in _HOMONYMS.items()}
+_HOMONYM_ISO = {_key(n): isos for n, isos in _HOMONYMS.items()}
 _COUNTED_IN_ISO = {iso: parent for iso, (parent, _n) in _COUNTED_IN.items()}
 #: Every name of a country, folded -> ISO code.
 _NAME_TO_ISO = {name: iso for name, (kind, iso) in _LEXICON.items() if kind == "country"}
@@ -597,7 +617,7 @@ UNRESOLVED_REASONS = ("no_place", "several_countries", "multi_country_area", "no
 #: and it fell into "no country", so the European count read as a floor without saying so.
 #: An area that straddles the edge of Europe (Mediterranean, Black Sea, Caucasus, Eurasia) is NOT
 #: here: it answers "cannot say", which is the honest answer, not "not Europe".
-_EUROPEAN_AREAS = frozenset(fold(n) for n in (
+_EUROPEAN_AREAS = frozenset(_key(n) for n in (
     "Europe", "European Union", "EU", "EEA", "European Economic Area",
     "Scandinavia", "Fennoscandia", "Baltic states", "Benelux", "British Isles",
     "Iberian Peninsula", "Wadden Sea", "North Sea",
@@ -630,7 +650,7 @@ def resolve_location(place: Any, article_country: Any = None, index: NutsIndex |
 def _resolve_place(place: Any, article_country: Any = None, index: NutsIndex | None = None) -> dict[str, Any]:
     """The place to a country and a NUTS code, before `resolve_location` reads Europe off it."""
     index = index or get_nuts_index()
-    folded = fold(place)
+    folded = _key(place)
     folded = "" if folded in _NO_PLACE else folded                 # "Not reported" states no place
     hint = str(article_country or "").strip().upper()[:2]
     hint = _COUNTED_IN_ISO.get(hint, hint)                         # Reunion (RE) is counted in France

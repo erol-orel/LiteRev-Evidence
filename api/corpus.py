@@ -17,7 +17,7 @@ from sqlalchemy import text, bindparam
 from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
                    require_api_key, visible_scenarios_sql)
 from .documents import EmbeddingStopped, _embed_chunks_resilient
-from .scenario_store import has_fulltext_chunk_sql
+from .scenario_store import has_fulltext_chunk_sql, pending_embedding_sql
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -263,18 +263,16 @@ FULLTEXT_BY_SOURCE_SQL = f"""
 
 #: The chunks, per type, in ONE scan (the route made four of the chunk table): how many,
 #: how many carry their embedding, and how many the worker WILL embed. « En attente » is
-#: exactly the worker's selector: a standard type, embeddable content (> 20 characters),
-#: not yet quarantined (fewer than three failures). The « Autres » types are never
-#: embedded, and the chunks the API refused for good are not waiting for anything.
-CHUNKS_BY_TYPE_SQL = """
-    SELECT chunk_type, COUNT(*) AS n,
-           COUNT(*) FILTER (WHERE embedding IS NOT NULL) AS embedded,
-           COUNT(*) FILTER (WHERE embedding IS NULL
-                              AND chunk_type IN ('title_abstract', 'fulltext_section')
-                              AND LENGTH(content) > 20
-                              AND COALESCE(embedding_attempts, 0) < 3) AS pending
-    FROM document_chunk
-    GROUP BY chunk_type
+#: exactly the worker's selector (`pending_embedding_sql`): a standard type, embeddable
+#: content (> 20 characters), not yet quarantined (fewer than three failures). The « Autres »
+#: types are never embedded, and the chunks the API refused for good are not waiting for
+#: anything.
+CHUNKS_BY_TYPE_SQL = f"""
+    SELECT c.chunk_type, COUNT(*) AS n,
+           COUNT(*) FILTER (WHERE c.embedding IS NOT NULL) AS embedded,
+           COUNT(*) FILTER (WHERE {pending_embedding_sql('c')}) AS pending
+    FROM document_chunk c
+    GROUP BY c.chunk_type
 """
 
 
@@ -670,15 +668,10 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
         return {"embedded": 0, "remaining": None, "cooldown": True, "reason": redact_keys(reason)}
 
     # Sélecteur IDENTIQUE au worker (schema_boot) et au compteur « en attente » :
-    # types standard, contenu embeddable (> 20 car.), quarantaine après 3 échecs.
-    # Le title_abstract est embeddé pour TOUS les documents, texte intégral compris
-    # (l'ancienne exception « couvert par ses sections » a été retirée).
-    ELIGIBLE = (
-        "c.embedding IS NULL "
-        "AND c.chunk_type IN ('title_abstract','fulltext_section') "
-        "AND LENGTH(c.content) > 20 "
-        "AND COALESCE(c.embedding_attempts, 0) < 3"
-    )
+    # `pending_embedding_sql`, écrit une fois. Le title_abstract est embeddé pour TOUS les
+    # documents, texte intégral compris (l'ancienne exception « couvert par ses sections »
+    # a été retirée).
+    ELIGIBLE = pending_embedding_sql("c")
 
     from llm_usage import MeteredOpenAI as _OAI
     client = _OAI(api_key=openai_key, timeout=90.0)

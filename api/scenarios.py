@@ -22,6 +22,7 @@ from .scenario_store import (
     CORPUS_PAGE_DEFAULT,
     CORPUS_PAGE_MAX,
     KINDS,
+    STEP_ORDER,
     _get_user_scenario_or_404,
     capabilities_for,
     corpus_search_ids_sql,
@@ -32,6 +33,8 @@ from .scenario_store import (
     has_fulltext_chunk_sql,
     mark_scenario_deleted,
     normalise_kind,
+    pending_embedding_sql,
+    pending_steps,
     relevance_order_sql,
     relevant_gate_sql,
     scenario_counts,
@@ -41,7 +44,8 @@ from .scenario_store import (
     unmark_scenario_deleted,
 )
 from .schema_boot import (INTERRUPTED_STEP, _exec_ddl_isolated, budget_resume_decision_sql,
-                          budget_resume_sql, record_tombstone, relaunch_new_scenario_hours)
+                          budget_resume_sql, interrupted_message, record_tombstone,
+                          relaunch_new_scenario_hours)
 from .search import (
     LIVE_MAX_PER_SOURCE,
     _combined_query_text,
@@ -52,6 +56,7 @@ from .search import (
     _normalize_sub_queries,
     _strategy_to_store,
     excludes_preprints,
+    source_counters,
 )
 from .alerts import _clean_email, _ensure_alert_subscription
 
@@ -1798,9 +1803,7 @@ def _launch_populate_job(scenario_id: str, query: str, filters: dict, max_result
         _user_scenario_populate_jobs[scenario_id] = {
             "status": "running", "started_at": _now, "heartbeat": _now,
             "ingested": 0, "errors": 0, "total_found": 0,
-            "sources": {"db_cache": 0, "pubmed": 0, "openalex": 0, "crossref": 0,
-                        "europepmc": 0, "preprint": 0, "semantic_scholar": 0, "doaj": 0,
-                        "clinicaltrials": 0, "core": 0, "arxiv": 0, "openaire": 0},
+            "sources": source_counters(),
         }
     # Persister l'état « en cours » : la liste des scénarios et l'indicateur global
     # (/activity) le lisent en base - une recherche lancée puis quittée (autre page,
@@ -2074,17 +2077,101 @@ def rerun_user_scenario_source(
     }
 
 
+# ── The status of a run the process no longer holds ──────────────────────────────────
+# The status routes served the in-memory job, and answered `not_started` without one: after
+# a restart, and once `prune_finished_jobs` forgot a finished record, a scenario whose
+# pipeline had finished read as never run, and its search as never launched (audit A1-18).
+# Every run writes its state to the scenario's row as it goes (`populate_status`,
+# `pipeline_status`, `pipeline_step`, the budget and interruption marks), so without a job
+# the routes answer from those columns, and say so (`from_database`): the detail of each
+# step and each source lived in memory only, and is not invented.
+
+def _stored_run_state(scenario_id: str) -> dict | None:
+    """The columns of the scenario's row the two status routes fall back on, or None when
+    they cannot be read (the routes then answer `not_started`, as before)."""
+    try:
+        with engine.connect() as _c:
+            row = _c.execute(text(f"""
+                SELECT populate_status, pipeline_status, pipeline_step, pipeline_progress,
+                       pipeline_started_at, pipeline_done_at, pipeline_lang, article_count,
+                       pipeline_budget_paused_at, pipeline_budget_paused_by,
+                       {budget_resume_sql()} AS budget_resumes_alone,
+                       populate_interrupted_at, prisma_identification, filters
+                FROM user_scenarios WHERE id = :sid
+            """), {"sid": scenario_id, "new_hours": relaunch_new_scenario_hours()}).mappings().first()
+    except Exception as _e:                                  # noqa: BLE001 - the route still answers
+        logger.warning(f"stored run state {scenario_id}: {_e}")
+        return None
+    return dict(row) if row else None
+
+
+def populate_status_from_row(row: dict | None) -> dict[str, Any]:
+    """The search's status as the scenario's row tells it, for a search no job in memory
+    describes. `not_started` when the row names none. Pure."""
+    status = (row or {}).get("populate_status")
+    if not status or status == "idle":
+        return {"status": "not_started",
+                "message": "Aucune ingestion lancée. Appelez POST /user-scenarios/{id}/populate."}
+    out: dict[str, Any] = {"status": status, "from_database": True}
+    if status in ("done", "unranked"):
+        out["phase"] = "done"
+        out["corpus_total"] = int(row.get("article_count") or 0)
+        out["exclude_preprints"] = excludes_preprints(row.get("filters"))
+        figures = row.get("prisma_identification")
+        if isinstance(figures, str):
+            try:
+                figures = json.loads(figures)
+            except ValueError:
+                figures = None
+        if isinstance(figures, dict) and figures:
+            out["prisma_identification"] = figures
+            if figures.get("search_mode"):
+                out["search_mode"] = figures["search_mode"]
+    elif status == "error" and row.get("populate_interrupted_at") is not None:
+        out.update(interrupted=True, error=interrupted_message(row.get("pipeline_lang")))
+    return out
+
+
+def pipeline_status_from_row(row: dict | None) -> dict[str, Any]:
+    """The full pipeline's status as the scenario's row tells it, for a pipeline no job in
+    memory describes: `failed` reads `error`, the in-memory word, and a pipeline a restart
+    cut and did not relaunch says so; one the daily ceiling or the brake stopped says what
+    it waits for, as the card does (`waiting_budget`, `waiting_for`). The steps are empty:
+    their detail lived in memory. `not_started` when the row names no pipeline. Pure."""
+    status = (row or {}).get("pipeline_status")
+    if not status or status == "idle":
+        return {"overall_status": "not_started",
+                "message": "Aucun pipeline lancé. Appelez POST /user-scenarios/{id}/pipeline.",
+                "steps": {}}
+    lang = row.get("pipeline_lang")
+    out: dict[str, Any] = {
+        "overall_status": "error" if status == "failed" else status,
+        "current_step": row.get("pipeline_step"),
+        "progress": row.get("pipeline_progress"),
+        "lang": lang,
+        "pipeline_started_at": _iso_or_none(row.get("pipeline_started_at")),
+        "pipeline_done_at": _iso_or_none(row.get("pipeline_done_at")),
+        "steps": {},
+        "from_database": True,
+    }
+    if status == "failed" and row.get("pipeline_step") == INTERRUPTED_STEP:
+        why = interrupted_message(lang)
+        out.update(interrupted=True, error=why, message=why)
+    if row.get("pipeline_budget_paused_at") is not None:
+        out["waiting_budget"] = "auto" if row.get("budget_resumes_alone") else "manual"
+        out["waiting_for"] = row.get("pipeline_budget_paused_by") or "ceiling"
+    return out
+
+
 @app.get("/user-scenarios/{scenario_id}/populate/status")
 def get_user_scenario_populate_status(scenario_id: str) -> dict[str, Any]:
-    """Retourne l'état de l'ingéstion multi-sources en cours pour un scénario utilisateur."""
+    """Retourne l'état de l'ingéstion multi-sources en cours pour un scénario utilisateur :
+    le job en mémoire, et sans lui (un redémarrage, un job fini oublié), ce que la ligne du
+    scénario en dit (`populate_status_from_row`)."""
     _get_user_scenario_or_404(scenario_id)
     job = _job_snapshot(_user_scenario_populate_jobs, _populate_jobs_lock, scenario_id)
     if not job:
-        return {
-            "scenario_id": scenario_id,
-            "status": "not_started",
-            "message": "Aucune ingestion lancée. Appelez POST /user-scenarios/{id}/populate.",
-        }
+        return {"scenario_id": scenario_id, **populate_status_from_row(_stored_run_state(scenario_id))}
     return {"scenario_id": scenario_id, **job}
 
 
@@ -2231,10 +2318,7 @@ def _launch_full_pipeline(scenario_id: str, max_results: int = LIVE_MAX_PER_SOUR
             "overall_status": "starting",
             "current_step": "ingest",
             "started_at": _now, "heartbeat": _now,
-            "steps": {k: {"status": "pending"} for k in (
-                "ingest", "fulltext", "embed", "rerank", "pico", "metadata",
-                "extraction", "clustering", "knowledge_graph", "evidence", "variables",
-                "actions")},
+            "steps": pending_steps(),
             "lang": _norm_lang(lang) or "fr",
         }
     # Persister l'état « démarre » et la langue : un redémarrage du serveur relance le
@@ -2303,26 +2387,22 @@ def start_user_scenario_pipeline(
                    "clustering → knowledge graph → evidence brief → variables & modèle → "
                    "actions recommandées). "
                    "Suivez la progression via GET /user-scenarios/{id}/pipeline/status.",
-        # MÊME liste que STEP_ORDER côté pipeline : elle s'arrêtait à « variables » alors
+        # STEP_ORDER, la liste du pipeline : une copie s'arrêtait à « variables » alors
         # que l'étape « actions » tourne, donc la barre de progression annonçait un
         # scénario terminé pendant que les actions recommandées se généraient encore.
-        "steps": ["ingest", "embed", "semantic_scoring", "cross_encoder", "fulltext", "pico", "metadata",
-                  "extraction", "clustering", "knowledge_graph", "evidence", "variables", "actions"],
+        "steps": list(STEP_ORDER),
     }
 
 
 @app.get("/user-scenarios/{scenario_id}/pipeline/status")
 def get_user_scenario_pipeline_status(scenario_id: str) -> dict[str, Any]:
-    """Retourne l'état détaillé du pipeline d'enrichissement pour un scénario utilisateur."""
+    """Retourne l'état détaillé du pipeline d'enrichissement pour un scénario utilisateur :
+    le job en mémoire, et sans lui (un redémarrage, un job fini oublié), ce que la ligne du
+    scénario en dit (`pipeline_status_from_row`)."""
     _get_user_scenario_or_404(scenario_id)
     job = _job_snapshot(_user_scenario_pipeline_jobs, _pipeline_jobs_lock, scenario_id)
     if not job:
-        return {
-            "scenario_id": scenario_id,
-            "overall_status": "not_started",
-            "message": "Aucun pipeline lancé. Appelez POST /user-scenarios/{id}/pipeline.",
-            "steps": {},
-        }
+        return {"scenario_id": scenario_id, **pipeline_status_from_row(_stored_run_state(scenario_id))}
     return {"scenario_id": scenario_id, **job}
 
 
@@ -2549,8 +2629,8 @@ def embedding_status_sql() -> str:
       with JIT off.
     - Abstract-only means a summary and no full-text section: a flag of the document's
       row, where a correlated NOT EXISTS was evaluated for every summary chunk.
-    - "Pending" is the worker's rule (`pipeline._EMB_TODO_SQL`, the background worker and
-      `/admin/embed-pending`): no vector yet, content long enough to carry one, fewer
+    - "Pending" is the worker's rule (`scenario_store.pending_embedding_sql`, the background
+      worker and `/admin/embed-pending`): no vector yet, content long enough to carry one, fewer
       than three refusals. The summary chunk of a full-text document is pending like any
       other, since the worker embeds it (it is the document's constant vector for the
       clustering); it was left out here, and a chunk refused three times was kept in, so
@@ -2565,13 +2645,12 @@ def embedding_status_sql() -> str:
       a vector (20 characters or fewer), it never will, and the full text is searchable
       through the others.
       Pure."""
-    from .pipeline import _EMB_TODO_SQL     # lazy: pipeline is loaded after this module
     return f"""
         WITH chunk AS (
             SELECT c.document_id,
                    c.chunk_type = 'title_abstract' AS ta,
                    c.embedding IS NOT NULL AS embedded,
-                   ({_EMB_TODO_SQL}) IS TRUE AS todo
+                   ({pending_embedding_sql('c')}) IS TRUE AS todo
             FROM article_scenarios ars
             JOIN literature_document ld ON ld.id = ars.document_id
             JOIN document_chunk c ON c.document_id = ars.document_id
@@ -2852,8 +2931,3 @@ def get_user_scenario_model_status(scenario_id: str, lang: str | None = Query(No
         "recent_articles_30d": int(recent_count or 0),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-
-@app.post("/user-scenarios/{scenario_id}/model-run")
-def run_user_scenario_model(scenario_id: str, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Re-run du modèle pour un scénario utilisateur (retourne le statut neutre)."""
-    return get_user_scenario_model_status(scenario_id)

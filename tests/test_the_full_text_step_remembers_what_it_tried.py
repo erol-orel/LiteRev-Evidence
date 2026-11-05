@@ -450,23 +450,25 @@ def test_a_rate_limited_full_text_call_sleeps_the_capped_time(monkeypatch):
 
 # ── A1-12: source-union links written in batches, under the lock ─────────────────
 def test_source_union_links_are_written_in_batches_under_the_lock():
-    src = inspect.getsource(P._run_user_scenario_populate)
-    unlocked = src[src.index("def _link_to_scenario_unlocked("):src.index("def _inc(")]
+    # The search and its federation (`FederationRun`, whose methods the links are since WP-38).
+    from conftest import populate_source
+    src = populate_source()
+    unlocked = src[src.index("def link_unlocked("):src.index("def inc(")]
     assert "engine.begin(" not in unlocked, "one transaction per record under the corpus lock"
-    assert "_pending_links.append(int(doc_id))" in unlocked and "_flush_links_unlocked()" in unlocked
-    flush = src[src.index("def _flush_links_unlocked("):src.index("def _flush_links(")]
+    assert "self.pending_links.append(int(doc_id))" in unlocked and "self.flush_links_unlocked()" in unlocked
+    flush = src[src.index("def flush_links_unlocked("):src.index("def flush_links(")]
     assert "ANY(CAST(:ids AS bigint[]))" in flush and "ON CONFLICT (document_id, scenario_id) DO NOTHING" in flush
     # Flushed at the end of each source, after the cache replay, and before the freeze.
-    run_fetcher = src[src.index("def _run_fetcher("):src.index("_pending_links: list[int] = []")]
-    assert "_flush_links()" in run_fetcher
+    run_fetcher = src[src.index("def run_fetcher("):src.index("def pubmed_term(")]
+    assert "self.flush_links()" in run_fetcher
     # The assembly's freeze, the last one: the stop of a deleted scenario freezes too, and
     # drops what waits instead of flushing it (WP-11, A4-19).
-    freeze_at = src.rindex("_corpus_frozen[0] = True")
-    assert "_flush_links_unlocked()" in src[freeze_at - 300:freeze_at]
-    stop = src[src.index("def _stop_for_deleted_scenario("):src.index("def _link_to_scenario_unlocked(")]
-    assert "_pending_links.clear()" in stop and "_flush_links" not in stop
+    freeze_at = src.rindex("fed.frozen = True")
+    assert "fed.flush_links_unlocked()" in src[freeze_at - 300:freeze_at]
+    stop = src[src.index("def _stop_for_deleted_scenario("):src.index("_previous_links: list[int] | None = None")]
+    assert "fed.pending_links.clear()" in stop and "flush_links" not in stop
     replay = src[src.index("for _fname, _entry in _cached.items():"):src.index("_to_run = [fn for fn in source_funcs")]
-    assert "_flush_links()" in replay
+    assert "fed.flush_links()" in replay
     assert P.LINK_FLUSH_EVERY >= 50 and 0 < P.LINK_FLUSH_INTERVAL_S <= 5
 
 

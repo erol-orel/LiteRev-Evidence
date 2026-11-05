@@ -31,7 +31,6 @@ import re
 import threading
 import time
 import zlib
-from typing import Any
 
 from sqlalchemy import text
 
@@ -243,13 +242,3 @@ def start_param_terms_backfill() -> bool:
             logger.warning(f"document_param_terms backfill: {e}")
     threading.Thread(target=_run, daemon=True, name="param-terms-backfill").start()
     return True
-
-
-def param_terms_state() -> dict[str, Any]:
-    """How many documents carry a current flag, for a reader who wonders why a curve is
-    slow: the others are answered by the regex."""
-    with engine.connect() as conn:
-        row = conn.execute(text(
-            "SELECT COUNT(*) FILTER (WHERE rx_version = :v) AS current, COUNT(*) AS rows "
-            "FROM document_param_terms"), {"v": PARAM_RX_VERSION}).mappings().first()
-    return {"version": PARAM_RX_VERSION, "current": int(row["current"] or 0), "rows": int(row["rows"] or 0)}

@@ -217,12 +217,12 @@ def test_the_terms_of_a_search_are_cumulative_and_folded():
 
 
 def test_the_search_looks_at_the_fields_a_reviewer_remembers():
-    from api.scenario_store import corpus_search_ids_sql, corpus_search_sql
-    for sql in (corpus_search_sql("cq_0", doc="d"), corpus_search_ids_sql(["cq_0"], "TRUE")):
-        for field in ("d.title", "d.abstract", "d.authors", "d.journal", "d.keywords",
-                      "d.doi", "d.pmid"):
-            assert field in sql
-        assert "lower(" in sql and "translate(" in sql
+    from api.scenario_store import corpus_search_ids_sql
+    sql = corpus_search_ids_sql(["cq_0"], "TRUE")
+    for field in ("d.title", "d.abstract", "d.authors", "d.journal", "d.keywords",
+                  "d.doi", "d.pmid"):
+        assert field in sql
+    assert "lower(" in sql and "translate(" in sql
 
 
 # Sur HPAI_last (15 660 articles dans une bibliothèque de 494 213), « poultry cats » avec
@@ -240,8 +240,11 @@ def test_the_folded_text_is_computed_only_behind_a_fence_over_the_scenario():
 
 
 def test_the_corpus_endpoint_no_longer_puts_the_term_predicate_in_its_joins():
+    """The one-term predicate meant for a WHERE (`corpus_search_sql`) is gone: posed in a
+    join with the whole library it was the 208-second plan below, and nothing used it."""
+    from api import scenario_store
+    assert not hasattr(scenario_store, "corpus_search_sql")
     src = open("api/scenarios.py", encoding="utf-8").read()
-    assert "corpus_search_sql(" not in src
     assert "corpus_search_ids_sql(" in src and "d.id = ANY(CAST(:cq_ids AS bigint[]))" in src
 
 
@@ -256,14 +259,16 @@ def test_the_library_is_never_scanned_with_the_folded_text(db_conn):
     prédicat filtrait le parcours de literature_document lui-même ; le nouveau ne le
     calcule qu'après la jointure avec le scénario."""
     import json as _json
-    from api.scenario_store import corpus_search_ids_sql, corpus_search_sql, relevant_gate_sql
+    from api.scenario_store import _corpus_haystack_sql, corpus_search_ids_sql, relevant_gate_sql
     _seed_searchable(db_conn)
     try:
         scope = " AND ".join(["(d.is_duplicate IS NULL OR d.is_duplicate = FALSE)",
                               relevant_gate_sql(doc="d", link="ars", thr="0.45")])
+        # The predicate the corpus endpoint used to put in its join, one per term.
+        hay = _corpus_haystack_sql("d")
         old = (f"SELECT d.id FROM literature_document d JOIN article_scenarios ars"
                f" ON ars.document_id = d.id AND ars.scenario_id = %(sid)s"
-               f" WHERE {scope} AND {corpus_search_sql('cq_0')} AND {corpus_search_sql('cq_1')}")
+               f" WHERE {scope} AND {hay} LIKE :cq_0 AND {hay} LIKE :cq_1")
         new = corpus_search_ids_sql(["cq_0", "cq_1"], scope)
         params = {"sid": SID, "cq_0": "%dengue%", "cq_1": "%vaccine%"}
 

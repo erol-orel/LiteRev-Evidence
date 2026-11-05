@@ -700,7 +700,7 @@ def test_the_paid_work_after_a_search_appears_in_processes(admin_key, a_scenario
     monkeypatch.setattr(R, "_run_cross_encoder_rerank",
                         lambda s, q, only_missing=False, progress=None: _phase() or {"scored": 0})
     monkeypatch.setattr(S, "_launch_full_pipeline", lambda s, lang=None: _phase() or "started")
-    monkeypatch.setattr(P, "_run_clustering_background", lambda s, force, lang: _phase())
+    monkeypatch.setattr(P, "_run_clustering_background", lambda s, lang: _phase())
     monkeypatch.setattr(P, "_precompute_user_kg", lambda s: _phase())
     P._post_search_background("usr-admin-post-search", "q", "en", follow_with_pipeline=True)
     assert seen == ["rerank", "auto_pipeline", "clustering", "knowledge_graph"]
