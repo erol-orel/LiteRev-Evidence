@@ -29,7 +29,8 @@ from .documents import (
 )
 from .scenario_store import (ENRICH_WAIT_REASON, FULLTEXT_SETTLE_ERRORS, STEP_ORDER, ScenarioDeleted,
                              _get_scenario_threshold, _get_user_scenario_or_404,
-                             clean_after_deleted_scenario, date_left_undated, date_own_move,
+                             clean_after_deleted_scenario, databases_only, date_left_undated,
+                             date_own_move,
                              enrich_gate, fulltext_settled_sql, gate_rows_written, has_abstract_sql,
                              has_fulltext_chunk_sql, not_duplicate_sql, pending_embedding_sql,
                              pending_steps, pipeline_enrich_gate, pipeline_enrich_scope,
@@ -1595,6 +1596,46 @@ def _save_fetch_cursor(scenario_id: str, fetcher: str, query_hash: str,
         logger.warning(f"_save_fetch_cursor {fetcher}: {_e}")
 
 
+def _returned_by_databases(scenario_id: str, query_hash: str, returned: set, native: set,
+                           fresh: bool) -> tuple[set, set]:
+    """(every record the databases returned for this scenario's search, those of them
+    returned by a source that applied the real boolean), over every round of the SAME
+    query: a search cut by its budget resumes where it stopped (`source_fetch_cursor`),
+    and what it read before the cut belongs to it as much as what it reads after.
+
+    This run's records are written first (`search_returned_docs`), then the whole set is
+    read back. `fresh` (a search asked to read everything again, `force_live`) forgets the
+    earlier rounds; a changed query forgets the rows of the old one. On any database error,
+    this run's own sets: never fewer records than the run itself saw."""
+    returned = {int(x) for x in (returned or ())}
+    native = {int(x) for x in (native or ())}
+    try:
+        with engine.begin() as _c:
+            if fresh:
+                _c.execute(text("DELETE FROM search_returned_docs WHERE scenario_id = :s"),
+                           {"s": scenario_id})
+            else:
+                _c.execute(text("DELETE FROM search_returned_docs "
+                                "WHERE scenario_id = :s AND query_hash <> :h"),
+                           {"s": scenario_id, "h": query_hash})
+            if returned:
+                _ids = sorted(returned)
+                _c.execute(text("""
+                    INSERT INTO search_returned_docs (scenario_id, query_hash, document_id, native)
+                    SELECT :s, :h, d, d = ANY(CAST(:nat AS bigint[]))
+                    FROM unnest(CAST(:ids AS bigint[])) AS d
+                    ON CONFLICT (scenario_id, query_hash, document_id)
+                    DO UPDATE SET native = search_returned_docs.native OR EXCLUDED.native
+                """), {"s": scenario_id, "h": query_hash, "ids": _ids, "nat": sorted(native)})
+            rows = _c.execute(text("SELECT document_id, native FROM search_returned_docs "
+                                   "WHERE scenario_id = :s AND query_hash = :h"),
+                              {"s": scenario_id, "h": query_hash}).all()
+        return {int(r[0]) for r in rows} | returned, {int(r[0]) for r in rows if r[1]} | native
+    except Exception as _e:                                  # noqa: BLE001 - this run's own sets
+        logger.warning(f"_returned_by_databases {scenario_id}: {_e}")
+        return returned, native
+
+
 def _clear_fetch_cursor(scenario_id: str, fetcher: str | None = None,
                         query_hash: str | None = None) -> None:
     """Oublier la position : la source a fini de lire, ou la requête a changé."""
@@ -1614,7 +1655,8 @@ def _clear_fetch_cursor(scenario_id: str, fetcher: str | None = None,
 
 
 def _source_query_hash(query: str, filters: dict | None, max_results: int,
-                       mode: str = "standard", boolean: str | None = None) -> str:
+                       mode: str = "standard", boolean: str | None = None,
+                       pubmed_as_written: bool = False) -> str:
     """Clé de cache : même requête, mêmes filtres, même plafond par source, même mode, et
     même BOOLÉEN fédéré.
 
@@ -1638,6 +1680,11 @@ def _source_query_hash(query: str, filters: dict | None, max_results: int,
         _p["x"] = str(mode)
     if boolean and boolean.strip() != (query or "").strip():
         _p["b"] = boolean.strip()
+    # A reviewer's strategy reaches PubMed as written since 5 November 2026; before, it was
+    # OR-ed with its untagged copy (`pubmed_source_query`). The key says which, so a new
+    # search never replays a PubMed answer to the widened query.
+    if pubmed_as_written:
+        _p["pw"] = 1
     payload = json.dumps(_p, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:40]
 
@@ -1862,6 +1909,11 @@ class FederationRun:
         # article renvoyé par trois sources = trois enregistrements) et documents DISTINCTS.
         self.ident_records: dict[str, int] = {}
         self.ident_docs: set = set()
+        # What the DATABASES returned in this run, new rows and rows already in the library
+        # alike, replays from the source cache included; never the library's own matches
+        # (`db_cache`, which never pass through `link`). A literature review is made of
+        # these (`databases_only`).
+        self.returned_ids: set = set()
         # Par fetcher, les liens qu'il produit (document, source, booléen-natif), rejoués à la
         # prochaine relance de la même requête depuis le cache des sources.
         self.run_links: dict[str, list] = {}
@@ -2093,6 +2145,7 @@ class FederationRun:
             with self.lock:
                 self.ident_records[source] = self.ident_records.get(source, 0) + 1
                 self.ident_docs.add(doc_id)
+                self.returned_ids.add(int(doc_id))
                 _f = self.fetcher
                 if _f:
                     self.run_links.setdefault(_f, []).append((int(doc_id), source, bool(boolean_native)))
@@ -3303,6 +3356,18 @@ def _run_user_scenario_populate(
     # (`pubmed_fallback_query`).
     _pubmed_by_model: list = [False]
     _pubmed_fallback: dict | None = None
+    # A literature review keeps only what the databases returned for this search, never
+    # the library's own matches (`databases_only`, api/scenario_store.py).
+    try:
+        with engine.connect() as _kc:
+            _kind = _kc.execute(text("SELECT kind FROM user_scenarios WHERE id = :sid"),
+                                {"sid": scenario_id}).scalar()
+    except Exception as _ke:                                  # noqa: BLE001 - the filters decide
+        logger.warning(f"Populate {scenario_id}: kind unreadable ({_ke})")
+        _kind = None
+    _db_only = databases_only(filters, _kind, include_live)
+    if _db_only:
+        logger.info(f"Populate {scenario_id}: databases only, the library adds nothing of its own")
     _core_q = _core_native = _arxiv_q = _arxiv_native = _doaj_q = _doaj_native = UNPLANNED
 
     try:
@@ -3603,12 +3668,15 @@ def _run_user_scenario_populate(
         # pour le même booléen collé sur le site PubMed. On interroge donc PubMed sur
         # l'UNION « (MeSH) OR (booléen portable) » : on garde les correspondances MeSH
         # ET les correspondances de phrase (all-fields). Ne peut qu'AJOUTER des résultats.
-        # TOUJOURS, quelle que soit la longueur : `_ncbi_get` envoie en POST ce qui ne tient
-        # pas dans une URL. La borne de 1 900 caractères qui protégeait l'URL laissait à
-        # PubMed la seule requête MeSH dès qu'une stratégie était longue (35 contre 306).
-        # Écrite par `pubmed_source_query`, que le plan et le panneau en direct lisent
-        # aussi : le panneau unissait le booléen BRUT, tags compris (audit A2-04).
-        _pubmed_q = pubmed_source_query(_boolean, _pubmed_q)
+        # SEULEMENT quand le MODÈLE a écrit la variante PubMed : la stratégie d'un
+        # relecteur part telle quelle. L'union cherchait sa copie sans tags dans tous les
+        # champs, et faisait d'une stratégie validée une autre stratégie (14 296 notices
+        # telle qu'écrite, 55 492 avec l'union, mesuré le 5 novembre 2026).
+        # Quelle que soit la longueur : `_ncbi_get` envoie en POST ce qui ne tient pas
+        # dans une URL. Écrite par `pubmed_source_query`, que le plan et le panneau en
+        # direct lisent aussi : le panneau unissait le booléen BRUT, tags compris (audit
+        # A2-04).
+        _pubmed_q = pubmed_source_query(_boolean, _pubmed_q, widen=_pubmed_by_model[0])
         # Sans préprints : PubMed et Europe PMC les écartent dans la requête elle-même (le
         # type de publication « Preprint » de PubMed, la collection PPR d'Europe PMC), et le
         # total qu'elles annoncent est celui de la recherche réellement faite. Les autres
@@ -3636,7 +3704,10 @@ def _run_user_scenario_populate(
         # (« quels documents locaux correspondent ») donnaient deux corpus différents
         # au même scénario selon l'étape, et le plus bas des deux était sous la taille
         # de la table.
-        _local_ids = (_multi_query_corpus_ids(_sub_queries, _combinator, filters)
+        # A literature review links nothing from the library here: what enters it is what
+        # the databases return, below (`databases_only`).
+        _local_ids = ([] if _db_only else
+                      _multi_query_corpus_ids(_sub_queries, _combinator, filters)
                       if _sub_queries else _boolean_corpus_ids(_boolean, filters))
         _local_capped[0] = bool(getattr(_local_ids, "capped", False))
 
@@ -3729,7 +3800,8 @@ def _run_user_scenario_populate(
     # passage rejouerait les réponses de l'ancienne lecture tronquée. Une chaîne bien
     # formée garde sa clé, et son cache.
     _qhash = _source_query_hash(query, filters, max_results, mode=_search_mode,
-                                boolean=_boolean_as_read(_boolean))
+                                boolean=_boolean_as_read(_boolean),
+                                pubmed_as_written=not _pubmed_by_model[0])
     if include_live:
         _set_phase("federation")
         # Garde-temps : passé ce délai, les boucles de pagination des sources lentes
@@ -3942,6 +4014,17 @@ def _run_user_scenario_populate(
         else:
             _final_ids = _boolean_corpus_ids(_boolean, filters)
         _local_capped[0] = _local_capped[0] or bool(getattr(_final_ids, "capped", False))
+        # A literature review (`databases_only`): the library's matches count only for the
+        # records a database returned for this search. The match still filters what the
+        # keyword sources sent (their ranking is loose); it no longer adds what no database
+        # returned. Over every round of this query (`_returned_by_databases`).
+        _native_union = _bool_native_ids
+        if _db_only:
+            _db_returned, _native_union = _returned_by_databases(
+                scenario_id, _qhash, fed.returned_ids, _bool_native_ids, fresh=force_live)
+            _final_ids = [d for d in _final_ids if int(d) in _db_returned]
+            logger.info(f"Populate {scenario_id}: databases only, {len(_db_returned)} records "
+                        f"returned by the databases, {len(_final_ids)} of them matched")
         # … ∪ SOURCE-UNION : les docs des sources booléennes-natives (PubMed, Europe PMC,
         # préprints EPMC) qui ont appliqué la VRAIE requête booléenne sont inclus DIRECTEMENT,
         # sans re-filtrage local (qui supprimait leurs correspondances MeSH/texte-intégral -
@@ -3954,9 +4037,9 @@ def _run_user_scenario_populate(
         # tester que le combinateur global laissait passer ces docs et le « ET » entre
         # deux requêtes booléennes n'était pas appliqué au corpus.
         _union_native = not (_sub_queries and _facets_intersect(_sub_queries, _combinator))
-        _n_native = len(_bool_native_ids) if _union_native else 0
+        _n_native = len(_native_union) if _union_native else 0
         if _union_native:
-            _final_ids = list(set(_final_ids) | _bool_native_ids)
+            _final_ids = list(set(_final_ids) | _native_union)
         # Les critères propres de la recherche (bornes d'années, préprints exclus), que la
         # correspondance locale applique déjà et que l'union native n'a pas vus : l'ensemble
         # APPARIÉ, c'est-à-dire ce que cette recherche dit appartenir au corpus.

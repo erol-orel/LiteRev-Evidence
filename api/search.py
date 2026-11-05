@@ -3886,19 +3886,34 @@ def _url_source_fits_whole(name: str, rendered: str) -> bool:
 #: folded with the scenario's facets as the populate folds it (the plan and the panel
 #: used to read the main boolean alone). `tests/test_the_live_panel_says_what_it_did.py`
 #: runs the populate and pins what it sends against the plan's route and the panel's route.
-def pubmed_source_query(boolean: str, pubmed: str | None = None) -> str:
+def pubmed_source_query(boolean: str, pubmed: str | None = None,
+                        widen: bool | None = None) -> str:
     """The query PubMed receives, before its year bounds and its preprint exclusion
     (`pubmed_source_term`): the strategy's PubMed variant (else the boolean), OR the
     portable boolean (field tags stripped) when that is a real boolean the variant does not
-    already contain. The search's recall fix: a MeSH variant alone found 35 records where
-    the same boolean pasted on PubMed's site found 306. Whatever the length: eutils takes a
-    long query in a POST body.
+    already contain. Whatever the length: eutils takes a long query in a POST body.
+
+    The OR is the recall fix for a PubMed variant the MODEL wrote: a MeSH translation of a
+    question found 35 records where the same boolean pasted on PubMed's site found 306.
+    It is never applied to a strategy a REVIEWER wrote (`widen` False): PubMed searches the
+    untagged copy in all fields, which turned a validated strategy into another one.
+    Measured on 5 November 2026 on a pasted systematic-review strategy, from 2015, without
+    preprints: 14,296 records as written, 55,492 with the OR. A review reports the strategy
+    it ran, so PubMed runs the one it was given. `widen` None: the variant is the model's
+    when it differs from the general strategy (a pasted strategy is both at once,
+    character for character, `_finish_strategy`); the populate passes what it knows
+    (`_pubmed_written_by_model`).
 
     Both halves as the search READS them (`_boolean_as_read`): a phrase in single quotes is
     sent in double quotes, the only phrase syntax PubMed knows, and an unbalanced
     parenthesis is balanced the way the local re-match reads it, so PubMed and the library
     answer the same query. A well-formed strategy is sent character for character. PURE."""
     pm = _boolean_as_read(pubmed or boolean or "")
+    if widen is None:
+        widen = bool((pubmed or "").strip()) and \
+            " ".join((pubmed or "").split()) != " ".join((boolean or "").split())
+    if not widen:
+        return pm
     portable = _portable_boolean(boolean or "")
     if portable and _looks_boolean(portable) and pm and portable not in pm:
         return f"({pm}) OR ({portable})"

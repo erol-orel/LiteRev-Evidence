@@ -205,9 +205,9 @@ def test_the_plan_describes_the_strategy_the_search_sends_not_the_question_typed
     assert body["query_chars"] == len(SHORT)
     plan = {r["source"]: r for r in body["plan"]}
     assert plan["openalex"]["how"] == "whole", "the boolean reaches OpenAlex, not keywords"
-    # The pasted strategy is its own PubMed variant, OR-ed with its untagged form.
-    portable = " ".join(S._strip_field_tags(SHORT).split())
-    assert plan["pubmed"]["sent"] == [f"({SHORT}) OR ({portable})"]
+    # The pasted strategy is its own PubMed variant, sent as written: a reviewer's
+    # strategy is never OR-ed with its untagged form (`pubmed_source_query`).
+    assert plan["pubmed"]["sent"] == [SHORT]
     assert body["pubmed_query"] == SHORT
 
 
