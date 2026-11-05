@@ -1758,6 +1758,8 @@ copyQuery: "Copier",
       frequencyDaily: "Quotidien",
       frequencyWeekly: "Hebdomadaire",
       subscribeButton: "S'abonner aux alertes",
+      unsubscribeButton: "Désabonner cette adresse",
+      unsubscribed: "Cette adresse ne reçoit plus les alertes de ce scénario.",
       livingReviewPipeline: "Pipeline Living Review",
       livingReviewDesc:
         "La Living Review interroge PubMed avec la requête de ce scénario sur les N derniers jours, lit toutes les notices de cette fenêtre, ajoute à la bibliothèque les articles qu'elle ne détient pas déjà et les lie à ce scénario. Elle n'interroge PAS les autres sources fédérées, et ne produit ni embeddings, ni PICO, ni textes intégraux : le worker d'arrière-plan et l'onglet Enrichissement s'en chargent ensuite. Les vues dérivées (clustering, graphe, carte des concepts, actions recommandées, projection SEIR) sont invalidées pour les scénarios qui ont réellement gagné un article.",

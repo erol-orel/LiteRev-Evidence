@@ -1,7 +1,7 @@
 """English rendering of the built-in (GESICA) scenario catalogue.
 
-`GESICA_SCENARIO_METADATA` in main.py is written in French and stored in the
-database as the system scenarios. The interface has a language toggle, but the
+The catalogue is written in French and stored in the database as the system
+scenarios (`user_scenarios`, GESICA folder). The interface has a language toggle, but the
 catalogue's titles, descriptions and recommended actions came back in French under
 English. This module carries the English versions, keyed by scenario id, and
 `localize_gesica()` applies them to a scenario payload when the requested language

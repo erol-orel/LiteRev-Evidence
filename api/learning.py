@@ -43,7 +43,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Response
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import app, engine, logger, public_base_url, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_abstract_sql, relevant_gate_sql, screening_status_sql)
 
@@ -714,6 +714,7 @@ def export_learned_suggestions(scenario_id: str) -> Response:
     row = _get_user_scenario_or_404(scenario_id)
     state = learning_summary(scenario_id, suggested_limit=1)
     rows = learned_ranking_rows(scenario_id)
+    site = public_base_url()
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow([f"# Scenario: {row['name']} ({scenario_id})"])
@@ -730,7 +731,7 @@ def export_learned_suggestions(scenario_id: str) -> Response:
                     f"{float(s['similarity_score']):.4f}" if s.get("similarity_score") is not None else "",
                     f"{float(s['rerank_score']):.4f}" if s.get("rerank_score") is not None else "",
                     "yes" if s.get("above_threshold") else "no",
-                    f"https://literev-scenario.com/scenarios/{scenario_id}?article={s.get('id')}"])
+                    f"{site}/scenarios/{scenario_id}?article={s.get('id')}"])
     return Response(content=buf.getvalue().encode("utf-8-sig"), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition":
                              f'attachment; filename="learned_ranking_{scenario_id}.csv"'})

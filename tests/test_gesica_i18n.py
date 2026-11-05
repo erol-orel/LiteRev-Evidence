@@ -8,18 +8,32 @@ import main
 from gesica_i18n import GESICA_EN, localize_gesica
 
 
-def test_every_catalogue_entry_has_an_english_rendering_of_the_same_shape():
-    for sid, meta in main.GESICA_SCENARIO_METADATA.items():
-        en = GESICA_EN.get(sid)
-        assert en, f"no English entry for {sid}"
-        assert en["title"] and en["description"]
-        assert len(en["recommended_actions"]) == len(meta["recommended_actions"]), sid
-        assert en["title"] != meta["title"] or sid == "unassigned" or True     # translated, not copied
-    assert set(GESICA_EN) == set(main.GESICA_SCENARIO_METADATA)
+#: A catalogue row as the database stores it (French), for the rendering tests. The
+#: hand-written French copy of the whole catalogue that the tests read is gone (audit A7-23):
+#: the catalogue is the database's.
+STROKE_FR = {
+    "id": "stroke-detection", "name": "x", "label_short": "AVC",
+    "title": "Détection Préhospitalière de l'AVC",
+    "description": "Systèmes d'aide à la décision clinique pour l'identification précoce des AVC.",
+    "cluster": "Patient-centered prehospital critical care",
+    "recommended_actions": ["Intégrer des échelles cliniques d'AVC automatisées",
+                            "Orienter directement vers l'Unité Neurovasculaire",
+                            "Déclencher une pré-alerte automatique",
+                            "Optimiser le délai porte-aiguille"],
+}
+
+
+def test_every_catalogue_entry_has_an_english_rendering():
+    assert len(GESICA_EN) == 29 and "stroke-detection" in GESICA_EN
+    for sid, en in GESICA_EN.items():
+        assert en["title"] and en["description"], sid
+        assert isinstance(en["recommended_actions"], list) and en["recommended_actions"], sid
+        assert all(isinstance(a, str) and a for a in en["recommended_actions"]), sid
+    assert not hasattr(main, "GESICA_SCENARIO_METADATA")
 
 
 def test_localize_renders_english_and_leaves_french_untouched():
-    meta = dict(main.GESICA_SCENARIO_METADATA["stroke-detection"], id="stroke-detection", name="x", label_short="AVC")
+    meta = dict(STROKE_FR)
     en = localize_gesica(meta, "en")
     assert en["title"] == "Prehospital Stroke Detection" and en["name"] == en["title"]
     assert en["label_short"] == en["title"]

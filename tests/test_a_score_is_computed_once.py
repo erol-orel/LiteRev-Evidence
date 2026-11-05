@@ -140,9 +140,13 @@ def test_a_search_does_not_rerank_the_whole_corpus_again():
 def test_a_rescore_asked_for_by_hand_still_redoes_everything():
     import inspect
     src = inspect.getsource(R.trigger_rerank)
-    assert "forget_score_passes(scenario_id)" in src
+    # The cosine phase is the one both score threads share (WP-30, `_score_scenario`): a
+    # rescore by hand runs it whole, unless only the missing scores were asked for.
+    assert "_score_scenario(scenario_id, job_id, query, missing_only)" in src
+    cosine = inspect.getsource(R._score_scenario)
+    assert "forget_score_passes(scenario_id)" in cosine
     # With the fingerprint of the text each pass compared, taken when it started.
-    assert 'note_full_score_pass(scenario_id, query, "semantic", scored_sha=' in src
+    assert 'note_full_score_pass(scenario_id, query, "semantic", scored_sha=' in cosine
     assert 'note_full_score_pass(scenario_id, query, "rerank", scored_sha=' in src
 
 

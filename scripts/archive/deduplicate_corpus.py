@@ -47,7 +47,7 @@ logger = logging.getLogger("dedup")
 # Un seul chargeur pour tout le dépôt : env_files (cf. son en-tête).
 import sys  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # the repository root
 from env_files import load_env  # noqa: E402
 
 load_env()

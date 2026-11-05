@@ -254,9 +254,12 @@ seen = []
 def _record(conn, cursor, statement, parameters, context, executemany):
     seen.append(statement)
 out = {}
+# With the master key, as production reads them (every route needs a key since 31 October
+# 2026, and the subscription list takes one of its own: WP-33).
+master = {"X-API-Key": os.environ["WRITE_API_KEY"]}
 for p in json.loads(os.environ["PATHS"]):
     try:
-        out[p] = cl.get(p).status_code
+        out[p] = cl.get(p, headers=master).status_code
     except Exception as e:
         out[p] = f"raised {type(e).__name__}"
 event.remove(main.engine, "before_cursor_execute", _record)

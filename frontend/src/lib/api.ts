@@ -2736,12 +2736,10 @@ export interface KappaStats {
   audit_sample_size?: number;
 }
 
+/** A vote. No `reviewer`: the API derives the role from the reviewer code, server side (a
+ *  client that picks its own role ends up giving the same one to two people). */
 export interface DoubleBlindDecision {
   article_id: number;
-  /** Kept for backward compatibility and ignored by the API: the role is derived from
-   *  the reviewer code, server side. A client that picks its own role ends up giving
-   *  the same one to two people. */
-  reviewer?: 1 | 2;
   status: "included" | "excluded" | "pending";
   reason?: string;
   reviewer_code: string;
@@ -3494,6 +3492,22 @@ export async function subscribeAlerts(
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ email, scenario_id: scenarioId, frequency }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Stops the alerts of one address for this scenario: the way out a digest names when it
+ *  carries no unsubscribe link (the server has no signing secret). 404 when the address
+ *  holds no subscription here. */
+export async function unsubscribeAlerts(
+  email: string,
+  scenarioId: string,
+): Promise<{ status: string; email: string; scenario_id: string }> {
+  const params = new URLSearchParams({ email, scenario_id: scenarioId, lang: currentLang() });
+  const r = await safeFetch(`${API_BASE_URL}/alerts/unsubscribe?${params}`, {
+    method: "DELETE",
+    headers: authHeaders(),
   });
   if (!r.ok) throw await fail(r);
   return r.json();

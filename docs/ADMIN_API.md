@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-261 routes (one per method and path), in the modules of the `api` package
+257 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -17,8 +17,9 @@ Below, `$BASE` = the API base and `$KEY` = the admin key.
 
 ## Authentication
 
-**Every route needs a key since 31 October 2026**, reads included: `/health` alone answers
-without one. The key goes in the **`X-API-Key`** header and is one of two kinds:
+**Every route needs a key since 31 October 2026**, reads included: `/health` and the signed
+unsubscribe link of the alert digests (`GET`/`POST /alerts/unsubscribe?token=`, whose token is
+its credential) alone answer without one. The key goes in the **`X-API-Key`** header and is one of two kinds:
 
 - the **master key**, the running service's `WRITE_API_KEY` (compared in constant time): it
   sees and does everything, as before;
@@ -165,7 +166,10 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review (detached; `days` optional, applies to every scenario run, otherwise each preset keeps its own window) |
 | POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests |
 | POST | `/alerts/send-digest` | ✅ | send one subscription's digest |
-| GET | `/alerts/subscriptions` | open | list subscriptions |
+| GET | `/alerts/subscriptions?email=` | ✅ | an address's active subscriptions, on the scenarios the key sees (the master key: all; a user key is refused it, 403) |
+| DELETE | `/alerts/unsubscribe?email=&scenario_id=` | ✅ | stop one address's alerts on one scenario (the scenario's Alerts tab) |
+| GET | `/alerts/unsubscribe?token=` | open (signed token) | the digest's unsubscribe link: a page (or JSON) that asks; 400 for a token that does not verify, 404 without `ALERT_UNSUBSCRIBE_SECRET` |
+| POST | `/alerts/unsubscribe?token=` | open (signed token) | the unsubscription itself: the page's button, or a mail client's one-click POST (WP-33) |
 
 ---
 

@@ -1,7 +1,7 @@
 -- ============================================================
 -- LiteRev-Evidence - Schéma PostgreSQL
--- Généré automatiquement par generate_schema.py
--- Enrichi manuellement : type vector, séquences, trigger function, index GIN
+-- Tenu à la main (le générateur d'origine, scripts/generate_schema.py, écrasait les ajouts
+-- manuels et a été supprimé) : type vector, séquences, trigger function, index GIN
 -- ============================================================
 
 -- Extensions requises

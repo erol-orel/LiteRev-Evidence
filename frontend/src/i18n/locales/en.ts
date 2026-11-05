@@ -1758,6 +1758,8 @@ copyQuery: "Copy",
       frequencyDaily: "Daily",
       frequencyWeekly: "Weekly",
       subscribeButton: "Subscribe to alerts",
+      unsubscribeButton: "Unsubscribe this address",
+      unsubscribed: "This address no longer receives the alerts of this scenario.",
       livingReviewPipeline: "Living Review Pipeline",
       livingReviewDesc:
         "The Living Review queries PubMed with this scenario's query over the last N days, reads every record of that window, adds to the library the articles it does not already hold and links them to this scenario. It does NOT query the other federated sources, and it does not generate embeddings, PICO or full texts: the background worker and the enrichment tab do that afterwards. The derived views (clustering, graph, concept map, recommended actions, SEIR projection) are invalidated for the scenarios that actually gained an article.",

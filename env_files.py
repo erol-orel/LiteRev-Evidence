@@ -10,7 +10,7 @@ order, and no two of them agreed:
                                      /opt/literev-api/secrets.env
     embed_corpus.py                  .env, <script>/.env, /etc/literev/env,
                                      /opt/literev-api/.env, then the two secrets files
-    scripts/deduplicate_corpus.py    .env, /opt/literev-api/.env, secrets.env,
+    deduplicate_corpus.py            .env, /opt/literev-api/.env, secrets.env,
                                      /etc/literev/secrets
     scripts/extract_pico_batch.py    /etc/literev-api.env, then others
     living_review_scheduler.py       /opt/literev-api/secrets.env, <repo>/secrets.env

@@ -8,8 +8,15 @@ systemctl show literev-api -p ExecStart -p Restart -p RestartSec -p User \
     | grep -ivE 'OPENAI|API_KEY|PASS|SECRET|TOKEN|DB_URL'
 echo "== UVICORN WORKERS (cmdline) =="
 ps -eo pid,cmd | grep -E 'uvicorn|gunicorn' | grep -v grep
-echo "== SECRETS.ENV KEYS (names only) =="
-if [ -f /opt/literev-api/secrets.env ]; then awk -F= '/^[A-Za-z]/{print "  "$1}' /opt/literev-api/secrets.env; ls -l /opt/literev-api/secrets.env; else echo "  (missing)"; fi
+# The canonical file is /etc/literev-api.env, the one the unit passes to the service
+# (docs/ops-runbook.md, "Keys"). This section listed /opt/literev-api/secrets.env, a file
+# the service never reads (audit A10-30). Names only, never a value.
+echo "== /etc/literev-api.env KEYS (names only) =="
+if [ -f /etc/literev-api.env ]; then awk -F= '/^[A-Za-z]/{print "  "$1}' /etc/literev-api.env; ls -l /etc/literev-api.env; else echo "  (missing)"; fi
+echo "  other files the loader reads after it (scripts/env_audit.py --live says which setting comes from which):"
+for f in /opt/literev-api/.env /etc/literev/env /etc/literev/secrets /opt/literev-api/secrets.env; do
+  if [ -f "$f" ]; then echo "  present: $f"; fi
+done
 echo "== TIMERS / CRON =="
 systemctl list-timers --all --no-pager 2>&1 | grep -iE 'literev|review|ingest|embed' || echo "  no matching systemd timers"
 echo "  --- /etc/cron* ---"

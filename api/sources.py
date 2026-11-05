@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import re
 import threading as _threading_ncbi
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import Depends, Query, Request
 from requests import HTTPError as _HTTPError
@@ -19,8 +19,8 @@ from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, REL
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
-from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, RANKED_PASS_MAX,
-                     _federated_queries, _plain_keywords, _strip_field_tags)
+from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, LIVE_PANEL_SOURCES, RANKED_PASS_MAX,
+                     _federated_queries, _plain_keywords, _strip_field_tags, source_record_keys)
 from llm_usage import model_for as _model
 
 
@@ -454,80 +454,255 @@ def pubmed_esearch_by_years(esearch, render, *, total: int, cap: int,
 #: Les notices que chaque source du panneau en direct rend au plus, quel que soit
 #: `max_per_source` : le panneau compare des nombres par source, ils comptent la même chose.
 LIVE_PREVIEW_MAX_PER_SOURCE = 50
-#: Les sources du panneau en direct (`live_source_queries`) : PubMed, OpenAlex, Crossref,
-#: Europe PMC et sa facette des préprints.
-LIVE_PREVIEW_SOURCES = 5
+#: Le nombre de sources du panneau en direct (`LIVE_PANEL_SOURCES`) : PubMed, OpenAlex,
+#: Crossref, Europe PMC et sa facette des préprints.
+LIVE_PREVIEW_SOURCES = len(LIVE_PANEL_SOURCES)
 #: Les notices qu'un ajout depuis l'aperçu accepte en un appel : tout ce qu'un aperçu peut
 #: montrer, cinq sources de cinquante. Le bouton envoie toutes les nouvelles d'un coup.
 LIVE_INGEST_MAX_RECORDS = LIVE_PREVIEW_MAX_PER_SOURCE * LIVE_PREVIEW_SOURCES
 
 
-def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int]:
-    """Fetch from PubMed eSearch+eSummary.
+# ── Fetchers written once: the live panel and the populate (WP-32) ────────────
+# PubMed, OpenAlex, Crossref, Europe PMC and its preprint facet were each fetched twice,
+# once by the live panel and once by the populate, with their own request and their own
+# parser, and the copies answered different questions (audit A2-12): the panel showed
+# OpenAlex without the abstract the populate rebuilds, under an identifier the library
+# never stores, and counted the records it had fetched where the populate read the total
+# each API announces. Each source now has one `fetch_<source>(query, cursor, size)` that
+# makes the request and one pure `parse_<source>` that reads the answer, beside the six
+# parsers of the other sources; the panel calls the fetcher for one page, the populate's
+# paging loop calls it page after page. Where the two copies disagreed, the populate's
+# side was kept. `tests/test_fetchers_are_written_once.py` pins both callers to them.
+class SourcePage(NamedTuple):
+    """One page of a source, as both callers read it."""
+    #: The records of the page, parsed by `parse_<source>`, in the order of the answer.
+    records: list[dict]
+    #: The total the API announces for the query (its site's counter), None when it
+    #: announces none or one that does not read as a count.
+    total: int | None
+    #: Where the next page starts, as the API says it (a cursor), None when it says none.
+    next_cursor: Any
+    #: How many items the page held before parsing: what a paging loop counts and stops on.
+    raw_count: int
 
-    Renvoie (résultats, hitcount_réel). `hitcount_réel` = esearchresult.count = le
-    NOMBRE VRAI d'enregistrements PubMed correspondant à la requête - le même
-    compteur que sur pubmed.ncbi.nlm.nih.gov - qui peut dépasser de loin les
-    `max_results` réellement rapatriés dans le panneau. Surfacé pour que le badge
-    de source affiche le vrai total trouvé, et non les seules lignes récupérées
-    (cause du « 306 sur PubMed mais 35 ici »)."""
-    results: list[dict] = []
-    total = 0
+
+class RefusedPage(Exception):
+    """Raised by a caller's `send` to take back an answer before the fetcher reads it: the
+    populate cuts a query that OpenAlex refuses in two and asks again, instead of failing
+    the source on the refusal (`_bisect_boolean`)."""
+
+    def __init__(self, response):
+        super().__init__(f"HTTP {getattr(response, 'status_code', None)}")
+        self.response = response
+
+
+def _send(send, request, label: str):
+    """The answer to `request()`: directly, or through the caller's `send(request, label)`,
+    which is how the populate adds its bounded retries (`_with_retries`)."""
+    return request() if send is None else send(request, label)
+
+
+def _as_total(value) -> int | None:
+    """An announced total as a count, or None: the populate's `_note_total` reads it the
+    same way (an integer, never negative)."""
     try:
-        base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-        r = _ncbi_get(f"{base}/esearch.fcgi", {
-            # Le même plafond que les quatre autres sources du panneau
-            # (`LIVE_PREVIEW_MAX_PER_SOURCE`) : il compare des nombres par source, ils
-            # doivent compter la même chose.
-            "db": "pubmed", "term": query, "retmax": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            # Le même ordre que le populate : le panneau montrait les plus récents pendant
-            # que le corpus gardait les plus pertinents, deux listes pour une requête.
-            "sort": "relevance",
-            "retmode": "json", "tool": "literev", "email": "api@literev.app"
+        total = int(value)
+    except (TypeError, ValueError):
+        return None
+    return total if total >= 0 else None
+
+
+#: The fields of a record that the live panel shows and sends back to be ingested.
+_PANEL_FIELDS = ("title", "abstract", "doi", "year", "authors", "journal", "url", "external_id")
+
+
+def _panel_record(rec: dict, source_name: str) -> dict:
+    """A parsed record as the live panel lists it: its fields, and the source it came from."""
+    return {**{k: rec.get(k) for k in _PANEL_FIELDS}, "source_name": source_name}
+
+
+def stored_authors(names) -> str | None:
+    """A list of authors as the library stores it: the names joined by « ; », None when
+    there is none. The parsers give the list; the populate stores PubMed's this way."""
+    return "; ".join(names) if names else None
+
+
+def _pubmed_year(article_elem) -> int | None:
+    """L'année d'une notice PubMed (efetch XML) : PubDate/Year, sinon les quatre premiers
+    chiffres de PubDate/MedlineDate (« 1998 Spring », « 1998-1999 », « Winter 2017 »),
+    sinon ArticleDate/Year. Le MedlineDate n'était pas lu : ces notices entraient sans
+    année, et toute recherche bornée en années les perdait. PUR/testable."""
+    year_text = article_elem.findtext(".//PubDate/Year") or ""
+    if not year_text[:4].isdigit():
+        _m = re.search(r"(\d{4})", article_elem.findtext(".//PubDate/MedlineDate") or "")
+        year_text = _m.group(1) if _m else ""
+    if not year_text[:4].isdigit():
+        year_text = article_elem.findtext(".//ArticleDate/Year") or ""
+    return int(year_text[:4]) if year_text[:4].isdigit() else None
+
+
+def pubmed_author_names(article_elem) -> list[str]:
+    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom », dans l'ordre ; un
+    auteur sans nom de famille (un collectif) n'y est pas. PUR."""
+    names = []
+    for author in article_elem.findall(".//AuthorList/Author"):
+        last = author.findtext("LastName") or ""
+        first = author.findtext("ForeName") or ""
+        if last:
+            names.append(f"{last} {first}".strip())
+    return names
+
+
+def _pubmed_authors(article_elem) -> str | None:
+    """TOUS les auteurs d'une notice PubMed (efetch XML), « Nom Prénom » séparés par « ; ».
+    La liste était coupée aux six premiers, sans « et al. », si bien que les exports (RIS,
+    BibTeX) et les citations perdaient les autres. L'affichage abrégé (six puis « et al. »)
+    est celui du rapport (report.format_reference), pas celui du stockage. PUR/testable."""
+    return stored_authors(pubmed_author_names(article_elem))
+
+
+#: eutils, PubMed's API.
+PUBMED_EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+
+
+def pubmed_email() -> str:
+    """The address sent to eutils with each call (NCBI asks for one)."""
+    return os.getenv("PUBMED_EMAIL", "literev@example.com")
+
+
+def pubmed_esearch(term: str, retstart: int = 0, retmax: int = 20, *, send=None, ncbi_get=None,
+                   timeout: float = 30) -> dict:
+    """One page of PMIDs for `term` (or its count alone, `retmax=0`): PubMed's
+    `esearchresult`, whose `count` is its site's counter. `sort=relevance` (PubMed's « Best
+    Match »): at the cap, the most relevant are kept, as for OpenAlex and Europe PMC; sorted
+    by date, a capped PubMed kept the most recent and lost the H5N1 literature of 2004 to
+    2012 (the project owner's decision). Through `_ncbi_get`, the shared throttle that sends
+    a long term in a POST body, or the caller's `ncbi_get`. Raises for an HTTP error."""
+    get = ncbi_get or _ncbi_get
+    params = {"db": "pubmed", "term": term, "retstart": retstart, "retmax": retmax,
+              "sort": "relevance", "retmode": "json", "email": pubmed_email()}
+    r = _send(send, lambda: get(f"{PUBMED_EUTILS}/esearch.fcgi", params, timeout=timeout), "PubMed")
+    r.raise_for_status()
+    return r.json()["esearchresult"]
+
+
+def pubmed_efetch(ids: list[str], *, send=None, timeout: float = 90):
+    """The efetch answer (XML) for these PMIDs, raised for its status. Always a POST, the
+    list of PMIDs in its body. Its START is spaced with every other eutils call (the lock
+    of `_ncbi_get`), the lock not held during the request, which is slow: held, it
+    serialised the whole NCBI traffic behind it."""
+    import time as _time
+
+    import requests as _req
+    data = {"db": "pubmed", "id": ",".join(ids), "rettype": "xml", "retmode": "xml", "email": pubmed_email()}
+    key = os.getenv("NCBI_API_KEY")
+    if key:
+        data["api_key"] = key
+
+    def _once():
+        with _NCBI_LOCK:
+            wait = (0.11 if key else _NCBI_MIN_INTERVAL) - (_time.time() - _NCBI_LAST[0])
+            if wait > 0:
+                _time.sleep(wait)
+            _NCBI_LAST[0] = _time.time()
+        return _req.post(f"{PUBMED_EUTILS}/efetch.fcgi", data=data, timeout=timeout)
+    r = _send(send, _once, "PubMed efetch")
+    r.raise_for_status()
+    return r
+
+
+def parse_pubmed(xml) -> list[dict]:
+    """PubMed efetch XML → records. `external_id` is `pmid:<PMID>`, the convention of every
+    source (`s2:`, `nct:`...); the title and the abstract read whole, inline markup
+    included; every author (`pubmed_author_names`), the year of `_pubmed_year`, the
+    journal's title else its abbreviation. A record without a PMID or a title is left out.
+    The panel read esummary, which has no abstract and an abbreviated journal. PURE."""
+    return pubmed_page(xml).records
+
+
+def pubmed_page(xml) -> SourcePage:
+    """One efetch answer: its records, and how many articles it held (books included), to
+    compare with the PMIDs asked. No total: the esearch announces it. PURE."""
+    import xml.etree.ElementTree as _ET
+    root = _ET.fromstring(xml)
+    out: list[dict] = []
+    for article_elem in root.findall(".//PubmedArticle"):
+        pmid = article_elem.findtext(".//PMID") or ""
+        title_elem = article_elem.find(".//ArticleTitle")
+        title = "".join(title_elem.itertext()).strip() if title_elem is not None else ""
+        abstract_parts = []
+        for node in article_elem.findall(".//Abstract/AbstractText"):
+            txt = "".join(node.itertext()).strip()
+            if txt:
+                abstract_parts.append(txt)
+        doi = None
+        for id_elem in article_elem.findall(".//ArticleIdList/ArticleId"):
+            if id_elem.get("IdType") == "doi":
+                doi = id_elem.text
+                break
+        if not pmid or not title:
+            continue
+        out.append({
+            "title": title,
+            "abstract": " ".join(abstract_parts).strip() or None,
+            "year": _pubmed_year(article_elem),
+            "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+            "doi": doi,
+            "external_id": f"pmid:{pmid}",
+            "source_type": "article",
+            "authors": pubmed_author_names(article_elem),
+            "journal": (article_elem.findtext(".//Journal/Title")
+                        or article_elem.findtext(".//ISOAbbreviation") or None),
         })
-        _esr = r.json().get("esearchresult", {})
-        total = int(_esr.get("count", 0) or 0)          # vrai hitcount (comme le site)
-        ids = _esr.get("idlist", [])
-        if not ids:
-            return [], total
-        r2 = _ncbi_get(f"{base}/esummary.fcgi", {
-            "db": "pubmed", "id": ",".join(ids), "retmode": "json",
-            "tool": "literev", "email": "api@literev.app"
-        })
-        res2 = r2.json().get("result", {})
-        _uids = list(res2.get("uids", []))
-        for uid in _uids:
-            item = res2.get(uid, {})
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": next((a["value"] for a in item.get("articleids", []) if a.get("idtype") == "doi"), None),
-                "year": int(item.get("pubdate", "")[:4]) if item.get("pubdate", "")[:4].isdigit() else None,
-                "authors": [a.get("name", "") for a in item.get("authors", [])],
-                "journal": item.get("source", None),
-                "url": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/",
-                "external_id": f"pmid:{uid}",
-                "source_name": "PubMed",
-            })
+    held = len(root.findall(".//PubmedArticle")) + len(root.findall(".//PubmedBookArticle"))
+    return SourcePage(out, None, None, held)
+
+
+def fetch_pubmed(query: str, cursor: int = 0, size: int = 20, *, send=None, ncbi_get=None,
+                 timeout: float | None = None) -> SourcePage:
+    """One page of PubMed for `query`: the PMIDs from `cursor` (`pubmed_esearch`), their
+    records (`pubmed_efetch`, `parse_pubmed`), and the total PubMed announces. The populate
+    calls the two halves apart, to download only the records the library does not hold.
+
+    A failure after the esearch, or an efetch that returns fewer articles than PMIDs, is a
+    `PartialSourceFetch` that carries the total: neither "ok" nor "no results" (A2-01)."""
+    esr = pubmed_esearch(query, cursor, size, send=send, ncbi_get=ncbi_get, timeout=timeout or 30)
+    total = _as_total(esr.get("count", 0))
+    ids = [str(p).strip() for p in (esr.get("idlist") or []) if str(p).strip()][:size]
+    if not ids:
+        return SourcePage([], total, None, 0)
+    try:
+        got = pubmed_page(pubmed_efetch(ids, send=send, timeout=timeout or 90).content)
     except Exception as _e:
-        logger.warning(f"_live_fetch_pubmed error: {_e}")
-        # Un échec APRÈS l'esearch laisse un vrai total et aucune notice : c'est un
-        # fetch partiel, à dire comme tel. Avant l'esearch, il n'y a rien du tout : un
-        # quota dépassé ou une panne est un ÉCHEC de la source, pas une réponse partielle
-        # à zéro, qui se lisait « aucun résultat » (audit A2-01).
-        if not results and not total:
-            raise SourceFetchError(redact_keys(_e)[:200]) from _e
-        raise PartialSourceFetch(results, total, redact_keys(_e)[:200]) from _e
-    # L'esummary peut RÉUSSIR et rendre moins de notices qu'on lui a demandé d'identifiants
-    # (sous charge, eutils renvoie `{"result": {"uids": []}}`). Rien ne lève alors, et une
-    # recherche dont l'esearch avait trouvé 306 enregistrements s'affichait « aucun
-    # résultat » : une affirmation sur la littérature pour un aller-retour manqué. C'est le
-    # même fetch partiel que l'exception ci-dessus, et il se dit de la même façon.
-    if len(results) < len(ids):
-        raise PartialSourceFetch(
-            results, total,
-            f"esummary a rendu {len(results)} notice(s) pour {len(ids)} identifiant(s)")
-    return results, total
+        raise PartialSourceFetch([], total, redact_keys(_e)[:200]) from _e
+    # L'efetch peut RÉUSSIR et rendre moins de notices qu'on lui a demandé d'identifiants.
+    # Rien ne lève alors, et une recherche dont l'esearch avait trouvé 306 enregistrements
+    # s'affichait « aucun résultat » : c'est le même fetch partiel, dit de la même façon.
+    if got.raw_count < len(ids):
+        raise PartialSourceFetch(got.records, total,
+                                 f"efetch a rendu {got.raw_count} notice(s) pour {len(ids)} identifiant(s)")
+    return SourcePage(got.records, total, int(cursor) + len(ids) if len(ids) >= size else None, len(ids))
+
+
+def _live_fetch_pubmed(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of PubMed (`fetch_pubmed`), and its real hitcount.
+
+    Renvoie (résultats, hitcount_réel). `hitcount_réel` = esearchresult.count = le NOMBRE
+    VRAI d'enregistrements PubMed correspondant à la requête, le même compteur que sur
+    pubmed.ncbi.nlm.nih.gov, qui peut dépasser de loin les notices rapatriées dans le
+    panneau (cause du « 306 sur PubMed mais 35 ici »). Le même plafond que les quatre autres
+    sources du panneau (`LIVE_PREVIEW_MAX_PER_SOURCE`) : il compare des nombres par source.
+    Un échec avant l'esearch est un ÉCHEC de la source (`SourceFetchError`), pas une réponse
+    à zéro, qui se lisait « aucun résultat » (audit A2-01) ; après, un fetch partiel."""
+    try:
+        page = fetch_pubmed(query, 0, min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=12)
+    except PartialSourceFetch as _pe:
+        logger.warning(f"_live_fetch_pubmed partial: {_pe.reason}")
+        raise PartialSourceFetch([_panel_record(r, "PubMed") for r in _pe.items], _pe.total, _pe.reason) from _pe
+    except Exception as _e:
+        logger.warning(f"_live_fetch_pubmed error: {redact_keys(_e)[:300]}")
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
+    return [_panel_record(r, "PubMed") for r in page.records], page.total
 
 
 #: L'adresse donnée à OpenAlex avec chaque appel, celle que la recherche donnait déjà.
@@ -552,180 +727,293 @@ def openalex_params(params: dict | None = None) -> dict:
     return out
 
 
-def _live_fetch_openalex(query: str, max_results: int, param: str | None = None) -> list[dict]:
-    """`param` says how `query` travels, as in the populate (`openalex_source_query`):
-    `title_and_abstract`, the `title_and_abstract.search` filter, which takes the boolean;
-    `search`, the default search (title, abstract and full text), `query` sent as given.
-    Absent, `query` is free text and its keyword bag goes to `search`. The panel sent eight
-    keywords where the search sends the clean boolean, and previewed another question
-    (audit A2-04)."""
-    import requests as _req
-    results = []
+#: How `fetch_openalex` sends its query: through the `title_and_abstract.search` filter,
+#: which takes the boolean (paged by cursor); through the default search, title, abstract
+#: and full text (paged by cursor); or through the default search ranked by relevance,
+#: paged by page number (the populate's full-text pass, kept to its ranked cap).
+OPENALEX_MODES = ("title_and_abstract", "search", "relevance")
+
+
+def openalex_abstract(inverted_index) -> str | None:
+    """The abstract OpenAlex gives as an inverted index ({word: [positions]}), rebuilt:
+    each word at each of its positions, in position order. None when there is none. The
+    live panel showed no abstract at all, where the populate rebuilt it. PURE."""
+    if not inverted_index:
+        return None
     try:
-        if param == "title_and_abstract":
-            # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
-            _q_params = {"filter": "title_and_abstract.search:" + query.replace(",", " ")}
-        elif param == "search":
-            _q_params = {"search": query}
+        words = {}
+        for w, positions in inverted_index.items():
+            for pos in positions:
+                words[pos] = w
+        return " ".join([words[i] for i in sorted(words.keys())]) or None
+    except Exception:                                        # noqa: BLE001 - an index that does not read
+        return None
+
+
+def parse_openalex(payload: dict) -> list[dict]:
+    """OpenAlex /works → records. `external_id` is the work's short identifier (W...), the
+    one the library stores; `url` its DOI, else its OpenAlex page. A work without an
+    identifier or a title is left out. `authors` (the first five) and `journal` are read
+    for the live panel; the populate does not store them. PURE."""
+    out: list[dict] = []
+    for work in payload.get("results") or []:
+        ext_id = work.get("id", "").split("/")[-1]
+        title = work.get("title") or ""
+        if not ext_id or not title:
+            continue
+        doi = _normalize_doi(work.get("doi"))
+        loc = work.get("primary_location") or {}
+        out.append({
+            "title": title,
+            "abstract": openalex_abstract(work.get("abstract_inverted_index")),
+            "year": work.get("publication_year"),
+            "url": doi or f"https://openalex.org/{ext_id}",
+            "doi": doi,
+            "external_id": ext_id,
+            "source_type": "article",
+            "authors": [((a or {}).get("author") or {}).get("display_name", "")
+                        for a in (work.get("authorships") or [])[:5]],
+            "journal": (loc.get("source") or {}).get("display_name"),
+        })
+    return out
+
+
+def openalex_page(payload: dict) -> SourcePage:
+    """One answer of OpenAlex: its works, `meta.count`, `meta.next_cursor`. PURE."""
+    meta = payload.get("meta") or {}
+    return SourcePage(parse_openalex(payload), _as_total(meta.get("count")), meta.get("next_cursor"),
+                      len(payload.get("results") or []))
+
+
+def fetch_openalex(query: str, cursor: Any = "*", size: int = 25, *, mode: str = "title_and_abstract",
+                   send=None, timeout: float = 20) -> SourcePage:
+    """One page of OpenAlex for `query`, sent as `mode` says (`OPENALEX_MODES`): `cursor` is
+    OpenAlex's cursor ("*" for the first page), or the page number in mode `relevance`;
+    `size` its `per-page`. Raises for an HTTP error: a 429 or a 500 is not "no results".
+    Through `openalex_params`: `mailto`, and the key in the URL when the server has one."""
+    import requests as _req
+    if mode not in OPENALEX_MODES:
+        raise ValueError(f"OpenAlex mode {mode!r}: one of {OPENALEX_MODES}")
+    if mode == "relevance":
+        # sort=relevance_score:desc : au plafond, les plus pertinents (BM25 d'OpenAlex), pas
+        # les plus récents. `per-page`, avec un TRAIT D'UNION : `per_page` était refusé.
+        params = openalex_params({"search": query, "per-page": size, "page": cursor,
+                                  "sort": "relevance_score:desc"})
+    else:
+        # Pas de virgule dans un filtre OpenAlex : elle y sépare deux filtres.
+        sent = ({"filter": "title_and_abstract.search:" + query.replace(",", " ")}
+                if mode == "title_and_abstract" else {"search": query})
+        params = openalex_params({**sent, "per-page": size, "cursor": cursor})
+    resp = _send(send, lambda: _req.get("https://api.openalex.org/works", params=params, timeout=timeout),
+                 "OpenAlex")
+    resp.raise_for_status()
+    return openalex_page(resp.json())
+
+
+def _live_fetch_openalex(query: str, max_results: int,
+                         param: str | None = None) -> tuple[list[dict], int | None]:
+    """The live panel's page of OpenAlex, and the total OpenAlex announces. `param` says how
+    `query` travels, as in the populate (`openalex_source_query`): `title_and_abstract`,
+    the filter, which takes the boolean; `search`, the default search, `query` sent as
+    given. Absent, `query` is free text and its keyword bag goes to `search`. The panel
+    sent eight keywords where the search sends the clean boolean (audit A2-04)."""
+    if param in ("title_and_abstract", "search"):
+        mode, q = param, query
+    else:
+        mode, q = "search", (_plain_keywords(query) or query)
+    try:
+        page = fetch_openalex(q, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), mode=mode, timeout=10)
+    except Exception as _e:
+        # Caviarder AVANT de couper, et avant de journaliser : la clé est un paramètre de
+        # l'URL que requests cite (audit A2-02). Même ordre dans les fetchers suivants.
+        logger.warning(f"_live_fetch_openalex error: {redact_keys(_e)[:300]}")
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
+    return [_panel_record(r, "OpenAlex") for r in page.records], page.total
+
+
+def _crossref_year(item: dict) -> int | None:
+    """L'année de publication d'une notice Crossref : `issued` (la date de publication
+    que Crossref retient), puis `published-print`, `published-online`, `published`, et
+    `created` en dernier. `created` seul était lu : c'est la date du DÉPÔT du DOI, si
+    bien qu'un article de 1995 déposé en 2009 entrait daté de 2009 et que les filtres
+    d'années le plaçaient mal. PUR/testable."""
+    for key in ("issued", "published-print", "published-online", "published", "created"):
+        parts = ((item or {}).get(key) or {}).get("date-parts") or []
+        if parts and parts[0] and parts[0][0]:
+            try:
+                return int(parts[0][0])
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def crossref_abstract(abstract):
+    """A Crossref abstract read as text when it is markup that parses on its own; as given
+    otherwise (JATS with its `jats:` prefix undeclared does not, and is kept as given, as
+    the populate always kept it). PURE."""
+    if abstract and abstract.startswith("<"):
+        try:
+            import xml.etree.ElementTree as _ET
+            abstract = "".join(_ET.fromstring(abstract).itertext()).strip()
+        except Exception:                                    # noqa: BLE001 - kept as given
+            pass
+    return abstract
+
+
+def parse_crossref(payload: dict) -> list[dict]:
+    """Crossref /works → records. `external_id` is the DOI, normalised; a work without a DOI
+    or a title is left out, as the populate leaves it out (the panel listed it, with its
+    DOI as a URL written twice). `year` is the publication's (`_crossref_year`), not the
+    deposit's. `authors` (the first five) and `journal` are read for the live panel; the
+    populate does not store them. PURE."""
+    out: list[dict] = []
+    for item in payload.get("message", {}).get("items", []):
+        doi = _normalize_doi(item.get("DOI"))
+        titles = item.get("title", [])
+        title = titles[0] if titles else ""
+        if not doi or not title:
+            continue
+        out.append({
+            "title": title,
+            "abstract": crossref_abstract(item.get("abstract")) or None,
+            "year": _crossref_year(item),
+            "url": f"https://doi.org/{doi}",
+            "doi": doi,
+            "external_id": doi,
+            "source_type": "article",
+            "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
+            "journal": (item.get("container-title") or [None])[0],
+        })
+    return out
+
+
+def fetch_crossref(query: str, cursor: int = 0, size: int = 20, *, send=None, timeout: float = 20) -> SourcePage:
+    """One page of Crossref for `query`, free text (Crossref reads no boolean): `cursor` is
+    the offset, `size` the rows. No `sort`: Crossref's dates are unreliable, a sort by date
+    brings works dated "2121" first; its default is relevance. `next_cursor` is the next
+    offset while a page comes back full. Raises for an HTTP error."""
+    import requests as _req
+    params = {"query": query, "rows": size, "offset": cursor, "mailto": "literev@gesica.ch"}
+    resp = _send(send, lambda: _req.get("https://api.crossref.org/works", params=params, timeout=timeout),
+                 "Crossref")
+    resp.raise_for_status()
+    return crossref_page(resp.json(), cursor, size)
+
+
+def crossref_page(payload: dict, cursor: int = 0, size: int = 20) -> SourcePage:
+    """One answer of Crossref, asked at offset `cursor` for `size` rows: its works,
+    `total-results`, and the next offset while the page comes back full. PURE."""
+    msg = payload.get("message", {})
+    items = msg.get("items", [])
+    return SourcePage(parse_crossref(payload), _as_total(msg.get("total-results")),
+                      int(cursor) + size if len(items) >= size else None, len(items))
+
+
+def _live_fetch_crossref(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of Crossref, and the total it announces."""
+    try:
+        page = fetch_crossref(query, 0, min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=10)
+    except Exception as _e:
+        logger.warning(f"_live_fetch_crossref error: {redact_keys(_e)[:300]}")
+        raise SourceFetchError(redact_keys(_e)[:200]) from _e
+    return [_panel_record(r, "Crossref") for r in page.records], page.total
+
+
+def europepmc_abstract(abstract):
+    """An Europe PMC abstract without its HTML (`<h4>Background</h4>...`), read as text; as
+    given when it does not read as markup. PURE."""
+    if abstract and abstract.startswith("<"):
+        try:
+            import xml.etree.ElementTree as _ET
+            abstract = "".join(_ET.fromstring(f"<root>{abstract}</root>").itertext()).strip()
+        except Exception:                                    # noqa: BLE001 - kept as given
+            pass
+    return abstract
+
+
+def parse_europepmc(payload: dict, preprints: bool = False) -> list[dict]:
+    """Europe PMC /search (resultType core) → records. `external_id` is the PMC identifier,
+    else the PMID, else the DOI; for the preprint facet (`preprints`), Europe PMC's own
+    identifier (PPR...), else the DOI. A record without one or without a title is left
+    out. `authors` (the first five) and `journal` are read for the live panel; the populate
+    does not store them. PURE."""
+    out: list[dict] = []
+    for res in payload.get("resultList", {}).get("result", []):
+        doi = _normalize_doi(res.get("doi"))
+        pmid, pmcid = res.get("pmid"), res.get("pmcid")
+        ext_id = (res.get("id") or doi) if preprints else (pmcid or pmid or doi)
+        title = res.get("title") or ""
+        if not ext_id or not title:
+            continue
+        yt = res.get("pubYear")
+        if preprints:
+            url = (f"https://europepmc.org/article/{res.get('source','PPR')}/{res.get('id')}"
+                   if res.get("id") else (f"https://doi.org/{doi}" if doi else None))
         else:
-            _q_params = {"search": _plain_keywords(query) or query}
-        r = _req.get("https://api.openalex.org/works", params=openalex_params({
-            **_q_params, "per-page": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "select": "id,title,abstract_inverted_index,doi,publication_year,authorships,primary_location,open_access"
-        }), headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("results", []):
-            doi = item.get("doi", "")
-            if doi and doi.startswith("https://doi.org/"):
-                doi = doi[len("https://doi.org/"):]
-            loc = item.get("primary_location") or {}
-            source = loc.get("source") or {}
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": doi or None,
-                "year": item.get("publication_year"),
-                "authors": [a.get("author", {}).get("display_name", "") for a in item.get("authorships", [])[:5]],
-                "journal": source.get("display_name"),
-                "url": item.get("id"),
-                "external_id": item.get("id"),
-                "source_name": "OpenAlex",
-            })
-    except Exception as _e:
-        logger.warning(f"_live_fetch_openalex error: {_e}")
-        # Caviarder AVANT de couper : la clé est le premier paramètre de l'URL que requests
-        # cite, et une coupe à 200 caractères la gardait entière en perdant ce qui suivait
-        # (audit A2-02). Même ordre dans les trois fetchers suivants et la fédération.
-        raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
+            url = (f"https://europepmc.org/article/{pmcid or pmid}" if (pmcid or pmid)
+                   else (f"https://doi.org/{doi}" if doi else None))
+        out.append({
+            "title": title,
+            "abstract": europepmc_abstract(res.get("abstractText")) or None,
+            "year": int(yt) if yt and str(yt).isdigit() else None,
+            "url": url,
+            "doi": doi,
+            "external_id": ext_id,
+            "source_type": "preprint" if preprints else "article",
+            "authors": res.get("authorString", "").split(", ")[:5] if res.get("authorString") else [],
+            "journal": res.get("journalTitle") or ("Preprint" if preprints else None),
+        })
+    return out
 
 
-def _live_fetch_crossref(query: str, max_results: int) -> list[dict]:
+def europepmc_page(payload: dict, preprints: bool = False) -> SourcePage:
+    """One answer of Europe PMC: its records, `hitCount`, `nextCursorMark`. PURE."""
+    return SourcePage(parse_europepmc(payload, preprints), _as_total(payload.get("hitCount")),
+                      payload.get("nextCursorMark"), len(payload.get("resultList", {}).get("result", [])))
+
+
+def fetch_europepmc(query: str, cursor: Any = "*", size: int = 25, *, preprints: bool = False,
+                    send=None, timeout: float = 20) -> SourcePage:
+    """One page of Europe PMC for `query`, sent as given (`europepmc_source_query`, and for
+    the preprint facet `(...) AND (SRC:PPR)`): `cursor` is its `cursorMark` ("*" for the
+    first page), `size` its `pageSize`. `resultType=core`, the one that carries the
+    abstract. No `sort`: Europe PMC ranks by relevance by default, and `sort=RELEVANCE` is
+    a value it refuses with an empty list. A long query goes in a POST body (`epmc_send`).
+    Raises for an HTTP error: a 429 or a 500 is not "no results"."""
     import requests as _req
-    results = []
+    params = {"query": query, "format": "json", "pageSize": size, "resultType": "core", "cursorMark": cursor}
+    resp = _send(send, lambda: epmc_send(_req, params, timeout=timeout),
+                 "Europe PMC preprints" if preprints else "Europe PMC")
+    resp.raise_for_status()
+    return europepmc_page(resp.json(), preprints)
+
+
+def _live_fetch_europepmc(query: str, max_results: int) -> tuple[list[dict], int | None]:
+    """The live panel's page of Europe PMC, and the total it announces. `query` is the one
+    `live_source_queries` builds, the populate's (`europepmc_source_query`, without
+    PubMed's field tags)."""
     try:
-        r = _req.get("https://api.crossref.org/works", params={
-            "query": query, "rows": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "select": "DOI,title,abstract,published,author,container-title"
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("message", {}).get("items", []):
-            pub = item.get("published", {}).get("date-parts", [[None]])[0]
-            year = pub[0] if pub else None
-            results.append({
-                "title": (item.get("title") or [""])[0],
-                "abstract": item.get("abstract"),
-                "doi": item.get("DOI"),
-                "year": year,
-                "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
-                "journal": (item.get("container-title") or [None])[0],
-                "url": f"https://doi.org/{item.get('DOI')}" if item.get("DOI") else None,
-                "external_id": item.get("DOI"),
-                "source_name": "Crossref",
-            })
+        page = fetch_europepmc(query, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), timeout=10)
     except Exception as _e:
-        logger.warning(f"_live_fetch_crossref error: {_e}")
+        logger.warning(f"_live_fetch_europepmc error: {redact_keys(_e)[:300]}")
         raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
+    return [_panel_record(r, "EuropePMC") for r in page.records], page.total
 
 
-def _live_fetch_europepmc(query: str, max_results: int) -> list[dict]:
-    import requests as _req
-    results = []
-    try:
-        # NB : ne PAS passer sort=RELEVANCE - c'est une valeur invalide pour
-        # EuropePMC qui renvoie alors une liste vide. Sans 'sort', l'API trie
-        # par pertinence par défaut.
-        r = epmc_send(_req, {
-            # Sans les tags de champ de PubMed, qu'Europe PMC apparie comme du texte.
-            "query": epmc_query(query), "resultType": "lite",
-            "pageSize": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE),
-            "format": "json"
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("resultList", {}).get("result", []):
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": item.get("abstractText"),
-                "doi": item.get("doi"),
-                "year": int(item["pubYear"]) if item.get("pubYear", "").isdigit() else None,
-                "authors": item.get("authorString", "").split(", ")[:5] if item.get("authorString") else [],
-                "journal": item.get("journalTitle"),
-                "url": f"https://europepmc.org/article/{item.get('source','')}/{item.get('id','')}",
-                "external_id": item.get("id"),
-                "source_name": "EuropePMC",
-            })
-    except Exception as _e:
-        logger.warning(f"_live_fetch_europepmc error: {_e}")
-        raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
-
-
-def _live_fetch_preprints(query: str, max_results: int) -> list[dict]:
+def _live_fetch_preprints(query: str, max_results: int) -> tuple[list[dict], int | None]:
     """Préprints (bioRxiv, medRxiv, Research Square, …) via Europe PMC (filtre SRC:PPR).
     Europe PMC indexe les préprints AVEC recherche plein-texte par mots-clés - au
     contraire de l'API biorxiv (dates/DOI uniquement) qu'utilisaient les anciens
-    scanners medRxiv/bioRxiv (peu/pas de résultats)."""
-    import requests as _req
-    results = []
+    scanners medRxiv/bioRxiv (peu/pas de résultats). `query` porte déjà la restriction à
+    la collection des préprints (`live_source_queries`), comme celle du populate : le
+    panneau l'ajoutait une seconde fois."""
     try:
-        r = epmc_send(_req, {
-            "query": f"({epmc_query(query)}) AND (SRC:PPR)", "resultType": "lite",
-            "pageSize": min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), "format": "json",
-        }, headers={"User-Agent": "LiteRev/1.0 (mailto:api@literev.app)"}, timeout=10)
-        r.raise_for_status()      # un 429 ou un 500 n'est pas « aucun résultat »
-        for item in r.json().get("resultList", {}).get("result", []):
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": item.get("abstractText"),
-                "doi": item.get("doi"),
-                "year": int(item["pubYear"]) if item.get("pubYear", "").isdigit() else None,
-                "authors": item.get("authorString", "").split(", ")[:5] if item.get("authorString") else [],
-                "journal": item.get("journalTitle") or "Preprint",
-                "url": f"https://europepmc.org/article/{item.get('source','PPR')}/{item.get('id','')}",
-                "external_id": item.get("id"),
-                "source_name": "Preprints",
-            })
+        page = fetch_europepmc(query, "*", min(max_results, LIVE_PREVIEW_MAX_PER_SOURCE), preprints=True,
+                               timeout=10)
     except Exception as _e:
-        logger.warning(f"_live_fetch_preprints error: {_e}")
+        logger.warning(f"_live_fetch_preprints error: {redact_keys(_e)[:300]}")
         raise SourceFetchError(redact_keys(_e)[:200]) from _e
-    return results
-
-
-def _live_fetch_pubmed_term(term: str, source_name: str, id_prefix: str, max_results: int) -> list[dict]:
-    """Helper PubMed générique (esearch+esummary) avec un terme/filtre arbitraire.
-    Sert de proxy pour les sources sans API libre (PROSPERO, Cochrane)."""
-    results = []
-    try:
-        base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
-        r = _ncbi_get(f"{base}/esearch.fcgi", {
-            "db": "pubmed", "term": term, "retmax": max_results,
-            "retmode": "json", "tool": "literev", "email": "api@literev.app"
-        })
-        ids = r.json().get("esearchresult", {}).get("idlist", [])
-        if not ids:
-            return []
-        r2 = _ncbi_get(f"{base}/esummary.fcgi", {
-            "db": "pubmed", "id": ",".join(ids), "retmode": "json",
-            "tool": "literev", "email": "api@literev.app"
-        })
-        res = r2.json().get("result", {})
-        for uid in res.get("uids", []):
-            item = res.get(uid, {})
-            results.append({
-                "title": item.get("title", ""),
-                "abstract": None,
-                "doi": next((a["value"] for a in item.get("articleids", []) if a.get("idtype") == "doi"), None),
-                "year": int(item.get("pubdate", "")[:4]) if item.get("pubdate", "")[:4].isdigit() else None,
-                "authors": [a.get("name", "") for a in item.get("authors", [])],
-                "journal": item.get("source", None),
-                "url": f"https://pubmed.ncbi.nlm.nih.gov/{uid}/",
-                "external_id": f"{id_prefix}:{uid}",
-                "source_name": source_name,
-            })
-    except Exception as _e:
-        logger.warning(f"_live_fetch_pubmed_term({source_name}) error: {_e}")
-    return results
+    return [_panel_record(r, "Preprints") for r in page.records], page.total
 
 
 def _live_dedup_key(result: dict) -> str | None:
@@ -786,16 +1074,11 @@ def _federated_live_search(
     general_query = general_query or query
     _queries = live_source_queries(general_query, pubmed_query, filters)
 
-    _fetchers = {
-        "PubMed": _live_fetch_pubmed,
-        "OpenAlex": _live_fetch_openalex,
-        "Crossref": _live_fetch_crossref,
-        "EuropePMC": _live_fetch_europepmc,
-        # Préprints (bioRxiv/medRxiv/…) via Europe PMC (SRC:PPR) : recherche par
-        # mots-clés réelle. Remplace les scanners medRxiv/bioRxiv (dates seules) et
-        # les proxys PubMed PROSPERO/Cochrane (trompeurs et redondants avec PubMed).
-        "Preprints": _live_fetch_preprints,
-    }
+    # Les sources du panneau, écrites une fois (`LIVE_PANEL_SOURCES`), et le fetcher de
+    # chacune lu au moment de l'appel. Les préprints (bioRxiv/medRxiv/…) passent par Europe
+    # PMC (SRC:PPR), recherche par mots-clés réelle, à la place des scanners medRxiv/bioRxiv
+    # (dates seules) et des proxys PubMed PROSPERO/Cochrane.
+    _fetchers = {name: globals()[f"_live_fetch_{source}"] for name, source in LIVE_PANEL_SOURCES}
     source_fns = [(name, fn, _queries.get(name) or {"query": general_query, "how": "whole"})
                   for name, fn in _fetchers.items()]
 
@@ -1112,9 +1395,9 @@ _LIVE_RECORD_FIELDS = ("title", "abstract", "doi", "year", "authors", "journal",
 #: Le nom d'une base dans l'aperçu, et la `source` que la recherche écrit pour elle. La
 #: facette des préprints s'appelle « Preprints » dans le panneau et `preprint` en base :
 #: écrite `preprints`, la notice échappait à `preprint_sql` (qui lit `source IN
-#: ('preprint', ...)`) et au compte PRISMA des préprints.
-_LIVE_RECORD_SOURCES = {"pubmed": "pubmed", "openalex": "openalex", "crossref": "crossref",
-                        "europepmc": "europepmc", "preprints": "preprint"}
+#: ('preprint', ...)`) et au compte PRISMA des préprints. Tiré de `LIVE_PANEL_SOURCES` et
+#: de `source_record_keys`, et non écrit à la main (audit A2-22).
+_LIVE_RECORD_SOURCES = {name.lower(): source_record_keys(source)[0] for name, source in LIVE_PANEL_SOURCES}
 
 #: Le nom sous lequel une notice ajoutée depuis l'aperçu est mémorisée dans
 #: `scenario_additions`, à la place du fichier d'un ajout par téléversement.
@@ -1168,7 +1451,9 @@ def ingest_live_records(scenario_id: str, records: list[dict], include: bool = F
             ext_id = str(rec.get("external_id") or "").strip() or doi or None
             authors = rec.get("authors")
             if isinstance(authors, list):
-                authors = ", ".join(str(a) for a in authors if a)
+                # Stockés comme la recherche les stocke (`stored_authors`, « ; ») : la virgule
+                # sépare déjà le nom du prénom dans bien des notices.
+                authors = stored_authors([str(a) for a in authors if a])
             try:
                 year = int(rec["year"]) if rec.get("year") not in (None, "") else None
             except (TypeError, ValueError):
@@ -1463,7 +1748,9 @@ def sources_health(query: str = Query("cardiac arrest", max_length=300),
 # Chaque parseur transforme la réponse brute d'une API en une liste de docs
 # {title, abstract, year, url, external_id, doi, source_type}. Le fetcher (closure
 # dans le populate) ne fait que le HTTP + la pagination puis délègue ici - de sorte
-# que la forme de chaque réponse est vérifiée par des tests SANS réseau.
+# que la forme de chaque réponse est vérifiée par des tests SANS réseau. Les cinq
+# sources que le panneau en direct partage avec le populate ont le leur plus haut, avec
+# leur fetcher (`parse_pubmed`, `parse_openalex`, `parse_crossref`, `parse_europepmc`).
 def _parse_semantic_scholar(payload: dict) -> list[dict]:
     """Semantic Scholar Graph API /paper/search → docs. external_id = s2:<paperId>."""
     out: list[dict] = []
@@ -1649,44 +1936,6 @@ def _parse_openaire_graph(payload: dict) -> list[dict]:
             "title": title, "abstract": abstract, "year": year,
             "url": (f"https://doi.org/{doi}" if doi else None),
             "doi": doi, "external_id": f"openaire:{oid}", "source_type": "article",
-        })
-    return out
-
-
-def _parse_openaire(payload: dict) -> list[dict]:
-    """OpenAIRE search/publications (format=json) → docs. BEST-EFFORT : structure
-    profondément imbriquée et variable ($-wrapped, dict-ou-liste). external_id = doi:<…>
-    ou openaire:<objIdentifier>."""
-    out: list[dict] = []
-    results = (((payload or {}).get("response") or {}).get("results") or {}).get("result") if isinstance(payload, dict) else None
-    if isinstance(results, dict):
-        results = [results]
-    for r in (results or []):
-        if not isinstance(r, dict):
-            continue
-        res = ((r.get("metadata") or {}).get("oaf:entity") or {}).get("oaf:result")
-        if not isinstance(res, dict):
-            continue
-        title = _openaire_text(res.get("title"))
-        if not title:
-            continue
-        doi = None
-        pids = res.get("pid")
-        if isinstance(pids, dict):
-            pids = [pids]
-        for p in (pids or []):
-            if isinstance(p, dict) and str(p.get("@classid", "")).lower() == "doi":
-                doi = p.get("$"); break
-        oid = _openaire_text((r.get("header") or {}).get("dri:objIdentifier")) or _openaire_text(res.get("objIdentifier"))
-        eid = (f"doi:{doi}" if doi else (f"openaire:{oid}" if oid else None))
-        if not eid:
-            continue
-        date = _openaire_text(res.get("dateofacceptance")) or ""
-        out.append({
-            "title": " ".join(title.split()), "abstract": _openaire_text(res.get("description")),
-            "year": int(date[:4]) if date[:4].isdigit() else None,
-            "url": (f"https://doi.org/{doi}" if doi else None), "doi": doi,
-            "external_id": eid, "source_type": "article",
         })
     return out
 

@@ -55,8 +55,8 @@ echo "6. Vérification syntaxe main.py :"
 python3 -m py_compile /opt/literev-api/main.py && echo "  ✓ Syntaxe OK" || echo "  ✗ ERREUR DE SYNTAXE"
 
 echo ""
-echo "7. Vérification syntaxe gesica_scenario_enriched_metadata.py :"
-python3 -m py_compile /opt/literev-api/gesica_scenario_enriched_metadata.py && echo "  ✓ Syntaxe OK" || echo "  ✗ ERREUR DE SYNTAXE"
+echo "7. Vérification syntaxe du paquet api/ :"
+python3 -m compileall -q /opt/literev-api/api > /dev/null && echo "  ✓ Syntaxe OK" || echo "  ✗ ERREUR DE SYNTAXE"
 
 echo ""
 echo "8. Test import des dépendances critiques :"

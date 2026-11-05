@@ -950,15 +950,15 @@ def abstract_backfill_sql() -> str:
 
 def background_embedding_sql() -> str:
     """The chunks the background worker embeds in one cycle: the pending rule of the
-    pipeline's embedding step and of the embedding status (`pipeline._EMB_TODO_SQL`), the
+    pipeline's embedding step and of the embedding status (`pending_embedding_sql`), the
     summaries first (`chunk_type` descending puts `title_abstract` before
     `fulltext_section`), then by id. The order is the key of `ix_doc_chunk_unembedded`, so
     the planner reads the first 500 from the index without sorting. Pure."""
-    from .pipeline import _EMB_TODO_SQL  # lazy: pipeline is loaded after this module
+    from .scenario_store import pending_embedding_sql
     return f"""
         SELECT c.id, c.content
         FROM document_chunk c
-        WHERE {_EMB_TODO_SQL}
+        WHERE {pending_embedding_sql('c')}
         ORDER BY c.chunk_type DESC, c.id
         LIMIT :lim
     """
@@ -1586,6 +1586,14 @@ def budget_pause_resumes_alone(scenario_id: str) -> bool:
         return False
 
 
+def interrupted_message(lang: str | None = None) -> str:
+    """What a pipeline or a search a restart cut, and that is not relaunched, says: the job
+    `_mark_orphan_stopped` leaves in memory, and the status the routes build from the
+    columns once that job is gone (`scenarios.pipeline_status_from_row`)."""
+    return _msg(lang, "Interrompu par un redémarrage du serveur : relancez-le depuis le scénario.",
+                "Interrupted by a restart of the server: relaunch it from the scenario.")
+
+
 def _mark_orphan_stopped(scenario_id: str, lang: str | None = None) -> None:
     """Un pipeline ou une recherche que le redémarrage a tués et qu'on ne relance pas : en
     base, failed (la recherche error), donc hors de GET /activity ; en mémoire, un job en
@@ -1625,8 +1633,7 @@ def _mark_orphan_stopped(scenario_id: str, lang: str | None = None) -> None:
                            {"sid": scenario_id})
         except Exception as _e:                              # noqa: BLE001 - jamais bloquant
             logger.warning(f"populate_interrupted_at {scenario_id}: {_e}")
-    _why = _msg(lang, "Interrompu par un redémarrage du serveur : relancez-le depuis le scénario.",
-                "Interrupted by a restart of the server: relaunch it from the scenario.")
+    _why = interrupted_message(lang)
     if _before["pipeline_status"] in ("running", "starting"):
         with _pipeline_jobs_lock:
             _user_scenario_pipeline_jobs[scenario_id] = {
@@ -1669,6 +1676,7 @@ def _relaunch_orphans(only: str | None = None) -> None:
     Une ligne de journal par décision. `only` restreint à un scénario (tests)."""
     from .scenarios import (LIVE_MAX_PER_SOURCE, PIPELINE_RESTART_BUDGET, _pipeline_jobs_lock,
                             _user_scenario_pipeline_jobs)  # lazy: scenarios is loaded after this module
+    from .scenario_store import pending_steps
     import time as _t
     _only_sql = " AND id = :only" if only else ""
     _params: dict = {"new_hours": relaunch_new_scenario_hours(), **({"only": only} if only else {})}
@@ -1768,10 +1776,7 @@ def _relaunch_orphans(only: str | None = None) -> None:
                 "restarts": _n,
                 "started_at": _now, "heartbeat": _now,
                 "lang": _olang,
-                "steps": {k: {"status": "pending"} for k in (
-                    "ingest", "fulltext", "embed", "rerank", "pico", "metadata",
-                    "extraction", "clustering", "knowledge_graph", "evidence",
-                    "variables", "actions")},
+                "steps": pending_steps(),
             }
         _start_pipeline_thread(_oid, _oquery, _ofilters, _olang)
         logger.warning(f"Startup: pipeline {_oid} (scénario neuf) relancé automatiquement "

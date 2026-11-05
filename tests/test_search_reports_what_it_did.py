@@ -151,12 +151,19 @@ def test_no_outcomes_given_leaves_the_old_shape_intact():
 def test_the_live_fetchers_no_longer_swallow_their_own_failure():
     import inspect
     from api import sources as S
+    # La requête d'une source que le panneau partage avec le populate est faite par le
+    # fetcher partagé (WP-32) : c'est lui qui regarde le code HTTP.
+    shared = {"_live_fetch_openalex": S.fetch_openalex, "_live_fetch_europepmc": S.fetch_europepmc,
+              "_live_fetch_preprints": S.fetch_europepmc, "_live_fetch_crossref": S.fetch_crossref}
     for fn in (S._live_fetch_openalex, S._live_fetch_crossref,
                S._live_fetch_europepmc, S._live_fetch_preprints):
         src = inspect.getsource(fn)
         assert "raise SourceFetchError" in src, (
             f"{fn.__name__} avale encore son exception : la branche `error` de "
             "l'appelant ne peut pas s'allumer et l'échec se lit « aucun résultat »")
+        if fn.__name__ in shared:
+            assert f"{shared[fn.__name__].__name__}(" in src, fn.__name__
+            src = inspect.getsource(shared[fn.__name__])
         assert "raise_for_status()" in src, (
             f"{fn.__name__} ne regarde pas le code HTTP : un 429 se lit « aucun résultat »")
 
@@ -166,7 +173,7 @@ def test_pubmed_reports_a_partial_fetch_rather_than_an_empty_one():
     from api import sources as S
     src = inspect.getsource(S._live_fetch_pubmed)
     assert "raise PartialSourceFetch" in src, (
-        "l'esearch réussi puis l'esummary en échec donnent un vrai total et aucune "
+        "l'esearch réussi puis l'efetch en échec donnent un vrai total et aucune "
         "notice : ni « ok » ni « vide »")
 
 
@@ -196,15 +203,19 @@ def test_the_health_probe_counts_the_same_thing_for_every_source():
 
 
 class _EutilsSpy:
-    """eutils simulé : l'esearch trouve `n_ids` identifiants, l'esummary en rend `n_back`."""
+    """eutils simulé : l'esearch trouve `n_ids` identifiants, l'efetch en rend `n_back`.
+
+    Le panneau lisait l'esummary ; il lit désormais l'efetch du populate, avec son parseur
+    (`fetch_pubmed`, WP-32), et le partiel se juge sur les notices que l'efetch a rendues."""
 
     def __init__(self, n_ids: int, n_back: int, count: int | None = None):
         self.n_ids, self.n_back = n_ids, n_back
         self.count = n_ids if count is None else count
 
-    def _resp(self, payload):
+    def _resp(self, payload=None, body: str = ""):
         class _R:
             status_code = 200
+            content = body.encode()
 
             def json(_self):
                 return payload
@@ -217,21 +228,21 @@ class _EutilsSpy:
         if "esearch" in url:
             return self._resp({"esearchresult": {"count": str(self.count),
                                                  "idlist": [str(39000000 + i) for i in range(self.n_ids)]}})
-        if "esummary" in url:
-            uids = [str(39000000 + i) for i in range(self.n_back)]
-            result = {"uids": uids}
-            for u in uids:
-                result[u] = {"title": f"t{u}", "pubdate": "2025 Jan", "articleids": [], "authors": []}
-            return self._resp({"result": result})
         raise AssertionError(url)
 
-    post = get
+    def post(self, url, data=None, timeout=None, **kw):
+        if "efetch" in url:
+            arts = "".join(f"<PubmedArticle><MedlineCitation><PMID>{39000000 + i}</PMID><Article>"
+                           f"<ArticleTitle>t{39000000 + i}</ArticleTitle></Article></MedlineCitation>"
+                           "</PubmedArticle>" for i in range(self.n_back))
+            return self._resp(body=f"<PubmedArticleSet>{arts}</PubmedArticleSet>")
+        return self.get(url, data, timeout)
 
 
-def test_an_esummary_that_succeeds_with_nothing_in_it_is_also_partial(monkeypatch):
-    """`{"result": {"uids": []}}` est un 200. Rien ne levait, donc rien ne le disait.
+def test_an_efetch_that_succeeds_with_nothing_in_it_is_also_partial(monkeypatch):
+    """Un `<PubmedArticleSet/>` vide est un 200. Rien ne levait, donc rien ne le disait.
 
-    Sous charge, eutils rend ce corps pour des identifiants que l'esearch venait de
+    Sous charge, eutils rendait un corps vide pour des identifiants que l'esearch venait de
     donner. La fonction rendait alors `([], 306)` et l'appelant lisait « vide » : une
     affirmation sur la littérature pour un aller-retour manqué.
 
@@ -251,7 +262,7 @@ def test_an_esummary_that_succeeds_with_nothing_in_it_is_also_partial(monkeypatc
     assert "30" in exc.value.reason and "0" in exc.value.reason
 
 
-def test_an_esummary_that_returns_fewer_than_asked_is_partial_and_keeps_what_came(monkeypatch):
+def test_an_efetch_that_returns_fewer_than_asked_is_partial_and_keeps_what_came(monkeypatch):
     """Vingt notices sur trente : partiel, et les vingt sont gardées."""
     import sys
     from api import sources as S
@@ -265,7 +276,7 @@ def test_an_esummary_that_returns_fewer_than_asked_is_partial_and_keeps_what_cam
     assert exc.value.total == 30
 
 
-def test_a_complete_esummary_is_not_partial(monkeypatch):
+def test_a_complete_efetch_is_not_partial(monkeypatch):
     """Et le chemin normal ne doit pas lever : trente demandés, trente rendus."""
     import sys
     from api import sources as S

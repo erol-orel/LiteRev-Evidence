@@ -29,7 +29,7 @@ impact on real data before flipping anything.
 
 ## Step 1 - Before/after preview (do this first, zero risk)
 
-`scripts/migration1_scenario_type_diff.py` is **read-only** (SELECT only). It prints,
+`scripts/archive/migration1_scenario_type_diff.py` is **read-only** (SELECT only). It prints,
 per scenario:
 
 ```
@@ -48,7 +48,7 @@ sc-c                     0          1        0          0          1
 Run it against a **read-only copy/snapshot** of production (a read-only role is enough):
 ```bash
 DATABASE_URL='postgresql+psycopg://USER:PWD@HOST:5432/literev' \
-    python3 scripts/migration1_scenario_type_diff.py
+    python3 scripts/archive/migration1_scenario_type_diff.py
 ```
 (Validated locally on Postgres 16; correct counts + ⚠ detection confirmed on a
 fixture with a deliberately divergent scenario.)
@@ -164,7 +164,7 @@ done
 ## Status
 
 - [x] Decision: Way B, gated on before/after.
-- [x] Read-only preview tool (`scripts/migration1_scenario_type_diff.py`).
+- [x] Read-only preview tool (`scripts/archive/migration1_scenario_type_diff.py`).
 - [x] Run preview against production → 15 ⚠ VIDÉ scenarios found.
 - [x] Decision: re-score the 15 first; add `rebuild-corpus` endpoint.
 - [x] **Backfill shipped** as alembic `a7c3e1b9d2f4` (supersedes the manual

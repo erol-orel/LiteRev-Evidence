@@ -305,9 +305,13 @@ def test_the_scoring_pass_reports_after_the_fast_path_and_after_every_fallback_b
 
 
 def test_the_three_callers_wire_the_sign_of_life_to_their_job():
-    assert "progress=_beat" in inspect.getsource(R.trigger_rerank)
-    assert "_rerank_job_update(scenario_id, job_id, phase=\"cosine\", **p)" in inspect.getsource(R.trigger_rerank)
-    assert "progress=lambda p: _rerank_job_update(scenario_id, job_id, phase=\"cosine\", **p)" \
+    # The two score threads share their cosine phase (`_score_scenario`, WP-30): the sign of
+    # life is wired there, once, for both.
+    cosine = inspect.getsource(R._score_scenario)
+    assert cosine.count("progress=_beat") == 2
+    assert "_rerank_job_update(scenario_id, job_id, phase=\"cosine\", **p)" in cosine
+    assert "_score_scenario(scenario_id, job_id, query, missing_only)" in inspect.getsource(R.trigger_rerank)
+    assert "_score_scenario(scenario_id, job_id, query, missing_only=True)" \
         in inspect.getsource(R._maybe_autorerank)
     assert 'progress=lambda p: update_step("semantic_scoring", "running", **p)' \
         in inspect.getsource(P._run_user_scenario_full_pipeline)
@@ -336,7 +340,7 @@ def test_a_search_leaves_clustering_and_the_graph_to_the_pipeline_that_follows(m
                         or {"scored": 0, "candidates": 0, "batches_failed": 0})
     monkeypatch.setattr(R, "needs_full_score_pass", lambda sid, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
-                        lambda sid, force, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
+                        lambda sid, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
     monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline",
                         lambda sid, lang=None, **k: counts.__setitem__("pipeline", counts["pipeline"] + 1) or "started")
@@ -374,7 +378,7 @@ def test_the_search_computes_the_maps_a_pipeline_will_not(monkeypatch):
                                                                           "batches_failed": 0})
     monkeypatch.setattr(R, "needs_full_score_pass", lambda s, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
-                        lambda s, force, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
+                        lambda s, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
     monkeypatch.setattr(P, "_precompute_user_kg", lambda s: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline", _launch)
 
@@ -431,7 +435,7 @@ def test_a_map_the_host_reaches_during_the_search_cross_encoder_stays_with_the_h
     monkeypatch.setattr(R, "_run_cross_encoder_rerank", _ce)
     monkeypatch.setattr(R, "needs_full_score_pass", lambda s, q, kind: False)
     monkeypatch.setattr(P, "_run_clustering_background",
-                        lambda s, force, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
+                        lambda s, lang: counts.__setitem__("clustering", counts["clustering"] + 1))
     monkeypatch.setattr(P, "_precompute_user_kg", lambda s: counts.__setitem__("kg", counts["kg"] + 1))
     monkeypatch.setattr(S, "_launch_full_pipeline", lambda s, lang=None, **k: "already_running")
 

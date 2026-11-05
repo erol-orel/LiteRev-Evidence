@@ -168,6 +168,40 @@ def test_a_first_restart_relaunches_and_counts(scenario, monkeypatch):
     assert SC._user_scenario_pipeline_jobs[SID]["auto_restarted"] is True
 
 
+def test_a_relaunched_pipeline_still_says_it_was_relaunched_once_it_runs(scenario, monkeypatch):
+    """A1-16: the pipeline replaced the launcher's job dict whole at its first step, and the
+    `auto_restarted` and `restarts` the startup wrote there were gone before anyone read them.
+    The entry is now completed, never replaced: the run keeps them, and the launcher's start."""
+    monkeypatch.setattr(P, "_run_user_scenario_populate", lambda *a, **k: 0)
+    ran: list = []
+
+    def _run_now(oid, query, filters, lang):
+        ran.append(oid)
+        P._run_user_scenario_full_pipeline(oid, query, filters, lang=lang)
+    monkeypatch.setattr(SB, "_start_pipeline_thread", _run_now)
+    monkeypatch.setattr(SB, "_start_populate_job", lambda *a, **k: None)
+    with scenario.cursor() as cur:
+        cur.execute("UPDATE user_scenarios SET pipeline_status = 'running', pipeline_restarts = 0 WHERE id = %s", (SID,))
+    SB._relaunch_orphans(only=SID)
+    assert ran == [SID]
+    job = SC._user_scenario_pipeline_jobs[SID]
+    assert job["overall_status"] == "done", job
+    assert job["auto_restarted"] is True and job["restarts"] == 1
+    assert job["started_at"] <= job["heartbeat"]
+
+
+def test_a_finished_runs_entry_is_not_carried_into_the_next_run(scenario, monkeypatch):
+    """Completed only when it is the launcher's entry of THIS run: a finished run's message,
+    error or waiting marks are not carried into a run started without a launcher."""
+    monkeypatch.setattr(P, "_run_user_scenario_populate", lambda *a, **k: 0)
+    SC._user_scenario_pipeline_jobs[SID] = {"overall_status": "error", "error": "the run before",
+                                            "waiting_threshold": True, "started_at": 1.0}
+    P._run_user_scenario_full_pipeline(SID, "nothing matches this", {})
+    job = SC._user_scenario_pipeline_jobs[SID]
+    assert job["overall_status"] == "done"
+    assert "error" not in job and "waiting_threshold" not in job and job["started_at"] > 1.0
+
+
 def test_a_pipeline_that_ends_resets_the_budget(scenario, monkeypatch):
     with scenario.cursor() as cur:
         cur.execute("UPDATE user_scenarios SET pipeline_restarts = 2 WHERE id = %s", (SID,))

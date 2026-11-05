@@ -1,4 +1,11 @@
-"""AI assistant: question answering over the corpus, streaming, scenario RAG.
+"""AI assistant: question answering over a scenario's relevant corpus, streamed or whole.
+
+One retrieval and one prompt (WP-31, audit A7-02): `retrieve` finds the passages, one per
+paper, behind the gate every count of the app uses, and `prompt_blocks` writes the prompt
+over them and over the whole-corpus digest. `/ask/stream/filtered` (the assistant tab)
+streams the answer; `/user-scenarios/{id}/rag` and its GESICA forwarder return it whole.
+The global `/ask` and `/ask/stream`, which no screen called and whose copies of the
+pipeline had drifted, are gone.
 
 Extracted from main.py (LiteRev API); `main` re-exports everything for the scripts,
 tools and tests.
@@ -7,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -16,6 +24,7 @@ from sqlalchemy import text
 
 from .core import RAG_MIN_SIMILARITY, _msg, app, engine, logger, require_scenario_access
 from .documents import _llm_lang_directive
+from .pico_map import ARTICLES_ARE_DATA, delimited
 from .scenario_store import (
     DEFAULT_SIMILARITY_THRESHOLD,
     _get_scenario_threshold,
@@ -25,7 +34,6 @@ from .scenario_store import (
     relevant_gate_sql,
     screening_status_sql,
 )
-from .search import _build_where
 from llm_usage import model_for as _model
 
 #: Le plafond d'une réponse de l'assistant de scénario. 1 500 (1 200 sans flux) coupait les
@@ -43,9 +51,9 @@ def _nearest_per_paper_sql(*, select: str, join: str, where: str, included_first
     The scan was `DISTINCT ON (d.id)` over every passage of every relevant paper carrying its
     text, so the sort that keeps one passage per paper moved the content of every passage
     (audit A7-05). The passages are now ranked on their id and distance alone, a paper whose
-    closest passage is below the floor of `RAG_MIN_SIMILARITY` (the floor `/ask/stream`
-    already applied) is left out, and the text is read for the `top_k` winners only. Same
-    passage per paper, same papers, same order."""
+    closest passage is below the floor of `RAG_MIN_SIMILARITY` (the floor the deleted
+    `/ask/stream` already applied) is left out, and the text is read for the `top_k` winners
+    only. Same passage per paper, same papers, same order."""
     order = ("CASE WHEN {t}screening_status = 'included' THEN 0 ELSE 1 END, {t}distance"
              if included_first else "{t}distance")
     return f"""
@@ -133,17 +141,18 @@ async def _answer_events(stream, max_tokens: int, label: str = ""):
 
 
 class AskIn(BaseModel):
+    """Le corps de la réponse non diffusée (`/rag`). Ses `filters` ne servaient qu'à la
+    route globale `/ask`, supprimée (WP-31) : un client qui en envoie encore les voit ignorés."""
     question: str = Field(..., min_length=3, max_length=2000)  # Limite d'entrée RAG (H-5)
     project_context: str | None = None
-    filters: dict[str, Any] | None = None
     lang: str | None = None
 
 
 class StreamAskIn(AskIn):
-    """Le corps des deux routes en flux : la question bornée d'`AskIn`, le scénario, et un
+    """Le corps de la route en flux : la question bornée d'`AskIn`, le scénario, et un
     `top_k` borné.
 
-    Les deux routes prenaient un `dict` nu et ne coupaient que l'entrée de l'embedding à
+    Les routes en flux prenaient un `dict` nu et ne coupaient que l'entrée de l'embedding à
     2 000 caractères : la question entière partait dans le prompt du chat en jetons
     d'entrée, et chaque route bornait `top_k` à la main. Un seul contrat, dit une fois,
     refusé par un 422 avant tout appel de modèle."""
@@ -191,534 +200,240 @@ def _error_text(e: BaseException, lang: str | None) -> str:
     return _msg(lang, fr, en)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# RAG Assistant /ask
+# One retrieval, one prompt (WP-31, audit A7-02)
 # ─────────────────────────────────────────────────────────────────────────────
-@app.post("/ask")
-def ask_assistant(payload: AskIn, request: Request = None) -> dict[str, Any]:
-    # A scenario named in the filters (`scenario_type`, its articles only): a user key reads
-    # its own scenarios' membership, never another user's (api/core.py).
-    require_scenario_access(request, (payload.filters or {}).get("scenario_type"))
-    # 1. Rechercher les chunks pertinents dans la DB
-    # On réutilise la logique de recherche textuelle mais avec un filtre projet si spécifié
-    filters = payload.filters or {}
-    if payload.project_context:
-        filters["project_context"] = payload.project_context
-    
-    where_sql, where_params = _build_where(filters)
-    query_terms = [t.strip() for t in re.split(r"\s+", payload.question.lower()) if t.strip()]
-    
-    if not query_terms:
-        raise HTTPException(status_code=422, detail="Empty question")
-        
-    like_clauses = []
-    score_clauses = []
-    params = {"limit": 6, "offset": 0, **where_params}
-    
-    for i, term in enumerate(query_terms):
-        key = f"term_{i}"
-        params[key] = f"%{term}%"
-        like_clauses.append(
-            f"(LOWER(COALESCE(d.title, '')) LIKE :{key} OR LOWER(COALESCE(d.abstract, '')) LIKE :{key} OR LOWER(COALESCE(c.content, '')) LIKE :{key})"
-        )
-        score_clauses.append(
-            f"((CASE WHEN LOWER(COALESCE(d.title, '')) LIKE :{key} THEN 3 ELSE 0 END) + (CASE WHEN LOWER(COALESCE(d.abstract, '')) LIKE :{key} THEN 2 ELSE 0 END) + (CASE WHEN LOWER(COALESCE(c.content, '')) LIKE :{key} THEN 1 ELSE 0 END))"
-        )
-        
-    any_match_sql = " OR ".join(like_clauses)
-    score_sql = " + ".join(score_clauses)
-    
-    # On utilise la recherche sémantique pgvector si la clé OpenAI est présente
-    openai_key = os.getenv("OPENAI_API_KEY")
-    has_vector = False
-    
-    if openai_key:
-        try:
-            from llm_usage import MeteredOpenAI as OpenAI
-            client = OpenAI(api_key=openai_key, timeout=90.0)
-            # Générer l'embedding de la question
-            response = client.embeddings.create(
-                input=[payload.question.replace("\n", " ").strip()],
-                model=_model("embedding")
-            )
-            query_embedding = response.data[0].embedding
-            has_vector = True
-        except Exception as e:
-            logger.error(f"Erreur lors de la génération de l'embedding pour /ask: {e}")
-            
-    if has_vector:
-        # Recherche vectorielle pure pour le RAG. On exclut les doublons et les
-        # articles écartés au screening, et on impose un plancher de similarité
-        # pour ne pas répondre à partir de chunks hors-sujet (corpus mince).
-        params = {"query_embedding": str(query_embedding), "limit": 6,
-                  "max_dist": 1.0 - RAG_MIN_SIMILARITY, **where_params}
-        sql = text(f"""
-            SELECT
-                d.id AS document_id,
-                d.title,
-                d.year,
-                d.url,
-                d.source,
-                d.project_context,
-                c.content,
-                c.metadata_json,
-                (1 - (c.embedding <=> CAST(:query_embedding AS vector))) AS score
-            FROM document_chunk c
-            JOIN literature_document d ON d.id = c.document_id
-            WHERE c.embedding IS NOT NULL
-              AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-              AND d.screening_status IS DISTINCT FROM 'excluded'
-              AND (c.embedding <=> CAST(:query_embedding AS vector)) <= :max_dist
-            {where_sql}
-            ORDER BY c.embedding <=> CAST(:query_embedding AS vector)
-            LIMIT :limit
-        """)
-    else:
-        # Fallback textuel classique
-        params = {"limit": 6, "offset": 0, **where_params}
-        for i, term in enumerate(query_terms):
-            key = f"term_{i}"
-            params[key] = f"%{term}%"
-        sql = text(f"""
-            SELECT 
-                d.id AS document_id,
-                d.title,
-                d.year,
-                d.url,
-                d.source,
-                d.project_context,
-                c.content,
-                c.metadata_json,
-                ({score_sql}) AS score
-            FROM document_chunk c
-            JOIN literature_document d ON d.id = c.document_id
-            WHERE ({any_match_sql})
-              AND (d.is_duplicate IS NULL OR d.is_duplicate = FALSE)
-              AND d.screening_status IS DISTINCT FROM 'excluded'
-            {where_sql}
-            ORDER BY score DESC, d.year DESC NULLS LAST
-            LIMIT :limit
-        """)
-    
-    with engine.connect() as conn:
-        rows = conn.execute(sql, params).mappings().all()
-        
-    if not rows:
-        return {
-            "answer": "Je n'ai pas trouvé d'articles ou d'évidences scientifiques dans le corpus actuel pour répondre à votre question. Veuillez élargir vos termes de recherche ou ingérer de nouveaux articles.",
-            "sources": []
-        }
-        
-    # 2. Construire le contexte pour l'API OpenAI
-    context_blocks = []
-    sources = []
-    seen_docs = set()
-    
-    for i, r in enumerate(rows):
-        doc_id = r["document_id"]
-        # Récupérer la force des preuves si présente dans metadata_json
-        meta = r["metadata_json"] or {}
-        evidence_strength = meta.get("evidence_strength", "non spécifiée")
-        
-        context_blocks.append(
-            f"--- SOURCE {i+1} ---\n"
-            f"Titre: {r['title']}\n"
-            f"Année: {r['year'] or 'Inconnue'}\n"
-            f"Source: {r['source']}\n"
-            f"Projet: {r['project_context']}\n"
-            f"Force des preuves: {evidence_strength}\n"
-            f"Contenu: {r['content']}\n"
-        )
-        
-        if doc_id not in seen_docs:
-            seen_docs.add(doc_id)
-            sources.append({
-                "document_id": doc_id,
-                "title": r["title"],
-                "year": r["year"],
-                "url": r["url"],
-                "source": r["source"],
-                "project_context": r["project_context"],
-                "evidence_strength": evidence_strength
-            })
-            
-    context_str = "\n\n".join(context_blocks)
-    
-    # 3. Appeler l'API OpenAI (GPT-4o-mini)
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if not openai_key:
-        # Fallback si pas de clé API configurée
-        lines = []
-        for s in sources:
-            url_str = s['url'] if s['url'] else "Pas d'URL"
-            year_str = str(s['year']) if s['year'] else "N/A"
-            lines.append(f"- **{s['title']}** ({year_str}) - {url_str}")
-        return {
-            "answer": "[Mode dégradé - Clé OpenAI manquante]\n\nVoici les sources trouvées pour répondre à votre question :\n\n" + "\n".join(lines),
-            "sources": sources
-        }
-        
+#: Les articles que la réponse non diffusée reproduit : autant que le défaut du flux.
+_RAG_TOP_K = 24
+
+#: Ce qu'une question rapatrie de chaque article : le passage le plus proche, et ce que la
+#: liste des sources montre de l'article.
+_RETRIEVED_COLUMNS = ("c.content, d.title, d.year, d.doi, d.authors, d.id AS doc_id, "
+                      "d.url, d.source, d.journal")
+
+
+@dataclass
+class Retrieval:
+    """What `retrieve` found for a question: one passage per paper (`rows`), the papers a
+    reviewer included first and then the nearest, and what the client is shown of each
+    (`sources`), in the same order. `embedded` is False when the question could not be
+    embedded: the stream then says the search is unavailable, not that nothing is relevant."""
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    embedded: bool = False
+
+
+def _embedding_literal(question: str, purpose: str) -> str | None:
+    """The question as a pgvector literal, or None when the embedding failed (no key, an
+    outage, a quota). `purpose` keeps the line of the usage table each route had."""
+    from llm_usage import MeteredOpenAI
     try:
-        from llm_usage import MeteredOpenAI as OpenAI
-        client = OpenAI(api_key=openai_key, timeout=90.0)
-        
-        system_prompt = (
-            "Vous êtes l'assistant scientifique expert de LiteRev-Evidence, spécialisé dans la synthèse d'évidences "
-            "scientifiques (recherche clinique et santé publique).\n\n"
-            "Votre tâche est de répondre à la question de l'utilisateur en vous basant STRICTEMENT sur le contexte fourni. "
-            "Ne faites pas d'affirmations qui ne sont pas étayées par les sources fournies.\n\n"
-            "Règles de rédaction :\n"
-            "1. Soyez précis, structuré et professionnel.\n"
-            "2. Citez toujours vos sources dans le texte en utilisant le format [SOURCE 1], [SOURCE 2] etc. correspondant aux blocs du contexte.\n"
-            "3. Mentionnez la force des preuves (forte, modérée, faible) quand elle est pertinente pour appuyer vos conclusions.\n"
-            "4. Si le contexte ne contient pas assez d'informations pour répondre, dites-le honnêtement."
-        ) + _llm_lang_directive(payload.lang)
-
-        user_prompt = (
-            f"CONTEXTE :\n{context_str}\n\n"
-            f"QUESTION : {payload.question}"
-        )
-        
-        response = client.chat.completions.create(
-            model=_model("chat"),
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.2,
-            max_tokens=1000
-        )
-        
-        answer = response.choices[0].message.content
-        return {
-            "answer": answer,
-            "sources": sources
-        }
+        client = MeteredOpenAI(timeout=90.0, purpose=purpose)
+        vector = client.embeddings.create(model=_model("embedding"), input=question[:2000]).data[0].embedding
     except Exception as e:
-        logger.error(f"Erreur OpenAI API: {e}")
-        return {
-            "answer": (f"{_error_text(e, payload.lang)}\n\n"
-                       "Néanmoins, voici les sources scientifiques trouvées dans la base :"),
-            **_error_payload(e),
-            "sources": sources
-        }
+        logger.error(f"Embedding error in {purpose}: {e}")
+        return None
+    return "[" + ",".join(str(x) for x in vector) + "]"
 
-@app.post("/ask/stream")
-async def ask_stream(payload: StreamAskIn, request: Request = None) -> StreamingResponse:
-    """
-    Version streaming (SSE) de l'endpoint /ask.
-    Retourne les tokens au fur et à mesure via Server-Sent Events.
-    """
-    # Le scénario du corps : une clé d'utilisateur ne lit que les siens (api/core.py).
-    require_scenario_access(request, payload.scenario_id)
-    from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI
 
-    question = payload.question.strip()
-    project_context = payload.project_context or "literev"
-    scenario_id = payload.scenario_id or None
-    # Borné par le modèle du corps (1 à 40) : un LIMIT géant débordait le contexte, un
-    # LIMIT négatif plantait Postgres. 8 par défaut sur cette route.
-    top_k = payload.top_k or 8
-    lang = payload.lang
+def _scope_sql(scenario_id: str | None, project_context: str | None) -> tuple[str, str, str]:
+    """(join, where, screening status) of the papers a question may draw on.
 
-    if not question:
-        raise HTTPException(status_code=422, detail="question est requis")
-    # Le scénario est vérifié AVANT l'appel d'embedding : une faute de frappe dans son
-    # identifiant payait l'embedding et répondait « abaissez le seuil ».
+    With a scenario, the gate of the whole app (`relevant_gate_sql`: not a duplicate, not
+    excluded by a reviewer of THIS scenario, at or above its threshold or included by hand),
+    never a copy of it: the copies had drifted, and the assistant quoted articles a reviewer
+    had excluded under a counter computed on the right subset. Without one, the global
+    columns."""
+    where = " AND d.project_context = :project_context" if project_context else ""
     if scenario_id:
-        _get_user_scenario_or_404(scenario_id)
+        join = " JOIN article_scenarios asn ON asn.document_id = d.id AND asn.scenario_id = :scenario_id "
+        return (join, where + " AND " + relevant_gate_sql(doc="d", link="asn", thr=":threshold"),
+                screening_status_sql("d", "asn"))
+    screen = "d.screening_status"
+    return "", where + f" AND d.is_duplicate IS NOT TRUE AND {screen} IS DISTINCT FROM 'excluded'", screen
 
-    # Récupérer le contexte RAG (chunks pertinents)
-    try:
-        from llm_usage import MeteredOpenAI as SyncOpenAI
-        sync_client = SyncOpenAI(timeout=90.0)
-        emb_resp = sync_client.embeddings.create(
-            model=_model("embedding"),
-            input=question[:2000],
-        )
-        q_emb = emb_resp.data[0].embedding
-        emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
-    except Exception as e:
-        logger.error(f"Embedding error in /ask/stream: {e}")
-        emb_str = None
 
-    context_chunks = []
-    sources = []
-    if emb_str:
-        where_extra = ""
-        join_extra = ""
-        # Migration 2 : quand un scénario est fourni, on JOINT article_scenarios
-        # pour lire le screening PROPRE au scénario (COALESCE), comme
-        # /ask/stream/filtered. Sans scénario, colonne globale.
-        screen_expr = "d.screening_status"
-        params_extra: dict[str, Any] = {
-            "top_k": top_k, "emb": emb_str, "max_dist": 1.0 - RAG_MIN_SIMILARITY,
-        }
-        if project_context:
-            where_extra += " AND d.project_context = :project_context"
-            params_extra["project_context"] = project_context
-        if scenario_id:
-            # Avec un scénario, la porte est celle de toute l'app : le SEUIL comptait
-            # aussi, et il était le seul ingrédient oublié ici. Sans lui, cet endpoint
-            # répondait sur tout le corpus du scénario, y compris les articles que le
-            # seuil met de côté, en se présentant comme filtré par scénario.
-            join_extra = " JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :scenario_id "
-            screen_expr = f"{screening_status_sql('d', 'ars')}"
-            where_extra += " AND " + relevant_gate_sql(doc="d", link="ars", thr=":threshold")
-            params_extra["scenario_id"] = scenario_id
-            params_extra["threshold"] = _get_scenario_threshold(scenario_id)
-        else:
-            where_extra += (" AND d.is_duplicate IS NOT TRUE"
-                            f" AND {screen_expr} IS DISTINCT FROM 'excluded'")
+def _lexical_per_paper_sql(*, terms: int, join: str, where: str, screen: str) -> str:
+    """The papers whose title or one passage holds a word of the question, ONE passage each,
+    the most recent first: the answer of the non-streamed route when the question cannot be
+    embedded. `terms` parameters `:t0`, `:t1`... carry the words."""
+    like = " OR ".join(f"(LOWER(COALESCE(d.title,'')) LIKE :t{i} OR LOWER(COALESCE(c.content,'')) LIKE :t{i})"
+                       for i in range(terms))
+    return f"""
+        SELECT * FROM (
+            SELECT DISTINCT ON (d.id) {_RETRIEVED_COLUMNS}, {screen} AS screening_status,
+                   1.0 AS similarity, 0.0 AS distance
+            FROM document_chunk c
+            JOIN literature_document d ON d.id = c.document_id
+            {join}
+            WHERE ({like}) {where}
+            ORDER BY d.id
+        ) best
+        ORDER BY best.year DESC NULLS LAST
+        LIMIT :top_k
+    """
 
-        with engine.connect() as conn:
-            # UN extrait par article (DISTINCT ON) : le budget de contexte sert à citer
-            # plus d'articles, pas à découper trois fois le même.
-            rows = conn.execute(text(f"""
-                SELECT * FROM (
-                    SELECT DISTINCT ON (d.id)
-                           c.content, d.title, d.year, d.doi, d.authors, d.id AS doc_id,
-                           1 - (c.embedding <=> CAST(:emb AS vector)) AS similarity,
-                           (c.embedding <=> CAST(:emb AS vector)) AS distance
-                    FROM document_chunk c
-                    JOIN literature_document d ON d.id = c.document_id
-                    {join_extra}
-                    WHERE c.embedding IS NOT NULL
-                      AND (c.embedding <=> CAST(:emb AS vector)) <= :max_dist
-                      {where_extra}
-                    ORDER BY d.id, c.embedding <=> CAST(:emb AS vector)
-                ) best
-                ORDER BY best.distance
-                LIMIT :top_k
-            """), params_extra).mappings().all()
 
-        for i, r in enumerate(rows):
-            # Inclure titre + année DANS le contexte : le prompt demande de citer
-            # les articles par leur titre, donc le modèle doit les voir.
-            context_chunks.append(
-                f"[{i + 1}] {r['title'] or 'Sans titre'} ({r['year'] or 'année inconnue'})\n{r['content']}"
-            )
-            # Champs canoniques (document_id/score/authors) attendus par le front.
-            sources.append({
-                "document_id": r["doc_id"],
-                "title": r["title"],
-                "year": r["year"],
-                "doi": r["doi"],
-                "authors": r["authors"],
-                "score": round(float(r["similarity"]), 3),
-            })
+def _source(r: dict[str, Any]) -> dict[str, Any]:
+    """What the client is shown of a retrieved paper. The canonical fields the interface reads
+    (`document_id`, `score`, `authors`: it showed "Pertinence: NaN%" and "undefined" when they
+    were `id` and `similarity`), and whether a reviewer included it."""
+    return {"document_id": r["doc_id"], "title": r["title"], "year": r["year"], "doi": r["doi"],
+            "authors": r["authors"], "journal": r.get("journal"), "url": r.get("url"),
+            "source": r.get("source"), "score": round(float(r["similarity"]), 3),
+            "validated": r["screening_status"] == "included"}
 
-    context_text = "\n\n---\n\n".join(context_chunks[:top_k]) if context_chunks else "Aucun contexte disponible."
 
-    system_prompt = """Tu es un assistant expert en sciences de la santé et en revue systématique de la littérature scientifique.
-Tu réponds de manière précise, factuelle et synthétique.
-Base-toi exclusivement sur le contexte fourni. Si l'information n'est pas dans le contexte, dis-le clairement.
-Cite les articles pertinents par leur titre quand tu les mentionnes.""" + _llm_lang_directive(lang)
+def retrieve(scenario_id: str | None, question: str, top_k: int, *, threshold: float | None = None,
+             project_context: str | None = "literev", lexical_fallback: bool = False,
+             purpose: str = "assistant") -> Retrieval:
+    """The `top_k` papers nearest to `question`, ONE passage each, behind the scenario's gate:
+    the one retrieval of every assistant route.
 
-    user_prompt = f"""Contexte scientifique (extraits d'articles) :
-{context_text}
+    One passage per paper (`_nearest_per_paper_sql`): the context budget widens the number of
+    papers an answer stands on instead of cutting three papers twelve ways. A passage below
+    `RAG_MIN_SIMILARITY` does not enter, and the papers a reviewer included come first. When
+    the question cannot be embedded, `lexical_fallback` (the non-streamed route) reads the
+    papers whose words match it; otherwise nothing is retrieved and `embedded` says why."""
+    if scenario_id and threshold is None:
+        threshold = _get_scenario_threshold(scenario_id)
+    join, where, screen = _scope_sql(scenario_id, project_context)
+    params: dict[str, Any] = {"top_k": top_k}
+    if project_context:
+        params["project_context"] = project_context
+    if scenario_id:
+        params.update(scenario_id=scenario_id, threshold=threshold)
+    emb = _embedding_literal(question, purpose)
+    if emb:
+        sql = _nearest_per_paper_sql(select=_RETRIEVED_COLUMNS, join=join, where=where,
+                                     included_first=True, screen=screen)
+        params.update(emb=emb, max_dist=1.0 - RAG_MIN_SIMILARITY)
+    elif lexical_fallback:
+        terms = [t for t in re.split(r"\s+", question.lower()) if t]
+        if not terms:
+            return Retrieval()
+        sql = _lexical_per_paper_sql(terms=len(terms), join=join, where=where, screen=screen)
+        params.update({f"t{i}": f"%{t}%" for i, t in enumerate(terms)})
+    else:
+        return Retrieval()
+    with engine.connect() as conn:
+        rows = [dict(r) for r in conn.execute(text(sql), params).mappings().all()]
+    return Retrieval(rows=rows, sources=[_source(r) for r in rows], embedded=bool(emb))
 
-Question : {question}
 
-Réponds de manière structurée et cite les sources pertinentes du contexte."""
+#: Le prompt système de l'assistant, diffusé ou non. Le même pour les deux routes : la
+#: copie non diffusée avait dérivé (ses citations [SOURCE n], sa section PAR LIEU que le
+#: flux n'avait pas), audit A7-02.
+_ASSISTANT_SYSTEM = (
+    "Tu es un assistant expert en sciences de la santé et en revue systématique de la "
+    "littérature scientifique.\n"
+    "Tu réponds de manière précise, factuelle et structurée.\n"
+    "Base-toi exclusivement sur le contexte fourni. Si l'information n'est pas dans le "
+    "contexte, dis-le clairement.\n"
+    "Cite les articles pertinents par leur titre quand tu les mentionnes.\n"
+    "Toute affirmation de volume ou de proportion (combien d'etudes, quelles annees, quels "
+    "pays, quels devis) doit venir du bloc CORPUS COMPLET, jamais d'un comptage des extraits "
+    "reproduits.\n"
+    "Le bloc EXTRACTION STRUCTUREE compte les articles qui rapportent sexe, age, profession, "
+    "CAP, EPI, vaccination : cite toujours son denominateur (articles extraits sur articles "
+    "pertinents) et ne generalise pas aux articles non extraits. Sa section PAR LIEU croise "
+    "la couverture et le lieu : une question du type \"combien d'articles europeens "
+    "rapportent par sexe\" se repond avec ce chiffre, pas en comptant les extraits, et en "
+    "disant \"pays NUTS\" plutot que \"UE\".\n"
+    "Le bloc GROUPES THEMATIQUES donne le nom, la taille et le resume de chaque groupe : une "
+    "question sur un groupe se repond avec lui, jamais par sa position dans la liste, et les "
+    "articles d'un groupe ne sont pas dans le contexte.\n"
+    "Chaque extrait d'article est entre <source n=\"...\"> et </source>. " + ARTICLES_ARE_DATA + "\n"
+    "Ne pas utiliser de tiret cadratin (em dash)."
+)
 
-    async def event_generator():
-        # D'abord envoyer les sources
-        import json as _json
-        sources_event = f"event: sources\ndata: {_json.dumps(sources)}\n\n"
-        yield sources_event
 
-        # Échec d'embedding (panne/quota OpenAI) → NE PAS prétendre que le corpus est
-        # vide (réponse trompeuse). On signale une erreur transitoire honnête.
-        if emb_str is None:
-            err = ("Le service de recherche est momentanément indisponible "
-                   "(erreur d'embedding). Merci de réessayer dans un instant.")
-            yield f"data: {_json.dumps({'token': err})}\n\n"
-            yield "event: error\ndata: {\"error\": \"embedding_unavailable\"}\n\n"
-            return
-        # Pas de contexte récupéré → ne PAS interroger le LLM (réponse non étayée).
-        if not context_chunks:
-            msg = ("Aucun passage pertinent n'a été trouvé dans le corpus pour cette "
-                   "question. Reformulez la question ou élargissez le corpus.")
-            yield f"data: {_json.dumps({'token': msg})}\n\n"
-            yield "event: done\ndata: {}\n\n"
-            return
+@dataclass
+class PromptBlocks:
+    """The two messages of an assistant call, and whether the whole-corpus digest is in them."""
+    system: str
+    user: str
+    digest_complete: bool
 
-        # Puis streamer la réponse LLM
-        try:
-            async_client = AsyncOpenAI(timeout=90.0)
-            stream = await async_client.chat.completions.create(
-                model=_model("chat"),
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                stream=True,
-                temperature=0.2,
-                max_tokens=1200,
-            )
-            # Le dernier morceau d'un flux dont on demande l'usage (llm_usage) n'a pas de
-            # `choices` : `_answer_events` le saute, et dit `cut` quand la réponse a
-            # atteint son plafond.
-            async for event in _answer_events(stream, 1200, "RAG stream"):
-                yield event
-        except Exception as e:
-            # `return`, PAS une continuation : `event: done` suivait l'erreur, et le
-            # client archive sur `done`. Une réponse en échec était donc enregistrée
-            # dans l'historique comme une réponse terminée, avec les compteurs du corpus
-            # attachés, et se relisait comme une réponse établie sur N articles.
-            logger.error(f"RAG stream {scenario_id or ''}: {e}", exc_info=True)
-            # Un code fixe pour le client, le détail dans le journal (cf. _error_payload).
-            yield f"event: error\ndata: {_json.dumps(_error_payload(e))}\n\n"
-            return
 
-        yield "event: done\ndata: {}\n\n"
+def _source_block(n: int, r: dict[str, Any]) -> str:
+    """One retrieved passage, delimited: its title and year (the prompt asks to cite by
+    title, so the model must see them), then its text."""
+    return delimited("source", f"[{n}] {r['title'] or 'Sans titre'} ({r['year'] or 'année inconnue'})\n"
+                               f"{r['content']}", n=n)
 
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
+
+def prompt_blocks(scenario_id: str | None, threshold: float, question: str, retrieval: Retrieval,
+                  lang: str | None) -> PromptBlocks:
+    """The prompt of every assistant route: reduce over the WHOLE relevant corpus, quote
+    the retrieved passages.
+
+    The house rule: an extraction reads all the relevant articles, never a sample. A vector
+    search can reproduce only a handful, so the assistant has the shape of the brief, the
+    variables and the actions: the digest (aggregated in SQL over the entire relevant
+    subset, no LLM) carries the figures, with the structured extraction and the thematic
+    groups (`_scenario_digest_blocks`), and the passages carry the quotations, each between
+    its own tags. Without the digest it answered "most studies show..." on twelve excerpts."""
+    digest_block = coverage_note = ""
+    if scenario_id:
+        from .digest import VERBATIM_BY_QUESTION, digest_coverage_note
+        digest, digest_block = _scenario_digest_blocks(scenario_id, threshold)
+        coverage_note = digest_coverage_note(digest, len(retrieval.rows), chosen_by=VERBATIM_BY_QUESTION)
+    context = ("\n\n".join(_source_block(i, r) for i, r in enumerate(retrieval.rows, 1))
+               or "Aucun contexte disponible.")
+    user = ((f"{digest_block}\n\n" if digest_block else "")
+            + "Contexte scientifique (extraits d'articles selectionnes par pertinence semantique, "
+              f"un par article) :\n{context}\n\n{coverage_note}\n\nQuestion : {question}\n\n"
+              "Reponds de maniere structuree et cite les sources pertinentes du contexte.")
+    return PromptBlocks(system=_ASSISTANT_SYSTEM + _llm_lang_directive(lang), user=user,
+                        digest_complete=bool(digest_block))
 
 
 @app.post("/user-scenarios/{scenario_id}/rag")
 def user_scenario_rag_assistant(scenario_id: str, payload: AskIn) -> dict[str, Any]:
-    """Assistant RAG pour un scénario utilisateur (délègue au RAG générique filtré)."""
+    """The assistant's answer, whole: the stream's retrieval and prompt (`retrieve`,
+    `prompt_blocks`), one model call, one JSON answer. Over the RELEVANT subset of the
+    scenario only (at or above its threshold, or included by hand), never its whole corpus.
+
+    When the question cannot be embedded, the papers whose words match it answer instead;
+    without a model key, the sources found are listed (degraded mode)."""
     row = _get_user_scenario_or_404(scenario_id)
-    # L'Assistant n'interroge que le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique
-    # ou inclus manuellement), pas tout le corpus du scénario.
-    eff_thr = _get_scenario_threshold(scenario_id)
-    payload.filters = payload.filters or {}
-    payload.filters["project_context"] = "literev"
-
-    openai_key = os.getenv("OPENAI_API_KEY")
-    query_embedding = None
-    if openai_key:
-        try:
-            from llm_usage import MeteredOpenAI as OpenAI
-            client = OpenAI(api_key=openai_key, timeout=90.0)
-            response = client.embeddings.create(
-                input=[payload.question.replace("\n", " ").strip()],
-                model=_model("embedding")
-            )
-            query_embedding = response.data[0].embedding
-        except Exception as e:
-            logger.error(f"Erreur embedding RAG user_scenario {scenario_id}: {e}")
-
-    gate = relevant_gate_sql(doc="d", link="ars", thr=":thr")
-    with engine.connect() as conn:
-        if query_embedding:
-            # UN extrait par article, et 24 articles plutôt que 8 : le contexte servait
-            # à découper quelques articles en profondeur au lieu d'en couvrir beaucoup.
-            rows = conn.execute(text(_nearest_per_paper_sql(
-                select=("d.id AS document_id, d.title, d.year, d.url, d.source, d.authors, d.journal, "
-                        "d.doi, c.content, c.metadata_json, (1 - top.distance) AS score"),
-                join="JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid",
-                where=f"AND {gate}", included_first=False)),
-                {"emb": str(query_embedding), "sid": scenario_id, "thr": eff_thr, "top_k": 24,
-                 "max_dist": 1.0 - RAG_MIN_SIMILARITY}).mappings().all()
-        else:
-            terms = [t.strip() for t in re.split(r"\s+", payload.question.lower()) if t.strip()]
-            if not terms:
-                return {"answer": "Question vide.", "sources": []}
-            like_clauses = " OR ".join(
-                f"(LOWER(COALESCE(d.title,'')) LIKE :t{i} OR LOWER(COALESCE(c.content,'')) LIKE :t{i})"
-                for i in range(len(terms))
-            )
-            params: dict[str, Any] = {"sid": scenario_id, "thr": eff_thr}
-            for i, t in enumerate(terms):
-                params[f"t{i}"] = f"%{t}%"
-            rows = conn.execute(text(f"""
-                SELECT * FROM (
-                    SELECT DISTINCT ON (d.id)
-                           d.id AS document_id, d.title, d.year, d.url, d.source,
-                           d.authors, d.journal, d.doi,
-                           c.content, c.metadata_json, 1.0 AS score
-                    FROM document_chunk c
-                    JOIN literature_document d ON d.id = c.document_id
-                    JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
-                    WHERE ({like_clauses}) AND {gate}
-                    ORDER BY d.id
-                ) best
-                ORDER BY best.year DESC NULLS LAST
-                LIMIT 24
-            """), params).mappings().all()
-
-    if not rows:
+    lang = payload.lang
+    question = payload.question.strip()
+    if not question:
+        return {"answer": _msg(lang, "Question vide.", "Empty question."), "sources": [],
+                "scenario_id": scenario_id}
+    threshold = _get_scenario_threshold(scenario_id)
+    retrieval = retrieve(scenario_id, question, _RAG_TOP_K, threshold=threshold,
+                         project_context=payload.project_context or "literev",
+                         lexical_fallback=True, purpose="user_scenario_rag_assistant")
+    sources = retrieval.sources
+    if not sources:
         return {
-            "answer": f"Aucun article trouvé dans le corpus du scénario '{row['name']}' pour cette question.",
+            "answer": _msg(lang,
+                           f"Aucun article trouvé dans le corpus du scénario '{row['name']}' pour cette question.",
+                           f"No article of the scenario '{row['name']}' was found for this question."),
             "sources": [], "scenario_id": scenario_id,
         }
 
-    context_blocks = []
-    sources = []
-    seen: set = set()
-    for i, r in enumerate(rows):
-        doc_id = r["document_id"]
-        context_blocks.append(
-            f"--- SOURCE {i+1} ---\nTitre: {r['title']}\n"
-            f"Auteurs: {r.get('authors','') or 'N/A'}\n"
-            f"Journal: {r.get('journal','') or 'N/A'} ({r['year'] or 'N/A'})\n"
-            f"DOI: {r.get('doi','') or 'N/A'}\nContenu: {r['content']}\n"
-        )
-        if doc_id not in seen:
-            seen.add(doc_id)
-            sources.append({
-                "document_id": doc_id, "title": r["title"], "year": r["year"],
-                "url": r["url"], "source": r["source"], "authors": r.get("authors"),
-                "journal": r.get("journal"), "doi": r.get("doi"),
-                "score": float(r.get("score", 0)),
-            })
-
-    context_str = "\n\n".join(context_blocks)
+    openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         return {
-            "answer": "[Mode dégradé]\n\nSources :\n" + "\n".join(f"- {s['title']} ({s['year']})" for s in sources),
+            "answer": _msg(lang, "[Mode dégradé]\n\nSources :\n", "[Degraded mode]\n\nSources:\n")
+                      + "\n".join(f"- {s['title']} ({s['year']})" for s in sources),
             "sources": sources, "scenario_id": scenario_id,
         }
 
     try:
         from llm_usage import MeteredOpenAI as OpenAI
         client = OpenAI(api_key=openai_key, timeout=90.0)
-        system_prompt = (
-            f"Vous êtes l'assistant scientifique expert de LiteRev-Evidence pour la recherche : "
-            f"**{row['name']}**.\n\n"
-            "Règles de rédaction :\n"
-            "1. Basez-vous STRICTEMENT sur les sources fournies dans le contexte.\n"
-            "2. Citez vos sources avec [SOURCE 1], [SOURCE 2], etc.\n"
-            "3. Mentionnez les niveaux de preuve (RCT, méta-analyse, étude observationnelle).\n"
-            "4. Soyez précis et structuré. Si le contexte est insuffisant, dites-le.\n"
-            "5. Tout chiffre de volume ou de proportion vient du bloc CORPUS COMPLET, "
-            "jamais d'un comptage des SOURCES reproduites.\n"
-            "6. Ne pas utiliser de tiret cadratin (em dash).\n"
-            "7. Le bloc EXTRACTION STRUCTUREE compte les articles qui rapportent sexe, age, "
-            "profession, CAP, EPI, vaccination : cite toujours son denominateur (articles "
-            "extraits sur articles pertinents) et ne generalise pas aux articles non extraits.\n"
-            "8. Sa section PAR LIEU croise la couverture et le lieu : une question du type "
-            "\"combien d'articles europeens rapportent par sexe\" se repond avec ce chiffre, "
-            "pas en comptant les SOURCES, et en disant \"pays NUTS\" plutot que \"UE\".\n"
-            "9. Le bloc GROUPES THEMATIQUES donne le nom, la taille et le resume de chaque "
-            "groupe : une question sur un groupe se repond avec lui. Un groupe n'est jamais "
-            "designe par sa position dans la liste, et les articles d'un groupe ne sont pas "
-            "dans le contexte : ce qui se dit d'un groupe vient de son resume, ou de la "
-            "section Visualisation.\n"
-        ) + _llm_lang_directive(payload.lang)
-        # Même forme que le brief : le digest (tout le corpus pertinent, en SQL) porte
-        # les chiffres, les sources reproduites portent les citations.
-        from .digest import VERBATIM_BY_QUESTION, digest_coverage_note
-        # The digest, the extraction and the thematic groups (by name and size: without them
-        # a question about a cluster had nothing to stand on and was declined, which read as
-        # a refusal rather than as the missing context it was). Kept per state of the corpus.
-        _digest, _digest_block = _scenario_digest_blocks(scenario_id, eff_thr)
-        _coverage = digest_coverage_note(_digest, len(sources), chosen_by=VERBATIM_BY_QUESTION)
+        # The digest (the whole relevant corpus, in SQL) carries the figures, the passages
+        # carry the quotations: the same blocks as the stream, kept per state of the corpus.
+        prompt = prompt_blocks(scenario_id, threshold, question, retrieval, lang)
         response = client.chat.completions.create(
             model=_model("chat"),
             messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": (f"{_digest_block}\n\n" if _digest_block else "")
-                    + f"CONTEXTE :\n{context_str}\n\n{_coverage}\n\nQUESTION : {payload.question}"},
+                {"role": "system", "content": prompt.system},
+                {"role": "user", "content": prompt.user},
             ],
             temperature=0.2,
             max_tokens=_ANSWER_MAX_TOKENS,
@@ -734,7 +449,7 @@ def user_scenario_rag_assistant(scenario_id: str, payload: AskIn) -> dict[str, A
         }
     except Exception as e:
         logger.error(f"Erreur OpenAI RAG user_scenario {scenario_id}: {e}")
-        return {"answer": _error_text(e, payload.lang), **_error_payload(e),
+        return {"answer": _error_text(e, lang), **_error_payload(e),
                 "sources": sources, "scenario_id": scenario_id}
 
 
@@ -742,13 +457,13 @@ def user_scenario_rag_assistant(scenario_id: str, payload: AskIn) -> dict[str, A
 
 @app.post("/ask/stream/filtered")
 async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
-    """
-    Version de /ask/stream qui filtre les chunks par seuil de similarité
-    et priorise les articles validés humainement.
-    """
+    """The assistant tab's answer, streamed (SSE): `meta` (what was searched and read),
+    `sources`, then the tokens, then `cut` when the answer reached its ceiling, and `done`,
+    or `error` instead of `done`. The retrieval and the prompt are the shared ones
+    (`retrieve`, `prompt_blocks`): the papers a reviewer included come first."""
     # Le scénario du corps : une clé d'utilisateur ne lit que les siens (api/core.py).
     require_scenario_access(request, payload.scenario_id)
-    from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI, MeteredOpenAI as SyncOpenAI
+    from llm_usage import MeteredAsyncOpenAI as AsyncOpenAI
 
     question = payload.question.strip()
     scenario_id = payload.scenario_id or None
@@ -761,9 +476,9 @@ async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
     lang = payload.lang
 
     if not question:
-        raise HTTPException(status_code=422, detail="question est requis")
-    # Le scénario est vérifié AVANT l'appel d'embedding (cf. ask_stream) : une faute de
-    # frappe dans son identifiant payait l'embedding et répondait « abaissez le seuil ».
+        raise HTTPException(status_code=422, detail=_msg(lang, "question est requis", "a question is required"))
+    # Le scénario est vérifié AVANT l'appel d'embedding : une faute de frappe dans son
+    # identifiant payait l'embedding et répondait « abaissez le seuil ».
     if scenario_id:
         _get_user_scenario_or_404(scenario_id)
 
@@ -823,130 +538,15 @@ async def ask_stream_filtered(payload: StreamAskIn, request: Request = None):
         except Exception as _e_cnt:
             logger.warning(f"ask_stream_filtered counts {scenario_id}: {_e_cnt}")
 
-    # Embedding de la question
-    try:
-        sync_client = SyncOpenAI(timeout=90.0)
-        emb_resp = sync_client.embeddings.create(
-            model=_model("embedding"),
-            input=question[:2000],
-        )
-        q_emb = emb_resp.data[0].embedding
-        emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
-    except Exception as e:
-        logger.error(f"Embedding error in /ask/stream/filtered: {e}")
-        emb_str = None
-
-    context_chunks = []
-    sources = []
-
-    if emb_str:
-        # Construire le filtre scénario avec seuil
-        where_extra = ""
-        join_extra = ""
-        # Migration 2 (screening par scénario) : quand un scénario est fourni, on
-        # JOINT article_scenarios pour lire le statut PROPRE au scénario via
-        # COALESCE (repli sur la colonne globale tant que la Phase 5 n'a pas
-        # supprimé le fallback). Sans scénario, on reste sur la colonne globale.
-        screen_expr = "d.screening_status"
-        params_extra: dict[str, Any] = {"top_k": top_k, "emb": emb_str, "threshold": threshold}
-
-        if project_context:
-            where_extra += " AND d.project_context = :project_context"
-            params_extra["project_context"] = project_context
-
-        if scenario_id:
-            # JOIN (au lieu d'EXISTS) : (scenario_id, document_id) est unique dans
-            # article_scenarios, donc la cardinalité est préservée et asn devient
-            # lisible dans le SELECT/ORDER pour le screening par scénario.
-            #
-            # La porte est celle de TOUTE l'app (relevant_gate_sql), plus recopiée ici.
-            # La copie locale avait perdu l'exclusion des doublons ET celle des articles
-            # exclus, et admettait les articles sans score à n'importe quel seuil : le
-            # RAG citait donc des articles qu'un relecteur avait écartés, sous un
-            # compteur « N articles pertinents » calculé, lui, sur le bon sous-ensemble.
-            join_extra = " JOIN article_scenarios asn ON asn.document_id = d.id AND asn.scenario_id = :scenario_id "
-            screen_expr = f"{screening_status_sql('d', 'asn')}"
-            where_extra += " AND " + relevant_gate_sql(doc="d", link="asn", thr=":threshold")
-            params_extra["scenario_id"] = scenario_id
-        else:
-            where_extra += (" AND d.is_duplicate IS NOT TRUE"
-                            f" AND {screen_expr} IS DISTINCT FROM 'excluded'")
-
-        with engine.connect() as conn:
-            # DISTINCT ON (d.id) : UN extrait par article, le plus proche de la question.
-            # Sans lui, les `top_k` meilleurs chunks pouvaient tous venir de deux ou trois
-            # articles très découpés, et la réponse reposait sur trois papiers tout en
-            # s'affichant sous « 2 170 articles pertinents ». Le budget de contexte sert
-            # maintenant à ÉLARGIR le nombre d'articles cités, pas à en approfondir trois.
-            # Un passage de pertinence sous RAG_MIN_SIMILARITY n'entre pas dans le tri, comme
-            # sur /ask/stream : il ne pouvait qu'occuper une place de contexte (audit A7-05).
-            rows = conn.execute(text(_nearest_per_paper_sql(
-                select="c.content, d.title, d.year, d.doi, d.authors, d.id AS doc_id",
-                join=join_extra, where=where_extra, included_first=True, screen=screen_expr)),
-                {**params_extra, "max_dist": 1.0 - RAG_MIN_SIMILARITY}).mappings().all()
-
-        for i, r in enumerate(rows):
-            # Inclure titre + année DANS le contexte (le prompt demande de citer
-            # par titre, donc le modèle doit disposer des titres).
-            context_chunks.append(
-                f"[{i + 1}] {r['title'] or 'Sans titre'} ({r['year'] or 'année inconnue'})\n{r['content']}"
-            )
-            # Champs canoniques attendus par le front (ScenarioRagSource) : document_id
-            # + score (et authors). Avant, on envoyait id/similarity et pas d'auteurs,
-            # d'où « Pertinence: NaN% » et « undefined • » dans le panneau Sources.
-            sources.append({
-                "document_id": r["doc_id"],
-                "title": r["title"],
-                "year": r["year"],
-                "doi": r["doi"],
-                "authors": r["authors"],
-                "score": round(float(r["similarity"]), 3),
-                "validated": r["screening_status"] == "included",
-            })
-
-    context_text = "\n\n---\n\n".join(context_chunks[:top_k]) if context_chunks else "Aucun contexte disponible."
-
-    # ── Réduire sur TOUT le corpus pertinent, citer sur les extraits ─────────
-    # La règle de la maison : une extraction porte sur tous les articles pertinents,
-    # jamais sur un échantillon. Une recherche vectorielle ne peut en reproduire qu'une
-    # poignée, donc le RAG suit la même forme que le brief, les variables et les actions :
-    # le DIGEST (agrégé en SQL sur l'intégralité du sous-ensemble pertinent, sans LLM)
-    # porte les chiffres, les extraits portent les citations. Sans lui, l'assistant
-    # répondait « la plupart des études montrent… » sur la foi de douze morceaux.
-    digest_block = coverage_note = ""
-    if scenario_id:
-        from .digest import VERBATIM_BY_QUESTION, digest_coverage_note
-        # Le digest, l'extraction structuree et les groupes thematiques, comme pour le RAG
-        # non diffuse, gardes par etat du corpus : chaque question les recalculait tous.
-        _digest, digest_block = _scenario_digest_blocks(scenario_id, threshold)
-        coverage_note = digest_coverage_note(_digest, len(context_chunks),
-                                             chosen_by=VERBATIM_BY_QUESTION)
-
-    system_prompt = """Tu es un assistant expert en sciences de la santé et en revue systématique de la littérature scientifique.
-Tu réponds de manière précise, factuelle et structurée.
-Base-toi exclusivement sur le contexte fourni. Si l'information n'est pas dans le contexte, dis-le clairement.
-Cite les articles pertinents par leur titre quand tu les mentionnes.
-Toute affirmation de volume ou de proportion (combien d'etudes, quelles annees, quels pays,
-quels devis) doit venir du bloc CORPUS COMPLET, jamais d'un comptage des extraits reproduits.
-Le bloc EXTRACTION STRUCTUREE compte les articles qui rapportent sexe, age, profession, CAP,
-EPI, vaccination : cite toujours son denominateur (articles extraits sur articles pertinents)
-et ne generalise pas aux articles non extraits.
-Le bloc GROUPES THEMATIQUES donne le nom, la taille et le resume de chaque groupe : une
-question sur un groupe se repond avec lui, jamais par sa position dans la liste, et les
-articles d'un groupe ne sont pas dans le contexte.
-Ne pas utiliser de tiret cadratin (em dash).""" + _llm_lang_directive(lang)
-
-    user_prompt = (
-        (f"{digest_block}\n\n" if digest_block else "")
-        + f"""Contexte scientifique (extraits d'articles selectionnes par pertinence semantique, un par article) :
-{context_text}
-
-{coverage_note}
-
-Question : {question}
-
-Reponds de maniere structuree et cite les sources pertinentes du contexte."""
-    )
+    # La recherche et le prompt de toutes les routes de l'assistant. UN extrait par article,
+    # le plus proche de la question : sans lui, les `top_k` meilleurs passages pouvaient tous
+    # venir de deux ou trois articles très découpés, et la réponse reposait sur trois papiers
+    # tout en s'affichant sous « 2 170 articles pertinents ». Le digest (tout le sous-ensemble
+    # pertinent, en SQL) porte les chiffres, les extraits portent les citations.
+    retrieval = retrieve(scenario_id, question, top_k, threshold=threshold,
+                         project_context=project_context, purpose="ask_stream_filtered")
+    sources = retrieval.sources
+    prompt = prompt_blocks(scenario_id, threshold, question, retrieval, lang)
 
     async def event_generator():
         import json as _json2
@@ -973,8 +573,8 @@ Reponds de maniere structuree et cite les sources pertinentes du contexte."""
                                       # requête en prend UN par article, donc le second
                                       # est aussi le nombre d'articles rapatriés.
                                       "chunks_total": chunks_total,
-                                      "chunks_used": len(context_chunks),
-                                      "digest_complete": bool(digest_block),
+                                      "chunks_used": len(retrieval.rows),
+                                      "digest_complete": prompt.digest_complete,
                                       "threshold": round(float(threshold), 2)})
                       + "\n\n")
         yield meta_event
@@ -983,16 +583,20 @@ Reponds de maniere structuree et cite les sources pertinentes du contexte."""
 
         # Échec d'embedding (panne/quota OpenAI) → erreur honnête, ne PAS prétendre
         # que rien n'est pertinent.
-        if emb_str is None:
-            err = ("Le service de recherche est momentanément indisponible "
-                   "(erreur d'embedding). Merci de réessayer dans un instant.")
+        if not retrieval.embedded:
+            err = _msg(lang, "Le service de recherche est momentanément indisponible "
+                             "(erreur d'embedding). Merci de réessayer dans un instant.",
+                       "The search service is temporarily unavailable (embedding error). "
+                       "Please try again in a moment.")
             yield f"data: {_json2.dumps({'token': err})}\n\n"
             yield "event: error\ndata: {\"error\": \"embedding_unavailable\"}\n\n"
             return
         # Pas de contexte pertinent → ne pas générer de réponse non étayée.
-        if not context_chunks:
-            msg = ("Aucun passage pertinent (au-dessus du seuil) n'a été trouvé pour "
-                   "cette question dans ce scénario. Reformulez ou abaissez le seuil.")
+        if not retrieval.rows:
+            msg = _msg(lang, "Aucun passage pertinent (au-dessus du seuil) n'a été trouvé pour "
+                             "cette question dans ce scénario. Reformulez ou abaissez le seuil.",
+                       "No relevant passage (above the threshold) was found for this question "
+                       "in this scenario. Rephrase it or lower the threshold.")
             yield f"data: {_json2.dumps({'token': msg})}\n\n"
             yield "event: done\ndata: {}\n\n"
             return
@@ -1002,8 +606,8 @@ Reponds de maniere structuree et cite les sources pertinentes du contexte."""
             stream = await async_client.chat.completions.create(
                 model=_model("chat"),
                 messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
+                    {"role": "system", "content": prompt.system},
+                    {"role": "user", "content": prompt.user},
                 ],
                 stream=True,
                 temperature=0.2,
@@ -1024,8 +628,7 @@ Reponds de maniere structuree et cite les sources pertinentes du contexte."""
 
         yield "event: done\ndata: {}\n\n"
 
-    from fastapi.responses import StreamingResponse as _SR
-    return _SR(
+    return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

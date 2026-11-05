@@ -343,6 +343,17 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         return default
 
 
+def _env_float(name: str, default: float, minimum: float | None = None) -> float:
+    """Decimal setting read from the environment; the default when unset or invalid, and
+    at least `minimum` when one is given. Five settings had each their own try/except
+    (audit A4-13)."""
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if minimum is None else max(minimum, value)
+
+
 # Per-IP limits, requests per minute. Overridable for an event where a whole room
 # shares one public IP (a presentation, a workshop): RATE_LIMIT_GENERAL_PER_MIN and
 # RATE_LIMIT_EXPENSIVE_PER_MIN in the API environment, then restart the service.
@@ -361,10 +372,7 @@ RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN = _env_int("RATE_LIMIT_EXPENSIVE_GLOBAL_PER_
 global_expensive_limiter = InMemoryRateLimiter(requests_limit=RATE_LIMIT_EXPENSIVE_GLOBAL_PER_MIN,
                                                window_seconds=60)
 _PROCESS_STARTED_AT = _time_mod.time()
-try:
-    _SLOW_REQUEST_MS = max(0, int(os.getenv("SLOW_REQUEST_MS", "2000")))
-except ValueError:
-    _SLOW_REQUEST_MS = 2000
+_SLOW_REQUEST_MS = _env_int("SLOW_REQUEST_MS", 2000, minimum=0)
 
 
 def _process_stats() -> dict[str, Any]:
@@ -393,23 +401,21 @@ def _process_stats() -> dict[str, Any]:
 # entrées avant ce point sont contrôlables par le client (spoofing). Passer à 2 si
 # un CDN/LB s'ajoute devant nginx - sinon on limiterait sur l'IP du CDN (limite
 # globale) ou on ferait confiance à un XFF spoofé. Borné à >= 1 ; parse tolérant.
-try:
-    _TRUSTED_PROXY_HOPS = max(1, int(os.getenv("TRUSTED_PROXY_HOPS", "1")))
-except (TypeError, ValueError):
-    _TRUSTED_PROXY_HOPS = 1
+_TRUSTED_PROXY_HOPS = _env_int("TRUSTED_PROXY_HOPS", 1, minimum=1)
 
-# Endpoints coûteux à protéger : RAG (`/ask*` et les deux `/rag`) et le lancement du
-# pipeline complet. `/search` N'EST PAS dans cette liste : il reste sur la limite
+# Endpoints coûteux à protéger : RAG (`/ask*` et les deux `/rag`) et les générations
+# payantes ci-dessous. `/search` N'EST PAS dans cette liste : il reste sur la limite
 # générale, parce que la page de recherche en émet plusieurs par frappe.
 # ATTENTION : un segment {param} ne doit matcher QU'UN seul segment de chemin.
 # Sinon `/user-scenarios/{id}/rag` capturerait tout `/user-scenarios/*` (corpus,
 # prisma, clustering, evidence-brief, ...) et tout le détail scénario serait
 # soumis à la limite "coûteuse" (30/min) → faux 429 sur de très nombreuses pages.
 EXPENSIVE_PATHS = {
-    "/ask",  # couvre /ask, /ask/stream, /ask/stream/filtered (sous-chemins)
+    # Couvre /ask/stream/filtered (sous-chemins), la seule route /ask* depuis WP-31 ; le
+    # préfixe garde aussi sur la limite coûteuse un client qui appelle encore /ask.
+    "/ask",
     "/user-scenarios/{scenario_id}/rag",
     "/gesica/scenarios/{scenario_id}/rag",
-    "/scenarios/{scenario_id}/full-pipeline",
     # La projection SEIR : jusqu'à 1 000 tirages sur 3 650 jours, soit une centaine de
     # secondes de CPU par requête, sans clé. Elle n'était pas dans cette classe.
     "/scenarios/{scenario_id}/seir/projection",
@@ -498,6 +504,27 @@ def _route_path(request: Request) -> str:
     if root and path.startswith(root) and path[len(root):len(root) + 1] in ("", "/"):
         return path[len(root):] or "/"
     return path
+
+
+#: The only routes that answer without a key, as (method, path); None for any method. Each
+#: one is here on purpose, and nothing else is:
+#:  - /health, read by the deploy and the monitors;
+#:  - the unsubscribe link of an alert digest (WP-33): a subscriber clicks it from a mail
+#:    client and has no key. Its token, signed by the server, is its credential, and the
+#:    route keeps its own limits (api/alerts.py, `unsubscribe_by_token`). The keyed
+#:    DELETE on the same path stays behind the gate.
+#: A handler of an open route never reads the caller (`caller_of`): the gate did not set
+#: one. tests/test_an_alert_can_be_left_without_a_key.py pins this list.
+OPEN_ROUTES: tuple[tuple[str | None, str], ...] = (
+    (None, "/health"),
+    ("GET", "/alerts/unsubscribe"),
+    ("POST", "/alerts/unsubscribe"),
+)
+
+
+def is_open_route(request: Request) -> bool:
+    path, method = _route_path(request), request.method.upper()
+    return any(p == path and (m is None or m == method) for m, p in OPEN_ROUTES)
 
 
 # ─── Compressed answers (audit A0-07) ────────────────────────────────────────────────
@@ -603,8 +630,9 @@ async def rate_limit_middleware(request: Request, call_next):
         return await call_next(request)
 
     # Vérifier si le chemin est coûteux (match précis par segment, cf.
-    # _compile_expensive_patterns) : seules les routes RAG / full-pipeline /
-    # search / ask sont throttlées agressivement, pas tout /user-scenarios/*.
+    # _compile_expensive_patterns) : seules les routes d'EXPENSIVE_PATHS (RAG, assistant,
+    # projection SEIR, générations payantes) sont throttlées agressivement, pas tout
+    # /user-scenarios/*.
     is_expensive = any(rx.match(path) for rx in _EXPENSIVE_PATTERNS)
 
     limiter = expensive_limiter if is_expensive else general_limiter
@@ -635,9 +663,9 @@ async def rate_limit_middleware(request: Request, call_next):
             status, detail, headers = refused
             return _JSONResponse(status_code=status, content={"detail": detail}, headers=headers or None)
 
-    # Every other route needs a key, the master one or a user's (`access_refusal`): only
-    # /health answers without one, and the admin routes passed their own gate just above.
-    elif access_gate_enabled() and request.method != "OPTIONS" and _route_path(request) != "/health":
+    # Every other route needs a key, the master one or a user's (`access_refusal`): only the
+    # OPEN_ROUTES answer without one, and the admin routes passed their own gate just above.
+    elif access_gate_enabled() and request.method != "OPTIONS" and not is_open_route(request):
         from starlette.concurrency import run_in_threadpool as _in_thread
         from starlette.responses import JSONResponse as _JSONResponse
         refused = await _in_thread(access_refusal, request)
@@ -700,6 +728,14 @@ async def rate_limit_middleware(request: Request, call_next):
 # separated by commas), and the local origins, on any port, only behind the development
 # flag CORS_DEV_ORIGINS=1.
 PRODUCTION_ORIGIN = "https://literev-scenario.com"
+
+
+def public_base_url() -> str:
+    """The site's address in the links the API writes into what it sends out (an alert
+    email, an export file): PUBLIC_BASE_URL, without its trailing slash, else the production
+    site. Read at call time. The two places that write such links had the production host
+    written by hand, so a staging or a local deployment sent people to production."""
+    return (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/") or PRODUCTION_ORIGIN
 #: http://localhost and http://127.0.0.1 on any port: the development servers.
 DEV_ORIGIN_REGEX = r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"
 
@@ -797,8 +833,8 @@ app.add_middleware(SecurityHeadersMiddleware)
 # Auth
 # ─────────────────────────────────────────────────────────────────────────────
 def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
-    if not WRITE_API_KEY:
-        raise HTTPException(status_code=503, detail="Server not configured for authenticated writes")
+    # WRITE_API_KEY est toujours défini ici : sans lui, ce module lève à l'import. Une
+    # branche 503 « serveur non configuré » ne pouvait donc jamais s'exécuter (audit A4-13).
     # Comparaison en octets (`key_is_valid`) : `compare_digest` lève TypeError sur une
     # chaîne qui porte un caractère non ASCII, et un en-tête `X-API-Key` mal formé
     # répondait 500 avec sa trace au lieu de 401 (audit A11-16).
@@ -1199,20 +1235,6 @@ def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = N
             {param: caller.user_id})
 
 
-def visible_scenario_ids(who: Request | Caller | None) -> set[str] | None:
-    """The ids of the scenarios this caller may see, or None for "all of them" (the master
-    key). For a payload computed once for everyone and cached, which a user's answer then
-    filters in Python (`/corpus/stats/by-year/named`): read live, never cached, so that a
-    scenario handed to another user leaves this one's figures at once."""
-    caller = who if isinstance(who, Caller) else caller_of(who)
-    if caller.kind != "user":
-        return None
-    cond, params = visible_scenarios_sql(caller, owner="owner_user_id")
-    with engine.connect() as conn:
-        return {str(r[0]) for r in conn.execute(
-            text(f"SELECT id FROM user_scenarios WHERE {cond}"), params)}
-
-
 #: A scenario's own routes, under either prefix; `by-owner` is a list, not a scenario.
 _SCENARIO_PATH = re.compile(r"^/(?:user-scenarios|scenarios)/([^/]+)(?:/.*)?$")
 _NOT_A_SCENARIO = frozenset({"by-owner"})
@@ -1225,7 +1247,7 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("GET", r"^/user-scenario-folders$"), ("POST", r"^/user-scenario-folders$"),
     ("PATCH", r"^/user-scenario-folders/[^/]+$"), ("DELETE", r"^/user-scenario-folders/[^/]+$"),
     ("GET", r"^/activity$"),
-    ("POST", r"^/ask$"), ("POST", r"^/ask/stream$"), ("POST", r"^/ask/stream/filtered$"),
+    ("POST", r"^/ask/stream/filtered$"),
     ("POST", r"^/search-strategy$"), ("POST", r"^/source-query-plan$"),
     ("POST", r"^/scoring-question$"), ("POST", r"^/search-facets$"),
     ("POST", r"^/alerts/subscribe$"), ("DELETE", r"^/alerts/unsubscribe$"),
@@ -1307,10 +1329,7 @@ def access_refusal(request: Request) -> tuple[int, str] | None:
 # similarités Q→passage modestes, donc un seuil élevé écarterait de bons
 # appariements. Ce plancher ne sert qu'à filtrer le bruit manifeste. Réglable via
 # la variable d'environnement RAG_MIN_SIMILARITY.
-try:
-    RAG_MIN_SIMILARITY = float(os.getenv("RAG_MIN_SIMILARITY", "0.18"))
-except (TypeError, ValueError):
-    RAG_MIN_SIMILARITY = 0.18
+RAG_MIN_SIMILARITY = _env_float("RAG_MIN_SIMILARITY", 0.18)
 
 # Budget temps (s) de la fédération des sources lors du populate. Borne le temps
 # d'attente quand une source est lente/bloquée (PubMed efetch timeout=90). Les sources
@@ -1321,19 +1340,13 @@ except (TypeError, ValueError):
 # ont besoin de place. Le populate tourne dans un THREAD de fond, donc un budget plus
 # large ne bloque pas la requête - il retarde juste le passage à « done ».
 # On NE le met pas à l'infini : une source réellement bloquée maintiendrait le job en vie.
-try:
-    POPULATE_FEDERATION_BUDGET = float(os.getenv("POPULATE_FEDERATION_BUDGET", "600"))
-except (TypeError, ValueError):
-    POPULATE_FEDERATION_BUDGET = 600.0
+POPULATE_FEDERATION_BUDGET = _env_float("POPULATE_FEDERATION_BUDGET", 600.0)
 
 # Le budget d'une recherche EXHAUSTIVE : chaque base renvoie tout ce qu'elle apparie,
 # soit des dizaines de pages là où le mode standard en lit deux. Le budget standard
 # couperait Europe PMC à mi-chemin (13 810 notices sur la question HPAI) ; 45 minutes
 # laissent finir une question de revue, et bornent encore une source réellement bloquée.
-try:
-    EXHAUSTIVE_FEDERATION_BUDGET = float(os.getenv("EXHAUSTIVE_FEDERATION_BUDGET", "2700"))
-except (TypeError, ValueError):
-    EXHAUSTIVE_FEDERATION_BUDGET = 2700.0
+EXHAUSTIVE_FEDERATION_BUDGET = _env_float("EXHAUSTIVE_FEDERATION_BUDGET", 2700.0)
 
 
 # ─── Disjoncteur OpenAI (quota épuisé) ───────────────────────────────────────
@@ -1484,11 +1497,6 @@ def _pause_openai_roles(roles, seconds: int, reason: str) -> None:
     if paused:
         logger.warning(f"OpenAI : {reason} → pause des appels « {', '.join(paused)} » d'arrière-plan "
                        f"pendant {seconds}s.")
-
-
-def _openai_pause_until() -> float | None:
-    """The epoch second the common pause in force ends, or None when there is none."""
-    return _OPENAI_QUOTA_COOLDOWN_UNTIL[0] if _openai_in_cooldown() else None
 
 
 def lift_openai_pause(matches) -> bool:

@@ -543,3 +543,19 @@ def test_the_report_has_a_geography_section(nuts_clean):
     assert "## Where the evidence comes from" in md and "| Germany | DE | 2 |" in md and "| Italy | IT | 1 |" in md
     assert "Berlin DE3 (2)" in md and "Lombardia ITC4 (1)" in md
     assert "3 of the 3 extracted articles" in md
+
+
+def test_a_name_of_two_capitals_is_read_only_in_capitals():
+    """Folded, "US" was the word "us", and every sentence with it resolved to the United
+    States; "eu", French for "had", read as the European Union (audit A7-46). The two-capital
+    names of the tables now count only when the place writes them in capitals."""
+    idx = G.build_index([])
+    assert G._CAPITALS_ONLY == {"US", "UK", "HK", "NZ", "EU"}
+    for place in ("Data shared with us by hospitals", "ask us", "uk", "nz", "hk"):
+        assert G.resolve_location(place, index=idx)["country"] is None, place
+    assert G.resolve_location("il a eu lieu", index=idx)["in_europe"] is None
+    for place, iso in (("the US", "US"), ("US-based cohort", "US"), ("London, UK", "GB"), ("UK", "GB"),
+                       ("Auckland, NZ", "NZ"), ("HK", "HK"), ("US Virgin Islands", "VI"),
+                       ("U.S.", "US"), ("USA", "US"), ("u.s.", "US"), ("usa", "US")):
+        assert G.resolve_location(place, index=idx)["country"] == iso, place
+    assert G.resolve_location("EU", index=idx)["in_europe"] is True
