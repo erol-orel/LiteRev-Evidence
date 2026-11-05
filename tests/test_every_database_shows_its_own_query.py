@@ -132,7 +132,6 @@ def test_the_plan_sends_what_the_search_derives_and_cannot_drift_from_it():
     the plan derives it again. The two must agree term for term, or the panel shows a query
     no database receives. Every pairing below is read off the search, not invented here."""
     portable = " ".join(S._strip_field_tags(LONG).split())
-    clean = S._clean_boolean(portable)
     plan = _plan(LONG, pubmed=LONG)
 
     # PubMed: the strategy's own variant, before the year bounds and the preprint exclusion.
