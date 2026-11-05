@@ -35,6 +35,7 @@ from fastapi import HTTPException, Query
 from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger
+from .search import _combined_query_text
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevant_gate_sql,
                              screening_status_sql, threshold_provenance)
@@ -674,10 +675,12 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
     query = None
     try:
         with engine.connect() as conn:
-            row = conn.execute(text("SELECT name, query FROM user_scenarios WHERE id = :sid"),
-                               {"sid": scenario_id}).mappings().first()
+            row = conn.execute(text("SELECT name, query, sub_queries, combinator FROM user_scenarios "
+                                    "WHERE id = :sid"), {"sid": scenario_id}).mappings().first()
         if row:
-            name, query = row["name"] or scenario_id, row["query"]
+            # La recherche ENTIÈRE, toutes facettes : `query` ne porte que la première.
+            name = row["name"] or scenario_id
+            query = _combined_query_text(row["query"], row["sub_queries"], row["combinator"])
     except Exception as e:                                   # noqa: BLE001
         logger.info(f"evidence_report name {scenario_id}: {e}")
 

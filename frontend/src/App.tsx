@@ -31,7 +31,7 @@ import { unrankedWarning } from "./lib/unranked";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { AdminMonitor } from "./components/AdminMonitor";
 import {
-  combinedQueryText, looksBoolean, scenarioDisplayName, scenarioQueryText,
+  combinedQueryText, compactQueryText, looksBoolean, scenarioQueryText, searchQuestionText,
   yearBoundsFilter, yearRangeOf, yearSliderBounds,
 } from "./lib/searchText";
 import type { DetailView, SearchResult, SearchSort } from "./types/search";
@@ -358,11 +358,17 @@ export default function App() {
   // mode booléen la requête saisie EST celle qui partira, donc le plan est exact. Court
   // délai pour ne pas appeler à chaque frappe ; en langage naturel il n'y a pas encore de
   // requête booléenne à planifier, et le plan du scénario le dira après.
+  // The text the scoring question is asked of: every facet on screen with its operator, not
+  // the first one alone (lib/searchText.ts, searchQuestionText).
+  const questionText = useMemo(() => searchQuestionText(query, extraQueries, combinator),
+    [query, extraQueries, combinator]);
   useEffect(() => {
-    const q = query.trim();
     // The scoring question of an older text is no longer asked; it is asked again when the
     // field is left, or at launch.
-    scoringQueryChanged(q);
+    scoringQueryChanged(questionText);
+  }, [questionText, scoringQueryChanged]);
+  useEffect(() => {
+    const q = query.trim();
     if (q.length < QUESTION_MIN_CHARS) { setSourcePlan(null); return; }
     let alive = true;
     const timer = window.setTimeout(() => {
@@ -371,7 +377,7 @@ export default function App() {
         .catch(() => { if (alive) setSourcePlan(null); });
     }, 700);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [query, scoringQueryChanged]);
+  }, [query]);
   // Panneau de progression pendant la recherche (~30 s avec les APIs en direct) :
   // informe l'utilisateur de l'étape en cours pour qu'il patiente sereinement.
   const [searchPhase, setSearchPhase] = useState<'idle' | 'translating' | 'searching'>('idle');
@@ -689,7 +695,7 @@ export default function App() {
       let strategy: SearchStrategy | null = null;
       // The scoring question of this very text, asked now when it was not asked on leaving
       // the field, while the strategy is translated: it travels with the scenario.
-      const launchQuestion = questionForLaunch(usedQuery);
+      const launchQuestion = questionForLaunch(searchQuestionText(usedQuery, extraQueries, combinator));
       setSearchPhase('translating');
       setTranslatingQuery(true);
       try {
@@ -726,8 +732,8 @@ export default function App() {
       const _sub = buildSubQueries(usedQuery);
       const newScenario = await createUserScenario({
         // Nom par défaut = l'expression COMPLÈTE (facettes + ET/OU), pas seulement
-        // la requête principale.
-        name: scenarioDisplayName(_sub ? combinedQueryText(_sub, combinator) : usedQuery),
+        // la requête principale, chaque facette raccourcie pour qu'elles se lisent toutes.
+        name: compactQueryText({ query: usedQuery, sub_queries: _sub, combinator }),
         query: usedQuery,
         mode: "boolean",
         filters: { ...SEARCH_FILTERS, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
@@ -1020,14 +1026,15 @@ export default function App() {
   async function saveAsScenario() {
     if (!query.trim()) return;
     const _sub = buildSubQueries();
-    // Nom par défaut = l'expression complète « (A) AND (B) » d'une recherche multi-facettes.
-    const name = saveSearchName.trim() || scenarioDisplayName(_sub ? combinedQueryText(_sub, combinator) : query);
+    // Nom par défaut = l'expression complète « (A) AND (B) » d'une recherche multi-facettes,
+    // chaque facette raccourcie pour qu'elles se lisent toutes.
+    const name = saveSearchName.trim() || compactQueryText({ query, sub_queries: _sub, combinator });
     // Chercher si une entrée non-épinglée existe déjà pour cette requête. Les
     // recherches multi-sous-requêtes créent toujours une entrée neuve (pas de dédup
     // par query/mode : la même requête principale peut porter des sous-requêtes/un
     // combinateur différents).
     const existing = _sub ? undefined : userScenarios.find(s => s.query === query && s.mode === "boolean" && !s.pinned);
-    const launched = existing ? null : await questionForLaunch(query);
+    const launched = existing ? null : await questionForLaunch(searchQuestionText(query, extraQueries, combinator));
     if (existing) {
       // Mettre à jour : renommer + épingler + lancer pipeline
       const updated = await patchUserScenario(existing.id, { name, pinned: true });
@@ -1516,7 +1523,7 @@ export default function App() {
                   <input
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    onBlur={() => { void askScoringQuestion(query); }}
+                    onBlur={() => { void askScoringQuestion(questionText); }}
                     onKeyDown={(e) => e.key === "Enter" && handleSearch()}
                     placeholder={t("search.queryPlaceholder")}
                     aria-label={t("a11y.searchQuery")}
@@ -1709,7 +1716,7 @@ export default function App() {
                             onClick={() => {
                               // Une autre proposition : la phrase redevient celle du modèle,
                               // donc la proposition automatique reprend la main.
-                              void askScoringQuestion(query, true);
+                              void askScoringQuestion(questionText, true);
                             }}
                             className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition disabled:opacity-40"
                           >

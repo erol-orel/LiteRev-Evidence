@@ -32,7 +32,7 @@ from api.search import (
     _shorten_boolean,
     _split_boolean,
     _url_encoded_len,
-    _widen_boolean_for_or_facets,
+    _fold_facets_for_federation,
 )
 from frontend_sources import scenario_page_source
 
@@ -80,7 +80,7 @@ def test_an_or_facet_that_cannot_be_federated_is_listed():
     long_facet = " OR ".join(f'"facet term number {i:03d}"' for i in range(200))
     assert len(long_facet) > FACET_WIDEN_MAX_CHARS
     skipped: list = []
-    boolean, pubmed, n_or = _widen_boolean_for_or_facets(
+    boolean, pubmed, n_or = _fold_facets_for_federation(
         "h5n1", "h5n1[tiab]", [{"kind": "boolean", "text": "h5n1"},
                                {"kind": "boolean", "text": "ferrets", "op": "or"},
                                {"kind": "boolean", "text": long_facet, "op": "or"}],

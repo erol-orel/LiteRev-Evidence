@@ -220,26 +220,30 @@ def test_combined_query_text_shows_the_operators():
     assert main._combined_query_text("A", [{"text": "A"}], "intersection") == "A"
 
 
-def test_or_facets_widen_the_live_federation_queries():
-    # A united (OR) facet is added to the boolean and PubMed queries sent to the live
-    # sources; an intersected (AND) facet is not (its hits are a subset of the main
-    # query's, re-matched locally). Natural facets are translated first.
+def test_every_facet_is_folded_into_the_live_federation_queries():
+    # Each facet joins the boolean and PubMed queries sent to the live sources with its own
+    # operator, in the order of the fold the search applies: a united (OR) facet widens, an
+    # intersected (AND) facet narrows (the databases used to get the first facet alone, cut
+    # at their cap, and the AND was applied to what came back). Natural facets are
+    # translated first.
     sub = [{"kind": "boolean", "text": "influenza AND wastewater"},
            {"kind": "boolean", "text": "RSV AND sewage", "op": "or"},
            {"kind": "boolean", "text": "Switzerland", "op": "and"},
            {"kind": "natural", "text": "measles outbreaks", "op": "or"}]
     translate = lambda q: {"general": '("measles" OR rubeola) AND outbreak', "pubmed": "measles[MeSH] AND outbreak"}
-    b, p, n = main._widen_boolean_for_or_facets("influenza AND wastewater", "influenza[MeSH] AND wastewater",
+    b, p, n = main._fold_facets_for_federation("influenza AND wastewater", "influenza[MeSH] AND wastewater",
                                                 sub, "union", translate=translate)
-    assert n == 2
-    assert b == '((influenza AND wastewater) OR (RSV AND sewage)) OR (("measles" OR rubeola) AND outbreak)'
-    assert p == "((influenza[MeSH] AND wastewater) OR (RSV AND sewage)) OR (measles[MeSH] AND outbreak)"
-    assert "Switzerland" not in b                                     # AND facet stays local
+    assert n == 3
+    assert b == ('(((influenza AND wastewater) OR (RSV AND sewage)) AND (Switzerland)) '
+                 'OR (("measles" OR rubeola) AND outbreak)')
+    assert p == ("(((influenza[MeSH] AND wastewater) OR (RSV AND sewage)) AND (Switzerland)) "
+                 "OR (measles[MeSH] AND outbreak)")
     # a facet already contained in the main boolean is not repeated
-    assert main._widen_boolean_for_or_facets("A OR B", "A OR B", [{"text": "A OR B"}, {"text": "B", "op": "or"}], "union")[2] == 0
-    # single query / no OR facet → unchanged
-    assert main._widen_boolean_for_or_facets("A", "A", None, "union") == ("A", "A", 0)
-    assert main._widen_boolean_for_or_facets("A", "A", [{"text": "A"}, {"text": "B"}], "intersection") == ("A", "A", 0)
+    assert main._fold_facets_for_federation("A OR B", "A OR B", [{"text": "A OR B"}, {"text": "B", "op": "or"}], "union")[2] == 0
+    # single query → unchanged; an intersected facet is folded with AND
+    assert main._fold_facets_for_federation("A", "A", None, "union") == ("A", "A", 0)
+    assert main._fold_facets_for_federation("A", "A", [{"text": "A"}, {"text": "B"}], "intersection") == \
+        ("(A) AND (B)", "(A) AND (B)", 1)
 
 
 def test_or_facets_are_skipped_when_the_query_would_exceed_the_url_budget():
@@ -248,18 +252,18 @@ def test_or_facets_are_skipped_when_the_query_would_exceed_the_url_budget():
     # still does not fit is named, not only logged.
     long_facet = "x" * (main.FACET_WIDEN_MAX_CHARS + 100)
     skipped: list = []
-    b, p, n = main._widen_boolean_for_or_facets("A", "A", [{"text": "A"}, {"kind": "boolean", "text": long_facet, "op": "or"}],
+    b, p, n = main._fold_facets_for_federation("A", "A", [{"text": "A"}, {"kind": "boolean", "text": long_facet, "op": "or"}],
                                                 "union", skipped=skipped)
     assert (b, p, n) == ("A", "A", 0)
     assert skipped == [long_facet]
     # 1 300 characters used to be dropped (the old URL bound); they are federated now.
-    b, p, n = main._widen_boolean_for_or_facets("A", "A", [{"text": "A"}, {"kind": "boolean", "text": "y" * 1300, "op": "or"}],
+    b, p, n = main._fold_facets_for_federation("A", "A", [{"text": "A"}, {"kind": "boolean", "text": "y" * 1300, "op": "or"}],
                                                 "union")
     assert n == 1 and p == "(A) OR (" + "y" * 1300 + ")"
     # translation failure → raw text is used, never an exception
     def _boom(q):
         raise RuntimeError("no LLM")
-    b, p, n = main._widen_boolean_for_or_facets("A", "A", [{"text": "A"}, {"kind": "natural", "text": "flu surges", "op": "or"}],
+    b, p, n = main._fold_facets_for_federation("A", "A", [{"text": "A"}, {"kind": "natural", "text": "flu surges", "op": "or"}],
                                                 "union", translate=_boom)
     assert n == 1 and b == "(A) OR (flu surges)"
 

@@ -27,6 +27,7 @@ from sqlalchemy import text
 from starlette.background import BackgroundTask
 
 from .core import app, engine, logger
+from .search import _combined_query_text
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevance_order_sql,
                              relevant_gate_sql, screening_status_sql, threshold_provenance)
@@ -813,7 +814,9 @@ def articles_export_response(scenario_id: str, fmt: str, articles: Iterable[dict
     _prov = threshold_provenance(scenario_id)
     if threshold is not None:
         _prov["threshold_chosen"] = True
-    meta = {"scenario_id": scenario_id, "scenario": title, "query": row.get("query"),
+    # La recherche ENTIÈRE, toutes facettes : `query` ne porte que la première.
+    meta = {"scenario_id": scenario_id, "scenario": title,
+            "query": _combined_query_text(row.get("query"), row.get("sub_queries"), row.get("combinator")),
             "n_articles": int(n_articles), "format": fmt,
             "subset": subset, "subset_label": subset_label,
             "similarity_threshold": _thr, "rerank_threshold": _rthr,
