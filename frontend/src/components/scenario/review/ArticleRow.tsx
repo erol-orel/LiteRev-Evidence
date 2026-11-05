@@ -138,6 +138,16 @@ export const ArticleRow = React.memo(function ArticleRow({
                 {t("scenarioDetail.articleRow.noAbstract")}
               </span>
             )}
+            {/* A language other than English, and how it is known: given by the source, or
+                read in the title and abstract (api/languages.py). */}
+            {article.language_iso && article.language_iso !== "en" && (
+              <span className="rounded-full bg-white/5 border border-white/15 px-2 py-0.5 text-[9px] text-white/60 font-mono uppercase"
+                    title={t(article.language_source === "detected"
+                      ? "scenarioDetail.articleRow.languageDetected"
+                      : "scenarioDetail.articleRow.languageGiven").replace("{lang}", article.language_iso)}>
+                {article.language_iso}
+              </span>
+            )}
             {/* Score de PERTINENCE (Cohere) = celui qui détermine le classement,
                 affiché en premier pour que l'ordre soit lisible. Cross-encoder éteint, il
                 ne décide plus rien, et ne s'affiche pas. */}
