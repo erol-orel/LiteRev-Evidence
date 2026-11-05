@@ -30,6 +30,7 @@ from api import schema_boot as SB
 from api import search as S
 from api import sources as SRC
 from conftest import patch_app, app_client as _client, WRITE_HEADERS as HDR
+from frontend_sources import scenario_page_source
 
 SID = "usr-wp09-live-panel"
 BOOLEAN = ('("Occupational Exposure"[mh] OR "poultry worker*"[tiab]) '
@@ -316,7 +317,7 @@ def test_an_invalid_leftover_index_is_rebuilt(db_conn, engine):
 
 # ── The live panel's pills: a source the filters leave out did not fail ──────
 def test_a_skipped_source_is_shown_neutral_not_as_a_failure():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     pills = page[page.index("Object.entries(liveData.source_status).map"):]
     pills = pills[:pills.index("</span>")]
     neutral = next(line for line in pills.splitlines() if '"bg-white/5 text-forest-400"' in line)
@@ -329,7 +330,7 @@ def test_the_prisma_card_says_a_split_source_is_capped_per_part():
     for loc in ("en", "fr"):
         text_ = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")
         assert "perSourceCapParts:" in text_ and "{sources}" in text_.split("perSourceCapParts:")[1].split("\n")[0]
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert 'scenarioDetail.prisma.perSourceCapParts' in page
 
 

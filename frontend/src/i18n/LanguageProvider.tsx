@@ -95,6 +95,20 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
 }
 
 /**
+ * The language its children were last shown in, held while `hold` is true (WP-26). A tab the
+ * scenario page keeps mounted but hidden does not read everything again for a change of
+ * language nobody sees: some of those reads pay a model to write summaries in the new
+ * language. Shown again, it takes the page's language, and reads then, as it did when it
+ * was mounted again on each visit.
+ */
+export function HoldLanguage({ hold, children }: { hold: boolean; children: React.ReactNode }) {
+  const live = useContext(I18nContext);
+  const [held, setHeld] = useState(live);
+  if (!hold && held !== live) setHeld(live);
+  return <I18nContext.Provider value={hold ? held : live}>{children}</I18nContext.Provider>;
+}
+
+/**
  * Standalone translator usable OUTSIDE React (e.g. in lib/api.ts or class
  * components). Reads the persisted language directly from localStorage and
  * falls back to French, then the key itself - mirroring the hook's `t`.

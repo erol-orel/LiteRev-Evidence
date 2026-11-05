@@ -95,3 +95,77 @@ describe("pollJob", () => {
     expect(await h.promise).toEqual({ kind: "cancelled" });
   });
 });
+
+/** The tab's visibility as the page reads it, set by the test. */
+function setVisibility(state: "visible" | "hidden") {
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+describe("pollJob, for a poll that never ends (WP-23)", () => {
+  afterEach(() => setVisibility("visible"));
+
+  it("keeps the pace the last answer asks for, and its own after a failed read", async () => {
+    vi.useFakeTimers();
+    let busy = true;
+    let fail = false;
+    const read = vi.fn(async () => {
+      if (fail) throw new Error("502");
+      return { running: busy ? 1 : 0 };
+    });
+    const h = pollJob({
+      intervalMs: 30_000, firstDelayMs: 0, maxErrors: Infinity, read, running: () => true,
+      delayAfter: (s) => (s && s.running > 0 ? 5000 : 30_000),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(read).toHaveBeenCalledTimes(2);            // something runs: every 5 s
+    busy = false;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(read).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(read).toHaveBeenCalledTimes(3);            // nothing runs: every 30 s
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(read).toHaveBeenCalledTimes(4);
+    fail = true;
+    await vi.advanceTimersByTimeAsync(20 * 30_000);
+    expect(read).toHaveBeenCalledTimes(24);           // failing: every 30 s, and it never gives up
+    h.cancel();
+    expect(await h.promise).toEqual({ kind: "cancelled" });
+  });
+
+  it("reads nothing while the tab is hidden, and reads at once when it is shown again", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(async () => ({ n: 1 }));
+    const h = pollJob({ intervalMs: 5000, firstDelayMs: 0, read, running: () => true, pauseWhileHidden: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledTimes(1);
+    setVisibility("hidden");
+    await vi.advanceTimersByTimeAsync(60 * 60_000);   // an hour in the background
+    expect(read).toHaveBeenCalledTimes(1);
+    setVisibility("visible");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledTimes(2);            // shown: read at once
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(read).toHaveBeenCalledTimes(3);            // then at its pace (the slow one, an hour on)
+    // Hidden, then cancelled before it is shown again: showing it reads nothing.
+    setVisibility("hidden");
+    await vi.advanceTimersByTimeAsync(10_000);
+    h.cancel();
+    setVisibility("visible");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(await h.promise).toEqual({ kind: "cancelled" });
+  });
+
+  it("does not pause a job poll, which follows the server whatever the tab", async () => {
+    vi.useFakeTimers();
+    const read = server(1000);
+    const h = pollJob({ intervalMs: 1000, firstDelayMs: 0, read, running: () => true });
+    setVisibility("hidden");
+    await vi.advanceTimersByTimeAsync(4500);
+    expect(read.mock.calls.length).toBe(5);
+    h.cancel();
+  });
+});

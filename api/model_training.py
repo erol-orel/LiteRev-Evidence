@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query
 from sqlalchemy import text
 
-from .core import _msg, app, engine, logger, require_api_key, register_job_registry
+from .core import _msg, app, coded, engine, logger, require_api_key, register_job_registry
 from .variables import _TS_ALGO_FAMILIES
 from .model_data import (
     MODEL_DATA_DIR,
@@ -77,9 +77,9 @@ def _ready_to_train(scenario_id: str) -> bool:
     if _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") == "running":
         return False
     if not _get_model_spec(scenario_id):
-        raise HTTPException(status_code=400, detail="Aucun model_spec. Générez puis validez les Variables & Modèle.")
+        raise HTTPException(status_code=400, detail=coded("no_model_spec", "Aucun model_spec. Générez puis validez les Variables & Modèle."))
     if _active_dataset_id(scenario_id) is None:
-        raise HTTPException(status_code=400, detail="Aucun dataset branché. Uploadez un CSV/XLSX d'abord.")
+        raise HTTPException(status_code=400, detail=coded("no_dataset", "Aucun dataset branché. Uploadez un CSV/XLSX d'abord."))
     return True
 
 
@@ -626,7 +626,7 @@ def export_model_xlsx(scenario_id: str, lang: str | None = Query(None), _: None 
     try:
         data = model_export.build_model_xlsx(bundle, rows=rows)
     except ModuleNotFoundError:
-        raise HTTPException(status_code=501, detail="Export Excel indisponible (openpyxl absent).") from None
+        raise HTTPException(status_code=501, detail=coded("excel_unavailable", "Export Excel indisponible (openpyxl absent).")) from None
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

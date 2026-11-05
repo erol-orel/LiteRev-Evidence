@@ -58,6 +58,7 @@ pytest.importorskip("fastapi")
 
 import main
 from conftest import WRITE_HEADERS
+from frontend_sources import scenario_page_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -186,8 +187,7 @@ def test_the_portrait_fingerprint_moves_when_a_pico_arrives(designs, db_conn):
 def test_the_tab_can_recount_the_portrait():
     api_ts = open(os.path.join(ROOT, "frontend", "src", "lib", "api.ts"), encoding="utf-8").read()
     assert "evidence-brief${opts.refresh ? \"?refresh=true\" : \"\"}" in api_ts
-    page = open(os.path.join(ROOT, "frontend", "src", "components", "ScenarioDetailPage.tsx"),
-                encoding="utf-8").read()
+    page = scenario_page_source()
     assert "loadBrief(true)" in page and "scenarioDetail.evidences.recountPortrait" in page
 
 

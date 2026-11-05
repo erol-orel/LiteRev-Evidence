@@ -1918,3 +1918,47 @@ Still open:
   they run on a throwaway database the session creates next to it and drops at the end, and
   never touch the tables of `DB_URL` itself (audit A10-12, section 8 above). It is the owner's
   file.
+
+## 28. The Terrain tab: shown under its banner, or hidden (WP-25)
+
+The Terrain tab ("Field Data") is a demonstration of what field sources could bring to a
+scenario. It is connected to no operational feed: no emergency service, no health authority,
+no alert network. Decision 5 of the audit of 28 October 2026 belongs to the owner, and both
+answers are a setting, not a code change:
+
+- `TERRAIN_TAB=banner` (the default, and what an unknown value means): the tab shows, and it
+  opens on a banner, "Illustrative data, no live feed" / "Données illustratives, aucun flux
+  en direct", before any figure;
+- `TERRAIN_TAB=hidden`: the tab leaves the tab bar, and a link to `?tab=terrain` opens the
+  search page. The routes `/terrain/*` still answer, for a script.
+
+Set it in `/etc/literev-api.env` and restart the service. The screen reads it at load in
+`GET /search/limits` (`terrain_tab`), which needs no key:
+
+```bash
+curl -s localhost:8000/search/limits | jq .terrain_tab
+```
+
+What the tab's API says (`api/terrain.py`), and what it no longer invents:
+
+- weather (Open-Meteo), the route between two points (OSRM), the pharmacies within 2 km
+  (OpenStreetMap Overpass) and the weekly incidence of influenza and acute diarrhoea in
+  Auvergne-Rhône-Alpes (Réseau Sentinelles) are asked of those public services. One that does
+  not answer gives empty fields and `data_status: "unavailable"`: the example values that used
+  to stand in for it (28.5 °C and an alert, two pharmacies, an influenza incidence) are gone;
+- the informal signals (ProMED-mail, GDELT) and the medication shortages (ANSM, Swissmedic)
+  have no feed: their lists are empty and say `not_connected`. The two signals and the two
+  shortage alerts it used to return were written by hand;
+- the route is an estimate: the traffic factor and the customs delay are assumed constants
+  (`assumed`), and nothing is sent to anyone (the sentence "notification sent to customs" is
+  gone). The COVID-19 row, the Swiss incidences and the trends were invented and are gone; the
+  trend is now computed from the last two weeks Sentinelles published. The thresholds, the risk
+  multiplier, the demographics (2021 and 2022 censuses) and the climate card are reference or
+  example values, and the screen labels them so;
+- each call to a third-party service is kept ten minutes per point rounded to three decimals
+  (about 110 m), a failure one minute: the tab used to call all five again at every opening and
+  every "Refresh";
+- the climate card hands the Copernicus key (`CDS_API_KEY`) to the client as an argument: a GET
+  used to write it to `~/.cdsapirc` of the service account and leave it there. After the deploy,
+  delete that file if it exists, in the home of the account the service runs as
+  (`systemctl show -p User literev-api`; an empty `User=` means root, so `/root/.cdsapirc`).

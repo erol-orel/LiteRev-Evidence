@@ -40,10 +40,6 @@ export function yearRangeOf(
   return lo <= hi ? [lo, hi] : [hi, lo];
 }
 
-export function csvEscape(value: unknown): string {
-  return JSON.stringify(value ?? "");
-}
-
 // Libellé court et lisible pour un scénario créé depuis une requête. Une requête
 // booléenne (ou multi-sous-requêtes) dépasse souvent la colonne `name` VARCHAR(255) ;
 // le nom n'est qu'un AFFICHAGE - la requête complète reste dans `query`. On tronque

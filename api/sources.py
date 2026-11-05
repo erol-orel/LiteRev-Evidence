@@ -1557,8 +1557,13 @@ def search_limits() -> dict[str, Any]:
     cours, ni le score de rerank d'un article.
     """
     live = int(LIVE_MAX_PER_SOURCE)
+    # L'onglet Terrain (décision 5 de l'audit du 28 octobre 2026, au propriétaire) : `banner`
+    # le montre sous un bandeau « données illustratives », `hidden` le retire de la barre
+    # d'onglets. Réglé par TERRAIN_TAB, sans changer une ligne de code.
+    from .terrain import terrain_tab_mode
     return {
         "cross_encoder_enabled": cross_encoder_enabled(),
+        "terrain_tab": terrain_tab_mode(),
         # Toutes les notices que chaque base apparie, jusqu'à ce garde-fou.
         "per_source": max(live, int(EXHAUSTIVE_MAX_PER_SOURCE)),
         # Crossref et le passage en texte intégral d'OpenAlex, classés par pertinence.

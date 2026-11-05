@@ -537,12 +537,15 @@ def get_user_scenario_kappa(scenario_id: str) -> dict[str, Any]:
               AND ars.reviewer_2_status IS NOT NULL
         """), {"sid": scenario_id}).mappings().all()
     size = _audit_sample_size(scenario_id)
+    # `covers_code` nomme la strate pour l'interface, qui dit ce qu'elle couvre dans sa langue ;
+    # `covers` garde la phrase française une version (WP-25, audit A3-31).
     strata = {
         "relevant": {**_kappa_stats([r for r in rows if not r["audit"] and not r["suggested"]]),
-                     "covers": _STRATUM_COVERS["relevant"]},
+                     "covers_code": "relevant", "covers": _STRATUM_COVERS["relevant"]},
         "suggested": {**_kappa_stats([r for r in rows if r["suggested"] and not r["audit"]]),
-                      "covers": _STRATUM_COVERS["suggested"]},
+                      "covers_code": "suggested", "covers": _STRATUM_COVERS["suggested"]},
         "audit_sample": {**_kappa_stats([r for r in rows if r["audit"]]),
+                         "covers_code": "audit_sample",
                          "covers": _STRATUM_COVERS["audit_sample"].format(
                              n=size or AUDIT_SAMPLE_DEFAULT)},
     }
@@ -550,11 +553,31 @@ def get_user_scenario_kappa(scenario_id: str) -> dict[str, Any]:
             "strata": strata, "audit_sample_size": size}
 
 
+#: Les bandes de Landis et Koch, en code pour l'interface (`interpretation_code`, traduit dans
+#: les fichiers de langue) ; la phrase française reste dans `interpretation` une version, pour
+#: un onglet resté ouvert sur l'ancienne interface (WP-25, audit A3-31).
+KAPPA_BANDS = (
+    (0.81, "almost_perfect", "Quasi-parfait (≥ 0.81)"),
+    (0.61, "substantial", "Substantiel (0.61–0.80)"),
+    (0.41, "moderate", "Modéré (0.41–0.60)"),
+    (0.21, "fair", "Faible (0.21–0.40)"),
+)
+
+
+def kappa_band(kappa: float) -> tuple[str, str]:
+    """Le code et la phrase française de la bande d'un kappa. PUR."""
+    for floor, code, sentence in KAPPA_BANDS:
+        if kappa >= floor:
+            return code, sentence
+    return "slight", "Médiocre (< 0.21)"
+
+
 def _kappa_stats(rows) -> dict[str, Any]:
     """Accord observé, accord attendu et kappa de Cohen sur des paires de votes. PUR."""
     if not rows:
         return {
             "n_evaluated": 0, "kappa": None,
+            "interpretation_code": "none",
             "interpretation": "Aucune évaluation double-aveugle disponible",
             "agreements": {}, "conflicts": 0,
         }
@@ -568,15 +591,12 @@ def _kappa_stats(rows) -> dict[str, Any]:
     po = sum(matrix[c][c] for c in categories) / n
     pe = sum((sum(matrix[c][c2] for c2 in categories) / n) * (sum(matrix[c1][c] for c1 in categories) / n) for c in categories)
     kappa = (po - pe) / (1 - pe) if pe < 1.0 else 1.0
-    if kappa >= 0.81: interpretation = "Quasi-parfait (≥ 0.81)"
-    elif kappa >= 0.61: interpretation = "Substantiel (0.61–0.80)"
-    elif kappa >= 0.41: interpretation = "Modéré (0.41–0.60)"
-    elif kappa >= 0.21: interpretation = "Faible (0.21–0.40)"
-    else: interpretation = "Médiocre (< 0.21)"
+    band, interpretation = kappa_band(kappa)
     conflicts = sum(matrix[r1][r2] for r1 in categories for r2 in categories if r1 != r2)
     return {
         "n_evaluated": n, "kappa": round(kappa, 4),
         "po_observed": round(po, 4), "pe_expected": round(pe, 4),
+        "interpretation_code": band,
         "interpretation": interpretation, "conflicts": conflicts,
         "agreements": {c: matrix[c][c] for c in categories}, "matrix": matrix,
     }

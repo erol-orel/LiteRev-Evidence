@@ -92,8 +92,10 @@ graph TD
   than the free cosine, so it spends nothing while off, key or no key
   (docs/ops-runbook.md, section 16).
 - **Literature sources** - public APIs queried live when building a corpus.
-- **Terrain feeds** - live situational data (weather, geo, epidemic signals…)
-  for the "Terrain" dashboard.
+- **Terrain feeds** - public services asked for the "Terrain" tab, a demonstration under an
+  "illustrative data, no live feed" banner (or hidden: `TERRAIN_TAB`, docs/ops-runbook.md,
+  section 28): Open-Meteo, OSRM, Overpass and the Sentinelles network, each answer kept ten
+  minutes per rounded point.
 
 ---
 
@@ -713,11 +715,16 @@ helpers that exist today:
 
 A lean React 19 + Vite + TypeScript + Tailwind SPA. Deliberately minimal: **no
 router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
-**hand-rolled i18n** (no i18n dependency). Most of the UI lives in two large files,
-`frontend/src/App.tsx` (about 4,200 lines) and
-`frontend/src/components/ScenarioDetailPage.tsx` (about 11,000 lines); the API client
-`frontend/src/lib/api.ts` (about 6,200 lines) and the panels of `frontend/src/components/`
-hold the rest.
+**hand-rolled i18n** (no i18n dependency). The shell, its header and the search page are
+`frontend/src/App.tsx` (about 1,800 lines), with the search page's results, progress and
+sub-queries in `frontend/src/components/search/`; the Scenarios and Corpus pages have a module
+each.
+The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 500
+lines), over one module per tab and section under `frontend/src/components/scenario/`, the
+largest `frontend/src/components/scenario/review/CorpusSection.tsx` (about 1,050 lines), with
+what the tabs share in `scenario/shared.tsx`, `scenario/palettes.ts` and
+`scenario/sharedValues.ts` (WP-37). The API client `frontend/src/lib/api.ts` (about 6,200
+lines) and the panels of `frontend/src/components/` hold the rest.
 
 ```mermaid
 graph TD
@@ -725,17 +732,17 @@ graph TD
     LP --> EB[ErrorBoundary]
     EB --> App[App.tsx - shell + tab state]
     App --> Search[Search view - inline]
-    App --> Scenarios[ScenariosView - list + folders]
-    App --> Terrain[TerrainView - 7 live feeds]
-    App --> Stats[StatsView]
-    Scenarios --> SDP[ScenarioDetailPage.tsx]
-    SDP --> Rev[review: corpus / PRISMA / screening]
-    SDP --> Evi[evidence: brief + PICO table + extraction]
-    SDP --> Rep[reports]
-    SDP --> Asst[assistant: RAG - streaming]
-    SDP --> Viz[viz: clustering + knowledge graph]
-    SDP --> Var[variables: data + predictive model]
-    SDP --> Qry[queries / enrichment / alerts]
+    App --> Scenarios[ScenariosView.tsx - list + folders]
+    App -.->|lazy| Terrain[TerrainView.tsx - banner + 7 feeds]
+    App -.->|lazy| Stats[StatsView.tsx - corpus]
+    Scenarios -.->|lazy| SDP[ScenarioDetailPage.tsx]
+    SDP --> Rev[scenario/review: corpus / PRISMA / screening]
+    SDP --> Evi[scenario/evidence: brief + PICO table + extraction]
+    SDP --> Rep[scenario/SituationReportsSection]
+    SDP --> Asst[scenario/RagSection: RAG - streaming]
+    SDP --> Viz[scenario/viz: clustering + knowledge graph]
+    SDP -.->|lazy| Var[scenario/model: data + SEIR + predictive model]
+    SDP --> Qry[scenario: queries / enrichment / alerts]
 ```
 
 - **Shell (`App.tsx`).** Holds the four main views via a plain
@@ -751,7 +758,16 @@ graph TD
   `activeSection` state, each wrapped in its
   own `ErrorBoundary` so one crashing panel can't take down the page. Several
   sections have nested sub-tabs (e.g. review → corpus / PRISMA / screening;
-  evidence → brief / PICO table; viz → clustering / knowledge graph).
+  evidence → brief / PICO table; viz → clustering / knowledge graph). Each tab is a
+  module under `components/scenario/` (`review/`, `evidence/`, `viz/`, `model/`, and one
+  file for each tab of one section).
+- **Code splitting (WP-37, audit A0-09, A9-22).** The entry chunk holds the shell, the
+  search page and the scenario list, about 190 kB where it was 996 kB. The Corpus page, the
+  field data, the scenario page and its predictive tab are `React.lazy` chunks, fetched when
+  first opened behind a `Suspense` that shows the page's own loading state; a review scenario
+  never fetches the predictive tab. The two locale dictionaries are a chunk of their own,
+  still read at start (`vite.config.ts`). A tab left open across a deploy asks for chunks the
+  deploy removed: it reloads once (`lib/staleChunk.ts`).
 - **API layer (`lib/api.ts`).** One typed module wrapping `fetch`. Base URL is
   `import.meta.env.VITE_API_BASE_URL ?? "/api"` - **relative `/api`** by default,
   so it just works behind nginx. A `safeFetch` wrapper retries transient errors

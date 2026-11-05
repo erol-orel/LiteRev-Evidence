@@ -23,6 +23,7 @@ pytest.importorskip("fastapi")
 
 from api.search import _prisma_identification_figures
 from conftest import populate_source
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # La recherche et sa fédération (`FederationRun`, les fetchers : du module depuis WP-38).
@@ -98,7 +99,7 @@ def test_the_reason_is_bounded():
 # ── La carte l'affiche, et le rapport peut le recopier ───────────────────────
 
 def test_the_card_shows_the_reason_in_the_tooltip_and_in_the_text():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert page.count("source_error_reasons") >= 2, (
         "la raison doit être à la fois dans l'infobulle et dans le paragraphe : une "
         "infobulle ne se recopie pas dans un rapport")

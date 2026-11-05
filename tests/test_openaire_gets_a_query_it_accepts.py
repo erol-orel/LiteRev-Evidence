@@ -27,6 +27,7 @@ from api.search import (
     _shorten_boolean,
     _strip_field_tags,
 )
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -151,7 +152,7 @@ def test_the_figures_carry_each_sources_query():
 
 
 def test_the_card_groups_the_sources_by_the_query_they_received():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "keyword_fallback_queries" in page
     for loc in ("fr", "en"):
         txt = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")

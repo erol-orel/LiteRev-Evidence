@@ -16,7 +16,7 @@ from fastapi import UploadFile, File
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import _msg, app, engine, logger, require_api_key
+from .core import _msg, app, coded, engine, logger, require_api_key
 from .variables import _norm_col
 
 # HORS de l'arbre git. Le défaut était /opt/literev-api/uploads_datasets, c'est-à-dire
@@ -415,7 +415,7 @@ def auto_fetch_model_dataset(
                             detail="Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.")
     data_template = spec.get("data_template") or {}
     if not data_template.get("columns"):
-        raise HTTPException(status_code=400, detail="data_template absent du model_spec. Relancez la génération des variables.")
+        raise HTTPException(status_code=400, detail=coded("no_data_template", "data_template absent du model_spec. Relancez la génération des variables."))
 
     base_params = {"start_date": payload.start_date, "end_date": payload.end_date}
     if payload.region:
@@ -555,7 +555,7 @@ def auto_fetch_model_dataset(
     except Exception as _e:
         logger.error(f"Stockage auto-fetch {scenario_id}: {_e}", exc_info=True)
     if stored_path is None:
-        raise HTTPException(status_code=500, detail="Échec du stockage du dataset auto-récupéré.")
+        raise HTTPException(status_code=500, detail=coded("dataset_store_failed", "Échec du stockage du dataset auto-récupéré."))
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -643,7 +643,7 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
         raise HTTPException(status_code=400,
                             detail="Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.")
     if not (spec.get("data_template") or {}).get("columns"):
-        raise HTTPException(status_code=400, detail="data_template absent du model_spec. Relancez la génération des variables.")
+        raise HTTPException(status_code=400, detail=coded("no_data_template", "data_template absent du model_spec. Relancez la génération des variables."))
 
     n_rows = max(50, min(int(n_rows or 400), 5000))
     try:
@@ -652,7 +652,7 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
         logger.error(f"Synthetic gen {scenario_id}: {e}", exc_info=True)
         # Message générique côté client : l'exception (chemins/internes) est journalisée
         # serveur, pas renvoyée à l'appelant.
-        raise HTTPException(status_code=500, detail="Génération synthétique impossible.") from e
+        raise HTTPException(status_code=500, detail=coded("synthetic_failed", "Génération synthétique impossible.")) from e
 
     report = _validate_dataset_against_template(list(df.columns), spec["data_template"], _dataframe_dtype_kinds(df))
 
