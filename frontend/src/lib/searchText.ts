@@ -11,8 +11,8 @@ export function yearSliderBounds(yearOpts?: Array<{ value: string | number }> | 
 
 // Les bornes d'années qui partent avec la recherche, dans les filtres du scénario : celles
 // que le curseur a resserrées, et elles seules. Le curseur était affiché sans être envoyé
-// nulle part. Une borne écarte aussi les articles SANS année (`d.year >= x` est faux sur
-// NULL) : le curseur laissé à ses extrémités ne doit donc rien borner.
+// nulle part. Le curseur laissé à ses extrémités ne borne rien. (Une borne garde les
+// articles sans année depuis #347 : `d.year IS NULL OR d.year >= x`, api/search.py.)
 export function yearBoundsFilter(
   range: [number, number],
   yearOpts?: Array<{ value: string | number }> | null,

@@ -96,6 +96,9 @@ def test_the_screen_offers_one_search_and_says_what_it_takes():
                  "standard_per_source", "exhaustive_per_source"):
         assert gone not in app, gone
     assert "populateUserScenario(sid, { includeLive, excludePreprints })" in app
+    # The databases are searched unless the user unticks them: a new search that read only the
+    # library, silently, was the default until 5 November 2026.
+    assert "const [includeLive, setIncludeLive] = useState(true);" in app
     assert "startUserScenarioPipeline(scenarioId)" in app
     # The caps and the time budget come from the server (`/search/limits`), not from a
     # 2,000 and a 20,000 written in the texts.
