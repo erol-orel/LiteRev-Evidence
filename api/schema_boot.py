@@ -2428,6 +2428,15 @@ def _ensure_prior_screening_columns() -> None:
     logger.info("Colonnes d'état antérieur du screening (découpage) vérifiées/créées.")
 
 
+def _ensure_bulk_screening_column() -> None:
+    """The bulk exclusion by a rule that excluded a link (api/bulk_screening.py), so that its
+    undo finds exactly its own links. Cleared by any later decision
+    (`double_blind._write_ars_screening`), which the undo then leaves alone. Here, before
+    every module that writes a decision, and without a default: the ADD rewrites no row."""
+    _exec_ddl_isolated(["ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_batch_id BIGINT"],
+                       "_ensure_bulk_screening_column")
+
+
 #: Les migrations de données à passer UNE fois par base, et la date où elles l'ont été.
 SCHEMA_MIGRATION_DDL = """CREATE TABLE IF NOT EXISTS schema_migration (
     name       TEXT PRIMARY KEY,
@@ -2646,6 +2655,11 @@ def _ensure_bibliographic_columns():
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS quality_score DOUBLE PRECISION",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS keywords TEXT",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS language TEXT",
+        # The language as ISO 639-1 and how it is known (api/languages.py): `source` (given
+        # by the bibliographic source), `detected` (read in the title and abstract), `none`
+        # (neither says); NULL, not classified yet. `language` keeps the source's own words.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS language_iso VARCHAR(8)",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS language_source VARCHAR(12)",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS sample_size INTEGER",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS open_access BOOLEAN",
         # Lues par de vraies requêtes SQL (SELECT id, title, abstract, has_fulltext… ;
@@ -3384,6 +3398,7 @@ STARTUP_SCHEMA = (
     _ensure_article_scenarios_table,
     _ensure_double_blind_columns,
     _ensure_prior_screening_columns,
+    _ensure_bulk_screening_column,
     _ensure_dedup_columns,
     _ensure_bibliographic_columns,
     _ensure_scoring_tables,

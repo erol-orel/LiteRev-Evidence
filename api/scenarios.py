@@ -19,6 +19,7 @@ from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger,
                    require_api_key, register_job_registry, visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
+    CORPUS_LANGUAGE_FILTERS,
     CORPUS_PAGE_DEFAULT,
     CORPUS_PAGE_MAX,
     KINDS,
@@ -27,6 +28,7 @@ from .scenario_store import (
     capabilities_for,
     corpus_search_ids_sql,
     corpus_search_terms,
+    corpus_filter_conditions,
     cross_encoder_enabled,
     delete_scenario_children,
     has_abstract_sql,
@@ -1405,6 +1407,9 @@ def get_user_scenario_corpus(
     sort: str = "relevance",
     no_abstract: bool = False,
     page_only: bool = False,
+    with_abstract: bool = False,
+    language: str | None = None,
+    no_fulltext: bool = False,
 ) -> dict[str, Any]:
     """
     Retourne le corpus d'articles pour un scénario utilisateur.
@@ -1418,6 +1423,13 @@ def get_user_scenario_corpus(
     `no_abstract` ne liste que les notices SANS résumé : gardées au corpus, hors du
     sous-ensemble pertinent tant qu'un relecteur ne les inclut pas, elles se jugent sur
     leur titre. Chaque article porte `has_abstract`.
+
+    The corpus filters on a record's own properties (api/bulk_screening.py counts each of
+    their values): `no_abstract` / `with_abstract`, `language` (`en`, `other`, `unknown`:
+    api/languages.py) and `fulltext_only` / `no_fulltext`. Read through the conditions the
+    bulk exclusion reads (`corpus_filter_conditions`), so that the list shows exactly the
+    records a confirmation counts. Each article carries `language_iso` and
+    `language_source`.
 
     `abstract_chars` tronque le résumé de chaque article à N caractères : la page de
     résultats de recherche n'affiche qu'un extrait (600 caractères) et lit le résumé
@@ -1450,6 +1462,16 @@ def get_user_scenario_corpus(
     if sort not in ("relevance", "year_desc", "year_asc"):
         raise HTTPException(status_code=422,
                             detail="sort doit valoir relevance, year_desc ou year_asc")
+    # A direct caller (another route that delegates here) leaves these to their defaults.
+    with_abstract = with_abstract is True
+    no_fulltext = no_fulltext is True
+    language = language if isinstance(language, str) and language else None
+    if language is not None and language not in CORPUS_LANGUAGE_FILTERS:
+        raise HTTPException(status_code=422,
+                            detail=f"language must be one of {', '.join(CORPUS_LANGUAGE_FILTERS)}")
+    if (no_abstract and with_abstract) or (fulltext_only and no_fulltext):
+        raise HTTPException(status_code=422,
+                            detail="no_abstract and with_abstract, or fulltext_only and no_fulltext, exclude each other")
     row = _get_user_scenario_or_404(scenario_id)
     # Endpoint ouvert : la page est bornée par `Query(..., le=CORPUS_PAGE_MAX)`, donc un
     # `?limit=100000` répond 422 avant d'arriver ici. L'ancienne borne (100 000, « couvre
@@ -1501,17 +1523,18 @@ def get_user_scenario_corpus(
     if source:
         conditions.append("d.source = :source")
         params["source"] = source
-    if fulltext_only:
-        # A full text held: the stored flag (`has_fulltext_chunk`), legacy `full_text` chunks
-        # included, as the extraction and the readiness panel read it.
-        conditions.append(has_fulltext_chunk_sql("d"))
+    # The record's own properties: an abstract or none, a language, a full text held (the
+    # stored flag `has_fulltext_chunk`, legacy `full_text` chunks included, as the extraction
+    # and the readiness panel read it) or none. The bulk exclusion reads the same conditions.
+    conditions.extend(corpus_filter_conditions(
+        abstract=False if no_abstract else (True if with_abstract else None),
+        language=language,
+        fulltext=True if fulltext_only else (False if no_fulltext else None)))
     # Lié une fois pour toutes : la porte de pertinence et le tri le lisent, et les
     # requêtes de distribution partagent le même WHERE.
     params["threshold"] = eff_threshold
     if relevant_only:
         conditions.append(relevant_gate_sql(doc="d", link="ars", thr=":threshold"))
-    if no_abstract:
-        conditions.append(f"NOT {has_abstract_sql('d')}")
     # Recherche DANS le corpus : tous les termes doivent apparaître. Les articles qui les
     # portent sont trouvés UNE fois, parmi ceux du scénario qui passent déjà les filtres
     # ci-dessus, puis les quatre requêtes de la vue les lisent par identifiant
@@ -1521,7 +1544,7 @@ def get_user_scenario_corpus(
     _term_params = {f"cq_{_i}": _term for _i, _term in enumerate(_terms)}
     _screated = row.get("created_at")
     _filtered = bool(year_from or year_to or source or fulltext_only or _terms or relevant_only
-                     or no_abstract)
+                     or no_abstract or with_abstract or language or no_fulltext)
     # The whole answer, unless a later page asks for its articles only (`page_only`). A
     # direct caller gets the plain default, False.
     whole = not (offset > 0 and page_only is True)
@@ -1560,6 +1583,7 @@ def get_user_scenario_corpus(
                 d.id, d.title, {_abstract_sql} AS abstract, {_abstract_cut_sql} AS abstract_cut,
                 d.year, d.source, d.url,
                 d.authors, d.doi, d.journal, d.keywords, d.language,
+                d.language_iso, d.language_source,
                 d.study_design, d.sample_size, d.country, d.citation_count,
                 d.open_access, d.pmid, d.publication_type, d.quality_score,
                 {screening_status_sql('d', 'ars')} AS screening_status,

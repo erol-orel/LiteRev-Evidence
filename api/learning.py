@@ -213,10 +213,15 @@ def decode_vector(v):
 # ── Reading the scenario ─────────────────────────────────────────────────────
 def _candidates(conn, scenario_id: str) -> list[dict]:
     """Every article of the scenario, with what decides its label and the score it holds
-    now. No title and no abstract: only the TF-IDF branch reads them (`_texts`)."""
+    now. No title and no abstract: only the TF-IDF branch reads them (`_texts`).
+
+    An exclusion by a bulk rule (no abstract, a language: api/bulk_screening.py) teaches
+    nothing: it says what a record lacks, not whether a reviewer judged it relevant, and a
+    hundred thousand of them would drown the decisions the model learns from."""
     return [dict(r) for r in conn.execute(text("""
         SELECT ars.document_id AS id,
-               ars.screening_status, ars.reviewer_1_status, ars.reviewer_2_status,
+               CASE WHEN ars.screening_batch_id IS NULL THEN ars.screening_status END
+                   AS screening_status, ars.reviewer_1_status, ars.reviewer_2_status,
                ars.kappa_final_status, ars.learned_score
         FROM article_scenarios ars
         JOIN literature_document d ON d.id = ars.document_id

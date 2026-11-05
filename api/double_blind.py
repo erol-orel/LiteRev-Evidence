@@ -216,7 +216,10 @@ def _write_ars_screening(
             screening_reason = :reason,
             screening_notes  = :notes,
             screened_at      = {when_sql},
-            screened_by      = :by
+            screened_by      = :by,
+            -- A decision written here is a reviewer's, no longer a bulk rule's: the undo of
+            -- that rule (api/bulk_screening.py) leaves this link as it now is.
+            screening_batch_id = NULL
         WHERE ars.scenario_id = :sid AND ars.document_id = :doc_id
         RETURNING {in_gate_sql('ars')} AS inside
     """), {"status": status, "reason": reason, "notes": notes, "by": by,
@@ -684,6 +687,7 @@ def get_user_scenario_double_blind_queue(
               AND {has_abstract_sql('d')}
               AND ars.learned_score >= :smin
               AND ({relevant_gate_sql('d', 'ars', ':thr')}) IS NOT TRUE
+              AND ars.screening_batch_id IS NULL
               AND ars.document_id NOT IN (SELECT document_id FROM audit)
             ORDER BY ars.learned_score DESC, ars.document_id
             LIMIT :n_suggest
@@ -709,6 +713,9 @@ def get_user_scenario_double_blind_queue(
                 LEFT JOIN sugg sg ON sg.document_id = ars.document_id
                 WHERE ars.scenario_id = :sid
                   AND ars.{col} IS NULL
+                  -- Excluded by a bulk rule before screening (api/bulk_screening.py): out
+                  -- of both reviewers' queues at once, never voted on, never in a kappa.
+                  AND ars.screening_batch_id IS NULL
                   AND (au.document_id IS NOT NULL OR sg.document_id IS NOT NULL
                        OR {relevant_gate_sql('d', 'ars', ':thr')})
             )
