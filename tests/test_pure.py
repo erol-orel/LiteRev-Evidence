@@ -236,8 +236,10 @@ def test_every_facet_is_folded_into_the_live_federation_queries():
     assert n == 3
     assert b == ('(((influenza AND wastewater) OR (RSV AND sewage)) AND (Switzerland)) '
                  'OR (("measles" OR rubeola) AND outbreak)')
+    # The natural facet reaches PubMed as the model translated it OR its untagged form: the
+    # recall fix applies to what the model wrote, never to the reviewer's own facets.
     assert p == ("(((influenza[MeSH] AND wastewater) OR (RSV AND sewage)) AND (Switzerland)) "
-                 "OR (measles[MeSH] AND outbreak)")
+                 'OR ((measles[MeSH] AND outbreak) OR (("measles" OR rubeola) AND outbreak))')
     # a facet already contained in the main boolean is not repeated
     assert main._fold_facets_for_federation("A OR B", "A OR B", [{"text": "A OR B"}, {"text": "B", "op": "or"}], "union")[2] == 0
     # single query → unchanged; an intersected facet is folded with AND

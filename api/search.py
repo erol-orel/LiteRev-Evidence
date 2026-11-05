@@ -1395,8 +1395,14 @@ def _fold_facets_for_federation(boolean: str, pubmed_q: str, sub_queries: Any, c
             continue
         word = op.upper()
         new_bool = f"({main}) {word} ({portable})"
-        new_pub = (f"({_boolean_as_read(pubmed_q)}) {word} ({fp or portable})" if pubmed_q
-                   else (fp or portable))
+        # PubMed's part of the facet. A facet the reviewer typed as a boolean goes as typed.
+        # A natural facet goes as the model translated it for PubMed, OR its untagged form:
+        # the recall fix of `pubmed_source_query`, applied to the part the MODEL wrote only,
+        # since a reviewer's main strategy is no longer widened as a whole.
+        fpub = fp or portable
+        if facet["kind"] != "boolean" and fp and portable not in fp:
+            fpub = f"({fp}) OR ({portable})"
+        new_pub = (f"({_boolean_as_read(pubmed_q)}) {word} ({fpub})" if pubmed_q else fpub)
         if op == "or" and (len(new_bool) > max_len
                            or (max_pubmed_len is not None and len(new_pub) > max_pubmed_len)):
             logger.warning(f"facette OU « {facet['text'][:60]} » ignorée pour la fédération live : requête trop longue")
@@ -2574,12 +2580,13 @@ def get_search_strategy(scenario_id: str, lang: str | None = Query(None, max_len
     return out
 
 
-def _source_plan_payload(query: str, pubmed: str | None = None) -> dict[str, Any]:
+def _source_plan_payload(query: str, pubmed: str | None = None,
+                         widen: bool | None = None) -> dict[str, Any]:
     """The plan of a query, with the shortcuts a screen reads at a glance.
 
     One shape for both callers: the search page, which has a query and no scenario yet,
     and the scenario's strategy tab, which has a scenario."""
-    plan = source_query_plan(query, pubmed=pubmed)
+    plan = source_query_plan(query, pubmed=pubmed, widen=widen)
     return {
         "query_chars": len(query),
         "query": query,
@@ -2640,6 +2647,13 @@ def _federated_queries(row: dict, general: str | None = None, pubmed: str | None
     if general is None:
         general, pubmed, source = _federated_boolean(row)
     pubmed = pubmed or general
+    # Whether the search widens PubMed's query, read BEFORE the facets are folded: as the
+    # populate reads it (`_pubmed_written_by_model`), the main variant is the model's when
+    # it differs from the general strategy and the strategy was not pasted. A folded
+    # natural facet widens its own part (`_fold_facets_for_federation`).
+    _strategy = row.get("search_strategy") if isinstance(row.get("search_strategy"), dict) else {}
+    pubmed_widen = (str(_strategy.get("input_kind") or "").strip().lower() != "boolean"
+                    and " ".join(pubmed.split()) != " ".join(general.split()))
     combinator = row.get("combinator") if row.get("combinator") in ("union", "intersection") else "union"
     skipped: list[str] = []
     untranslated: list[str] = []
@@ -2658,7 +2672,8 @@ def _federated_queries(row: dict, general: str | None = None, pubmed: str | None
               f'search writes one with the model and adds it to this query' for t in untranslated]
              + [f'OR facet sent to no database, too long for the query: "{_facet_label(t)}" '
                 f'(matched in the library only)' for t in skipped])
-    return {"general": general, "pubmed": pubmed, "source": source, "facets": n_facets,
+    return {"general": general, "pubmed": pubmed, "pubmed_widen": pubmed_widen,
+            "source": source, "facets": n_facets,
             "and_facets": n_and, "skipped": skipped, "untranslated": untranslated,
             "note": "; ".join(notes)}
 
@@ -2705,7 +2720,7 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
     row = _get_user_scenario_or_404(scenario_id)
     general, pubmed, source = _federated_boolean(row)
     fed = _federated_queries(row, general, pubmed)
-    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"])
     _note_or_facets(out, fed)
     out["scenario_id"] = scenario_id
     # Which text was planned, so a screen never implies the typed question was federated.
@@ -3555,7 +3570,7 @@ def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
     # The plan the next search will follow, facets included: the one the strategy tab
     # reads afterwards (`get_source_query_plan`).
     fed = _federated_queries(row, general, pubmed)
-    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
+    out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"], widen=fed["pubmed_widen"])
     _note_or_facets(out, fed)
     # A question written from the PREVIOUS strategy still answers that one. The screen says
     # so and offers to write another: regenerating here would overwrite a sentence the
@@ -4050,7 +4065,8 @@ def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
 #: the search it previews (OpenAlex got eight keywords where the search sends the clean
 #: boolean; no year bounds nor preprint exclusion for PubMed; preprints searched although
 #: the filters excluded them).
-def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict | None = None) -> dict[str, dict]:
+def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict | None = None,
+                        widen: bool | None = None) -> dict[str, dict]:
     """For each live source: the query it receives (`query`), how the search derives that
     source's query (`how`: `whole`, `parts`, `reduced`, `keywords`, `skipped`), and `note`.
     PURE: no network, no database.
@@ -4072,7 +4088,7 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
     lo, hi = pubmed_year_bounds(filters)
     out: dict[str, dict] = {}
     # PubMed: the populate's union, its year bounds and its preprint exclusion.
-    pm = pubmed_source_term(pubmed_source_query(boolean, pubmed), lo, hi, no_preprints)
+    pm = pubmed_source_term(pubmed_source_query(boolean, pubmed, widen=widen), lo, hi, no_preprints)
     out["PubMed"] = {"query": pm, "how": "whole", "years": [lo, hi], "preprints_excluded": no_preprints}
     # OpenAlex: what the search sends when that is one query OpenAlex accepts.
     oa = openalex_source_query(boolean, plain=plain)
@@ -4114,7 +4130,7 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
     return out
 
 
-def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
+def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | None = None) -> list[dict]:
     """For each source, what it will receive of `boolean`, and why.
 
     `how` is one of: `whole` (the query as written), `body` (whole, in the request body, so
@@ -4153,7 +4169,7 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
             # own PubMed variant when there is one, OR-ed with the portable boolean, as the
             # search sends it (`pubmed_source_query`). Its year bounds and the preprint
             # exclusion are appended per slice at search time (`pubmed_source_term`).
-            sent = pubmed_source_query(boolean, pubmed) if name == "pubmed" else (clean or portable)
+            sent = pubmed_source_query(boolean, pubmed, widen=widen) if name == "pubmed" else (clean or portable)
             row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
             # A PubMed variant of its own that PubMed cannot read (a quote left open makes the
             # whole query find nothing): said before the search, which checks it against the
