@@ -881,10 +881,15 @@ def scenario_counts(scenario_id: str, threshold: float | None = None,
     params = {"sid": scenario_id, "thr": float(threshold) if threshold is not None else None}
     sql = text(scenario_counts_sql(with_uncuttable=with_uncuttable))
     keys = _COUNT_KEYS + (("chunkless_uncuttable",) if with_uncuttable else ())
+    # No JIT for this statement (5 November 2026): on a 277k-link scenario PostgreSQL spent
+    # 5 to 6 s compiling it before running it, on every page open (/detail, /counts, the
+    # first /corpus page). LOCAL: it ends with the transaction the count runs in.
     if conn is not None:
+        conn.execute(text("SET LOCAL jit = off"))
         row = conn.execute(sql, params).mappings().first()
     else:
         with engine.connect() as _c:
+            _c.execute(text("SET LOCAL jit = off"))
             row = _c.execute(sql, params).mappings().first()
     out: dict[str, Any] = {k: int(row[k] or 0) for k in keys} if row else {k: 0 for k in keys}
     out["threshold"] = float(row["threshold"]) if row and row["threshold"] is not None else (
