@@ -307,11 +307,17 @@ export const fr = {
   },
   accessKey: {
     title: "Clé d'accès",
-    body: "LiteRev demande votre clé d'accès. Chaque utilisateur a la sienne et ne voit que ses scénarios : demandez-en une au responsable du site.",
+    body: "LiteRev demande votre clé d'accès. Chaque utilisateur a la sienne et ne voit que ses scénarios.",
     placeholder: "Collez votre clé d'accès",
     remember: "La garder sur cet appareil",
     submit: "Ouvrir LiteRev",
     refused: "Cette clé a été refusée : elle est fausse, ou elle a été révoquée.",
+    noKey: "Pas encore de clé ?",
+    requestLink: "Demander une clé d'accès",
+    requestNote: "Le lien ouvre un courriel à {emails} : dites qui vous êtes et à quoi LiteRev vous servirait.",
+    and: " et ",
+    requestSubject: "Demande de clé d'accès LiteRev",
+    requestBody: "Bonjour,\n\nJe souhaiterais une clé d'accès à LiteRev.\n\nNom :\nInstitution :\nUsage prévu :\n\nMerci.",
     // Qui a fait l'écriture d'un relecteur (WP-39), à côté des libellés que les écrans montrent.
     byUser: "par {name}",
     masterKey: "la clé maîtresse",

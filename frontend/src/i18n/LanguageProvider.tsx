@@ -17,17 +17,19 @@ const STORAGE_KEY = "literev-lang";
 /**
  * Single source of truth for the active language, usable OUTSIDE React
  * (e.g. in lib/api.ts). Reads the persisted choice from localStorage, then
- * falls back to the browser language, then French.
+ * the browser language: French for a French browser, English for every other
+ * (an Italian or German reader read French messages before 5 November 2026).
  */
 export function currentLang(): Lang {
+  let saved: string | null = null;
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved === "fr" || saved === "en") return saved;
-    const nav = (navigator.language || "fr").toLowerCase();
-    return nav.startsWith("en") ? "en" : "fr";
+    saved = localStorage.getItem(STORAGE_KEY);
   } catch {
-    return "fr";
+    /* storage blocked (private mode, etc.): the browser language decides */
   }
+  if (saved === "fr" || saved === "en") return saved;
+  const nav = (globalThis.navigator?.language || "en").toLowerCase();
+  return nav.startsWith("fr") ? "fr" : "en";
 }
 
 function detectInitial(): Lang {
@@ -106,6 +108,27 @@ export function HoldLanguage({ hold, children }: { hold: boolean; children: Reac
   const [held, setHeld] = useState(live);
   if (!hold && held !== live) setHeld(live);
   return <I18nContext.Provider value={hold ? held : live}>{children}</I18nContext.Provider>;
+}
+
+/**
+ * Its children in one language whatever the page's. The key screen is read before anyone could
+ * choose a language, by visitors from anywhere: it is written in English.
+ */
+export function FixedLanguage({ lang, children }: { lang: Lang; children: React.ReactNode }) {
+  const live = useContext(I18nContext);
+  const t = useCallback(
+    (path: string) => {
+      const val = lookup(RESOURCES[lang], path) ?? lookup(fr, path);
+      return typeof val === "string" ? val : path;
+    },
+    [lang],
+  );
+  const setLang = live?.setLang;
+  const value = useMemo<I18nContextValue>(
+    () => ({ lang, setLang: setLang ?? (() => {}), t }),
+    [lang, setLang, t],
+  );
+  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 
 /**
