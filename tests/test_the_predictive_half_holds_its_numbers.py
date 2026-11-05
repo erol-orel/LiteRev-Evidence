@@ -40,6 +40,7 @@ import main
 import model_trainer as mt
 import seir_model as sm
 from conftest import app_client as _client, WRITE_HEADERS as KEY
+from frontend_sources import scenario_page_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -476,7 +477,10 @@ def test_a_nan_population_is_a_422_and_the_key_is_asked(review_scenario):
     url = f"/scenarios/{review_scenario}/seir/projection"
     assert c.get(f"{url}?population=nan").status_code == 401, "a projection on demand without the key"
     r = c.get(f"{url}?population=nan", headers=KEY)
-    assert r.status_code == 422 and "population" in r.json()["detail"], r.text
+    # A code the interface translates, and the old sentence beside it (WP-25, A6-26).
+    detail = r.json()["detail"]
+    assert r.status_code == 422 and detail["code"] == "seir_out_of_range", r.text
+    assert detail["params"]["name"] == "population" and "population" in detail["message"]
     assert c.get(f"{url}?population=-5", headers=KEY).status_code == 422
     assert c.get(f"{url}?population=1000&initial_infected=5000", headers=KEY).status_code == 422
     assert c.post(url, json={"days": 30}).status_code == 401
@@ -508,8 +512,7 @@ def test_an_ensemble_that_fails_is_a_422(db_conn, monkeypatch, engine):
 # ── A8-20, A8-33: one status table; the spec editor follows the spec ─────────
 
 def _page() -> str:
-    return open(os.path.join(ROOT, "frontend", "src", "components", "ScenarioDetailPage.tsx"),
-                encoding="utf-8").read()
+    return scenario_page_source()
 
 
 def test_one_status_table_and_an_unknown_status_is_never_green():

@@ -8,6 +8,9 @@
 :root {
   /* « white » dans ce code veut dire premier plan, pas la couleur blanche. */
   --ink: 255 255 255;
+  /* Les encres secondaires, à 4,5:1 au moins sur chaque fond (text-muted, text-faint). */
+  --ink-muted: 157 161 159;
+  --ink-faint: 147 152 150;
   /* Le fond de page et les surfaces, pour ce que le CSS pose hors de Tailwind. */
   --page: 10 20 16;
   --chart-surface: 7 15 10;
@@ -299,6 +302,8 @@
   color-scheme: light;
   /* Pas un noir pur : l'encre des textes reprend le vert très foncé du logo. */
   --ink: 9 24 17;
+  --ink-muted: 80 92 86;
+  --ink-faint: 90 101 96;
   --page: 247 250 248;
   --chart-surface: 255 255 255;
   --chart-ink: 9 24 17;

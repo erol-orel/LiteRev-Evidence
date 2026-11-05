@@ -4,6 +4,7 @@
 // live source: the search runs on the local corpus only and the LLM generators are
 // off (no OpenAI key), so the test is deterministic and works offline.
 import { expect, test, type Page } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
 import { en } from "../src/i18n/locales/en";
 import { fr } from "../src/i18n/locales/fr";
 
@@ -41,7 +42,8 @@ test("asks for the access key, and opens once it is given", async ({ page }) => 
   await expect(seededCard(page)).toBeVisible();
 });
 
-const nav = (page: Page, label: string) => page.getByRole("button", { name: label, exact: true }).first();
+// The pages, the sections of a scenario and their sub-sections are tabs (WP-24).
+const nav = (page: Page, label: string) => page.getByRole("tab", { name: label, exact: true }).first();
 const seededCard = (page: Page) => page.getByTestId("scenario-card").filter({ hasText: SCENARIO_NAME }).first();
 
 test("lists the seeded scenario and keeps the chosen language across reloads", async ({ page }) => {
@@ -83,7 +85,7 @@ test("opens the scenario page: header, corpus, PRISMA flow and clustering", asyn
   await expect(page.getByText(`${en.scenarioDetail.corpus.corpusTitlePrefix} (${ARTICLES} ${en.scenarioDetail.corpus.corpusTitleArticles})`)).toBeVisible();
 
   // PRISMA: the flow is computed and its first stage shows the corpus size.
-  await page.getByRole("button", { name: en.scenarioDetail.review.subPrisma, exact: true }).click();
+  await nav(page, en.scenarioDetail.review.subPrisma).click();
   await expect(page.getByText(en.scenarioDetail.prisma.title)).toBeVisible();
   await expect(page.getByText(en.scenarioDetail.prisma.stage1)).toBeVisible();
   await expect(page.getByText(en.scenarioDetail.prisma.duplicatesRemoved)).toBeVisible();
@@ -91,7 +93,7 @@ test("opens the scenario page: header, corpus, PRISMA flow and clustering", asyn
 
   // Strategy: the query the header no longer carries, with its length, and the plan of
   // what each database will receive of it.
-  await page.getByRole("button", { name: en.scenarioDetail.page.sections.queries, exact: true }).click();
+  await nav(page, en.scenarioDetail.page.sections.queries).click();
   await expect(page.getByText(en.scenarioDetail.queries.scenarioQuery, { exact: true })).toBeVisible();
   await expect(page.getByText(SCENARIO_QUERY, { exact: true }).first()).toBeVisible();
   // `exact` matters: the header sentence names the same length, so a substring match
@@ -102,13 +104,13 @@ test("opens the scenario page: header, corpus, PRISMA flow and clustering", asyn
   )).toBeVisible();
 
   // Visualization: the cached clustering is rendered in the interface language.
-  await page.getByRole("button", { name: en.scenarioDetail.page.sections.viz, exact: true }).click();
+  await nav(page, en.scenarioDetail.page.sections.viz).click();
   await expect(page.getByText("Cluster 1", { exact: true }).first()).toBeVisible();
   await expect(page.getByText("Synthetic summary.").first()).toBeVisible();
 
   // Knowledge graph: the concept map is the default mode and answers without an LLM
   // (structured fields only, or an explicit empty state), the similarity network stays.
-  await page.getByRole("button", { name: en.scenarioDetail.vizTab.subKnowledgeGraph, exact: true }).click();
+  await nav(page, en.scenarioDetail.vizTab.subKnowledgeGraph).click();
   await expect(page.getByRole("button", { name: en.scenarioDetail.knowledgeGraph.modeConcepts, exact: true })).toBeVisible();
   await expect(page.getByText(en.scenarioDetail.knowledgeGraph.conceptTitle)
     .or(page.getByText(en.scenarioDetail.knowledgeGraph.noConcepts)).first()).toBeVisible({ timeout: 15_000 });
@@ -126,6 +128,51 @@ test("opens the scenario page: header, corpus, PRISMA flow and clustering", asyn
   await page.getByRole("button", { name: en.scenarioDetail.knowledgeGraph.modeArticles, exact: true }).click();
   await expect(page.getByText(en.scenarioDetail.knowledgeGraph.title)
     .or(page.getByText(en.scenarioDetail.knowledgeGraph.noArticleEmbeddings)).first()).toBeVisible({ timeout: 15_000 });
+  check();
+});
+
+// WP-26 (audit A8-13): every visit of a tab read everything again, and the sub-tabs of one tab
+// read the same resources on their own. The requests the browser sends over a round trip of
+// the scenario page's tabs, counted.
+test("reads the corpus page, the model spec and the connectors once over a tab round trip", async ({ page }) => {
+  const check = watchBrowser(page);
+  const asked: string[] = [];
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (r.method() === "GET" && url.pathname.startsWith("/api/")) asked.push(`${url.pathname}${url.search}`);
+  });
+  const count = (re: RegExp) => asked.filter((u) => re.test(u)).length;
+  const CORPUS_PAGE = /\/corpus\?/;
+  const SPEC = /\/model\/spec\?/;
+  const CONNECTORS = /\/model\/connectors/;
+  const settle = () => page.waitForLoadState("networkidle");
+
+  await openApp(page, { lang: "en" });
+  await nav(page, en.nav.scenarios).click();
+  await seededCard(page).getByRole("button", { name: en.scenarios.detailPage, exact: true }).click();
+  await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
+  await settle();
+  expect(count(CORPUS_PAGE)).toBe(1);
+
+  // Variables & Model: its three sub-tabs show the spec, read once; SEIR reads the connectors.
+  const VM = en.scenarioDetail.variablesModelTab;
+  await nav(page, en.scenarioDetail.page.sections.variables).click();
+  await nav(page, VM.subSeir).click();
+  await nav(page, VM.subModel).click();
+  await settle();
+  expect(count(SPEC)).toBe(1);
+  expect(count(CONNECTORS)).toBe(1);
+
+  // Back to the corpus (kept on the page) and to Variables & Model again (kept in the cache).
+  await nav(page, en.scenarioDetail.page.sections.review).click();
+  await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
+  await nav(page, en.scenarioDetail.page.sections.variables).click();
+  await nav(page, VM.subSeir).click();
+  await nav(page, VM.subData).click();
+  await settle();
+  expect(count(CORPUS_PAGE)).toBe(1);
+  expect(count(SPEC)).toBe(1);
+  expect(count(CONNECTORS)).toBe(1);
   check();
 });
 
@@ -205,5 +252,111 @@ test("keeps its place across a reload, and opens a scenario from a shared link",
   await page.reload();
   await expect(page.getByPlaceholder(en.search.queryPlaceholder)).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: SCENARIO_NAME })).toHaveCount(0);
+  check();
+});
+
+// ── Accessibility and phone width (WP-24) ──────────────────────────────────────────────
+// The audit's browser walk counted 200 unnamed buttons on a scenario page, fields named by a
+// placeholder or by nothing, and a page that scrolled sideways at 390 px. These pin the fix:
+// the same walk, and an axe run that fails on any serious or critical violation.
+
+/** Fails on any serious or critical violation axe finds on the page as it stands. Contrast is
+ *  among its rules, but the page's background is a gradient, which axe cannot measure under
+ *  text: the contrast of the secondary inks is computed from the theme instead
+ *  (tests/test_secondary_ink_reads_in_both_themes.py). */
+async function expectNoSeriousViolation(page: Page, where: string) {
+  const { violations } = await new AxeBuilder({ page }).analyze();
+  const serious = violations
+    .filter((v) => v.impact === "serious" || v.impact === "critical")
+    .map((v) => `${v.id} (${v.impact}, ${v.nodes.length} nodes): `
+      + v.nodes.slice(0, 3).map((n) => n.target.join(" ")).join(" | "));
+  expect(serious, `axe on ${where}`).toEqual([]);
+}
+
+/** The walk of the audit: a visible button without a name, a visible field without a label
+ *  (a placeholder is not one), and a page wider than the screen. */
+async function walk(page: Page) {
+  return page.evaluate(() => {
+    const shown = (el: Element) => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+    };
+    const named = (el: Element) =>
+      !!(el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby")
+        || el.textContent?.trim() || el.getAttribute("title")?.trim()
+        || el.querySelector("img[alt]:not([alt=''])"));
+    const labelled = (el: Element) => {
+      if (el.getAttribute("aria-label")?.trim() || el.getAttribute("aria-labelledby")) return true;
+      if (el.closest("label")) return true;
+      const id = el.getAttribute("id");
+      return !!(id && document.querySelector(`label[for="${CSS.escape(id)}"]`));
+    };
+    const outline = (el: Element) => el.outerHTML.slice(0, 160);
+    return {
+      unnamedButtons: [...document.querySelectorAll("button, [role=button], [role=tab]")]
+        .filter(shown).filter((b) => !named(b)).map(outline),
+      unlabeledFields: [...document.querySelectorAll("input, select, textarea")]
+        .filter((f) => (f as HTMLInputElement).type !== "hidden").filter(shown)
+        .filter((f) => !labelled(f)).map(outline),
+      sideways: document.documentElement.scrollWidth > window.innerWidth,
+    };
+  });
+}
+
+async function expectWalkClean(page: Page, where: string) {
+  const w = await walk(page);
+  expect(w.unnamedButtons, `unnamed buttons on ${where}`).toEqual([]);
+  expect(w.unlabeledFields, `unlabeled fields on ${where}`).toEqual([]);
+  expect(w.sideways, `horizontal scroll on ${where}`).toBe(false);
+}
+
+for (const [theme, width] of [["dark", 1440], ["light", 1440], ["dark", 390]] as const) {
+  test(`names every control and fits the screen, ${theme} theme at ${width} px`, async ({ page }) => {
+    const check = watchBrowser(page);
+    await page.setViewportSize({ width, height: 900 });
+    await page.addInitScript((t) => localStorage.setItem("literev-theme", t), theme);
+    await openApp(page, { lang: "en" });
+    await expect(page.getByPlaceholder(en.search.queryPlaceholder)).toBeVisible();
+    await expect(page.getByLabel(en.a11y.yearFrom)).toBeVisible();     // the filters have loaded
+    await expectWalkClean(page, `the search page (${theme}, ${width})`);
+    await expectNoSeriousViolation(page, `the search page (${theme}, ${width})`);
+
+    await nav(page, en.nav.scenarios).click();
+    await expect(seededCard(page)).toBeVisible();
+    await expectWalkClean(page, `the scenario list (${theme}, ${width})`);
+    await expectNoSeriousViolation(page, `the scenario list (${theme}, ${width})`);
+
+    await seededCard(page).getByRole("button", { name: en.scenarios.detailPage, exact: true }).click();
+    await expect(page.getByText(/Benchmark article \d+/).first()).toBeVisible();
+    // One row open: its decision, its fields and its PICO block are on the page too.
+    const opener = (key: "expandArticle" | "collapseArticle") =>
+      page.getByRole("button", { name: new RegExp(`^${en.a11y[key].replace("{title}", "")}`) }).first();
+    await opener("expandArticle").click();
+    await expect(opener("collapseArticle"))
+      .toHaveAttribute("aria-expanded", "true");
+    await expectWalkClean(page, `the scenario page (${theme}, ${width})`);
+    await expectNoSeriousViolation(page, `the scenario page (${theme}, ${width})`);
+    check();
+  });
+}
+
+test("moves along the tabs with the arrow keys, and closes a dialog with Escape", async ({ page }) => {
+  const check = watchBrowser(page);
+  await openApp(page, { lang: "en" });
+  const search = nav(page, en.nav.search);
+  await expect(search).toHaveAttribute("aria-selected", "true");
+  await search.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(nav(page, en.nav.scenarios)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(nav(page, en.nav.scenarios)).toHaveAttribute("aria-selected", "true");
+  await expect(seededCard(page)).toBeVisible();
+
+  await page.getByRole("button", { name: en.header.demoVideo, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: en.header.demoVideoTitleShort });
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
   check();
 });

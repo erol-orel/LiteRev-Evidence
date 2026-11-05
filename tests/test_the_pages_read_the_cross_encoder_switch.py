@@ -25,6 +25,7 @@ from api import gesica as G
 from api import relevance as R
 from api import sources as SRC
 from conftest import patch_app
+from frontend_sources import scenario_page_source
 
 SID = "usr-ce-switch-0001"
 
@@ -96,10 +97,7 @@ def test_a_catalogue_scenario_detail_carries_it_too(monkeypatch):
 def test_the_scenario_page_takes_it_from_the_detail_and_nowhere_else():
     """The `disabled` field of `/rerank/status` is no longer how the page knows: a save made
     before that read came back used to send the in-force 0 over the stored threshold."""
-    import pathlib
-
-    src = (pathlib.Path(__file__).resolve().parents[1] / "frontend" / "src" / "components"
-           / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    src = scenario_page_source()
     assert "<CrossEncoderContext.Provider value={crossEncoderOnIn(detail)}>" in src
     assert "coverage?.disabled" not in src and "disabled: s.disabled" not in src
     assert "const rerankLive = ceOn;" in src

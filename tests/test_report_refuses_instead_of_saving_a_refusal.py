@@ -15,6 +15,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 from api import report as R
+from frontend_sources import scenario_page_source
 
 
 def test_the_module_can_actually_raise_an_http_error():
@@ -48,8 +49,7 @@ def test_the_client_reads_the_response_before_saving_it():
     assert "if (!r.ok)" in _fn and "throw await fail(r)" in _fn
     assert "URL.createObjectURL" in _fn
 
-    page = (pathlib.Path(__file__).resolve().parent.parent
-            / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     # La page passe aussi sa langue : le rapport s'écrit dans celle de l'interface.
     assert "downloadEvidenceReport(scenarioId, lang)" in page
     assert "href={evidenceReportUrl(scenarioId" not in page, (

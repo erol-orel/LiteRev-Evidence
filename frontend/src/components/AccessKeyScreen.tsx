@@ -35,10 +35,10 @@ export function AccessKeyScreen({ refused, onSubmit }: {
           placeholder={t("accessKey.placeholder")}
           value={key}
           onChange={(e) => setKey(e.target.value)}
-          className="w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white placeholder:text-white/40"
+          className="w-full rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-sm text-white placeholder:text-muted"
         />
         <label className="flex items-center gap-2 text-xs text-white/60">
-          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="accent-brand-500" />
           {t("accessKey.remember")}
         </label>
         <button

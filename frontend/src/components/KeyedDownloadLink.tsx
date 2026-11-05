@@ -1,5 +1,5 @@
 import React from "react";
-import { downloadUrl } from "../lib/api";
+import { errorText, downloadUrl } from "../lib/api";
 
 /** An export link that downloads with the access key.
  *
@@ -22,7 +22,7 @@ export function KeyedDownloadLink({ href, className, children, fallback = "expor
       onClick={(e) => {
         e.preventDefault();
         setError(null);
-        downloadUrl(href, fallback).catch((err) => setError((err as Error).message));
+        downloadUrl(href, fallback).catch((err) => setError(errorText(err)));
       }}
     >
       {children}

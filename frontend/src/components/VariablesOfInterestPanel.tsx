@@ -2,7 +2,7 @@ import React from "react";
 import { AlertTriangle, ChevronDown, ChevronRight } from "lucide-react";
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
-  fetchModelEvidence, fetchVariableGap, fetchVariablesOfInterest, hasApiKey,
+  errorText, fetchModelEvidence, fetchVariableGap, fetchVariablesOfInterest, hasApiKey,
   runExtractionForNewVariables, variablesOfInterestExportUrl,
 } from "../lib/api";
 import type {
@@ -95,7 +95,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
         : out.status === "paused" ? (out.reason ? pauseReasonText(out.reason, t) : T("gapPaused"))
         : out.status === "no_llm" ? T("gapNoLlm") : T("gapStarted"));
     } catch (e) {
-      setAskNote((e as Error).message);
+      setAskNote(errorText(e));
     } finally {
       setAsking(false);
     }
@@ -123,7 +123,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
       </p>
     );
   }
-  if (!reg) return <p className="text-[11px] text-white/40">{t("common.loadingEllipsis")}</p>;
+  if (!reg) return <p className="text-[11px] text-muted">{t("common.loadingEllipsis")}</p>;
 
   /** Le nom d'une variable : celui du codebook quand elle en a un, sinon la chaîne
    *  d'interface de son nom standard. Une clé sans traduction retombe sur elle-même
@@ -163,7 +163,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
         ].map((tile) => (
           <div key={tile.l} className="min-w-[120px] flex-1 rounded-xl border border-white/5 bg-white/2 px-3 py-2">
             <div className="font-mono text-lg leading-tight text-white/90">{tile.v.toLocaleString()}</div>
-            <div className="text-[10px] text-white/40">{tile.l}</div>
+            <div className="text-[10px] text-muted">{tile.l}</div>
           </div>
         ))}
       </div>
@@ -181,19 +181,19 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
           <div className="flex flex-wrap gap-1">
             {gap.by_variable.slice(0, 8).map((v) => (
               <span key={v.key} className="rounded border border-white/10 bg-white/[0.05] px-1.5 py-px text-[10px] text-white/75">
-                {v.name}<span className="ml-1 font-mono text-white/40">{v.n_papers}</span>
+                {v.name}<span className="ml-1 font-mono text-muted">{v.n_papers}</span>
               </span>
             ))}
           </div>
           {gap.n_papers_unknown > 0 && (
-            <p className="text-[10px] leading-4 text-white/45">
+            <p className="text-[10px] leading-4 text-muted">
               {T("gapUnknown").replace("{n}", gap.n_papers_unknown.toLocaleString())}
             </p>
           )}
           <div className="flex flex-wrap items-center gap-2">
             <button onClick={askNewVariables} disabled={asking || !hasApiKey()}
               title={hasApiKey() ? undefined : T("gapNeedsKey")}
-              className="rounded-lg bg-gold-500/80 px-2.5 py-1 text-[11px] font-semibold text-onsolid disabled:opacity-40">
+              className="rounded-lg border border-gold-400/40 bg-gold-500/20 px-2.5 py-1 text-[11px] font-semibold text-gold-100 hover:bg-gold-500/30 disabled:opacity-40">
               {T("gapAsk").replace("{papers}", gap.n_papers_missing_a_variable.toLocaleString())}
             </button>
             {askNote && <span className="text-[10.5px] text-gold-200">{askNote}</span>}
@@ -203,7 +203,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
 
       {/* Ce que les chiffres veulent dire, dit une fois, en haut : un taux de couverture sans
           son dénominateur est le défaut que cette page existe pour corriger. */}
-      <p className="max-w-[760px] text-[10px] leading-4 text-white/40">{T("denominatorNote")}</p>
+      <p className="max-w-[760px] text-[10px] leading-4 text-muted">{T("denominatorNote")}</p>
 
       <SelectionBar scenarioId={scenarioId} conditions={conds} combine={combine}
         onCombine={setCombine} onRemove={removeCond}
@@ -235,9 +235,9 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
               <span className="flex items-center gap-1.5 text-[11px] font-semibold text-white/80">
                 {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 {label(`family.${fam}`, fam)}
-                <span className="font-mono text-[10px] font-normal text-white/35">{vars.length}</span>
+                <span className="font-mono text-[10px] font-normal text-faint">{vars.length}</span>
               </span>
-              <span className="truncate text-[10px] text-white/35">{label(`familyHint.${fam}`, "")}</span>
+              <span className="truncate text-[10px] text-faint">{label(`familyHint.${fam}`, "")}</span>
             </button>
             {isOpen && (
               <div>
@@ -261,7 +261,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
                       {reg.n_unmapped > reg.n_unmapped_shown && " " + T("unmappedShown")
                         .replace("{shown}", reg.n_unmapped_shown.toLocaleString())}
                     </p>
-                    <p className="mt-0.5 text-[10px] text-white/40">{T("unmappedHow")}</p>
+                    <p className="mt-0.5 text-[10px] text-muted">{T("unmappedHow")}</p>
                   </div>
                 )}
                 {vars.filter((v) => v.unmapped).map((v) => (
@@ -289,23 +289,23 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
             <span className="flex items-center gap-1.5 text-[11px] font-semibold text-white/80">
               {showModel ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
               {T("modelTitle")}
-              <span className="font-mono text-[10px] font-normal text-white/35">{modelEv.n_variables}</span>
+              <span className="font-mono text-[10px] font-normal text-faint">{modelEv.n_variables}</span>
             </span>
-            <span className="truncate text-[10px] text-white/35">
+            <span className="truncate text-[10px] text-faint">
               {T("modelHint").replace("{joined}", String(modelEv.matched))
                 .replace("{total}", String(modelEv.n_variables))}
             </span>
           </button>
           {showModel && (
             <div className="space-y-1.5 border-t border-white/5 px-3 py-2">
-              <p className="max-w-[760px] text-[10px] leading-4 text-white/40">
+              <p className="max-w-[760px] text-[10px] leading-4 text-muted">
                 {T("modelNote").replace("{read}", modelEv.denominator.toLocaleString())
                   .replace("{relevant}", String(modelEv.evidence_count_denominator ?? "?"))}
               </p>
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-[10px]">
                   <thead>
-                    <tr className="border-b border-white/5 text-white/40">
+                    <tr className="border-b border-white/5 text-muted">
                       <th className="px-2 py-1 text-left font-semibold uppercase tracking-wider">{T("modelColVariable")}</th>
                       <th className="px-2 py-1 text-left font-semibold uppercase tracking-wider">{T("modelColQuestion")}</th>
                       <th className="px-2 py-1 text-right font-semibold uppercase tracking-wider">{T("modelColRead")}</th>
@@ -316,11 +316,11 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
                     {modelEv.variables.map((v) => (
                       <tr key={v.index} className="border-b border-white/5">
                         <td className="px-2 py-1 text-white/75">{v.name || "-"}</td>
-                        <td className="px-2 py-1 text-white/45">
-                          {v.register_name || v.register_variable || <span className="text-white/25">{T("modelNoQuestion")}</span>}
+                        <td className="px-2 py-1 text-muted">
+                          {v.register_name || v.register_variable || <span className="text-faint">{T("modelNoQuestion")}</span>}
                         </td>
                         <td className="px-2 py-1 text-right font-mono text-brand-300">{v.register_level || "-"}</td>
-                        <td className="px-2 py-1 text-right font-mono text-white/45">{v.mentions_level || "-"}</td>
+                        <td className="px-2 py-1 text-right font-mono text-muted">{v.mentions_level || "-"}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -331,7 +331,7 @@ export function VariablesOfInterestPanel({ scenarioId }: { scenarioId: string })
         </div>
       )}
 
-      <p className="max-w-[760px] text-[10px] leading-4 text-white/35">{T("footer")}</p>
+      <p className="max-w-[760px] text-[10px] leading-4 text-faint">{T("footer")}</p>
     </div>
   );
 }
@@ -367,10 +367,10 @@ function VariableRow({ v, name, T, label, note, cond, onToggle, onValues, onBoun
             </span>
           )}
         </div>
-        <div className="truncate font-mono text-[9.5px] text-white/35" title={v.key}>{v.key}</div>
-        <div className="text-[10px] text-white/40">
+        <div className="truncate font-mono text-[9.5px] text-faint" title={v.key}>{v.key}</div>
+        <div className="text-[10px] text-muted">
           {label(`source.${v.source}`, v.source.replace(/_/g, " "))}
-          <span className="mx-1 text-white/20">&middot;</span>
+          <span aria-hidden="true" className="mx-1 text-white/20">&middot;</span>
           <span className={v.cost === "one_pass" ? "text-gold-300/80" : "text-brand-300/70"}>
             {label(`cost.${v.cost}`, v.cost)}
           </span>
@@ -401,28 +401,29 @@ function VariableRow({ v, name, T, label, note, cond, onToggle, onValues, onBoun
                 donne-moi seulement ceux-là ». */}
             {v.values.map((val) => (cond && v.type !== "number" ? (
               <button key={val.value} onClick={() => toggleValue(val.value)} title={val.value}
+                aria-pressed={picked.has(val.value)}
                 className={`rounded border px-1.5 py-px text-[10px] transition ${picked.has(val.value)
                   ? "border-brand-400/60 bg-brand-500/20 text-brand-200"
                   : "border-white/5 bg-white/[0.04] text-white/70 hover:border-white/20"}`}>
                 {val.label}
-                <span className="ml-1 font-mono text-white/40">{val.n.toLocaleString()}</span>
+                <span className="ml-1 font-mono text-muted">{val.n.toLocaleString()}</span>
               </button>
             ) : (
               <span key={val.value}
                 className="rounded border border-white/5 bg-white/[0.04] px-1.5 py-px text-[10px] text-white/70"
                 title={val.value}>
                 {val.label}
-                <span className="ml-1 font-mono text-white/40">{val.n.toLocaleString()}</span>
+                <span className="ml-1 font-mono text-muted">{val.n.toLocaleString()}</span>
               </span>
             )))}
             {v.n_values > v.values.length && (
-              <span className="rounded border border-dashed border-white/10 px-1.5 py-px text-[10px] text-white/35">
+              <span className="rounded border border-dashed border-white/10 px-1.5 py-px text-[10px] text-faint">
                 {T("moreValues").replace("{n}", String(v.n_values - v.values.length))}
               </span>
             )}
           </div>
         ) : (
-          <p className="text-[10px] text-white/30">{note || (v.covers ? T("covers").replace("{keys}", v.covers.join(", ")) : T("noValues"))}</p>
+          <p className="text-[10px] text-faint">{note || (v.covers ? T("covers").replace("{keys}", v.covers.join(", ")) : T("noValues"))}</p>
         )}
 
         {cond && v.type === "number" && (
@@ -442,21 +443,21 @@ function VariableRow({ v, name, T, label, note, cond, onToggle, onValues, onBoun
 
         <div className="mt-1 flex gap-1">
           {v.filterable ? (
-            <button onClick={onToggle}
+            <button onClick={onToggle} aria-pressed={!!cond}
               className={`rounded border px-1.5 font-mono text-[9px] uppercase transition ${cond
                 ? "border-brand-400/60 bg-brand-500/20 text-brand-200"
-                : "border-white/10 text-white/40 hover:border-white/25 hover:text-white/70"}`}>
+                : "border-white/10 text-muted hover:border-white/25 hover:text-white/70"}`}>
               {cond ? T("actFiltering") : T("actFilter")}
             </button>
           ) : (
-            <span className="rounded border border-dashed border-white/[0.07] px-1.5 font-mono text-[9px] uppercase text-white/20"
+            <span className="rounded border border-dashed border-white/[0.07] px-1.5 font-mono text-[9px] uppercase text-faint"
               title={T("notFilterable")}>{T("actFilter")}</span>
           )}
           {v.crossable && (
             <button onClick={onCross}
               className={`rounded border px-1.5 font-mono text-[9px] uppercase transition ${crossAs >= 0
                 ? "border-gold-400/60 bg-gold-400/15 text-gold-300"
-                : "border-white/10 text-white/40 hover:border-white/25 hover:text-white/70"}`}>
+                : "border-white/10 text-muted hover:border-white/25 hover:text-white/70"}`}>
               {crossAs === 0 ? T("actCrossRows") : crossAs === 1 ? T("actCrossCols") : T("actCross")}
             </button>
           )}
