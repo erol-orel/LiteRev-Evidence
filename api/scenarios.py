@@ -11,7 +11,7 @@ import re
 import threading
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query, Request
+from fastapi import Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
@@ -31,6 +31,7 @@ from .scenario_store import (
     delete_scenario_children,
     has_abstract_sql,
     has_fulltext_chunk_sql,
+    human_work_sql,
     mark_scenario_deleted,
     normalise_kind,
     pending_embedding_sql,
@@ -232,6 +233,11 @@ def _ensure_user_scenarios_table() -> None:
             # colonne, gardée pour les bases et les scripts qui l'ont. La carte PRISMA de
             # chaque recherche porte son propre mode.
             "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS search_mode VARCHAR(16)",
+            # The scenario a copy was made from (`POST /user-scenarios/{id}/duplicate`), kept
+            # after the original is deleted: a copy shares its original's query by design, and
+            # neither may be taken for a repeat of the same search (the purge of duplicate
+            # searches, the upsert of a search run again, the list's grouping).
+            "ALTER TABLE user_scenarios ADD COLUMN IF NOT EXISTS duplicated_from VARCHAR(40)",
             "CREATE INDEX IF NOT EXISTS ix_user_scenarios_owner ON user_scenarios (owner_email)",
             # Scénarios GESICA : _list_db_gesica_scenarios (main.py:3720-3727) filtre sur
             # is_system / hidden et trie sur title, SANS qualificatif de table. Ces
@@ -480,7 +486,9 @@ class UserScenarioIn(BaseModel):
 
 
 class UserScenarioPatch(BaseModel):
-    name: str | None = None
+    # A blank name is refused (422) rather than stored: the card and the page had nothing left
+    # to show, nor to click to rename it again.
+    name: str | None = Field(default=None, min_length=1)
     pinned: bool | None = None
     mode: str | None = Field(default=None, max_length=_MODE_MAX)
     # La nature de la question : « review » ou « predictive ». Modifiable à tout
@@ -490,6 +498,19 @@ class UserScenarioPatch(BaseModel):
     filters: dict[str, Any] | None = None
     # Assigner à un dossier (None = hors dossier, "" = retirer du dossier)
     folder_id: str | None = Field(default=None, max_length=_FOLDER_ID_MAX)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _cap_name(cls, v: Any) -> Any:
+        return _truncate_display_name(v)
+
+
+class ScenarioDuplicateIn(BaseModel):
+    """`POST /user-scenarios/{id}/duplicate`. Without a name, the copy is called "<name> (copy)"
+    in the caller's language. `copy_decisions`: the screening decisions, double-blind votes and
+    extraction reviews come with the copy; off, its reviewer screens from scratch."""
+    name: str | None = Field(default=None, min_length=1)
+    copy_decisions: bool = False
 
     @field_validator("name", mode="before")
     @classmethod
@@ -619,6 +640,9 @@ def _user_scenario_to_gesica_format(
         "filters": row.get("filters") or {},
         "result_count": row.get("result_count", 0),
         "folder_id": row.get("folder_id"),
+        # The scenario this one is a copy of, or None: the list does not group a copy with
+        # its original as two runs of the same search.
+        "duplicated_from": row.get("duplicated_from"),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         # Never `created_ip`: the creator's address is read through the admin key only, in
         # the monitor (api/admin.py). This card is served to anyone.
@@ -772,27 +796,45 @@ def _purge_duplicate_searches(conn) -> list[tuple[str, list[str]]]:
     `SCENARIO_CHILD_TABLES`, les mêmes que la route DELETE (audit A4-19). Une recherche
     dont la recherche ou le pipeline tourne encore n'est pas purgée : elle le sera à la
     création suivante. Renvoie [(id, fichiers sur le disque)] : l'appelant efface les
-    fichiers et note les suppressions APRÈS la validation de la transaction."""
+    fichiers et note les suppressions APRÈS la validation de la transaction.
+
+    Only a search that carries no one's work is a repeat (`human_work_sql`): a decision or a
+    double-blind vote, an article added by hand, an extraction review, a threshold chosen, a
+    codebook written, a scoring question rewritten, a copy. The purge deleted the older of two
+    identical unpinned searches, decisions included; a copy (`duplicate_user_scenario`) and
+    its original share their query by design, so the copy, or its original, went at the next
+    search its owner ran. A copy and its original are not counted as anyone's twin either
+    (`searches`)."""
     doomed = [r[0] for r in conn.execute(text("""
-        SELECT id FROM user_scenarios
+        WITH searches AS (
+            SELECT * FROM user_scenarios s
+            WHERE s.duplicated_from IS NULL
+              AND NOT EXISTS (SELECT 1 FROM user_scenarios c WHERE c.duplicated_from = s.id)
+        )
+        SELECT id FROM searches
         WHERE pinned = false AND folder_id IS NULL
           AND id NOT IN (
             SELECT DISTINCT ON (owner_user_id, query, mode, sub_queries, combinator) id
-            FROM user_scenarios
+            FROM searches
             WHERE pinned = false AND folder_id IS NULL
             ORDER BY owner_user_id, query, mode, sub_queries, combinator, created_at DESC
           )
         UNION
-        SELECT u.id FROM user_scenarios u
+        SELECT u.id FROM searches u
         WHERE u.pinned = false AND u.folder_id IS NULL
           AND EXISTS (
-            SELECT 1 FROM user_scenarios p
+            SELECT 1 FROM searches p
             WHERE p.pinned = true AND p.query = u.query AND p.mode = u.mode
               AND p.owner_user_id IS NOT DISTINCT FROM u.owner_user_id
               AND p.sub_queries IS NOT DISTINCT FROM u.sub_queries
               AND COALESCE(p.combinator, '') = COALESCE(u.combinator, '')
           )
     """))]
+    if doomed:
+        # Read for these few only: on a large search the decisions clause reads its links.
+        doomed = [r[0] for r in conn.execute(text(
+            f"SELECT us.id FROM user_scenarios us WHERE us.id = ANY(:ids) AND NOT {human_work_sql('us')}"),
+            {"ids": doomed})]
     doomed = [d for d in doomed if not _scenario_job_active(d)]
     if not doomed:
         return []
@@ -824,7 +866,7 @@ def list_user_scenarios(request: Request = None) -> list[dict[str, Any]]:
         rows = conn.execute(text(f"""
             SELECT
                 us.id, us.name, us.query, us.mode, us.kind, us.filters,
-                us.pinned, us.folder_id, us.created_at,
+                us.pinned, us.folder_id, us.duplicated_from, us.created_at,
                 us.populate_status, us.pipeline_status, us.pipeline_step,
                 us.pipeline_budget_paused_at, us.pipeline_budget_paused_by, us.populate_interrupted_at,
                 {budget_resume_sql('us')} AS budget_resumes_alone,
@@ -875,7 +917,9 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     # For unpinned auto-saved searches: upsert by query+mode to avoid duplicates.
     # Skip the upsert for multi-sub-query searches: they share the synthesized
     # display `query` yet are distinct searches, so query+mode dedup would wrongly
-    # merge them - always insert a fresh row instead.
+    # merge them - always insert a fresh row instead. A copy (`duplicated_from`) is never
+    # the search run again: it shares the query of its original by design, and finding it
+    # here renamed it, or sent the search into another reviewer's copy.
     if not payload.pinned and not payload.folder_id and not payload.sub_queries:
         with engine.begin() as conn:
             # Un scénario SAUVEGARDÉ (épinglé) est UNIQUE : si CE query l'est déjà, une
@@ -886,15 +930,19 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                 SELECT id FROM user_scenarios
                 WHERE query = :query AND mode = :mode AND pinned = true AND folder_id IS NULL
                   AND owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
+                  AND duplicated_from IS NULL
                 ORDER BY created_at DESC LIMIT 1
             """), {"query": payload.query, "mode": payload.mode, "uid": _uid}).scalar()
             if pinned_existing:
                 return _user_scenario_to_gesica_format(_get_user_scenario_or_404(pinned_existing))
-            existing = conn.execute(text("""
-                SELECT id FROM user_scenarios
-                WHERE query = :query AND mode = :mode AND pinned = false AND folder_id IS NULL
-                  AND owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
-                ORDER BY created_at DESC LIMIT 1
+            # Overwritten below (name, filters, strategy, date): never a search that carries
+            # someone's work (`human_work_sql`); the search run again gets a row of its own.
+            existing = conn.execute(text(f"""
+                SELECT us.id FROM user_scenarios us
+                WHERE us.query = :query AND us.mode = :mode AND us.pinned = false AND us.folder_id IS NULL
+                  AND us.owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
+                  AND NOT {human_work_sql('us')}
+                ORDER BY us.created_at DESC LIMIT 1
             """), {"query": payload.query, "mode": payload.mode, "uid": _uid}).scalar()
             if existing:
                 conn.execute(text("""
@@ -926,6 +974,7 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
                   AND sub_queries IS NOT DISTINCT FROM CAST(:sub_queries AS jsonb)
                   AND COALESCE(combinator, '') = COALESCE(:combinator, '')
                   AND owner_user_id IS NOT DISTINCT FROM CAST(:uid AS VARCHAR)
+                  AND duplicated_from IS NULL
                 ORDER BY created_at DESC LIMIT 1
             """), {"query": payload.query, "mode": payload.mode, "uid": _uid,
                    "sub_queries": json.dumps(payload.sub_queries) if payload.sub_queries else None,
@@ -1178,6 +1227,109 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
             logger.warning(f"auto full-pipeline on patch-pin {scenario_id}: {_e}")
     row = _get_user_scenario_or_404(scenario_id)
     return _user_scenario_to_gesica_format(row)
+
+
+# ── Copie d'un scénario ───────────────────────────────────────────────────────
+
+#: Each column of `user_scenarios` as a copy writes it: "copy" the original's value,
+#: "default" the value of a new row (left out of the INSERT), or the SQL it takes over `src`,
+#: the original's row, and the parameters of `duplicate_user_scenario`. What the copy's
+#: children receive is decided in api/scenario_store.py (SCENARIO_COPY_PLAN).
+SCENARIO_ROW_COPY: dict[str, str] = {
+    "id": ":dst", "name": ":name", "owner_user_id": ":owner", "created_ip": ":ip",
+    "folder_id": ":folder", "duplicated_from": "src.id",
+    # A saved scenario: never purged nor hidden as a recent search, whatever the original is.
+    "pinned": "TRUE",
+    "query": "copy", "mode": "copy", "filters": "copy", "kind": "copy", "sub_queries": "copy",
+    "combinator": "copy", "search_strategy": "copy", "search_mode": "copy",
+    "scoring_question": "copy", "scoring_question_by": "copy",
+    "prisma_identification": "copy", "result_count": "copy", "article_count": "copy",
+    # Ready, and never running: a restart relaunches only what reads running or starting
+    # (schema_boot._relaunch_orphans), so a copy is never taken for a new scenario whose search
+    # or pipeline was cut. A copy that never had either keeps saying so.
+    "populate_status": ("CASE WHEN src.populate_status IS NULL OR src.populate_status IN ('idle', 'done', 'unranked') "
+                        "THEN src.populate_status ELSE 'done' END"),
+    "pipeline_status": ("CASE WHEN src.pipeline_status IS NULL OR src.pipeline_status = 'idle' "
+                        "THEN src.pipeline_status ELSE 'done' END"),
+    "created_at": "default", "updated_at": "default",
+    # The original's runs, none of them the copy's. `pipeline_done_at` and `pipeline_done_sha`
+    # empty: the copy has none of its original's outputs, so pinning it again later runs its own
+    # pipeline instead of answering "up to date", and the relaunch of an unranked search, which
+    # needs a finished pipeline, never picks it.
+    "pipeline_step": "default", "pipeline_progress": "default", "pipeline_started_at": "default",
+    "pipeline_lang": "default", "pipeline_restarts": "default",
+    "pipeline_budget_paused_at": "default", "pipeline_budget_paused_by": "default",
+    "pipeline_budget_resumes_alone": "default", "populate_interrupted_at": "default",
+    "pipeline_done_at": "default", "pipeline_done_sha": "default", "pipeline_done_read_at": "default",
+    # A person's address for the original's alerts; the built-in catalogue's flags and title.
+    "owner_email": "default", "is_system": "default", "hidden": "default", "title": "default",
+}
+
+
+@app.post("/user-scenarios/{scenario_id}/duplicate", status_code=201)
+def duplicate_user_scenario(scenario_id: str, payload: ScenarioDuplicateIn | None = Body(None),
+                            request: Request = None, lang: str | None = Query(None),
+                            _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """A copy of the scenario, the caller's own, usable at once: the same question, strategy,
+    filters, settings and codebook, and the same article set with its scores, so that nothing
+    is searched, embedded or paid again. Two reviewers with different needs work on the same
+    search independently (the ISS team, 5 November 2026: the articles of one task are not
+    those of another).
+
+    The screening decisions, double-blind votes and extraction reviews are the original
+    reviewer's: copied only with `copy_decisions`. What the original computed from its own
+    subset (briefs, clustering, models, the assistant's answers) is left absent, as in a new
+    scenario. The column and table rules are SCENARIO_ROW_COPY here and SCENARIO_COPY_PLAN in
+    api/scenario_store.py.
+
+    One transaction at REPEATABLE READ, so that every table is copied from the same instant,
+    and one INSERT ... SELECT per table (a scenario holds up to 450,000 links). The access gate
+    has already refused a scenario the caller cannot read (404) and a read-only key (403).
+    Refused 409 while a search or a pipeline runs for the original: the copy would hold a
+    half-built article set. Answers the new scenario as the list does."""
+    import uuid
+    from .core import coded
+    from .scenario_store import copy_scenario_children, live_columns
+    payload = payload or ScenarioDuplicateIn()
+    src = _get_user_scenario_or_404(scenario_id)
+    if _scenario_job_active(scenario_id):
+        raise HTTPException(status_code=409, detail=coded(
+            "scenario_busy", "Une recherche ou un pipeline tourne pour ce scénario : dupliquez-le "
+                             "quand il aura fini, pour que la copie en ait tous les articles."))
+    caller = caller_of(request)
+    name = payload.name or _truncate_display_name(f"{src['name']} {_msg(lang, '(copie)', '(copy)')}")
+    # The original's folder, if the caller may file in it (a user key, only its own folders).
+    folder = src.get("folder_id")
+    if folder and caller.kind == "user":
+        with engine.connect() as conn:
+            owner = conn.execute(text("SELECT owner_user_id FROM user_scenario_folders WHERE id = :id"),
+                                 {"id": folder}).scalar()
+        folder = folder if owner == caller.user_id else None
+    new_id = "usr-" + uuid.uuid4().hex[:12]
+    params = {"src": scenario_id, "dst": new_id, "name": name, "owner": caller.user_id, "folder": folder,
+              "ip": client_ip(request) if request is not None else None}
+    with engine.connect() as conn:
+        conn.execution_options(isolation_level="REPEATABLE READ")
+        with conn.begin():
+            cols, exprs = [], []
+            for col, _generated in live_columns(conn, "user_scenarios"):
+                rule = SCENARIO_ROW_COPY.get(col)
+                if rule is None:
+                    logger.warning(f"duplicate {scenario_id}: user_scenarios.{col} is in no copy plan, "
+                                   f"left to its default")
+                if rule in (None, "default"):
+                    continue
+                cols.append(f'"{col}"')
+                exprs.append(f'src."{col}"' if rule == "copy" else rule)
+            inserted = conn.execute(text(
+                f"INSERT INTO user_scenarios ({', '.join(cols)}) "
+                f"SELECT {', '.join(exprs)} FROM user_scenarios src WHERE src.id = :src"), params).rowcount
+            if not inserted:                                 # deleted meanwhile
+                raise HTTPException(status_code=404, detail=f"Scénario utilisateur '{scenario_id}' non trouvé")
+            copied = copy_scenario_children(conn, scenario_id, new_id, decisions=payload.copy_decisions)
+    logger.info(f"duplicate {scenario_id} -> {new_id} (decisions: {payload.copy_decisions}): "
+                f"{ {k: v for k, v in copied.items() if v} }")
+    return _user_scenario_to_gesica_format(_get_user_scenario_or_404(new_id))
 
 
 # ── Dossiers (folders) ────────────────────────────────────────────────────────

@@ -1615,6 +1615,18 @@ memory is cleared); the user's scenarios stay, and the master key still sees the
 the keys are the master key's alone; choosing a user moves one to that user's list (and out of
 nobody else's: the master key keeps seeing everything).
 
+**Copying a scenario for another reviewer** (5 November 2026). "Duplicate" on a scenario's card or
+page (`POST /user-scenarios/{id}/duplicate`) makes a copy owned by the key that asks: the same
+question, strategy, filters, threshold and codebook, and the same articles with their scores, so
+nothing is searched, embedded or paid again. The screening decisions, double-blind votes and
+extraction reviews come only when "Copy the screening decisions" is ticked; the brief, the
+clustering, the models and the assistant's answers are computed in the copy. A user key copies
+only its own scenarios: to give a colleague a copy of someone else's, duplicate it with the master
+key, then hand the copy over as above. Each table's rule is `SCENARIO_COPY_PLAN`
+(`api/scenario_store.py`). A copy is marked (`user_scenarios.duplicated_from`) and, like any search
+carrying a person's work (decisions, a chosen threshold, a written codebook...), is never purged
+as a repeated search nor overwritten by the same search run again (`human_work_sql`).
+
 **Scripts and tools.** Every call needs the key now: `scripts/preflight_demo.py` and
 `scripts/demo_corpus.py` take `--api-key`; `scripts/audit_scenario.py` and
 `scripts/bench_scenario.py` read `LITEREV_API_KEY` (or `WRITE_API_KEY`); the deploy's smoke test

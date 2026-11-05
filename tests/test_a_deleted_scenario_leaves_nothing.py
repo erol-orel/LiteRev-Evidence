@@ -249,6 +249,12 @@ def test_the_purge_removes_children_and_spares_a_running_search(scenario, monkey
                             (sid, query, 3 - i))
         _seed_children(scenario, old)
         _seed_children(scenario, busy)
+        # Plain repeats: a search carrying a reviewer's work is never purged
+        # (tests/test_a_scenario_can_be_duplicated.py), so its rows are left out here.
+        with scenario.cursor() as cur:
+            for sid in (old, busy):
+                for table in ("scenario_reviewer", "extraction_review", "scenario_additions"):
+                    cur.execute(f"DELETE FROM {table} WHERE scenario_id = %s", (sid,))
         SC._user_scenario_pipeline_jobs[busy] = {"overall_status": "running", "heartbeat": time.time(),
                                                  "started_at": time.time()}
         with main.engine.begin() as conn:

@@ -7,14 +7,17 @@ import { ActionError } from "./ActionError";
 import { useAction } from "../lib/useAction";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
-  Activity, FolderOpen, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap,
+  Activity, Copy, FolderOpen, RefreshCw, RotateCcw, Search, ChevronDown, ChevronUp, Zap,
 } from "lucide-react";
 import {
-  type GesicaScenario, isUserScenarioCard, errorText, type UserScenario, type ScenarioFolder,
+  type GesicaScenario, isCopyRelated, isKeptApart, isUserScenarioCard, errorText, type UserScenario, type ScenarioFolder,
   type SubQuery,
 } from "../lib/api";
+import { useKeyMayWrite } from "../lib/access";
 import { scenarioQueryText } from "../lib/searchText";
 import { readUrlParam, writeUrlParam } from "../lib/urlParams";
+import { ScenarioNameEditor } from "./ScenarioNameEditor";
+import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
 
 // The page of a scenario, the largest of the application, is loaded when a scenario is first
 // opened (audit A0-09, A9-22), not with the search page. While it loads, its place shows what
@@ -66,6 +69,8 @@ export function ScenariosView({
   onDeleteFolder,
   onRenameFolder,
   onAssignFolder,
+  onRenameScenario,
+  onDuplicateScenario,
 }: {
   scenarios: GesicaScenario[];
   /** The first read of the list: nothing to show yet. */
@@ -91,8 +96,19 @@ export function ScenariosView({
   onDeleteFolder?: (folderId: string) => Promise<void>;
   onRenameFolder?: (folderId: string, name: string, color: string) => Promise<void>;
   onAssignFolder?: (scenarioId: string, folderId: string | null) => Promise<void>;
+  /** Renames a user scenario; resolves with the scenario as the server now has it. */
+  onRenameScenario?: (scenarioId: string, name: string) => Promise<UserScenario>;
+  /** Makes a copy of a user scenario for another reviewer; resolves with the copy. */
+  onDuplicateScenario?: (scenarioId: string, choice: DuplicateChoice) => Promise<UserScenario>;
 }) {
   const { t, lang } = useI18n();
+  // A read-only key (the demo tour's) is not shown the rename and the copy, which it would be
+  // refused; nor is anyone, until the server has said what the key may do.
+  const mayWrite = useKeyMayWrite();
+  const renameScenario = mayWrite ? onRenameScenario : undefined;
+  const duplicateScenario = mayWrite ? onDuplicateScenario : undefined;
+  // The scenario the copy dialog is open for, from its card.
+  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [detailScenarioId, setDetailScenarioId] = useState<string | null>(null);
   const [detailInitialTab, setDetailInitialTab] = useState<"model" | undefined>(undefined);
@@ -163,7 +179,14 @@ export function ScenariosView({
           <span>{t("scenarioDetail.page.loading")}</span>
         </div>
       }>
-        <ScenarioDetailPage scenarioId={detailScenarioId} initialTab={detailInitialTab} onBack={() => { setDetailScenarioId(null); setDetailInitialTab(undefined); }} />
+        <ScenarioDetailPage scenarioId={detailScenarioId} initialTab={detailInitialTab} onBack={() => { setDetailScenarioId(null); setDetailInitialTab(undefined); }}
+          onRename={renameScenario && ((name) => renameScenario(detailScenarioId, name))}
+          // The copy opens in place of its original, which stays on its card.
+          onDuplicate={duplicateScenario && (async (choice) => {
+            const copy = await duplicateScenario(detailScenarioId, choice);
+            setDetailInitialTab(undefined);
+            setDetailScenarioId(copy.id);
+          })} />
       </Suspense>
     );
   }
@@ -241,7 +264,8 @@ export function ScenariosView({
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-base font-semibold text-white">{scenario.title}</h3>
+              <ScenarioNameEditor name={scenario.title} headingClassName="text-base font-semibold text-white"
+                onRename={isUser && renameScenario ? (name) => renameScenario(scenario.id, name) : undefined} />
               {/* One style for every cluster: the colours were keyed on French names that no
                   cluster the server sends has ever carried. */}
               <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-xs font-medium text-forest-400">
@@ -295,6 +319,11 @@ export function ScenariosView({
                 {onReplaySearch && (
                   <button type="button" onClick={(e) => { e.stopPropagation(); const saved = savedSearches.find(ss => ss.id === scenario.id); if (saved) onReplaySearch(saved); }}
                     className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-muted hover:text-white hover:bg-white/10 transition" title={t("scenarios.replaySearchTooltip")} aria-label={t("scenarios.replaySearchTooltip")}>↻</button>
+                )}
+                {duplicateScenario && (
+                  <button type="button" onClick={(e) => { e.stopPropagation(); setDuplicatingId(scenario.id); }}
+                    className="rounded-xl border border-white/10 px-2 py-1 text-[10px] text-faint hover:text-white hover:bg-white/10 transition"
+                    title={t("scenarios.duplicateTooltip")} aria-label={t("scenarios.duplicateTooltip")}><Copy size={11} /></button>
                 )}
                 {onAssignFolder && (
                   <button type="button" onClick={(e) => { e.stopPropagation(); setAssigningScenarioId(scenario.id); }}
@@ -523,14 +552,27 @@ export function ScenariosView({
   // identique disparaît immédiatement, sans attendre la purge backend à la prochaine liste.
   // Clé = expression COMPLÈTE (« (A) AND (B) ») + mode : « A » et « (A) AND (B) »
   // partagent la même `query` (facette principale) mais sont deux recherches.
+  // A pinned copy hides nothing, and a recent copy, its original or a search with decisions
+  // (someone's work) is never hidden: the server never purges them either.
   const _scenKey = (s: UserScenario) => `${scenarioQueryText(s)}\u0000${s.mode ?? ''}`;
-  const _pinnedKeys = new Set(userScenarios.filter(s => s.pinned).map(_scenKey));
+  const _pinnedKeys = new Set(userScenarios.filter(s => s.pinned && !isCopyRelated(s, userScenarios)).map(_scenKey));
   const recentScenarios = allRecent.filter(
-    s => !s.pinned && !s.folder_id && !_pinnedKeys.has(_scenKey(s)),
+    s => !s.pinned && !s.folder_id && (isKeptApart(s, userScenarios) || !_pinnedKeys.has(_scenKey(s))),
   );
+  const duplicating = duplicatingId ? userScenarios.find(s => s.id === duplicatingId) ?? null : null;
 
   return (
     <div className="space-y-6" aria-busy={refreshing || undefined}>
+      {duplicating && duplicateScenario && (
+        <DuplicateScenarioDialog name={duplicating.title} onClose={() => setDuplicatingId(null)}
+          // Opened once made: the reviewer it is for starts there.
+          onDuplicate={async (choice) => {
+            const copy = await duplicateScenario(duplicating.id, choice);
+            setDuplicatingId(null);
+            setDetailInitialTab(undefined);
+            setDetailScenarioId(copy.id);
+          }} />
+      )}
       {errorPanel && <div className="flex justify-center">{errorPanel}</div>}
       {/* En-tête unifié */}
       <div className="flex items-center justify-between">

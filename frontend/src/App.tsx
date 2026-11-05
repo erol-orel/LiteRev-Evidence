@@ -15,7 +15,7 @@ import {
   fetchSearchStrategy, type SearchStrategy, fetchSourceQueryPlanFor, type SourceQueryPlan,
   populateUserScenario, fetchSearchLimits, type SearchLimits, fetchUserScenarioPopulateStatus,
   fetchScenarioCorpus, type CorpusArticle, fetchUserScenarios, createUserScenario,
-  deleteUserScenario, patchUserScenario, startUserScenarioPipeline,
+  deleteUserScenario, patchUserScenario, duplicateUserScenario, isKeptApart, startUserScenarioPipeline,
   fetchUserScenarioPipelineStatus, fetchFolders, createFolder, updateFolder, deleteFolder,
   assignScenarioToFolder, hasApiKey, setApiKey, clearApiKey, ACCESS_KEY_REFUSED_EVENT, errorText,
   type UserScenario, type UserScenarioPipelineStatus, type ScenarioFolder, type SubQuery,
@@ -915,12 +915,17 @@ export default function App() {
       // Identité d'une recherche = expression COMPLÈTE (facettes + ET/OU) + mode :
       // « A » et « (A) AND (B) » ne se remplacent pas l'une l'autre dans la liste.
       const _newKey = scenarioQueryText(newScenario);
+      // A copy, its original or a search with decisions is not the search run again: it stays
+      // on the list, as the server keeps it (`isKeptApart`).
+      const _keptApart = new Set(userScenarios
+        .filter(s => s.id !== newScenario.id && isKeptApart(s, userScenarios)).map(s => s.id));
       setUserScenarios(prev => {
-        const filtered = prev.filter(s => !(scenarioQueryText(s) === _newKey && s.mode === newScenario.mode && !s.pinned));
+        const filtered = prev.filter(s => _keptApart.has(s.id)
+          || !(scenarioQueryText(s) === _newKey && s.mode === newScenario.mode && !s.pinned));
         return [{ ...newScenario, result_count: corpus.total, articleCount: corpus.total }, ...filtered].slice(0, 50);
       });
       setSavedSearches(prev => {
-        const filtered = prev.filter(s => !(
+        const filtered = prev.filter(s => _keptApart.has(s.id) || !(
           (s.subQueries && s.subQueries.length >= 2 ? combinedQueryText(s.subQueries, s.combinator ?? "union") : s.query) === _newKey
           && s.mode === "boolean" && !s.pinned));
         return [{
@@ -1029,7 +1034,8 @@ export default function App() {
     // recherches multi-sous-requêtes créent toujours une entrée neuve (pas de dédup
     // par query/mode : la même requête principale peut porter des sous-requêtes/un
     // combinateur différents).
-    const existing = _sub ? undefined : userScenarios.find(s => s.query === query && s.mode === "boolean" && !s.pinned);
+    const existing = _sub ? undefined
+      : userScenarios.find(s => s.query === query && s.mode === "boolean" && !s.pinned && !s.duplicated_from);
     const launched = existing ? null : await questionForLaunch(query);
     if (existing) {
       // Mettre à jour : renommer + épingler + lancer pipeline
@@ -1105,6 +1111,33 @@ export default function App() {
     const updated = await patchUserScenario(id, { pinned: !current.pinned });
     setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
     setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, pinned: !s.pinned } : s));
+  }
+
+  async function handleRenameScenario(id: string, name: string): Promise<UserScenario> {
+    const updated = await patchUserScenario(id, { name });
+    setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
+    setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, name: updated.title } : s));
+    return updated;
+  }
+
+  async function handleDuplicateScenario(
+    id: string, choice: { name: string; copyDecisions: boolean },
+  ): Promise<UserScenario> {
+    const copy = await duplicateUserScenario(id, choice);
+    setUserScenarios(prev => [copy, ...prev]);
+    setSavedSearches(prev => [{
+      id: copy.id,
+      query: copy.query,
+      mode: copy.mode,
+      timestamp: copy.created_at ? new Date(copy.created_at).getTime() : Date.now(),
+      resultCount: copy.articleCount,
+      name: copy.title,
+      pinned: copy.pinned,
+      subQueries: copy.sub_queries ?? null,
+      combinator: copy.combinator ?? null,
+      excludePreprints: copy.filters?.exclude_preprints === true,
+    }, ...prev]);
+    return copy;
   }
 
   async function handlePopulateUserScenario(id: string) {
@@ -1414,6 +1447,8 @@ export default function App() {
               await assignScenarioToFolder(scenarioId, folderId);
               setUserScenarios(prev => prev.map(s => s.id === scenarioId ? { ...s, folder_id: folderId } : s));
             }}
+            onRenameScenario={handleRenameScenario}
+            onDuplicateScenario={handleDuplicateScenario}
           />
           </ErrorBoundary>
         )}
