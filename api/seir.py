@@ -16,6 +16,7 @@ from sqlalchemy import text
 
 from .core import app, coded, engine, logger, require_api_key
 from .scenario_store import _get_scenario_threshold, relevant_gate_tail_sql
+from .search import _combined_query_text
 from .model_data import _get_model_spec
 
 def _scenario_seed(scenario_id: str) -> tuple[float, float, str | None]:
@@ -37,9 +38,12 @@ def _scenario_seed(scenario_id: str) -> tuple[float, float, str | None]:
     #    zone la plus LOCALE citée dans la requête.
     try:
         with engine.connect() as conn:
-            _q = conn.execute(text(
-                "SELECT COALESCE(NULLIF(query, ''), name, '') FROM user_scenarios WHERE id = :sid"
-            ), {"sid": scenario_id}).scalar()
+            _r = conn.execute(text(
+                "SELECT query, sub_queries, combinator, name FROM user_scenarios WHERE id = :sid"
+            ), {"sid": scenario_id}).mappings().first()
+        # Toutes les facettes : la zone peut être nommée dans n'importe laquelle.
+        _q = (_combined_query_text(_r["query"], _r["sub_queries"], _r["combinator"]) or _r["name"]
+              if _r else "")
         _hit = seir_model.population_for_geography_in_text(_q or "")
         if _hit:
             pop, geo = _hit[0], _hit[1]

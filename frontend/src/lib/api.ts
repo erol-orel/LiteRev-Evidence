@@ -5387,7 +5387,8 @@ export interface SearchStrategy {
   proposal_reason?: string | null;
   proposal_reasons?: Record<string, string> | null;
   /** What was found: "unclosed_parenthesis", "unmatched_closing_parenthesis",
-   *  "unpaired_quote", "typographic_quotes", and "model" when the model proposed it. */
+   *  "unpaired_quote", "typographic_quotes", "single_quotes" (Embase's 'phrase'),
+   *  "unpaired_single_quote", and "model" when the model proposed it. */
   proposal_issues?: string[];
   /** The sentence the two relevance scores compare each record to. `null` means nobody
    *  asked the question, and both scores read the Boolean strategy, which is what every

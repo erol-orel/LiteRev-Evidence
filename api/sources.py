@@ -20,7 +20,8 @@ from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sa
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
 from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, LIVE_PANEL_SOURCES, RANKED_PASS_MAX,
-                     _federated_queries, _plain_keywords, _strip_field_tags, source_record_keys)
+                     _federated_queries, _plain_keywords, _portable_boolean,
+                     source_record_keys)
 from llm_usage import model_for as _model
 
 
@@ -146,8 +147,12 @@ def epmc_query(boolean: str) -> str:
 
     Une entrée faite UNIQUEMENT de tags rend la chaîne vide, et non l'entrée : un repli
     « si le retrait ne laisse rien, garde l'original » rendait précisément le tag que
-    cette fonction existe pour enlever."""
-    return " ".join(_strip_field_tags(boolean or "").split())
+    cette fonction existe pour enlever.
+
+    Lue comme la recherche la lit (`_portable_boolean`) : une phrase entre apostrophes part
+    entre guillemets doubles, et des parenthèses déséquilibrées équilibrées comme le parseur
+    les lit. Une requête bien formée est inchangée."""
+    return _portable_boolean(boolean or "")
 
 
 #: Au-delà de cette longueur de paramètres encodés, eutils est interrogé en POST. NCBI
@@ -1328,8 +1333,8 @@ def search_live(
     query = row["query"]
     # Le booléen que la recherche fédère (sa stratégie, sinon la requête quand elle est
     # absente ou dégradée) et la variante PubMed, choisis par la même règle que le plan :
-    # une variante PubMed vide faisait interroger PubMed sur la question tapée. Élargis aux
-    # facettes OU du scénario comme le populate les élargit (`_federated_queries`, sans
+    # une variante PubMed vide faisait interroger PubMed sur la question tapée. Pliés avec
+    # les facettes du scénario comme le populate les plie (`_federated_queries`, sans
     # appel au modèle) : l'aperçu interrogeait la seule requête principale, plus étroite
     # que la recherche qu'il montre.
     fed = _federated_queries(row)
@@ -1338,7 +1343,7 @@ def search_live(
         query, max_per_source, pubmed_query=fed["pubmed"], general_query=fed["general"],
         filters=row.get("filters") or {},
     )
-    # Une facette OU que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.
+    # Une facette que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.
     if fed["note"]:
         for _st in source_status.values():
             if _st.get("status") != "skipped":
@@ -1376,8 +1381,9 @@ def search_live(
         "sources_queried": sources_queried,
         "source_raw_counts": raw_counts,
         "source_status": source_status,
-        # Les facettes OU : combien élargissent la requête, et celles qui n'y sont pas.
-        "facets_federated": fed["or_facets"],
+        # Les facettes : combien sont pliées dans la requête (dont les ET), et celles qui n'y sont pas.
+        "facets_federated": fed["facets"],
+        "facets_and_federated": fed["and_facets"],
         "facets_not_shown": fed["untranslated"],
         "facets_skipped": fed["skipped"],
         # Plus jamais vrai : l'aperçu ne lance rien. Gardé pour les clients qui le lisent.

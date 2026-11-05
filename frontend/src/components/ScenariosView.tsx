@@ -14,7 +14,7 @@ import {
   type SubQuery,
 } from "../lib/api";
 import { useKeyMayWrite } from "../lib/access";
-import { scenarioQueryText } from "../lib/searchText";
+import { compactQueryText, scenarioQueryText } from "../lib/searchText";
 import { readUrlParam, writeUrlParam } from "../lib/urlParams";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
@@ -290,8 +290,10 @@ export function ScenariosView({
               )}
             </div>
             <p className="mt-1 text-sm leading-5 text-forest-400 line-clamp-2">
+              {/* Every facet and every AND/OR in view: a pasted first facet of thousands of
+                  characters filled the two clamped lines, and the others never showed. */}
               {user && user.query
-                ? `${t("scenarios.savedSearchPrefix")}${scenarioQueryText(user)}`
+                ? `${t("scenarios.savedSearchPrefix")}${compactQueryText(user, 240)}`
                 : scenario.description}
             </p>
           </div>

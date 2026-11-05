@@ -306,11 +306,92 @@ def _api_needs_quotes(phrase: str, keep: str = ".") -> bool:
     return " " in phrase or any(c in phrase for c in keep)
 
 
+#: Une phrase entre apostrophes droites, l'habitude d'Embase et d'Ovid ('Monkeypox virus'
+#: [tiab]), que les équipes recopient dans leurs chaînes PubMed. L'ouvrante est en début de
+#: mot (en tête, après un blanc ou une parenthèse), la fermante en fin de mot (avant un
+#: blanc, une parenthèse, un tag, une virgule, ou en fin). Dedans, une apostrophe DANS un
+#: mot (Men's, Women's) reste une lettre du mot. Ni guillemet, ni crochet, ni saut de ligne.
+_SINGLE_QUOTED_PHRASE_RE = re.compile(
+    r"(?<![^\s(])'(?=[^\s'])((?:[^'\"\[\]\n]|(?<=\w)'(?=\w))+?)(?<=[^\s'])'(?=[\s()\[\],;]|$)")
+#: Une apostrophe restée seule au bord d'un mot (« Monkeypox' », « 'Mpox ») : une phrase
+#: dont l'autre moitié manque, ou un possessif pluriel. Celle qui est DANS un mot reste.
+_ORPHAN_SINGLE_QUOTE_RE = re.compile(r"(?<![^\s(])'|'(?=[\s()\[\],;]|$)")
+
+
+def _parentheses_balanced(s: str) -> bool:
+    depth = 0
+    for ch in s:
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def _read_single_quotes(query: str) -> tuple[str, int, int]:
+    """(texte, phrases, orphelines) : chaque phrase entre apostrophes droites réécrite entre
+    guillemets doubles, chaque apostrophe orpheline au bord d'un mot retirée.
+
+    Le tokeniseur ne connaissait que les guillemets doubles : « 'Monkey Pox*'[tiab] » se
+    lisait « monkey » ET « pox* » n'importe où dans le texte, et l'apostrophe orpheline
+    de « Monkeypox' » pouvait s'apparier avec la première ouvrante venue. Une phrase n'est
+    reconnue que si elle ne contient ni opérateur (AND, OR, NOT en capitales) ni
+    parenthèse déséquilibrée : au-delà, c'est une apostrophe oubliée, pas une phrase, et
+    les deux apostrophes sont lues comme orphelines. Les phrases entre guillemets doubles
+    ne sont pas touchées. Sans apostrophe, le texte est rendu tel quel. PUR."""
+    q = query or ""
+    if "'" not in q:
+        return q, 0, 0
+    kept: list[str] = []
+
+    def _keep(s: str) -> str:
+        kept.append(s)
+        return f"\x00{len(kept) - 1}\x00"
+
+    s = re.sub(r'"[^"]*"', lambda m: _keep(m.group(0)), q)
+    phrases = 0
+
+    def _phrase(m) -> str:
+        nonlocal phrases
+        inner = m.group(1)
+        if _STRATEGY_OPERATOR_RE.search(inner) or not _parentheses_balanced(inner):
+            return m.group(0)
+        phrases += 1
+        return _keep(f'"{inner}"')
+
+    s = _SINGLE_QUOTED_PHRASE_RE.sub(_phrase, s)
+    s, orphans = _ORPHAN_SINGLE_QUOTE_RE.subn("", s)
+    return re.sub(r"\x00(\d+)\x00", lambda m: kept[int(m.group(1))], s), phrases, orphans
+
+
+def _boolean_as_read(query: str) -> str:
+    """La requête telle que la recherche la LIT, écrite pour une base qui la reçoit en
+    texte (PubMed, Europe PMC) : phrases entre apostrophes mises entre guillemets doubles,
+    apostrophes orphelines retirées, parenthèses équilibrées comme le parseur les lit (une
+    fermante orpheline ferme un groupe ouvert en tête, une ouvrante jamais fermée est
+    fermée à la fin ; `_balance_parentheses`). Aucun terme
+    retiré, tags de champ gardés. Rendue telle quelle quand rien n'est à lire autrement :
+    une requête bien formée part au caractère près. PUR."""
+    q = _read_single_quotes(query or "")[0]
+    balanced = _balance_parentheses(q)
+    return balanced if balanced != q.rstrip() else q
+
+
+def _portable_boolean(query: str) -> str:
+    """Le booléen sans les tags de champ de PubMed, blancs repliés, tel que la recherche le
+    lit (`_boolean_as_read`) : ce que reçoivent les bases qui ne parlent pas les tags, et ce
+    que les compilateurs découpent. PUR."""
+    return " ".join(_strip_field_tags(_boolean_as_read(query)).split())
+
+
 def _tokenize_boolean(query: str) -> list[tuple[str, str | None]]:
     """Découpe une requête booléenne (tags de champ retirés) en jetons :
-    ('(' | ')' | 'AND' | 'OR' | 'NOT', None) ou ('TERM', phrase_normalisée)."""
+    ('(' | ')' | 'AND' | 'OR' | 'NOT', None) ou ('TERM', phrase_normalisée).
+
+    Une phrase entre apostrophes droites est lue comme entre guillemets doubles, et une
+    apostrophe orpheline au bord d'un mot est ignorée (`_read_single_quotes`), AVANT le
+    retrait des tags : « 'case reports'[pt] » part en entier avec son tag."""
     toks: list[tuple[str, str | None]] = []
-    for m in re.finditer(r'"[^"]*"|[()]|[^\s()]+', _strip_field_tags(query)):
+    for m in re.finditer(r'"[^"]*"|[()]|[^\s()]+', _strip_field_tags(_read_single_quotes(query)[0])):
         raw = m.group(0)
         if raw in ("(", ")"):
             toks.append((raw, None))
@@ -336,9 +417,31 @@ def _parse_boolean_ast(tokens: list[tuple[str, str | None]]):
     """Analyse récursive-descendante → AST qui RESPECTE le groupement :
     ('and'|'or', [enfants]) | ('not', enfant) | ('term', phrase) | None.
     Précédence : OR délimite, AND (explicite OU implicite entre atomes adjacents) lie
-    plus fort, NOT préfixe un atome, les parenthèses regroupent. Robuste aux
-    parenthèses déséquilibrées (arrêt propre) - corrige l'ancien parseur plat qui
-    transformait « (A OU B) ET (C OU D) » en « A ET C ET (B OU D) »."""
+    plus fort, NOT préfixe un atome, les parenthèses regroupent - corrige l'ancien parseur
+    plat qui transformait « (A OU B) ET (C OU D) » en « A ET C ET (B OU D) ».
+
+    Robuste aux parenthèses déséquilibrées SANS perdre un terme. Une fermante orpheline
+    arrêtait la lecture, et tout ce qui la suivait était ignoré en silence : « (A OR B))
+    AND C » se lisait « A OR B ». Sur la stratégie MPOX de l'ISS, quatre fermantes en trop
+    avant « AND ((Mpox ... » faisaient chercher la revue sans aucun de ses termes MPOX.
+
+    Une fermante sans ouvrante FERME un groupe ouvert en tête de la requête : ses ouvrantes
+    manquantes sont lues au début (`_balance_parentheses` les écrit de même). La sauter
+    seulement ne suffisait pas : sur la chaîne MPOX, la première orpheline tombe au milieu
+    des blocs d'exposition, et le bloc MPOX ne restreignait plus que le dernier « OU ».
+    Lue ainsi, une chaîne « (concepts...)) AND (ancre) » garde son ancre sur le tout. Une
+    ouvrante jamais fermée se ferme à la fin."""
+    depth = orphans = 0
+    for tok in tokens:
+        if tok[0] == "(":
+            depth += 1
+        elif tok[0] == ")":
+            if depth:
+                depth -= 1
+            else:
+                orphans += 1
+    if orphans:
+        tokens = [("(", None)] * orphans + list(tokens)
     pos = 0
 
     def peek():
@@ -1150,43 +1253,61 @@ def _combined_query_text(query: str | None, sub_queries: Any, combinator: str | 
 #: reste est celle d'Europe PMC et de Semantic Scholar, qui reçoivent le booléen entier
 #: dans un GET. La requête HPAI de production (3 075 caractères) y passe ; 4 000 laisse
 #: une facette s'y ajouter, sous les 8 Ko d'URL que ces serveurs acceptent une fois encodé.
+#: Une facette ET n'y est pas soumise (cf. `_fold_facets_for_federation`).
 FACET_WIDEN_MAX_CHARS = 4000
 
 
-def _widen_boolean_for_or_facets(boolean: str, pubmed_q: str, sub_queries: Any, combinator: str | None,
-                                 translate=None, max_len: int = FACET_WIDEN_MAX_CHARS,
-                                 max_pubmed_len: int | None = None,
-                                 skipped: list | None = None,
-                                 untranslated: list | None = None) -> tuple[str, str, int]:
-    """Élargit les requêtes envoyées aux sources LIVE aux facettes UNIES (OU) d'une
-    recherche multi-facettes : « (booléen principal) OR (booléen de la facette) ».
+def _fold_facets_for_federation(boolean: str, pubmed_q: str, sub_queries: Any, combinator: str | None,
+                                translate=None, max_len: int = FACET_WIDEN_MAX_CHARS,
+                                max_pubmed_len: int | None = None,
+                                skipped: list | None = None,
+                                untranslated: list | None = None) -> tuple[str, str, int]:
+    """Les requêtes envoyées aux sources LIVE pour une recherche multi-facettes : le booléen
+    principal plié avec CHAQUE facette, de gauche à droite et avec l'opérateur de chacune,
+    le fold même que la recherche applique et que l'écran montre (`_combined_query_text`,
+    `_fold_facet_sets`) : « ((principal) AND (facette 2)) OR (facette 3) ».
 
-    La fédération n'interrogeait que la requête PRINCIPALE : une facette « OU » ne
-    trouvait que ce que la base locale contenait déjà - des articles qui ne
-    correspondent qu'à elle n'étaient jamais ramenés de PubMed/Europe PMC/OpenAlex.
-    Les facettes intersectées (ET) n'ont pas besoin d'être fédérées : leurs résultats
-    sont un sous-ensemble de ceux de la requête principale, re-matché localement.
+    Facette OU : la fédération n'interrogeait que la requête PRINCIPALE, et une facette OU
+    ne trouvait que ce que la base locale contenait déjà. Elle élargit le booléen, borné
+    par `max_len` (celle des sources qui le reçoivent entier dans une URL) ; PubMed ne
+    l'est pas (POST au-delà de la limite d'URL, cf. sources._ncbi_get), sauf
+    `max_pubmed_len` explicite. Une facette OU qui ne tient pas reste hors de la
+    fédération : son texte est ajouté à `skipped`, que la recherche enregistre et que la
+    carte PRISMA nomme.
+
+    Facette ET : elle était laissée au ré-appariement local, sur l'idée que ses résultats
+    sont un sous-ensemble de ceux du principal. C'est vrai du corpus, pas de ce que les
+    bases RENDENT sous leur plafond. Mesuré en production sur la revue MPOX de l'ISS
+    (quatre facettes jointes par ET, la première sur la perception du risque) : 184 790
+    notices rapatriées, chaque base tronquée à son plafond sur la seule première facette,
+    163 913 écartées au ré-appariement, 566 gardées. Le rappel sur MPOX dépendait de ce que
+    le plafond avait laissé passer. Une facette ET est donc TOUJOURS pliée, sans borne de
+    longueur : elle rétrécit la requête, et la machinerie de chaque source garde chaque
+    conjoint (`_shorten_boolean` raccourcit les blocs OU, `_split_boolean` les découpe, le
+    sac de mots prend un mot de chaque conjonction à tour de rôle). Les notices des bases
+    restent ré-appariées localement (`_facets_intersect`) : l'appartenance au corpus ne
+    change pas, seul ce qui est rapatrié devient la recherche entière.
+
+    Chaque partie est pliée telle que la recherche la LIT (`_boolean_as_read`) : une
+    parenthèse orpheline dans le principal ne doit pas fermer la parenthèse qui l'entoure.
+    PubMed reçoit une facette booléenne telle que saisie, tags de champ compris, comme il
+    reçoit le principal ; les autres bases sa forme portable.
+
     Une facette naturelle est traduite via `translate` (par défaut
-    _generate_search_strategy) ; sans traduction utilisable, son texte est utilisé
-    tel quel. La longueur du booléen élargi est bornée (`max_len`, celle des sources qui
-    le reçoivent entier dans une URL) ; PubMed ne l'est plus (POST au-delà de la limite
-    d'URL, cf. sources._ncbi_get), sauf `max_pubmed_len` explicite. Une facette qui ne
-    tient pas reste hors de la fédération : son texte est ajouté à `skipped`, que la
-    recherche enregistre et que la carte PRISMA nomme (un avertissement dans le journal
-    ne le disait à personne). Quand `untranslated` est donnée, une facette naturelle que
-    `translate` rend None (seul le modèle la traduirait : le plan et le panneau en direct
-    ne lisent que le cache, cf. `_federated_queries`) reste hors de l'élargissement et son
-    texte y est ajouté, au lieu d'être envoyée brute sous une forme que la recherche
-    n'enverra pas. Renvoie (booléen, requête PubMed, nb de facettes ajoutées)."""
+    _generate_search_strategy) ; sans traduction utilisable, son texte est utilisé tel
+    quel. Quand `untranslated` est donnée, une facette naturelle que `translate` rend None
+    (seul le modèle la traduirait : le plan et le panneau en direct ne lisent que le
+    cache, cf. `_federated_queries`) reste hors du pli et son texte y est ajouté, au lieu
+    d'être envoyée brute sous une forme que la recherche n'enverra pas. Renvoie (booléen,
+    requête PubMed, nb de facettes pliées)."""
     clean = _normalize_sub_queries(sub_queries)
     if len(clean) < 2:
         return boolean, pubmed_q, 0
     translate = translate or _generate_search_strategy
     added = 0
     for facet, op in zip(clean[1:], _facet_ops(clean, combinator or "union"), strict=True):
-        if op != "or":
-            continue
-        fb, fp = facet["text"], None
+        fb = facet["text"]
+        fp = _boolean_as_read(fb) if facet["kind"] == "boolean" else None
         if facet["kind"] != "boolean":
             try:
                 gen = translate(facet["text"])
@@ -1196,13 +1317,17 @@ def _widen_boolean_for_or_facets(boolean: str, pubmed_q: str, sub_queries: Any, 
                 if isinstance(gen, dict) and gen.get("general") and not _strategy_is_degraded(gen, facet["text"]):
                     fb, fp = gen["general"], gen.get("pubmed")
             except Exception as _e:                      # noqa: BLE001 - repli texte brut
-                logger.warning(f"facette OU « {facet['text'][:60]} » : traduction échouée ({_e}) ; texte brut")
-        portable = _strip_field_tags(fb).strip() or fb
-        if portable in boolean:
+                logger.warning(f"facette « {facet['text'][:60]} » : traduction échouée ({_e}) ; texte brut")
+        portable = _portable_boolean(fb) or fb
+        main = _boolean_as_read(boolean)
+        if portable in main:
             continue
-        new_bool = f"({boolean}) OR ({portable})"
-        new_pub = f"({pubmed_q}) OR ({fp or portable})" if pubmed_q else (fp or portable)
-        if len(new_bool) > max_len or (max_pubmed_len is not None and len(new_pub) > max_pubmed_len):
+        word = op.upper()
+        new_bool = f"({main}) {word} ({portable})"
+        new_pub = (f"({_boolean_as_read(pubmed_q)}) {word} ({fp or portable})" if pubmed_q
+                   else (fp or portable))
+        if op == "or" and (len(new_bool) > max_len
+                           or (max_pubmed_len is not None and len(new_pub) > max_pubmed_len)):
             logger.warning(f"facette OU « {facet['text'][:60]} » ignorée pour la fédération live : requête trop longue")
             if skipped is not None:
                 skipped.append(facet["text"])
@@ -2238,6 +2363,16 @@ def _terms_in_order(node) -> list[str]:
     return []
 
 
+def _and_conjuncts(node) -> list:
+    """Les conjoints d'un ET, les ET imbriqués dépliés ; [node] pour tout autre noeud."""
+    if isinstance(node, tuple) and node[0] == "and":
+        out: list = []
+        for child in node[1]:
+            out.extend(_and_conjuncts(child))
+        return out
+    return [node]
+
+
 def _plain_keywords(query: str, max_words: int = 8) -> str:
     """Convertit une requête booléenne en mots-clés simples pour les API qui
     n'acceptent PAS la syntaxe booléenne (OpenAlex `search` renvoie 400, les
@@ -2265,10 +2400,10 @@ def _plain_keywords(query: str, max_words: int = 8) -> str:
         ast = _parse_boolean_ast(_tokenize_boolean(plain))
         if ast is not None:
             parsed = True
-            if isinstance(ast, tuple) and ast[0] == "and":
-                groups = [_terms_in_order(child) for child in ast[1]]
-            else:
-                groups = [_terms_in_order(ast)]
+            # Chaque conjonction, ET imbriqués dépliés : une recherche à facettes jointes
+            # par ET arrive pliée (« ((F1) AND (F2)) AND (F3) »), et la première facette ne
+            # doit pas prendre la place de la deuxième dans le tour de table.
+            groups = [_terms_in_order(child) for child in _and_conjuncts(ast)]
     except Exception:                                    # noqa: BLE001 - repli positionnel
         parsed = False
     groups = [g for g in groups if g]
@@ -2403,19 +2538,21 @@ def _facet_label(text_: str, limit: int = 80) -> str:
 def _federated_queries(row: dict, general: str | None = None, pubmed: str | None = None) -> dict[str, Any]:
     """What the populate federates for a scenario row, with no model call: the boolean and
     the PubMed variant of `_federated_boolean` (or the `general` and `pubmed` given, a
-    strategy just saved), widened with the scenario's OR facets as the populate widens them
-    (`_widen_boolean_for_or_facets`, same facets, same order, same length bound). The plan
-    and the live panel read it, so neither describes a narrower search than the one that
-    runs. They used to read `search_strategy` alone, so a scenario with an OR facet was
-    planned and previewed on its main boolean only.
+    strategy just saved), folded with the scenario's facets as the populate folds them
+    (`_fold_facets_for_federation`, same facets, same order, same operators, same length
+    bound). The plan and the live panel read it, so neither describes another search than
+    the one that runs. They used to read `search_strategy` alone, so a scenario with an OR
+    facet was planned and previewed on its main boolean only; and the AND facets were sent
+    to no database at all.
 
     A natural-language facet is translated from the strategy cache only
     (`_strategy_without_model`), the translation the search will send, since it reads the
     same cache first: a plan and a preview cost nothing. A facet only the model could
-    translate is left out and named in `untranslated`; a facet the search leaves out too
+    translate is left out and named in `untranslated`; an OR facet the search leaves out too
     (too long) is named in `skipped`. `note` says both in one line, for each source's note,
-    and is empty when every OR facet is in the query. `source` is where the main boolean
-    came from (`strategy` or `query`)."""
+    and is empty when every facet is in the query. `facets` counts the facets folded in,
+    `and_facets` those joined by AND. `source` is where the main boolean came from
+    (`strategy` or `query`)."""
     source = "strategy"
     if general is None:
         general, pubmed, source = _federated_boolean(row)
@@ -2423,19 +2560,24 @@ def _federated_queries(row: dict, general: str | None = None, pubmed: str | None
     combinator = row.get("combinator") if row.get("combinator") in ("union", "intersection") else "union"
     skipped: list[str] = []
     untranslated: list[str] = []
-    n_or = 0
+    n_facets = 0
     try:
-        general, pubmed, n_or = _widen_boolean_for_or_facets(
+        general, pubmed, n_facets = _fold_facets_for_federation(
             general, pubmed, row.get("sub_queries"), combinator,
             translate=_strategy_without_model, skipped=skipped, untranslated=untranslated)
     except Exception as _e:                                  # noqa: BLE001 - as the populate
-        logger.warning(f"_federated_queries {row.get('id')}: OR facets: {_e}")
-    notes = ([f'OR facet not shown: "{_facet_label(t)}" has no boolean translation yet; the '
+        logger.warning(f"_federated_queries {row.get('id')}: facets: {_e}")
+    clean = _normalize_sub_queries(row.get("sub_queries"))
+    and_texts = [f["text"] for f, op in zip(clean[1:], _facet_ops(clean, combinator), strict=True)
+                 if op == "and"] if len(clean) >= 2 else []
+    n_and = sum(1 for t in and_texts if t not in untranslated)
+    notes = ([f'facet not shown: "{_facet_label(t)}" has no boolean translation yet; the '
               f'search writes one with the model and adds it to this query' for t in untranslated]
              + [f'OR facet sent to no database, too long for the query: "{_facet_label(t)}" '
                 f'(matched in the library only)' for t in skipped])
-    return {"general": general, "pubmed": pubmed, "source": source, "or_facets": n_or,
-            "skipped": skipped, "untranslated": untranslated, "note": "; ".join(notes)}
+    return {"general": general, "pubmed": pubmed, "source": source, "facets": n_facets,
+            "and_facets": n_and, "skipped": skipped, "untranslated": untranslated,
+            "note": "; ".join(notes)}
 
 
 def scenario_source_hash(scenario_id: str, row: dict | None = None) -> str:
@@ -2459,7 +2601,7 @@ def scenario_source_hash(scenario_id: str, row: dict | None = None) -> str:
     general, _pubmed, _src = _federated_boolean(row)
     from .pipeline import _source_query_hash                  # lazy: a later module
     return _source_query_hash(row.get("query") or "", row.get("filters") or {},
-                              LIVE_MAX_PER_SOURCE, "exhaustive", boolean=general)
+                              LIVE_MAX_PER_SOURCE, "exhaustive", boolean=_boolean_as_read(general))
 
 
 @app.get("/user-scenarios/{scenario_id}/source-query-plan")
@@ -2473,9 +2615,10 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
     carries `sent`: the exact string that database receives, to paste into its own site and
     check the count LiteRev reports against the count the database reports.
 
-    The OR facets of a multi-facet scenario widen the planned query as they widen the
-    search's (`_federated_queries`): `query` is the whole boolean federated, and a facet
-    that could not be planned is named in each row's `note`."""
+    The facets of a multi-facet scenario are folded into the planned query as they are
+    into the search's (`_federated_queries`), AND facets included: `query` is the whole
+    boolean federated, `sent` shows each database receiving every facet, and a facet that
+    could not be planned is named in each row's `note`."""
     row = _get_user_scenario_or_404(scenario_id)
     general, pubmed, source = _federated_boolean(row)
     fed = _federated_queries(row, general, pubmed)
@@ -2490,9 +2633,11 @@ def get_source_query_plan(scenario_id: str) -> dict[str, Any]:
 
 
 def _note_or_facets(payload: dict[str, Any], fed: dict[str, Any]) -> None:
-    """The OR facets of `_federated_queries` on a plan payload: how many widen the query,
+    """The facets of `_federated_queries` on a plan payload: how many are folded into the
+    query (`facets_and_federated` of them joined by AND, so every database receives them),
     which ones are not in it, and why, in every row's `note`."""
-    payload["facets_federated"] = fed["or_facets"]
+    payload["facets_federated"] = fed["facets"]
+    payload["facets_and_federated"] = fed["and_facets"]
     payload["facets_not_shown"] = list(fed["untranslated"])
     payload["facets_skipped"] = list(fed["skipped"])
     if fed["note"]:
@@ -2540,12 +2685,15 @@ def _is_boolean_strategy(query: str) -> bool:
 
 
 def _balance_parentheses(query: str) -> str:
-    """Les parenthèses de `query` équilibrées au plus prudent : une fermante sans ouvrante
-    est retirée, une ouvrante jamais fermée est fermée à la fin. Les phrases entre
-    guillemets et les tags de champ ne comptent pas, comme pour le tokeniseur. Aucun terme
-    n'est retiré. PUR."""
+    """Les parenthèses de `query` équilibrées comme la recherche les LIT
+    (`_parse_boolean_ast`) : une fermante sans ouvrante ferme un groupe ouvert en tête de
+    la requête, et ses ouvrantes manquantes sont écrites au début ; quand la retirer se lit
+    exactement pareil (« (a OR b)) AND c »), elle est retirée, la correction la plus
+    courte. Une ouvrante jamais fermée est fermée à la fin. Les phrases entre guillemets et
+    les tags de champ ne comptent pas, comme pour le tokeniseur. Aucun terme n'est retiré.
+    PUR."""
     out: list[str] = []
-    depth = 0
+    depth = orphans = 0
     in_quote = in_tag = False
     for ch in query or "":
         if in_quote:
@@ -2560,10 +2708,16 @@ def _balance_parentheses(query: str) -> str:
             depth += 1
         elif ch == ")":
             if depth == 0:
-                continue                                  # fermante orpheline : retirée
+                orphans += 1
+                continue                                  # fermante orpheline
             depth -= 1
         out.append(ch)
-    return "".join(out).rstrip() + ")" * depth
+    removed = "".join(out).rstrip() + ")" * depth
+    if not orphans:
+        return removed
+    opened = "(" * orphans + (query or "").rstrip() + ")" * depth
+    same = _parse_boolean_ast(_tokenize_boolean(removed)) == _parse_boolean_ast(_tokenize_boolean(opened))
+    return removed if same else opened
 
 
 def _boolean_syntax_check(query: str) -> dict[str, Any]:
@@ -2572,12 +2726,13 @@ def _boolean_syntax_check(query: str) -> dict[str, Any]:
 
     Le tokeniseur et le parseur de la recherche (`_tokenize_boolean`, `_parse_boolean_ast`)
     sont tolérants, et c'est ce qui rend l'erreur muette : un guillemet orphelin colle au
-    mot voisin, une parenthèse fermante en trop ARRÊTE la lecture et le reste de la requête
-    est ignoré (« (A OR B)) AND C » se lit « A OR B »), une ouvrante jamais fermée garde
-    tout ce qui suit dans son groupe, et des guillemets typographiques (“ ” « », ceux d'un
-    traitement de texte) ne font pas une phrase. Les parenthèses sont lues par CE
-    tokeniseur : le contrôle voit ce que la recherche voit, même quand le modèle passe à
-    côté. PUR."""
+    mot voisin, une parenthèse fermante en trop est lue comme fermant un groupe ouvert en
+    tête (ce que l'utilisateur doit vérifier), une ouvrante jamais fermée garde tout ce qui
+    suit dans son groupe, des guillemets typographiques (“ ” « », ceux d'un traitement de
+    texte) ne font pas une phrase, et une phrase entre apostrophes ('Monkey Pox*', la
+    syntaxe d'Embase) n'est une phrase pour aucune des bases qui la reçoivent. Les
+    parenthèses sont lues par CE tokeniseur : le contrôle voit ce que la recherche voit,
+    même quand le modèle passe à côté. PUR."""
     t = query or ""
     issues: list[dict[str, Any]] = []
     n_typo = sum(t.count(c) for c in _TYPOGRAPHIC_DOUBLE_QUOTES)
@@ -2592,6 +2747,12 @@ def _boolean_syntax_check(query: str) -> dict[str, Any]:
         _i = t.rfind('"')
         t = t[:_i] + t[_i + 1:]
         issues.append({"kind": "unpaired_quote", "count": 1})
+    # Les apostrophes AVANT les parenthèses : une parenthèse dans une phrase n'en est pas une.
+    t, n_single, n_orphan = _read_single_quotes(t)
+    if n_single:
+        issues.append({"kind": "single_quotes", "count": n_single})
+    if n_orphan:
+        issues.append({"kind": "unpaired_single_quote", "count": n_orphan})
     depth = closing = 0
     for kind, _v in _tokenize_boolean(t):
         if kind == "(":
@@ -2628,11 +2789,31 @@ _SYNTAX_REASONS: dict[str, dict[str, str]] = {
         "fr": "Un guillemet double n'a pas son pendant : la proposition retire le dernier, que la "
               "recherche ignore de toute façon.",
     },
+    "single_quotes": {
+        "en": "Phrases in single quotes ('...'): {n}. The search reads them as phrases, but "
+              "PubMed and the other databases only know double quotes: the proposal puts "
+              "double quotes.",
+        "fr": "Phrases entre apostrophes ('...') : {n}. La recherche les lit comme des phrases, "
+              "mais PubMed et les autres bases ne connaissent que les guillemets doubles : la "
+              "proposition met des guillemets doubles.",
+    },
+    "unpaired_single_quote": {
+        "en": "Single quotes without a partner at the edge of a word (as in Monkeypox'): {n}. "
+              "The search ignores them; the proposal removes them. An apostrophe inside a word "
+              "(Men's) is kept.",
+        "fr": "Apostrophes sans leur pendant au bord d'un mot (comme dans Monkeypox') : {n}. La "
+              "recherche les ignore ; la proposition les retire. Une apostrophe dans un mot "
+              "(Men's) reste.",
+    },
     "unmatched_closing_parenthesis": {
-        "en": "Closing parentheses without an opening one: {n}. The search stops reading at the "
-              "first one and ignores what follows; the proposal removes them.",
-        "fr": "Parenthèses fermantes sans ouvrante : {n}. La recherche s'arrête de lire à la "
-              "première et ignore la suite ; la proposition les retire.",
+        "en": "Closing parentheses without an opening one: {n}. The search reads each one as "
+              "closing a group that starts at the beginning of the query, so nothing after it "
+              "is lost; the proposal writes that grouping out. Check that it is the one you "
+              "meant.",
+        "fr": "Parenthèses fermantes sans ouvrante : {n}. La recherche lit chacune comme la fin "
+              "d'un groupe ouvert au début de la requête, et rien de ce qui suit n'est perdu ; "
+              "la proposition écrit ce groupement. Vérifiez que c'est bien celui que vous "
+              "vouliez.",
     },
     "unclosed_parenthesis": {
         "en": "Opening parentheses never closed: {n}. The proposal closes them at the end of "
@@ -2872,7 +3053,7 @@ def _strategy_without_model(query: str) -> dict | None:
     requête telle quelle en mode dégradé, comme lui. None quand seul le modèle la donnerait.
 
     La première moitié de `_generate_search_strategy`, qui la lit d'abord : le plan et le
-    panneau en direct, qui ne coûtent rien, traduisent une facette OU par cette fonction
+    panneau en direct, qui ne coûtent rien, traduisent une facette par cette fonction
     (`_federated_queries`) et lisent donc la traduction que la recherche enverra."""
     _strict = _is_boolean_strategy(query)
     _cache_key = _strategy_cache_key(query, _strict)
@@ -3288,7 +3469,7 @@ def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
     except Exception as _e:                                  # noqa: BLE001 - the save stands
         logger.warning(f"put_search_strategy cache {scenario_id}: {_e}")
     check = _boolean_syntax_check(general)
-    # The plan the next search will follow, OR facets included: the one the strategy tab
+    # The plan the next search will follow, facets included: the one the strategy tab
     # reads afterwards (`get_source_query_plan`).
     fed = _federated_queries(row, general, pubmed)
     out = _source_plan_payload(fed["general"], pubmed=fed["pubmed"])
@@ -3311,9 +3492,16 @@ def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
     return out
 
 
+#: Le plus long texte dont l'écran de recherche demande la question : l'expression
+#: COMPLÈTE d'une recherche multi-facettes (`combinedQueryText`), quatre stratégies collées
+#: de la longueur maximale. Le plafond d'une seule (8 000) refusait d'un 422 la question
+#: d'une recherche à plusieurs facettes longues, qui partait alors sans question.
+SCORING_QUESTION_INPUT_MAX_CHARS = 4 * SEARCH_STRATEGY_MAX_CHARS
+
+
 class ScoringQuestionProposalIn(BaseModel):
-    # Même plafond que la stratégie : c'est une stratégie collée qu'on rend en phrase.
-    query: str = Field(..., min_length=1, max_length=SEARCH_STRATEGY_MAX_CHARS)
+    # C'est une stratégie collée qu'on rend en phrase, ou l'expression complète de facettes.
+    query: str = Field(..., min_length=1, max_length=SCORING_QUESTION_INPUT_MAX_CHARS)
 
 
 @app.post("/scoring-question")
@@ -3403,7 +3591,13 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
                       "quand même."))
     asked = payload.question
     if asked is None:
-        question = _generate_scoring_question(general)
+        # Une recherche multi-facettes : la question de TOUTES ses facettes, avec leurs
+        # opérateurs (`_combined_query_text`), comme au premier populate. `general` n'est
+        # que la stratégie de la première.
+        _facets = _normalize_sub_queries(row.get("sub_queries"))
+        question = _generate_scoring_question(
+            _combined_query_text(row.get("query"), _facets, row.get("combinator"))
+            if len(_facets) >= 2 else general)
         if not question:
             raise HTTPException(
                 status_code=503,
@@ -3606,7 +3800,7 @@ def _url_source_fits_whole(name: str, rendered: str) -> bool:
 #: copies drifted: the panel gave PubMed the raw boolean where the search gives it the
 #: portable one, and the plan showed OpenAlex an operator-capped reduction that the search
 #: never sends. The boolean they are handed is one too: `_federated_queries`, the strategy
-#: widened with the scenario's OR facets as the populate widens it (the plan and the panel
+#: folded with the scenario's facets as the populate folds it (the plan and the panel
 #: used to read the main boolean alone). `tests/test_the_live_panel_says_what_it_did.py`
 #: runs the populate and pins what it sends against the plan's route and the panel's route.
 def pubmed_source_query(boolean: str, pubmed: str | None = None) -> str:
@@ -3615,9 +3809,14 @@ def pubmed_source_query(boolean: str, pubmed: str | None = None) -> str:
     portable boolean (field tags stripped) when that is a real boolean the variant does not
     already contain. The search's recall fix: a MeSH variant alone found 35 records where
     the same boolean pasted on PubMed's site found 306. Whatever the length: eutils takes a
-    long query in a POST body. PURE."""
-    pm = pubmed or boolean or ""
-    portable = " ".join(_strip_field_tags(boolean or "").split())
+    long query in a POST body.
+
+    Both halves as the search READS them (`_boolean_as_read`): a phrase in single quotes is
+    sent in double quotes, the only phrase syntax PubMed knows, and an unbalanced
+    parenthesis is balanced the way the local re-match reads it, so PubMed and the library
+    answer the same query. A well-formed strategy is sent character for character. PURE."""
+    pm = _boolean_as_read(pubmed or boolean or "")
+    portable = _portable_boolean(boolean or "")
     if portable and _looks_boolean(portable) and pm and portable not in pm:
         return f"({pm}) OR ({portable})"
     return pm
@@ -3662,7 +3861,7 @@ def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
 
     `plain` is the keyword bag of the caller (the populate's falls back on the typed query).
     PURE."""
-    portable = " ".join(_strip_field_tags(boolean or "").split())
+    portable = _portable_boolean(boolean or "")
     if plain is None:
         plain = _plain_keywords(boolean or "") or (boolean or "").strip()
     if not (portable and _looks_boolean(portable)):
@@ -3703,7 +3902,7 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
     from .sources import pubmed_year_bounds  # lazy: sources is loaded after this module
     boolean = (boolean or "").strip()
     pubmed = (pubmed or "").strip() or boolean
-    portable = " ".join(_strip_field_tags(boolean).split())
+    portable = _portable_boolean(boolean)
     plain = _plain_keywords(boolean) or boolean
     no_preprints = excludes_preprints(filters)
     lo, hi = pubmed_year_bounds(filters)
@@ -3758,7 +3957,7 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
     PURE: no network, no database, no model."""
     from .sources import EPMC_POST_ABOVE_ENCODED  # lazy: sources is loaded after this module
     out: list[dict] = []
-    portable = " ".join(_strip_field_tags(boolean or "").split())
+    portable = _portable_boolean(boolean or "")
     real = bool(portable) and _looks_boolean(portable)
     clean = _clean_boolean(portable) if real else ""
     # The keyword bag, rendered once: up to six sources can fall back to it.

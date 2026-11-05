@@ -52,6 +52,7 @@ from .search import (
     _boolean_to_s2,
     _count_operators,
     _clean_boolean,
+    _combined_query_text,
     _dedup_scenario_links,
     _facet_ops,
     _facets_intersect,
@@ -76,9 +77,10 @@ from .search import (
     _strategy_to_store,
     source_counters,
     source_record_keys,
-    _strip_field_tags,
+    _boolean_as_read,
+    _portable_boolean,
     _tokenize_boolean,
-    _widen_boolean_for_or_facets,
+    _fold_facets_for_federation,
     europepmc_source_query,
     openalex_source_query,
     pubmed_source_query,
@@ -3180,8 +3182,9 @@ def _run_user_scenario_populate(
         _pubmed_q = query
         # Recherche multi-sous-requêtes : l'appartenance au corpus est l'union /
         # l'intersection des ensembles locaux de chaque sous-requête. La fédération
-        # live reste pilotée par la stratégie booléenne de la requête synthétisée
-        # (elle ne fait qu'ENRICHIR la base ; l'appartenance est recalculée après).
+        # live part de la stratégie booléenne de la facette principale, pliée ensuite avec
+        # chaque autre facette (ci-dessous) ; elle ne fait qu'ENRICHIR la base,
+        # l'appartenance est recalculée après.
         _sub_queries: list[dict] = []
         _combinator = "union"
         try:
@@ -3220,21 +3223,30 @@ def _run_user_scenario_populate(
             # est la requête au caractère près, et une question posée en langage naturel
             # EST déjà la question. La régénérer depuis sa traduction booléenne ferait un
             # aller-retour qui ne peut que perdre ce que le relecteur a écrit.
-            ensure_scoring_question(scenario_id, query)
+            # Multi-facettes : TOUTES les facettes avec leurs opérateurs, l'expression que
+            # l'écran montre. `query` n'est que la première : la revue MPOX de l'ISS (quatre
+            # facettes jointes par ET) a reçu une question sur la perception du risque et
+            # les comportements sexuels, sans MPOX ni transmission, et chaque article a été
+            # classé contre elle.
+            ensure_scoring_question(scenario_id, _combined_query_text(query, _sub_queries, _combinator))
         except Exception as _qe:                             # noqa: BLE001 - jamais bloquant
             logger.warning(f"Populate {scenario_id} question de scoring: {_qe}")
-        # Facettes UNIES (OU) d'une recherche multi-facettes : fédérées AUSSI, en
-        # élargissant les requêtes live (« principal OR facette »). Les facettes ET
-        # restent re-matchées localement (sous-ensemble du principal). Le plan et le
-        # panneau en direct élargissent de même, sans le modèle (`_federated_queries`).
+        # Les autres facettes d'une recherche multi-facettes, pliées dans les requêtes live
+        # avec leur opérateur, dans l'ordre du fold (`_fold_facets_for_federation`) : une
+        # facette OU élargit (« principal OR facette »), une facette ET restreint
+        # (« principal AND facette »), et les bases reçoivent la recherche entière au lieu
+        # de la première facette seule, tronquée à leur plafond. Les notices restent
+        # ré-appariées localement dès qu'une facette est ET (`_facets_intersect`). Le plan
+        # et le panneau en direct plient de même, sans le modèle (`_federated_queries`).
         if _sub_queries:
             try:
-                _boolean, _pubmed_q, _n_or = _widen_boolean_for_or_facets(_boolean, _pubmed_q, _sub_queries, _combinator,
-                                                                          skipped=_facets_skipped)
-                if _n_or:
-                    logger.info(f"Populate {scenario_id}: fédération élargie à {_n_or} facette(s) OU - {_boolean[:160]!r}")
+                _boolean, _pubmed_q, _n_facets = _fold_facets_for_federation(
+                    _boolean, _pubmed_q, _sub_queries, _combinator, skipped=_facets_skipped)
+                if _n_facets:
+                    logger.info(f"Populate {scenario_id}: fédération pliée avec {_n_facets} facette(s) - "
+                                f"{_boolean[:160]!r}")
             except Exception as _we:                      # noqa: BLE001
-                logger.warning(f"Populate {scenario_id} facettes OU: {_we}")
+                logger.warning(f"Populate {scenario_id} facettes: {_we}")
         # Variante par type de source (comme le font déjà les _live_fetch_*) :
         #  - _pubmed_q : booléen MeSH → sources proxyfiées PubMed (eutils)
         #  - _boolean  : booléen général → API qui acceptent les opérateurs (EuropePMC)
@@ -3254,7 +3266,8 @@ def _run_user_scenario_populate(
         # de production : les tags coutaient 99,9 % du rappel de cette source. Écrite par
         # `europepmc_source_query` (`epmc_query`), que le plan et le panneau lisent aussi.
         _epmc_q = europepmc_source_query(_boolean)
-        _portable_bool = " ".join(_strip_field_tags(_boolean).split())
+        # Lu comme la recherche le lit (apostrophes, parenthèses orphelines), sans les tags.
+        _portable_bool = _portable_boolean(_boolean)
         _bool_is_real = bool(_portable_bool) and _looks_boolean(_portable_bool)
         # La forme PROPRE du booléen entier pour les API qui le reçoivent dans une URL
         # (OpenAlex, DOAJ, CORE, ClinicalTrials.gov) : rendue depuis l'arbre, guillemets
@@ -3560,8 +3573,13 @@ def _run_user_scenario_populate(
     _fetcher_outcome: dict[str, str] = {}
     # Le booléen fédéré entre dans la clé : c'est lui que les bases ont reçu, pas la
     # question saisie (cf. `_source_query_hash`). `_boolean` est ici celui d'après
-    # l'élargissement aux facettes OU, donc exactement ce qui part.
-    _qhash = _source_query_hash(query, filters, max_results, mode=_search_mode, boolean=_boolean)
+    # le pli des facettes (OU et ET), donc exactement ce qui part. Lu comme la recherche
+    # le lit (`_boolean_as_read`) : une chaîne collée aux parenthèses ou apostrophes
+    # orphelines part désormais entière, et la clé change avec elle, sans quoi un nouveau
+    # passage rejouerait les réponses de l'ancienne lecture tronquée. Une chaîne bien
+    # formée garde sa clé, et son cache.
+    _qhash = _source_query_hash(query, filters, max_results, mode=_search_mode,
+                                boolean=_boolean_as_read(_boolean))
     if include_live:
         _set_phase("federation")
         # Garde-temps : passé ce délai, les boucles de pagination des sources lentes
