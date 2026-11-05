@@ -36,7 +36,8 @@ from sqlalchemy import text
 from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key
 from .double_blind import (_kappa_stats, _learning, _normalise_reviewer_code,
                            _reviewer_index_for_code, _reviewer_index_lookup, _write_ars_screening)
-from .scenario_store import _get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql
+from .scenario_store import (_get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
+                             relevance_order_sql)
 
 #: The two stages, as the exports and the interface name them.
 STAGE_TITLE_ABSTRACT = "title_abstract"
@@ -291,8 +292,9 @@ def fulltext_counts(conn, scenario_id: str, threshold: float = 0.0) -> dict[str,
     """The stage's figures: records in it, decided included or excluded, awaiting a vote or
     an arbitration, and the exclusions by reason code in the hierarchy's order.
     `excluded_on_link` counts the exclusions written on the link (the title-and-abstract
-    figures count them as included there), split at `threshold` like PRISMA's manual curation:
-    `excluded_on_link_preselected` (above it, with an abstract), the rest rescued by hand."""
+    figures count them as included there), and `excluded_on_link_rescued` those of them that
+    PRISMA's manual curation counts as rescued by hand (below `threshold`, or without an
+    abstract: its `manually_rescued` predicate); the others passed the threshold."""
     row = conn.execute(text(f"""
         SELECT COUNT(*) AS assessed,
                COUNT(*) FILTER (WHERE ft.final_status = 'included') AS included,
@@ -300,8 +302,8 @@ def fulltext_counts(conn, scenario_id: str, threshold: float = 0.0) -> dict[str,
                COUNT(*) FILTER (WHERE ft.final_status = 'excluded'
                                   AND ars.screening_status = 'excluded') AS excluded_on_link,
                COUNT(*) FILTER (WHERE ft.final_status = 'excluded' AND ars.screening_status = 'excluded'
-                                  AND COALESCE(ars.similarity_score, 0) >= :thr
-                                  AND {has_abstract_sql('d')}) AS excluded_on_link_preselected,
+                                  AND (COALESCE(ars.similarity_score, 0) < :thr
+                                       OR NOT {has_abstract_sql('d')})) AS excluded_on_link_rescued,
                COUNT(*) FILTER (WHERE ft.reviewer_1_status IS NOT NULL
                                   AND ft.reviewer_2_status IS NOT NULL
                                   AND ft.reviewer_1_status <> ft.reviewer_2_status
@@ -405,7 +407,7 @@ def get_fulltext_queue(scenario_id: str, reviewer_code: str, limit: int = 25) ->
             WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE
               AND ars.screening_status = 'included'
               AND ft.{col} IS NULL AND ft.final_status IS NULL
-            ORDER BY ars.similarity_score DESC NULLS LAST, d.id
+            ORDER BY {relevance_order_sql('d', 'ars')}
             LIMIT :lim
         """), {"sid": scenario_id, "lim": max(1, min(int(limit), 200))}).mappings().all()
     remaining = int(page[0]["remaining"]) if page else 0

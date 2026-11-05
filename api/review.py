@@ -255,11 +255,11 @@ def get_user_scenario_prisma(
     _ft = fulltext_prisma(scenario_id, eff_threshold)
     if _ft:
         _moved = int(_ft.get("excluded_on_link") or 0)
-        _moved_pre = int(_ft.get("excluded_on_link_preselected") or 0)
+        _moved_rescued = int(_ft.get("excluded_on_link_rescued") or 0)
         man_included += _moved
         man_excluded = max(0, man_excluded - _moved)
-        man_vetoed = max(0, man_vetoed - _moved_pre)
-        _ta_rescued = man_rescued + (_moved - _moved_pre)
+        man_vetoed = max(0, man_vetoed - (_moved - _moved_rescued))
+        _ta_rescued = man_rescued + _moved_rescued
     else:
         _ta_rescued = man_rescued
 
