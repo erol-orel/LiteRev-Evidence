@@ -366,6 +366,9 @@ export const en: Translations = {
   errors: {
     // The refusals the API names by a code (api/core.py, `coded`): the sentence is ours.
     api: {
+      clustering_running: "The clustering is being recomputed for this scenario: the groups shown are the old ones. Wait until it finishes, then redo the selection on the new groups.",
+      clustering_missing: "No clustering yet for this scenario: open the Clusters tab to compute it, then try again.",
+      clustering_stale: "The clustering on screen describes the corpus as it was (built on {built}; the corpus changed on {moved}), so its group numbers no longer match. Click Recompute in the Clusters tab, then redo the selection on the new groups.",
       no_model_spec: "No model specification: generate and validate the Variables & Model first.",
       no_dataset: "No dataset connected: upload a CSV or XLSX first.",
       predict_rows_expected: "The expected body is {\"rows\": [ {variable: value, ...} ]}.",
@@ -885,7 +888,7 @@ export const en: Translations = {
       complete: "Everything this scenario should hold is there and current.",
       todo: "{n} outputs are missing, partial or older than the corpus.",
       priced: "{n} of them read every paper, so they cost one model call per paper.",
-      note: "Measured over the {relevant} relevant articles of the {corpus} in the corpus. Read only: nothing is started from here.",
+      note: "Measured over the {relevant} relevant articles of the {corpus} in the corpus. Opening this panel starts nothing; only the \"Rebuild\" buttons below start work.",
       read: "{n} papers of {of} have been read: the others were read too and carry no such fact.",
       footer: "An output may be old. It must never be absent: a stale one is still served, with the date it was built. \"Without object\" means there is nothing yet for it to read, and \"not for this review\" means a literature review has no model.",
       state: {
