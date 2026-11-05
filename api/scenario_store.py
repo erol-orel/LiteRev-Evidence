@@ -1337,6 +1337,8 @@ SCENARIO_CHILD_TABLES = (
     "scenario_reviewer",
     "double_blind_audit",
     "double_blind_suggested",
+    # The full-text votes of the double blind (api/fulltext_stage.py).
+    "fulltext_screening",
     "alert_subscriptions",
     "situation_report_scenarios",
     # Les décisions sur les observations extraites, propres au scénario depuis le

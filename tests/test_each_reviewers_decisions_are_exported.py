@@ -154,48 +154,58 @@ def test_the_workbook_puts_each_reviewer_side_by_side(scenario):
     assert list(sheets) == ["Decisions", "Votes", "Agreement", "About"]
 
     header, rows = _table(sheets["Decisions"])
-    voters = [f"Reviewer {i}: {c}" for i in (1, 2) for c in ("decision", "reason", "date")]
+    voters = [f"Reviewer {i}: {stage} {c}" for stage in ("title_abstract", "full_text")
+              for i in (1, 2) for c in ("decision", "reason", "date")]
     assert header == [*X.RECORD_COLUMNS, *voters, *X.FINAL_COLUMNS]
-    by_id = {row["id"]: row for row in rows}
-    # Only the records that bear a decision; the id is the corpus export's.
+    assert header[0] == "ID"
+    by_id = {int(row["ID"][2:]): row for row in rows}
+    # Only the records that bear a decision, named LR and their number.
     assert sorted(by_id) == sorted(d for d in DOCS if d != UNDECIDED)
+    assert by_id[AGREE]["ID"] == f"LR{AGREE}"
     agree = by_id[AGREE]
     assert (agree["doi"], agree["pmid"], agree["title"], agree["year"], agree["source"]) == \
         (f"10.5555/decx.{AGREE}", str(AGREE), f"Paper {AGREE}", 2024, "pubmed")
-    assert (agree["stratum"], agree["Reviewer 1: decision"], agree["Reviewer 2: decision"]) == \
+    TA1, TA2 = "Reviewer 1: title_abstract", "Reviewer 2: title_abstract"
+    assert (agree["stratum"], agree[f"{TA1} decision"], agree[f"{TA2} decision"]) == \
         ("relevant", "included", "included")
-    assert agree["Reviewer 1: date"] and agree["Reviewer 2: date"]
+    assert agree[f"{TA1} date"] and agree[f"{TA2} date"]
+    # No full-text vote yet: the full-text columns are empty.
+    assert agree["Reviewer 1: full_text decision"] is None and agree["full_text_decision"] is None
     # An agreement is decided by the vote that completed the pair.
-    assert (agree["conflict"], agree["final_decision"], agree["decided_by"]) == ("no", "included", "Reviewer 2")
+    assert (agree["title_abstract_conflict"], agree["final_decision"], agree["decided_by"]) == \
+        ("no", "included", "Reviewer 2")
     conflict = by_id[CONFLICT]
-    assert (conflict["Reviewer 2: decision"], conflict["Reviewer 2: reason"]) == ("excluded", "wrong outcome")
+    assert (conflict[f"{TA2} decision"], conflict[f"{TA2} reason"]) == ("excluded", "wrong outcome")
     # The arbitration is Alice's, who is reviewer 1: the same code for her vote and her decision.
-    assert (conflict["conflict"], conflict["final_decision"], conflict["decided_by"]) == ("yes", "included", "Reviewer 1")
+    assert (conflict["title_abstract_conflict"], conflict["final_decision"], conflict["decided_by"]) == \
+        ("yes", "included", "Reviewer 1")
     assert conflict["final_notes"] == "Reported the outcome in a table"
-    assert (by_id[BOTH_OUT]["Reviewer 1: reason"], by_id[BOTH_OUT]["final_decision"]) == ("wrong population", "excluded")
-    assert by_id[AUDIT]["stratum"] == "audit" and by_id[AUDIT]["conflict"] == "yes"
-    assert by_id[SUGGESTED]["stratum"] == "suggested" and by_id[SUGGESTED]["Reviewer 2: decision"] is None
+    assert (by_id[BOTH_OUT][f"{TA1} reason"], by_id[BOTH_OUT]["final_decision"]) == ("wrong population", "excluded")
+    assert by_id[AUDIT]["stratum"] == "audit" and by_id[AUDIT]["title_abstract_conflict"] == "yes"
+    assert by_id[SUGGESTED]["stratum"] == "suggested" and by_id[SUGGESTED][f"{TA2} decision"] is None
     # Outside the queue: a decision by hand, its reason and its author, coded alike.
     hand = by_id[BY_HAND]
-    assert (hand["stratum"], hand["Reviewer 1: decision"], hand["Reviewer 2: decision"]) == ("outside_queue", None, None)
+    assert (hand["stratum"], hand[f"{TA1} decision"], hand[f"{TA2} decision"]) == ("outside_queue", None, None)
     assert (hand["final_decision"], hand["final_reason"], hand["decided_by"]) == \
         ("excluded", "not a primary study", "Reviewer 2")
     assert hand["decided_on"]
     dup = by_id[DUP]
-    assert (dup["duplicate_of"], dup["final_reason"], dup["decided_by"]) == (AGREE, "duplicate", "Reviewer 1")
+    assert (dup["duplicate_of"], dup["final_reason"], dup["decided_by"]) == (f"LR{AGREE}", "duplicate", "Reviewer 1")
     assert agree["duplicate_of"] is None
 
     vheader, votes = _table(sheets["Votes"])
     assert vheader == list(X.VOTES_SHEET_COLUMNS)
     assert len(votes) == 9                         # four pairs and one single vote
-    assert [(v["reviewer"], v["decision"]) for v in votes if v["id"] == CONFLICT] == \
-        [("Reviewer 1", "included"), ("Reviewer 2", "excluded")]
-    assert {v["stratum"] for v in votes if v["id"] == AUDIT} == {"audit"}
+    assert [(v["stage"], v["reviewer"], v["decision"]) for v in votes if v["ID"] == f"LR{CONFLICT}"] == \
+        [("title_abstract", "Reviewer 1", "included"), ("title_abstract", "Reviewer 2", "excluded")]
+    assert {v["stratum"] for v in votes if v["ID"] == f"LR{AUDIT}"} == {"audit"}
 
     about = dict((row[0], row[1]) for row in sheets["About"][1:])
     assert about["Scenario"] == "Decisions" and about["Query"] == "avian influenza"
-    assert about["Records"] == 7 and about["Votes"] == 9 and about["Conflicts (pairs whose votes differ)"] == 2
-    assert about["Records decided outside the double-blind queue"] == 2
+    assert about["Records"] == 7 and about["Title-and-abstract votes"] == 9
+    assert about["Title-and-abstract conflicts (pairs whose votes differ)"] == 2
+    assert about["Records decided outside the title-and-abstract queue"] == 2
+    assert about["Full-text votes"] == 0 and "LR" in about["Record identifier"]
     assert "votes" in about["Reviewer 1"] and "votes" in about["Reviewer 2"]
     assert "Column: decided_by" in about and "Abstracts" in about
     # No abstract, and nothing that names a reviewer.
@@ -208,8 +218,10 @@ def test_the_workbook_puts_each_reviewer_side_by_side(scenario):
 def test_the_agreement_sheet_is_the_panels_kappa(scenario):
     panel = scenario.get(f"/user-scenarios/{SID}/double-blind/kappa", headers=HA).json()
     _, rows = _table(_workbook(_export(scenario, "xlsx").content)["Agreement"])
-    by_stratum = {row["stratum"]: row for row in rows}
-    assert list(by_stratum) == ["relevant", "suggested", "audit", "overall"]
+    assert [(row["stage"], row["stratum"]) for row in rows] == [
+        ("title_abstract", "relevant"), ("title_abstract", "suggested"), ("title_abstract", "audit"),
+        ("title_abstract", "overall"), ("full_text", "overall")]
+    by_stratum = {row["stratum"]: row for row in rows if row["stage"] == "title_abstract"}
     for name, mine in (("relevant", "relevant"), ("suggested", "suggested"), ("audit_sample", "audit")):
         s = panel["strata"][name]
         row = by_stratum[mine]
@@ -228,18 +240,18 @@ def test_the_csv_is_the_votes_with_the_final_decision_on_each_row(scenario):
     assert r.status_code == 200, r.text[:300]
     assert r.headers["content-type"].startswith("text/csv")
     body = r.content.decode("utf-8")
-    assert body.startswith("﻿id,")              # no comment line before the header
+    assert body.startswith("﻿ID,")              # no comment line before the header
     header, *rows = list(csv.reader(io.StringIO(body.lstrip("﻿"))))
     assert tuple(header) == X.CSV_COLUMNS
     rows = [dict(zip(header, row, strict=True)) for row in rows]
     assert len(rows) == 9 + 2                          # nine votes, two records without one
-    conflict = [row for row in rows if row["id"] == str(CONFLICT)]
-    assert [(row["reviewer"], row["decision"], row["reason"]) for row in conflict] == \
-        [("Reviewer 1", "included", ""), ("Reviewer 2", "excluded", "wrong outcome")]
-    assert {(row["conflict"], row["final_decision"], row["decided_by"]) for row in conflict} == \
+    conflict = [row for row in rows if row["ID"] == f"LR{CONFLICT}"]
+    assert [(row["stage"], row["reviewer"], row["decision"], row["reason"]) for row in conflict] == \
+        [("title_abstract", "Reviewer 1", "included", ""), ("title_abstract", "Reviewer 2", "excluded", "wrong outcome")]
+    assert {(row["title_abstract_conflict"], row["final_decision"], row["decided_by"]) for row in conflict} == \
         {("yes", "included", "Reviewer 1")}
-    (hand,) = [row for row in rows if row["id"] == str(BY_HAND)]
-    assert (hand["reviewer"], hand["decision"], hand["stratum"]) == ("", "", "outside_queue")
+    (hand,) = [row for row in rows if row["ID"] == f"LR{BY_HAND}"]
+    assert (hand["stage"], hand["reviewer"], hand["decision"], hand["stratum"]) == ("", "", "", "outside_queue")
     assert (hand["final_decision"], hand["final_reason"], hand["decided_by"]) == \
         ("excluded", "not a primary study", "Reviewer 2")
     for word in IDENTIFYING + ("Abstract text",):

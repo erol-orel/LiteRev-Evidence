@@ -860,6 +860,13 @@ def change_user_scenario_double_blind_decision(
         if before["my_status"] is None:
             raise HTTPException(status_code=409,
                                 detail="Aucune décision de ce relecteur sur cet article : votez d'abord.")
+        # Read in full since (api/fulltext_stage.py): the title-and-abstract pair it was
+        # retained on can no longer be settled again, or it would write over the full-text
+        # decision on the link.
+        from .fulltext_stage import has_fulltext_votes
+        if has_fulltext_votes(conn, scenario_id, payload.article_id):
+            raise HTTPException(status_code=409, detail=(
+                "This record has full-text votes: its title-and-abstract votes no longer change."))
         # `undecided` efface le vote : l'article revient dans la file de ce relecteur.
         # `pending` est un vote à part entière (le « peut-être » d'un screening), qui sort
         # l'article de la file sans le trancher.

@@ -438,7 +438,8 @@ _CARRIED_COLUMNS = (
 #: pas dans ce scénario. (table, action inscrite au journal des liens)
 _SCENARIO_ROW_TABLES = (("scenario_additions", "addition_moved"),
                         ("double_blind_audit", "audit_moved"),
-                        ("double_blind_suggested", "suggested_moved"))
+                        ("double_blind_suggested", "suggested_moved"),
+                        ("fulltext_screening", "fulltext_moved"))
 
 #: Le journal de ce qui n'est pas un lien de scénario : une colonne recopiée ('field', son nom),
 #: un morceau de texte intégral déplacé ('document_chunk', son id), une relecture d'extraction

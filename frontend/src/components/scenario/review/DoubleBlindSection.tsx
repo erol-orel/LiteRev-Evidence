@@ -16,6 +16,7 @@ import { withQueued, withoutQueued } from "../../../lib/doubleBlindQueue";
 import { actorLabel } from "../../../lib/actor";
 import { KeyedDownloadLink } from "../../KeyedDownloadLink";
 import { LoadingSpinner, SectionHeader } from "../shared";
+import { FullTextStage } from "./FullTextStage";
 
 // ─── Section: Double-aveugle Screening + Kappa ────────────────────────────────
 
@@ -69,6 +70,9 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   const [showDecisions, setShowDecisions] = React.useState(false);
 
   // Reviewer identity system
+  // The screening stage shown: the title-and-abstract double blind, or the full-text stage
+  // of the records it retained (api/fulltext_stage.py). Same reviewers, same codes.
+  const [stage, setStage] = React.useState<"title_abstract" | "full_text">("title_abstract");
   const [reviewerCode, setReviewerCode] = React.useState<string>(
     () => localStorage.getItem(REVIEWER_CODE_KEY) ?? ''
   );
@@ -295,6 +299,22 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
         </div>
       )}
 
+      {/* The stage: title and abstract, or the full text of what they retained. */}
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("scenarioDetail.fullText.stageSwitch")}>
+        {(["title_abstract", "full_text"] as const).map(st => (
+          <button key={st} type="button" aria-pressed={stage === st} onClick={() => setStage(st)}
+            className={`rounded-full border px-3 py-1 text-[10px] font-semibold transition ${
+              stage === st ? "border-brand-500/40 bg-brand-500/20 text-brand-200"
+                           : "border-white/10 bg-white/5 text-white/55 hover:bg-white/10"}`}>
+            {t(st === "full_text" ? "scenarioDetail.fullText.stageFullText" : "scenarioDetail.fullText.stageTitleAbstract")}
+          </button>
+        ))}
+      </div>
+
+      {/* The record of every decision, for the review's deposit: one file, reviewers coded. */}
+      <ReviewerDecisionsExport scenarioId={scenarioId} />
+
+      {stage === "full_text" ? <FullTextStage scenarioId={scenarioId} reviewerCode={reviewerCode} /> : (<>
       {/* Score Kappa. Les chiffres de tête sont ceux du sous-ensemble pertinent : ils
           ne mesurent l'accord que sur ce que la machine a retenu, et le panneau le dit. */}
       {kappa && (
@@ -399,9 +419,6 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
           )}
         </div>
       )}
-
-      {/* The record of every decision, for the review's deposit: one file, reviewers coded. */}
-      <ReviewerDecisionsExport scenarioId={scenarioId} />
 
       {/* ── Le lot à juger ──────────────────────────────────────────────────
           Il n'existait aucun moyen de voter : les deux seuls boutons du panneau
@@ -638,6 +655,7 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
           </div>
         </div>
       )}
+      </>)}
     </div>
   );
 }

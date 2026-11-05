@@ -27,6 +27,8 @@ MODULES = (
     "clustering",
     "knowledge_graph",
     "double_blind",
+    # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
+    "fulltext_stage",
     "alerts",
     "scenarios",
     "pipeline",

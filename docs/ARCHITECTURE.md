@@ -64,8 +64,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  60,000 lines of Python in the `api` package, 54 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 258 routes (one per method and path of `main.app.routes`),
+  60,000 lines of Python in the `api` package, 55 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 263 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -335,7 +335,7 @@ erDiagram
   too. PICO fields are extracted once per article in the article's language and
   are not translated per toggle.
 
-> **Schema note (real, worth knowing):** the code creates 36 tables, and no single file
+> **Schema note (real, worth knowing):** the code creates 37 tables, and no single file
 > holds them all. A fresh database gets 33 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
@@ -360,6 +360,7 @@ erDiagram
 > | `double_blind_audit` | `api/double_blind.py` |
 > | `double_blind_suggested` | `api/double_blind.py` |
 > | `extraction_review` | `api/extraction_review.py` |
+> | `fulltext_screening` | `api/fulltext_stage.py` |
 > | `geo_nuts` | `api/schema_boot.py` |
 > | `literature_document` | `schema.sql` |
 > | `llm_usage` | `schema.sql`, `llm_usage.py` |
@@ -524,6 +525,7 @@ for the scripts, tools and tests.
 | `clustering` | clustering jobs, UMAP/HDBSCAN core (UMAP in a process of its own, `api/umap_projection.py`, outside `api.MODULES`), visualisation cache, per-language summaries, endpoints |
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
 | `double_blind` | double-blind decisions, conflicts, Cohen's kappa, `_write_ars_screening` (every screening decision goes through it); the queue follows `learned_score` once a model is trained |
+| `fulltext_stage` | the full-text stage of the double blind: the records retained at title and abstract read in full by the same two reviewers, their votes with a reason from a closed list (`fulltext_screening`), conflicts and arbitration, the kappa, and the full-text figures of PRISMA once the stage has a vote; an exclusion becomes the review's decision |
 | `alerts` | alert subscriptions, digests (the articles a scenario's links gained since the last one), SMTP |
 | `scenarios` | `user_scenarios` DDL, CRUD, folders, owners and user keys, detail, corpus endpoint, populate/pipeline launchers and job dicts (their status routes answer from the scenario's row when no job is in memory, after a restart), counts, activity, embedding status, model status, the failed sources and their reruns |
 | `pipeline` | `_run_user_scenario_populate` and its federation (`FederationRun`, the state the fetchers share, and one module-level fetcher per source, `FETCHERS`, each runnable alone with a run built by hand), `_run_user_scenario_full_pipeline` (launched by `POST /user-scenarios/{id}/pipeline`), the full-text download |
