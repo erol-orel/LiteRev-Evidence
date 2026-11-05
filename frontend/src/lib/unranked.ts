@@ -1,3 +1,4 @@
+import { localeOf } from "./formatDate";
 import type { UnrankedScoring } from "./api";
 
 /** The pauses the interface says entirely in its own language (`pause_kind`, from
@@ -15,7 +16,7 @@ const PAUSE_SENTENCES = new Map<string, string>([
 /** A dollar amount the way the interface's language writes it: "10,02" in French, as the
  *  rest of the French interface does ("AUC 0,585"), "10.02" in English. */
 function usd(amount: number, lang: string): string {
-  return amount.toLocaleString(lang === "fr" ? "fr-FR" : "en-US",
+  return amount.toLocaleString(localeOf(lang),
     { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 

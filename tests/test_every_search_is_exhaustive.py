@@ -22,6 +22,7 @@ from sqlalchemy import text
 
 import main
 from conftest import patch_app, app_client as _client, WRITE_HEADERS as HDR
+from frontend_sources import search_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SID = "usr-depthscreen01"
@@ -90,7 +91,7 @@ def test_no_mode_is_left_to_choose_or_to_read():
 
 
 def test_the_screen_offers_one_search_and_says_what_it_takes():
-    app = (ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+    app = search_page_source()
     for gone in ("exhaustiveSearch", 'name="search-depth"', "search.depthExhaustive", "search.depthStandard",
                  "standard_per_source", "exhaustive_per_source"):
         assert gone not in app, gone

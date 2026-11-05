@@ -29,6 +29,7 @@ from sqlalchemy import text
 import main
 from api.scenario_store import relevant_gate_sql, reviewer_decision_sql
 from conftest import patch_app
+from frontend_sources import scenario_page_source
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SID = "usr-keepprev-0001"
@@ -483,7 +484,7 @@ def test_a_search_that_kept_nothing_says_nothing_about_it():
 # ── the interface (source pinned) ────────────────────────────────────────────
 
 def test_the_card_says_how_many_were_kept_why_and_what_to_do():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "ident.kept_previous_links" in page and "ident.kept_reviewed_links" in page
     assert "scenarioDetail.prisma.keptPreviousNote" in page
     api_ts = (ROOT / "frontend" / "src" / "lib" / "api.ts").read_text(encoding="utf-8")

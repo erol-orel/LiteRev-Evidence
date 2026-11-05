@@ -34,6 +34,7 @@ from api.search import (
     _url_encoded_len,
     _widen_boolean_for_or_facets,
 )
+from frontend_sources import scenario_page_source
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -90,7 +91,7 @@ def test_an_or_facet_that_cannot_be_federated_is_listed():
 
 
 def test_the_card_names_the_facets_left_out_in_both_languages():
-    page = (ROOT / "frontend" / "src" / "components" / "ScenarioDetailPage.tsx").read_text(encoding="utf-8")
+    page = scenario_page_source()
     assert "ident.facets_skipped" in page and "prisma.facetsSkipped" in page
     for loc in ("fr", "en"):
         txt = (ROOT / "frontend" / "src" / "i18n" / "locales" / f"{loc}.ts").read_text(encoding="utf-8")

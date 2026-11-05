@@ -43,7 +43,7 @@ export function CrosstabPanel({ scenarioId, rows, cols, nameOf, onClear }: {
           {T("title").replace("{rows}", nameOf(rows)).replace("{cols}", nameOf(cols))}
         </h4>
         {grid?.complete && (
-          <p className="mt-0.5 text-[10px] leading-4 text-white/45">
+          <p className="mt-0.5 text-[10px] leading-4 text-muted">
             {T("population").replace("{n}", grid.n_both.toLocaleString())}
             {grid.n_rows_only + grid.n_cols_only > 0 && " " + T("oneSided")
               .replace("{rows}", grid.n_rows_only.toLocaleString())
@@ -60,7 +60,7 @@ export function CrosstabPanel({ scenarioId, rows, cols, nameOf, onClear }: {
         <ExportButton href={variablesCrosstabExportUrl(scenarioId, rows, cols, currentLang())}
           label={T("exportCsv")} title={T("exportHint")} disabled={!grid?.complete} />
         <button onClick={onClear} aria-label={T("clear")}
-          className="text-white/35 hover:text-white/80"><X size={12} /></button>
+          className="text-faint hover:text-white/80"><X size={12} /></button>
       </div>
     </div>
   );
@@ -79,7 +79,7 @@ export function CrosstabPanel({ scenarioId, rows, cols, nameOf, onClear }: {
     return (
       <div className="rounded-2xl border border-white/5 bg-white/[0.02] px-3 py-2.5 space-y-1">
         {head}
-        <p className="text-[10.5px] text-white/40">{t("common.loadingEllipsis")}</p>
+        <p className="text-[10.5px] text-muted">{t("common.loadingEllipsis")}</p>
       </div>
     );
   }
@@ -105,14 +105,14 @@ export function CrosstabPanel({ scenarioId, rows, cols, nameOf, onClear }: {
         <table className="border-collapse text-[10.5px]">
           <thead>
             <tr>
-              <th className="sticky left-0 z-10 bg-[rgb(var(--surface))] px-2 py-1 text-left font-normal text-white/35">
+              <th className="sticky left-0 z-10 bg-[rgb(var(--surface))] px-2 py-1 text-left font-normal text-faint">
                 {nameOf(rows)}
               </th>
               {grid.cols.map((c) => (
                 <th key={c.value} title={`${c.label} (${c.n})`}
                   className="max-w-[88px] px-1.5 py-1 text-left align-bottom font-normal text-white/55">
                   <span className="block truncate">{c.label}</span>
-                  <span className="font-mono text-[9px] text-white/30">{c.n}</span>
+                  <span className="font-mono text-[9px] text-faint">{c.n}</span>
                 </th>
               ))}
             </tr>
@@ -123,13 +123,13 @@ export function CrosstabPanel({ scenarioId, rows, cols, nameOf, onClear }: {
                 <th scope="row" title={`${r.label} (${r.n})`}
                   className="sticky left-0 z-10 max-w-[150px] bg-[rgb(var(--surface))] px-2 py-1 text-left font-normal">
                   <span className="block truncate text-white/80">{r.label}</span>
-                  <span className="font-mono text-[9px] text-white/30">{r.n}</span>
+                  <span className="font-mono text-[9px] text-faint">{r.n}</span>
                 </th>
                 {grid.cols.map((c) => {
                   const n = at(r.value, c.value);
                   return (
                     <td key={c.value}
-                      className={`px-1.5 py-1 text-center font-mono tabular-nums ${n ? "text-white/90" : "text-white/20"}`}
+                      className={`px-1.5 py-1 text-center font-mono tabular-nums ${n ? "text-white/90" : "text-faint"}`}
                       style={n ? { backgroundColor: `rgb(var(--c-brand-500) / ${0.12 + 0.55 * (n / max)})` } : undefined}>
                       {n || "."}
                     </td>
@@ -140,7 +140,7 @@ export function CrosstabPanel({ scenarioId, rows, cols, nameOf, onClear }: {
           </tbody>
         </table>
       </div>
-      <p className="text-[10px] leading-4 text-white/40">
+      <p className="text-[10px] leading-4 text-muted">
         {T("readAs").replace("{observed}", String(grid.pairs_observed))
           .replace("{shown}", String(grid.cells_shown))}
       </p>

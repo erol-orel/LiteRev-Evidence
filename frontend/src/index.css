@@ -27,7 +27,8 @@
 
   --text-primary:   rgb(var(--ink) / 0.92);
   --text-secondary: rgb(var(--c-forest-300));
-  --text-muted:     rgb(var(--c-forest-500));
+  /* La même encre que la classe `text-muted` : le mot veut dire une seule chose (WP-24). */
+  --text-muted:     rgb(var(--ink-muted));
 }
 
 body {
