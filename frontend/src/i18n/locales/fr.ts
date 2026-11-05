@@ -364,6 +364,9 @@ export const fr = {
   errors: {
     // Les refus que l'API nomme par un code (api/core.py, `coded`) : la phrase est d'ici.
     api: {
+      clustering_running: "Le clustering est en cours de recalcul pour ce scénario : les groupes affichés sont ceux d'avant. Attendez la fin du calcul, puis refaites la sélection sur les nouveaux groupes.",
+      clustering_missing: "Aucun clustering pour ce scénario : ouvrez l'onglet Clusters pour le calculer, puis réessayez.",
+      clustering_stale: "Le clustering affiché décrit le corpus d'avant (construit le {built}, le corpus a bougé le {moved}) : ses numéros de groupe ne correspondent plus. Cliquez sur Recalculer dans l'onglet Clusters, puis refaites la sélection sur les nouveaux groupes.",
       no_model_spec: "Aucune spécification de modèle : générez puis validez les Variables & Modèle.",
       no_dataset: "Aucun jeu de données branché : chargez d'abord un CSV ou un XLSX.",
       predict_rows_expected: "Le corps attendu est {\"rows\": [ {variable: valeur, ...} ]}.",
@@ -721,7 +724,7 @@ export const fr = {
     reset: "Réinitialiser",
     years: "Années",
     yearsHint:
-      "Appliquées à la recherche, sources en direct comprises. Une borne écarte aussi les articles sans année.",
+      "Appliquées à la recherche, sources en direct comprises. Les articles sans année sont gardés.",
     explainerPart1: "Écrivez votre sujet de recherche en langage naturel",
     explainerExample1: "(« prévision de la demande d'ambulances »)",
     explainerPart2: "ou en requête booléenne",
@@ -885,7 +888,7 @@ export const fr = {
       complete: "Tout ce que ce scénario devrait porter est là, et à jour.",
       todo: "{n} résultats manquent, sont partiels, ou sont plus vieux que le corpus.",
       priced: "{n} d'entre eux lisent chaque article : ils coûtent un appel de modèle par article.",
-      note: "Mesuré sur les {relevant} articles pertinents des {corpus} du corpus. Lecture seule : rien n'est lancé d'ici.",
+      note: "Mesuré sur les {relevant} articles pertinents des {corpus} du corpus. Ouvrir ce panneau ne lance rien ; seuls les boutons « Refaire » ci-dessous lancent un calcul.",
       read: "{n} articles sur {of} ont été lus : les autres ont été lus aussi et ne portent pas ce fait.",
       footer: "Un résultat peut être vieux. Il ne doit jamais être absent : un résultat périmé est quand même servi, avec la date à laquelle il a été construit. « Sans objet » veut dire qu'il n'a encore rien à lire, et « pas pour cette revue » qu'une revue de littérature n'a pas de modèle.",
       state: {
@@ -2461,6 +2464,8 @@ copyQuery: "Copier",
         narrowPlan: "{keep} des {relevant} articles pertinents gardés, {exclude} écartés.",
         narrowUnjudged: "{n} ne nomment aucun lieu qui se résout : rien ne peut les juger, ils sont gardés.",
         narrowApply: "Ne garder que ces pays",
+        narrowStrict: "Écarter aussi les articles qu'aucun lieu ne permet de juger : études mondiales ou multi-pays, sans lieu indiqué, lieux non reconnus, et articles pas encore extraits.",
+        narrowStrictCount: "{n} articles de plus seront écartés pour cette raison. Extrayez d'abord tous les articles pertinents, sinon certains seront écartés seulement parce qu'ils n'ont pas encore été lus.",
         narrowClear: "Effacer",
         narrowNeedsKey: "Restreindre le corpus demande la clé d'administration. Le lire, non.",
         narrowHint: "Les articles écartés sont exclus avec leur motif, que la PRISMA affiche et que l'onglet Corpus annule. Tous les panneaux lisent ensuite le corpus restreint.",

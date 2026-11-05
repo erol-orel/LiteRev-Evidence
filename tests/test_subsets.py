@@ -400,7 +400,10 @@ def test_a_second_narrowing_by_cluster_needs_the_clustering_recomputed_first(see
                    json={"clusters": [0, 1], "unassigned": "exclude"}, headers=HDR)
     again = _client().post(f"/user-scenarios/{SID}/subset/apply",
                            json={"clusters": [0]}, headers=HDR)
-    assert again.status_code == 404 and "clustering" in again.json()["detail"].lower()
+    detail = again.json()["detail"]
+    # Coded since 5 November 2026: the interface says it in its own language.
+    assert again.status_code == 404 and detail["code"] in ("clustering_stale", "clustering_missing")
+    assert "clustering" in detail["message"].lower()
 
 
 def test_narrowings_compound_and_the_state_lists_each_step(seeded):
@@ -567,7 +570,9 @@ def test_a_selection_without_a_clustering_cache_says_so_instead_of_emptying_the_
     with seeded.cursor() as cur:
         cur.execute("UPDATE scenario_settings SET clustering_json = NULL WHERE scenario_id = %s", (SID,))
     r = _client().post(f"/user-scenarios/{SID}/subset/preview", json={"clusters": [0]})
-    assert r.status_code == 404 and "clustering" in r.json()["detail"].lower()
+    detail = r.json()["detail"]
+    assert r.status_code == 404 and detail["code"] == "clustering_missing"
+    assert "clustering" in detail["message"].lower()
 
 
 def test_an_unknown_cluster_is_a_404_naming_the_ones_that_exist(seeded):
@@ -784,12 +789,16 @@ def test_the_geography_panel_offers_the_narrowing_in_both_languages():
 
     root = Path(__file__).resolve().parents[1]
     panel = (root / "frontend" / "src" / "components" / "GeographyPanel.tsx").read_text(encoding="utf-8")
-    assert "previewScenarioSubset(scenarioId, { countries: picked })" in panel
-    assert "applyScenarioSubset(scenarioId, { countries: picked })" in panel
+    sel = '{ countries: picked, unassigned: strict ? "exclude" : "keep" }'
+    assert f"previewScenarioSubset(scenarioId, {sel})" in panel
+    assert f"applyScenarioSubset(scenarioId, {sel})" in panel
+    # The strict option is off until ticked: a paper no place can judge is kept by default.
+    assert "React.useState(false);" in panel.split("const [strict, setStrict] =")[1][:30]
     assert 'setPicked(["EUROPE"])' in panel, "the one selection nobody assembles by hand"
 
     keys = ("narrowEurope", "narrowPick", "narrowPicked", "narrowPlan", "narrowUnjudged",
-            "narrowApply", "narrowClear", "narrowNeedsKey", "narrowHint", "narrowApplied")
+            "narrowApply", "narrowClear", "narrowNeedsKey", "narrowHint", "narrowApplied",
+            "narrowStrict", "narrowStrictCount")
     import re
     seen = {}
     for loc in ("fr", "en"):

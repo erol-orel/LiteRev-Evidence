@@ -40,6 +40,10 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
   const [plan, setPlan] = React.useState<SubsetPlan | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [narrowNote, setNarrowNote] = React.useState<string | null>(null);
+  // Strict: the papers no place can judge (a "global" review, several countries, no place,
+  // not extracted yet) are set aside too, instead of kept. Off by default: an absence of
+  // an answer is not an opinion, so the reviewer chooses it knowingly.
+  const [strict, setStrict] = React.useState(false);
   const toggle = (iso: string) =>
     setPicked((p) => (p.includes(iso) ? p.filter((x) => x !== iso) : [...p, iso]));
 
@@ -60,19 +64,19 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
     if (!picked.length) { setPlan(null); return; }
     let alive = true;
     setNarrowNote(null);
-    previewScenarioSubset(scenarioId, { countries: picked })
+    previewScenarioSubset(scenarioId, { countries: picked, unassigned: strict ? "exclude" : "keep" })
       .then((p) => { if (alive) setPlan(p); })
       .catch((e: Error) => { if (alive) { setPlan(null); setNarrowNote(e.message); } });
     return () => { alive = false; };
-  }, [scenarioId, picked]);
+  }, [scenarioId, picked, strict]);
 
   const applyNarrowing = async () => {
     if (!picked.length) return;
     setBusy(true); setNarrowNote(null);
     try {
-      const out = await applyScenarioSubset(scenarioId, { countries: picked });
+      const out = await applyScenarioSubset(scenarioId, { countries: picked, unassigned: strict ? "exclude" : "keep" });
       setNarrowNote(T("narrowApplied").replace("{n}", String(out.applied ?? out.exclude ?? 0)));
-      setPicked([]); setPlan(null);
+      setPicked([]); setPlan(null); setStrict(false);
       const [geo, st] = await load();
       setG(geo); setRegions(st.n_regions);
       onNarrowed?.();
@@ -172,9 +176,19 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
                     .replace("{keep}", plan.keep.toLocaleString())
                     .replace("{relevant}", plan.relevant.toLocaleString())
                     .replace("{exclude}", plan.exclude.toLocaleString())}
-                  {plan.undecided > 0 && " " + T("narrowUnjudged").replace("{n}", plan.undecided.toLocaleString())}
+                  {plan.undecided > 0 && !strict && " " + T("narrowUnjudged").replace("{n}", plan.undecided.toLocaleString())}
                 </p>
               )}
+              <label className="flex items-start gap-2 text-[10px] text-white/60 cursor-pointer select-none">
+                <input type="checkbox" checked={strict} onChange={(e) => setStrict(e.target.checked)}
+                  className="mt-0.5 accent-brand-500" />
+                <span>
+                  {T("narrowStrict")}
+                  {strict && plan && plan.undecided > 0 && (
+                    <span className="block text-gold-300/80">{T("narrowStrictCount").replace("{n}", plan.undecided.toLocaleString())}</span>
+                  )}
+                </span>
+              </label>
               <div className="flex flex-wrap items-center gap-2">
                 {keyed ? (
                   <button onClick={() => void applyNarrowing()} disabled={busy || !plan || plan.keep === 0}

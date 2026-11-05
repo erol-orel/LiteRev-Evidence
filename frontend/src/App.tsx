@@ -153,7 +153,10 @@ export default function App() {
     setApiKey(entered);
     setApiKeySet(hasApiKey());
   };
-  const [includeLive, setIncludeLive] = useState(false);
+  // Ticked by default (5 November 2026): unticked, a new search read only LiteRev's own
+  // library and no database, without a word, and a systematic review needs the databases.
+  // Unticking it stays possible, for a quick look in the library.
+  const [includeLive, setIncludeLive] = useState(true);
   // Recherche sans préprints : enregistrée dans les filtres du scénario par le serveur.
   const [excludePreprints, setExcludePreprints] = useState(false);
   // Une seule recherche, exhaustive : toutes les notices que chaque base apparie. Son
