@@ -79,7 +79,9 @@ def _codes_in_api() -> set[str]:
 
 def test_every_code_the_api_sends_is_in_the_locales():
     codes = _codes_in_api()
-    assert len(codes) >= 20, "the predictive refusals are coded"
+    # A floor that says the scan works: 19 since WP-28 deleted the prediction and connector
+    # routes, and their codes with them.
+    assert len(codes) >= 15, "the predictive refusals are coded"
     missing = codes - _locale_keys("api")
     assert not missing, f"codes the interface cannot translate: {sorted(missing)}"
 
