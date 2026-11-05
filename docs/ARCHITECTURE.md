@@ -64,8 +64,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  60,000 lines of Python in the `api` package, 53 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 257 routes (one per method and path of `main.app.routes`),
+  60,000 lines of Python in the `api` package, 54 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 258 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -554,6 +554,7 @@ for the scripts, tools and tests.
 | `extraction` | the structured extraction in the shape of the partners' data extraction template: one row per observation, each with its quote, read once per paper |
 | `pooling` | pooled estimates across the relevant corpus: random-effects proportions per codebook label, odds ratios, heterogeneity |
 | `extraction_report` | the report of the structured extraction, as Markdown, Word or PDF, from one document model |
+| `extraction_items` | what the papers report, item by item, as files: the papers that report an item of the extraction view's cards, or not, with their values (`/extraction/coverage/export`) |
 | `variables_of_interest` | the register of variables of interest: one list of what a review asks of every paper, with its coverage, crosstabs and exports |
 | `codebook_reader` | reading a partner's codebook annex as they wrote it (Word, PDF, spreadsheet), and showing what was understood before anything is applied |
 | `outputs` | the completeness contract: what a finished scenario should hold, and whether it does (`/outputs`) |

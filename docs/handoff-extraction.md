@@ -100,6 +100,7 @@ Reads, any valid key (the master key, or a user key on its own scenario):
 
     GET  /user-scenarios/{sid}/extraction/status
     GET  /user-scenarios/{sid}/extraction/coverage
+    GET  /user-scenarios/{sid}/extraction/coverage/export
     GET  /user-scenarios/{sid}/extraction/articles
     GET  /user-scenarios/{sid}/extraction/pooled
     GET  /user-scenarios/{sid}/extraction/geography
