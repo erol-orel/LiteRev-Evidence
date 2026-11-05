@@ -30,12 +30,17 @@ MODULES = (
     "clustering",
     "knowledge_graph",
     "double_blind",
+    # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
+    "fulltext_stage",
     "alerts",
     "scenarios",
     "pipeline",
     "relevance",
     "digest",
     "exports",
+    # Each reviewer's screening decisions, for a public deposit: reads the double blind's
+    # votes and kappa and the exports' snapshot and workbook helpers.
+    "screening_export",
     "review",
     "learning",
     "additions",

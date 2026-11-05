@@ -1504,6 +1504,8 @@ SCENARIO_CHILD_TABLES = (
     "scenario_reviewer",
     "double_blind_audit",
     "double_blind_suggested",
+    # The full-text votes of the double blind (api/fulltext_stage.py).
+    "fulltext_screening",
     "alert_subscriptions",
     "situation_report_scenarios",
     # Les décisions sur les observations extraites, propres au scénario depuis le
@@ -1583,6 +1585,8 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "document_merge_link_log": "never",
     # A bulk exclusion's batch and the prior state it can restore are the original's own
     # undo history: a copy taking the decisions gets the decisions, not that history.
+    # The full-text stage's votes and settlements: a reviewer's work, like the first stage's.
+    "fulltext_screening": "decisions",
     "screening_bulk_action": "never",
     "screening_bulk_prior": "never",
 }

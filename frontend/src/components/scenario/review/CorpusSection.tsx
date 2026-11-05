@@ -13,7 +13,7 @@ import {
   undoDecisionImport, uploadScenarioPapers, type ImportDecisionsReport, type ImportDecisionsResult,
   type UploadPapersReport, getRerankStatus, exportRelevantArticles, type ScenarioCorpus,
   type CorpusCounts, fetchCorpusFacets, listBulkExclusions, NO_CORPUS_FILTER,
-  type BulkExclusionAction, type CorpusFacets, type CorpusFilterState,
+  type BulkExclusionAction, type CorpusFacets, type CorpusFilterState, screeningDecisionsExportUrl,
 } from "../../../lib/api";
 import { pollJob } from "../../../lib/poll";
 import { relevantFormula } from "../../../lib/extractionProgress";
@@ -50,8 +50,9 @@ const CORPUS_SEARCH_DEBOUNCE_MS = 300;
 // While the languages of the corpus are being determined, the filters' counts are read this often.
 const FACETS_CLASSIFYING_POLL_MS = 10000;
 
-/** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md. */
-function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; threshold?: number }) {
+/** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md, and each
+ *  reviewer's decisions (CSV or XLSX, reviewers coded), in a group that says what that file is. */
+export function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; threshold?: number }) {
   const { t } = useI18n();
   return (
     <SubsetExportMenu
@@ -59,6 +60,13 @@ function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; thr
       // Le seuil EN COURS (curseur), pas celui enregistré : sinon le fichier décrivait un
       // autre corpus que le compteur affiché juste à côté.
       run={format => exportRelevantArticles(scenarioId, format, { threshold })}
+      extras={{
+        label: t("scenarioDetail.decisionsExport.note"),
+        items: (["csv", "xlsx"] as const).map(f => ({
+          key: `screening-decisions-${f}`, label: t(`scenarioDetail.decisionsExport.${f}`),
+          href: screeningDecisionsExportUrl(scenarioId, f),
+        })),
+      }}
     />
   );
 }

@@ -1419,6 +1419,14 @@ export interface ScenarioPrisma {
     fulltext_retrieved: number;
     fulltext_not_retrieved: number;
     fulltext_excluded: number;
+    /** The double blind's full-text stage has a vote: the figures below are its own
+     *  (assessed = excluded + included + awaiting), and `fulltext_assessed` and
+     *  `fulltext_excluded` above count it. False: the figures of before the stage. */
+    fulltext_stage?: boolean;
+    fulltext_included?: number;
+    fulltext_awaiting?: number;
+    fulltext_conflicts_open?: number;
+    fulltext_excluded_by_reason?: { reason: string; articles: number }[];
   };
   included?: {
     total_included: number;
@@ -2265,6 +2273,13 @@ export async function reverifyExtractionQuotes(scenarioId: string): Promise<Quot
  *  lists five of them and the count can run to a hundred, so the rest needs a file. */
 export function learnedSuggestionsExportUrl(scenarioId: string): string {
   return `${scenarioBase(scenarioId)}/${scenarioId}/learned-ranking/export`;
+}
+
+/** Each reviewer's screening decisions, side by side (every double-blind vote, the final
+ *  decision and who made it, the kappa), reviewers coded "Reviewer 1, 2..." for a public
+ *  deposit, no abstracts. Under /user-scenarios only, the one prefix the route has. */
+export function screeningDecisionsExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/screening-decisions/export?format=${format}`;
 }
 
 export function extractionExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
@@ -3131,6 +3146,98 @@ export async function registerDoubleBlindReviewer(
 /** Arbitrate a disagreement. This is NOT the decision endpoint: pressing the
  *  arbitration buttons used to rewrite a reviewer's own vote, which manufactured the
  *  agreement the kappa then counted. */
+// ─── The full-text stage of the double blind (api/fulltext_stage.py) ─────────
+// The records retained at title and abstract, read in full by the same two reviewers, who
+// vote again; an exclusion names its reason from a closed list, in the order of the usual
+// hierarchy (two exclusions for different reasons keep the first one).
+export const FULLTEXT_REASONS = ["wrong_population", "wrong_exposure", "wrong_outcome", "wrong_design",
+  "no_full_text", "duplicate", "other"] as const;
+export type FullTextReason = typeof FULLTEXT_REASONS[number];
+
+/** A record of the full-text queue, with what it takes to read it. Never the other vote. */
+export interface FullTextQueueItem {
+  id: number;
+  title: string;
+  abstract: string | null;
+  year: number | null;
+  journal: string | null;
+  doi: string | null;
+  pmid: string | null;
+  url: string | null;
+  oa_url: string | null;
+  pmcid: string | null;
+  /** LiteRev holds its full text (read from /documents/{id}). */
+  fulltext_held: boolean;
+}
+
+export interface FullTextQueue {
+  reviewer: 1 | 2;
+  remaining: number;
+  articles: FullTextQueueItem[];
+}
+
+export interface FullTextKappa extends Omit<KappaStats, "strata" | "audit_sample_size" | "covers"> {
+  started: boolean;
+  counts: { assessed: number; included: number; excluded: number; awaiting: number; conflicts_open: number;
+            excluded_by_reason: { reason: string; articles: number }[] };
+}
+
+export interface FullTextConflict {
+  id: number;
+  title: string;
+  reviewer_1_status: string; reviewer_1_reason: string | null; reviewer_1_code: string | null;
+  reviewer_1_by_name: string | null;
+  reviewer_2_status: string; reviewer_2_reason: string | null; reviewer_2_code: string | null;
+  reviewer_2_by_name: string | null;
+  final_status: "included" | "excluded" | null;
+  final_reason: string | null;
+}
+
+const fullTextBase = (scenarioId: string) => `${API_BASE_URL}/user-scenarios/${scenarioId}/double-blind/fulltext`;
+
+export async function fetchFullTextQueue(scenarioId: string, reviewerCode: string, limit = 25): Promise<FullTextQueue> {
+  const qs = new URLSearchParams({ reviewer_code: reviewerCode, limit: String(limit) });
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/queue?${qs}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchFullTextKappa(scenarioId: string): Promise<FullTextKappa> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/kappa`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchFullTextConflicts(scenarioId: string): Promise<FullTextConflict[]> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/conflicts`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A full-text vote, once per reviewer; an exclusion names its reason (`reason_text` for "other"). */
+export async function submitFullTextVote(scenarioId: string, payload: {
+  article_id: number; status: "included" | "excluded"; reviewer_code: string;
+  reason?: FullTextReason; reason_text?: string;
+}): Promise<{ agreement: boolean | null; final_status: string | null }> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/decision`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(payload),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** The arbitration of a full-text conflict, once; an exclusion names its reason. */
+export async function resolveFullTextConflict(scenarioId: string, articleId: number,
+  finalStatus: "included" | "excluded", reason?: FullTextReason, reasonText?: string,
+): Promise<{ final_status: string; reason: string | null }> {
+  const qs = new URLSearchParams({ article_id: String(articleId), final_status: finalStatus });
+  if (reason) qs.set("reason", reason);
+  if (reasonText) qs.set("reason_text", reasonText);
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/resolve?${qs}`, { method: "POST", headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 export async function resolveDoubleBlindConflict(
   scenarioId: string,
   articleId: number,

@@ -530,30 +530,46 @@ def get_user_scenario_kappa(scenario_id: str) -> dict[str, Any]:
     `strata` les porte toutes, chacune avec ce qu'elle couvre (`covers`)."""
     _get_user_scenario_or_404(scenario_id)
     with engine.connect() as conn:
-        rows = conn.execute(text(f"""
-            SELECT ars.reviewer_1_status, ars.reviewer_2_status,
-                   {_audit_recorded_sql('ars')} AS audit,
-                   {_suggested_recorded_sql('ars')} AS suggested
-            FROM article_scenarios ars
-            WHERE ars.scenario_id = :sid
-              AND ars.reviewer_1_status IS NOT NULL
-              AND ars.reviewer_2_status IS NOT NULL
-        """), {"sid": scenario_id}).mappings().all()
+        rows = kappa_pairs(conn, scenario_id)
     size = _audit_sample_size(scenario_id)
-    # `covers_code` nomme la strate pour l'interface, qui dit ce qu'elle couvre dans sa langue ;
-    # `covers` garde la phrase française une version (WP-25, audit A3-31).
-    strata = {
-        "relevant": {**_kappa_stats([r for r in rows if not r["audit"] and not r["suggested"]]),
-                     "covers_code": "relevant", "covers": _STRATUM_COVERS["relevant"]},
-        "suggested": {**_kappa_stats([r for r in rows if r["suggested"] and not r["audit"]]),
-                      "covers_code": "suggested", "covers": _STRATUM_COVERS["suggested"]},
-        "audit_sample": {**_kappa_stats([r for r in rows if r["audit"]]),
-                         "covers_code": "audit_sample",
-                         "covers": _STRATUM_COVERS["audit_sample"].format(
-                             n=size or AUDIT_SAMPLE_DEFAULT)},
-    }
+    strata = kappa_strata(rows, size)
     return {"scenario_id": scenario_id, **strata["relevant"], "stratum": "relevant",
             "strata": strata, "audit_sample_size": size}
+
+
+def kappa_pairs(conn, scenario_id: str) -> list:
+    """Every pair of votes of the scenario (both reviewers voted), with the two flags that
+    place it in a stratum (`kappa_stratum`). Read on the caller's connection: the export of
+    the reviewers' decisions (api/screening_export.py) reads it in its own snapshot, so that
+    its agreement sheet counts the pairs its other sheets list."""
+    return conn.execute(text(f"""
+        SELECT ars.reviewer_1_status, ars.reviewer_2_status,
+               {_audit_recorded_sql('ars')} AS audit,
+               {_suggested_recorded_sql('ars')} AS suggested
+        FROM article_scenarios ars
+        WHERE ars.scenario_id = :sid
+          AND ars.reviewer_1_status IS NOT NULL
+          AND ars.reviewer_2_status IS NOT NULL
+    """), {"sid": scenario_id}).mappings().all()
+
+
+def kappa_stratum(row) -> str:
+    """The stratum a pair of votes counts in, from its two flags: the audit sample wins over
+    the model's suggestions, and the rest is the relevant subset. PUR."""
+    if row["audit"]:
+        return "audit_sample"
+    return "suggested" if row["suggested"] else "relevant"
+
+
+def kappa_strata(rows, audit_size: int) -> dict[str, dict[str, Any]]:
+    """The kappa of each stratum over the pairs `rows` (`kappa_pairs`), with what each one
+    covers. `covers_code` nomme la strate pour l'interface, qui dit ce qu'elle couvre dans sa
+    langue ; `covers` garde la phrase française une version (WP-25, audit A3-31). PUR."""
+    covers = {**_STRATUM_COVERS,
+              "audit_sample": _STRATUM_COVERS["audit_sample"].format(n=audit_size or AUDIT_SAMPLE_DEFAULT)}
+    return {name: {**_kappa_stats([r for r in rows if kappa_stratum(r) == name]),
+                   "covers_code": name, "covers": covers[name]}
+            for name in ("relevant", "suggested", "audit_sample")}
 
 
 #: Les bandes de Landis et Koch, en code pour l'interface (`interpretation_code`, traduit dans
@@ -851,6 +867,13 @@ def change_user_scenario_double_blind_decision(
         if before["my_status"] is None:
             raise HTTPException(status_code=409,
                                 detail="Aucune décision de ce relecteur sur cet article : votez d'abord.")
+        # Read in full since (api/fulltext_stage.py): the title-and-abstract pair it was
+        # retained on can no longer be settled again, or it would write over the full-text
+        # decision on the link.
+        from .fulltext_stage import has_fulltext_votes
+        if has_fulltext_votes(conn, scenario_id, payload.article_id):
+            raise HTTPException(status_code=409, detail=(
+                "This record has full-text votes: its title-and-abstract votes no longer change."))
         # `undecided` efface le vote : l'article revient dans la file de ce relecteur.
         # `pending` est un vote à part entière (le « peut-être » d'un screening), qui sort
         # l'article de la file sans le trancher.
