@@ -20,6 +20,7 @@ import { scoresWrittenMark } from "../../../lib/scoresWritten";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu } from "../shared";
 import { corpusKey, DEFAULT_SIMILARITY_THRESHOLD } from "../sharedValues";
 import { ArticleRow } from "./ArticleRow";
+import { ArticleIdChip } from "../../ArticleIdChip";
 
 // ─── Section: Corpus ──────────────────────────────────────────────────────────
 
@@ -259,6 +260,7 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
                   <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-medium ${statusStyle(a.status)}`}>
                     {t(statusKey(a.status))}
                   </span>
+                  <ArticleIdChip id={a.id} />
                   <span className="min-w-0">
                     {a.title}{a.year ? ` (${a.year})` : ""}
                     {a.metadata_from && (
@@ -408,8 +410,9 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
           {result.conflicts.length > 0 && (
             <ul className="max-h-40 overflow-y-auto space-y-0.5 text-white/60">
               {result.conflicts.slice(0, 50).map((r) => (
-                <li key={r.id ?? r.title}>
-                  {r.title} <span className="text-faint">({r.current_status} → {r.decision})</span>
+                <li key={r.id ?? r.title} className="flex items-start gap-1.5">
+                  <ArticleIdChip id={r.id} />
+                  <span>{r.title} <span className="text-faint">({r.current_status} → {r.decision})</span></span>
                 </li>
               ))}
             </ul>

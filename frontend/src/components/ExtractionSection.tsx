@@ -12,8 +12,8 @@ import { PooledPanel } from "./PooledPanel";
 import type { Detail } from "./ObservationPanel";
 import { ReviewSummaryCard } from "./ReviewSummaryCard";
 import {
-  errorText, extractionExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction, fetchExtractionDigest,
-  fetchExtractionStatus, hasApiKey, reverifyExtractionQuotes, startExtraction,
+  errorText, extractionExportUrl, extractionItemExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction,
+  fetchExtractionDigest, fetchExtractionStatus, hasApiKey, reverifyExtractionQuotes, startExtraction,
 } from "../lib/api";
 import type {
   ExtractionArticle, ExtractionArticlesResponse, ExtractionDigest, ExtractionObservation, ExtractionStatus,
@@ -22,6 +22,8 @@ import { COVERAGE_KEYS, SHEET_KEYS, filterArticles, listProgressKey, quotesToChe
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import type { CoverageKey, ExtractionFilter, ExtractionSort, ItemMode } from "../lib/extraction";
 import { KeyedDownloadLink } from "./KeyedDownloadLink";
+import { ArticleIdChip } from "./ArticleIdChip";
+import { ItemExportMenu } from "./ItemExportMenu";
 import { pollJob } from "../lib/poll";
 
 const PAGE = 100;
@@ -414,32 +416,41 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         <>
           {/* What the papers report: click to filter the table */}
           <div className="space-y-2">
-            <div>
-              <h4 className="text-xs font-semibold text-white/80 uppercase tracking-wider">{T("coverageTitle")}</h4>
-              <p className="text-[10px] text-muted mt-0.5">{T("coverageHint").replace("{n}", String(extracted))}</p>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-semibold text-white/80 uppercase tracking-wider">{T("coverageTitle")}</h4>
+                <p className="text-[10px] text-muted mt-0.5">{T("coverageHint").replace("{n}", String(extracted))}</p>
+              </div>
+              {/* Every card at once: one sheet per item, the server reading every extracted paper. */}
+              <ItemExportMenu scenarioId={scenarioId} item="all" />
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
               {COVERAGE_KEYS.map((k) => {
                 const n = digest.coverage[k] ?? 0;
                 const ft = digest.coverage_fulltext[k] ?? 0;
                 const sel = item === k;
+                // The card filters the table; its export sits under it, outside the button.
                 return (
-                  <button key={k} onClick={() => setItem(sel ? null : k)} aria-pressed={sel}
-                    className={`text-left rounded-2xl border p-3 transition ${
-                      sel ? "border-brand-500/60 bg-brand-500/10" : "border-white/5 bg-white/3 hover:bg-white/6"}`}>
-                    <div className="text-[10px] text-white/55 leading-4 min-h-[2rem]">{T(`cov.${k}`)}</div>
-                    <div className="mt-1 flex items-baseline gap-1.5">
-                      <span className="text-xl font-bold text-white">{n}</span>
-                      <span className="text-[10px] text-muted">{share(n, extracted)}%</span>
+                  <div key={k} className={`flex flex-col rounded-2xl border transition ${
+                    sel ? "border-brand-500/60 bg-brand-500/10" : "border-white/5 bg-white/3 hover:bg-white/6"}`}>
+                    <button onClick={() => setItem(sel ? null : k)} aria-pressed={sel} className="flex-1 text-left p-3 pb-1.5">
+                      <div className="text-[10px] text-white/55 leading-4 min-h-[2rem]">{T(`cov.${k}`)}</div>
+                      <div className="mt-1 flex items-baseline gap-1.5">
+                        <span className="text-xl font-bold text-white">{n}</span>
+                        <span className="text-[10px] text-muted">{share(n, extracted)}%</span>
+                      </div>
+                      <div className="mt-1.5 h-1.5 rounded-full bg-white/5 overflow-hidden flex">
+                        <div className="h-full bg-brand-500" style={{ width: `${share(ft, extracted)}%` }} />
+                        <div className="h-full bg-brand-500/35" style={{ width: `${share(n - ft, extracted)}%` }} />
+                      </div>
+                      <div className="mt-1 text-[9px] text-faint">
+                        {T("coverageOf").replace("{n}", String(extracted))} · {T("coverageFulltext").replace("{n}", String(ft))}
+                      </div>
+                    </button>
+                    <div className="px-3 pb-2.5">
+                      <ItemExportMenu scenarioId={scenarioId} item={k} itemLabel={T(`cov.${k}`)} compact />
                     </div>
-                    <div className="mt-1.5 h-1.5 rounded-full bg-white/5 overflow-hidden flex">
-                      <div className="h-full bg-brand-500" style={{ width: `${share(ft, extracted)}%` }} />
-                      <div className="h-full bg-brand-500/35" style={{ width: `${share(n - ft, extracted)}%` }} />
-                    </div>
-                    <div className="mt-1 text-[9px] text-faint">
-                      {T("coverageOf").replace("{n}", String(extracted))} · {T("coverageFulltext").replace("{n}", String(ft))}
-                    </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -454,6 +465,21 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                   </button>
                 ))}
                 <button onClick={() => setItem(null)} className="text-muted hover:text-white underline">{T("clearItem")}</button>
+                {/* The list as it opened (this item, this side), as a file: every extracted paper
+                    of the scenario that it holds, not the page shown. */}
+                <span className="flex items-center gap-1.5 sm:ml-auto">
+                  <span className="text-white/50">
+                    {T("itemExport.listLabel").replace("{n}", String(itemMode === "reports"
+                      ? (digest.coverage[item] ?? 0) : Math.max(0, extracted - (digest.coverage[item] ?? 0))))}
+                  </span>
+                  {(["xlsx", "csv"] as const).map((f) => (
+                    <KeyedDownloadLink key={f} href={extractionItemExportUrl(scenarioId, item, itemMode, f)}
+                      fallback={`extraction_${item}_${itemMode}`}
+                      className="flex items-center gap-1 rounded-lg border border-brand-500/30 bg-brand-500/10 px-2 py-1 text-brand-300 hover:bg-brand-500/20 transition">
+                      <Download size={10} />{T(f === "xlsx" ? "itemExport.excel" : "itemExport.csv")}
+                    </KeyedDownloadLink>
+                  ))}
+                </span>
               </div>
             )}
           </div>
@@ -523,6 +549,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         <table className="w-full text-[10px] border-collapse">
           <thead>
             <tr className="border-b border-white/5 bg-white/3">
+              <th className="text-left px-3 py-2 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{t("articleId.column")}</th>
               {["colTitle", "colYear", "colSource", "colReports", "colRows", "colQuotes", "colReview"].map((h) => (
                 <th key={h} className="text-left px-3 py-2 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{T(h)}</th>
               ))}
@@ -537,6 +564,8 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                   <tr onClick={() => toggle(a)}
                     className={`border-b border-white/5 transition ${i % 2 === 0 ? "bg-white/1" : "bg-transparent"} ${
                       a.has_extraction ? "cursor-pointer hover:bg-white/4" : ""}`}>
+                    {/* The ID of every LiteRev export, so a row of the workbooks is found here. */}
+                    <td className="px-3 py-2 align-top"><ArticleIdChip id={a.id} /></td>
                     <td className="px-3 py-2 max-w-[260px]">
                       <div className="flex items-start gap-1.5">
                         {a.has_extraction
@@ -587,7 +616,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
                   </tr>
                   {isOpen && (
                     <tr className="border-b border-white/5 bg-white/2">
-                      <td colSpan={7} className="px-4 py-3">
+                      <td colSpan={8} className="px-4 py-3">
                         <ObservationPanel scenarioId={scenarioId} articleId={a.id} detail={details[a.id]} reviewer={reviewer}
                           onUpdated={(u) => afterReview(a.id, u)} />
                       </td>

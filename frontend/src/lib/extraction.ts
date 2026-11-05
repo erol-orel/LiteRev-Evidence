@@ -1,4 +1,5 @@
 import type { ExtractionArticle, ExtractionStatus } from "./api";
+import { matchesArticleRef } from "./articleId";
 
 /** What a paper can report on, in the order the screen shows it. Same keys as the API. */
 export const COVERAGE_KEYS = [
@@ -41,7 +42,8 @@ export function filterArticles(articles: ExtractionArticle[], v: ExtractionView)
     if (v.filter === "quote_missing" && quotesToCheck(a) === 0) return false;
     if (v.filter === "to_review" && !(a.has_extraction && a.n_observations > (a.n_reviewed ?? 0))) return false;
     if (v.filter === "conflict" && !((a.n_conflict ?? 0) > 0)) return false;
-    if (q && !(a.title || "").toLowerCase().includes(q)) return false;
+    // A title, or the article's ID as the chips and the exports write it (`LR123`).
+    if (q && !(a.title || "").toLowerCase().includes(q) && !matchesArticleRef(q, a.id)) return false;
     if (v.item) {
       if (!a.has_extraction || !a.coverage) return false;
       const reports = a.coverage[v.item] === true;

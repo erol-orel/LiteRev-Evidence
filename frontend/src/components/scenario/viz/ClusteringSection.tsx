@@ -11,6 +11,8 @@ import {
 } from "../../../lib/api";
 import { pollJob, type PollHandle } from "../../../lib/poll";
 import { getClusterColor } from "../palettes";
+import { ArticleIdChip } from "../../ArticleIdChip";
+import { articleRef } from "../../../lib/articleId";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu, SubsetNarrowPanel } from "../shared";
 
 // ─── Section: Clustering UMAP & HDBSCAN (ENRICHI) ──────────────────────────────
@@ -301,7 +303,8 @@ export function ClusteringSection({ scenarioId }: { scenarioId: string }) {
                         <p className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.clustering.representativeArticle")}</p>
                         <div className="rounded-xl border border-white/5 bg-white/3 p-3">
                           <div className="flex items-center gap-1.5 text-[10px] text-faint font-mono">
-                            <span>ID: #{activeClusterData.representative_doc.id}</span>
+                            {/* The ID of the cluster's workbook and of every other export. */}
+                            <ArticleIdChip id={activeClusterData.representative_doc.id} />
                             {activeClusterData.representative_doc.year && <span>• {activeClusterData.representative_doc.year}</span>}
                             {activeClusterData.representative_doc.journal && <span>• {activeClusterData.representative_doc.journal}</span>}
                           </div>
@@ -398,7 +401,7 @@ function UmapScatterPlot({clusters,selectedCluster,onSelectCluster}:{clusters:Cl
             strokeWidth={sel?2:0.5} strokeOpacity={0.5}
             filter={sel?"url(#ptglow)":undefined}
             className="transition-all duration-200">
-            <title>{p.title} ({p.year||"?"})</title>
+            <title>{articleRef(p.id)} · {p.title} ({p.year||"?"})</title>
           </circle>
         </g>);
       })}

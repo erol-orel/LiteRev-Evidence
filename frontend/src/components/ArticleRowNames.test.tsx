@@ -76,6 +76,17 @@ describe("the article row's accessible names", () => {
       .toHaveAttribute("aria-pressed", "false");
   });
 
+  it("shows the ID of the exports, which copies without opening the row", () => {
+    const onToggle = vi.fn();
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn(async () => undefined) }, configurable: true });
+    row("en", { isExpanded: false, onToggle });
+    const id = screen.getByRole("button", { name: en.articleId.copyLabel.replace("{id}", "LR5150") });
+    expect(id).toHaveTextContent("LR5150");
+    fireEvent.click(id);
+    expect(onToggle).not.toHaveBeenCalled();
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+  });
+
   it("reads its names in the interface's language", () => {
     row("fr", { isExpanded: false });
     expect(screen.getByRole("button", { name: fr.a11y.expandArticle.replace("{title}", ARTICLE.title) }))

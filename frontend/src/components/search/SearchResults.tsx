@@ -5,6 +5,7 @@ import { useState, type Dispatch, type SetStateAction } from "react";
 import { AlertTriangle, BookOpen, Download, ExternalLink, RefreshCw } from "lucide-react";
 import { ActionError } from "../ActionError";
 import { ErrorBoundary } from "../ErrorBoundary";
+import { ArticleIdChip } from "../ArticleIdChip";
 import { SearchRerankChip, SearchRerankNotice } from "../SearchRerank";
 import { useI18n } from "../../i18n/LanguageProvider";
 import {
@@ -306,15 +307,19 @@ export function SearchResults(props: SearchResultsProps) {
                           }`}
                         >
                           <div className="flex items-start justify-between gap-4">
-                            <button
-                              type="button"
-                              onClick={() => loadDocumentDetail(result)}
-                              className="text-left"
-                            >
-                              <h3 className="text-xl font-semibold text-white hover:text-brand-300">
-                                {result.title}
-                              </h3>
-                            </button>
+                            <div className="min-w-0 space-y-1">
+                              {/* The ID of every LiteRev export of this corpus. */}
+                              <ArticleIdChip id={result.documentId} />
+                              <button
+                                type="button"
+                                onClick={() => loadDocumentDetail(result)}
+                                className="block text-left"
+                              >
+                                <h3 className="text-xl font-semibold text-white hover:text-brand-300">
+                                  {result.title}
+                                </h3>
+                              </button>
+                            </div>
                             {result.url && (
                               <a
                                 href={result.url}
@@ -466,8 +471,9 @@ export function SearchResults(props: SearchResultsProps) {
                         ) : (
                           <div className="space-y-5 text-sm text-white/80">
                             <div>
-                              <p className="text-xs uppercase tracking-[0.2em] text-brand-300">
+                              <p className="flex items-center gap-2 text-xs uppercase tracking-[0.2em] text-brand-300">
                                 {t("search.selectedArticleDetail")}
+                                <ArticleIdChip id={selectedResult.documentId} className="normal-case tracking-normal" />
                               </p>
                               <h2 className="mt-2 text-xl font-semibold text-white">
                                 {detailView?.title}

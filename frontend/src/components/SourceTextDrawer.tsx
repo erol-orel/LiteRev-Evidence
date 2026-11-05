@@ -5,6 +5,7 @@ import { fetchTextWindow } from "../lib/api";
 import type { TextWindow } from "../lib/api";
 import { useEscape } from "../lib/useEscape";
 import { Backdrop } from "./Backdrop";
+import { ArticleIdChip } from "./ArticleIdChip";
 
 const STEP = 1500;
 const MAX_CONTEXT = 6000;
@@ -44,7 +45,10 @@ export function SourceTextDrawer({ scenarioId, articleId, quote, onClose }: {
         <header className="flex items-start justify-between gap-3 border-b border-white/10 px-4 py-3">
           <div className="min-w-0">
             <h3 className="text-xs font-semibold text-white uppercase tracking-wider">{T("title")}</h3>
-            {w && <p className="mt-0.5 truncate text-[11px] text-white/50" title={w.title}>{w.title}</p>}
+            <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+              <ArticleIdChip id={articleId} />
+              {w && <p className="truncate text-[11px] text-white/50" title={w.title}>{w.title}</p>}
+            </div>
           </div>
           <button onClick={onClose} aria-label={T("close")} className="rounded-lg border border-white/10 p-1.5 text-white/60 hover:bg-white/10 hover:text-white transition">
             <X size={14} />

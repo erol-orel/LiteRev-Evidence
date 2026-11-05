@@ -11,6 +11,7 @@ import {
   fetchDocumentDetail, screenArticle, fetchArticlePico, type CorpusArticle, type PicoData,
 } from "../../../lib/api";
 import { MoreList } from "../shared";
+import { ArticleIdChip } from "../../ArticleIdChip";
 
 /** One article of the corpus list. Memoized (WP-26, audit A8-12): the list hands it the same
  *  callbacks at every render, and the counts poll or a keystroke in the search no longer draw
@@ -120,6 +121,8 @@ export const ArticleRow = React.memo(function ArticleRow({
       <div onClick={() => onToggle(article.id)} className="p-4 flex items-start gap-3 cursor-pointer">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
+            {/* The ID of every LiteRev export: the row of the cluster or corpus workbook. */}
+            <ArticleIdChip id={article.id} />
             <span className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] font-mono text-white/50 uppercase tracking-wider">
               {article.source}
             </span>

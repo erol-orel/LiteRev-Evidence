@@ -9,6 +9,7 @@ import {
 } from "../../../lib/api";
 import { picoRows, type PicoFilter, type PicoSort } from "../../../lib/picoRows";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu } from "../shared";
+import { ArticleIdChip } from "../../ArticleIdChip";
 
 // ─── Section: PICO Tableau Comparatif ─────────────────────────────────────────
 const PICO_PAGE = 100;
@@ -162,7 +163,7 @@ export function PicoSection({ scenarioId }: { scenarioId: string }) {
         <table className="w-full text-[10px] border-collapse">
           <thead>
             <tr className="border-b border-white/5 bg-white/3">
-              {[t("scenarioDetail.pico.colTitle"),t("scenarioDetail.pico.colYear"),t("scenarioDetail.pico.colStudyType"),t("scenarioDetail.pico.colConfidence"),t("scenarioDetail.pico.colPopulation"),t("scenarioDetail.pico.colIntervention"),t("scenarioDetail.pico.colComparator"),t("scenarioDetail.pico.colOutcome")].map(h=>(
+              {[t("articleId.column"),t("scenarioDetail.pico.colTitle"),t("scenarioDetail.pico.colYear"),t("scenarioDetail.pico.colStudyType"),t("scenarioDetail.pico.colConfidence"),t("scenarioDetail.pico.colPopulation"),t("scenarioDetail.pico.colIntervention"),t("scenarioDetail.pico.colComparator"),t("scenarioDetail.pico.colOutcome")].map(h=>(
                 <th key={h} className="text-left px-3 py-2 text-muted font-semibold uppercase tracking-wider whitespace-nowrap">{h}</th>
               ))}
             </tr>
@@ -177,6 +178,7 @@ export function PicoSection({ scenarioId }: { scenarioId: string }) {
               <tr key={a.id} onClick={() => toggleRow(a.id)}
                 title={open ? t("scenarioDetail.pico.collapseRow") : t("scenarioDetail.pico.expandRow")}
                 className={`border-b border-white/3 transition cursor-pointer ${i%2===0?'bg-white/1':'bg-transparent'} hover:bg-white/4`}>
+                <td className="px-3 py-2 align-top"><ArticleIdChip id={a.id} /></td>
                 <td className="px-3 py-2 max-w-[200px]">
                   <div className="flex items-start gap-1.5">
                     {a.has_pico

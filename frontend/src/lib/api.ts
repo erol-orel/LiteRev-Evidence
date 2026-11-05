@@ -2063,6 +2063,19 @@ export function extractionExportUrl(scenarioId: string, format: "xlsx" | "csv"):
   return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/export?format=${format}`;
 }
 
+/** Which papers of an item a file lists: those that report it, those that do not, or every
+ *  extracted paper with a Y/N column. */
+export type ItemExportWhich = "reports" | "missing" | "both";
+
+/** The papers behind a card of "What the papers report" (`item`: a coverage key, or `all` for
+ *  one sheet per item), over every relevant extracted paper, never the page on screen. */
+export function extractionItemExportUrl(
+  scenarioId: string, item: string, which: ItemExportWhich, format: "xlsx" | "csv",
+): string {
+  return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/coverage/export`
+    + `?item=${encodeURIComponent(item)}&which=${which}&format=${format}`;
+}
+
 export interface ReviewSummary {
   scenario_id: string;
   n_observations: number;
