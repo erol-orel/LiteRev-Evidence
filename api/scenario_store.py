@@ -801,6 +801,15 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
     # seuil, ni « non scorées » (leur score, s'il existe, ne lit que le titre et n'ouvre
     # pas le sous-ensemble pertinent). above + below + unscored + no_abstract = total.
     has_abs = has_abstract_sql("d")
+    # From "above the threshold" to "feed the analyses", the terms of the relevance gate
+    # (`relevant_gate_sql`), so the screen can say why the two differ (ISS: "1191 above the
+    # threshold", "414 feed the analyses"): relevant = above_threshold - above_excluded
+    # - above_rerank_cut + included_below. Excluded by a reviewer; still to screen and under
+    # the cross-encoder's cut (0 while it is off); included by hand without being above. The
+    # cheap test of each comes first: the abstract's length is read for the few rows left.
+    above = f"(ars.similarity_score >= s.thr AND {has_abs})"
+    undecided = f"({status} IS DISTINCT FROM 'included' AND {status} IS DISTINCT FROM 'excluded')"
+    rthr = scenario_rerank_threshold_sql("ars.scenario_id")
     return f"""
         WITH s AS (
             SELECT COALESCE(CAST(:thr AS double precision),
@@ -822,6 +831,11 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
             COUNT(*) FILTER (WHERE ars.rerank_score IS NOT NULL)              AS reranked,
             COUNT(*) FILTER (WHERE {relevant_gate_sql(doc='d', link='ars', thr='s.thr')})
                                                                               AS relevant,
+            COUNT(*) FILTER (WHERE {status} = 'excluded' AND {above})        AS above_excluded,
+            COUNT(*) FILTER (WHERE ars.rerank_score < {rthr} AND {undecided}
+                               AND {above})                                  AS above_rerank_cut,
+            COUNT(*) FILTER (WHERE {status} = 'included'
+                               AND NOT COALESCE({above}, FALSE))             AS included_below,
             COUNT(*) FILTER (WHERE {status} = 'included')                     AS included,
             COUNT(*) FILTER (WHERE {status} = 'excluded')                     AS excluded,
             COUNT(*) FILTER (WHERE {status} IS DISTINCT FROM 'included'
@@ -847,7 +861,8 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
 
 _COUNT_KEYS = ("total", "above_threshold", "below_threshold", "unscored", "scored",
                "no_abstract", "year_unknown",
-               "reranked", "relevant", "included", "excluded", "pending",
+               "reranked", "relevant", "above_excluded", "above_rerank_cut", "included_below",
+               "included", "excluded", "pending",
                "with_fulltext", "chunkless", "newly_fetched", "from_local",
                "years_covered", "journals_count")
 

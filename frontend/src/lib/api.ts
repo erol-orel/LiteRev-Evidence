@@ -1853,6 +1853,15 @@ export interface ExtractionStatus {
   upgrade_estimate_usd?: number;
   /** Given up because their calls timed out twice in a row (a timed-out answer is paid). */
   n_given_up_timeout?: number;
+  /** Of `n_pending`, those whose last call failed: the next run tries them again (three attempts in all). */
+  n_failing?: number;
+  /** Every failed paper, given up or not, by the kind of its last failure (api/extraction.FAILURE_KINDS). */
+  failure_kinds?: Partial<Record<ExtractionFailureKind, number>>;
+  /** Given up before the reason of a failure was recorded. */
+  n_given_up_unrecorded?: number;
+  /** The request someone made and that is not finished: carried to its end by the server,
+   *  which resumes it by itself when its cause lifts. Null when there is none. */
+  request?: ExtractionRequest | null;
   /** The scoring question changed at this time and the corpus is not scored on it yet: nothing is paid. */
   scores_stale_since?: string | null;
   /** Rows of the answers that named no sheet of the template, or no covariate. */
@@ -1877,6 +1886,27 @@ export interface ExtractionStatus {
   started_at?: string | null;
   finished_at?: string | null;
   version: number;
+}
+
+/** Why an article's last extraction call failed (api/extraction.failure_kind). */
+export type ExtractionFailureKind =
+  "timeout" | "cut_off" | "unavailable" | "declined" | "cut_twice" | "unreadable" | "error";
+
+/** An extraction someone asked for, carried to its end (api/extraction.request_view). `stop`:
+ *  why its last run stopped with articles left (null while a run goes, or after a restart cut
+ *  it); `resume_at`: when the server starts it again by itself (null: at its next look, every
+ *  minute); `gave_up`: it stopped resuming after `max_resumes` resumes that extracted nothing. */
+export interface ExtractionRequest {
+  requested_at: string | null;
+  stop: "ceiling" | "brake" | "provider" | "scores_stale" | "error" | "corpus_moved" | "failures" | null;
+  reason: string | null;
+  resume_at: string | null;
+  remaining: number | null;
+  resumes: number;
+  max_resumes: number;
+  gave_up: boolean;
+  reread_fulltext?: boolean;
+  new_variables?: boolean;
 }
 
 export interface ExtractionDigest {
@@ -1914,6 +1944,9 @@ export interface ExtractionArticle {
   n_observations: number;
   n_quote_found: number;
   attempts: number;
+  /** Why its last call failed, when it did (the kind, and the provider's words). */
+  error_kind?: ExtractionFailureKind | string | null;
+  error?: string | null;
   n_reviewed: number;
   n_rejected: number;
   n_conflict: number;
@@ -2023,9 +2056,21 @@ export async function fetchArticleExtraction(scenarioId: string, articleId: numb
  *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures. */
 export async function startExtraction(scenarioId: string, retryGivenUp = false, rereadFulltext = false): Promise<{
   status: string; n_reset?: number; reason?: string; n_reread?: number; estimate_usd?: number; since?: string;
+  /** Set when the request is kept and carried to its end although nothing could start now. */
+  request?: ExtractionRequest | null;
 }> {
   const q = rereadFulltext ? "?reread_fulltext=true" : retryGivenUp ? "?retry_given_up=true" : "";
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/run${q}`, {
+    method: "POST", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Stops the scenario's extraction (needs the admin key): it is no longer resumed by itself, and
+ *  a running job claims no further article. `status` is stopping (calls in flight end) or stopped. */
+export async function stopExtraction(scenarioId: string): Promise<{ status: string }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/stop`, {
     method: "POST", headers: authHeaders(),
   });
   if (!r.ok) throw await fail(r);
@@ -3307,6 +3352,12 @@ export interface CorpusCounts {
   reranked: number;
   /** Ce que les extractions lisent vraiment (porte commune), pas un partage par le score. */
   relevant: number;
+  /** The terms from `above_threshold` to `relevant` (api/scenario_store.scenario_counts_sql):
+   *  relevant = above_threshold - above_excluded - above_rerank_cut + included_below. Absent
+   *  from older answers. */
+  above_excluded?: number;
+  above_rerank_cut?: number;
+  included_below?: number;
   included: number;
   excluded: number;
   pending: number;

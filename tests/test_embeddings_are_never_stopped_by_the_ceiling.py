@@ -24,7 +24,7 @@ import llm_usage
 import runtime_settings
 from conftest import WRITE_HEADERS
 
-TEN = "daily OpenAI budget reached ($10.50 of $10.00 today); calls resume at midnight Geneva time"
+TEN = "daily LLM cost budget reached ($10.50 of $10.00 today); calls resume at midnight Geneva time"
 
 
 def _reset_caches():

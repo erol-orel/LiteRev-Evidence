@@ -5829,7 +5829,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             _budget_fields = {"waiting_budget": _resume, "waiting_for": _held_by}
             if _held_by == "brake":
                 # Le frein d'urgence : la reprise vient quand il est relâché, pas à minuit.
-                _message += (" Des étapes payantes ont été refusées : les appels OpenAI sont suspendus "
+                _message += (" Des étapes payantes ont été refusées : les appels LLM payants sont suspendus "
                              "depuis le panneau d'administration. " + (
                                  "Le pipeline reprendra de lui-même quand ils seront rétablis."
                                  if _resume == "auto" else "Relancez-le quand ils seront rétablis."))
@@ -5837,7 +5837,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                f"d'administration, en attente de sa levée ({_resume}).")
             else:
                 _message += (" Des étapes payantes ont été refusées par le plafond quotidien de dépense "
-                             "OpenAI : " + ("le pipeline reprendra de lui-même après minuit, heure de Genève."
+                             "LLM : " + ("le pipeline reprendra de lui-même après minuit, heure de Genève."
                                             if _resume == "auto" else
                                             "relancez-le après minuit, heure de Genève."))
                 logger.warning(f"Pipeline {scenario_id}: étapes payantes refusées par le plafond quotidien "
