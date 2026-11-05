@@ -366,6 +366,7 @@ export const en: Translations = {
   errors: {
     // The refusals the API names by a code (api/core.py, `coded`): the sentence is ours.
     api: {
+      scenario_busy: "A search or a pipeline is running for this scenario: duplicate it once it has finished, so that the copy holds all its articles.",
       no_model_spec: "No model specification: generate and validate the Variables & Model first.",
       no_dataset: "No dataset connected: upload a CSV or XLSX first.",
       predict_rows_expected: "The expected body is {\"rows\": [ {variable: value, ...} ]}.",
@@ -685,6 +686,20 @@ export const en: Translations = {
     newFolderName: "Folder name",
     folderColorTitle: "Folder color",
     renameTooltip: "Rename",
+    renameScenario: "Rename the scenario",
+    renameLabel: "Scenario name",
+    renameSave: "Save the name",
+    renameEmpty: "A scenario needs a name.",
+    duplicate: "Duplicate",
+    duplicateTooltip: "Duplicate: a copy with the same articles and scores, for another reviewer",
+    duplicateTitle: "Duplicate \u201c{name}\u201d",
+    duplicateName: "Name of the copy",
+    duplicateDefaultName: "{name} (copy)",
+    duplicateCopyDecisions: "Copy the screening decisions",
+    duplicateCopyDecisionsHint: "Ticked, the copy starts with this scenario's inclusions, exclusions, reasons and double-blind votes; unticked, its reviewer screens from scratch.",
+    duplicateIndependent: "The copy is independent: the same articles, relevance scores, threshold and codebook, nothing searched or paid again, and what is done in one never changes the other. Its brief and analyses are computed in the copy.",
+    duplicateSubmit: "Duplicate",
+    duplicating: "Duplicating…",
     noScenarioInFolder: "No scenario in this folder",
     pinned: "Pinned",
     recentSearches: "Recent searches",

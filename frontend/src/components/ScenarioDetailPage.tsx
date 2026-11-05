@@ -11,12 +11,14 @@ import { moveFocusAmongTabs } from "../lib/a11y";
 import { ActionError } from "./ActionError";
 import {
   ArrowLeft, Database, FileText, Layers, MessageSquare, RotateCcw, Search, Zap, Radio, BookOpen,
-  Bell,
+  Bell, Copy,
 } from "lucide-react";
 import {
   fetchScenarioDetail, errorText, patchUserScenario, type ScenarioCapability, type ScenarioKind,
   type ScenarioDetail, isUserScenario,
 } from "../lib/api";
+import { ScenarioNameEditor } from "./ScenarioNameEditor";
+import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
 import { GLOBAL_KEY, ResourceCache, ScenarioResourceContext } from "../lib/scenarioResource";
 import { ScenarioCountsContext, useCountsPoll, useScenarioCounts } from "../lib/scenarioCounts";
 import { ErrorBox, LoadingSpinner, MoreList } from "./scenario/shared";
@@ -64,6 +66,11 @@ interface ScenarioDetailPageProps {
   scenarioId: string;
   onBack: () => void;
   initialTab?: "model";
+  /** Renames this scenario (absent: no rename, as for a key that only reads); resolves with
+   *  the name the server kept. */
+  onRename?: (name: string) => Promise<{ title: string }>;
+  /** Makes a copy of this scenario for another reviewer, and opens it. */
+  onDuplicate?: (choice: DuplicateChoice) => Promise<void>;
 }
 
 // The tabs kept on the page once opened, hidden while another one is shown (WP-26, audit
@@ -147,9 +154,11 @@ function CountsBanners({ justFinished, onDismiss, onRefreshAll }: {
   );
 }
 
-export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioDetailPageProps) {
+export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, onDuplicate }: ScenarioDetailPageProps) {
   const { t, lang } = useI18n();
   const [detail, setDetail] = useState<ScenarioDetail | null>(null);
+  // The copy dialog, opened from the header.
+  const [duplicateOpen, setDuplicateOpen] = useState(false);
   // `loading` is the first read of a scenario, the only one that shows the spinner. A change
   // of language read the detail again behind a spinner that replaced the whole page: every tab
   // was unmounted and read everything again, and the page went back to the top (audit A8-11).
@@ -341,7 +350,11 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
         </button>
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="text-xl font-semibold text-white">{detail.title}</h2>
+            <ScenarioNameEditor as="h2" name={detail.title} headingClassName="text-xl font-semibold text-white"
+              onRename={isUserScenario(scenarioId) && onRename ? async (name) => {
+                const kept = await onRename(name);
+                setDetail((d) => (d ? { ...d, title: kept.title } : d));
+              } : undefined} />
             <span className="rounded-full border border-brand-500/20 bg-brand-500/10 px-2 py-0.5 text-xs text-brand-300">
               {detail.cluster}
             </span>
@@ -373,7 +386,18 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab }: ScenarioD
               </div>
             )}
             <ActionError error={kindAction.error} />
+            {isUserScenario(scenarioId) && onDuplicate && (
+              <button type="button" onClick={() => setDuplicateOpen(true)}
+                className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:text-white hover:bg-white/10 transition"
+                title={t("scenarios.duplicateTooltip")}>
+                <Copy size={11} /> {t("scenarios.duplicate")}
+              </button>
+            )}
           </div>
+          {duplicateOpen && onDuplicate && (
+            <DuplicateScenarioDialog name={detail.title} onClose={() => setDuplicateOpen(false)}
+              onDuplicate={async (choice) => { await onDuplicate(choice); setDuplicateOpen(false); }} />
+          )}
           {/* La requête n'est plus déversée ici. Une stratégie de revue fait des milliers
               de caractères : en tête de page elle poussait tout le reste sous la ligne de
               flottaison et ne se lisait pas. Sa place est l'onglet Stratégie, qui la montre

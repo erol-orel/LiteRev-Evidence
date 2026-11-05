@@ -3001,12 +3001,27 @@ export interface UserScenario extends GesicaScenario {
   pipeline_budget_resume?: "auto" | "manual" | null;
   /** The folder it is filed in on the dashboard; absent or null outside any folder. */
   folder_id?: string | null;
+  /** The scenario this one is a copy of (`duplicateUserScenario`), or null. */
+  duplicated_from?: string | null;
 }
 
 /** Is this card of the dashboard a user scenario (a search saved as a scenario), rather
  *  than a built-in one? The card reads the fields of a user scenario through this guard. */
 export function isUserScenarioCard(s: GesicaScenario): s is UserScenario {
   return ("is_user_scenario" in s && s.is_user_scenario === true) || s.cluster === "user";
+}
+
+/** A copy, or a scenario a copy was made from: they share their query by design, and neither
+ *  stands for the other as the same search run twice. */
+export function isCopyRelated(s: UserScenario, all: readonly UserScenario[]): boolean {
+  return !!s.duplicated_from || all.some((o) => o.duplicated_from === s.id);
+}
+
+/** A scenario the list never hides nor replaces as a repeat of the same search: a copy or its
+ *  original, or a search with screening decisions, someone's work. The server keeps both from
+ *  its purge of repeated searches (`human_work_sql`). */
+export function isKeptApart(s: UserScenario, all: readonly UserScenario[]): boolean {
+  return isCopyRelated(s, all) || (s.included_count ?? 0) + (s.excluded_count ?? 0) > 0;
 }
 
 /** One facet of a multi-query search: a boolean or natural-language sub-query. */
@@ -3257,6 +3272,37 @@ export async function patchUserScenario(
   });
   if (!r.ok) throw await fail(r);
   return _mapUserScenario(await r.json());
+}
+
+/** A copy of the scenario, the caller's own, with the same article set and scores: nothing is
+ *  searched or paid again. `copyDecisions`: the screening decisions, double-blind votes and
+ *  extraction reviews come with it; off, its reviewer screens from scratch. Without a name, the
+ *  server names it "<name> (copy)" in the interface language. */
+export async function duplicateUserScenario(
+  scenarioId: string,
+  opts: { name?: string; copyDecisions?: boolean } = {},
+): Promise<UserScenario> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/duplicate?lang=${currentLang()}`, {
+    method: 'POST',
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ ...(opts.name ? { name: opts.name } : {}), copy_decisions: !!opts.copyDecisions }),
+  });
+  if (!r.ok) throw await fail(r);
+  return _mapUserScenario(await r.json());
+}
+
+/** What the key in hand may do (`GET /access/me`): a read-only key, the public demo tour's,
+ *  is refused every write by the server. */
+export interface KeyAccess {
+  kind: "master" | "user";
+  read_only: boolean;
+  name: string | null;
+}
+
+export async function fetchKeyAccess(): Promise<KeyAccess> {
+  const r = await safeFetch(`${API_BASE_URL}/access/me`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
 }
 
 /** Lance le pipeline complet. `maxResults` absent : le serveur applique son plafond par

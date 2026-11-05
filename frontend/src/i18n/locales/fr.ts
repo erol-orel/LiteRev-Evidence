@@ -364,6 +364,7 @@ export const fr = {
   errors: {
     // Les refus que l'API nomme par un code (api/core.py, `coded`) : la phrase est d'ici.
     api: {
+      scenario_busy: "Une recherche ou un pipeline tourne pour ce scénario : dupliquez-le quand il aura fini, pour que la copie en ait tous les articles.",
       no_model_spec: "Aucune spécification de modèle : générez puis validez les Variables & Modèle.",
       no_dataset: "Aucun jeu de données branché : chargez d'abord un CSV ou un XLSX.",
       predict_rows_expected: "Le corps attendu est {\"rows\": [ {variable: valeur, ...} ]}.",
@@ -685,6 +686,20 @@ export const fr = {
     newFolderName: "Nom du dossier",
     folderColorTitle: "Couleur du dossier",
     renameTooltip: "Renommer",
+    renameScenario: "Renommer le scénario",
+    renameLabel: "Nom du scénario",
+    renameSave: "Enregistrer le nom",
+    renameEmpty: "Un scénario doit avoir un nom.",
+    duplicate: "Dupliquer",
+    duplicateTooltip: "Dupliquer : une copie avec les mêmes articles et les mêmes scores, pour un autre relecteur",
+    duplicateTitle: "Dupliquer « {name} »",
+    duplicateName: "Nom de la copie",
+    duplicateDefaultName: "{name} (copie)",
+    duplicateCopyDecisions: "Copier les décisions de tri",
+    duplicateCopyDecisionsHint: "Cochée, la copie part des inclusions, exclusions, motifs et votes en double aveugle de ce scénario ; décochée, son relecteur trie depuis le début.",
+    duplicateIndependent: "La copie est indépendante : les mêmes articles, scores de pertinence, seuil et codebook, rien à rechercher ni à repayer, et ce qui est fait dans l'une ne change jamais l'autre. Son rapport et ses analyses sont calculés dans la copie.",
+    duplicateSubmit: "Dupliquer",
+    duplicating: "Duplication…",
     noScenarioInFolder: "Aucun scénario dans ce dossier",
     pinned: "Épinglés",
     recentSearches: "Recherches récentes",
