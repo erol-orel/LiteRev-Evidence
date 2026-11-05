@@ -11,6 +11,7 @@ import {
   fetchDocumentDetail, screenArticle, fetchArticlePico, type CorpusArticle, type PicoData,
 } from "../../../lib/api";
 import { MoreList } from "../shared";
+import { ArticleIdChip } from "../../ArticleIdChip";
 
 /** One article of the corpus list. Memoized (WP-26, audit A8-12): the list hands it the same
  *  callbacks at every render, and the counts poll or a keystroke in the search no longer draw
@@ -120,6 +121,8 @@ export const ArticleRow = React.memo(function ArticleRow({
       <div onClick={() => onToggle(article.id)} className="p-4 flex items-start gap-3 cursor-pointer">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
+            {/* The ID of every LiteRev export: the row of the cluster or corpus workbook. */}
+            <ArticleIdChip id={article.id} />
             <span className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] font-mono text-white/50 uppercase tracking-wider">
               {article.source}
             </span>
@@ -136,6 +139,16 @@ export const ArticleRow = React.memo(function ArticleRow({
               <span className="rounded-full bg-gold-500/10 border border-gold-500/25 px-2 py-0.5 text-[9px] text-gold-300 font-medium"
                     title={t("scenarioDetail.articleRow.noAbstractTooltip")}>
                 {t("scenarioDetail.articleRow.noAbstract")}
+              </span>
+            )}
+            {/* A language other than English, and how it is known: given by the source, or
+                read in the title and abstract (api/languages.py). */}
+            {article.language_iso && article.language_iso !== "en" && (
+              <span className="rounded-full bg-white/5 border border-white/15 px-2 py-0.5 text-[9px] text-white/60 font-mono uppercase"
+                    title={t(article.language_source === "detected"
+                      ? "scenarioDetail.articleRow.languageDetected"
+                      : "scenarioDetail.articleRow.languageGiven").replace("{lang}", article.language_iso)}>
+                {article.language_iso}
               </span>
             )}
             {/* Score de PERTINENCE (Cohere) = celui qui détermine le classement,

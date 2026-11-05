@@ -12,14 +12,19 @@ import {
   errorText, fetchScenarioCorpus, appendCorpusPage, importDecisions, previewDecisions,
   undoDecisionImport, uploadScenarioPapers, type ImportDecisionsReport, type ImportDecisionsResult,
   type UploadPapersReport, getRerankStatus, exportRelevantArticles, type ScenarioCorpus,
-  type CorpusCounts,
+  type CorpusCounts, fetchCorpusFacets, listBulkExclusions, NO_CORPUS_FILTER,
+  type BulkExclusionAction, type CorpusFacets, type CorpusFilterState, screeningDecisionsExportUrl,
 } from "../../../lib/api";
 import { pollJob } from "../../../lib/poll";
+import { relevantFormula } from "../../../lib/extractionProgress";
 import { useResourceCache } from "../../../lib/scenarioResource";
 import { scoresWrittenMark } from "../../../lib/scoresWritten";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu } from "../shared";
 import { corpusKey, DEFAULT_SIMILARITY_THRESHOLD } from "../sharedValues";
 import { ArticleRow } from "./ArticleRow";
+import { ArticleIdChip } from "../../ArticleIdChip";
+import { BulkExclusionBar, CorpusFilterBar, RelevanceExplanation } from "./CorpusFilters";
+import { corpusFilterQuery, hasCorpusFilter } from "../../../lib/corpusFilters";
 
 // ─── Section: Corpus ──────────────────────────────────────────────────────────
 
@@ -42,9 +47,12 @@ const pageOf = (shownRows: number) => Math.min(CORPUS_PAGE_MAX, Math.max(CORPUS_
 const CORPUS_SCORING_POLL_MS = 4000;
 // The pause in typing (or in moving the threshold slider) after which the list is read.
 const CORPUS_SEARCH_DEBOUNCE_MS = 300;
+// While the languages of the corpus are being determined, the filters' counts are read this often.
+const FACETS_CLASSIFYING_POLL_MS = 10000;
 
-/** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md. */
-function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; threshold?: number }) {
+/** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md, and each
+ *  reviewer's decisions (CSV or XLSX, reviewers coded), in a group that says what that file is. */
+export function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; threshold?: number }) {
   const { t } = useI18n();
   return (
     <SubsetExportMenu
@@ -52,6 +60,13 @@ function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; thr
       // Le seuil EN COURS (curseur), pas celui enregistré : sinon le fichier décrivait un
       // autre corpus que le compteur affiché juste à côté.
       run={format => exportRelevantArticles(scenarioId, format, { threshold })}
+      extras={{
+        label: t("scenarioDetail.decisionsExport.note"),
+        items: (["csv", "xlsx"] as const).map(f => ({
+          key: `screening-decisions-${f}`, label: t(`scenarioDetail.decisionsExport.${f}`),
+          href: screeningDecisionsExportUrl(scenarioId, f),
+        })),
+      }}
     />
   );
 }
@@ -259,6 +274,7 @@ function AddPapersPanel({ scenarioId, onClose, onAdded }:
                   <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-medium ${statusStyle(a.status)}`}>
                     {t(statusKey(a.status))}
                   </span>
+                  <ArticleIdChip id={a.id} />
                   <span className="min-w-0">
                     {a.title}{a.year ? ` (${a.year})` : ""}
                     {a.metadata_from && (
@@ -408,8 +424,9 @@ function ImportDecisionsPanel({ scenarioId, onClose, onApplied }:
           {result.conflicts.length > 0 && (
             <ul className="max-h-40 overflow-y-auto space-y-0.5 text-white/60">
               {result.conflicts.slice(0, 50).map((r) => (
-                <li key={r.id ?? r.title}>
-                  {r.title} <span className="text-faint">({r.current_status} → {r.decision})</span>
+                <li key={r.id ?? r.title} className="flex items-start gap-1.5">
+                  <ArticleIdChip id={r.id} />
+                  <span>{r.title} <span className="text-faint">({r.current_status} → {r.decision})</span></span>
                 </li>
               ))}
             </ul>
@@ -540,17 +557,47 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   // l'est aussi : filtrer ici n'aurait cherché que dans les cent articles affichés.
   const [query, setQuery] = useState("");
   const [relevantOnly, setRelevantOnly] = useState(false);
-  // Les notices SANS résumé, à part : gardées au corpus, jamais pertinentes sur leur
-  // score, elles attendent un relecteur qui les juge sur leur titre.
-  const [noAbstractOnly, setNoAbstractOnly] = useState(false);
+  // The filters on a record's own properties (an abstract, its language, a full text held).
+  // Les notices SANS résumé y sont une valeur : gardées au corpus, jamais pertinentes sur
+  // leur score, elles attendent un relecteur qui les juge sur leur titre.
+  const [filters, setFilters] = useState<CorpusFilterState>(NO_CORPUS_FILTER);
+  const noAbstractOnly = filters.abstract === false;
   const [searching, setSearching] = useState(false);
   const search = useMemo(
     () => ({ ...(query.trim() ? { q: query.trim() } : {}), ...(relevantOnly ? { relevantOnly: true } : {}),
-             ...(noAbstractOnly ? { noAbstract: true } : {}) }),
-    [query, relevantOnly, noAbstractOnly]);
+             ...corpusFilterQuery(filters) }),
+    [query, relevantOnly, filters]);
 
   const onToggleRelevant = useCallback(() => setRelevantOnly((v) => !v), []);
-  const onClearSearch = useCallback(() => { setQuery(""); setRelevantOnly(false); setNoAbstractOnly(false); }, []);
+  const onClearSearch = useCallback(() => { setQuery(""); setRelevantOnly(false); setFilters(NO_CORPUS_FILTER); }, []);
+
+  // What each filter value counts, and what "relevant" holds, at the threshold on screen;
+  // read again while the languages are being determined, and after a bulk exclusion.
+  const [facets, setFacets] = useState<CorpusFacets | null>(null);
+  const [facetsNonce, setFacetsNonce] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const tid = setTimeout(() => {
+      fetchCorpusFacets(scenarioId, threshold).then((f) => { if (alive) setFacets(f); }).catch(() => {});
+    }, facetsNonce === 0 && facets === null ? 0 : CORPUS_SEARCH_DEBOUNCE_MS);
+    return () => { alive = false; clearTimeout(tid); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scenarioId, threshold, facetsNonce]);
+  const classifying = facets?.language.classifying === true;
+  useEffect(() => {
+    if (!classifying) return;
+    const tid = setTimeout(() => setFacetsNonce((x) => x + 1), FACETS_CLASSIFYING_POLL_MS);
+    return () => clearTimeout(tid);
+  }, [classifying, facets]);
+  // The bulk exclusions of the scenario, newest first: the last one in force can be undone.
+  const [bulkActions, setBulkActions] = useState<BulkExclusionAction[]>([]);
+  const [bulkNonce, setBulkNonce] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    listBulkExclusions(scenarioId).then((a) => { if (alive) setBulkActions(a); }).catch(() => {});
+    return () => { alive = false; };
+  }, [scenarioId, bulkNonce]);
+  const lastBulk = bulkActions.find((a) => !a.undone_at && a.still_excluded > 0) ?? null;
 
   // Recharge la PREMIÈRE page quand le seuil (curseur) ou la recherche change, avec un
   // léger debounce pour le curseur - une position par pixel ne doit pas faire une requête
@@ -610,7 +657,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   // scores read again are there when one comes back to it. `threshold` and `search` are those
   // of the read that brought `data`: both change before it does.
   useEffect(() => {
-    if (!data || threshold != null || search.q || search.relevantOnly || search.noAbstract) return;
+    if (!data || threshold != null || Object.keys(search).length > 0) return;
     resources.put(corpusKey(), data);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
@@ -852,7 +899,8 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
                 alors qu'elles en lisaient 190. Le vrai nombre vient du serveur : le
                 déduire d'une soustraction oubliait les articles repêchés sous le seuil. */}
             {n.relevant !== n.above_threshold && (
-              <span className="rounded-full bg-gold-400/10 border border-gold-400/30 px-3 py-1 text-[10px] font-semibold text-gold-300">
+              <span title={relevantFormula(n, t) ?? undefined}
+                className="rounded-full bg-gold-400/10 border border-gold-400/30 px-3 py-1 text-[10px] font-semibold text-gold-300">
                 {t("scenarioDetail.corpus.relevantUsed").replace("{n}", n.relevant.toLocaleString())}
               </span>
             )}
@@ -872,7 +920,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             {(n.no_abstract ?? data.no_abstract ?? 0) > 0 && (
               <button
                 type="button"
-                onClick={() => setNoAbstractOnly(v => !v)}
+                onClick={() => setFilters((f) => ({ ...f, abstract: f.abstract === false ? null : false }))}
                 aria-pressed={noAbstractOnly}
                 title={t("scenarioDetail.corpus.noAbstractHint")}
                 className={`rounded-full border px-3 py-1 text-[10px] transition ${
@@ -916,6 +964,17 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             </button>
           </div>
         </div>
+        {/* "1191 above the threshold" and "414 feed the analyses" side by side read as a
+            contradiction (ISS): the terms between them, as the server counts them. */}
+        {n.relevant !== n.above_threshold && relevantFormula(n, t) && (
+          <p className="text-[10px] text-muted" title={t("scenarioDetail.corpus.relevantFormulaHint")}
+            data-testid="relevant-formula">
+            {relevantFormula(n, t)}.
+          </p>
+        )}
+
+        {/* What "relevant" holds: the ISS team read it as "full texts only". */}
+        <RelevanceExplanation facets={facets} />
 
         {showImport && (
           <ImportDecisionsPanel
@@ -927,6 +986,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
                                                 ...(threshold != null ? { threshold } : {}), ...search })
                 .then(setData)
                 .catch(() => {});
+              setFacetsNonce((x) => x + 1);
               onCorpusChanged?.();
             }}
           />
@@ -946,6 +1006,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
                 .then(setData)
                 .catch(() => {});
               setScoresRefresh((n) => n + 1);
+              setFacetsNonce((x) => x + 1);
               onCorpusChanged?.();
             }}
           />
@@ -962,7 +1023,28 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
                 .replace("{n}", data.filtered_total.toLocaleString())
                 .replace("{total}", n.total.toLocaleString())
             : null}
-          filtersOn={relevantOnly || noAbstractOnly} onClear={onClearSearch} />
+          filtersOn={relevantOnly || hasCorpusFilter(filters)} onClear={onClearSearch} />
+        {/* The filters on a record's own properties, counted, and the bulk exclusion of the
+            records they hold: the same conditions on the server for both. */}
+        <CorpusFilterBar facets={facets} value={filters} onChange={setFilters} />
+        {/* Offered once the counts are read: a scenario whose counts cannot be read (the
+            GESICA library's) has no bulk exclusion. */}
+        {facets && <BulkExclusionBar
+          scenarioId={scenarioId}
+          facets={facets}
+          filters={filters}
+          last={lastBulk}
+          onChanged={() => {
+            const shown = pageOf(data.articles.length);
+            fetchScenarioCorpus(scenarioId, { limit: shown, abstractChars: ABSTRACT_EXCERPT_CHARS,
+                                              ...(threshold != null ? { threshold } : {}), ...search })
+              .then(setData)
+              .catch(() => {});
+            setFacetsNonce((x) => x + 1);
+            setBulkNonce((x) => x + 1);
+            onCorpusChanged?.();
+          }}
+        />}
         {typeof data.from_local === "number" && (
           <p className="text-[11px] text-muted"
              title={t("scenarioDetail.corpus.fromLocalTooltip")}>

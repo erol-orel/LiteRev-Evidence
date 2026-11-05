@@ -438,7 +438,8 @@ _CARRIED_COLUMNS = (
 #: pas dans ce scénario. (table, action inscrite au journal des liens)
 _SCENARIO_ROW_TABLES = (("scenario_additions", "addition_moved"),
                         ("double_blind_audit", "audit_moved"),
-                        ("double_blind_suggested", "suggested_moved"))
+                        ("double_blind_suggested", "suggested_moved"),
+                        ("fulltext_screening", "fulltext_moved"))
 
 #: Le journal de ce qui n'est pas un lien de scénario : une colonne recopiée ('field', son nom),
 #: un morceau de texte intégral déplacé ('document_chunk', son id), une relecture d'extraction
@@ -2024,7 +2025,8 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
       puis, seulement avec la clé :
       1. relance, le lendemain, le pipeline d'un scénario neuf arrêté par le plafond
          quotidien de dépense (relaunch_budget_paused_pipelines), puis redemande les textes
-         intégraux en attente sur une erreur (follow_up_fulltext_errors) ;
+         intégraux en attente sur une erreur (follow_up_fulltext_errors), puis reprend les
+         extractions demandées et pas finies (resume_requested_extractions) ;
       2. embède les chunks title_abstract/fulltext_section sans embedding
          (background_embedding_sql) ;
       3. extrait le PICO des articles PERTINENTS d'un scénario (background_pico_sql).
@@ -2092,6 +2094,16 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         follow_up_fulltext_errors()
     except Exception as _fue:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG relance des textes intégraux en erreur: {_fue}")
+
+    # ── 1 ter. LES EXTRACTIONS DEMANDÉES ET PAS FINIES ────────────────────────
+    # Un clic « Extraire » est mené à son terme : un passage arrêté par le plafond, le
+    # frein, une panne ou un redémarrage, ou qui a laissé des articles en échec, reprend
+    # ici quand sa cause est levée (au plus une fois par EXTRACTION_RESUME_EVERY_S).
+    try:
+        from .extraction import resume_requested_extractions  # lazy: extraction is loaded after this module
+        _did["extractions_resumed"] = int(resume_requested_extractions().get("started") or 0)
+    except Exception as _ree:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG reprise des extractions demandées: {_ree}")
 
     # ── 2. EMBEDDING ──────────────────────────────────────────────────────────
     # On embède TOUS les chunks standard sans embedding - y compris le title_abstract des
@@ -2428,6 +2440,15 @@ def _ensure_prior_screening_columns() -> None:
     logger.info("Colonnes d'état antérieur du screening (découpage) vérifiées/créées.")
 
 
+def _ensure_bulk_screening_column() -> None:
+    """The bulk exclusion by a rule that excluded a link (api/bulk_screening.py), so that its
+    undo finds exactly its own links. Cleared by any later decision
+    (`double_blind._write_ars_screening`), which the undo then leaves alone. Here, before
+    every module that writes a decision, and without a default: the ADD rewrites no row."""
+    _exec_ddl_isolated(["ALTER TABLE article_scenarios ADD COLUMN IF NOT EXISTS screening_batch_id BIGINT"],
+                       "_ensure_bulk_screening_column")
+
+
 #: Les migrations de données à passer UNE fois par base, et la date où elles l'ont été.
 SCHEMA_MIGRATION_DDL = """CREATE TABLE IF NOT EXISTS schema_migration (
     name       TEXT PRIMARY KEY,
@@ -2646,6 +2667,11 @@ def _ensure_bibliographic_columns():
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS quality_score DOUBLE PRECISION",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS keywords TEXT",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS language TEXT",
+        # The language as ISO 639-1 and how it is known (api/languages.py): `source` (given
+        # by the bibliographic source), `detected` (read in the title and abstract), `none`
+        # (neither says); NULL, not classified yet. `language` keeps the source's own words.
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS language_iso VARCHAR(8)",
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS language_source VARCHAR(12)",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS sample_size INTEGER",
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS open_access BOOLEAN",
         # Lues par de vraies requêtes SQL (SELECT id, title, abstract, has_fulltext… ;
@@ -3015,6 +3041,10 @@ def _ensure_extraction_columns() -> None:
         # l'article revenait à chaque passage : au bout de _MAX_TIMEOUTS, ses tentatives sont
         # épuisées d'un coup, et seul `retry_given_up` le rend.
         "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_timeouts INTEGER DEFAULT 0",
+        # Why the last call of this article failed (`kind: message`, the message redacted),
+        # cleared by a success: the extraction panel lists the failed papers with their reason
+        # instead of a bare count (api/extraction.py, `failure_kind`).
+        "ALTER TABLE literature_document ADD COLUMN IF NOT EXISTS extraction_error TEXT",
     ], "_ensure_extraction_columns")
 
 
@@ -3067,6 +3097,11 @@ def _ensure_scenario_settings_table():
         # job en mémoire, dit qu'un redémarrage l'a coupé (cf. api/extraction.py).
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_started_at TIMESTAMP",
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_finished_at TIMESTAMP",
+        # An extraction someone ASKED for and that is not finished: the request, why its last
+        # pass stopped and when it resumes by itself (api/extraction.py,
+        # `resume_requested_extractions`). The job lives in memory: without this, a restart,
+        # the daily cost ceiling or a provider outage left the rest to a second click.
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_request JSONB",
         # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
         # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
         # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et
@@ -3384,6 +3419,7 @@ STARTUP_SCHEMA = (
     _ensure_article_scenarios_table,
     _ensure_double_blind_columns,
     _ensure_prior_screening_columns,
+    _ensure_bulk_screening_column,
     _ensure_dedup_columns,
     _ensure_bibliographic_columns,
     _ensure_scoring_tables,

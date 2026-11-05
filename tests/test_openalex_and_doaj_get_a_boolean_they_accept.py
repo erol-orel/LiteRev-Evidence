@@ -76,8 +76,11 @@ def test_the_populate_sends_the_clean_form_and_measures_the_gate_on_it():
                for v in assigned.get("_send_bool", [])), assigned.get("_send_bool")
     assert any(v.startswith("_clean_bool if _send_bool") for v in assigned.get("_bool_query", [])), assigned.get("_bool_query")
     # Le booléen portable est replié sur une espace : un retour à la ligne dans la requête
-    # collée partait tel quel dans l'URL.
-    assert any(".split()" in v and "join" in v for v in assigned.get("_portable_bool", [])), assigned.get("_portable_bool")
+    # collée partait tel quel dans l'URL. Il est écrit par `_portable_boolean`, qui le lit
+    # aussi comme la recherche le lit (apostrophes, parenthèses orphelines).
+    assert assigned.get("_portable_bool") == ["_portable_boolean(_boolean)"], assigned.get("_portable_bool")
+    from api.search import _portable_boolean
+    assert _portable_boolean('"bird flu"[tiab]\nOR  h5n1[tiab]') == '"bird flu" OR h5n1'
 
 
 class _Resp:

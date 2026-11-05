@@ -64,8 +64,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  60,000 lines of Python in the `api` package, 53 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 257 routes (one per method and path of `main.app.routes`),
+  60,000 lines of Python in the `api` package, 58 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 272 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -335,8 +335,8 @@ erDiagram
   too. PICO fields are extracted once per article in the article's language and
   are not translated per toggle.
 
-> **Schema note (real, worth knowing):** the code creates 36 tables, and no single file
-> holds them all. A fresh database gets 33 of them from `schema.sql` plus the startup DDL;
+> **Schema note (real, worth knowing):** the code creates 39 tables, and no single file
+> holds them all. A fresh database gets 35 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
 > route writes DDL (WP-17). `article_scenarios` was long created by no file of the repo
@@ -360,6 +360,7 @@ erDiagram
 > | `double_blind_audit` | `api/double_blind.py` |
 > | `double_blind_suggested` | `api/double_blind.py` |
 > | `extraction_review` | `api/extraction_review.py` |
+> | `fulltext_screening` | `api/fulltext_stage.py` |
 > | `geo_nuts` | `api/schema_boot.py` |
 > | `literature_document` | `schema.sql` |
 > | `llm_usage` | `schema.sql`, `llm_usage.py` |
@@ -376,6 +377,8 @@ erDiagram
 > | `scenario_score_pass` | `api/schema_boot.py` |
 > | `scenario_settings` | `api/schema_boot.py` |
 > | `schema_migration` | `api/schema_boot.py` |
+> | `screening_bulk_action` | `api/bulk_screening.py` |
+> | `screening_bulk_prior` | `api/bulk_screening.py` |
 > | `search_strategy_cache` | `api/scenarios.py` |
 > | `situation_report` | `api/schema_boot.py` |
 > | `situation_report_scenarios` | `api/schema_boot.py` |
@@ -506,6 +509,7 @@ for the scripts, tools and tests.
 | Module | What it holds |
 |---|---|
 | `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), the key gate of every route (`access_refusal`: the master key, a user key on its own scenarios), `require_api_key`, `require_admin_key`, `redact_keys`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
+| `languages` | a record's language as ISO 639-1: the source's own word (`eng`, `fr`, `English`) normalised, else a deterministic stop-word detector on its title and abstract (seven languages, no model, no dependency), else unknown; pure, read by the ingestion and the corpus filters |
 | `study_design` | one controlled vocabulary of study designs and one GRADE scale for the whole app, the legacy free text still parsed |
 | `pico_map` | the per-article map of the house rule: what each article is asked for its PICO and main finding, what is kept, which text the model reads |
 | `param_terms` | the terms that measure an epidemiological parameter, and the per-article flag (`document_param_terms`) the threshold curve and the candidate scan join |
@@ -524,16 +528,19 @@ for the scripts, tools and tests.
 | `clustering` | clustering jobs, UMAP/HDBSCAN core (UMAP in a process of its own, `api/umap_projection.py`, outside `api.MODULES`), visualisation cache, per-language summaries, endpoints |
 | `knowledge_graph` | the article similarity network, and the **concept map**: typed concepts per article (`concepts_json`, normalised once by the LLM in both languages), co-occurrence links, chains, evidence gaps, `/concept-graph` |
 | `double_blind` | double-blind decisions, conflicts, Cohen's kappa, `_write_ars_screening` (every screening decision goes through it); the queue follows `learned_score` once a model is trained |
+| `fulltext_stage` | the full-text stage of the double blind: the records retained at title and abstract read in full by the same two reviewers, their votes with a reason from a closed list (`fulltext_screening`), conflicts and arbitration, the kappa, and the full-text figures of PRISMA once the stage has a vote; an exclusion becomes the review's decision |
 | `alerts` | alert subscriptions, digests (the articles a scenario's links gained since the last one), SMTP |
 | `scenarios` | `user_scenarios` DDL, CRUD, folders, owners and user keys, detail, corpus endpoint, populate/pipeline launchers and job dicts (their status routes answer from the scenario's row when no job is in memory, after a restart), counts, activity, embedding status, model status, the failed sources and their reruns |
 | `pipeline` | `_run_user_scenario_populate` and its federation (`FederationRun`, the state the fetchers share, and one module-level fetcher per source, `FETCHERS`, each runnable alone with a run built by hand), `_run_user_scenario_full_pipeline` (launched by `POST /user-scenarios/{id}/pipeline`), the full-text download |
 | `relevance` | semantic scoring, the Cohere cross-encoder rerank (off by default), `scenario_settings`, `_get_above_threshold_articles`, the threshold curve, rerank and settings endpoints, corpus rebuild, chunk backfill |
 | `digest` | `corpus_digest`: the whole-corpus aggregation in SQL (no LLM, no sampling) that every generator writes over, plus `digest_to_prompt` and `digest_coverage_note` |
 | `exports` | the relevant articles of a scenario, or a subset, as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export` and the subset exports; pure generator formatters, rows streamed from one snapshot, the workbook written to a spooled file) |
+| `screening_export` | each reviewer's screening decisions for one scenario, side by side, for a public deposit (`/screening-decisions/export`, csv or xlsx: every double-blind vote, the final decision and who made it, the kappa of `double_blind`), reviewers coded `Reviewer 1, 2...` unless the owner asks for names, never an abstract |
 | `review` | screening progress, PRISMA flow, PICO stats / bulk / per article, per-article screening |
 | `learning` | the queue learns from the decisions: after them, a logistic regression on the scenario's decided articles (stored embeddings, read in binary, else TF-IDF) scores every article (`article_scenarios.learned_score`), `scenario_learning` keeps its state, `/learned-ranking` reports what it still expects and the below-threshold articles it would include. In the background a scenario retrains at most once per 30 s, not at all when nothing it reads changed, and its matrix is kept in memory between two retrainings |
 | `additions` | papers added by hand from uploaded files (PDF read with pdftotext and completed from Crossref; RIS, BibTeX, nbib, CSV, Excel parsed here): the same ingestion as a search result, a link to the scenario remembered in `scenario_additions` (a later search keeps it, `_set_scenario_corpus`; the PRISMA card counts it, `kept_added_links`), optional inclusion by hand, the cosine scoring started at once; the abstracts a title-only record lacks |
 | `review_import` | the decisions of a review screened elsewhere: a screening export read BY COLUMN NAME (a model is asked only which column is which, and its proposal is confirmed by a person before anything is applied), matched to the corpus by DOI, PMID then normalised title, applied with their reasons, never overwriting a decision made here unless asked, and undoable (`scenario_decision_import` keeps what each row was before) |
+| `bulk_screening` | the corpus filters on a record's own properties (abstract, language, full text), counted in one statement, and the bulk exclusion by a rule: set-based, one transaction, the PRISMA reason and the author recorded, never over a reviewer's decision or a double-blind vote (a pre-screening step in double-blind), refused when the count confirmed has changed, and undoable batch by batch (`screening_bulk_action`, `screening_bulk_prior`) |
 | `subsets` | narrowing a corpus by cluster or by concept, written as exclusions on the scenario's own links (so PRISMA and every extraction see it), previewed, exported and undoable |
 | `evidence` | evidence brief (structured, LLM, PDF), evidence gaps |
 | `report` | the evidence brief as a citable document: inline citations, numbered references, figures, no LLM call of its own |
@@ -554,6 +561,7 @@ for the scripts, tools and tests.
 | `extraction` | the structured extraction in the shape of the partners' data extraction template: one row per observation, each with its quote, read once per paper |
 | `pooling` | pooled estimates across the relevant corpus: random-effects proportions per codebook label, odds ratios, heterogeneity |
 | `extraction_report` | the report of the structured extraction, as Markdown, Word or PDF, from one document model |
+| `extraction_items` | what the papers report, item by item, as files: the papers that report an item of the extraction view's cards, or not, with their values (`/extraction/coverage/export`) |
 | `variables_of_interest` | the register of variables of interest: one list of what a review asks of every paper, with its coverage, crosstabs and exports |
 | `codebook_reader` | reading a partner's codebook annex as they wrote it (Word, PDF, spreadsheet), and showing what was understood before anything is applied |
 | `outputs` | the completeness contract: what a finished scenario should hold, and whether it does (`/outputs`) |

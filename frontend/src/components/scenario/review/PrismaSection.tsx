@@ -3,7 +3,7 @@ import React, { useState, useEffect } from "react";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { formatDate } from "../../../lib/formatDate";
 import { useCrossEncoderOn } from "../../../lib/crossEncoder";
-import { Database, RefreshCw, Shield, Loader2, BookOpen, Sparkles, ClipboardList } from "lucide-react";
+import { Database, RefreshCw, Shield, Loader2, BookOpen, Sparkles, ClipboardList, FileText } from "lucide-react";
 import {
   errorText, fetchScenarioPrisma, retryFailedSources, hasApiKey, type ScenarioPrisma,
 } from "../../../lib/api";
@@ -76,6 +76,44 @@ function PrismaRow({ label, value, accent }: { label: string; value: number | st
       <span className="opacity-60">{label}</span>
       <span className={`font-mono font-semibold ${accent ?? ""}`}>{typeof value === "number" ? value.toLocaleString() : value}</span>
     </div>
+  );
+}
+
+
+/** The double blind's full-text stage, once it has a vote (api/fulltext_stage.py): the records
+ *  read in full, those it excluded with their reasons, those it included, those still awaited.
+ *  Nothing before its first vote: the diagram keeps the figures it had. */
+export function PrismaFullTextCard({ eligibility }: { eligibility: ScenarioPrisma["eligibility"] }) {
+  const { t } = useI18n();
+  if (!eligibility?.fulltext_stage) return null;
+  const n = (v: number | undefined) => v ?? 0;
+  return (
+    <PrismaStageCard
+      color="border-teal-800/50 bg-teal-950/30 text-teal-200"
+      label={t("scenarioDetail.prisma.fullTextStage")}
+      icon={<FileText size={13} className="text-teal-400" />}
+    >
+      <div className="grid grid-cols-3 gap-3">
+        <PrismaBigNum value={n(eligibility.fulltext_assessed)} sub={t("scenarioDetail.prisma.fullTextAssessed")} />
+        <PrismaBigNum value={n(eligibility.fulltext_excluded)} sub={t("scenarioDetail.prisma.fullTextExcludedLabel")} />
+        <PrismaBigNum value={n(eligibility.fulltext_included)} sub={t("scenarioDetail.prisma.fullTextIncludedLabel")} />
+      </div>
+      <div className="space-y-1 border-t border-white/5 pt-2">
+        <PrismaRow label={t("scenarioDetail.prisma.fullTextAwaiting")} value={n(eligibility.fulltext_awaiting)}
+          accent={n(eligibility.fulltext_awaiting) > 0 ? "text-amber-300" : undefined} />
+      </div>
+      {(eligibility.fulltext_excluded_by_reason?.length ?? 0) > 0 && (
+        <div className="space-y-0.5 border-t border-white/5 pt-2">
+          <p className="text-[9px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.prisma.fullTextReasons")}</p>
+          {eligibility.fulltext_excluded_by_reason!.map(r => (
+            <div key={r.reason} className="flex items-start justify-between gap-2 text-[10px]">
+              <span className="text-white/50">{t(`scenarioDetail.fullText.reasons.${r.reason}`)}</span>
+              <span className="font-mono text-white/70 shrink-0">{r.articles.toLocaleString()}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </PrismaStageCard>
   );
 }
 
@@ -401,7 +439,8 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                       // et diagnostiquer « openalex : échec » demandait les journaux du
                       // serveur.
                       title={[outcomes[src] ? t(`scenarioDetail.prisma.outcome.${outcomes[src]}`) : null,
-                              ident.source_error_reasons?.[src] || null]
+                              ident.source_error_reasons?.[src] || null,
+                              ident.query_fallbacks?.[src]?.detail || null]
                         .filter(Boolean).join(" : ") || undefined}
                       className={`rounded px-2 py-0.5 text-[10px] font-mono ${outcomeStyle(outcomes[src])}`}>
                   {SOURCE_LABELS_MAP[src] ?? src.toUpperCase()} {cnt.toLocaleString()}
@@ -414,6 +453,13 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                   {outcomes[src] && !SEARCHED.has(outcomes[src])
                     ? ` · ${t(`scenarioDetail.prisma.outcome.${outcomes[src]}`)}`
                     : ""}
+                  {/* Beside the count, what it answers when it is not the whole strategy:
+                      a reduced form (an API limit), or the general strategy searched in
+                      place of the model's variant. A count alone read as the strategy's. */}
+                  {(ident.keyword_fallback_sources ?? []).includes(src)
+                    ? ` · ${t("scenarioDetail.prisma.reducedChip")}` : ""}
+                  {ident.query_fallbacks?.[src]
+                    ? ` · ${t("scenarioDetail.prisma.generalStrategyChip")}` : ""}
                 </span>
               ))}
             </div>
@@ -474,6 +520,20 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                 .replace("{sources}", keptBecause.map((s) => SOURCE_LABELS_MAP[s] ?? s).join(", "))}
             </p>
           )}
+          {/* A source searched with the general strategy because the one the model wrote
+              for it found less (PubMed): its count answers that strategy, said here and
+              not folded with the method notes. */}
+          {Object.entries(ident.query_fallbacks ?? {}).map(([src, fb]) => (
+            <p key={`fallback-${src}`} data-testid="query-fallback"
+               className="text-[10px] text-amber-300/80 pt-1 leading-relaxed break-words">
+              {t("scenarioDetail.prisma.queryFallbackNote")
+                .replace("{source}", SOURCE_LABELS_MAP[src] ?? src)
+                .replace("{first}", num(fb.first_found).toLocaleString())
+                .replace("{detail}", fb.detail ? ` (${fb.detail})` : "")
+                .replace("{found}", num(fb.found).toLocaleString())
+                .replace("{sent}", fb.sent)}
+            </p>
+          ))}
           {/* ── Les notes de MÉTHODE, repliées ───────────────────────────────────
               Comment la recherche a été faite : plafonds atteints, champs interrogés,
               requêtes découpées, tranches d'années, préprints, repli mots-clés, date.
@@ -718,6 +778,11 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
           <div className="space-y-1 border-t border-white/5 pt-2">
             <PrismaRow label={t("scenarioDetail.prisma.rescued")} value={num(mc.manually_rescued)} accent="text-green-400" />
             <PrismaRow label={t("scenarioDetail.prisma.vetoed")} value={num(mc.manually_vetoed)} accent="text-red-400" />
+            {/* Of the excluded, those a bulk rule excluded before screening (no abstract, a
+                language): no reviewer judged them, and PRISMA reports them apart. */}
+            {num(mc.excluded_by_rule) > 0 && (
+              <PrismaRow label={t("scenarioDetail.prisma.excludedByRule")} value={num(mc.excluded_by_rule)} />
+            )}
             {/* « Screening terminé » disait oui dès la PREMIÈRE décision : un article
                 hors sujet écarté sur 6 564 et la carte annonçait une revue achevée.
                 On affiche la couverture, qui est la seule chose qu'un lecteur peut
@@ -758,6 +823,14 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
         </PrismaStageCard>
 
         <PrismaConnector />
+
+        {/* ── The full-text stage, once it has a vote ── */}
+        {data.eligibility?.fulltext_stage && (
+          <>
+            <PrismaFullTextCard eligibility={data.eligibility} />
+            <PrismaConnector />
+          </>
+        )}
 
         {/* ── Stage 4: Evidence Synthesis ── */}
         <PrismaStageCard

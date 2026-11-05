@@ -264,6 +264,10 @@ def get_scenario_corpus(
     # "Load more" asks every scenario's later page this way (scenarioBase): passed on,
     # so that the alias answers it as its twin does.
     page_only: bool = False,
+    # The corpus filters on a record's own properties (api/bulk_screening.py), passed on.
+    with_abstract: bool = False,
+    language: str | None = None,
+    no_fulltext: bool = False,
 ) -> dict[str, Any]:
     """Delegue a l'implementation user-scenario unifiee (pipeline unique).
 
@@ -278,7 +282,7 @@ def get_scenario_corpus(
     return get_user_scenario_corpus(
         scenario_id, limit=limit, offset=offset, year_from=year_from, year_to=year_to,
         fulltext_only=fulltext_only, source=source, threshold=threshold, abstract_chars=None,
-        page_only=page_only)
+        page_only=page_only, with_abstract=with_abstract, language=language, no_fulltext=no_fulltext)
 
 
 def _get_scenario_name(scenario_id: str) -> str:

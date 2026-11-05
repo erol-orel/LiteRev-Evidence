@@ -561,7 +561,7 @@ def test_the_exports_say_which_pool_each_row_went_to(spelt_corpus):
     expected = {i: ("A(H5N1)" if i < 9753 else "A(H9N2)", s) for s, i in SPELT + H9N2}
     # The flat CSV: the disease as the paper wrote it, and the key it is pooled under.
     rows = list(csv.DictReader(io.StringIO(c.get(f"/user-scenarios/{SID}/extraction/export?format=csv").text.lstrip(chr(0xFEFF)))))
-    got = {int(r["id"][2:]): (r["disease_key"], r["disease"]) for r in rows if int(r["id"][2:]) in expected}
+    got = {int(r["ID"][2:]): (r["disease_key"], r["disease"]) for r in rows if int(r["ID"][2:]) in expected}
     assert got == expected
     # The dataset (JSONL), one observation per line.
     lines = [json.loads(x) for x in c.get(f"/user-scenarios/{SID}/extraction/dataset?include_unreviewed=true").text.splitlines()]

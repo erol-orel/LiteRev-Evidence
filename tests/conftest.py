@@ -192,13 +192,14 @@ def app_client():
 def populate_source() -> str:
     """The source the pins on the search read: `_run_user_scenario_populate`, then the
     federation it runs, which left it for the module in WP-38 (`FederationRun`, and the
-    fetchers in the order the search launches them). The test files import it
-    (`from conftest import populate_source`) where they read the populate's own source."""
+    fetchers in the order the search launches them, and the reader Europe PMC and its
+    preprint facet share). The test files import it (`from conftest import populate_source`)
+    where they read the populate's own source."""
     import inspect
 
     from api import pipeline as P
     return "\n\n".join(inspect.getsource(part) for part in
-                       (P._run_user_scenario_populate, P.FederationRun, *P.FETCHERS))
+                       (P._run_user_scenario_populate, P.FederationRun, *P.FETCHERS, P._read_europepmc))
 
 
 @pytest.fixture()

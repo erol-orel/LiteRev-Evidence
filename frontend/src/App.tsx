@@ -15,7 +15,7 @@ import {
   fetchSearchStrategy, type SearchStrategy, fetchSourceQueryPlanFor, type SourceQueryPlan,
   populateUserScenario, fetchSearchLimits, type SearchLimits, fetchUserScenarioPopulateStatus,
   fetchScenarioCorpus, type CorpusArticle, fetchUserScenarios, createUserScenario,
-  deleteUserScenario, patchUserScenario, startUserScenarioPipeline,
+  deleteUserScenario, patchUserScenario, duplicateUserScenario, isKeptApart, startUserScenarioPipeline,
   fetchUserScenarioPipelineStatus, fetchFolders, createFolder, updateFolder, deleteFolder,
   assignScenarioToFolder, hasApiKey, setApiKey, clearApiKey, ACCESS_KEY_REFUSED_EVENT, errorText,
   type UserScenario, type UserScenarioPipelineStatus, type ScenarioFolder, type SubQuery,
@@ -31,7 +31,7 @@ import { unrankedWarning } from "./lib/unranked";
 import { ThemeSwitch } from "./components/ThemeSwitch";
 import { AdminMonitor } from "./components/AdminMonitor";
 import {
-  combinedQueryText, looksBoolean, scenarioDisplayName, scenarioQueryText,
+  combinedQueryText, compactQueryText, looksBoolean, scenarioQueryText, searchQuestionText,
   yearBoundsFilter, yearRangeOf, yearSliderBounds,
 } from "./lib/searchText";
 import type { DetailView, SearchResult, SearchSort } from "./types/search";
@@ -153,7 +153,10 @@ export default function App() {
     setApiKey(entered);
     setApiKeySet(hasApiKey());
   };
-  const [includeLive, setIncludeLive] = useState(false);
+  // Ticked by default (5 November 2026): unticked, a new search read only LiteRev's own
+  // library and no database, without a word, and a systematic review needs the databases.
+  // Unticking it stays possible, for a quick look in the library.
+  const [includeLive, setIncludeLive] = useState(true);
   // Recherche sans préprints : enregistrée dans les filtres du scénario par le serveur.
   const [excludePreprints, setExcludePreprints] = useState(false);
   // Une seule recherche, exhaustive : toutes les notices que chaque base apparie. Son
@@ -358,11 +361,17 @@ export default function App() {
   // mode booléen la requête saisie EST celle qui partira, donc le plan est exact. Court
   // délai pour ne pas appeler à chaque frappe ; en langage naturel il n'y a pas encore de
   // requête booléenne à planifier, et le plan du scénario le dira après.
+  // The text the scoring question is asked of: every facet on screen with its operator, not
+  // the first one alone (lib/searchText.ts, searchQuestionText).
+  const questionText = useMemo(() => searchQuestionText(query, extraQueries, combinator),
+    [query, extraQueries, combinator]);
   useEffect(() => {
-    const q = query.trim();
     // The scoring question of an older text is no longer asked; it is asked again when the
     // field is left, or at launch.
-    scoringQueryChanged(q);
+    scoringQueryChanged(questionText);
+  }, [questionText, scoringQueryChanged]);
+  useEffect(() => {
+    const q = query.trim();
     if (q.length < QUESTION_MIN_CHARS) { setSourcePlan(null); return; }
     let alive = true;
     const timer = window.setTimeout(() => {
@@ -371,7 +380,7 @@ export default function App() {
         .catch(() => { if (alive) setSourcePlan(null); });
     }, 700);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [query, scoringQueryChanged]);
+  }, [query]);
   // Panneau de progression pendant la recherche (~30 s avec les APIs en direct) :
   // informe l'utilisateur de l'étape en cours pour qu'il patiente sereinement.
   const [searchPhase, setSearchPhase] = useState<'idle' | 'translating' | 'searching'>('idle');
@@ -689,7 +698,7 @@ export default function App() {
       let strategy: SearchStrategy | null = null;
       // The scoring question of this very text, asked now when it was not asked on leaving
       // the field, while the strategy is translated: it travels with the scenario.
-      const launchQuestion = questionForLaunch(usedQuery);
+      const launchQuestion = questionForLaunch(searchQuestionText(usedQuery, extraQueries, combinator));
       setSearchPhase('translating');
       setTranslatingQuery(true);
       try {
@@ -726,8 +735,8 @@ export default function App() {
       const _sub = buildSubQueries(usedQuery);
       const newScenario = await createUserScenario({
         // Nom par défaut = l'expression COMPLÈTE (facettes + ET/OU), pas seulement
-        // la requête principale.
-        name: scenarioDisplayName(_sub ? combinedQueryText(_sub, combinator) : usedQuery),
+        // la requête principale, chaque facette raccourcie pour qu'elles se lisent toutes.
+        name: compactQueryText({ query: usedQuery, sub_queries: _sub, combinator }),
         query: usedQuery,
         mode: "boolean",
         filters: { ...SEARCH_FILTERS, ...(excludePreprints ? { exclude_preprints: true } : {}), ...yearBoundsFilter(yearRange, filterOptions?.year) },
@@ -912,12 +921,17 @@ export default function App() {
       // Identité d'une recherche = expression COMPLÈTE (facettes + ET/OU) + mode :
       // « A » et « (A) AND (B) » ne se remplacent pas l'une l'autre dans la liste.
       const _newKey = scenarioQueryText(newScenario);
+      // A copy, its original or a search with decisions is not the search run again: it stays
+      // on the list, as the server keeps it (`isKeptApart`).
+      const _keptApart = new Set(userScenarios
+        .filter(s => s.id !== newScenario.id && isKeptApart(s, userScenarios)).map(s => s.id));
       setUserScenarios(prev => {
-        const filtered = prev.filter(s => !(scenarioQueryText(s) === _newKey && s.mode === newScenario.mode && !s.pinned));
+        const filtered = prev.filter(s => _keptApart.has(s.id)
+          || !(scenarioQueryText(s) === _newKey && s.mode === newScenario.mode && !s.pinned));
         return [{ ...newScenario, result_count: corpus.total, articleCount: corpus.total }, ...filtered].slice(0, 50);
       });
       setSavedSearches(prev => {
-        const filtered = prev.filter(s => !(
+        const filtered = prev.filter(s => _keptApart.has(s.id) || !(
           (s.subQueries && s.subQueries.length >= 2 ? combinedQueryText(s.subQueries, s.combinator ?? "union") : s.query) === _newKey
           && s.mode === "boolean" && !s.pinned));
         return [{
@@ -1020,14 +1034,16 @@ export default function App() {
   async function saveAsScenario() {
     if (!query.trim()) return;
     const _sub = buildSubQueries();
-    // Nom par défaut = l'expression complète « (A) AND (B) » d'une recherche multi-facettes.
-    const name = saveSearchName.trim() || scenarioDisplayName(_sub ? combinedQueryText(_sub, combinator) : query);
+    // Nom par défaut = l'expression complète « (A) AND (B) » d'une recherche multi-facettes,
+    // chaque facette raccourcie pour qu'elles se lisent toutes.
+    const name = saveSearchName.trim() || compactQueryText({ query, sub_queries: _sub, combinator });
     // Chercher si une entrée non-épinglée existe déjà pour cette requête. Les
     // recherches multi-sous-requêtes créent toujours une entrée neuve (pas de dédup
     // par query/mode : la même requête principale peut porter des sous-requêtes/un
     // combinateur différents).
-    const existing = _sub ? undefined : userScenarios.find(s => s.query === query && s.mode === "boolean" && !s.pinned);
-    const launched = existing ? null : await questionForLaunch(query);
+    const existing = _sub ? undefined
+      : userScenarios.find(s => s.query === query && s.mode === "boolean" && !s.pinned && !s.duplicated_from);
+    const launched = existing ? null : await questionForLaunch(searchQuestionText(query, extraQueries, combinator));
     if (existing) {
       // Mettre à jour : renommer + épingler + lancer pipeline
       const updated = await patchUserScenario(existing.id, { name, pinned: true });
@@ -1102,6 +1118,33 @@ export default function App() {
     const updated = await patchUserScenario(id, { pinned: !current.pinned });
     setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
     setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, pinned: !s.pinned } : s));
+  }
+
+  async function handleRenameScenario(id: string, name: string): Promise<UserScenario> {
+    const updated = await patchUserScenario(id, { name });
+    setUserScenarios(prev => prev.map(s => s.id === updated.id ? updated : s));
+    setSavedSearches(prev => prev.map(s => s.id === id ? { ...s, name: updated.title } : s));
+    return updated;
+  }
+
+  async function handleDuplicateScenario(
+    id: string, choice: { name: string; copyDecisions: boolean },
+  ): Promise<UserScenario> {
+    const copy = await duplicateUserScenario(id, choice);
+    setUserScenarios(prev => [copy, ...prev]);
+    setSavedSearches(prev => [{
+      id: copy.id,
+      query: copy.query,
+      mode: copy.mode,
+      timestamp: copy.created_at ? new Date(copy.created_at).getTime() : Date.now(),
+      resultCount: copy.articleCount,
+      name: copy.title,
+      pinned: copy.pinned,
+      subQueries: copy.sub_queries ?? null,
+      combinator: copy.combinator ?? null,
+      excludePreprints: copy.filters?.exclude_preprints === true,
+    }, ...prev]);
+    return copy;
   }
 
   async function handlePopulateUserScenario(id: string) {
@@ -1411,6 +1454,8 @@ export default function App() {
               await assignScenarioToFolder(scenarioId, folderId);
               setUserScenarios(prev => prev.map(s => s.id === scenarioId ? { ...s, folder_id: folderId } : s));
             }}
+            onRenameScenario={handleRenameScenario}
+            onDuplicateScenario={handleDuplicateScenario}
           />
           </ErrorBoundary>
         )}
@@ -1516,7 +1561,7 @@ export default function App() {
                   <input
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    onBlur={() => { void askScoringQuestion(query); }}
+                    onBlur={() => { void askScoringQuestion(questionText); }}
                     onKeyDown={(e) => e.key === "Enter" && handleSearch()}
                     placeholder={t("search.queryPlaceholder")}
                     aria-label={t("a11y.searchQuery")}
@@ -1709,7 +1754,7 @@ export default function App() {
                             onClick={() => {
                               // Une autre proposition : la phrase redevient celle du modèle,
                               // donc la proposition automatique reprend la main.
-                              void askScoringQuestion(query, true);
+                              void askScoringQuestion(questionText, true);
                             }}
                             className="rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-white/70 hover:bg-white/10 transition disabled:opacity-40"
                           >

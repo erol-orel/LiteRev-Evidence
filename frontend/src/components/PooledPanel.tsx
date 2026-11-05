@@ -2,6 +2,7 @@ import React from "react";
 import { AlertTriangle, ChevronDown, ChevronUp, Download, Info } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import { fetchPooled, pooledExportUrl } from "../lib/api";
+import { articleRef } from "../lib/articleId";
 import type { DiseaseSpelling, PooledComparison, PooledGroup, PooledResponse, PooledStudy } from "../lib/api";
 import {
   DISEASE_NOT_STATED, bandTone, fmtOr, forestScale, intervalText, mergedSpellings, orDomain, pct, proportionDomain, spellingsText,
@@ -12,6 +13,12 @@ const ROW = 20;
 
 function studyLabel(s: PooledStudy): string {
   return `${s.first_author || "?"} ${s.year ?? ""}`.trim();
+}
+
+/** A study in a written list, with the ID that finds it in the app and in the exports
+ *  (`Smith 2021 [LR123]`, as the POOLED sheet writes it). The forest plot keeps the short label. */
+function studyRef(s: PooledStudy): string {
+  return s.article_id != null ? `${studyLabel(s)} [${articleRef(s.article_id)}]` : studyLabel(s);
 }
 
 /** A forest plot: one row per study (square sized by weight, line = its 95% interval), then the
@@ -222,7 +229,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
                             pooled={{ est: g.pooled!.p, lo: g.pooled!.ci_low, hi: g.pooled!.ci_high, pLo: g.pooled!.pi_low, pHi: g.pooled!.pi_high }} />
                           {g.studies.some((s) => s.composition) && (
                             <p className="mt-1 text-[10px] text-gold-400/80">
-                              {T("compositionStudies").replace("{list}", g.studies.filter((s) => s.composition).map(studyLabel).join(", "))}
+                              {T("compositionStudies").replace("{list}", g.studies.filter((s) => s.composition).map(studyRef).join(", "))}
                             </p>
                           )}
                           {g.heterogeneity && (
@@ -298,7 +305,7 @@ export function PooledPanel({ scenarioId, tick }: { scenarioId: string; tick: nu
               {(allSmall ? small : small.slice(0, 40)).map((g) => (
                 <li key={`${g.sheet}|${g.group}|${g.label}|${g.disease}`}>
                   <span className="text-white/70">{name(g)}</span> (<DiseaseName disease={g.disease} spellings={g.disease_spellings} T={T} />):{" "}
-                  {g.studies.map((s) => `${studyLabel(s)} ${s.x}/${s.n} (${pct(s.p)})`).join("; ")}
+                  {g.studies.map((s) => `${studyRef(s)} ${s.x}/${s.n} (${pct(s.p)})`).join("; ")}
                 </li>
               ))}
               {small.length > 40 && (

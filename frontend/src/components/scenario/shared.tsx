@@ -7,8 +7,9 @@ import { FileText, RotateCcw, AlertTriangle, Loader2, Download, Sliders } from "
 import {
   errorText, previewScenarioSubset, applyScenarioSubset, fetchScenarioSubsetState,
   undoScenarioSubset, type SubsetSelection, type SubsetPlan, type SubsetState, downloadBlob,
-  RELEVANT_EXPORT_FORMATS, type RelevantExportFormat, type ProvArticle,
+  downloadUrl, RELEVANT_EXPORT_FORMATS, type RelevantExportFormat, type ProvArticle,
 } from "../../lib/api";
+import { ArticleIdChip } from "../ArticleIdChip";
 
 export function SectionHeader({ icon, title, subtitle }: { icon: React.ReactNode; title: string; subtitle?: string }) {
   return (
@@ -78,31 +79,49 @@ export function ArticleSourceLink({ a, label }: { a?: ProvArticle | null; label?
       )}
     </span>
   );
-  return a.url
-    ? <a href={a.url} target="_blank" rel="noreferrer" title={a.title} className="block mt-0.5">{inner}</a>
-    : <span title={a.title} className="block mt-0.5">{inner}</span>;
+  // The ID beside the link, not in it: a button cannot sit inside a link.
+  return (
+    <span className="mt-0.5 flex items-center gap-1">
+      <ArticleIdChip id={a.id} />
+      {a.url
+        ? <a href={a.url} target="_blank" rel="noreferrer" title={a.title} className="min-w-0">{inner}</a>
+        : <span title={a.title} className="min-w-0">{inner}</span>}
+    </span>
+  );
 }
+
+/** A file of its own in an export menu, beside the six formats of the subset: its address
+ *  (downloaded with the access key, under the name the server gives) and its label. */
+export interface ExtraExport { key: string; label: string; href: string }
 
 /** Le MÊME sélecteur de format partout où l'on peut sortir une liste d'articles :
  *  corpus pertinent, cluster, concept, réponse du RAG. Seul `run` change, parce que
  *  seule la SÉLECTION des lignes change : le serveur rend les six mêmes formats avec
- *  les mêmes colonnes. `title` et `disabled` adaptent l'intitulé au sous-ensemble. */
+ *  les mêmes colonnes. `title` et `disabled` adaptent l'intitulé au sous-ensemble.
+ *  `extras` adds files of another kind in a group of their own, whose label says what
+ *  they are (the corpus menu: each reviewer's decisions). */
 export function SubsetExportMenu({
-  run, title, disabled = false, compact = false,
+  run, title, disabled = false, compact = false, extras,
 }: {
   run: (format: RelevantExportFormat) => Promise<{ blob: Blob; filename: string }>;
   title: string;
   disabled?: boolean;
   compact?: boolean;
+  extras?: { label: string; items: ExtraExport[] };
 }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const go = async (format: RelevantExportFormat) => {
+  const go = async (choice: string) => {
     setBusy(true); setFailed(false);
     try {
-      const { blob, filename } = await run(format);
-      downloadBlob(blob, filename);
+      const extra = extras?.items.find(x => `extra:${x.key}` === choice);
+      if (extra) {
+        await downloadUrl(extra.href, extra.key);
+      } else {
+        const { blob, filename } = await run(choice as RelevantExportFormat);
+        downloadBlob(blob, filename);
+      }
     } catch {
       setFailed(true);
     } finally {
@@ -113,13 +132,18 @@ export function SubsetExportMenu({
     <span className="flex items-center gap-1.5" title={title}>
       {busy ? <Loader2 size={11} className="animate-spin text-brand-300" /> : <Download size={11} className="text-brand-300" />}
       <select value="" disabled={busy || disabled} aria-label={title}
-        onChange={e => { const f = e.target.value as RelevantExportFormat; if (f) void go(f); }}
+        onChange={e => { if (e.target.value) void go(e.target.value); }}
         className={`rounded-lg border border-brand-500/30 bg-brand-500/10 px-2 text-brand-300 focus:outline-none disabled:opacity-40 ${
           compact ? "py-0.5 text-[9px]" : "py-1 text-[10px]"}`}>
         <option value="">{busy ? t("scenarioDetail.corpus.exporting") : t("scenarioDetail.corpus.exportPlaceholder")}</option>
         {RELEVANT_EXPORT_FORMATS.map(f => (
           <option key={f} value={f}>{t(`scenarioDetail.corpus.exportFormats.${f}`)}</option>
         ))}
+        {extras && extras.items.length > 0 && (
+          <optgroup label={extras.label}>
+            {extras.items.map(x => <option key={x.key} value={`extra:${x.key}`}>{x.label}</option>)}
+          </optgroup>
+        )}
       </select>
       {failed && <span className="text-[10px] text-rose-300">{t("scenarioDetail.corpus.exportFailed")}</span>}
     </span>

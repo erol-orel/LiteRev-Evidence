@@ -1,0 +1,417 @@
+"""The full-text stage of the double-blind screening: votes, conflicts, kappa, PRISMA figures.
+
+LiteRev had one human stage, the double-blind votes on titles and abstracts
+(api/double_blind.py), and the PRISMA payload wrote `eligibility.fulltext_excluded: 0`: an
+exclusion on reading the full text could be neither recorded nor reported. This module adds
+the second stage, and a scenario that never starts it behaves exactly as before.
+
+- Who enters: every record retained at title and abstract, whatever retained it (the two
+  reviewers' agreement, an arbitration, an inclusion by hand): its review decision is
+  `included`, and it is not a duplicate. Read at each request, never copied: a record
+  included later enters at once, and one whose inclusion is withdrawn before any full-text
+  vote leaves. A record voted on at full text stays in the stage whatever happens to it.
+- The votes: the same two reviewers, by their codes (`scenario_reviewer`, the role 1 or 2 of
+  the first stage), vote independently included or excluded; an exclusion names its reason
+  from `FULLTEXT_REASONS`. They sit in `fulltext_screening`, one row per (scenario, record),
+  with the column names of the first stage's votes on `article_scenarios` (status, reason,
+  decided_at, by), so that `_kappa_stats` reads them as they are. A row exists only once a
+  record has a full-text vote: a scenario without one has no row.
+- The decision: two votes that agree decide; two that differ are a conflict, settled by an
+  arbitration. An exclusion becomes the review's decision (`_write_ars_screening`, with the
+  reason prefixed `full text:`), so the record leaves the relevant subset, the analyses and
+  the exports' included set; what the title-and-abstract decision said (reason, notes, date,
+  author) is kept on the row (`ta_*`), and the notes stay on the link. An inclusion changes
+  nothing on the link, which already says `included`.
+- PRISMA (`fulltext_prisma`): once the stage has a vote, the records assessed, those
+  excluded with their reasons, and those included.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import Depends, HTTPException, Request
+from pydantic import BaseModel
+from sqlalchemy import text
+
+from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key
+from .double_blind import (_kappa_stats, _learning, _normalise_reviewer_code,
+                           _reviewer_index_for_code, _reviewer_index_lookup, _write_ars_screening)
+from .scenario_store import (_get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
+                             relevance_order_sql)
+
+#: The two stages, as the exports and the interface name them.
+STAGE_TITLE_ABSTRACT = "title_abstract"
+STAGE_FULL_TEXT = "full_text"
+
+#: The reasons a full-text exclusion may give, in the order of the usual hierarchy: when the
+#: two reviewers exclude for different reasons, the decision keeps the first of the two here.
+#: `other` carries a free text (`other: <text>`).
+FULLTEXT_REASONS = ("wrong_population", "wrong_exposure", "wrong_outcome", "wrong_design",
+                    "no_full_text", "duplicate", "other")
+#: The prefix of the review decision's reason when the full text excluded the record.
+FULLTEXT_REASON_PREFIX = "full text:"
+_OTHER_MAX_CHARS = 500
+
+
+def _ensure_fulltext_table() -> None:
+    with engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS fulltext_screening (
+                scenario_id           TEXT      NOT NULL,
+                document_id           BIGINT    NOT NULL,
+                reviewer_1_status     VARCHAR(20),
+                reviewer_1_reason     TEXT,
+                reviewer_1_decided_at TIMESTAMP,
+                reviewer_1_by         VARCHAR(40),
+                reviewer_2_status     VARCHAR(20),
+                reviewer_2_reason     TEXT,
+                reviewer_2_decided_at TIMESTAMP,
+                reviewer_2_by         VARCHAR(40),
+                final_status          VARCHAR(20),
+                final_reason          TEXT,
+                final_notes           TEXT,
+                final_at              TIMESTAMP,
+                final_by              VARCHAR(40),
+                resolved              BOOLEAN   NOT NULL DEFAULT FALSE,
+                ta_reason             TEXT,
+                ta_at                 TIMESTAMP,
+                ta_by                 VARCHAR(40),
+                PRIMARY KEY (scenario_id, document_id)
+            )
+        """))
+
+
+try:
+    _ensure_fulltext_table()
+except Exception as _e:                                   # noqa: BLE001 - jamais bloquant
+    logger.warning(f"_ensure_fulltext_table: {_e}")
+
+
+# ── Who is in the stage ──────────────────────────────────────────────────────
+
+def fulltext_join_sql(link: str = "ars", ft: str = "ft") -> str:
+    """The LEFT JOIN of a link `link` (article_scenarios) to its full-text row `ft`."""
+    return (f"LEFT JOIN fulltext_screening {ft} ON {ft}.scenario_id = {link}.scenario_id"
+            f" AND {ft}.document_id = {link}.document_id")
+
+
+def fulltext_population_sql(link: str = "ars", ft: str = "ft", doc: str = "d") -> str:
+    """The record is in the full-text stage: retained at title and abstract (its review
+    decision is `included`), or already voted on or decided at full text; never a duplicate.
+    Reads `link`, its joined row `ft` (`fulltext_join_sql`) and its document `doc`. Pure."""
+    return (f"({doc}.is_duplicate IS NOT TRUE AND ({link}.screening_status = 'included'"
+            f" OR {ft}.reviewer_1_status IS NOT NULL OR {ft}.reviewer_2_status IS NOT NULL"
+            f" OR {ft}.final_status IS NOT NULL))")
+
+
+def has_fulltext_votes(conn, scenario_id: str, document_id: int) -> bool:
+    """The record has a full-text vote in this scenario."""
+    return conn.execute(text(
+        "SELECT 1 FROM fulltext_screening WHERE scenario_id = :sid AND document_id = :doc"
+        " AND (reviewer_1_status IS NOT NULL OR reviewer_2_status IS NOT NULL)"),
+        {"sid": scenario_id, "doc": document_id}).first() is not None
+
+
+def fulltext_started(conn, scenario_id: str) -> bool:
+    """The scenario's full-text stage has at least one vote."""
+    return bool(conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM fulltext_screening WHERE scenario_id = :sid"
+        " AND (reviewer_1_status IS NOT NULL OR reviewer_2_status IS NOT NULL))"),
+        {"sid": scenario_id}).scalar())
+
+
+# ── Reasons ──────────────────────────────────────────────────────────────────
+
+def fulltext_reason(code: str | None, other: str | None = None) -> str:
+    """The reason an exclusion stores: its code, or `other: <text>`; 422 for anything else.
+    PURE but for the refusal."""
+    code = (code or "").strip().lower()
+    if code not in FULLTEXT_REASONS:
+        raise HTTPException(status_code=422, detail=(
+            "A full-text exclusion names its reason, one of " + ", ".join(FULLTEXT_REASONS)))
+    if code != "other":
+        return code
+    note = " ".join((other or "").split())[:_OTHER_MAX_CHARS]
+    if not note:
+        raise HTTPException(status_code=422, detail="The reason 'other' needs its text (reason_text).")
+    return f"other: {note}"
+
+
+def reason_code(reason: str | None) -> str | None:
+    """The code of a stored reason (`other: text` is `other`). PURE."""
+    return reason.split(":", 1)[0].strip() if reason else None
+
+
+def first_reason(*reasons: str | None) -> str | None:
+    """Of the reasons two reviewers gave, the first in the hierarchy (`FULLTEXT_REASONS`). PURE."""
+    given = [r for r in reasons if r]
+    order = {code: i for i, code in enumerate(FULLTEXT_REASONS)}
+    return min(given, key=lambda r: (order.get(reason_code(r), len(order)), r)) if given else None
+
+
+# ── The decision ─────────────────────────────────────────────────────────────
+
+def _decide(conn, scenario_id: str, document_id: int, status: str, reason: str | None,
+            notes: str | None, by: str, *, resolved: bool) -> None:
+    """The full-text decision of a record, written on its row; an exclusion becomes the
+    review's decision, the title-and-abstract one kept on the row first."""
+    conn.execute(text("""
+        UPDATE fulltext_screening ft
+        SET final_status = :status, final_reason = :reason, final_notes = :notes,
+            final_at = NOW(), final_by = :by, resolved = :resolved,
+            ta_reason = CASE WHEN ars.screening_status = 'included' THEN ars.screening_reason ELSE ft.ta_reason END,
+            ta_at     = CASE WHEN ars.screening_status = 'included' THEN ars.screened_at ELSE ft.ta_at END,
+            ta_by     = CASE WHEN ars.screening_status = 'included' THEN ars.screened_by ELSE ft.ta_by END
+        FROM article_scenarios ars
+        WHERE ft.scenario_id = :sid AND ft.document_id = :doc
+          AND ars.scenario_id = ft.scenario_id AND ars.document_id = ft.document_id
+    """), {"status": status, "reason": reason, "notes": notes, "by": by, "resolved": resolved,
+           "sid": scenario_id, "doc": document_id})
+    if status == "excluded":
+        # The link's notes stay (an arbitration's at the first stage): only the decision,
+        # its reason, its date and its author change.
+        kept_notes = conn.execute(text(
+            "SELECT screening_notes FROM article_scenarios WHERE scenario_id = :sid AND document_id = :doc"),
+            {"sid": scenario_id, "doc": document_id}).scalar()
+        _write_ars_screening(conn, scenario_id, document_id, "excluded",
+                             f"{FULLTEXT_REASON_PREFIX} {reason or ''}".strip(), kept_notes, by=by)
+
+
+class FullTextVoteIn(BaseModel):
+    article_id: int
+    status: str                       # 'included' | 'excluded'
+    reason: str | None = None         # one of FULLTEXT_REASONS, for an exclusion
+    reason_text: str | None = None    # the text of 'other'
+    reviewer_code: str | None = None
+
+
+@app.post("/user-scenarios/{scenario_id}/double-blind/fulltext/decision")
+def submit_fulltext_vote(
+    scenario_id: str,
+    payload: FullTextVoteIn,
+    request: Request = None,
+    _: None = Depends(require_api_key),
+) -> dict[str, Any]:
+    """A reviewer's full-text vote, once (as at the first stage: a vote is not rewritten, a
+    disagreement is arbitrated). The role comes from the reviewer's code, as at the first
+    stage. Two votes that agree decide the record; an exclusion names its reason."""
+    _get_user_scenario_or_404(scenario_id)
+    if payload.status not in ("included", "excluded"):
+        raise HTTPException(status_code=422, detail="status must be included or excluded")
+    reason = fulltext_reason(payload.reason, payload.reason_text) if payload.status == "excluded" else None
+    code = _normalise_reviewer_code(payload.reviewer_code)
+    by = actor_of(request)
+    params = {"sid": scenario_id, "doc": payload.article_id}
+    with engine.begin() as conn:
+        inside = conn.execute(text(f"""
+            SELECT 1 FROM article_scenarios ars
+            JOIN literature_document d ON d.id = ars.document_id
+            {fulltext_join_sql()}
+            WHERE ars.scenario_id = :sid AND ars.document_id = :doc AND {fulltext_population_sql()}
+        """), params).first()
+        if not inside:
+            raise HTTPException(status_code=409, detail=(
+                "This record is not in the full-text stage: only a record retained at title "
+                "and abstract (its decision is included) is read in full."))
+        reviewer = _reviewer_index_for_code(conn, scenario_id, code)
+        col = f"reviewer_{reviewer}"
+        conn.execute(text("INSERT INTO fulltext_screening (scenario_id, document_id) VALUES (:sid, :doc)"
+                          " ON CONFLICT DO NOTHING"), params)
+        row = conn.execute(text(f"""
+            UPDATE fulltext_screening
+            SET {col}_status = :status, {col}_reason = :reason, {col}_decided_at = NOW(), {col}_by = :by
+            WHERE scenario_id = :sid AND document_id = :doc AND {col}_status IS NULL
+            RETURNING reviewer_1_status, reviewer_2_status, reviewer_1_reason, reviewer_2_reason
+        """), {**params, "status": payload.status, "reason": reason, "by": by}).mappings().first()
+        if row is None:
+            raise HTTPException(status_code=409, detail=(
+                f"Reviewer {reviewer} ({code}) has already voted on this record at full text; "
+                "a disagreement is settled by the arbitration."))
+        r1, r2 = row["reviewer_1_status"], row["reviewer_2_status"]
+        agreement = (r1 == r2) if (r1 and r2) else None
+        if agreement:
+            _decide(conn, scenario_id, payload.article_id, r1,
+                    first_reason(row["reviewer_1_reason"], row["reviewer_2_reason"]) if r1 == "excluded" else None,
+                    None, by, resolved=False)
+    if agreement and r1 == "excluded":
+        _learning().schedule_retrain(scenario_id)
+    return {"id": payload.article_id, "stage": STAGE_FULL_TEXT, "reviewer": reviewer,
+            "reviewer_code": code, "status": payload.status, "reason": reason,
+            "agreement": agreement,
+            "final_status": r1 if agreement else ("conflict" if agreement is False else None)}
+
+
+@app.post("/user-scenarios/{scenario_id}/double-blind/fulltext/resolve")
+def resolve_fulltext_conflict(
+    scenario_id: str,
+    article_id: int,
+    final_status: str,
+    reason: str | None = None,
+    reason_text: str | None = None,
+    arbitrator_notes: str | None = None,
+    request: Request = None,
+    _: None = Depends(require_api_key),
+) -> dict[str, Any]:
+    """The arbitration of a full-text disagreement: the arbitrator's decision, with its reason
+    for an exclusion. Only a conflict is arbitrated (two votes that differ)."""
+    _get_user_scenario_or_404(scenario_id)
+    if final_status not in ("included", "excluded"):
+        raise HTTPException(status_code=422, detail="final_status must be included or excluded")
+    stored = fulltext_reason(reason, reason_text) if final_status == "excluded" else None
+    with engine.begin() as conn:
+        row = conn.execute(text("""
+            SELECT reviewer_1_status, reviewer_2_status, final_status FROM fulltext_screening
+            WHERE scenario_id = :sid AND document_id = :doc FOR UPDATE
+        """), {"sid": scenario_id, "doc": article_id}).first()
+        if row is None or not (row[0] and row[1]) or row[0] == row[1]:
+            raise HTTPException(status_code=409, detail=(
+                "No full-text conflict on this record: an arbitration settles two votes that differ."))
+        if row[2] is not None:
+            # Arbitrated once: a second arbitration would have to put back what the first
+            # one's exclusion replaced on the link. It is refused instead.
+            raise HTTPException(status_code=409, detail="This full-text conflict is already arbitrated.")
+        _decide(conn, scenario_id, article_id, final_status, stored, arbitrator_notes,
+                actor_of(request), resolved=True)
+    if final_status == "excluded":
+        _learning().schedule_retrain(scenario_id)
+    return {"id": article_id, "stage": STAGE_FULL_TEXT, "final_status": final_status,
+            "reason": stored, "resolved": True}
+
+
+# ── Reading the stage ────────────────────────────────────────────────────────
+
+def fulltext_pairs(conn, scenario_id: str) -> list:
+    """Every pair of full-text votes of the scenario, as `_kappa_stats` reads them."""
+    return conn.execute(text("""
+        SELECT reviewer_1_status, reviewer_2_status FROM fulltext_screening
+        WHERE scenario_id = :sid AND reviewer_1_status IS NOT NULL AND reviewer_2_status IS NOT NULL
+    """), {"sid": scenario_id}).mappings().all()
+
+
+def fulltext_counts(conn, scenario_id: str, threshold: float = 0.0) -> dict[str, Any]:
+    """The stage's figures: records in it, decided included or excluded, awaiting a vote or
+    an arbitration, and the exclusions by reason code in the hierarchy's order.
+    `excluded_on_link` counts the exclusions written on the link (the title-and-abstract
+    figures count them as included there), and `excluded_on_link_rescued` those of them that
+    PRISMA's manual curation counts as rescued by hand (below `threshold`, or without an
+    abstract: its `manually_rescued` predicate); the others passed the threshold."""
+    row = conn.execute(text(f"""
+        SELECT COUNT(*) AS assessed,
+               COUNT(*) FILTER (WHERE ft.final_status = 'included') AS included,
+               COUNT(*) FILTER (WHERE ft.final_status = 'excluded') AS excluded,
+               COUNT(*) FILTER (WHERE ft.final_status = 'excluded'
+                                  AND ars.screening_status = 'excluded') AS excluded_on_link,
+               COUNT(*) FILTER (WHERE ft.final_status = 'excluded' AND ars.screening_status = 'excluded'
+                                  AND (COALESCE(ars.similarity_score, 0) < :thr
+                                       OR NOT {has_abstract_sql('d')})) AS excluded_on_link_rescued,
+               COUNT(*) FILTER (WHERE ft.reviewer_1_status IS NOT NULL
+                                  AND ft.reviewer_2_status IS NOT NULL
+                                  AND ft.reviewer_1_status <> ft.reviewer_2_status
+                                  AND ft.final_status IS NULL) AS conflicts_open
+        FROM article_scenarios ars
+        JOIN literature_document d ON d.id = ars.document_id
+        {fulltext_join_sql()}
+        WHERE ars.scenario_id = :sid AND {fulltext_population_sql()}
+    """), {"sid": scenario_id, "thr": float(threshold or 0.0)}).mappings().first() or {}
+    reasons = {str(r[0]): int(r[1]) for r in conn.execute(text(f"""
+        SELECT split_part(COALESCE(ft.final_reason, ''), ':', 1) AS code, COUNT(*)
+        FROM article_scenarios ars
+        JOIN literature_document d ON d.id = ars.document_id
+        {fulltext_join_sql()}
+        WHERE ars.scenario_id = :sid AND {fulltext_population_sql()} AND ft.final_status = 'excluded'
+        GROUP BY 1
+    """), {"sid": scenario_id})}
+    order = {c: i for i, c in enumerate(FULLTEXT_REASONS)}
+    counts = {k: int(v or 0) for k, v in dict(row).items()}
+    counts["awaiting"] = max(0, counts.get("assessed", 0) - counts.get("included", 0) - counts.get("excluded", 0))
+    counts["excluded_by_reason"] = [{"reason": code or "other", "articles": n} for code, n in
+                                    sorted(reasons.items(), key=lambda kv: (order.get(kv[0], len(order)), kv[0]))]
+    return counts
+
+
+def fulltext_prisma(scenario_id: str, threshold: float = 0.0) -> dict[str, Any] | None:
+    """The full-text figures PRISMA reports once the stage has a vote, else None (the payload
+    then keeps its figures of before). Never raises: a detail of the diagram must not take
+    the diagram down."""
+    try:
+        with engine.connect() as conn:
+            if not fulltext_started(conn, scenario_id):
+                return None
+            return fulltext_counts(conn, scenario_id, threshold)
+    except Exception as e:                                   # noqa: BLE001
+        logger.warning(f"fulltext_prisma {scenario_id}: {e}")
+        return None
+
+
+@app.get("/user-scenarios/{scenario_id}/double-blind/fulltext/kappa")
+def get_fulltext_kappa(scenario_id: str) -> dict[str, Any]:
+    """Cohen's kappa of the full-text stage, by the first stage's function (`_kappa_stats`), and
+    the stage's figures: whether it has started, records in it, decided, awaiting."""
+    _get_user_scenario_or_404(scenario_id)
+    with engine.connect() as conn:
+        pairs = fulltext_pairs(conn, scenario_id)
+        started = fulltext_started(conn, scenario_id)
+        counts = fulltext_counts(conn, scenario_id)
+    return {"scenario_id": scenario_id, "stage": STAGE_FULL_TEXT, **_kappa_stats(pairs),
+            "started": started, "counts": counts, "reasons": list(FULLTEXT_REASONS)}
+
+
+@app.get("/user-scenarios/{scenario_id}/double-blind/fulltext/conflicts")
+def get_fulltext_conflicts(scenario_id: str) -> list[dict[str, Any]]:
+    """The full-text disagreements, arbitrated or not (`final_status`), with each vote's reason
+    and the codes and names behind them, as the first stage's conflicts panel shows them."""
+    _get_user_scenario_or_404(scenario_id)
+    with engine.connect() as conn:
+        rows = conn.execute(text(f"""
+            SELECT d.id, d.title, d.year, d.journal, d.doi,
+                   ft.reviewer_1_status, ft.reviewer_1_reason,
+                   ft.reviewer_2_status, ft.reviewer_2_reason,
+                   ft.final_status, ft.final_reason, ft.resolved,
+                   (SELECT reviewer_code FROM scenario_reviewer sr
+                     WHERE sr.scenario_id = ft.scenario_id AND sr.reviewer_index = 1) AS reviewer_1_code,
+                   (SELECT reviewer_code FROM scenario_reviewer sr
+                     WHERE sr.scenario_id = ft.scenario_id AND sr.reviewer_index = 2) AS reviewer_2_code,
+                   {actor_name_sql('ft.reviewer_1_by')} AS reviewer_1_by_name,
+                   {actor_name_sql('ft.reviewer_2_by')} AS reviewer_2_by_name
+            FROM fulltext_screening ft
+            JOIN literature_document d ON d.id = ft.document_id
+            WHERE ft.scenario_id = :sid
+              AND ft.reviewer_1_status IS NOT NULL AND ft.reviewer_2_status IS NOT NULL
+              AND ft.reviewer_1_status <> ft.reviewer_2_status
+            ORDER BY ft.final_status IS NOT NULL, d.id
+        """), {"sid": scenario_id}).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@app.get("/user-scenarios/{scenario_id}/double-blind/fulltext/queue")
+def get_fulltext_queue(scenario_id: str, reviewer_code: str, limit: int = 25) -> dict[str, Any]:
+    """The records retained at title and abstract that THIS reviewer has not yet read in full,
+    in the order of relevance, each with what it takes to read it: whether LiteRev holds its
+    full text (`fulltext_held`, read in the app from /documents/{id}), its open-access address
+    (`oa_url`), its DOI, PMID and PMCID. The other reviewer's vote is never shown. Reading
+    registers nobody (`_reviewer_index_lookup`)."""
+    _get_user_scenario_or_404(scenario_id)
+    code = _normalise_reviewer_code(reviewer_code)
+    with engine.connect() as conn:
+        reviewer = _reviewer_index_lookup(conn, scenario_id, code)
+        col = f"reviewer_{reviewer}_status"
+        page = conn.execute(text(f"""
+            SELECT d.id, d.title, d.abstract, d.year, d.journal, d.doi, d.pmid, d.url, d.oa_url,
+                   CASE WHEN d.external_id ~* 'PMC[0-9]{{5,10}}'
+                        THEN 'PMC' || substring(upper(d.external_id) from 'PMC([0-9]{{5,10}})') END AS pmcid,
+                   {has_fulltext_chunk_sql('d')} AS fulltext_held,
+                   COUNT(*) OVER () AS remaining
+            FROM article_scenarios ars
+            JOIN literature_document d ON d.id = ars.document_id
+            {fulltext_join_sql()}
+            WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE
+              AND ars.screening_status = 'included'
+              AND ft.{col} IS NULL AND ft.final_status IS NULL
+            ORDER BY {relevance_order_sql('d', 'ars')}
+            LIMIT :lim
+        """), {"sid": scenario_id, "lim": max(1, min(int(limit), 200))}).mappings().all()
+    remaining = int(page[0]["remaining"]) if page else 0
+    return {"scenario_id": scenario_id, "stage": STAGE_FULL_TEXT, "reviewer": reviewer,
+            "reviewer_code": code, "remaining": remaining, "returned": len(page),
+            "reasons": list(FULLTEXT_REASONS),
+            "articles": [{k: v for k, v in r.items() if k != "remaining"} for r in page]}

@@ -247,14 +247,14 @@ def test_the_export_is_the_whole_queue_not_one_side_of_the_threshold(seeded):
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/csv")
     body = r.content.decode("utf-8-sig")
-    assert ("rank,id,title,year,journal,doi,learned_score,similarity_score,rerank_score,"
+    assert ("ID,rank,title,year,journal,doi,learned_score,similarity_score,rerank_score,"
             "above_threshold,url") in body
     rows = [ln for ln in body.splitlines() if ln and not ln.startswith("#")][1:]
     # Both sides of the threshold are in it, and nothing already decided.
     assert any(",yes," in ln for ln in rows) and any(",no," in ln for ln in rows)
     assert len(rows) == state["remaining_relevant"] + state["below_threshold_suggested"] \
         or len(rows) >= state["remaining_relevant"], "every article left to screen that the model scored"
-    assert str(state["suggested"][0]["id"]) in body
+    assert f'LR{state["suggested"][0]["id"]},' in body, "the ID the screen shows, first"
     # The limit is bounded: a caller asking for a million does not get a million rows.
     assert len(c.get(f"/user-scenarios/{SID}/learned-ranking",
                      params={"limit": 10 ** 9}).json()["suggested"]) <= main.SUGGESTED_LIMIT_MAX

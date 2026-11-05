@@ -298,6 +298,8 @@ NOT_AN_OUTPUT = {
     "variables_proposal_json": "a draft of the spec, not the spec",
     "variables_i18n": "a translation cache of an output declared above",
     "seir_observed_json": "data a reviewer uploads, not something we produce",
+    "extraction_request": "the state of an extraction someone asked for, carried to its end; "
+                          "its result is the extraction declared above",
 }
 
 

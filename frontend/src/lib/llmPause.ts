@@ -1,18 +1,21 @@
 /** Why the AI calls are paused, said in the interface's language when the server's reason is
  *  one the interface knows.
  *
- *  The daily OpenAI cost ceiling (llm_usage.LLM_DAILY_COST_BUDGET_USD, 10 dollars a day by
- *  default) refuses every chat call once the day's chat calls in Geneva have cost that much,
- *  until midnight there; it never refuses an embedding (the owner's decision of 29 October 2026).
- *  The server words its refusal in English, always the same way (llm_usage.COST_CEILING_MARKER):
+ *  The daily LLM cost ceiling (llm_usage.LLM_DAILY_COST_BUDGET_USD, 10 dollars a day by
+ *  default) refuses every chat call, OpenAI's or Claude's, once the day's chat calls in Geneva
+ *  have cost that much, until midnight there; it never refuses an embedding (the owner's decision
+ *  of 29 October 2026). The server words its refusal in English, always the same way
+ *  (llm_usage.COST_CEILING_MARKER):
  *
- *    daily OpenAI budget reached ($10.02 of $10.00 today); calls resume at midnight Geneva time
+ *    daily LLM cost budget reached ($10.02 of $10.00 today); calls resume at midnight Geneva time
  *
  *  and the jobs report it as their paused reason, prefixed ("calls refused: ..."). A French
- *  screen showed that English sentence inside its own. Any other reason is shown as the server
- *  wrote it: it names the cause (a switched-off server, a refused key) better than a guess would. */
+ *  screen showed that English sentence inside its own. Before the chat calls could go to Claude
+ *  it said "daily OpenAI budget reached": a reason stored then still reads as the ceiling's.
+ *  Any other reason is shown as the server wrote it: it names the cause (a switched-off server,
+ *  a refused key) better than a guess would. */
 
-const COST_CEILING = /daily OpenAI budget reached \(\$(\d+(?:\.\d+)?) of \$(\d+(?:\.\d+)?) today\)/;
+const COST_CEILING = /daily (?:LLM cost|OpenAI) budget reached \(\$(\d+(?:\.\d+)?) of \$(\d+(?:\.\d+)?) today\)/;
 
 /** The figures of the cost ceiling's refusal, or null when `reason` is another one. */
 export function costCeilingOf(reason: string | null | undefined): { spent: string; budget: string } | null {

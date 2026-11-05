@@ -137,9 +137,10 @@ def test_the_plan_sends_what_the_search_derives_and_cannot_drift_from_it():
 
     # PubMed: the strategy's own variant, before the year bounds and the preprint exclusion.
     assert plan["pubmed"]["sent"] == [LONG]
-    # Europe PMC: the boolean without the field tags, via its own renderer.
-    from api.sources import epmc_query
-    assert plan["europepmc"]["sent"] == [epmc_query(LONG)]
+    # Europe PMC: the boolean without the field tags, split under EPMC_MAX_QUERY_CHARS with
+    # its own renderer, as the search sends it (`europepmc_source_parts`).
+    assert plan["europepmc"]["sent"] == S.europepmc_source_parts(LONG)
+    assert len(plan["europepmc"]["sent"]) > 1
     # CORE: the clean boolean in a POST body, whatever its length.
     assert plan["core"]["sent"] == [clean]
     # ClinicalTrials.gov: split on the URL limit with the generic renderer.

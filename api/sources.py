@@ -17,10 +17,12 @@ from sqlalchemy import text
 from .core import (EXHAUSTIVE_FEDERATION_BUDGET, POPULATE_FEDERATION_BUDGET, RELIEFWEB_APPNAME, actor_of,
                    app, engine, logger, redact_keys, require_api_key)
 from .documents import _normalize_doi, _normalize_title, same_work_doi_match, sanitize_db_text
+from .languages import SOURCE_GIVEN, classify_language, source_language_text
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              cross_encoder_enabled, has_abstract_sql, relevant_gate_tail_sql)
 from .search import (EXHAUSTIVE_MAX_PER_SOURCE, LIVE_MAX_PER_SOURCE, LIVE_PANEL_SOURCES, RANKED_PASS_MAX,
-                     _federated_queries, _plain_keywords, _strip_field_tags, source_record_keys)
+                     _federated_queries, _plain_keywords, _portable_boolean,
+                     source_record_keys)
 from llm_usage import model_for as _model
 
 
@@ -85,6 +87,11 @@ def s2_headers_paced() -> dict:
 
 #: L'URL de base de la recherche Europe PMC, écrite une fois : quatre appels la répétaient.
 EPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+#: La même recherche, ses paramètres dans le CORPS d'un POST. `/search` ne prend que le GET :
+#: un POST y répond 405 (mesuré le 5 novembre 2026), si bien que toute requête longue
+#: retombait dans l'URL par le repli ci-dessous, et qu'au-delà de 8 Ko d'URL leur serveur
+#: répond 414. `/searchPOST` rend le même `hitCount` et le même curseur que le GET.
+EPMC_SEARCH_POST_URL = EPMC_SEARCH_URL + "POST"
 
 #: Au-delà de cette longueur de requête ENCODÉE, Europe PMC est interrogée en POST.
 #: Mesuré sur trois scénarios de production, la même stratégie envoyée en GET :
@@ -102,6 +109,12 @@ EPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 #: the COVID exposure run came back 503 on a GET whose query was under that, and the same
 #: query in a body had worked all week on HPAI. A long query has no business in a URL, so
 #: the threshold now sits where only short ones stay there.
+#: Measured on 5 November 2026, the 503 is not a URL limit: the body went to `/search`,
+#: which answered 405, and the call fell back to the URL. Europe PMC answers 503 ("Search
+#: service is temporarily unavailable") after about ten seconds when its engine cannot finish
+#: a query, in a body as in a URL; a long strategy is therefore split
+#: (`EPMC_MAX_QUERY_CHARS`, api/search.py) and a part refused that way is halved
+#: (`_fetch_europepmc`, api/pipeline.py).
 EPMC_POST_ABOVE_ENCODED = 1200
 
 
@@ -116,7 +129,7 @@ def epmc_send(requests_mod, params: dict, timeout: float = 20.0, headers: dict |
     encoded = len(_up.quote_plus(str(params.get("query") or "")))
     if encoded <= EPMC_POST_ABOVE_ENCODED:
         return requests_mod.get(EPMC_SEARCH_URL, params=params, timeout=timeout, headers=headers)
-    resp = requests_mod.post(EPMC_SEARCH_URL, data=params, timeout=timeout,
+    resp = requests_mod.post(EPMC_SEARCH_POST_URL, data=params, timeout=timeout,
                              headers={**(headers or {}), "Content-Type": "application/x-www-form-urlencoded"})
     if getattr(resp, "status_code", 0) in (405, 501):
         logger.warning("Europe PMC refuse le POST (%s) : nouvel essai en GET.", resp.status_code)
@@ -146,8 +159,31 @@ def epmc_query(boolean: str) -> str:
 
     Une entrée faite UNIQUEMENT de tags rend la chaîne vide, et non l'entrée : un repli
     « si le retrait ne laisse rien, garde l'original » rendait précisément le tag que
-    cette fonction existe pour enlever."""
-    return " ".join(_strip_field_tags(boolean or "").split())
+    cette fonction existe pour enlever.
+
+    Lue comme la recherche la lit (`_portable_boolean`) : une phrase entre apostrophes part
+    entre guillemets doubles, et des parenthèses déséquilibrées équilibrées comme le parseur
+    les lit. Une requête bien formée est inchangée par cette lecture.
+
+    Une étoile DANS une phrase part aussi : Europe PMC l'ignore (« "household contact*" »
+    rend exactement les notices de « "household contact" », mesuré le 5 novembre 2026), et
+    elle alourdit une requête que leur moteur doit finir en dix secondes. Un MOT seul entre
+    guillemets garde sa troncature, sans les guillemets, comme l'écrit le rendu des morceaux
+    (`_boolean_to_epmc`) : entre guillemets, Europe PMC l'ignore aussi (« "forecast*" » rend
+    122 290 notices comme « forecast », forecast* en rend 322 517), là où PubMed tronque
+    « "forecast*"[tiab] »."""
+    return " ".join(_PHRASE_RE.sub(_epmc_phrase, _portable_boolean(boolean or "")).split())
+
+
+#: Une phrase entre guillemets droits.
+_PHRASE_RE = re.compile(r'"[^"]*"')
+_TRUNCATED_WORD_RE = re.compile(r"[\w-]+\*")
+
+
+def _epmc_phrase(m) -> str:
+    """Une phrase pour Europe PMC : sans étoile, sauf un mot seul tronqué, sans guillemets."""
+    inner = m.group(0)[1:-1].strip()
+    return inner if _TRUNCATED_WORD_RE.fullmatch(inner) else m.group(0).replace("*", "")
 
 
 #: Au-delà de cette longueur de paramètres encodés, eutils est interrogé en POST. NCBI
@@ -581,9 +617,48 @@ def pubmed_esearch(term: str, retstart: int = 0, retmax: int = 20, *, send=None,
     get = ncbi_get or _ncbi_get
     params = {"db": "pubmed", "term": term, "retstart": retstart, "retmax": retmax,
               "sort": "relevance", "retmode": "json", "email": pubmed_email()}
-    r = _send(send, lambda: get(f"{PUBMED_EUTILS}/esearch.fcgi", params, timeout=timeout), "PubMed")
+
+    def _request():
+        return _refuse_esearch_error(get(f"{PUBMED_EUTILS}/esearch.fcgi", params, timeout=timeout))
+    r = _send(send, _request, "PubMed")
     r.raise_for_status()
     return r.json()["esearchresult"]
+
+
+def _refuse_esearch_error(r):
+    """The esearch answer, or an HTTPError when eutils says, in a 200, that it did not search.
+
+    eutils answers HTTP 200 with `{"esearchresult": {"ERROR": "Search Backend failed: ...
+    Cannot connect to SOLR"}}` and no `count` when its search engine is down (measured on
+    5 November 2026). The populate read `count` with a default of 0, so PubMed was shown as
+    a source that answered and found nothing. Raised as an HTTP error, inside the request,
+    so the caller's retries (`with_retries`) try it again before the source is failed."""
+    if getattr(r, "status_code", None) != 200:
+        return r
+    try:
+        res = (r.json() or {}).get("esearchresult")
+    except Exception:                                        # noqa: BLE001 - read by the caller
+        return r
+    if isinstance(res, dict) and (res.get("ERROR") or "count" not in res):
+        raise _HTTPError(f"PubMed esearch did not search: {str(res.get('ERROR') or 'no count')[:160]}",
+                         response=r)
+    return r
+
+
+def pubmed_zero_reason(esearchresult: dict | None) -> str:
+    """What PubMed said about a search: the quoted phrases it does not know, the fields it
+    does not know, the phrases it ignored, its messages ("Unmatched double quote ignored.").
+    "" when it said nothing. PURE."""
+    res = esearchresult if isinstance(esearchresult, dict) else {}
+    said: list[str] = []
+    for box in ("errorlist", "warninglist"):
+        for key, items in ((res.get(box) or {}) if isinstance(res.get(box), dict) else {}).items():
+            if not isinstance(items, list):
+                continue
+            named = [str(i) for i in items if str(i).strip() and str(i).strip() != "No items found."]
+            if named:
+                said.append(f"{key}: {', '.join(named)[:120]}")
+    return "; ".join(said)[:200]
 
 
 def pubmed_efetch(ids: list[str], *, send=None, timeout: float = 90):
@@ -653,6 +728,10 @@ def pubmed_page(xml) -> SourcePage:
             "authors": pubmed_author_names(article_elem),
             "journal": (article_elem.findtext(".//Journal/Title")
                         or article_elem.findtext(".//ISOAbbreviation") or None),
+            # The languages the article was published in (ISO 639-2: "eng", "fre"), one
+            # element each: kept as PubMed says them, normalised at ingestion.
+            "language": "; ".join(e.text.strip() for e in article_elem.findall(".//Article/Language")
+                                  if e.text and e.text.strip()) or None,
         })
     held = len(root.findall(".//PubmedArticle")) + len(root.findall(".//PubmedBookArticle"))
     return SourcePage(out, None, None, held)
@@ -774,6 +853,7 @@ def parse_openalex(payload: dict) -> list[dict]:
             "authors": [((a or {}).get("author") or {}).get("display_name", "")
                         for a in (work.get("authorships") or [])[:5]],
             "journal": (loc.get("source") or {}).get("display_name"),
+            "language": work.get("language") or None,
         })
     return out
 
@@ -883,6 +963,7 @@ def parse_crossref(payload: dict) -> list[dict]:
             "source_type": "article",
             "authors": [f"{a.get('family', '')} {a.get('given', '')}".strip() for a in item.get("author", [])[:5]],
             "journal": (item.get("container-title") or [None])[0],
+            "language": item.get("language") or None,
         })
     return out
 
@@ -962,6 +1043,7 @@ def parse_europepmc(payload: dict, preprints: bool = False) -> list[dict]:
             "source_type": "preprint" if preprints else "article",
             "authors": res.get("authorString", "").split(", ")[:5] if res.get("authorString") else [],
             "journal": res.get("journalTitle") or ("Preprint" if preprints else None),
+            "language": res.get("language") or None,
         })
     return out
 
@@ -1328,8 +1410,8 @@ def search_live(
     query = row["query"]
     # Le booléen que la recherche fédère (sa stratégie, sinon la requête quand elle est
     # absente ou dégradée) et la variante PubMed, choisis par la même règle que le plan :
-    # une variante PubMed vide faisait interroger PubMed sur la question tapée. Élargis aux
-    # facettes OU du scénario comme le populate les élargit (`_federated_queries`, sans
+    # une variante PubMed vide faisait interroger PubMed sur la question tapée. Pliés avec
+    # les facettes du scénario comme le populate les plie (`_federated_queries`, sans
     # appel au modèle) : l'aperçu interrogeait la seule requête principale, plus étroite
     # que la recherche qu'il montre.
     fed = _federated_queries(row)
@@ -1338,7 +1420,7 @@ def search_live(
         query, max_per_source, pubmed_query=fed["pubmed"], general_query=fed["general"],
         filters=row.get("filters") or {},
     )
-    # Une facette OU que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.
+    # Une facette que l'aperçu n'a pas pu envoyer est dite sur chaque source interrogée.
     if fed["note"]:
         for _st in source_status.values():
             if _st.get("status") != "skipped":
@@ -1376,8 +1458,9 @@ def search_live(
         "sources_queried": sources_queried,
         "source_raw_counts": raw_counts,
         "source_status": source_status,
-        # Les facettes OU : combien élargissent la requête, et celles qui n'y sont pas.
-        "facets_federated": fed["or_facets"],
+        # Les facettes : combien sont pliées dans la requête (dont les ET), et celles qui n'y sont pas.
+        "facets_federated": fed["facets"],
+        "facets_and_federated": fed["and_facets"],
         "facets_not_shown": fed["untranslated"],
         "facets_skipped": fed["skipped"],
         # Plus jamais vrai : l'aperçu ne lance rien. Gardé pour les clients qui le lisent.
@@ -1794,10 +1877,14 @@ def _parse_doaj(payload: dict) -> list[dict]:
             year = int(bj.get("year")) if bj.get("year") else None
         except (TypeError, ValueError):
             year = None
+        # DOAJ gives the JOURNAL's languages, not the article's: read only when the journal
+        # publishes in one language, which is then the article's.
+        _langs = (bj.get("journal") or {}).get("language") if isinstance(bj.get("journal"), dict) else None
         out.append({
             "title": title, "abstract": (bj.get("abstract") or None), "year": year,
             "url": url or (f"https://doi.org/{doi}" if doi else None), "doi": doi,
             "external_id": f"doaj:{did}", "source_type": "article",
+            "language": _langs[0] if isinstance(_langs, list) and len(_langs) == 1 else None,
         })
     return out
 
@@ -1845,6 +1932,8 @@ def _parse_core(payload: dict) -> list[dict]:
             "title": title, "abstract": (it.get("abstract") or None), "year": year,
             "url": it.get("downloadUrl") or (f"https://doi.org/{doi}" if doi else None),
             "doi": doi, "external_id": f"core:{cid}", "source_type": "article",
+            # {"code": "en", "name": "English"}, read by api/languages.py as it comes.
+            "language": it.get("language") or None,
         })
     return out
 
@@ -1936,6 +2025,7 @@ def _parse_openaire_graph(payload: dict) -> list[dict]:
             "title": title, "abstract": abstract, "year": year,
             "url": (f"https://doi.org/{doi}" if doi else None),
             "doi": doi, "external_id": f"openaire:{oid}", "source_type": "article",
+            "language": r.get("language") or None,
         })
     return out
 
@@ -2011,8 +2101,14 @@ def _ingest_doc_direct(
     journal: str | None = None,
     source_type: str = "article",
     project_context: str = "literev",
+    language: Any = None,
 ) -> tuple[int | None, bool]:
     """INSERT SQL direct d'un document + chunk title_abstract.
+
+    `language` : what the source says of the record's language ("eng", "en", a list, CORE's
+    mapping), kept as given in `language` and normalised to ISO 639-1 in `language_iso`
+    (api/languages.py); when the source says nothing, the language is read in the title and
+    abstract by the deterministic detector, and `language_source` says which it was.
     Évite les appels HTTP à l'API locale (POST /documents + POST /chunks).
     Retourne (id_document, is_new) : is_new=True si la ligne vient d'être INSÉRÉE,
     False si le document existait déjà (dédup pré-SELECT, ou course entre fetchers
@@ -2031,6 +2127,9 @@ def _ingest_doc_direct(
     doi = _normalize_doi(doi)
     title_norm = _normalize_title(title)
     content_text = f"{title}\n\n{abstract or ''}".strip()
+    language = sanitize_db_text(source_language_text(language))
+    lang_iso, lang_src = classify_language(language, title, abstract)
+    _lang_params = {"language": language, "liso": lang_iso, "lsrc": lang_src}
 
     # PMID dérivé de l'external_id (« pmid:123 » - format PubMed unifié, cf.
     # _live_fetch_pubmed et le populate) ou d'un external_id purement numérique
@@ -2100,7 +2199,7 @@ def _ingest_doc_direct(
         # corpus » l'écartait de toutes les recherches à venir, alors qu'Europe PMC ou
         # Crossref venaient précisément de le fournir dans la même fédération.
         # On ne REMPLACE rien : on ne comble que les champs vides.
-        if any((abstract, year, authors, journal, doi, _pmid)):
+        if any((abstract, year, authors, journal, doi, _pmid)) or lang_src == SOURCE_GIVEN:
             try:
                 with engine.begin() as _uc:
                     _uc.execute(text("""
@@ -2110,11 +2209,23 @@ def _ingest_doc_direct(
                             authors  = COALESCE(NULLIF(TRIM(COALESCE(authors, '')), ''), :authors),
                             journal  = COALESCE(NULLIF(TRIM(COALESCE(journal, '')), ''), :journal),
                             doi      = COALESCE(NULLIF(TRIM(COALESCE(doi, '')), ''), :doi),
-                            pmid     = COALESCE(NULLIF(TRIM(COALESCE(pmid, '')), ''), :pmid)
+                            pmid     = COALESCE(NULLIF(TRIM(COALESCE(pmid, '')), ''), :pmid),
+                            -- The language a source GIVES replaces one that was detected,
+                            -- undetermined, or stored before it was classified (an archived
+                            -- backfill wrote "en" for every record without one).
+                            language = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                             AND language_source IS DISTINCT FROM 'source'
+                                            THEN :language ELSE language END,
+                            language_iso = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                                 AND language_source IS DISTINCT FROM 'source'
+                                                THEN :liso ELSE language_iso END,
+                            language_source = CASE WHEN CAST(:lsrc AS text) = 'source'
+                                                    AND language_source IS DISTINCT FROM 'source'
+                                                   THEN 'source' ELSE language_source END
                         WHERE id = :id
                     """), {"id": existing, "abstract": abstract, "year": year,
                            "authors": authors, "journal": journal, "doi": doi,
-                           "pmid": _pmid})
+                           "pmid": _pmid, **_lang_params})
                     # Résumé enfin présent : le chunk title_abstract doit exister, sinon
                     # le document reste invisible au scoring sémantique.
                     if abstract:
@@ -2145,10 +2256,12 @@ def _ingest_doc_direct(
         doc_id = _c.execute(text("""
             INSERT INTO literature_document (
                 source, title, abstract, year, url, external_id,
-                project_context, source_type, doi, authors, journal, title_norm, pmid
+                project_context, source_type, doi, authors, journal, title_norm, pmid,
+                language, language_iso, language_source
             ) VALUES (
                 :source, :title, :abstract, :year, :url, :external_id,
-                :project_context, :source_type, :doi, :authors, :journal, :title_norm, :pmid
+                :project_context, :source_type, :doi, :authors, :journal, :title_norm, :pmid,
+                :language, :liso, :lsrc
             )
             ON CONFLICT DO NOTHING
             RETURNING id
@@ -2157,7 +2270,7 @@ def _ingest_doc_direct(
             "year": year, "url": url, "external_id": external_id,
             "project_context": project_context, "source_type": source_type,
             "doi": doi, "authors": authors, "journal": journal,
-            "title_norm": (title_norm or None), "pmid": _pmid,
+            "title_norm": (title_norm or None), "pmid": _pmid, **_lang_params,
         }).scalar()
         is_new = doc_id is not None
         if doc_id is None:

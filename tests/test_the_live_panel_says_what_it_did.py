@@ -710,10 +710,17 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypat
         portable = " ".join(S._strip_field_tags(BOOLEAN).split())
         assert plan["pubmed"]["sent"] == [f"({BOOLEAN}) OR ({portable})"]
 
-    # Europe PMC: one query, the plan's (no filters there) and the panel's.
+    # Europe PMC: the plan's queries (no filters there), the strategy whole or, too long for
+    # its engine to finish, in parts (`europepmc_source_parts`); the panel's when it is one.
     epmc = {q for q in wire.sent("ebi.ac.uk", "query") + wire.sent("europepmc", "query")
             if not q.endswith("AND (SRC:PPR)")}
-    assert epmc == {live["EuropePMC"]["query"]} == {S.europepmc_source_query(planned, no_pp)}, epmc
+    epmc_queries = S.europepmc_source_parts(planned) or [S.europepmc_source_query(planned)]
+    assert epmc == {S.epmc_wrap(p, no_preprints=no_pp) for p in epmc_queries}, epmc
+    if len(epmc_queries) == 1:
+        assert epmc == {live["EuropePMC"]["query"]}
+    else:
+        assert live["EuropePMC"]["how"] == "parts" and "parts" in live["EuropePMC"]["note"]
+        assert len(live["EuropePMC"]["query"]) <= S.EPMC_MAX_QUERY_CHARS
     if not no_pp:
         assert epmc == set(plan["europepmc"]["sent"])
 
@@ -740,6 +747,55 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypat
     else:
         assert S._count_operators(live["OpenAlex"]["query"]) <= S.OPENALEX_MAX_OPERATORS
         assert live["OpenAlex"]["param"] == param
+
+
+#: Three facets joined by AND, the shape of the ISS MPOX review (risk perception, then
+#: transmission, then MPOX). The databases used to receive the first facet alone, each one
+#: cut at its cap (184,790 records fetched, 566 kept), and the AND was applied locally to
+#: whatever came back. The last facet carries Embase's single-quoted phrases.
+AND_FACETS = [
+    {"kind": "boolean", "text": '("risk perception"[tiab] OR "sexual behavior"[tiab])'},
+    {"kind": "boolean", "text": '("disease transmission"[mh] OR superspreading[tiab])', "op": "and"},
+    {"kind": "boolean", "text": "('Monkey Pox*'[tiab] OR Mpox[tiab] OR 'Monkeypox virus'[mh])", "op": "and"},
+]
+#: A term of each facet, as any form of the query writes it (whole, split, reduced, keywords).
+AND_MARKERS = (("risk", "sexual"), ("transmission", "superspreading"), ("mpox", "monkey pox", "monkeypox"))
+
+
+def _has_every_facet(sent: str) -> bool:
+    low = sent.lower()
+    return all(any(m in low for m in markers) for markers in AND_MARKERS)
+
+
+def test_the_databases_receive_every_facet_joined_by_and(populate, monkeypatch):
+    """On the wire: PubMed and OpenAlex (a URL-limited source) receive the whole search, all
+    three facets joined by AND, and so does every row of the plan. The scoring question is
+    asked of the whole expression, not of the first facet."""
+    import api.relevance as R
+    asked: list[str] = []
+    monkeypatch.setattr(R, "ensure_scoring_question", lambda sid, q: asked.append(q))
+    run, wire, preview = populate
+    job = run(AND_FACETS[0]["text"], {}, AND_FACETS)
+    assert job.get("status") != "error", job
+
+    terms = wire.sent("esearch.fcgi", "term")
+    assert terms and _has_every_facet(terms[0]), terms
+    assert " AND (" in terms[0] and '"Monkey Pox*"[tiab]' in terms[0], "a single-quoted phrase is sent as a phrase"
+    openalex = wire.sent("openalex", "filter") + wire.sent("openalex", "search")
+    assert openalex and all(_has_every_facet(q) for q in openalex), openalex
+    epmc = wire.sent("ebi.ac.uk", "query") + wire.sent("europepmc", "query")
+    assert epmc and all(_has_every_facet(q) for q in epmc), epmc
+
+    body, live = preview()
+    assert body["facets_federated"] == 2 and body["facets_and_federated"] == 2
+    assert body["query"] == S._fold_facets_for_federation(AND_FACETS[0]["text"], AND_FACETS[0]["text"],
+                                                          AND_FACETS, "union")[0]
+    for row in body["plan"]:
+        assert row["sent"] and all(_has_every_facet(x) for x in row["sent"]), (row["source"], row["sent"])
+    assert _has_every_facet(live["PubMed"]["query"]) and _has_every_facet(live["OpenAlex"]["query"])
+
+    assert asked == [S._combined_query_text(AND_FACETS[0]["text"], AND_FACETS, "union")]
+    assert "Mpox" in asked[0] and "transmission" in asked[0]
 
 
 def test_an_or_facet_only_the_model_could_translate_is_named_never_guessed(scenario, monkeypatch, db_conn):
@@ -796,11 +852,11 @@ def test_an_or_facet_only_the_model_could_translate_is_named_never_guessed(scena
 def test_the_preview_translates_an_or_facet_from_the_cache_alone(monkeypatch):
     sub = [{"text": "A AND B"}, {"kind": "natural", "text": "c d", "op": "or"}]
     # The populate: a facet the translation does not give is sent as typed, as before.
-    assert S._widen_boolean_for_or_facets("A AND B", "A AND B", sub, "union",
+    assert S._fold_facets_for_federation("A AND B", "A AND B", sub, "union",
                                           translate=lambda q: None)[0] == "(A AND B) OR (c d)"
     # The plan and the panel: left out and named.
     missing: list = []
-    assert S._widen_boolean_for_or_facets("A AND B", "A AND B", sub, "union", translate=lambda q: None,
+    assert S._fold_facets_for_federation("A AND B", "A AND B", sub, "union", translate=lambda q: None,
                                           untranslated=missing) == ("A AND B", "A AND B", 0)
     assert missing == ["c d"]
     # The reader without the model answers from the cache the generator reads first...

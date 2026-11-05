@@ -397,7 +397,7 @@ def test_the_exports_flag_cut_and_condensed_papers(extracted):
     csv_rows = list(csv.DictReader(io.StringIO(c.get(f"/user-scenarios/{SID}/extraction/export?format=csv").text.lstrip(chr(0xFEFF)))))
     by_id = {}
     for row in csv_rows:
-        by_id.setdefault(row["id"], row)
+        by_id.setdefault(row["ID"], row)
     assert by_id["LR9701"]["condensed"] == "True" and by_id["LR9702"]["text_truncated"] == "True"
     lines = [json.loads(x) for x in c.get(f"/user-scenarios/{SID}/extraction/dataset?include_unreviewed=true").text.splitlines()]
     flags = {x["article"]["id"]: x["extraction"] for x in lines}

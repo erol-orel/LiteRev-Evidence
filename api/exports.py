@@ -27,6 +27,7 @@ from sqlalchemy import text
 from starlette.background import BackgroundTask
 
 from .core import app, engine, logger
+from .search import _combined_query_text
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevance_order_sql,
                              relevant_gate_sql, screening_status_sql, threshold_provenance)
@@ -57,12 +58,29 @@ XLSX_SEND_BYTES = 256 * 1024
 #: garbage collector came, and a schema change on the table waited behind it.
 EXPORT_IDLE_IN_TRANSACTION_S = 600
 
+#: The article's LiteRev ID, as every screen shows it (the chip beside each article) and as
+#: every file that lists articles writes it, in a column of this name: `LR` and the article's
+#: id, the same in the corpus, cluster, concept, selection, screening and extraction files.
+#: A reviewer finds a row of the cluster workbook from the screen, and the other way round,
+#: by this one value. The extraction workbook takes the same prefix by default.
+ARTICLE_ID_PREFIX = "LR"
+ARTICLE_ID_COLUMN = "ID"
+
+
+def article_ref(doc_id: Any, prefix: str = ARTICLE_ID_PREFIX) -> str:
+    """`LR12345` for the article 12345, "" without an id. Pure."""
+    if doc_id is None or str(doc_id).strip() == "":
+        return ""
+    return f"{prefix}{int(doc_id)}"
+
+
 # One row per article, the same columns in every tabular format. `rerank_score` sits next
 # to the cosine because a file that carries a score the screen shows can be checked
 # against it. It no longer drives the order: with the cross-encoder off the rows follow the
 # cosine (relevance_order_sql), and the column is then the record of what was once paid for.
+# The ID comes first, the key a lookup between two files (VLOOKUP, a join) needs.
 EXPORT_COLUMNS = (
-    "rank", "id", "title", "authors", "year", "journal", "doi", "pmid", "url", "source",
+    ARTICLE_ID_COLUMN, "rank", "title", "authors", "year", "journal", "doi", "pmid", "url", "source",
     "study_design", "similarity_score", "rerank_score", "quality_score", "citation_count",
     "screening_status", "keywords", "pico_population", "pico_intervention", "pico_comparator",
     "pico_outcome", "abstract",
@@ -131,7 +149,9 @@ def iter_export_rows(articles: Iterable[dict], include_abstract: bool = True) ->
 def _export_row(i: int, a: dict, include_abstract: bool) -> dict:
     """The export row of article `a`, ranked `i`. Pure."""
     return {
+        ARTICLE_ID_COLUMN: article_ref(a.get("id")),
         "rank": i,
+        # The database integer, kept for the JSON and the BibTeX key; the files show the ID.
         "id": a.get("id"),
         "title": (a.get("title") or "").strip(),
         "authors": (a.get("authors") or "").strip(),
@@ -283,6 +303,10 @@ def _ris_record(r: dict) -> str:
     """Les lignes RIS d'UN enregistrement, de `TY` à `ER`. Pur."""
     ty = _ris_type(r)
     lines = [f"TY  - {ty}"]
+    # `ID` is RIS's own reference identifier; the note below repeats it, since Zotero keeps
+    # the notes and not that tag.
+    if r.get(ARTICLE_ID_COLUMN):
+        lines.append(f"ID  - {r[ARTICLE_ID_COLUMN]}")
     title = _ris_value(r.get("title"))
     if title:
         lines.append(f"TI  - {title}")
@@ -315,7 +339,7 @@ def _ris_record(r: dict) -> str:
         lines.append(f"KW  - {_ris_value(kw)}")
     if r.get("abstract"):
         lines.append(f"AB  - {_ris_value(r['abstract'])}")
-    notes = []
+    notes = [f"ID {r[ARTICLE_ID_COLUMN]}"] if r.get(ARTICLE_ID_COLUMN) else []
     # Le cosinus est une similarité, pas « la pertinence » : l'ordre du fichier est
     # celui du reclassement quand il existe, qui part avec lui.
     if _score_note(r):
@@ -348,6 +372,14 @@ def _score_note(r: dict) -> str:
     return ", ".join(bits)
 
 
+def _bib_note(r: dict) -> str:
+    """`LiteRev ID LR7, cosine similarity 0.81`: the ID a reference manager keeps in its note."""
+    bits = [f"ID {r[ARTICLE_ID_COLUMN]}"] if r.get(ARTICLE_ID_COLUMN) else []
+    if _score_note(r):
+        bits.append(_score_note(r))
+    return f"LiteRev {', '.join(bits)}" if bits else ""
+
+
 def to_bibtex(rows: Iterable[dict]) -> str:
     return "".join(iter_bibtex(rows))
 
@@ -361,7 +393,7 @@ def iter_bibtex(rows: Iterable[dict]) -> Iterator[str]:
                   ("doi", r.get("doi") or ""), ("url", r.get("url") or ""),
                   ("keywords", r.get("keywords") or ""), ("abstract", r.get("abstract") or ""),
                   ("language", r.get("language") or ""),
-                  ("note", f"LiteRev {_score_note(r)}" if _score_note(r) else "")]
+                  ("note", _bib_note(r))]
         body = ",\n".join(f"  {k} = {{{_bib_escape(v)}}}" for k, v in fields if v)
         yield ("" if first else "\n\n") + f"@article{{{_bib_key(r)},\n{body}\n}}"
         first = False
@@ -391,8 +423,9 @@ def iter_markdown(rows: Iterable[dict], title: str = "", provenance: list[str] |
         meta = ", ".join(x for x in (r.get("authors"), str(r.get("year") or ""), r.get("journal")) if x)
         link = f" [{r['doi'] or 'link'}]({r['url']})" if r.get("url") else ""
         lines = [f"{head}{link}"]
-        if meta:
-            lines.append(f"   {meta}")
+        ref = f"`{r[ARTICLE_ID_COLUMN]}`" if r.get(ARTICLE_ID_COLUMN) else ""
+        if meta or ref:
+            lines.append("   " + " · ".join(x for x in (ref, meta) if x))
         extras = []
         if _score_note(r):
             extras.append(_score_note(r))
@@ -429,6 +462,20 @@ _XLSX_WIDTHS = {"title": 60, "authors": 40, "journal": 28, "abstract": 80, "url"
                 "pico_outcome": 30}
 
 
+def xlsx_cell(ws, value: Any) -> Any:
+    """`value` as a cell of the write-only sheet `ws` can hold it: forbidden control characters
+    dropped (`_xlsx_safe`), and a string that starts with "=" kept as text. openpyxl records
+    such a string as a FORMULA: the cell stays text, shown as is and never evaluated (audit
+    A8-34)."""
+    value = _xlsx_safe(value)
+    if isinstance(value, str) and value.startswith("="):
+        from openpyxl.cell import WriteOnlyCell
+        cell = WriteOnlyCell(ws, value=value)
+        cell.data_type = "s"
+        return cell
+    return value
+
+
 def write_xlsx(rows: Iterable[dict], out, sheet_title: str = "Relevant articles",
                provenance: list[str] | None = None) -> int:
     """The workbook of `rows`, written to the file object `out` in openpyxl's write-only
@@ -436,7 +483,6 @@ def write_xlsx(rows: Iterable[dict], out, sheet_title: str = "Relevant articles"
     written inline, so the memory held does not grow with the rows (WP-19, audit A7-18).
     Returns the number of rows written. Pure but for the temporary files."""
     from openpyxl import Workbook
-    from openpyxl.cell import WriteOnlyCell
     from openpyxl.utils import get_column_letter
     wb = Workbook(write_only=True)
     # Un titre de feuille refuse aussi []:*?/\ ; le nom du scénario peut en porter.
@@ -447,19 +493,9 @@ def write_xlsx(rows: Iterable[dict], out, sheet_title: str = "Relevant articles"
     ws.freeze_panes = "A2"
     ws.append(list(EXPORT_COLUMNS))
 
-    def _cell(value: Any) -> Any:
-        value = _xlsx_safe(value)
-        if isinstance(value, str) and value.startswith("="):
-            # openpyxl enregistre une chaîne qui commence par « = » comme une FORMULE : la
-            # cellule reste du texte, affiché tel quel et jamais évalué (audit A8-34).
-            cell = WriteOnlyCell(ws, value=value)
-            cell.data_type = "s"
-            return cell
-        return value
-
     n = 0
     for r in rows:
-        ws.append([_cell(r.get(k)) for k in EXPORT_COLUMNS])
+        ws.append([xlsx_cell(ws, r.get(k)) for k in EXPORT_COLUMNS])
         n += 1
     ws.auto_filter.ref = f"A1:{get_column_letter(len(EXPORT_COLUMNS))}{n + 1}"
     # La provenance sur sa propre FEUILLE : en l'écrivant au-dessus du tableau, on
@@ -508,6 +544,9 @@ def provenance_lines(meta: dict | None) -> list[str]:
         out.append(f"Coverage: {m['coverage']}")
     if m.get("generated_at"):
         out.append(f"Generated: {m['generated_at']}")
+    if out:
+        out.append(f"{ARTICLE_ID_COLUMN}: {ARTICLE_ID_PREFIX} and the article's LiteRev id, as the app shows it "
+                   "beside each article and as every LiteRev export writes it.")
     return out
 
 
@@ -681,6 +720,19 @@ def _export_columns_sql(design: str = "d.study_design", include_abstract: bool =
             f" d.pmid, d.source, d.url, d.keywords, d.language")
 
 
+def open_snapshot():
+    """A connection whose reads all see ONE snapshot (REPEATABLE READ), ended by the server
+    after EXPORT_IDLE_IN_TRANSACTION_S idle in its transaction. The caller closes it."""
+    conn = engine.connect().execution_options(isolation_level="REPEATABLE READ")
+    try:
+        conn.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = "
+                          f"'{int(EXPORT_IDLE_IN_TRANSACTION_S)}s'"))
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 class SnapshotRows:
     """The rows of one file, and their number, read in ONE snapshot (REPEATABLE READ): the
     count goes in the `X-Article-Count` header, the JSON `meta` and the Markdown heading
@@ -705,10 +757,8 @@ class SnapshotRows:
         counts = ", ".join(["COUNT(*) AS n"] + [f"COUNT(*) FILTER (WHERE {pred}) AS {name}"
                                                  for name, pred in (extra_counts or {}).items()])
         self._params = params
-        self._conn = engine.connect().execution_options(isolation_level="REPEATABLE READ")
+        self._conn = open_snapshot()
         try:
-            self._conn.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = "
-                                    f"'{int(EXPORT_IDLE_IN_TRANSACTION_S)}s'"))
             got = self._conn.execute(text(f"SELECT {counts} {_EXPORT_FROM} WHERE {where}"),
                                      params).mappings().first() or {}
             self.counts = {k: int(v or 0) for k, v in dict(got).items()}
@@ -813,7 +863,9 @@ def articles_export_response(scenario_id: str, fmt: str, articles: Iterable[dict
     _prov = threshold_provenance(scenario_id)
     if threshold is not None:
         _prov["threshold_chosen"] = True
-    meta = {"scenario_id": scenario_id, "scenario": title, "query": row.get("query"),
+    # La recherche ENTIÈRE, toutes facettes : `query` ne porte que la première.
+    meta = {"scenario_id": scenario_id, "scenario": title,
+            "query": _combined_query_text(row.get("query"), row.get("sub_queries"), row.get("combinator")),
             "n_articles": int(n_articles), "format": fmt,
             "subset": subset, "subset_label": subset_label,
             "similarity_threshold": _thr, "rerank_threshold": _rthr,
@@ -842,9 +894,16 @@ def _xlsx_response(rows: Iterable[dict], title: str, provenance: list[str], head
     disk), the rows read to their end and the snapshot given back, then the file sent in
     chunks of XLSX_SEND_BYTES. A zip cannot be streamed while it is being written: its
     directory comes last."""
+    return send_spooled_xlsx(lambda out: write_xlsx(rows, out, title, provenance), headers, on_close)
+
+
+def send_spooled_xlsx(write, headers: dict, on_close=None) -> Response:
+    """The workbook `write(file)` writes, sent from a spooled file (memory up to
+    XLSX_SPOOL_BYTES, then disk) in chunks of XLSX_SEND_BYTES; `on_close` runs once it is
+    written, or failed (the snapshot given back)."""
     spool = tempfile.SpooledTemporaryFile(max_size=XLSX_SPOOL_BYTES)
     try:
-        write_xlsx(rows, spool, title, provenance)
+        write(spool)
         spool.seek(0, io.SEEK_END)
         size = spool.tell()
         spool.seek(0)

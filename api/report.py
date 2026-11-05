@@ -35,6 +35,8 @@ from fastapi import HTTPException, Query
 from sqlalchemy import text
 
 from .core import _norm_lang, app, engine, logger
+from .exports import article_ref
+from .search import _combined_query_text
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevant_gate_sql,
                              screening_status_sql, threshold_provenance)
@@ -152,8 +154,9 @@ _REPORT_STRINGS = {
         "refs_title": "## 4. Références",
         "no_refs": "*Aucune citation résolue dans ce brief.*",
         "refs_note": ("Les {n} références ci-dessus sont construites à partir des lignes du "
-                      "corpus, et non rédigées par le modèle. `[#id]` est l'identifiant interne "
-                      "de l'article, par lequel un relecteur retrouve la notice."),
+                      "corpus, et non rédigées par le modèle. `[LR…]` est l'identifiant LiteRev de "
+                      "l'article, celui que l'application affiche à côté de chaque article et "
+                      "que porte chaque export, par lequel un relecteur retrouve la notice."),
         "unresolved": ("> **Appels de citation non résolus** : {ids}. Ils apparaissent dans le "
                        "texte suivis d'un `?` et ne correspondent à aucun article du corpus."),
         "no_authors": "[auteurs non renseignés]",
@@ -224,8 +227,9 @@ _REPORT_STRINGS = {
         "refs_title": "## 4. References",
         "no_refs": "*No citation resolved in this brief.*",
         "refs_note": ("The {n} references above are built from the corpus rows, not written by "
-                      "the model. `[#id]` is the article's internal identifier, by which a "
-                      "reviewer finds the record."),
+                      "the model. `[LR…]` is the article's LiteRev ID, the one the app shows "
+                      "beside each article and every export carries, by which a reviewer finds "
+                      "the record."),
         "unresolved": ("> **Unresolved citation markers**: {ids}. They appear in the text "
                        "followed by `?` and match no article in the corpus."),
         "no_authors": "[authors not recorded]",
@@ -346,7 +350,7 @@ def format_reference(n: int, article: dict, lang: str | None = "fr") -> str:
         bits.append(f"PMID:{article['pmid']}")
     # L'identifiant interne reste visible : c'est par lui qu'un relecteur retrouve la
     # ligne dans le corpus, et c'est ce qu'un rapport commercial ne peut pas offrir.
-    bits.append(f"[#{article.get('id')}]")
+    bits.append(f"[{article_ref(article.get('id'))}]")
     return " ".join(bits)
 
 
@@ -674,10 +678,12 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
     query = None
     try:
         with engine.connect() as conn:
-            row = conn.execute(text("SELECT name, query FROM user_scenarios WHERE id = :sid"),
-                               {"sid": scenario_id}).mappings().first()
+            row = conn.execute(text("SELECT name, query, sub_queries, combinator FROM user_scenarios "
+                                    "WHERE id = :sid"), {"sid": scenario_id}).mappings().first()
         if row:
-            name, query = row["name"] or scenario_id, row["query"]
+            # La recherche ENTIÈRE, toutes facettes : `query` ne porte que la première.
+            name = row["name"] or scenario_id
+            query = _combined_query_text(row["query"], row["sub_queries"], row["combinator"])
     except Exception as e:                                   # noqa: BLE001
         logger.info(f"evidence_report name {scenario_id}: {e}")
 

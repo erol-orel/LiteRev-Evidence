@@ -27,7 +27,7 @@ def _get_user_scenario_or_404(scenario_id: str) -> dict[str, Any]:
             SELECT id, name, query, mode, filters, result_count, pinned, folder_id, created_at, updated_at,
                    search_strategy, populate_status, pipeline_status, pipeline_step,
                    pipeline_progress, pipeline_started_at, article_count, is_system,
-                   sub_queries, combinator, kind
+                   sub_queries, combinator, kind, duplicated_from
             FROM user_scenarios WHERE id = :id
         """), {"id": scenario_id}).mappings().first()
     if not row:
@@ -298,6 +298,43 @@ def has_fulltext_chunk_sql(doc: str = "d") -> str:
     return f"({doc}.has_fulltext_chunk IS TRUE)"
 
 
+#: The values of the corpus filter on the language (`corpus_filter_conditions`): English,
+#: another language, or unknown (no language given by the source, none detected, or not yet
+#: classified: api/languages.py).
+CORPUS_LANGUAGE_FILTERS = ("en", "other", "unknown")
+
+
+def language_filter_sql(language: str, doc: str = "d") -> str:
+    """The predicate of one value of the language filter, read on `doc` (literature_document)
+    and its `language_iso` (api/languages.py: the source's language, else the detected one).
+    "unknown" holds every record without one, those not yet classified included. Pure."""
+    if language == "en":
+        return f"{doc}.language_iso = 'en'"
+    if language == "other":
+        return f"({doc}.language_iso IS NOT NULL AND {doc}.language_iso <> 'en')"
+    if language == "unknown":
+        return f"{doc}.language_iso IS NULL"
+    raise ValueError(f"language filter {language!r}: one of {CORPUS_LANGUAGE_FILTERS}")
+
+
+def corpus_filter_conditions(abstract: bool | None = None, language: str | None = None,
+                             fulltext: bool | None = None, doc: str = "d") -> list[str]:
+    """The corpus filters on a record's own properties, as the conditions of a WHERE on `doc`
+    (literature_document): an abstract (`has_abstract_sql`) or none, a language
+    (`language_filter_sql`), a full text held (`has_fulltext_chunk_sql`) or none; None leaves
+    a property free. Written once for the corpus list (GET .../corpus) and the bulk exclusion
+    (api/bulk_screening.py), so that the number a confirmation states is the number of the
+    records the list shows. Pure."""
+    out: list[str] = []
+    if abstract is not None:
+        out.append(has_abstract_sql(doc) if abstract else f"NOT {has_abstract_sql(doc)}")
+    if language is not None:
+        out.append(language_filter_sql(language, doc))
+    if fulltext is not None:
+        out.append(has_fulltext_chunk_sql(doc) if fulltext else f"NOT {has_fulltext_chunk_sql(doc)}")
+    return out
+
+
 def title_abstract_cuttable_sql(doc: str = "d") -> str:
     """Can the chunker cut `doc` into its `title_abstract` chunk? The rule of the two
     writers of that chunk: the ingestion (api/sources.py, at least 30 characters of
@@ -421,6 +458,30 @@ def added_by_hand_sql(link: str = "ars") -> str:
     and the PRISMA card counts it on its own line. Never NULL. Pure."""
     return (f"EXISTS (SELECT 1 FROM scenario_additions sa"
             f" WHERE sa.scenario_id = {link}.scenario_id AND sa.document_id = {link}.document_id)")
+
+
+def human_work_sql(us: str = "us") -> str:
+    """The predicate "this scenario carries a person's work", read on `us` (user_scenarios):
+    a screening decision or a double-blind vote (`reviewer_decision_sql`), an article added
+    by hand, a double-blind reviewer registered, an extraction review, a threshold chosen
+    (`similarity_threshold_set_at`), a codebook a person wrote (`codebook_by`: the starter
+    codebook of a new scenario is written by no one), a scoring question a reviewer
+    rewrote, or a copy made from it or of it (`duplicated_from`). A search carrying any of
+    it is never deleted as a repeat of another, nor overwritten by the same search run again
+    (scenarios.py: `_purge_duplicate_searches`, `create_user_scenario`). Never NULL. Pure.
+
+    Read only for the few scenarios a purge or an upsert has already picked: on a large
+    scenario without decisions, the links clause reads every link of it."""
+    return (f"({us}.duplicated_from IS NOT NULL"
+            f" OR EXISTS (SELECT 1 FROM user_scenarios _hw_c WHERE _hw_c.duplicated_from = {us}.id)"
+            f" OR COALESCE({us}.scoring_question_by = 'reviewer', FALSE)"
+            f" OR EXISTS (SELECT 1 FROM article_scenarios _hw_l WHERE _hw_l.scenario_id = {us}.id"
+            f" AND {reviewer_decision_sql('_hw_l')})"
+            f" OR EXISTS (SELECT 1 FROM scenario_additions _hw_a WHERE _hw_a.scenario_id = {us}.id)"
+            f" OR EXISTS (SELECT 1 FROM scenario_reviewer _hw_r WHERE _hw_r.scenario_id = {us}.id)"
+            f" OR EXISTS (SELECT 1 FROM extraction_review _hw_e WHERE _hw_e.scenario_id = {us}.id)"
+            f" OR EXISTS (SELECT 1 FROM scenario_settings _hw_s WHERE _hw_s.scenario_id = {us}.id"
+            f" AND (_hw_s.similarity_threshold_set_at IS NOT NULL OR _hw_s.codebook_by IS NOT NULL)))")
 
 
 def relevant_gate_sql(doc: str = "d", link: str = "ars", thr: str = ":thr") -> str:
@@ -801,6 +862,15 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
     # seuil, ni « non scorées » (leur score, s'il existe, ne lit que le titre et n'ouvre
     # pas le sous-ensemble pertinent). above + below + unscored + no_abstract = total.
     has_abs = has_abstract_sql("d")
+    # From "above the threshold" to "feed the analyses", the terms of the relevance gate
+    # (`relevant_gate_sql`), so the screen can say why the two differ (ISS: "1191 above the
+    # threshold", "414 feed the analyses"): relevant = above_threshold - above_excluded
+    # - above_rerank_cut + included_below. Excluded by a reviewer; still to screen and under
+    # the cross-encoder's cut (0 while it is off); included by hand without being above. The
+    # cheap test of each comes first: the abstract's length is read for the few rows left.
+    above = f"(ars.similarity_score >= s.thr AND {has_abs})"
+    undecided = f"({status} IS DISTINCT FROM 'included' AND {status} IS DISTINCT FROM 'excluded')"
+    rthr = scenario_rerank_threshold_sql("ars.scenario_id")
     return f"""
         WITH s AS (
             SELECT COALESCE(CAST(:thr AS double precision),
@@ -822,6 +892,11 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
             COUNT(*) FILTER (WHERE ars.rerank_score IS NOT NULL)              AS reranked,
             COUNT(*) FILTER (WHERE {relevant_gate_sql(doc='d', link='ars', thr='s.thr')})
                                                                               AS relevant,
+            COUNT(*) FILTER (WHERE {status} = 'excluded' AND {above})        AS above_excluded,
+            COUNT(*) FILTER (WHERE ars.rerank_score < {rthr} AND {undecided}
+                               AND {above})                                  AS above_rerank_cut,
+            COUNT(*) FILTER (WHERE {status} = 'included'
+                               AND NOT COALESCE({above}, FALSE))             AS included_below,
             COUNT(*) FILTER (WHERE {status} = 'included')                     AS included,
             COUNT(*) FILTER (WHERE {status} = 'excluded')                     AS excluded,
             COUNT(*) FILTER (WHERE {status} IS DISTINCT FROM 'included'
@@ -847,7 +922,8 @@ def scenario_counts_sql(with_uncuttable: bool = False) -> str:
 
 _COUNT_KEYS = ("total", "above_threshold", "below_threshold", "unscored", "scored",
                "no_abstract", "year_unknown",
-               "reranked", "relevant", "included", "excluded", "pending",
+               "reranked", "relevant", "above_excluded", "above_rerank_cut", "included_below",
+               "included", "excluded", "pending",
                "with_fulltext", "chunkless", "newly_fetched", "from_local",
                "years_covered", "journals_count")
 
@@ -866,16 +942,99 @@ def scenario_counts(scenario_id: str, threshold: float | None = None,
     params = {"sid": scenario_id, "thr": float(threshold) if threshold is not None else None}
     sql = text(scenario_counts_sql(with_uncuttable=with_uncuttable))
     keys = _COUNT_KEYS + (("chunkless_uncuttable",) if with_uncuttable else ())
+    # No JIT for this statement (5 November 2026): on a 277k-link scenario PostgreSQL spent
+    # 5 to 6 s compiling it before running it, on every page open (/detail, /counts, the
+    # first /corpus page). LOCAL: it ends with the transaction the count runs in.
     if conn is not None:
+        conn.execute(text("SET LOCAL jit = off"))
         row = conn.execute(sql, params).mappings().first()
     else:
         with engine.connect() as _c:
+            _c.execute(text("SET LOCAL jit = off"))
             row = _c.execute(sql, params).mappings().first()
     out: dict[str, Any] = {k: int(row[k] or 0) for k in keys} if row else {k: 0 for k in keys}
     out["threshold"] = float(row["threshold"]) if row and row["threshold"] is not None else (
         float(threshold) if threshold is not None else DEFAULT_SIMILARITY_THRESHOLD)
     out["year_min"] = int(row["year_min"]) if row and row["year_min"] is not None else None
     out["year_max"] = int(row["year_max"]) if row and row["year_max"] is not None else None
+    return out
+
+
+# ── What the corpus filters count ────────────────────────────────────────────
+#: The counts of `corpus_facets_sql`, in its order.
+FACET_KEYS = ("total", "no_abstract", "with_fulltext", "lang_en", "lang_other", "lang_unclassified",
+              "lang_detected", "relevant", "relevant_by_hand", "relevant_fulltext",
+              "relevant_title_only", "excluded", "excluded_by_rule")
+
+
+def corpus_facets_sql() -> str:
+    """The statement that counts what the corpus filters show beside each of their values
+    (api/bulk_screening.py), and what the relevant subset is made of. Pure. Bound: `sid`,
+    and `thr` (a threshold being tried, NULL for the scenario's own, as `scenario_counts`).
+
+    Its own statement, and not `scenario_counts_sql` with more columns: that one carries
+    `COUNT(DISTINCT ...)` and a chunk probe per row, which keep PostgreSQL from a parallel
+    plan: on a seeded copy of 280,000 links (one scenario, 100,000 more documents in the
+    library), it took 7.3 s where this one takes 2 to 2.5 s, most of it the abstract test
+    of `no_abstract`, which reads every abstract once. Its predicates are the shared ones (the gate,
+    `has_abstract_sql`, `has_fulltext_chunk_sql`, `language_filter_sql`), so its `total`,
+    `no_abstract`, `with_fulltext`, `relevant` and `excluded` are those of `scenario_counts`
+    (tests/test_bulk_screening_filters.py pins it).
+
+    The relevant subset is split by what the analyses read of each article: its full text
+    when one is held (`relevant_fulltext`), its title alone for a record included by hand
+    without an abstract (`relevant_title_only`), its abstract otherwise (the rest). Each
+    FILTER tests its cheap column first, so that the gate, whose abstract test reads the
+    whole abstract, runs again only on the few rows it decides: the three are a partition."""
+    status = screening_status_sql("d", "ars")
+    gate = relevant_gate_sql(doc="d", link="ars", thr="s.thr")
+    fulltext = has_fulltext_chunk_sql("d")
+    has_abs = has_abstract_sql("d")
+    return f"""
+        WITH s AS (
+            SELECT COALESCE(CAST(:thr AS double precision), {scenario_threshold_sql(':sid')}) AS thr
+        )
+        SELECT
+            MIN(s.thr)                                                        AS threshold,
+            COUNT(*)                                                          AS total,
+            COUNT(*) FILTER (WHERE NOT {has_abs})                             AS no_abstract,
+            COUNT(*) FILTER (WHERE {fulltext})                                AS with_fulltext,
+            COUNT(*) FILTER (WHERE {language_filter_sql('en')})               AS lang_en,
+            COUNT(*) FILTER (WHERE {language_filter_sql('other')})            AS lang_other,
+            COUNT(*) FILTER (WHERE d.language_source IS NULL)                 AS lang_unclassified,
+            COUNT(*) FILTER (WHERE d.language_iso IS NOT NULL
+                               AND d.language_source = 'detected')            AS lang_detected,
+            COUNT(*) FILTER (WHERE {gate})                                    AS relevant,
+            COUNT(*) FILTER (WHERE {status} = 'included' AND {gate})          AS relevant_by_hand,
+            COUNT(*) FILTER (WHERE {fulltext} AND {gate})                     AS relevant_fulltext,
+            COUNT(*) FILTER (WHERE {status} = 'included' AND NOT {fulltext}
+                               AND NOT {has_abs} AND {gate})                  AS relevant_title_only,
+            COUNT(*) FILTER (WHERE {status} = 'excluded')                     AS excluded,
+            COUNT(*) FILTER (WHERE {status} = 'excluded'
+                               AND ars.screening_batch_id IS NOT NULL)        AS excluded_by_rule
+        FROM article_scenarios ars
+        JOIN literature_document d ON d.id = ars.document_id
+        CROSS JOIN s
+        WHERE ars.scenario_id = :sid
+          AND {not_duplicate_sql('d')}
+    """
+
+
+def corpus_facets(scenario_id: str, threshold: float | None = None, conn: Any = None) -> dict[str, Any]:
+    """`corpus_facets_sql`, read: FACET_KEYS and the threshold they were counted at. Without
+    JIT: its estimate crosses `jit_above_cost` on a large scenario, and compiling its
+    FILTERs cost 0.3 s of the 2.4 s it took on 280,000 links (SET LOCAL: this transaction
+    only, rolled back when the connection returns to the pool)."""
+    params = {"sid": scenario_id, "thr": float(threshold) if threshold is not None else None}
+    if conn is not None:
+        row = conn.execute(text(corpus_facets_sql()), params).mappings().first()
+    else:
+        with engine.connect() as _c:
+            _c.execute(text("SET LOCAL jit = off"))
+            row = _c.execute(text(corpus_facets_sql()), params).mappings().first()
+    out: dict[str, Any] = {k: int(row[k] or 0) for k in FACET_KEYS} if row else dict.fromkeys(FACET_KEYS, 0)
+    out["threshold"] = float(row["threshold"]) if row and row["threshold"] is not None else (
+        float(threshold) if threshold is not None else DEFAULT_SIMILARITY_THRESHOLD)
     return out
 
 
@@ -945,11 +1104,14 @@ _ACCENT_TO = "aaaaaaceeeeiiiinooooouuuuyy"
 
 
 def _corpus_haystack_sql(doc: str = "d") -> str:
-    """Le texte où l'on cherche : les sept champs, en minuscules, accents repliés."""
+    """Le texte où l'on cherche : les sept champs, en minuscules, accents repliés, puis l'ID
+    LiteRev de l'article entre dièses (`#lr123#`), que seul un terme d'ID atteint
+    (`corpus_search_terms`) : « LR12 » ne trouve pas LR123."""
     fields = (f"{doc}.title", f"{doc}.abstract", f"{doc}.authors", f"{doc}.journal",
               f"{doc}.keywords", f"{doc}.doi", f"{doc}.pmid")
     folded = " || ' ' || ".join(f"COALESCE({f}, '')" for f in fields)
-    return f"translate(lower({folded}), '{_ACCENT_FROM}', '{_ACCENT_TO}')"
+    return (f"translate(lower({folded}), '{_ACCENT_FROM}', '{_ACCENT_TO}')"
+            f" || ' #lr' || {doc}.id::text || '#'")
 
 
 def corpus_search_ids_sql(params: list[str], scope_where: str) -> str:
@@ -998,9 +1160,14 @@ def corpus_search_terms(query: str, max_terms: int = 8) -> list[str]:
         if not term:
             continue
         folded = term.lower().translate(str.maketrans(_ACCENT_FROM, _ACCENT_TO))
-        # LIKE : % et _ seraient des jokers ; \ est l'échappement par défaut.
-        escaped = folded.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        terms.append(f"%{escaped}%")
+        # Un ID LiteRev (« LR12345 », copié depuis la puce d'un article ou un export) trouve
+        # cet article-là, et lui seul : il vise le `#lr12345#` de la botte de foin.
+        if _re.fullmatch(r"lr\d+", folded):
+            terms.append(f"%#{folded}#%")
+        else:
+            # LIKE : % et _ seraient des jokers ; \ est l'échappement par défaut.
+            escaped = folded.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+            terms.append(f"%{escaped}%")
         if len(terms) >= max_terms:
             break
     return terms
@@ -1337,6 +1504,8 @@ SCENARIO_CHILD_TABLES = (
     "scenario_reviewer",
     "double_blind_audit",
     "double_blind_suggested",
+    # The full-text votes of the double blind (api/fulltext_stage.py).
+    "fulltext_screening",
     "alert_subscriptions",
     "situation_report_scenarios",
     # Les décisions sur les observations extraites, propres au scénario depuis le
@@ -1345,6 +1514,9 @@ SCENARIO_CHILD_TABLES = (
     # Le journal des liens déplacés par la fusion titre + DOI (schema_boot,
     # merge_title_doi_duplicates) : sans le scénario, rien n'est à remettre.
     "document_merge_link_log",
+    # The bulk exclusions by a rule, and what each link said before (api/bulk_screening.py).
+    "screening_bulk_action",
+    "screening_bulk_prior",
 )
 
 
@@ -1365,6 +1537,170 @@ def delete_scenario_children(conn, scenario_ids) -> dict[str, int]:
             out[table] = int(n or 0)
         except Exception as e:                               # noqa: BLE001 - table absente selon la version
             logger.debug(f"delete_scenario_children {table}: {e}")
+    return out
+
+
+# ── La copie d'un scénario : ce qui la suit, et ce qui reste au relecteur ───────────
+# Two reviewers with different needs work on the same search (the ISS team's request of
+# 5 November 2026: the articles of task T4.5 are not those of T2.4). A copy is a new scenario
+# with the same article set and scores, usable at once: nothing is searched, embedded or paid
+# again. What a reviewer DID (decisions, reasons, double-blind votes, extraction reviews)
+# stays theirs unless the copy asks for it; what the original COMPUTED from its own subset
+# (briefs, clustering, models, the assistant's answers) is left absent, and the copy computes
+# its own. The facts cached on the article row (`pico_json`, `concepts_json`, the extraction)
+# are shared anyway. Each rule below says which, table by table and column by column, and
+# `tests/test_a_scenario_can_be_duplicated.py` fails on a table or a column nobody decided.
+
+#: What a copy does with the rows of each table of SCENARIO_CHILD_TABLES: "always" copies
+#: them, "decisions" only when the copy asks for the screening decisions, "never" leaves the
+#: copy without; "links" and "settings" are copied column by column (the two plans below).
+SCENARIO_COPY_PLAN: dict[str, str] = {
+    "article_scenarios": "links",
+    "scenario_settings": "settings",
+    # Which question the copied scores answer: without it the copy would score them again.
+    "scenario_score_pass": "always",
+    # Where a source cut by its budget stopped: the copy holds what was read up to there.
+    "source_fetch_cursor": "always",
+    # The articles added by hand belong to the article set (and no search removes them).
+    "scenario_additions": "always",
+    # The field reports linked to the scenario, like its articles.
+    "situation_report_scenarios": "always",
+    # The double-blind reviewers, their audit sample and suggestions, the screening model
+    # learnt from the decisions, and the reviews of extracted observations: a reviewer's work.
+    "scenario_reviewer": "decisions",
+    "double_blind_audit": "decisions",
+    "double_blind_suggested": "decisions",
+    "scenario_learning": "decisions",
+    "extraction_review": "decisions",
+    # The original's history: an import's undo would act on the copy as if it had imported.
+    "scenario_decision_import": "never",
+    # The assistant's questions and answers, the datasets and models (files under the
+    # original's folder): outputs of the original, which the copy produces for itself.
+    "scenario_question": "never",
+    "scenario_model_dataset": "never",
+    "scenario_model_run": "never",
+    # A person's email subscription to the original's alerts.
+    "alert_subscriptions": "never",
+    # The undo journal of a title + DOI merge: the copy's links are already the merged ones.
+    "document_merge_link_log": "never",
+    # A bulk exclusion's batch and the prior state it can restore are the original's own
+    # undo history: a copy taking the decisions gets the decisions, not that history.
+    # The full-text stage's votes and settlements: a reviewer's work, like the first stage's.
+    "fulltext_screening": "decisions",
+    "screening_bulk_action": "never",
+    "screening_bulk_prior": "never",
+}
+
+#: The columns of a link (`article_scenarios`): "always" the article set and its scores,
+#: "decisions" a reviewer's work, "never" what the original computed (its clustering).
+ARTICLE_LINK_COPY: dict[str, str] = {
+    "scenario_id": "key",
+    "document_id": "always", "similarity_score": "always", "rerank_score": "always",
+    "assigned_at": "always", "score_attempts": "always", "score_failed_reason": "always",
+    "cluster_id": "never", "cluster_label": "never",
+    "screening_status": "decisions", "screening_reason": "decisions", "screening_notes": "decisions",
+    # The batch that excluded a link by rule: an undo handle of the original scenario only.
+    "screening_batch_id": "never",
+    "screened_at": "decisions", "screened_by": "decisions",
+    "prior_screening_status": "decisions", "prior_screening_reason": "decisions",
+    "reviewer_1_status": "decisions", "reviewer_1_reason": "decisions", "reviewer_1_by": "decisions",
+    "reviewer_1_decided_at": "decisions", "reviewer_1_changes": "decisions",
+    "reviewer_2_status": "decisions", "reviewer_2_reason": "decisions", "reviewer_2_by": "decisions",
+    "reviewer_2_decided_at": "decisions", "reviewer_2_changes": "decisions",
+    "kappa_resolved": "decisions", "kappa_final_status": "decisions",
+    # Learnt from the decisions (api/learning.py): it follows them.
+    "learned_score": "decisions",
+}
+
+#: The columns of `scenario_settings`: "always" what a person chose (thresholds, audit
+#: sample, codebook, observed series) and the state of the copied scores, "now" the date the
+#: copy's relevant subset came into being, "never" the derived outputs and the extraction
+#: passes of the original, absent as in a new scenario (each tab computes them when it finds
+#: them absent, the paid ones when asked).
+SCENARIO_SETTINGS_COPY: dict[str, str] = {
+    "scenario_id": "key",
+    "similarity_threshold": "always", "similarity_threshold_set_at": "always",
+    "rerank_threshold": "always", "double_blind_below_sample": "always",
+    "scores_question_sha": "always", "scores_stale_since": "always",
+    "codebook_json": "always", "codebook_by": "always", "seir_observed_json": "always",
+    "corpus_moved_at": "now", "updated_at": "now",
+    "evidence_brief_json": "never", "evidence_brief_at": "never", "brief_generated_at": "never",
+    "evidence_brief_llm_json": "never",
+    "variables_json": "never", "variables_validated": "never", "variables_generated_at": "never",
+    "variables_confirmed_at": "never", "variables_proposal_json": "never",
+    "proposal_generated_at": "never", "variables_lang": "never", "variables_i18n": "never",
+    "spec_decided_by": "never", "spec_decision": "never", "spec_decided_at": "never",
+    "recommended_actions_json": "never", "actions_generated_at": "never",
+    "recommended_actions_lang": "never",
+    "clustering_json": "never", "clustering_generated_at": "never",
+    "knowledge_graph_json": "never", "kg_generated_at": "never",
+    "concept_graph_json": "never", "concept_graph_generated_at": "never",
+    "seir_projection_json": "never", "seir_projection_generated_at": "never",
+    # The original's extraction passes: dated, they make the background follow-up start
+    # extractions nobody asked for in the copy (pipeline.follow_up_fulltext_errors).
+    "extraction_started_at": "never", "extraction_finished_at": "never",
+    # A pending extraction request is the original reviewer's: the copy starts with none.
+    "extraction_request": "never",
+}
+
+
+def live_columns(conn, table: str) -> list[tuple[str, bool]]:
+    """(column, generated) for each column of `table` in this database, in order: generated is
+    a serial or identity column, which an INSERT leaves to the database."""
+    return [(str(r[0]), bool(r[1])) for r in conn.execute(text(
+        "SELECT column_name, (left(COALESCE(column_default, ''), 8) = 'nextval(' OR is_identity = 'YES') "
+        "FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = :t "
+        "ORDER BY ordinal_position"), {"t": table}).all()]
+
+
+def _copy_by_plan(conn, table: str, plan: dict[str, str] | None, keep: frozenset[str],
+                  src: str, dst: str) -> int:
+    """INSERT ... SELECT of the rows of `src` in `table` as rows of `dst`, one statement: the
+    columns whose rule is in `keep` (every column that is not generated when `plan` is None),
+    `scenario_id` set to `dst`, "now" columns to NOW(). A column the plan does not name is
+    left to its default, and said in the log."""
+    names, values = [], []
+    for col, generated in live_columns(conn, table):
+        rule = "always" if plan is None and not generated else (plan or {}).get(col)
+        if col == "scenario_id":
+            names.append(col)
+            values.append(":dst")
+        elif rule == "now":
+            names.append(col)
+            values.append("NOW()")
+        elif rule in keep:
+            names.append(col)
+            values.append(f'"{col}"')
+        elif rule is None and plan is not None:
+            logger.warning(f"copy of {src}: {table}.{col} is in no copy plan, left to its default")
+    cols = ", ".join(f'"{c}"' for c in names)
+    return int(conn.execute(text(
+        f"INSERT INTO {table} ({cols}) SELECT {', '.join(values)} FROM {table} WHERE scenario_id = :src"),
+        {"src": src, "dst": dst}).rowcount or 0)
+
+
+def copy_scenario_children(conn, src: str, dst: str, *, decisions: bool) -> dict[str, int]:
+    """Copies, in the caller's transaction, the rows of scenario `src` that SCENARIO_COPY_PLAN
+    gives a copy, as rows of the new scenario `dst`: one INSERT ... SELECT per table, whatever
+    the number of links (a scenario holds up to 450,000). `decisions`: the reviewer's work
+    too. A table this database does not have is passed over. Every copy gets a settings row,
+    dated now (`corpus_moved_at`). Returns {table: rows copied}."""
+    keep = frozenset({"always", "decisions"} if decisions else {"always"})
+    out: dict[str, int] = {}
+    for table, rule in SCENARIO_COPY_PLAN.items():
+        if rule == "never" or (rule == "decisions" and not decisions):
+            continue
+        if conn.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar() is None:
+            continue
+        if rule == "links":
+            out[table] = _copy_by_plan(conn, table, ARTICLE_LINK_COPY, keep, src, dst)
+        elif rule == "settings":
+            out[table] = _copy_by_plan(conn, table, SCENARIO_SETTINGS_COPY, keep, src, dst)
+            if not out[table]:
+                conn.execute(text("INSERT INTO scenario_settings (scenario_id, corpus_moved_at, updated_at) "
+                                  "VALUES (:dst, NOW(), NOW())"), {"dst": dst})
+        else:
+            out[table] = _copy_by_plan(conn, table, None, keep, src, dst)
     return out
 
 

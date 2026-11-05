@@ -25,7 +25,7 @@ import pytest
 import llm_usage
 from conftest import WRITE_HEADERS
 
-TEN = "daily OpenAI budget reached ($10.00 of $10.00 today); calls resume at midnight Geneva time"
+TEN = "daily LLM cost budget reached ($10.00 of $10.00 today); calls resume at midnight Geneva time"
 
 
 @pytest.fixture(autouse=True)

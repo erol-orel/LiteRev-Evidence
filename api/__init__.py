@@ -5,6 +5,9 @@ functions). `main` at the repository root is the composition root and entry poin
 """
 MODULES = (
     "core",
+    # A record's language as ISO 639-1, from its source or its title and abstract. Pure: read
+    # by the ingestion (sources), the corpus filters and the bulk exclusion.
+    "languages",
     "study_design",
     "pico_map",
     # The terms of measure of an epidemiological parameter, and the flag kept per article
@@ -27,16 +30,23 @@ MODULES = (
     "clustering",
     "knowledge_graph",
     "double_blind",
+    # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
+    "fulltext_stage",
     "alerts",
     "scenarios",
     "pipeline",
     "relevance",
     "digest",
     "exports",
+    # Each reviewer's screening decisions, for a public deposit: reads the double blind's
+    # votes and kappa and the exports' snapshot and workbook helpers.
+    "screening_export",
     "review",
     "learning",
     "additions",
     "review_import",
+    # The corpus filters on a record's properties and the bulk exclusion by a rule, undoable.
+    "bulk_screening",
     "subsets",
     "evidence",
     "report",
@@ -57,6 +67,8 @@ MODULES = (
     "extraction",
     "pooling",
     "extraction_report",
+    # What the papers report, item by item, as files: reads extraction and extraction_report.
+    "extraction_items",
     # Le registre des variables d'intérêt lit tous les précédents (codebook, extraction,
     # géographie, devis, clusters, pooling) : il vient donc en dernier, et peut les
     # importer au niveau du module.

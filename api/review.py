@@ -18,6 +18,7 @@ from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_thres
                              relevant_gate_sql, relevant_gate_tail_sql, screening_status_sql)
 from .search import _load_prisma_identification, _reconcile_prisma_identification, _sum_prisma_rounds
 from .double_blind import _write_ars_screening
+from .fulltext_stage import fulltext_prisma
 from .enrichment import pico_confidence_sql, pico_done_sql, weak_pico_sql
 
 # Taille maximale d'UNE page de /pico-bulk (borne mémoire, pas une troncature cachée :
@@ -197,6 +198,10 @@ def get_user_scenario_prisma(
                 -- manual curation
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'included' THEN 1 ELSE 0 END) AS manually_included,
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded' THEN 1 ELSE 0 END) AS manually_excluded,
+                -- Of them, excluded by a bulk rule (no abstract, a language: api/bulk_screening.py),
+                -- PRISMA's records excluded before screening: no reviewer judged them.
+                SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND {screening_status_sql('d', 'ars')} = 'excluded'
+                           AND ars.screening_batch_id IS NOT NULL THEN 1 ELSE 0 END) AS excluded_by_rule,
                 SUM(CASE WHEN (d.is_duplicate IS NULL OR d.is_duplicate = FALSE) AND ({screening_status_sql('d', 'ars')} IS NULL OR {screening_status_sql('d', 'ars')} = 'pending')
                          THEN 1 ELSE 0 END) AS pending,
                 -- manually included but not pre-selected (below threshold, or no abstract)
@@ -240,11 +245,28 @@ def get_user_scenario_prisma(
     no_abstract     = int(stats["no_abstract"] or 0)    # gardées, à juger sur le titre
     man_included    = int(stats["manually_included"] or 0)
     man_excluded    = int(stats["manually_excluded"] or 0)
+    by_rule         = int(stats["excluded_by_rule"] or 0)    # of man_excluded, by a bulk rule
     pending         = int(stats["pending"] or 0)
     man_rescued     = int(stats["manually_rescued"] or 0)   # below threshold but manually included
     man_vetoed      = int(stats["manually_vetoed"] or 0)    # above threshold but manually excluded
     with_fulltext   = int(stats["with_fulltext"] or 0)
     embedded        = int(stats["embedded"] or 0)
+
+    # ── The full-text stage (api/fulltext_stage.py), once it has a vote ────────
+    # Its exclusions are written on the link as the review's decision, so the counters
+    # above read them as title-and-abstract exclusions. They were inclusions there: they
+    # are counted back as such, and reported under `eligibility` with their reasons. Before
+    # the stage's first vote, `_ft` is None and nothing here changes.
+    _ft = fulltext_prisma(scenario_id, eff_threshold)
+    if _ft:
+        _moved = int(_ft.get("excluded_on_link") or 0)
+        _moved_rescued = int(_ft.get("excluded_on_link_rescued") or 0)
+        man_included += _moved
+        man_excluded = max(0, man_excluded - _moved)
+        man_vetoed = max(0, man_vetoed - (_moved - _moved_rescued))
+        _ta_rescued = man_rescued + _moved_rescued
+    else:
+        _ta_rescued = man_rescued
 
     # ── Pourquoi les exclus ont été exclus ───────────────────────────────────
     # `manually_excluded` est un total, et un total ne s'écrit pas dans une section
@@ -258,6 +280,12 @@ def get_user_scenario_prisma(
     # s'affiche. Faire tomber tout l'onglet PRISMA pour une ligne d'explication serait
     # échanger l'essentiel contre l'accessoire.
     excluded_by_reason: list[dict[str, Any]] = []
+    # The full-text exclusions have their own reasons, under `eligibility`.
+    _not_fulltext = ("""
+                      AND NOT EXISTS (SELECT 1 FROM fulltext_screening ft
+                                      WHERE ft.scenario_id = ars.scenario_id
+                                        AND ft.document_id = ars.document_id
+                                        AND ft.final_status = 'excluded')""" if _ft else "")
     try:
         with engine.connect() as conn:
             # Les douze motifs les plus fréquents, et, dans la MÊME instruction, le total
@@ -273,7 +301,7 @@ def get_user_scenario_prisma(
                     JOIN literature_document d ON d.id = ars.document_id
                     WHERE ars.scenario_id = :sid
                       AND d.is_duplicate IS NOT TRUE
-                      AND {screening_status_sql('d', 'ars')} = 'excluded'
+                      AND {screening_status_sql('d', 'ars')} = 'excluded'{_not_fulltext}
                     GROUP BY 1
                 ) r
                 ORDER BY n DESC, reason LIMIT 12
@@ -462,6 +490,10 @@ def get_user_scenario_prisma(
                                                 if isinstance(n, (int, float))}
                                        for k, v in (_figures.get("year_slices_capped") or {}).items()
                                        if isinstance(v, dict) and v},
+                # Une source lue avec la stratégie générale parce que la variante du modèle
+                # trouvait moins qu'elle (PubMed) : la carte le dit à côté du compte.
+                "query_fallbacks": {str(k): dict(v) for k, v in
+                                    (_figures.get("query_fallbacks") or {}).items() if isinstance(v, dict)},
             })
         # La séparation « bases interrogées / bibliothèque locale » : prise telle quelle
         # si elle est stockée, sinon DÉDUITE de la ligne `db_cache` que les anciennes
@@ -545,6 +577,9 @@ def get_user_scenario_prisma(
         "manual_curation": {
             "included": man_included,
             "excluded": man_excluded,
+            # Of `excluded`, those a bulk rule excluded before screening (their reasons are
+            # among `excluded_by_reason`): the rest were judged by a reviewer.
+            "excluded_by_rule": by_rule,
             "pending": pending,
             "screening_complete": screening_done,
             # Ce que « terminé » veut dire, en chiffres, pour que l'interface puisse
@@ -552,7 +587,7 @@ def get_user_scenario_prisma(
             "screening_started": screening_started,
             "screened": screened,
             "to_screen": unique,
-            "manually_rescued": man_rescued,
+            "manually_rescued": _ta_rescued,
             "manually_vetoed": man_vetoed,
             # Le détail des motifs : sans lui, une restriction de portée appliquée en un
             # clic se lit comme mille décisions article par article.
@@ -588,14 +623,28 @@ def get_user_scenario_prisma(
             "fulltext_retrieved": with_fulltext,
             "fulltext_not_retrieved": max(0, evidence_total - with_fulltext),
             "fulltext_excluded": 0,
+            # The full-text stage has no vote yet: these are the figures of before it.
+            "fulltext_stage": False,
+            # Once it has one: the records that entered it (retained at title and abstract),
+            # those it excluded, with their reasons, and those it included.
+            **({"fulltext_stage": True,
+                "fulltext_assessed": int(_ft["assessed"]),
+                "fulltext_excluded": int(_ft["excluded"]),
+                "fulltext_included": int(_ft["included"]),
+                "fulltext_awaiting": int(_ft["awaiting"]),
+                "fulltext_conflicts_open": int(_ft.get("conflicts_open") or 0),
+                "fulltext_excluded_by_reason": _ft["excluded_by_reason"]} if _ft else {}),
         },
         "included": {
             # UNE définition, toujours la même : le sous-ensemble pertinent. Le
             # dénominateur basculait sur `man_included` dès la première décision d'un
             # relecteur, si bien que la case passait de 467 à 1 dans la même réponse que
             # `fulltext_assessed: 467`, et un partenaire lisant l'API obtenait un
-            # diagramme de flux qui ne se referme pas.
-            "total_included": evidence_total,
+            # diagramme de flux qui ne se referme pas. Once the full-text stage has a vote,
+            # the studies included are those it included, and the flow closes on its own
+            # figures: assessed = excluded + included + awaiting (`eligibility`).
+            "total_included": int(_ft["included"]) if _ft else evidence_total,
+            **({"fulltext_awaiting": int(_ft["awaiting"])} if _ft else {}),
             "manually_included": man_included,
             "awaiting_assessment": pending,
             "screening_complete": screening_done,

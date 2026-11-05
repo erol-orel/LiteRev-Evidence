@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query, Request, Response
 from sqlalchemy import text
 
-from .core import actor_of, app, engine, logger, require_api_key
+from .core import actor_of, app, coded, engine, logger, require_api_key
 from .scenario_store import (
     mark_corpus_moved,
     _get_scenario_threshold,
@@ -377,14 +377,15 @@ def _cluster_membership(scenario_id: str) -> tuple[dict[int, int], dict[int, str
         # qui passe, dire d'attendre.
         from .clustering import _clustering_jobs
         if (_clustering_jobs.get(scenario_id) or {}).get("status") == "running":
-            raise HTTPException(status_code=409,
-                                detail="Le clustering est en cours de recalcul pour ce "
-                                       "scénario : les groupes affichés sont ceux d'avant. "
-                                       "Attendez la fin du calcul, puis refaites la sélection "
-                                       "sur les nouveaux groupes.")
-        raise HTTPException(status_code=404,
-                            detail="Aucun clustering en cache pour ce scénario : ouvrez "
-                                   "l'onglet Clusters pour le calculer, puis réessayez.")
+            raise HTTPException(status_code=409, detail=coded(
+                "clustering_running",
+                "Le clustering est en cours de recalcul pour ce scénario : les groupes affichés "
+                "sont ceux d'avant. Attendez la fin du calcul, puis refaites la sélection sur "
+                "les nouveaux groupes."))
+        raise HTTPException(status_code=404, detail=coded(
+            "clustering_missing",
+            "Aucun clustering en cache pour ce scénario : ouvrez l'onglet Clusters pour le "
+            "calculer, puis réessayez."))
     # UN CLUSTERING PÉRIMÉ NE SÉLECTIONNE RIEN. Le numéro d'un groupe n'a de sens que
     # dans la projection qui l'a produit : le « groupe 0 » d'un corpus d'avant n'est pas
     # celui d'aujourd'hui, et découper dessus exclurait les mauvais articles. Le cache
@@ -393,12 +394,16 @@ def _cluster_membership(scenario_id: str) -> tuple[dict[int, int], dict[int, str
     # écrit. C'est la même réponse qu'une absence, et elle est plus juste qu'elle : le
     # clustering est là, il décrit simplement autre chose.
     if cache.get("stale"):
-        raise HTTPException(status_code=404,
-                            detail="Le clustering en cache décrit le corpus d'avant "
-                                   f"(construit le {str(cache.get('built_at'))[:10]}, le corpus a "
-                                   f"bougé le {str(cache.get('corpus_moved_at'))[:10]}) : les numéros "
-                                   "de groupe ne correspondent plus. Recalculez le clustering, "
-                                   "puis refaites la sélection sur les nouveaux groupes.")
+        # Codé (WP-25) : la phrase était française dans l'interface anglaise (relevé de
+        # l'équipe ISS, 5 novembre 2026).
+        built = str(cache.get("built_at"))[:10]
+        moved = str(cache.get("corpus_moved_at"))[:10]
+        raise HTTPException(status_code=404, detail=coded(
+            "clustering_stale",
+            f"Le clustering en cache décrit le corpus d'avant (construit le {built}, le corpus a "
+            f"bougé le {moved}) : les numéros de groupe ne correspondent plus. Recalculez le "
+            "clustering, puis refaites la sélection sur les nouveaux groupes.",
+            built=built, moved=moved))
     of: dict[int, int] = {}
     names: dict[int, str] = {}
     for c in cache["clusters"]:

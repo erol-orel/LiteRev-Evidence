@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-257 routes (one per method and path), in the modules of the `api` package
+272 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -178,9 +178,11 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | GET | `/user-scenarios` | open | list |
+| GET | `/access/me` | open | what the key in hand may do: `kind` (master or user), `read_only`, the user's name; the interface hides what a read-only key would be refused |
 | GET | `/user-scenarios/by-owner?owner=<email>` | ✅ | the scenarios of one owner's address |
 | POST | `/user-scenarios` | ✅ | create (body: `{name, query, mode, filters, search_strategy, sub_queries, combinator}`) |
-| PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder |
+| PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder (an empty name is refused 422) |
+| POST | `/user-scenarios/{id}/duplicate?lang=` | ✅ | a copy of the scenario, the caller's own, with the same article set, scores, settings and codebook, nothing searched or paid again (body, optional: `{name, copy_decisions}`; the screening decisions, double-blind votes and extraction reviews only with `copy_decisions`; 409 while its search or pipeline runs) |
 | DELETE | `/user-scenarios/{id}` | ✅ | delete |
 | GET | `/user-scenarios/{id}/detail` · `/user-scenarios/{id}/corpus?limit=…&offset=…` | open | detail / paginated corpus |
 

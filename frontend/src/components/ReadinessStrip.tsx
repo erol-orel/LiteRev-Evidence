@@ -20,7 +20,7 @@ const REBUILD_POLL_MS = 4000;
  *  partenaires, ce qui est le détecteur le plus cher qui soit.
  *
  *  Une pastille par résultat, son état, et pour une couverture le nombre d'articles sur
- *  le nombre attendu. Lecture seule : rien n'est lancé d'ici, et ce qui manque est chiffré
+ *  le nombre attendu. L'ouvrir ne lance rien (seuls ses boutons « Refaire » le font), et ce qui manque est chiffré
  *  par classe (gratuit, un appel, un appel PAR ARTICLE) pour que la décision de dépenser
  *  soit prise en connaissance de cause. */
 export function ReadinessStrip({ scenarioId, onGoTo }: {

@@ -44,6 +44,7 @@ from fastapi import Depends, HTTPException, Response
 from sqlalchemy import text
 
 from .core import app, engine, logger, public_base_url, require_api_key
+from .exports import ARTICLE_ID_COLUMN, article_ref
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_abstract_sql, relevant_gate_sql, screening_status_sql)
 
@@ -213,10 +214,15 @@ def decode_vector(v):
 # ── Reading the scenario ─────────────────────────────────────────────────────
 def _candidates(conn, scenario_id: str) -> list[dict]:
     """Every article of the scenario, with what decides its label and the score it holds
-    now. No title and no abstract: only the TF-IDF branch reads them (`_texts`)."""
+    now. No title and no abstract: only the TF-IDF branch reads them (`_texts`).
+
+    An exclusion by a bulk rule (no abstract, a language: api/bulk_screening.py) teaches
+    nothing: it says what a record lacks, not whether a reviewer judged it relevant, and a
+    hundred thousand of them would drown the decisions the model learns from."""
     return [dict(r) for r in conn.execute(text("""
         SELECT ars.document_id AS id,
-               ars.screening_status, ars.reviewer_1_status, ars.reviewer_2_status,
+               CASE WHEN ars.screening_batch_id IS NULL THEN ars.screening_status END
+                   AS screening_status, ars.reviewer_1_status, ars.reviewer_2_status,
                ars.kappa_final_status, ars.learned_score
         FROM article_scenarios ars
         JOIN literature_document d ON d.id = ars.document_id
@@ -723,10 +729,11 @@ def export_learned_suggestions(scenario_id: str) -> Response:
                 f" excluded decisions. Cross-validated AUC {state.get('cv_auc')}."
                 f" learned_score is the probability that this review would include the article;"
                 f" above_threshold says which side of the relevance threshold it sits on."])
-    w.writerow(["rank", "id", "title", "year", "journal", "doi", "learned_score",
+    # The ID column of every LiteRev export, first: the screen shows it beside each article.
+    w.writerow([ARTICLE_ID_COLUMN, "rank", "title", "year", "journal", "doi", "learned_score",
                 "similarity_score", "rerank_score", "above_threshold", "url"])
     for i, s in enumerate(rows, start=1):
-        w.writerow([i, s.get("id"), s.get("title"), s.get("year"), s.get("journal"), s.get("doi"),
+        w.writerow([article_ref(s.get("id")), i, s.get("title"), s.get("year"), s.get("journal"), s.get("doi"),
                     f"{float(s['learned_score']):.4f}" if s.get("learned_score") is not None else "",
                     f"{float(s['similarity_score']):.4f}" if s.get("similarity_score") is not None else "",
                     f"{float(s['rerank_score']):.4f}" if s.get("rerank_score") is not None else "",

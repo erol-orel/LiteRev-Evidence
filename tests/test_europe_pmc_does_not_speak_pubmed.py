@@ -111,15 +111,21 @@ def test_the_populate_fetchers_both_go_through_the_helper():
     src = populate_source()
     # The populate's query is written by the function the plan and the live panel read,
     # which goes through the helper.
-    assert "_epmc_q = europepmc_source_query(_boolean)" in src
-    from api import search as SE
+    assert "_epmc_base = europepmc_source_query(_boolean)" in src
+    # A long strategy goes in parts, written from the same boolean (`europepmc_source_parts`).
+    assert "_epmc_parts[:] = europepmc_source_parts(_boolean)" in src
+    from api import pipeline as P, search as SE
     assert "epmc_query(boolean)" in inspect.getsource(SE.europepmc_source_query)
-    # Europe PMC et les préprints lisent la variable préparée, pas `_boolean`, et l'envoient
-    # par le fetcher qu'ils partagent avec le panneau en direct (WP-32).
-    assert "fetch_europepmc(q.epmc_q," in src, "le fetcher europepmc envoie encore `_boolean`"
-    assert '_pp_query = f"({q.epmc_q}) AND (SRC:PPR)"' in src and "fetch_europepmc(_pp_query," in src, (
-        "le fetcher préprints envoie encore `_boolean`")
-    assert '"query": _boolean' not in src and "epmc_q=_epmc_q" in src, (
+    # Europe PMC et les préprints lisent les requêtes préparées, pas `_boolean`, et les
+    # envoient par le fetcher qu'ils partagent avec le panneau en direct (WP-32), chacune
+    # restreinte à sa facette (`epmc_wrap`).
+    assert 'list(q.epmc_parts or [q.epmc_base])' in inspect.getsource(P._fetch_europepmc), (
+        "le fetcher europepmc envoie encore `_boolean`")
+    assert 'list(q.epmc_parts or [q.epmc_base])' in inspect.getsource(P._fetch_preprints)
+    assert "preprints=True" in inspect.getsource(P._fetch_preprints), "les préprints sans SRC:PPR"
+    reader = inspect.getsource(P._read_europepmc)
+    assert "fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints)" in reader
+    assert '"query": _boolean' not in src and "epmc_base=_epmc_base" in src, (
         "un appel Europe PMC envoie encore la requête taguée")
 
 

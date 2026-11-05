@@ -48,7 +48,7 @@ def test_xlsx_has_all_sheets_with_values_and_outcome():
     variables = wb["Variables"]
     assert [c.value for c in variables[1]][:3] == ["role", "name", "machine_name"]
     # outcome first, then features; provenance ids joined
-    assert [variables[2][0].value, variables[2][2].value, variables[2][7].value] == ["outcome", "flu_a_load", "11, 22"]
+    assert [variables[2][0].value, variables[2][2].value, variables[2][7].value] == ["outcome", "flu_a_load", "LR11, LR22"]
     assert variables[3][0].value == "feature" and variables[3][2].value == "rsv_load"
 
     dataset = wb["Dataset"]
@@ -82,7 +82,7 @@ def test_xlsx_includes_the_seir_block_with_provenance():
     ws = load_workbook(io.BytesIO(model_export.build_model_xlsx(b)))["SEIR parameters"]
     rows = {r[0].value: r for r in ws.iter_rows(min_row=2) if r[0].value}
     assert [c.value for c in ws[1]][:4] == ["parameter", "value", "ci_low", "ci_high"]
-    assert rows["r0"][1].value == 1.3 and rows["r0"][6].value == "11, 22"
+    assert rows["r0"][1].value == 1.3 and rows["r0"][6].value == "LR11, LR22"
     assert rows["cfr"][7].value == "yes"          # user override is flagged
     assert rows["disease"][1].value == "Influenza (seasonal)"
 

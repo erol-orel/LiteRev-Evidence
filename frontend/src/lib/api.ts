@@ -998,6 +998,11 @@ export interface CorpusArticle {
   journal: string | null;
   keywords: string | null;
   language: string | null;
+  /** The language as ISO 639-1 (api/languages.py), null when unknown. */
+  language_iso?: string | null;
+  /** How it is known: "source" (given by the source), "detected" (read in the title and
+   *  abstract), "none" (neither says), null (not classified yet). */
+  language_source?: "source" | "detected" | "none" | null;
   study_design: string | null;
   sample_size: number | null;
   country: string | null;
@@ -1322,6 +1327,12 @@ export interface ScenarioPrisma {
     /** Among those slices, the single years still over 10,000, with what they announced:
      *  only their 10,000 most relevant could be read. */
     year_slices_capped?: Record<string, Record<string, number>>;
+    /** The sources searched with the general strategy because the one the model wrote for
+     *  them found fewer records (PubMed): what that one found (`first_found`), what PubMed
+     *  said of it (`detail`), and what was sent instead (`sent`, `found`). */
+    query_fallbacks?: Record<string, {
+      why: string; detail?: string; first?: string; first_found?: number; sent: string; found: number;
+    }>;
     /** "populate" = sources were searched; "rebuild" = the boolean query was replayed
      *  over the local library and nothing was searched. The panel called both a search. */
     method?: string;
@@ -1373,6 +1384,10 @@ export interface ScenarioPrisma {
     to_screen?: number;
     manually_rescued: number;
     manually_vetoed: number;
+    /** Of `excluded`, those a bulk rule excluded before screening (no abstract, a language:
+     *  api/bulk_screening.py); their reasons are among `excluded_by_reason`. Absent from
+     *  older answers. */
+    excluded_by_rule?: number;
     /** Why the excluded were excluded. One scope narrowing can account for most of the
      *  total, and a total alone cannot be written into a methods section. The twelve most
      *  frequent reasons, then, when more exist, one `other` row grouping `reasons` reasons,
@@ -1404,6 +1419,14 @@ export interface ScenarioPrisma {
     fulltext_retrieved: number;
     fulltext_not_retrieved: number;
     fulltext_excluded: number;
+    /** The double blind's full-text stage has a vote: the figures below are its own
+     *  (assessed = excluded + included + awaiting), and `fulltext_assessed` and
+     *  `fulltext_excluded` above count it. False: the figures of before the stage. */
+    fulltext_stage?: boolean;
+    fulltext_included?: number;
+    fulltext_awaiting?: number;
+    fulltext_conflicts_open?: number;
+    fulltext_excluded_by_reason?: { reason: string; articles: number }[];
   };
   included?: {
     total_included: number;
@@ -1449,6 +1472,12 @@ export async function fetchScenarioCorpus(
     relevantOnly?: boolean;
     /** Ne lister que les notices sans résumé, à juger sur leur titre. */
     noAbstract?: boolean;
+    /** Only the records with an abstract. */
+    withAbstract?: boolean;
+    /** Only the records in English, in another language, or of an unknown language. */
+    language?: CorpusLanguageFilter;
+    /** Only the records whose full text is NOT held (`fulltextOnly` for the others). */
+    noFulltext?: boolean;
     abstractChars?: number;   // truncate abstracts server-side (excerpt-only views)
     /** Order of the WHOLE corpus, on the server: a page sorted by year in the browser
      *  only re-sorted the rows it had downloaded. */
@@ -1473,6 +1502,9 @@ export async function fetchScenarioCorpus(
   if (options?.q && options.q.trim()) params.set('q', options.q.trim());
   if (options?.relevantOnly) params.set('relevant_only', 'true');
   if (options?.noAbstract) params.set('no_abstract', 'true');
+  if (options?.withAbstract) params.set('with_abstract', 'true');
+  if (options?.language) params.set('language', options.language);
+  if (options?.noFulltext) params.set('no_fulltext', 'true');
   // Truncate abstracts server-side when only an excerpt is displayed (search results
   // page): 10,000 full abstracts weighed tens of MB for a 600-character snippet.
   if (options?.abstractChars != null) params.set('abstract_chars', String(options.abstractChars));
@@ -1666,6 +1698,145 @@ export async function undoDecisionImport(
   return r.json();
 }
 
+// ─── Corpus filters and bulk exclusion by a rule (api/bulk_screening.py) ──────
+
+/** A value of the language filter: English, another language, or unknown. */
+export type CorpusLanguageFilter = "en" | "other" | "unknown";
+
+/** The corpus filters on a record's own properties; null leaves a property free. */
+export interface CorpusFilterState {
+  /** true: with an abstract; false: without one. */
+  abstract: boolean | null;
+  language: CorpusLanguageFilter | null;
+  /** true: a full text is held; false: none is. */
+  fulltext: boolean | null;
+}
+
+export const NO_CORPUS_FILTER: CorpusFilterState = { abstract: null, language: null, fulltext: null };
+
+/** The counts beside each filter value, and what the relevant subset is made of, at the
+ *  threshold they were counted at (`GET .../corpus/facets`). */
+export interface CorpusFacets {
+  scenario_id: string;
+  threshold: number;
+  total: number;
+  abstract: { yes: number; no: number };
+  language: {
+    en: number; other: number; unknown: number;
+    /** Of `unknown`, the records not classified yet, and whether a pass classifies them. */
+    unclassified: number; classifying: boolean;
+    /** Of `en` and `other`, those read in the title and abstract, not given by the source. */
+    detected: number;
+  };
+  fulltext: { yes: number; no: number };
+  /** The relevant subset: above the threshold or included by hand, never an excluded
+   *  record; read from the full text, else the abstract, else the title. */
+  relevant: { total: number; by_hand: number; by_threshold: number; fulltext: number;
+              abstract_only: number; title_only: number };
+  excluded: number;
+  excluded_by_rule: number;
+  double_blind: boolean;
+}
+
+export async function fetchCorpusFacets(scenarioId: string, threshold?: number): Promise<CorpusFacets> {
+  const q = threshold != null ? `?threshold=${encodeURIComponent(String(threshold))}` : "";
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/corpus/facets${q}`);
+  if (!r.ok) throw await fail(r);
+  const body = await r.json();
+  // An answer without its three filters is no count (an older server, a proxy's page).
+  if (!body?.abstract || !body?.language || !body?.fulltext || !body?.relevant) {
+    throw new ApiError(httpMessage(502), 502);
+  }
+  return body as CorpusFacets;
+}
+
+/** What excluding the records the filters hold would do (writes nothing). */
+export interface BulkExclusionPreview {
+  criteria: string[];
+  /** The PRISMA reason recorded, in English as PRISMA reports it. */
+  reason: string;
+  matching: number;
+  /** The number the exclusion writes: matching records no reviewer has decided. */
+  excludable: number;
+  kept_included: number;
+  already_excluded: number;
+  /** A double-blind vote or an arbitration without a final decision: left alone. */
+  kept_votes: number;
+  relevant_now: number;
+  language_detected: number;
+  double_blind: boolean;
+  languages_pending: number;
+  ready: boolean;
+  blocked: "no_criterion" | "languages_pending" | null;
+}
+
+export interface BulkExclusionResult {
+  batch_id: number;
+  excluded: number;
+  was_relevant: number;
+  reason: string;
+  criteria: string[];
+  double_blind: boolean;
+}
+
+export interface BulkExclusionAction {
+  id: number;
+  criteria: string[];
+  reason: string;
+  excluded: number;
+  created_at: string | null;
+  created_by: string | null;
+  created_by_name: string | null;
+  undone_at: string | null;
+  restored: number | null;
+  still_excluded: number;
+}
+
+function bulkParams(f: CorpusFilterState): URLSearchParams {
+  const p = new URLSearchParams();
+  if (f.abstract != null) p.set("abstract", String(f.abstract));
+  if (f.language) p.set("language", f.language);
+  if (f.fulltext != null) p.set("fulltext", String(f.fulltext));
+  return p;
+}
+
+export async function previewBulkExclusion(scenarioId: string, filters: CorpusFilterState): Promise<BulkExclusionPreview> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions/preview?${bulkParams(filters)}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Exclude the records the filters hold. `expected` is the number the confirmation stated:
+ *  when the corpus moved meanwhile, nothing is written and the API answers 409. */
+export async function applyBulkExclusion(
+  scenarioId: string, filters: CorpusFilterState, expected: number,
+): Promise<BulkExclusionResult> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ ...filters, expected }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function listBulkExclusions(scenarioId: string): Promise<BulkExclusionAction[]> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions`);
+  if (!r.ok) throw await fail(r);
+  const actions = (await r.json())?.actions;
+  return Array.isArray(actions) ? actions : [];
+}
+
+/** Put back exactly the records a bulk exclusion excluded; a decision made since is kept. */
+export async function undoBulkExclusion(
+  scenarioId: string, batchId: number,
+): Promise<{ restored: number; kept: number }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/bulk-exclusions/${batchId}/undo`, {
+    method: "POST", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 /** Query the failing sources of the last search again, and only those: the ones that
  *  answered are replayed from the cache (api/scenarios.py). */
 export async function retryFailedSources(
@@ -1853,6 +2024,15 @@ export interface ExtractionStatus {
   upgrade_estimate_usd?: number;
   /** Given up because their calls timed out twice in a row (a timed-out answer is paid). */
   n_given_up_timeout?: number;
+  /** Of `n_pending`, those whose last call failed: the next run tries them again (three attempts in all). */
+  n_failing?: number;
+  /** Every failed paper, given up or not, by the kind of its last failure (api/extraction.FAILURE_KINDS). */
+  failure_kinds?: Partial<Record<ExtractionFailureKind, number>>;
+  /** Given up before the reason of a failure was recorded. */
+  n_given_up_unrecorded?: number;
+  /** The request someone made and that is not finished: carried to its end by the server,
+   *  which resumes it by itself when its cause lifts. Null when there is none. */
+  request?: ExtractionRequest | null;
   /** The scoring question changed at this time and the corpus is not scored on it yet: nothing is paid. */
   scores_stale_since?: string | null;
   /** Rows of the answers that named no sheet of the template, or no covariate. */
@@ -1877,6 +2057,27 @@ export interface ExtractionStatus {
   started_at?: string | null;
   finished_at?: string | null;
   version: number;
+}
+
+/** Why an article's last extraction call failed (api/extraction.failure_kind). */
+export type ExtractionFailureKind =
+  "timeout" | "cut_off" | "unavailable" | "declined" | "cut_twice" | "unreadable" | "error";
+
+/** An extraction someone asked for, carried to its end (api/extraction.request_view). `stop`:
+ *  why its last run stopped with articles left (null while a run goes, or after a restart cut
+ *  it); `resume_at`: when the server starts it again by itself (null: at its next look, every
+ *  minute); `gave_up`: it stopped resuming after `max_resumes` resumes that extracted nothing. */
+export interface ExtractionRequest {
+  requested_at: string | null;
+  stop: "ceiling" | "brake" | "provider" | "scores_stale" | "error" | "corpus_moved" | "failures" | null;
+  reason: string | null;
+  resume_at: string | null;
+  remaining: number | null;
+  resumes: number;
+  max_resumes: number;
+  gave_up: boolean;
+  reread_fulltext?: boolean;
+  new_variables?: boolean;
 }
 
 export interface ExtractionDigest {
@@ -1914,6 +2115,9 @@ export interface ExtractionArticle {
   n_observations: number;
   n_quote_found: number;
   attempts: number;
+  /** Why its last call failed, when it did (the kind, and the provider's words). */
+  error_kind?: ExtractionFailureKind | string | null;
+  error?: string | null;
   n_reviewed: number;
   n_rejected: number;
   n_conflict: number;
@@ -2023,9 +2227,21 @@ export async function fetchArticleExtraction(scenarioId: string, articleId: numb
  *  `retryGivenUp` first gives back their attempts to the articles left alone after three failures. */
 export async function startExtraction(scenarioId: string, retryGivenUp = false, rereadFulltext = false): Promise<{
   status: string; n_reset?: number; reason?: string; n_reread?: number; estimate_usd?: number; since?: string;
+  /** Set when the request is kept and carried to its end although nothing could start now. */
+  request?: ExtractionRequest | null;
 }> {
   const q = rereadFulltext ? "?reread_fulltext=true" : retryGivenUp ? "?retry_given_up=true" : "";
   const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/run${q}`, {
+    method: "POST", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Stops the scenario's extraction (needs the admin key): it is no longer resumed by itself, and
+ *  a running job claims no further article. `status` is stopping (calls in flight end) or stopped. */
+export async function stopExtraction(scenarioId: string): Promise<{ status: string }> {
+  const r = await safeFetch(`${scenarioBase(scenarioId)}/${scenarioId}/extraction/stop`, {
     method: "POST", headers: authHeaders(),
   });
   if (!r.ok) throw await fail(r);
@@ -2059,8 +2275,28 @@ export function learnedSuggestionsExportUrl(scenarioId: string): string {
   return `${scenarioBase(scenarioId)}/${scenarioId}/learned-ranking/export`;
 }
 
+/** Each reviewer's screening decisions, side by side (every double-blind vote, the final
+ *  decision and who made it, the kappa), reviewers coded "Reviewer 1, 2..." for a public
+ *  deposit, no abstracts. Under /user-scenarios only, the one prefix the route has. */
+export function screeningDecisionsExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/screening-decisions/export?format=${format}`;
+}
+
 export function extractionExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
   return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/export?format=${format}`;
+}
+
+/** Which papers of an item a file lists: those that report it, those that do not, or every
+ *  extracted paper with a Y/N column. */
+export type ItemExportWhich = "reports" | "missing" | "both";
+
+/** The papers behind a card of "What the papers report" (`item`: a coverage key, or `all` for
+ *  one sheet per item), over every relevant extracted paper, never the page on screen. */
+export function extractionItemExportUrl(
+  scenarioId: string, item: string, which: ItemExportWhich, format: "xlsx" | "csv",
+): string {
+  return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/coverage/export`
+    + `?item=${encodeURIComponent(item)}&which=${which}&format=${format}`;
 }
 
 export interface ReviewSummary {
@@ -2910,6 +3146,98 @@ export async function registerDoubleBlindReviewer(
 /** Arbitrate a disagreement. This is NOT the decision endpoint: pressing the
  *  arbitration buttons used to rewrite a reviewer's own vote, which manufactured the
  *  agreement the kappa then counted. */
+// ─── The full-text stage of the double blind (api/fulltext_stage.py) ─────────
+// The records retained at title and abstract, read in full by the same two reviewers, who
+// vote again; an exclusion names its reason from a closed list, in the order of the usual
+// hierarchy (two exclusions for different reasons keep the first one).
+export const FULLTEXT_REASONS = ["wrong_population", "wrong_exposure", "wrong_outcome", "wrong_design",
+  "no_full_text", "duplicate", "other"] as const;
+export type FullTextReason = typeof FULLTEXT_REASONS[number];
+
+/** A record of the full-text queue, with what it takes to read it. Never the other vote. */
+export interface FullTextQueueItem {
+  id: number;
+  title: string;
+  abstract: string | null;
+  year: number | null;
+  journal: string | null;
+  doi: string | null;
+  pmid: string | null;
+  url: string | null;
+  oa_url: string | null;
+  pmcid: string | null;
+  /** LiteRev holds its full text (read from /documents/{id}). */
+  fulltext_held: boolean;
+}
+
+export interface FullTextQueue {
+  reviewer: 1 | 2;
+  remaining: number;
+  articles: FullTextQueueItem[];
+}
+
+export interface FullTextKappa extends Omit<KappaStats, "strata" | "audit_sample_size" | "covers"> {
+  started: boolean;
+  counts: { assessed: number; included: number; excluded: number; awaiting: number; conflicts_open: number;
+            excluded_by_reason: { reason: string; articles: number }[] };
+}
+
+export interface FullTextConflict {
+  id: number;
+  title: string;
+  reviewer_1_status: string; reviewer_1_reason: string | null; reviewer_1_code: string | null;
+  reviewer_1_by_name: string | null;
+  reviewer_2_status: string; reviewer_2_reason: string | null; reviewer_2_code: string | null;
+  reviewer_2_by_name: string | null;
+  final_status: "included" | "excluded" | null;
+  final_reason: string | null;
+}
+
+const fullTextBase = (scenarioId: string) => `${API_BASE_URL}/user-scenarios/${scenarioId}/double-blind/fulltext`;
+
+export async function fetchFullTextQueue(scenarioId: string, reviewerCode: string, limit = 25): Promise<FullTextQueue> {
+  const qs = new URLSearchParams({ reviewer_code: reviewerCode, limit: String(limit) });
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/queue?${qs}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchFullTextKappa(scenarioId: string): Promise<FullTextKappa> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/kappa`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchFullTextConflicts(scenarioId: string): Promise<FullTextConflict[]> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/conflicts`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A full-text vote, once per reviewer; an exclusion names its reason (`reason_text` for "other"). */
+export async function submitFullTextVote(scenarioId: string, payload: {
+  article_id: number; status: "included" | "excluded"; reviewer_code: string;
+  reason?: FullTextReason; reason_text?: string;
+}): Promise<{ agreement: boolean | null; final_status: string | null }> {
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/decision`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(payload),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** The arbitration of a full-text conflict, once; an exclusion names its reason. */
+export async function resolveFullTextConflict(scenarioId: string, articleId: number,
+  finalStatus: "included" | "excluded", reason?: FullTextReason, reasonText?: string,
+): Promise<{ final_status: string; reason: string | null }> {
+  const qs = new URLSearchParams({ article_id: String(articleId), final_status: finalStatus });
+  if (reason) qs.set("reason", reason);
+  if (reasonText) qs.set("reason_text", reasonText);
+  const r = await safeFetch(`${fullTextBase(scenarioId)}/resolve?${qs}`, { method: "POST", headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 export async function resolveDoubleBlindConflict(
   scenarioId: string,
   articleId: number,
@@ -3001,12 +3329,27 @@ export interface UserScenario extends GesicaScenario {
   pipeline_budget_resume?: "auto" | "manual" | null;
   /** The folder it is filed in on the dashboard; absent or null outside any folder. */
   folder_id?: string | null;
+  /** The scenario this one is a copy of (`duplicateUserScenario`), or null. */
+  duplicated_from?: string | null;
 }
 
 /** Is this card of the dashboard a user scenario (a search saved as a scenario), rather
  *  than a built-in one? The card reads the fields of a user scenario through this guard. */
 export function isUserScenarioCard(s: GesicaScenario): s is UserScenario {
   return ("is_user_scenario" in s && s.is_user_scenario === true) || s.cluster === "user";
+}
+
+/** A copy, or a scenario a copy was made from: they share their query by design, and neither
+ *  stands for the other as the same search run twice. */
+export function isCopyRelated(s: UserScenario, all: readonly UserScenario[]): boolean {
+  return !!s.duplicated_from || all.some((o) => o.duplicated_from === s.id);
+}
+
+/** A scenario the list never hides nor replaces as a repeat of the same search: a copy or its
+ *  original, or a search with screening decisions, someone's work. The server keeps both from
+ *  its purge of repeated searches (`human_work_sql`). */
+export function isKeptApart(s: UserScenario, all: readonly UserScenario[]): boolean {
+  return isCopyRelated(s, all) || (s.included_count ?? 0) + (s.excluded_count ?? 0) > 0;
 }
 
 /** One facet of a multi-query search: a boolean or natural-language sub-query. */
@@ -3259,6 +3602,37 @@ export async function patchUserScenario(
   return _mapUserScenario(await r.json());
 }
 
+/** A copy of the scenario, the caller's own, with the same article set and scores: nothing is
+ *  searched or paid again. `copyDecisions`: the screening decisions, double-blind votes and
+ *  extraction reviews come with it; off, its reviewer screens from scratch. Without a name, the
+ *  server names it "<name> (copy)" in the interface language. */
+export async function duplicateUserScenario(
+  scenarioId: string,
+  opts: { name?: string; copyDecisions?: boolean } = {},
+): Promise<UserScenario> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/duplicate?lang=${currentLang()}`, {
+    method: 'POST',
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ ...(opts.name ? { name: opts.name } : {}), copy_decisions: !!opts.copyDecisions }),
+  });
+  if (!r.ok) throw await fail(r);
+  return _mapUserScenario(await r.json());
+}
+
+/** What the key in hand may do (`GET /access/me`): a read-only key, the public demo tour's,
+ *  is refused every write by the server. */
+export interface KeyAccess {
+  kind: "master" | "user";
+  read_only: boolean;
+  name: string | null;
+}
+
+export async function fetchKeyAccess(): Promise<KeyAccess> {
+  const r = await safeFetch(`${API_BASE_URL}/access/me`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
 /** Lance le pipeline complet. `maxResults` absent : le serveur applique son plafond par
  *  source (LIVE_MAX_PER_SOURCE), le même que la recherche, toujours exhaustive. */
 export async function startUserScenarioPipeline(
@@ -3307,6 +3681,12 @@ export interface CorpusCounts {
   reranked: number;
   /** Ce que les extractions lisent vraiment (porte commune), pas un partage par le score. */
   relevant: number;
+  /** The terms from `above_threshold` to `relevant` (api/scenario_store.scenario_counts_sql):
+   *  relevant = above_threshold - above_excluded - above_rerank_cut + included_below. Absent
+   *  from older answers. */
+  above_excluded?: number;
+  above_rerank_cut?: number;
+  included_below?: number;
   included: number;
   excluded: number;
   pending: number;
@@ -5277,7 +5657,8 @@ export interface SearchStrategy {
   proposal_reason?: string | null;
   proposal_reasons?: Record<string, string> | null;
   /** What was found: "unclosed_parenthesis", "unmatched_closing_parenthesis",
-   *  "unpaired_quote", "typographic_quotes", and "model" when the model proposed it. */
+   *  "unpaired_quote", "typographic_quotes", "single_quotes" (Embase's 'phrase'),
+   *  "unpaired_single_quote", and "model" when the model proposed it. */
   proposal_issues?: string[];
   /** The sentence the two relevance scores compare each record to. `null` means nobody
    *  asked the question, and both scores read the Boolean strategy, which is what every

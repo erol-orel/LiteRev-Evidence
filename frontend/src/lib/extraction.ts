@@ -1,4 +1,5 @@
 import type { ExtractionArticle, ExtractionStatus } from "./api";
+import { matchesArticleRef } from "./articleId";
 
 /** What a paper can report on, in the order the screen shows it. Same keys as the API. */
 export const COVERAGE_KEYS = [
@@ -15,7 +16,7 @@ export function share(n: number, d: number): number {
   return Math.max(0, Math.min(100, Math.round((n / d) * 100)));
 }
 
-export type ExtractionFilter = "all" | "extracted" | "pending" | "quote_missing" | "to_review" | "conflict";
+export type ExtractionFilter = "all" | "extracted" | "pending" | "failed" | "quote_missing" | "to_review" | "conflict";
 export type ItemMode = "reports" | "missing";
 export type ExtractionSort = "year" | "rows" | "quotes";
 
@@ -38,10 +39,13 @@ export function filterArticles(articles: ExtractionArticle[], v: ExtractionView)
   return articles.filter((a) => {
     if (v.filter === "extracted" && !a.has_extraction) return false;
     if (v.filter === "pending" && a.has_extraction) return false;
+    // Failed: its last call failed (a reason is recorded), whether it has attempts left or not.
+    if (v.filter === "failed" && !a.error_kind) return false;
     if (v.filter === "quote_missing" && quotesToCheck(a) === 0) return false;
     if (v.filter === "to_review" && !(a.has_extraction && a.n_observations > (a.n_reviewed ?? 0))) return false;
     if (v.filter === "conflict" && !((a.n_conflict ?? 0) > 0)) return false;
-    if (q && !(a.title || "").toLowerCase().includes(q)) return false;
+    // A title, or the article's ID as the chips and the exports write it (`LR123`).
+    if (q && !(a.title || "").toLowerCase().includes(q) && !matchesArticleRef(q, a.id)) return false;
     if (v.item) {
       if (!a.has_extraction || !a.coverage) return false;
       const reports = a.coverage[v.item] === true;

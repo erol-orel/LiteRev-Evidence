@@ -19,6 +19,8 @@ import { pollJob, type PollHandle } from "../../../lib/poll";
 import { LEVEL_TONE } from "../palettes";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetNarrowPanel } from "../shared";
 import { DEFAULT_SIMILARITY_THRESHOLD } from "../sharedValues";
+import { ArticleIdChip } from "../../ArticleIdChip";
+import { articleRef } from "../../../lib/articleId";
 
 /**
  * Which study design is which level of evidence, and why. Served from the same table the
@@ -796,9 +798,13 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
                     {c.articles.length > 0 && (
                       <ul className="pl-1 space-y-0.5">
                         {c.articles.map((a) => (
-                          <li key={a.id} className="text-[10px] text-muted leading-snug">
-                            [{a.id}] {a.title}{a.year ? ` (${a.year})` : ""}
-                            {a.study_design ? ` · ${a.study_design}` : ""}
+                          <li key={a.id} className="flex items-start gap-1.5 text-[10px] text-muted leading-snug">
+                            {/* The ID of every LiteRev export, and of the report's references. */}
+                            <ArticleIdChip id={a.id} />
+                            <span>
+                              {a.title}{a.year ? ` (${a.year})` : ""}
+                              {a.study_design ? ` · ${a.study_design}` : ""}
+                            </span>
                           </li>
                         ))}
                       </ul>
@@ -806,7 +812,7 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
                     {c.unverified_ids && c.unverified_ids.length > 0 && (
                       <p className="text-[10px] text-rose-300/70 pl-1">
                         {t("scenarioDetail.evidences.claims.unverified")
-                          .replace("{ids}", c.unverified_ids.map((x) => String(x)).join(", "))}
+                          .replace("{ids}", c.unverified_ids.map((x) => articleRef(x)).join(", "))}
                       </p>
                     )}
                   </div>

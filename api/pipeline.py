@@ -37,6 +37,7 @@ from .scenario_store import (ENRICH_WAIT_REASON, FULLTEXT_SETTLE_ERRORS, STEP_OR
                              scenario_threshold_info)
 from .search import (
     DOAJ_MAX_QUERY_CHARS,
+    EPMC_BISECT_DEPTH,
     EXHAUSTIVE_MAX_PER_SOURCE,
     LIVE_MAX_PER_SOURCE,
     OPENAIRE_MAX_OPERATORS,
@@ -49,9 +50,11 @@ from .search import (
     _boolean_corpus_ids,
     _bisect_boolean,
     _boolean_to_arxiv,
+    _boolean_to_epmc,
     _boolean_to_s2,
     _count_operators,
     _clean_boolean,
+    _combined_query_text,
     _dedup_scenario_links,
     _facet_ops,
     _facets_intersect,
@@ -76,12 +79,17 @@ from .search import (
     _strategy_to_store,
     source_counters,
     source_record_keys,
-    _strip_field_tags,
+    _boolean_as_read,
+    _portable_boolean,
     _tokenize_boolean,
-    _widen_boolean_for_or_facets,
+    _fold_facets_for_federation,
+    epmc_wrap,
+    europepmc_source_parts,
     europepmc_source_query,
     openalex_source_query,
+    pubmed_fallback_query,
     pubmed_source_query,
+    pubmed_variant_problem,
     pubmed_source_term,
 )
 from .sources import (
@@ -94,6 +102,7 @@ from .sources import (
     pubmed_efetch,
     pubmed_esearch,
     pubmed_page,
+    pubmed_zero_reason,
     stored_authors,
     _ingest_doc_direct,
     _ncbi_get,
@@ -1831,6 +1840,10 @@ class FederationRun:
         self.split_queries: dict[str, list[str]] = {}
         self.year_slices: dict[str, list[str]] = {}
         self.year_slices_capped: dict[str, dict[str, int]] = {}
+        # Les sources lues avec une autre forme de la stratégie parce que la leur trouvait
+        # moins que la stratégie générale seule (PubMed, quand le modèle a écrit sa
+        # variante), et ce qui a été envoyé : la carte le dit à côté du compte.
+        self.query_fallbacks: dict[str, dict] = {}
         # Le corpus. GEL : dès que l'assemblage final commence (`frozen`), un enregistrement
         # qui arrive encore d'une source lente est ingéré dans la base mais n'est NI compté NI
         # lié à CETTE recherche. Le verrou couvre le test ET l'insertion : aucun lien ne peut se
@@ -2148,6 +2161,7 @@ class FederationRun:
                     source=source, title=_d["title"], abstract=_d.get("abstract"),
                     year=_d.get("year"), url=_d.get("url"), external_id=_d["external_id"],
                     doi=_d.get("doi"), source_type=_d.get("source_type", "article"),
+                    language=_d.get("language"),
                 )
                 self.link(_doc_id, boolean_native=boolean_native, source=source)
                 if _new:
@@ -2187,6 +2201,32 @@ def _fetch_pubmed(run: FederationRun) -> tuple[str, int]:
         _first_n = max(0, min(run.cap_strategy, _ceiling))
         search_result = _esearch(q.pubmed_q, 0, _first_n)
         total_found = int(search_result.get("count", 0))
+        # La variante PubMed que le MODÈLE a écrite (une question traduite) est réunie à la
+        # stratégie générale dans UNE chaîne (`pubmed_source_query`) : un seul guillemet
+        # qu'elle laisse ouvert décale tous les suivants, et PubMed répond « Unmatched double
+        # quote ignored. No items found. » à la réunion entière, mesuré le 5 novembre 2026
+        # (0 notice, contre 7 835 pour la stratégie générale seule). Une réunion ne peut
+        # qu'AJOUTER à la stratégie générale : quand celle-ci, seule et rendue depuis son
+        # arbre (`pubmed_fallback_query`), trouve davantage, la variante a cassé la requête,
+        # et c'est la stratégie générale qui est lue. La carte dit les deux
+        # (`query_fallbacks`). Une variante écrite par le relecteur, elle, est sa requête.
+        _fb = getattr(q, "pubmed_fallback", None)
+        if _fb:
+            _fb_count = int(_esearch(_fb["term"], 0, 0).get("count", 0))
+            if _fb_count > total_found + max(5, total_found // 10):
+                _said = "; ".join(x for x in (_fb.get("problem"), pubmed_zero_reason(search_result)) if x)
+                _fb_result = _esearch(_fb["term"], 0, _first_n)
+                _fb_found = int(_fb_result.get("count", 0))
+                with run.lock:
+                    run.query_fallbacks["pubmed"] = {
+                        "why": "no_results" if total_found == 0 else "narrower_than_general",
+                        "detail": _said, "first": q.pubmed_q, "first_found": total_found,
+                        "sent": _fb["term"], "found": _fb_found}
+                logger.warning(f"PubMed populate {run.scenario_id}: la variante du modèle trouve {total_found}"
+                               + (f" ({_said})" if _said else "")
+                               + f", la stratégie générale seule {_fb_found} : c'est elle qui est lue")
+                search_result, total_found = _fb_result, _fb_found
+                q.pubmed_q, q.pubmed_base = _fb["term"], _fb["base"]
         run.note_total("pubmed", total_found)
         if run.pipeline_callback:
             run.pipeline_callback("pubmed_found", total_found)
@@ -2309,6 +2349,7 @@ def _fetch_pubmed(run: FederationRun) -> tuple[str, int]:
                         year=rec["year"], url=rec["url"], external_id=rec["external_id"], doi=rec["doi"],
                         # tous les auteurs, pas les six premiers
                         authors=stored_authors(rec["authors"]), journal=rec["journal"],
+                        language=rec.get("language"),
                     )
                     run.link(doc_id, boolean_native=True, source="pubmed")   # source-union
                     if _new:
@@ -2505,36 +2546,116 @@ def _fetch_crossref(run: FederationRun) -> tuple[str, int]:
         run.mark_source_error(_e)
     return ("crossref", count)
 
+#: Combien d'échecs d'affilée d'Europe PMC (une requête qu'il n'a pas finie, après ses
+#: nouveaux essais et ses coupes) disent une panne plutôt qu'une requête trop lourde : la
+#: source s'arrête alors, en échec et nommée, au lieu de couper encore pendant tout le budget.
+EPMC_FAILURES_IN_A_ROW = 3
+
+
+def _read_europepmc(run: FederationRun, source: str, queries: list[str], page_size: int, *,
+                    ingest, note, preprints: bool = False, send=None) -> int:
+    """Europe PMC, ou sa facette préprints, lue requête par requête, page par page.
+
+    `queries` : la requête entière, ou les morceaux du booléen dont l'union est le booléen
+    (`europepmc_source_parts`) ; chacune part entourée de la restriction de sa facette
+    (`epmc_wrap`). Une notice rendue par deux morceaux n'est ingérée qu'une fois.
+    `ingest(docs)` ingère une page (et rend les notices nouvelles), `note(page)` relève le
+    total qu'Europe PMC annonce, celui d'une requête entière seulement : les fetchers les
+    écrivent sous LEUR nom de source.
+
+    Une requête qu'Europe PMC ne finit pas (5xx ou délai dépassé dès sa première page, après
+    les nouveaux essais de `send`) est coupée en deux et relancée, EPMC_BISECT_DEPTH fois au
+    plus (`_bisect_boolean`, son propre rendu) : leur moteur abandonne une requête lourde
+    au bout de dix secondes, et la même requête en deux passe. Une requête qui échoue
+    encore est NOMMÉE : les autres sont lues quand même, puis la source finit en échec avec
+    sa raison, jamais en « 0 ». EPMC_FAILURES_IN_A_ROW échecs d'affilée arrêtent la source.
+
+    Rend le nombre de notices nouvelles, ou lève à la fin si une requête n'a pas été lue."""
+    split = len(queries) > 1
+    # Reprise : la position nomme la requête (`resume_within`, audit A1-02). Une position
+    # d'avant les morceaux est le curseur seul, d'une requête entière.
+    skip = resume_within(run.part_resume(), queries)
+    _legacy = run.resume("")
+    if not skip and not split and _legacy and not str(_legacy).startswith("{"):
+        skip = {"q": queries[0], "pos": _legacy, "fetched_part": run.resume_fetched()}
+    total = run.resume_fetched() if skip else 0
+    todo = [(qq, 0) for qq in queries]
+    seen: set = set()
+    count, failed, in_a_row, bisected = 0, [], 0, False
+    while todo:
+        qq, depth = todo.pop(0)
+        cursor, fetched = "*", 0
+        if skip:
+            if skip.get("q") != qq:
+                continue                       # requête déjà lue lors d'un tour précédent
+            cursor, fetched = skip.get("pos") or "*", int(skip.get("fetched_part") or 0)
+            skip = {}
+        while total < run.cap_strategy:
+            if run.budget_exhausted():
+                todo.clear()                  # coupée : ce qui a échoué reste dit
+                break
+            try:
+                got = fetch_europepmc(epmc_wrap(qq, preprints=preprints, no_preprints=run.no_preprints),
+                                      cursor, page_size, preprints=preprints, send=send)
+            except _requests.RequestException as _e:
+                _code = int(getattr(getattr(_e, "response", None), "status_code", 0) or 0)
+                _unfinished = _code >= 500 or isinstance(_e, (_requests.Timeout, _requests.ConnectionError))
+                in_a_row += 1
+                halves = (_bisect_boolean(qq, render=_boolean_to_epmc)
+                          if cursor == "*" and _unfinished and depth < EPMC_BISECT_DEPTH
+                          and in_a_row < EPMC_FAILURES_IN_A_ROW else [])
+                if len(halves) == 2:
+                    todo[:0] = [(h, depth + 1) for h in halves]
+                    bisected = True
+                    with run.lock:
+                        _sq = run.split_queries.setdefault(source, list(queries) if split else [])
+                        if qq in _sq:
+                            _sq[_sq.index(qq):_sq.index(qq) + 1] = halves
+                        else:
+                            _sq.extend(h for h in halves if h not in _sq)
+                    logger.warning(f"{source} populate {run.scenario_id}: requête de {len(qq)} caractères "
+                                   f"non finie ({redact_keys(_e)[:80]}) ; coupée en deux et relancée")
+                else:
+                    failed.append(f"{redact_keys(_e)[:120]} ({len(qq)} caractères)")
+                    if in_a_row >= EPMC_FAILURES_IN_A_ROW:
+                        todo.clear()          # une panne, pas une requête trop lourde
+                break
+            in_a_row = 0
+            # Le total d'une requête entière ; celui de morceaux qui se recoupent n'est pas
+            # leur somme, et n'est pas annoncé (comme pour OpenAlex et DOAJ).
+            if not split and not bisected:
+                note(got)
+            if not got.raw_count:
+                break
+            docs = [d for d in got.records if d["external_id"] not in seen]
+            seen.update(d["external_id"] for d in docs)
+            count += ingest(docs)
+            fetched += got.raw_count
+            total += got.raw_count
+            nxt = got.next_cursor
+            if not nxt or nxt == cursor or got.raw_count < page_size or total >= run.cap_strategy:
+                break
+            cursor = nxt
+            run.note_pos(json.dumps({"q": qq, "pos": cursor, "fetched_part": fetched}), total)
+            _time.sleep(0.3)
+    if failed:
+        raise RuntimeError(f"Europe PMC n'a pas fini {len(failed)} requête(s) : {'; '.join(failed)[:160]}")
+    return count
+
+
 def _fetch_europepmc(run: FederationRun) -> tuple[str, int]:
     q = run.queries
     count = 0
     try:
-        # Reprise : le curseur d'Europe PMC est opaque et stable pour une requête
-        # donnée, donc il repart exactement où le tour précédent s'est arrêté.
-        _ep_cursor_mark = run.resume("*")
-        _ep_fetched = run.resume_fetched()
-        _ep_limit = run.cap_strategy
-        _ep_page_size = 1000   # max Europe PMC : moins d'allers-retours → fédération plus rapide
-        while _ep_fetched < _ep_limit:
-            if run.budget_exhausted():
-                break  # budget fédération dépassé - on arrête de paginer
-            # La requête et la lecture de la réponse sont celles du panneau en direct
-            # (`fetch_europepmc`, api/sources.py). Pas de tri par date : la PERTINENCE
-            # (défaut d'Europe PMC), au plafond on garde les plus pertinents. Une
-            # stratégie longue part en POST : dans une URL, leur serveur répond 503
-            # (cf. EPMC_POST_ABOVE_ENCODED), et aucun nouvel essai n'y changeait rien.
-            _ep_got = fetch_europepmc(q.epmc_q, _ep_cursor_mark, _ep_page_size, send=run.with_retries)
-            run.note_total("europepmc", _ep_got.total)
-            if not _ep_got.raw_count:
-                break
-            count += run.ingest_parsed("europepmc", _ep_got.records, boolean_native=True)   # source-union
-            _ep_fetched += _ep_got.raw_count
-            _ep_next_cursor = _ep_got.next_cursor
-            if not _ep_next_cursor or _ep_next_cursor == _ep_cursor_mark or _ep_got.raw_count < _ep_page_size or _ep_fetched >= _ep_limit:
-                break
-            _ep_cursor_mark = _ep_next_cursor
-            run.note_pos(_ep_cursor_mark, _ep_fetched)
-            _time.sleep(0.3)
+        # La requête et la lecture de la réponse sont celles du panneau en direct
+        # (`fetch_europepmc`, api/sources.py). Pas de tri par date : la PERTINENCE (défaut
+        # d'Europe PMC), au plafond on garde les plus pertinents. Une stratégie longue part
+        # en morceaux (`q.epmc_parts`) : leur moteur répond 503 à une requête qu'il ne finit
+        # pas en dix secondes, dans une URL comme dans un corps (cf. EPMC_MAX_QUERY_CHARS).
+        count = _read_europepmc(
+            run, "europepmc", list(q.epmc_parts or [q.epmc_base]), 1000,   # 1000 : son maximum
+            ingest=lambda docs: run.ingest_parsed("europepmc", docs, boolean_native=True),   # source-union
+            note=lambda page: run.note_total("europepmc", page.total), send=run.with_retries)
     except Exception as _e:
         logger.warning(f"EuropePMC populate {run.scenario_id}: {_e}")
         run.mark_source_error(_e)
@@ -2548,30 +2669,16 @@ def _fetch_preprints(run: FederationRun) -> tuple[str, int]:
     # trouvait rien, et a quitté la fédération ; Europe PMC indexe les deux serveurs.
     count = 0
     try:
-        _pp_cursor = run.resume("*")
-        # Le plafond compte la lecture ENTIÈRE, tours précédents compris, comme pour
-        # Europe PMC (audit A2-26) : reparti de zéro, il relisait jusqu'au plafond.
-        _pp_fetched = run.resume_fetched()
-        _pp_query = f"({q.epmc_q}) AND (SRC:PPR)"
-        while _pp_fetched < run.cap_strategy:
-            if run.budget_exhausted():
-                break  # budget fédération dépassé
-            # Par PERTINENCE (le tri par défaut d'Europe PMC), comme toutes les bases qui
-            # le permettent : au plafond, on garde les préprints les plus pertinents. La
-            # requête et la lecture sont celles du panneau (`fetch_europepmc`).
-            _pp_got = fetch_europepmc(_pp_query, _pp_cursor, 100, preprints=True, send=run.with_retries)
+        # Par PERTINENCE (le tri par défaut d'Europe PMC), comme toutes les bases qui le
+        # permettent : au plafond, on garde les préprints les plus pertinents. Les mêmes
+        # requêtes qu'Europe PMC, chacune restreinte à `SRC:PPR` (`epmc_wrap`). Le plafond
+        # compte la lecture ENTIÈRE, tours précédents compris (audit A2-26).
+        count = _read_europepmc(
+            run, "preprints", list(q.epmc_parts or [q.epmc_base]), 100,
+            ingest=lambda docs: run.ingest_parsed("preprint", docs, boolean_native=True),    # source-union
             # Le total annoncé : au plafond, la carte dit « n / total » et « plafonnée ».
-            run.note_total("preprints", _pp_got.total)
-            if not _pp_got.raw_count:
-                break
-            count += run.ingest_parsed("preprint", _pp_got.records, boolean_native=True)   # source-union
-            _pp_fetched += _pp_got.raw_count
-            _pp_next = _pp_got.next_cursor
-            if not _pp_next or _pp_next == _pp_cursor or _pp_got.raw_count < 100:
-                break
-            _pp_cursor = _pp_next
-            run.note_pos(_pp_cursor, _pp_fetched)
-            _time.sleep(0.3)
+            note=lambda page: run.note_total("preprints", page.total),
+            preprints=True, send=run.with_retries)
     except Exception as _e:
         logger.warning(f"Préprints (Europe PMC) populate {run.scenario_id}: {_e}")
         run.mark_source_error(_e)
@@ -2915,6 +3022,10 @@ def _fetch_openaire(run: FederationRun) -> tuple[str, int]:
                 ), "OpenAIRE")
                 _r.raise_for_status()
                 _payload = _r.json()
+                # Le total qu'OpenAIRE annonce pour sa requête : un « 0 » de la carte se lit
+                # alors contre lui. Pas celui de morceaux, qui se recoupent.
+                if not q.openaire_parts:
+                    run.note_total("openaire", (_payload.get("header") or {}).get("numFound"))
                 _page_docs = _parse_openaire_graph(_payload)
                 _docs = [d for d in _page_docs if d.get("external_id") not in _oa_seen]
                 _oa_seen.update(d.get("external_id") for d in _docs)
@@ -2941,6 +3052,19 @@ FETCHERS = (
     _fetch_semantic_scholar, _fetch_doaj, _fetch_clinicaltrials, _fetch_core,
     _fetch_arxiv, _fetch_openaire,
 )
+
+
+def _pubmed_written_by_model(strategy: object) -> bool:
+    """Is the PubMed variant of this strategy the MODEL's (a natural-language question it
+    translated), and not the reviewer's strategy? A pasted strategy is `general` and
+    `pubmed` at once, character for character (`_finish_strategy`); a stored strategy from
+    before `input_kind` is told by that alone. PURE."""
+    if not isinstance(strategy, dict):
+        return False
+    if str(strategy.get("input_kind") or "").strip().lower() == "boolean":
+        return False
+    pubmed = str(strategy.get("pubmed") or "").strip()
+    return bool(pubmed) and pubmed != str(strategy.get("general") or "").strip()
 
 
 def _run_user_scenario_populate(
@@ -3150,6 +3274,9 @@ def _run_user_scenario_populate(
                       "native": False}
     _ct_parts: list[str] = []
     _arxiv_parts: list[str] = []
+    # Europe PMC et sa facette préprints : la requête entière, ou le booléen en morceaux
+    # quand leur moteur ne la finirait pas (`europepmc_source_parts`).
+    _epmc_parts: list[str] = []
     _openaire_parts: list[str] = []             # chaque morceau ≤ OPENAIRE_MAX_OPERATORS opérateurs
     _s2_bool_q: list = [None]                   # la forme bulk de Semantic Scholar, ou None
     _s2_parts: list[str] = []                   # son booléen découpé, union = le booléen
@@ -3170,7 +3297,12 @@ def _run_user_scenario_populate(
     # Ce que la préparation qui suit assigne dans son try, et que les fetchers lisent : sans
     # valeur (`UNPLANNED`) tant qu'elle ne l'a pas atteint, et alors absent de ce que
     # chaque source reçoit (`SourceQueries`).
-    _pubmed_q = _epmc_q = _send_bool = _bool_query = UNPLANNED
+    _pubmed_q = _epmc_base = _send_bool = _bool_query = UNPLANNED
+    # PubMed : la variante que le modèle a écrite (une question traduite), et la requête
+    # qui la remplace si elle trouve moins que la stratégie générale seule
+    # (`pubmed_fallback_query`).
+    _pubmed_by_model: list = [False]
+    _pubmed_fallback: dict | None = None
     _core_q = _core_native = _arxiv_q = _arxiv_native = _doaj_q = _doaj_native = UNPLANNED
 
     try:
@@ -3180,8 +3312,9 @@ def _run_user_scenario_populate(
         _pubmed_q = query
         # Recherche multi-sous-requêtes : l'appartenance au corpus est l'union /
         # l'intersection des ensembles locaux de chaque sous-requête. La fédération
-        # live reste pilotée par la stratégie booléenne de la requête synthétisée
-        # (elle ne fait qu'ENRICHIR la base ; l'appartenance est recalculée après).
+        # live part de la stratégie booléenne de la facette principale, pliée ensuite avec
+        # chaque autre facette (ci-dessous) ; elle ne fait qu'ENRICHIR la base,
+        # l'appartenance est recalculée après.
         _sub_queries: list[dict] = []
         _combinator = "union"
         try:
@@ -3196,6 +3329,7 @@ def _run_user_scenario_populate(
             if isinstance(_strat, dict) and not _strategy_is_degraded(_strat, query):
                 _boolean = _strat["general"]
                 _pubmed_q = _strat.get("pubmed") or _strat["general"]
+                _pubmed_by_model[0] = _pubmed_written_by_model(_strat)
             else:
                 # Absent ou dégradé (cache empoisonné pendant une panne quota) → régénérer.
                 # Une stratégie saisie reste la requête saisie : une correction proposée
@@ -3203,6 +3337,7 @@ def _run_user_scenario_populate(
                 _gen = _generate_search_strategy(query)
                 _boolean = _gen.get("general") or query
                 _pubmed_q = _gen.get("pubmed") or _boolean
+                _pubmed_by_model[0] = _pubmed_written_by_model(_gen)
                 if not _strategy_is_degraded(_gen, query):
                     with engine.begin() as _sc2:
                         _sc2.execute(text("UPDATE user_scenarios SET search_strategy = CAST(:s AS jsonb) WHERE id = :id"),
@@ -3220,21 +3355,30 @@ def _run_user_scenario_populate(
             # est la requête au caractère près, et une question posée en langage naturel
             # EST déjà la question. La régénérer depuis sa traduction booléenne ferait un
             # aller-retour qui ne peut que perdre ce que le relecteur a écrit.
-            ensure_scoring_question(scenario_id, query)
+            # Multi-facettes : TOUTES les facettes avec leurs opérateurs, l'expression que
+            # l'écran montre. `query` n'est que la première : la revue MPOX de l'ISS (quatre
+            # facettes jointes par ET) a reçu une question sur la perception du risque et
+            # les comportements sexuels, sans MPOX ni transmission, et chaque article a été
+            # classé contre elle.
+            ensure_scoring_question(scenario_id, _combined_query_text(query, _sub_queries, _combinator))
         except Exception as _qe:                             # noqa: BLE001 - jamais bloquant
             logger.warning(f"Populate {scenario_id} question de scoring: {_qe}")
-        # Facettes UNIES (OU) d'une recherche multi-facettes : fédérées AUSSI, en
-        # élargissant les requêtes live (« principal OR facette »). Les facettes ET
-        # restent re-matchées localement (sous-ensemble du principal). Le plan et le
-        # panneau en direct élargissent de même, sans le modèle (`_federated_queries`).
+        # Les autres facettes d'une recherche multi-facettes, pliées dans les requêtes live
+        # avec leur opérateur, dans l'ordre du fold (`_fold_facets_for_federation`) : une
+        # facette OU élargit (« principal OR facette »), une facette ET restreint
+        # (« principal AND facette »), et les bases reçoivent la recherche entière au lieu
+        # de la première facette seule, tronquée à leur plafond. Les notices restent
+        # ré-appariées localement dès qu'une facette est ET (`_facets_intersect`). Le plan
+        # et le panneau en direct plient de même, sans le modèle (`_federated_queries`).
         if _sub_queries:
             try:
-                _boolean, _pubmed_q, _n_or = _widen_boolean_for_or_facets(_boolean, _pubmed_q, _sub_queries, _combinator,
-                                                                          skipped=_facets_skipped)
-                if _n_or:
-                    logger.info(f"Populate {scenario_id}: fédération élargie à {_n_or} facette(s) OU - {_boolean[:160]!r}")
+                _boolean, _pubmed_q, _n_facets = _fold_facets_for_federation(
+                    _boolean, _pubmed_q, _sub_queries, _combinator, skipped=_facets_skipped)
+                if _n_facets:
+                    logger.info(f"Populate {scenario_id}: fédération pliée avec {_n_facets} facette(s) - "
+                                f"{_boolean[:160]!r}")
             except Exception as _we:                      # noqa: BLE001
-                logger.warning(f"Populate {scenario_id} facettes OU: {_we}")
+                logger.warning(f"Populate {scenario_id} facettes: {_we}")
         # Variante par type de source (comme le font déjà les _live_fetch_*) :
         #  - _pubmed_q : booléen MeSH → sources proxyfiées PubMed (eutils)
         #  - _boolean  : booléen général → API qui acceptent les opérateurs (EuropePMC)
@@ -3253,8 +3397,19 @@ def _run_user_scenario_populate(
         # comme du texte. 2 398 notices sans tags contre 3 avec, mesure faite sur la sonde
         # de production : les tags coutaient 99,9 % du rappel de cette source. Écrite par
         # `europepmc_source_query` (`epmc_query`), que le plan et le panneau lisent aussi.
-        _epmc_q = europepmc_source_query(_boolean)
-        _portable_bool = " ".join(_strip_field_tags(_boolean).split())
+        # Europe PMC répond 503 à une requête que son moteur ne finit pas en dix secondes,
+        # dans une URL comme dans un corps : au-delà d'EPMC_MAX_QUERY_CHARS, le booléen en
+        # morceaux dont l'union est le booléen, chacun restreint ou non aux préprints au
+        # moment de partir (`epmc_wrap`). Un seul morceau : la même requête, plus courte
+        # une fois rendue (doublons repliés, étoiles hors des phrases).
+        _epmc_base = europepmc_source_query(_boolean)
+        _epmc_parts[:] = europepmc_source_parts(_boolean)
+        if len(_epmc_parts) > 1:
+            _split_queries["europepmc"] = list(_epmc_parts)
+            if not _no_preprints:
+                _split_queries["preprints"] = list(_epmc_parts)
+        # Lu comme la recherche le lit (apostrophes, parenthèses orphelines), sans les tags.
+        _portable_bool = _portable_boolean(_boolean)
         _bool_is_real = bool(_portable_bool) and _looks_boolean(_portable_bool)
         # La forme PROPRE du booléen entier pour les API qui le reçoivent dans une URL
         # (OpenAlex, DOAJ, CORE, ClinicalTrials.gov) : rendue depuis l'arbre, guillemets
@@ -3466,8 +3621,14 @@ def _run_user_scenario_populate(
         # L'assemblage garde son propre filtre d'années, inchangé.
         _pubmed_base = _pubmed_q
         _pubmed_q = pubmed_source_term(_pubmed_base, *_pubmed_years, _no_preprints)
+        if _pubmed_by_model[0]:
+            _pm_fb = pubmed_fallback_query(_boolean)
+            if _pm_fb and _pm_fb != _pubmed_base:
+                _pubmed_fallback = {"base": _pm_fb,
+                                    "term": pubmed_source_term(_pm_fb, *_pubmed_years, _no_preprints),
+                                    "problem": pubmed_variant_problem(_pubmed_base)}
         if _no_preprints:
-            _epmc_q = europepmc_source_query(_boolean, no_preprints=True)
+            # Europe PMC : « NOT SRC:PPR » sur chacune de ses requêtes (`epmc_wrap`).
             _preprints_at_source[:] = ["pubmed", "europepmc"]
         # Le MÊME helper que l'assemblage final (ligne ~1290) et que la recherche :
         # ce bloc appelait `_search_local_doc_ids(..., limit=100_000)` là où
@@ -3523,7 +3684,9 @@ def _run_user_scenario_populate(
     # tel que la préparation ci-dessus l'a écrit :
     fed.queries = SourceQueries(
         pubmed_q=_pubmed_q, pubmed_base=_pubmed_base, pubmed_years=_pubmed_years,
-        oa_plan=_oa_plan, openalex_parts=_openalex_parts, plain_q=_plain_q, epmc_q=_epmc_q,
+        pubmed_fallback=_pubmed_fallback,
+        oa_plan=_oa_plan, openalex_parts=_openalex_parts, plain_q=_plain_q,
+        epmc_base=_epmc_base, epmc_parts=_epmc_parts,
         s2_bool_q=_s2_bool_q[0], s2_parts=_s2_parts, s2_native=_s2_native[0],
         doaj_parts=_doaj_parts, doaj_q=_doaj_q, doaj_native=_doaj_native,
         ct_parts=_ct_parts, bool_query=_bool_query, send_bool=_send_bool,
@@ -3560,8 +3723,13 @@ def _run_user_scenario_populate(
     _fetcher_outcome: dict[str, str] = {}
     # Le booléen fédéré entre dans la clé : c'est lui que les bases ont reçu, pas la
     # question saisie (cf. `_source_query_hash`). `_boolean` est ici celui d'après
-    # l'élargissement aux facettes OU, donc exactement ce qui part.
-    _qhash = _source_query_hash(query, filters, max_results, mode=_search_mode, boolean=_boolean)
+    # le pli des facettes (OU et ET), donc exactement ce qui part. Lu comme la recherche
+    # le lit (`_boolean_as_read`) : une chaîne collée aux parenthèses ou apostrophes
+    # orphelines part désormais entière, et la clé change avec elle, sans quoi un nouveau
+    # passage rejouerait les réponses de l'ancienne lecture tronquée. Une chaîne bien
+    # formée garde sa clé, et son cache.
+    _qhash = _source_query_hash(query, filters, max_results, mode=_search_mode,
+                                boolean=_boolean_as_read(_boolean))
     if include_live:
         _set_phase("federation")
         # Garde-temps : passé ce délai, les boucles de pagination des sources lentes
@@ -3601,6 +3769,9 @@ def _run_user_scenario_populate(
                     if isinstance(_ov, dict) and _ov:
                         _year_slices_capped[str(_src)] = {str(k): int(v) for k, v in _ov.items()
                                                           if isinstance(v, (int, float))}
+                for _src, _fbk in (_meta.get("query_fallbacks") or {}).items():
+                    if isinstance(_fbk, dict) and _fbk:
+                        fed.query_fallbacks[str(_src)] = dict(_fbk)
             if _pipeline_callback is None:
                 with _counter_lock:
                     _job = _user_scenario_populate_jobs.get(scenario_id)
@@ -3665,6 +3836,9 @@ def _run_user_scenario_populate(
                 _meta_now = ({"year_slices": {"pubmed": list(_year_slices["pubmed"])},
                               "year_slices_capped": {"pubmed": dict(_year_slices_capped.get("pubmed") or {})}}
                              if _fname == "_fetch_pubmed" and _year_slices.get("pubmed") else {})
+                # Rejouée, la réponse de PubMed redit qu'elle venait de la stratégie générale.
+                if _fname == "_fetch_pubmed" and fed.query_fallbacks.get("pubmed"):
+                    _meta_now["query_fallbacks"] = {"pubmed": dict(fed.query_fallbacks["pubmed"])}
             _save_source_cache(_fname, _qhash, query, _links_now, totals=_totals_now, meta=_meta_now)
         # ── L'issue de CHAQUE source, nommée ─────────────────────────────────
         # `_queried` ne distinguait pas « a répondu » de « a échoué » : un fetcher qui
@@ -3887,6 +4061,7 @@ def _run_user_scenario_populate(
                 _ids_snapshot = list(_ident_docs)
                 _year_slices_snapshot = {k: list(v) for k, v in _year_slices.items()}
                 _year_slices_capped_snapshot = {k: dict(v) for k, v in _year_slices_capped.items()}
+                _query_fallbacks_snapshot = {k: dict(v) for k, v in fed.query_fallbacks.items()}
             # Ventilation des documents identifiés mais ABSENTS du corpus : préprints quand
             # la recherche les exclut (écartés avant la dédup), ou non liés (source par
             # mots-clés hors requête booléenne, ou ligne fusionnée par la dédup, d'où la
@@ -3963,6 +4138,9 @@ def _run_user_scenario_populate(
                 # seule année encore au-delà (gardées à 10 000, leurs plus pertinentes).
                 year_slices=(_year_slices_snapshot if include_live else {}),
                 year_slices_capped=(_year_slices_capped_snapshot if include_live else {}),
+                # PubMed réinterrogée avec la stratégie générale quand la variante du modèle
+                # n'a rien trouvé : ce qu'elle a reçu d'abord, puis ensuite.
+                query_fallbacks=(_query_fallbacks_snapshot if include_live else {}),
                 # L'exclusion des préprints, et ses trois moyens : serveurs non interrogés,
                 # exclusion dans la requête, retrait avant le screening.
                 preprints_excluded=_no_preprints,
@@ -5829,7 +6007,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
             _budget_fields = {"waiting_budget": _resume, "waiting_for": _held_by}
             if _held_by == "brake":
                 # Le frein d'urgence : la reprise vient quand il est relâché, pas à minuit.
-                _message += (" Des étapes payantes ont été refusées : les appels OpenAI sont suspendus "
+                _message += (" Des étapes payantes ont été refusées : les appels LLM payants sont suspendus "
                              "depuis le panneau d'administration. " + (
                                  "Le pipeline reprendra de lui-même quand ils seront rétablis."
                                  if _resume == "auto" else "Relancez-le quand ils seront rétablis."))
@@ -5837,7 +6015,7 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
                                f"d'administration, en attente de sa levée ({_resume}).")
             else:
                 _message += (" Des étapes payantes ont été refusées par le plafond quotidien de dépense "
-                             "OpenAI : " + ("le pipeline reprendra de lui-même après minuit, heure de Genève."
+                             "LLM : " + ("le pipeline reprendra de lui-même après minuit, heure de Genève."
                                             if _resume == "auto" else
                                             "relancez-le après minuit, heure de Genève."))
                 logger.warning(f"Pipeline {scenario_id}: étapes payantes refusées par le plafond quotidien "

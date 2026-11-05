@@ -20,6 +20,9 @@ function translator(locale: typeof en) {
 describe("the daily cost ceiling's reason", () => {
   it("is recognised with its figures", () => {
     expect(costCeilingOf(REFUSED)).toEqual({ spent: "10.02", budget: "10.00" });
+    // The words since the ceiling counts both providers' chat calls: the LLM budget, not OpenAI's.
+    expect(costCeilingOf("calls refused: daily LLM cost budget reached ($20.04 of $20.00 today); calls resume at midnight Geneva time"))
+      .toEqual({ spent: "20.04", budget: "20.00" });
     expect(costCeilingOf("OpenAI calls are disabled (OPENAI_ENABLED=0)")).toBeNull();
     expect(costCeilingOf(null)).toBeNull();
   });

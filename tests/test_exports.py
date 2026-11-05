@@ -25,7 +25,7 @@ def test_rows_and_tabular_formats():
     assert rows[0]["url"] == "https://doi.org/10.2807/x" and rows[0]["similarity_score"] == 0.8123
     assert rows[0]["pico_population"] == "residents" and rows[1]["pico_population"] == ""
     csv_text = main.to_csv(rows)
-    assert csv_text.startswith("﻿rank,id,title,authors,year")
+    assert csv_text.startswith("﻿ID,rank,title,authors,year")
     assert "Autochthonous chikungunya in Italy {2024}" in csv_text and csv_text.count("\r\n") == 3
     data = json.loads(main.to_json(rows, {"scenario": "s"}))
     assert data["meta"]["scenario"] == "s" and data["articles"][1]["title"] == "Second article"
