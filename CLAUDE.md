@@ -44,7 +44,10 @@ and the interface says how many articles they draw.
 - Every merge to `main` deploys to production and restarts the API, which cuts the
   searches and pipelines in flight (only those of new scenarios are relaunched at startup:
   never through a full pipeline, created less than 48 hours ago; an existing scenario's
-  are left interrupted, to relaunch from its card). Do not merge during a presentation.
+  are left interrupted, to relaunch from its card). An extraction a reviewer asked for is
+  the exception: the request is kept on its scenario and resumes on its own after a restart
+  or the daily budget pause, until every relevant article is read or given up with its
+  reason. Do not merge during a presentation.
 - Python versions are frozen in `constraints.txt` (from the server's venv): every `pip install`,
   CI's and `deploy.sh`'s, passes `-c constraints.txt`. A new or moved package needs its pin
   there; `requirements-dev.txt` is production plus the test tools.
