@@ -242,7 +242,7 @@ for _lang, _words in _STOPWORDS.items():
 del _lang, _words, _w
 
 #: The words of a text: runs of letters, accents included.
-_WORD = re.compile(r"[^\W\d_]+", re.UNICODE)
+_WORD_RUN = re.compile(r"[^\W\d_]+", re.UNICODE)
 #: The detector reads this much of the title and abstract: the language is settled long
 #: before, and an abstract of 20,000 characters would only cost time.
 DETECT_MAX_CHARS = 2000
@@ -265,7 +265,7 @@ def detect_language(title: str | None, abstract: str | None) -> str | None:
     text, or when it does not lead the second by DETECT_MARGIN. Deterministic and pure: no
     model, no dependency, the same answer every time."""
     text = f"{title or ''} {abstract or ''}"[:DETECT_MAX_CHARS].lower()
-    words = _WORD.findall(text)
+    words = _WORD_RUN.findall(text)
     if len(words) < DETECT_MIN_WORDS:
         return None
     scores = dict.fromkeys(DETECTED_LANGUAGES, 0.0)
