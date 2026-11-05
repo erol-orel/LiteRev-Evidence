@@ -111,7 +111,7 @@ STRATUM_COVERS = {
                       "abstract, read in full."),
 }
 
-_XLSX_WIDTHS = {"title": 60, "doi": 26, "reason": 40, "final_reason": 40, "final_notes": 40,
+_DECISIONS_XLSX_WIDTHS = {"title": 60, "doi": 26, "reason": 40, "final_reason": 40, "final_notes": 40,
                 "full_text_reason": 30, "full_text_notes": 40, "prior_reason": 40, "date": 20,
                 "decided_on": 20, "full_text_decided_on": 20, "covers": 90, "item": 28,
                 "value": 110, "reviewer": 18, "decided_by": 18, "full_text_decided_by": 18}
@@ -127,7 +127,7 @@ _XLSX_WIDTHS = {"title": 60, "doi": 26, "reason": 40, "final_reason": 40, "final
 # that voted in both slots (two codes on one key) cannot say which of the two decided: its
 # final decisions are a reviewer of their own.
 
-def _naive(at: datetime | None) -> datetime | None:
+def _utc_naive(at: datetime | None) -> datetime | None:
     """`at` comparable with the others: the columns are TIMESTAMP, an aware one is UTC."""
     if at is not None and at.tzinfo is not None:
         return at.astimezone(timezone.utc).replace(tzinfo=None)
@@ -148,7 +148,7 @@ def code_reviewers(votes: Iterable[dict], finals: Iterable[dict],
     first: dict[str, datetime | None] = {}
 
     def seen(ident: str, at: datetime | None) -> None:
-        at = _naive(at)
+        at = _utc_naive(at)
         if ident not in first:
             first[ident] = at
         elif at is not None and (first[ident] is None or at < first[ident]):
@@ -445,7 +445,7 @@ def about_rows(meta: dict, counts: dict, reviewers: list[dict], mode: str) -> li
 
 # ── Writing the workbook ─────────────────────────────────────────────────────
 
-def _cell(ws, value: Any) -> Any:
+def _sheet_cell(ws, value: Any) -> Any:
     """A cell of the workbook: an empty value is an empty cell, not an empty string."""
     return None if value is None or value == "" else xlsx_cell(ws, value)
 
@@ -469,7 +469,7 @@ def write_decisions_xlsx(out, records: Iterable[dict], voters: list[tuple[int, s
     for name, ws in sheets.items():
         for i, col in enumerate(headers[name], 1):
             key = col.rsplit(" ", 1)[-1] if ": " in col else col
-            ws.column_dimensions[get_column_letter(i)].width = _XLSX_WIDTHS.get(key, 14)
+            ws.column_dimensions[get_column_letter(i)].width = _DECISIONS_XLSX_WIDTHS.get(key, 14)
         ws.freeze_panes = "A2"
         ws.append(headers[name])
     dec, votes = sheets["Decisions"], sheets["Votes"]
@@ -482,18 +482,18 @@ def write_decisions_xlsx(out, records: Iterable[dict], voters: list[tuple[int, s
                 v = by_key.get((stage, slot)) or {}
                 row += [v.get("decision", ""), v.get("reason", ""), v.get("date", "")]
         row += [rec["final"][c] for c in FINAL_COLUMNS]
-        dec.append([_cell(dec, x) for x in row])
+        dec.append([_sheet_cell(dec, x) for x in row])
         for v in rec["votes"]:
             vr = {**v, "ID": rec["record"]["ID"], "stratum": rec["record"]["stratum"]}
-            votes.append([_cell(votes, vr[c]) for c in VOTES_SHEET_COLUMNS])
+            votes.append([_sheet_cell(votes, vr[c]) for c in VOTES_SHEET_COLUMNS])
             n_votes += 1
         n += 1
     dec.auto_filter.ref = f"A1:{get_column_letter(len(decisions_header))}{n + 1}"
     votes.auto_filter.ref = f"A1:{get_column_letter(len(VOTES_SHEET_COLUMNS))}{n_votes + 1}"
     for a in agreement:
-        sheets["Agreement"].append([_cell(sheets["Agreement"], a[c]) for c in AGREEMENT_COLUMNS])
+        sheets["Agreement"].append([_sheet_cell(sheets["Agreement"], a[c]) for c in AGREEMENT_COLUMNS])
     for item, value in about:
-        sheets["About"].append([_cell(sheets["About"], item), _cell(sheets["About"], value)])
+        sheets["About"].append([_sheet_cell(sheets["About"], item), _sheet_cell(sheets["About"], value)])
     wb.save(out)
     return n
 
@@ -620,7 +620,7 @@ def screening_decisions_export(scenario_id: str, fmt: str, reviewers: str,
         names: dict[str, str] = {}
         slot_keys: dict[int, list[str]] = {}
         if reviewers == "names":
-            for v in sorted(votes, key=lambda a: (_naive(a["first_at"]) is None, _naive(a["first_at"]) or datetime.min)):
+            for v in sorted(votes, key=lambda a: (_utc_naive(a["first_at"]) is None, _utc_naive(a["first_at"]) or datetime.min)):
                 if v["by"] and str(v["by"]) not in slot_keys.get(int(v["slot"]), []):
                     slot_keys.setdefault(int(v["slot"]), []).append(str(v["by"]))
             keys = sorted({str(a["by"]) for a in activity if a["by"] and a["by"] != MASTER_ACTOR})
