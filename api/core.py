@@ -1247,6 +1247,8 @@ _USER_ROUTES = tuple((m, re.compile(p)) for m, p in (
     ("GET", r"^/user-scenario-folders$"), ("POST", r"^/user-scenario-folders$"),
     ("PATCH", r"^/user-scenario-folders/[^/]+$"), ("DELETE", r"^/user-scenario-folders/[^/]+$"),
     ("GET", r"^/activity$"),
+    # What the key may do (api/system.py, `access_me`): the interface hides what it cannot.
+    ("GET", r"^/access/me$"),
     ("POST", r"^/ask/stream/filtered$"),
     ("POST", r"^/search-strategy$"), ("POST", r"^/source-query-plan$"),
     ("POST", r"^/scoring-question$"), ("POST", r"^/search-facets$"),

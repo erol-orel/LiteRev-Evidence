@@ -27,7 +27,7 @@ def _get_user_scenario_or_404(scenario_id: str) -> dict[str, Any]:
             SELECT id, name, query, mode, filters, result_count, pinned, folder_id, created_at, updated_at,
                    search_strategy, populate_status, pipeline_status, pipeline_step,
                    pipeline_progress, pipeline_started_at, article_count, is_system,
-                   sub_queries, combinator, kind
+                   sub_queries, combinator, kind, duplicated_from
             FROM user_scenarios WHERE id = :id
         """), {"id": scenario_id}).mappings().first()
     if not row:
@@ -421,6 +421,30 @@ def added_by_hand_sql(link: str = "ars") -> str:
     and the PRISMA card counts it on its own line. Never NULL. Pure."""
     return (f"EXISTS (SELECT 1 FROM scenario_additions sa"
             f" WHERE sa.scenario_id = {link}.scenario_id AND sa.document_id = {link}.document_id)")
+
+
+def human_work_sql(us: str = "us") -> str:
+    """The predicate "this scenario carries a person's work", read on `us` (user_scenarios):
+    a screening decision or a double-blind vote (`reviewer_decision_sql`), an article added
+    by hand, a double-blind reviewer registered, an extraction review, a threshold chosen
+    (`similarity_threshold_set_at`), a codebook a person wrote (`codebook_by`: the starter
+    codebook of a new scenario is written by no one), a scoring question a reviewer
+    rewrote, or a copy made from it or of it (`duplicated_from`). A search carrying any of
+    it is never deleted as a repeat of another, nor overwritten by the same search run again
+    (scenarios.py: `_purge_duplicate_searches`, `create_user_scenario`). Never NULL. Pure.
+
+    Read only for the few scenarios a purge or an upsert has already picked: on a large
+    scenario without decisions, the links clause reads every link of it."""
+    return (f"({us}.duplicated_from IS NOT NULL"
+            f" OR EXISTS (SELECT 1 FROM user_scenarios _hw_c WHERE _hw_c.duplicated_from = {us}.id)"
+            f" OR COALESCE({us}.scoring_question_by = 'reviewer', FALSE)"
+            f" OR EXISTS (SELECT 1 FROM article_scenarios _hw_l WHERE _hw_l.scenario_id = {us}.id"
+            f" AND {reviewer_decision_sql('_hw_l')})"
+            f" OR EXISTS (SELECT 1 FROM scenario_additions _hw_a WHERE _hw_a.scenario_id = {us}.id)"
+            f" OR EXISTS (SELECT 1 FROM scenario_reviewer _hw_r WHERE _hw_r.scenario_id = {us}.id)"
+            f" OR EXISTS (SELECT 1 FROM extraction_review _hw_e WHERE _hw_e.scenario_id = {us}.id)"
+            f" OR EXISTS (SELECT 1 FROM scenario_settings _hw_s WHERE _hw_s.scenario_id = {us}.id"
+            f" AND (_hw_s.similarity_threshold_set_at IS NOT NULL OR _hw_s.codebook_by IS NOT NULL)))")
 
 
 def relevant_gate_sql(doc: str = "d", link: str = "ars", thr: str = ":thr") -> str:
@@ -1365,6 +1389,160 @@ def delete_scenario_children(conn, scenario_ids) -> dict[str, int]:
             out[table] = int(n or 0)
         except Exception as e:                               # noqa: BLE001 - table absente selon la version
             logger.debug(f"delete_scenario_children {table}: {e}")
+    return out
+
+
+# ── La copie d'un scénario : ce qui la suit, et ce qui reste au relecteur ───────────
+# Two reviewers with different needs work on the same search (the ISS team's request of
+# 5 November 2026: the articles of task T4.5 are not those of T2.4). A copy is a new scenario
+# with the same article set and scores, usable at once: nothing is searched, embedded or paid
+# again. What a reviewer DID (decisions, reasons, double-blind votes, extraction reviews)
+# stays theirs unless the copy asks for it; what the original COMPUTED from its own subset
+# (briefs, clustering, models, the assistant's answers) is left absent, and the copy computes
+# its own. The facts cached on the article row (`pico_json`, `concepts_json`, the extraction)
+# are shared anyway. Each rule below says which, table by table and column by column, and
+# `tests/test_a_scenario_can_be_duplicated.py` fails on a table or a column nobody decided.
+
+#: What a copy does with the rows of each table of SCENARIO_CHILD_TABLES: "always" copies
+#: them, "decisions" only when the copy asks for the screening decisions, "never" leaves the
+#: copy without; "links" and "settings" are copied column by column (the two plans below).
+SCENARIO_COPY_PLAN: dict[str, str] = {
+    "article_scenarios": "links",
+    "scenario_settings": "settings",
+    # Which question the copied scores answer: without it the copy would score them again.
+    "scenario_score_pass": "always",
+    # Where a source cut by its budget stopped: the copy holds what was read up to there.
+    "source_fetch_cursor": "always",
+    # The articles added by hand belong to the article set (and no search removes them).
+    "scenario_additions": "always",
+    # The field reports linked to the scenario, like its articles.
+    "situation_report_scenarios": "always",
+    # The double-blind reviewers, their audit sample and suggestions, the screening model
+    # learnt from the decisions, and the reviews of extracted observations: a reviewer's work.
+    "scenario_reviewer": "decisions",
+    "double_blind_audit": "decisions",
+    "double_blind_suggested": "decisions",
+    "scenario_learning": "decisions",
+    "extraction_review": "decisions",
+    # The original's history: an import's undo would act on the copy as if it had imported.
+    "scenario_decision_import": "never",
+    # The assistant's questions and answers, the datasets and models (files under the
+    # original's folder): outputs of the original, which the copy produces for itself.
+    "scenario_question": "never",
+    "scenario_model_dataset": "never",
+    "scenario_model_run": "never",
+    # A person's email subscription to the original's alerts.
+    "alert_subscriptions": "never",
+    # The undo journal of a title + DOI merge: the copy's links are already the merged ones.
+    "document_merge_link_log": "never",
+}
+
+#: The columns of a link (`article_scenarios`): "always" the article set and its scores,
+#: "decisions" a reviewer's work, "never" what the original computed (its clustering).
+ARTICLE_LINK_COPY: dict[str, str] = {
+    "scenario_id": "key",
+    "document_id": "always", "similarity_score": "always", "rerank_score": "always",
+    "assigned_at": "always", "score_attempts": "always", "score_failed_reason": "always",
+    "cluster_id": "never", "cluster_label": "never",
+    "screening_status": "decisions", "screening_reason": "decisions", "screening_notes": "decisions",
+    "screened_at": "decisions", "screened_by": "decisions",
+    "prior_screening_status": "decisions", "prior_screening_reason": "decisions",
+    "reviewer_1_status": "decisions", "reviewer_1_reason": "decisions", "reviewer_1_by": "decisions",
+    "reviewer_1_decided_at": "decisions", "reviewer_1_changes": "decisions",
+    "reviewer_2_status": "decisions", "reviewer_2_reason": "decisions", "reviewer_2_by": "decisions",
+    "reviewer_2_decided_at": "decisions", "reviewer_2_changes": "decisions",
+    "kappa_resolved": "decisions", "kappa_final_status": "decisions",
+    # Learnt from the decisions (api/learning.py): it follows them.
+    "learned_score": "decisions",
+}
+
+#: The columns of `scenario_settings`: "always" what a person chose (thresholds, audit
+#: sample, codebook, observed series) and the state of the copied scores, "now" the date the
+#: copy's relevant subset came into being, "never" the derived outputs and the extraction
+#: passes of the original, absent as in a new scenario (each tab computes them when it finds
+#: them absent, the paid ones when asked).
+SCENARIO_SETTINGS_COPY: dict[str, str] = {
+    "scenario_id": "key",
+    "similarity_threshold": "always", "similarity_threshold_set_at": "always",
+    "rerank_threshold": "always", "double_blind_below_sample": "always",
+    "scores_question_sha": "always", "scores_stale_since": "always",
+    "codebook_json": "always", "codebook_by": "always", "seir_observed_json": "always",
+    "corpus_moved_at": "now", "updated_at": "now",
+    "evidence_brief_json": "never", "evidence_brief_at": "never", "brief_generated_at": "never",
+    "evidence_brief_llm_json": "never",
+    "variables_json": "never", "variables_validated": "never", "variables_generated_at": "never",
+    "variables_confirmed_at": "never", "variables_proposal_json": "never",
+    "proposal_generated_at": "never", "variables_lang": "never", "variables_i18n": "never",
+    "spec_decided_by": "never", "spec_decision": "never", "spec_decided_at": "never",
+    "recommended_actions_json": "never", "actions_generated_at": "never",
+    "recommended_actions_lang": "never",
+    "clustering_json": "never", "clustering_generated_at": "never",
+    "knowledge_graph_json": "never", "kg_generated_at": "never",
+    "concept_graph_json": "never", "concept_graph_generated_at": "never",
+    "seir_projection_json": "never", "seir_projection_generated_at": "never",
+    # The original's extraction passes: dated, they make the background follow-up start
+    # extractions nobody asked for in the copy (pipeline.follow_up_fulltext_errors).
+    "extraction_started_at": "never", "extraction_finished_at": "never",
+}
+
+
+def live_columns(conn, table: str) -> list[tuple[str, bool]]:
+    """(column, generated) for each column of `table` in this database, in order: generated is
+    a serial or identity column, which an INSERT leaves to the database."""
+    return [(str(r[0]), bool(r[1])) for r in conn.execute(text(
+        "SELECT column_name, (left(COALESCE(column_default, ''), 8) = 'nextval(' OR is_identity = 'YES') "
+        "FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = :t "
+        "ORDER BY ordinal_position"), {"t": table}).all()]
+
+
+def _copy_by_plan(conn, table: str, plan: dict[str, str] | None, keep: frozenset[str],
+                  src: str, dst: str) -> int:
+    """INSERT ... SELECT of the rows of `src` in `table` as rows of `dst`, one statement: the
+    columns whose rule is in `keep` (every column that is not generated when `plan` is None),
+    `scenario_id` set to `dst`, "now" columns to NOW(). A column the plan does not name is
+    left to its default, and said in the log."""
+    names, values = [], []
+    for col, generated in live_columns(conn, table):
+        rule = "always" if plan is None and not generated else (plan or {}).get(col)
+        if col == "scenario_id":
+            names.append(col)
+            values.append(":dst")
+        elif rule == "now":
+            names.append(col)
+            values.append("NOW()")
+        elif rule in keep:
+            names.append(col)
+            values.append(f'"{col}"')
+        elif rule is None and plan is not None:
+            logger.warning(f"copy of {src}: {table}.{col} is in no copy plan, left to its default")
+    cols = ", ".join(f'"{c}"' for c in names)
+    return int(conn.execute(text(
+        f"INSERT INTO {table} ({cols}) SELECT {', '.join(values)} FROM {table} WHERE scenario_id = :src"),
+        {"src": src, "dst": dst}).rowcount or 0)
+
+
+def copy_scenario_children(conn, src: str, dst: str, *, decisions: bool) -> dict[str, int]:
+    """Copies, in the caller's transaction, the rows of scenario `src` that SCENARIO_COPY_PLAN
+    gives a copy, as rows of the new scenario `dst`: one INSERT ... SELECT per table, whatever
+    the number of links (a scenario holds up to 450,000). `decisions`: the reviewer's work
+    too. A table this database does not have is passed over. Every copy gets a settings row,
+    dated now (`corpus_moved_at`). Returns {table: rows copied}."""
+    keep = frozenset({"always", "decisions"} if decisions else {"always"})
+    out: dict[str, int] = {}
+    for table, rule in SCENARIO_COPY_PLAN.items():
+        if rule == "never" or (rule == "decisions" and not decisions):
+            continue
+        if conn.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar() is None:
+            continue
+        if rule == "links":
+            out[table] = _copy_by_plan(conn, table, ARTICLE_LINK_COPY, keep, src, dst)
+        elif rule == "settings":
+            out[table] = _copy_by_plan(conn, table, SCENARIO_SETTINGS_COPY, keep, src, dst)
+            if not out[table]:
+                conn.execute(text("INSERT INTO scenario_settings (scenario_id, corpus_moved_at, updated_at) "
+                                  "VALUES (:dst, NOW(), NOW())"), {"dst": dst})
+        else:
+            out[table] = _copy_by_plan(conn, table, None, keep, src, dst)
     return out
 
 

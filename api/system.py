@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from fastapi import Depends, Header, Query
+from fastapi import Depends, Header, Query, Request
 from sqlalchemy import text
 
 import lexical_search as _lex
@@ -20,6 +20,7 @@ from .core import (
     RATE_LIMIT_GENERAL_PER_MIN,
     _process_stats,
     app,
+    caller_of,
     engine,
     key_is_valid,
     logger,
@@ -179,6 +180,16 @@ def health(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
         # Visible dans la réponse, pas seulement dans les logs du serveur.
         out["schema"]["details"] = _SCHEMA_DDL_FAILURES[:10]
     return out
+
+
+@app.get("/access/me")
+def access_me(request: Request) -> dict[str, Any]:
+    """What the key in hand may do, for the interface to show only the actions it can take:
+    `kind` (`master` or `user`), `read_only` (the public demo tour's key, refused every write
+    by the gate, `access_refusal`), and the user's name. Never the key, its hash nor an id.
+    With the gate off, the master key: the only one that opens anything then."""
+    caller = caller_of(request)
+    return {"kind": caller.kind, "read_only": bool(caller.read_only), "name": caller.name}
 
 
 @app.get("/llm-usage")
