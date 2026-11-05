@@ -15,6 +15,7 @@ import {
 import { withQueued, withoutQueued } from "../../../lib/doubleBlindQueue";
 import { actorLabel } from "../../../lib/actor";
 import { KeyedDownloadLink } from "../../KeyedDownloadLink";
+import { ArticleIdChip } from "../../ArticleIdChip";
 import { LoadingSpinner, SectionHeader } from "../shared";
 
 // ─── Section: Double-aveugle Screening + Kappa ────────────────────────────────
@@ -457,6 +458,7 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                     </button>
                   )}
                   <div className="flex items-center gap-3 text-[9px] text-faint font-mono">
+                    <ArticleIdChip id={art.id} />
                     {art.year ? <span>{art.year}</span> : null}
                     {art.journal ? <span className="truncate">{art.journal}</span> : null}
                     {/* LES TROIS scores, pas un seul : le rerank seul s'affichait quand il
@@ -547,6 +549,7 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
                 <div key={d.id} className="rounded-xl border border-white/5 bg-white/2 p-2.5 space-y-1.5">
                   <p className="text-[11px] text-white/75 leading-4">{d.title}</p>
                   <div className="flex items-center gap-2 flex-wrap text-[9px] font-mono text-faint">
+                    <ArticleIdChip id={d.id} />
                     <span className={d.my_status === "included" ? "text-brand-300"
                                      : d.my_status === "excluded" ? "text-rose-300" : "text-white/50"}>
                       {t(`scenarioDetail.doubleBlind.status.${d.my_status}`)}
@@ -593,7 +596,8 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
             {conflicts.map(art => (
               <div key={art.id} className="rounded-xl border border-gold-500/20 bg-gold-500/5 p-3 space-y-2">
                 <p className="text-xs font-semibold text-white/80 leading-4">{art.title}</p>
-                <div className="flex items-center gap-4 text-[10px] text-white/50">
+                <div className="flex flex-wrap items-center gap-4 text-[10px] text-white/50">
+                  <ArticleIdChip id={art.id} />
                   <span>R1 {art.reviewer_1_code ? <span className="font-mono text-muted">[{art.reviewer_1_code}]</span> : ''} : <span className={art.reviewer_1_status === 'included' ? 'text-brand-300' : 'text-rose-300'}>{art.reviewer_1_status}</span>{actorLabel(t, art.reviewer_1_by_name) ? <span className="text-faint"> · {actorLabel(t, art.reviewer_1_by_name)}</span> : null}</span>
                   <span>R2 {art.reviewer_2_code ? <span className="font-mono text-muted">[{art.reviewer_2_code}]</span> : ''} : <span className={art.reviewer_2_status === 'included' ? 'text-brand-300' : 'text-rose-300'}>{art.reviewer_2_status}</span>{actorLabel(t, art.reviewer_2_by_name) ? <span className="text-faint"> · {actorLabel(t, art.reviewer_2_by_name)}</span> : null}</span>
                 </div>

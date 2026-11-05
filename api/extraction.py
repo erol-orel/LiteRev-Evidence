@@ -56,6 +56,7 @@ from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
 from .pico_map import ARTICLES_ARE_DATA
 from .digest import _rows
+from .exports import ARTICLE_ID_COLUMN, ARTICLE_ID_PREFIX, article_ref
 from .scenario_store import (FULLTEXT_CHUNK_TYPES, FULLTEXT_PROJECT_CONTEXT, _get_scenario_threshold,
                              _get_user_scenario_or_404,
                              corpus_moved_at, cross_encoder_enabled, fulltext_settled_sql,
@@ -1144,7 +1145,7 @@ def upgradable_sql(doc: str = "d") -> str:
 
 
 _ARTICLE_ROWS_SQL = f"""
-    SELECT d.id, d.title, d.abstract, d.doi, d.year, d.authors, d.has_fulltext, d.country,
+    SELECT d.id, d.title, d.abstract, d.doi, d.pmid, d.year, d.authors, d.has_fulltext, d.country,
            d.fulltext_outcome, d.project_context,
            d.extraction_json, COALESCE(d.extraction_attempts, 0) AS extraction_attempts,
            COALESCE(d.extraction_timeouts, 0) AS extraction_timeouts,
@@ -2453,7 +2454,7 @@ def _cell(v: Any) -> Any:
     return v
 
 
-def template_rows(articles: list[dict], id_prefix: str = "LR", index=None, reviews: dict | None = None,
+def template_rows(articles: list[dict], id_prefix: str = ARTICLE_ID_PREFIX, index=None, reviews: dict | None = None,
                   include_rejected: bool = False, nuts_index=None) -> dict[str, list[dict]]:
     """The extractions as template rows: `{"ref": [...], "human_susc": [...], ...}`.
     `articles` are relevant-article rows carrying an `extraction_json`. Pure."""
@@ -2462,7 +2463,7 @@ def template_rows(articles: list[dict], id_prefix: str = "LR", index=None, revie
         ex = a.get("extraction_json")
         if not isinstance(ex, dict):
             continue
-        aid = f"{id_prefix}{a['id']}"
+        aid = article_ref(a["id"], id_prefix)
         ref = ex.get("ref") or {}
         doi = (a.get("doi") or "").strip()
         place = resolve_location(ref.get("location"), a.get("country"), nuts_index) if nuts_index is not None else {}
@@ -2526,7 +2527,7 @@ COUNTRY_SHEET_HEADER = ["Country", "ISO 3166-1 alpha-2", "NUTS 0", "Papers", "Ro
                         "Papers in the region"]
 
 
-def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = "LR", index=None,
+def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = ARTICLE_ID_PREFIX, index=None,
                    reviews: dict | None = None, include_rejected: bool = False, nuts_index=None,
                    geo: dict | None = None, pooled: dict | None = None) -> bytes:
     """An .xlsx with the template's sheets and column titles, plus review columns on the
@@ -2568,7 +2569,9 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = "L
         "'Review status' says what the reviewers decided (accepted, edited, rejected, conflict or "
         "unreviewed). Edited values are the reviewers' corrections; rejected rows are left out "
         "unless the file was exported with them.",
-        "ID is LR + the LiteRev article id; rename it to your initials and a number if needed.",
+        "ID is LR + the LiteRev article id: the ID the app shows beside each article, and the ID column "
+        "of every LiteRev export (corpus, clusters, concepts, selections, screening), so a row of this "
+        "file matches a row of those. Rename it to your initials and a number if needed.",
         "Made with: " + (_models_line(articles) or "unknown") + ".",
     ]
     if n_dropped:
@@ -2625,7 +2628,7 @@ def build_workbook(articles: list[dict], coverage_note: str, id_prefix: str = "L
     return buf.getvalue()
 
 
-def build_long_csv(articles: list[dict], id_prefix: str = "LR", index=None, reviews: dict | None = None,
+def build_long_csv(articles: list[dict], id_prefix: str = ARTICLE_ID_PREFIX, index=None, reviews: dict | None = None,
                    include_rejected: bool = False, nuts_index=None) -> str:
     """One flat table, one row per observation, with its sheet: for scripts and datasets.
     `text_truncated` and `condensed` say, on each row, that its paper was read cut or condensed;
@@ -2637,7 +2640,8 @@ def build_long_csv(articles: list[dict], id_prefix: str = "LR", index=None, revi
               "disease_key"]
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(fields)
+    # The ID column is named as in every other export; the rows read it from `id`.
+    w.writerow([ARTICLE_ID_COLUMN if f == "id" else f for f in fields])
     for key in SHEETS:
         for r in rows[key]:
             w.writerow([key if f == "sheet" else r.get(f) for f in fields])
@@ -2959,7 +2963,8 @@ def export_extraction_dataset(scenario_id: str, include_unreviewed: bool = Query
                 continue
             eff = annotate(index, o["effective"])
             lines.append(json.dumps({
-                "article": {"id": a["id"], "title": a.get("title"), "doi": a.get("doi"), "year": a.get("year")},
+                "article": {"id": a["id"], ARTICLE_ID_COLUMN: article_ref(a["id"]), "title": a.get("title"),
+                            "doi": a.get("doi"), "year": a.get("year")},
                 "observation": {**{k: eff.get(k) for k in ("sheet", "group", "covariate", "value", "descr", "n_cases",
                                                            "pop_risk", "disease", "transmission_mode", "page_section",
                                                            "source_kind", "l1", "l2", "label_path")},
@@ -2982,7 +2987,7 @@ def export_extraction_dataset(scenario_id: str, include_unreviewed: bool = Query
 
 @app.get("/user-scenarios/{scenario_id}/extraction/export")
 def export_scenario_extraction(scenario_id: str, format: str = Query("xlsx"),
-                               id_prefix: str = Query("LR", max_length=12),
+                               id_prefix: str = Query(ARTICLE_ID_PREFIX, max_length=12),
                                include_rejected: bool = Query(False)) -> Response:
     """The extractions of ALL the relevant articles, as the template workbook (`xlsx`) or
     one flat table (`csv`). Articles not extracted yet are not in it; the README sheet and
@@ -2998,7 +3003,7 @@ def export_scenario_extraction(scenario_id: str, format: str = Query("xlsx"),
     note = (f"{len(done)} of the {len(rows)} relevant articles are extracted "
             f"({len(rows) - len(done)} not yet); {from_abs} of them from the abstract only; "
             f"{n_cut} read from a text cut at the size limit; {n_condensed} condensed.")
-    prefix = re.sub(r"[^A-Za-z0-9_-]", "", id_prefix) or "LR"
+    prefix = re.sub(r"[^A-Za-z0-9_-]", "", id_prefix) or ARTICLE_ID_PREFIX
     reviews = load_reviews([int(r["id"]) for r in done], scenario_id)
     if fmt == "csv":
         body, media, ext = (build_long_csv(done, prefix, get_index(scenario_id), reviews, include_rejected)

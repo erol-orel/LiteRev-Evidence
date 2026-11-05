@@ -7,7 +7,7 @@ lazily so importing this module never fails when the optional dependency is abse
 
 Sheets:
   - Variables : every model variable (the outcome + each feature) with its role, name,
-    machine name, dtype/task, unit, source and provenance article ids.
+    machine name, dtype/task, unit, source and provenance article IDs (LR + the id).
   - Dataset   : the actual data - one column per variable + the outcome, one row per
     observation (the values used to train / score the model).
   - Model runs: every trained run with its metrics and hyperparameters.
@@ -20,9 +20,21 @@ import json
 from typing import Any
 
 
+#: The prefix of a LiteRev article ID (`api.exports.ARTICLE_ID_PREFIX`, kept equal by a test):
+#: this module stays importable without the web app.
+_ID_PREFIX = "LR"
+
+
+def _ref(x: Any) -> str:
+    """`LR123` for an article id, the ID the app and every LiteRev export show; anything that
+    is not an id as written."""
+    s = str(x).strip()
+    return f"{_ID_PREFIX}{int(s)}" if s.isdigit() else s
+
+
 def _prov(d: dict) -> str:
     ids = d.get("provenance") or []
-    return ", ".join(str(x) for x in ids if x is not None)
+    return ", ".join(_ref(x) for x in ids if x is not None)
 
 
 def _cell(v: Any):

@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from .core import actor_of, app, engine, logger, require_api_key
+from .exports import article_ref
 from .scenario_store import _get_scenario_threshold, _get_user_scenario_or_404
 
 # ── Table ────────────────────────────────────────────────────────────────────
@@ -497,6 +498,8 @@ def question_markdown(q: dict[str, Any], scenario_name: str = "") -> str:
             entry = ". ".join(b for b in bits if b)
             if src.get("doi"):
                 entry += f". https://doi.org/{src['doi']}"
+            if src.get("document_id") is not None:
+                entry += f" [{article_ref(src['document_id'])}]"     # the ID the app and the exports show
             out.append(f"{i}. {entry}")
     proposals = [p for p in (q.get("proposals") or []) if p.get("decision") != "rejected"]
     if proposals:

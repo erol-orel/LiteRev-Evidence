@@ -100,7 +100,7 @@ def test_a_reference_is_built_from_the_row_not_from_the_model():
     assert got.startswith("1. Smith J, Doe A, Roe B.")
     assert "A trial of vaccination." in got and "Lancet." in got and "2020." in got
     assert "doi:10.1/abc" in got
-    assert "[#11]" in got, "the internal id is how a reviewer finds the row"
+    assert "[LR11]" in got, "the LiteRev ID is how a reviewer finds the row"
 
 
 def test_a_reference_falls_back_to_the_pmid_when_there_is_no_doi():
@@ -309,7 +309,7 @@ def test_the_endpoint_assembles_the_cached_brief(db_conn):
         assert "# Dengue report" in md
         assert "`dengue AND vaccine`" in md
         assert "A seeded finding [1]." in md, "the citation resolved against the database"
-        assert "1. Smith J. Seeded trial. Lancet. 2022. doi:10.1/x [#8400]" in md
+        assert "1. Smith J. Seeded trial. Lancet. 2022. doi:10.1/x [LR8400]" in md
         assert got["references"] == 1 and got["citations_unresolved"] == []
     finally:
         _cleanup(db_conn)
@@ -342,8 +342,8 @@ def test_references_resolve_against_the_whole_scenario_corpus(db_conn):
         assert "Seeded [1], excluded [2], weak [3], nowhere [8499?]." in md
         assert got["references"] == 3 and got["references_not_relevant"] == 2
         assert got["citations_unresolved"] == [8499]
-        assert "2. Roe B. Excluded trial. BMJ. 2021. PMID:30008401 [#8401] *(désormais exclu au screening)*" in md
-        assert "Weak cohort. BMJ. 2021. PMID:30008402 [#8402] *(désormais sous le seuil de pertinence)*" in md
+        assert "2. Roe B. Excluded trial. BMJ. 2021. PMID:30008401 [LR8401] *(désormais exclu au screening)*" in md
+        assert "Weak cohort. BMJ. 2021. PMID:30008402 [LR8402] *(désormais sous le seuil de pertinence)*" in md
     finally:
         _cleanup(db_conn)
 

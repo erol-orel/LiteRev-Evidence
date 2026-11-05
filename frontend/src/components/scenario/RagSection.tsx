@@ -13,6 +13,7 @@ import {
 } from "../../lib/api";
 import { KeyedDownloadLink } from "../KeyedDownloadLink";
 import { ErrorBox, SectionHeader, SubsetExportMenu } from "./shared";
+import { ArticleIdChip } from "../ArticleIdChip";
 
 // ─── Section: RAG ─────────────────────────────────────────────────────────────
 
@@ -529,8 +530,11 @@ export function RagSection({ scenarioId, detail }: { scenarioId: string; detail:
                 {sources.map((src, i) => (
                   <div key={i} className="rounded-xl border border-white/5 bg-white/3 p-2.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="rounded bg-brand-500/10 border border-brand-500/20 px-1.5 py-0.5 text-[9px] text-brand-300 font-mono">
-                        {t("scenarioDetail.rag.sourceLabel")} {i + 1}
+                      <span className="flex items-center gap-1.5">
+                        <span className="rounded bg-brand-500/10 border border-brand-500/20 px-1.5 py-0.5 text-[9px] text-brand-300 font-mono">
+                          {t("scenarioDetail.rag.sourceLabel")} {i + 1}
+                        </span>
+                        <ArticleIdChip id={src.document_id} />
                       </span>
                       <span className="text-[10px] text-faint font-mono">{t("scenarioDetail.rag.relevance")} {(src.score * 100).toFixed(0)}%</span>
                     </div>

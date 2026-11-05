@@ -57,6 +57,8 @@ MODULES = (
     "extraction",
     "pooling",
     "extraction_report",
+    # What the papers report, item by item, as files: reads extraction and extraction_report.
+    "extraction_items",
     # Le registre des variables d'intérêt lit tous les précédents (codebook, extraction,
     # géographie, devis, clusters, pooling) : il vient donc en dernier, et peut les
     # importer au niveau du module.

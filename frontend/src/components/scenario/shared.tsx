@@ -9,6 +9,7 @@ import {
   undoScenarioSubset, type SubsetSelection, type SubsetPlan, type SubsetState, downloadBlob,
   RELEVANT_EXPORT_FORMATS, type RelevantExportFormat, type ProvArticle,
 } from "../../lib/api";
+import { ArticleIdChip } from "../ArticleIdChip";
 
 export function SectionHeader({ icon, title, subtitle }: { icon: React.ReactNode; title: string; subtitle?: string }) {
   return (
@@ -78,9 +79,15 @@ export function ArticleSourceLink({ a, label }: { a?: ProvArticle | null; label?
       )}
     </span>
   );
-  return a.url
-    ? <a href={a.url} target="_blank" rel="noreferrer" title={a.title} className="block mt-0.5">{inner}</a>
-    : <span title={a.title} className="block mt-0.5">{inner}</span>;
+  // The ID beside the link, not in it: a button cannot sit inside a link.
+  return (
+    <span className="mt-0.5 flex items-center gap-1">
+      <ArticleIdChip id={a.id} />
+      {a.url
+        ? <a href={a.url} target="_blank" rel="noreferrer" title={a.title} className="min-w-0">{inner}</a>
+        : <span title={a.title} className="min-w-0">{inner}</span>}
+    </span>
+  );
 }
 
 /** Le MÊME sélecteur de format partout où l'on peut sortir une liste d'articles :

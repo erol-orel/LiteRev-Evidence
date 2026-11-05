@@ -5,6 +5,7 @@ import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
 import { Network } from "lucide-react";
 import { errorText, fetchKnowledgeGraph, type KnowledgeGraphData, type KGNode } from "../../../lib/api";
 import { ErrorBox, LoadingSpinner, SectionHeader } from "../shared";
+import { ArticleIdChip } from "../../ArticleIdChip";
 
 export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
   const chart = chartColors(useResolvedTheme());
@@ -249,7 +250,10 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
           {selectedNodeData ? (
             <div className="rounded-2xl border border-white/10 bg-white/3 p-4 space-y-3">
               <div className="flex items-start justify-between gap-2">
-                <p className="text-xs font-bold text-white leading-4">{selectedNodeData.title}</p>
+                <div className="space-y-1">
+                  <ArticleIdChip id={selectedNodeData.id} />
+                  <p className="text-xs font-bold text-white leading-4">{selectedNodeData.title}</p>
+                </div>
                 <button onClick={() => setSelectedNode(null)} aria-label={t("common.close")} className="text-faint hover:text-white text-xs shrink-0">✕</button>
               </div>
               <div className="space-y-1.5 text-[10px] text-white/50">
@@ -275,11 +279,14 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
               <div className="rounded-2xl border border-white/5 bg-white/2 p-3 space-y-2">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.hubArticles")}</p>
                 {hubs.map(n => (
-                  <button key={n.id} onClick={() => setSelectedNode(n.id)}
-                    className="w-full text-left flex items-start gap-2 text-[10px] hover:bg-white/3 rounded px-1 py-0.5 transition">
-                    <span className="text-brand-300 font-mono shrink-0 w-5">{n.degree}</span>
-                    <span className="text-white/60 leading-3 line-clamp-2">{n.title}</span>
-                  </button>
+                  <div key={n.id} className="flex items-start gap-1.5">
+                    <ArticleIdChip id={n.id} />
+                    <button onClick={() => setSelectedNode(n.id)}
+                      className="flex-1 min-w-0 text-left flex items-start gap-2 text-[10px] hover:bg-white/3 rounded px-1 py-0.5 transition">
+                      <span className="text-brand-300 font-mono shrink-0 w-5">{n.degree}</span>
+                      <span className="text-white/60 leading-3 line-clamp-2">{n.title}</span>
+                    </button>
+                  </div>
                 ))}
               </div>
             );
