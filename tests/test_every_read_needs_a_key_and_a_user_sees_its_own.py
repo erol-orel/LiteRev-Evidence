@@ -83,7 +83,7 @@ def test_without_a_key_nothing_but_health_answers(gate):
     assert gate.get("/user-scenarios").status_code == 401
     assert gate.get(f"/user-scenarios/{SA}/counts").status_code == 401
     assert gate.get("/corpus/stats").status_code == 401
-    assert gate.post("/ask", json={"question": "what works?"}).status_code == 401
+    assert gate.post("/ask/stream/filtered", json={"question": "what works?"}).status_code == 401
     assert gate.get("/user-scenarios", headers={"X-API-Key": "lrk_" + "Z" * 43}).status_code == 401
     assert gate.get("/user-scenarios", headers={"X-API-Key": "wrong"}).status_code == 401
     assert gate.get("/health").status_code != 401
@@ -119,7 +119,7 @@ def test_a_scenario_in_a_query_string_or_a_body_is_checked_too(gate):
     assert r.status_code == 404 and r.json()["detail"] == "Scenario not found"
     r = gate.delete(f"/alerts/unsubscribe?email=a@example.org&scenario_id={SB_}", headers=h)
     assert r.status_code == 404
-    r = gate.post("/ask/stream", json={"question": "what works?", "scenario_id": SB_}, headers=h)
+    r = gate.post("/ask/stream/filtered", json={"question": "what works?", "scenario_id": SB_}, headers=h)
     assert r.status_code == 404, "refused before any model call"
     r = gate.post("/alerts/subscribe", json={"email": "a@example.org", "scenario_id": SB_}, headers=h)
     assert r.status_code == 404

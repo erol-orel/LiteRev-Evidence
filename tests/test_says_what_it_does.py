@@ -131,7 +131,7 @@ def test_search_is_not_on_the_expensive_rate_limit():
     assert not any(rx.match("/search") for rx in _EXPENSIVE_PATTERNS)
     # The ones that ARE expensive still match, sub-paths included.
     for path in ("/ask", "/ask/stream/filtered", "/user-scenarios/usr-1/rag",
-                 "/scenarios/usr-1/full-pipeline"):
+                 "/scenarios/usr-1/seir/projection"):
         assert any(rx.match(path) for rx in _EXPENSIVE_PATTERNS), path
     # ... and a parameterised expensive route never swallows its sibling routes.
     for sibling in ("/user-scenarios/usr-1/prisma", "/user-scenarios/usr-1/clustering",

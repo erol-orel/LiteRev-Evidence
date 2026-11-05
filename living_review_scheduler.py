@@ -45,16 +45,6 @@ logger = logging.getLogger("living-review")
 
 # ─── Configuration ────────────────────────────────────────────────────────────
 
-def _load_secrets() -> str:
-    """La clé OpenAI, via le chargeur unique du dépôt (env_files).
-
-    Cherchait la ligne OPENAI_API_KEY= dans deux fichiers choisis ici, dont un
-    `secrets.env` à la racine du dépôt qui n'a jamais existé, et ignorait celui que
-    systemd passe au service. Voir l'en-tête de env_files.py."""
-    if not os.environ.get("OPENAI_API_KEY"):
-        load_env()
-    return os.environ.get("OPENAI_API_KEY", "")
-
 # Lu AVANT DB_URL : sinon la variable doit venir du shell alors que le fichier canonique
 # la contient.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

@@ -31,7 +31,7 @@ def small_global_ceiling(monkeypatch):
 
 def _ask(c, ip: str, headers: dict | None = None):
     """An expensive route, refused by validation (422) before any work: cheap to count."""
-    return c.post("/ask", json={}, headers={"X-Forwarded-For": ip, **(headers or {})})
+    return c.post("/ask/stream/filtered", json={}, headers={"X-Forwarded-For": ip, **(headers or {})})
 
 
 def test_the_global_ceiling_holds_across_client_addresses(small_global_ceiling):

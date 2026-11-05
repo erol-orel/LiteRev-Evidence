@@ -4,6 +4,13 @@ These scripts were run **once** against the production database (read DB_URL fro
 the environment) via the audited `server-command` workflow. They are kept as an
 audit trail. They are not part of the app runtime.
 
+They sat in `scripts/` beside the maintained tools until the audit of 28 October 2026
+(A10-28), and moved here with three other one-offs: `_audit_db.py` (a read-only survey of
+the database for the June audit), `migration1_scenario_type_diff.py` (the read-only preview
+of docs/scenario-type-migration.md) and `deduplicate_corpus.py`. The last one and
+`_softdedup.py` each chose which of two duplicates survives, by rules of their own (A10-29);
+the maintenance route and the per-scenario dedup of the API are the ones in use.
+
 All are idempotent or guarded; the destructive one (`_phase2_execute.py`) creates
 in-DB backup tables before deleting.
 

@@ -1,12 +1,12 @@
-"""Correctness tests for the model guardrails + local explanation (model_trainer).
+"""Correctness tests for the model guardrails (model_trainer).
 
 Guardrails run after training (informative, never alter the model): target-leak
 detection, class-imbalance reporting, CV stability, and a bootstrap CI on the test
-metric. explain_prediction attributes a prediction to its features by ablation.
+metric.
 
 These lock in: an injected leak is caught (and clean data is NOT flagged), a skewed
-class distribution warns, the bootstrap CI brackets the point metric on non-degenerate
-data, and local contributions track a known linear signal.
+class distribution warns, and the bootstrap CI brackets the point metric on
+non-degenerate data.
 """
 import pytest
 
@@ -119,17 +119,3 @@ def test_cv_stability_present():
     cv = _check(res, "cv_stability")
     assert cv is not None and cv["status"] in ("ok", "warn")
     assert "mean" in cv and "std" in cv
-
-
-# ── local explanation ────────────────────────────────────────────────────────
-def test_explain_prediction_tracks_linear_signal():
-    res = mt.train_model(_reg_df(), _reg_spec(["x1", "x2", "x3"]), n_trials=5)
-    bg = res["explain_background"]
-    assert set(bg.keys()) == {"x1", "x2", "x3"}
-    # A row with large positive x1 (coef +3) → x1 is the dominant positive contributor.
-    row = pd.DataFrame([{"x1": 3.0, "x2": 0.0, "x3": 0.0}])
-    exp = mt.explain_prediction(res["pipeline"], row, [{"machine_name": c} for c in ("x1", "x2", "x3")],
-                                "regression", bg)
-    top = exp["contributions"][0]
-    assert top["feature"] == "x1"
-    assert top["contribution"] > 0                              # positive x1 pushes prediction up

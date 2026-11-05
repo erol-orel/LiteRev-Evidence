@@ -11,7 +11,6 @@ tentative. Ces tests pilotent la fédération réelle contre des API simulées.
 """
 import ast
 import collections
-import inspect
 import textwrap
 import time
 
@@ -235,11 +234,11 @@ def test_no_retry_waits_past_the_federation_budget(federation, monkeypatch):
 
 
 def test_every_page_loop_goes_through_the_retry_helper():
-    """Compté sur l'arbre : chaque fetcher passe ses pages par `_with_retries` (Semantic
+    """Compté sur l'arbre : chaque fetcher passe ses pages par `run.with_retries` (Semantic
     Scholar et CORE sans les 429, qu'ils attendent à leur façon ; l'efetch de PubMed à
     travers `_efetch_once`)."""
-    from api import pipeline as P
-    tree = ast.parse(textwrap.dedent(inspect.getsource(P._run_user_scenario_populate)))
+    from conftest import populate_source
+    tree = ast.parse(textwrap.dedent(populate_source()))
     fetchers = {n.name: n for n in ast.walk(tree)
                 if isinstance(n, ast.FunctionDef) and n.name.startswith("_fetch_")}
     for name in ("_fetch_pubmed", "_fetch_openalex", "_fetch_crossref", "_fetch_europepmc",
@@ -247,4 +246,8 @@ def test_every_page_loop_goes_through_the_retry_helper():
                  "_fetch_openaire", "_fetch_core", "_fetch_semantic_scholar"):
         assert name in fetchers, name
         calls = {ast.unparse(c.func) for c in ast.walk(fetchers[name]) if isinstance(c, ast.Call)}
-        assert "_with_retries" in calls, f"{name} ne réessaie pas une page en échec"
+        # Ou passé au fetcher partagé avec le panneau en direct (`send=`, api/sources.py,
+        # WP-32), qui fait passer chacune de ses requêtes par lui.
+        sent = {ast.unparse(k.value) for c in ast.walk(fetchers[name]) if isinstance(c, ast.Call)
+                for k in c.keywords if k.arg == "send"}
+        assert "run.with_retries" in calls | sent, f"{name} ne réessaie pas une page en échec"

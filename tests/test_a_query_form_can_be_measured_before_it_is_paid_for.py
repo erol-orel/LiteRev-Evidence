@@ -158,3 +158,75 @@ def test_the_boolean_reaches_the_cross_encoder_as_the_scan_sends_it(seeded, monk
                    headers=WRITE_HEADERS)
     assert seen and "[tiab]" not in seen[0] and "[mh]" not in seen[0]
     assert "avian influenza" in seen[0]
+
+
+# ── What the probe says about the halves it could not compute (audit A3-13) ──
+def test_without_a_query_vector_the_probe_says_why_its_cosine_half_is_empty(seeded, monkeypatch):
+    """The query embedding failed before any SQL (here: no OpenAI key), and the probe
+    answered `cosine_error: None` beside cosines that were all None. It says why now."""
+    patch_app(monkeypatch, "_embed_query_vector", lambda q: None)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    body = _client().post(f"/scenarios/{SID}/relevance-probe", json={"query": "exposure"},
+                          headers=WRITE_HEADERS).json()
+    assert body["embedded"] is False and body["n_cosine"] == 0
+    assert body["cosine_error"] and "OPENAI_API_KEY" in body["cosine_error"], body["cosine_error"]
+
+
+def test_a_cross_encoder_that_sent_nothing_is_not_counted_as_a_call(seeded, monkeypatch):
+    """Switched off (or without a key), `_cohere_rerank` returns None without sending a
+    request, and the probe counted one call per batch all the same. Nothing sent, nothing
+    counted, and the reason given."""
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", False)
+    patch_app(monkeypatch, "_embed_query_vector", lambda q: None)
+    body = _client().post(f"/scenarios/{SID}/relevance-probe",
+                          json={"query": "exposure", "cross_encoder": True},
+                          headers=WRITE_HEADERS).json()
+    ce = body["cross_encoder"]
+    assert ce["asked"] is True and ce["calls"] == 0 and ce["scored"] == 0 and ce["failed"] == 0
+    assert "COHERE_RERANK_ENABLED" in (ce["last_error"] or ""), ce
+
+    monkeypatch.setattr(R, "CROSS_ENCODER_ENABLED", True)
+    monkeypatch.delenv("COHERE_API_KEY", raising=False)
+    ce = _client().post(f"/scenarios/{SID}/relevance-probe",
+                        json={"query": "exposure", "cross_encoder": True},
+                        headers=WRITE_HEADERS).json()["cross_encoder"]
+    assert ce["calls"] == 0 and "COHERE_API_KEY" in (ce["last_error"] or ""), ce
+
+
+# ── The rebuild asks the model in its job, never in the request (audit A3-12) ──
+def test_the_rebuild_generates_its_strategy_in_the_job_not_in_the_request(seeded, monkeypatch):
+    """A scenario without a stored strategy had its strategy generated in the HTTP request,
+    before the job was even claimed: a second click paid a model call to answer
+    `already_running`. The call is made in the job now, once."""
+    import threading
+
+    asked, matched, held = [], [], []
+
+    class _Held:
+        """The job's thread, kept until the test runs it."""
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None, **_k):
+            self.target = target
+
+        def start(self):
+            held.append(self.target)
+
+    def _stop(boolean, filters):
+        matched.append(boolean)
+        raise RuntimeError("stop after the match")          # the rest of the job is not this test's
+
+    patch_app(monkeypatch, "_generate_search_strategy",
+              lambda q: asked.append(q) or {"general": "exposure AND poultry"})
+    patch_app(monkeypatch, "_boolean_corpus_ids", _stop)
+    monkeypatch.setattr(threading, "Thread", _Held)
+    monkeypatch.delitem(R._RERANK_JOBS, SID, raising=False)
+    try:
+        out = R.rebuild_corpus(SID)
+        assert out["status"] == "started" and out["boolean"] is None
+        assert asked == [], "the request paid a model call"
+        assert R.rebuild_corpus(SID)["status"] == "already_running"
+        assert asked == [], "a second click paid a model call to answer already_running"
+        held[0]()                                            # the job runs
+        assert asked == ["avian influenza exposure"] and matched == ["exposure AND poultry"]
+        assert R._RERANK_JOBS[SID]["status"] == "error"
+    finally:
+        R._RERANK_JOBS.pop(SID, None)

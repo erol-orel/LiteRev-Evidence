@@ -43,6 +43,11 @@ def client(db_conn, monkeypatch):
     monkeypatch.setattr(C, "WRITE_API_KEY", MASTER)
     C.forget_access_cache()
     C.user_key_failures.clear()
+    # The rate limiters are the process's, shared with every test before this one: run in
+    # file order, the suite had spent the test client's budget on the expensive paths
+    # (`/recommended-actions` is one) by the time it came here, and the read answered 429.
+    monkeypatch.setattr(C.expensive_limiter, "is_allowed", lambda ip: True)
+    monkeypatch.setattr(C.global_expensive_limiter, "is_allowed", lambda ip: True)
 
     def purge(cur):
         cur.execute("DELETE FROM scenario_settings WHERE scenario_id LIKE 'usr-spendtest-%'")

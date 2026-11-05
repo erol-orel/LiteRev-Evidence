@@ -54,6 +54,7 @@ from .core import (_env_int, _is_openai_quota_error, _openai_pause_reason, _paus
                    engine, logger, require_api_key, register_job_registry)
 from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
+from .pico_map import ARTICLES_ARE_DATA
 from .digest import _rows
 from .scenario_store import (FULLTEXT_CHUNK_TYPES, FULLTEXT_PROJECT_CONTEXT, _get_scenario_threshold,
                              _get_user_scenario_or_404,
@@ -282,7 +283,9 @@ _EXTRACTION_SYSTEM = (
     "emerging infectious diseases (One Health: humans, animals, environment, vectors). "
     "Report ONLY what the text states: never infer, never estimate, never carry a value over "
     "from another paper or another disease. If the paper does not report something, leave it "
-    "out. Return ONLY JSON of this shape:\n"
+    "out.\n\n"
+    "The paper is the 'text' field of the JSON you are given. " + ARTICLES_ARE_DATA + "\n\n"
+    "Return ONLY JSON of this shape:\n"
     '{"ref": {"description": <one or two sentences: study type, population, setting>, '
     '"article_type": <research | short communication | outbreak report | review | other>, '
     '"study_start": <string as written or null>, "study_end": <string as written or null>, '
@@ -2227,7 +2230,7 @@ def extraction_digest(scenario_id: str, threshold: float | None = None) -> dict[
             out["n_fulltext"] = int(head["n_fulltext"] or 0)
             out["n_abstract"] = int(head["n_abstract"] or 0)
             # Read from a text cut at the size limit (its end unread), and through the
-            # condensed retry (at most 50 rows kept): fewer rows than the paper reports.
+            # condensed retry (at most _CONDENSED_MAX_OBSERVATIONS rows kept): fewer rows than the paper reports.
             out["n_truncated"] = int(head["n_truncated"] or 0)
             out["n_condensed"] = int(head["n_condensed"] or 0)
             # Cut at the model's ceiling, the complete rows kept from that one call.

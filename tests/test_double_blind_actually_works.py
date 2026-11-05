@@ -124,7 +124,10 @@ def test_a_decision_without_a_reviewer_code_is_refused(seeded):
 
 
 def test_the_client_cannot_choose_its_own_role(seeded):
-    """`reviewer` est encore accepté dans le corps, et doit être IGNORÉ."""
+    """`reviewer` n'est plus un champ du vote : un corps qui en porte un encore est lu sans
+    lui, et le rôle reste celui du registre."""
+    from api.double_blind import DoubleBlindDecisionIn
+    assert "reviewer" not in DoubleBlindDecisionIn.model_fields
     c = _client()
     _vote(c, 700, "included", R1)                      # R-1111 devient relecteur 1
     r = c.post(f"/user-scenarios/{SID}/double-blind/decision", headers=KEY,

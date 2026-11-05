@@ -17,6 +17,9 @@ code did not do.
    digest in their prompt, so their counts come from SQL over every relevant article.
    The RAG did not, and answered "most studies report..." on the strength of twelve
    excerpts. It now carries the same digest and the same coverage sentence.
+
+Each of the three was a copy that drifted from the others. Since WP-31 the routes share
+one retrieval (`retrieve`) and one prompt (`prompt_blocks`), and the tests read those once.
 """
 import pytest
 
@@ -52,60 +55,77 @@ def test_the_gate_follows_the_aliases_it_is_given():
     assert " d." not in sql and "ars." not in sql
 
 
-# ── No RAG path writes its own gate any more ─────────────────────────────────
-def _rag_sources():
+# ── One retrieval and one prompt, read once ──────────────────────────────────
+# There were three copies of the pipeline to compare (`/ask/stream`, `/ask/stream/filtered`
+# and `/rag`), plus `/ask`: they drifted, and each test below had to be asserted of each.
+# Since WP-31 every assistant route calls `retrieve` and `prompt_blocks`, so what the
+# assistant does is read in ONE place, and the routes are checked to go through it.
+def _assistant_source() -> str:
+    """The one pipeline of the assistant: its retrieval, its prompt, and what they call."""
     import inspect
 
     from api import assistant
 
-    # The two scenario paths share their retrieval and their prompt blocks (WP-18): what
-    # they call is read with them.
-    shared = inspect.getsource(assistant._nearest_per_paper_sql) + inspect.getsource(
-        assistant._scenario_digest_blocks)
-    return {
-        "/ask/stream": inspect.getsource(assistant.ask_stream),
-        "/ask/stream/filtered": inspect.getsource(assistant.ask_stream_filtered) + shared,
-        "/user-scenarios/{id}/rag": inspect.getsource(assistant.user_scenario_rag_assistant) + shared,
-    }
+    return "".join(inspect.getsource(f) for f in (
+        assistant.retrieve, assistant._scope_sql, assistant._nearest_per_paper_sql,
+        assistant._lexical_per_paper_sql, assistant.prompt_blocks,
+        assistant._scenario_digest_blocks)) + assistant._ASSISTANT_SYSTEM
 
 
-def test_every_rag_path_uses_the_shared_gate():
-    for name, src in _rag_sources().items():
-        assert "relevant_gate_sql" in src, f"{name} does not use the shared relevance gate"
+def _route_sources() -> dict[str, str]:
+    import inspect
+
+    from api import assistant
+
+    return {"/ask/stream/filtered": inspect.getsource(assistant.ask_stream_filtered),
+            "/user-scenarios/{id}/rag": inspect.getsource(assistant.user_scenario_rag_assistant)}
 
 
-def test_no_rag_path_keeps_a_hand_written_copy_of_the_gate():
+def test_every_assistant_route_goes_through_the_one_retrieval_and_the_one_prompt():
+    for name, src in _route_sources().items():
+        assert "retrieve(" in src, f"{name} does not call the shared retrieval"
+        assert "prompt_blocks(" in src, f"{name} does not call the shared prompt"
+        # ... and keeps no copy of either beside it.
+        for copy in ("embeddings.create", "<=>", "DISTINCT ON", "LIKE :t", "CORPUS COMPLET",
+                     "_scenario_digest_blocks", "digest_coverage_note"):
+            assert copy not in src, f"{name} keeps its own copy ({copy!r})"
+
+
+def test_the_retrieval_uses_the_shared_gate():
+    assert "relevant_gate_sql" in _assistant_source()
+
+
+def test_the_retrieval_keeps_no_hand_written_copy_of_the_gate():
     """The failure mode was not a missing gate, it was a SECOND one. Any local rewrite of
     the threshold or screening condition is what drifted, so none may come back."""
-    for name, src in _rag_sources().items():
-        assert "similarity_score >= :threshold" not in src, f"{name} rewrote the threshold test"
-        assert "similarity_score IS NULL" not in src, (
-            f"{name} lets unscored articles through at any threshold again")
-        assert "COALESCE(ars.similarity_score, 0) >= :thr OR" not in src, (
-            f"{name} rewrote the gate inline")
+    src = _assistant_source()
+    assert "similarity_score >= :threshold" not in src, "the threshold test was rewritten"
+    assert "similarity_score IS NULL" not in src, "unscored articles pass at any threshold again"
+    assert "COALESCE(ars.similarity_score, 0) >= :thr OR" not in src, "the gate was rewritten inline"
 
 
-def test_every_rag_path_retrieves_one_excerpt_per_article():
+def test_the_retrieval_takes_one_excerpt_per_article():
     """Without DISTINCT ON, `top_k` chunks can be a handful of articles cut many ways,
     and the answer rests on three papers while the interface announces the whole relevant
-    subset."""
-    for name, src in _rag_sources().items():
-        assert "DISTINCT ON (d.id)" in src, f"{name} still ranks chunks, not articles"
+    subset. Both branches, the vector one and the lexical fallback, keep one per paper."""
+    from api import assistant
+    for sql in (assistant._nearest_per_paper_sql(select="c.content", join="", where="",
+                                                 included_first=True),
+                assistant._lexical_per_paper_sql(terms=2, join="", where="", screen="NULL")):
+        assert "DISTINCT ON (d.id)" in sql
 
 
-def test_the_scenario_rag_prompts_carry_the_whole_corpus_digest():
+def test_the_prompt_carries_the_whole_corpus_digest():
     """Same shape as the brief, the variables and the recommended actions: the digest
     (SQL over EVERY relevant article, no LLM, no sampling) carries the figures, the
     retrieved excerpts carry the quotations, and the coverage sentence says which is
     which. Without it the answer generalises from whatever came back."""
-    src = _rag_sources()
-    for name in ("/ask/stream/filtered", "/user-scenarios/{id}/rag"):
-        assert "corpus_digest" in src[name], f"{name} does not read the corpus digest"
-        assert "digest_to_prompt" in src[name], f"{name} does not put the digest in the prompt"
-        assert "digest_coverage_note" in src[name], f"{name} omits the coverage sentence"
+    src = _assistant_source()
+    assert "corpus_digest" in src, "the assistant does not read the corpus digest"
+    assert "digest_to_prompt" in src, "the assistant does not put the digest in the prompt"
+    assert "digest_coverage_note" in src, "the assistant omits the coverage sentence"
     # ... and the system prompt forbids counting the excerpts instead.
-    assert "CORPUS COMPLET" in src["/ask/stream/filtered"]
-    assert "CORPUS COMPLET" in src["/user-scenarios/{id}/rag"]
+    assert "CORPUS COMPLET" in src
 
 
 def test_the_stream_reports_how_many_it_retrieved_not_only_what_it_searched():
@@ -116,23 +136,21 @@ def test_the_stream_reports_how_many_it_retrieved_not_only_what_it_searched():
     called `papers_quoted`, and the interface, the stored record and the exported
     document all presented it as the number of articles the answer cites. Nothing
     measures that."""
-    src = _rag_sources()["/ask/stream/filtered"]
+    src = _route_sources()["/ask/stream/filtered"]
     assert '"papers_retrieved"' in src
     assert '"papers_quoted"' not in src
     assert '"digest_complete"' in src
 
 
-def test_both_rag_paths_also_carry_the_extraction_and_the_thematic_groups():
+def test_the_prompt_also_carries_the_extraction_and_the_thematic_groups():
     """The answer is not written over the excerpts alone. The structured extraction
     (who reports sex, age, occupation, PPE...) and the thematic groups go into the
     prompt too, and the panel says so. The streamed endpoint, the one the tab calls,
-    was missing the groups: a question about a group was declined for lack of context
-    while the non-streamed path answered it."""
-    src = _rag_sources()
-    for name in ("/ask/stream/filtered", "/user-scenarios/{id}/rag"):
-        assert "extraction_digest" in src[name], f"{name} does not read the extraction"
-        assert "clusters_to_prompt" in src[name], f"{name} does not read the thematic groups"
-        assert "GROUPES THEMATIQUES" in src[name], f"{name} never names the groups block"
+    was missing the groups while the non-streamed path had them: there is now one prompt."""
+    src = _assistant_source()
+    assert "extraction_digest" in src, "the assistant does not read the extraction"
+    assert "clusters_to_prompt" in src, "the assistant does not read the thematic groups"
+    assert "GROUPES THEMATIQUES" in src, "the system prompt never names the groups block"
 
 
 def test_the_stream_says_what_it_read_of_each_paper_and_how_many_passages(seeded, monkeypatch):

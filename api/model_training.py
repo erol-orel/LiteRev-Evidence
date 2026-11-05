@@ -45,7 +45,59 @@ def _claim_model_train(scenario_id: str) -> bool:
         return True
 
 
+def start_training(scenario_id: str, n_trials: int, compare: bool = False) -> threading.Thread | None:
+    """Claim the scenario's training (`_claim_model_train`) and run it in a thread: the thread,
+    or None when a training of the scenario already runs. The one launcher of the train and
+    compare routes, of the training an uploaded dataset starts when it suffices, and of the
+    retraining after a model spec is accepted or edited, which each held a copy of the claim
+    and of the thread (audit A6-19)."""
+    if not _claim_model_train(scenario_id):
+        return None
+    thread = threading.Thread(target=_run_model_training, args=(scenario_id, n_trials),
+                              kwargs={"compare": True} if compare else {}, daemon=True)
+    thread.start()
+    return thread
+
+
+def _active_dataset_id(scenario_id: str) -> Any:
+    """The id of the scenario's active dataset, or None: what a training needs before it can
+    start. Read by the train and compare routes and by the retraining after a model spec
+    decision, which each wrote the query."""
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
+        ), {"sid": scenario_id}).first()
+    return row[0] if row else None
+
+
+def _ready_to_train(scenario_id: str) -> bool:
+    """The precheck of the train and compare routes, which each wrote it: False when a
+    training of the scenario already runs; 400 without a model spec or without an active
+    dataset; True otherwise."""
+    if _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") == "running":
+        return False
+    if not _get_model_spec(scenario_id):
+        raise HTTPException(status_code=400, detail=coded("no_model_spec", "Aucun model_spec. Générez puis validez les Variables & Modèle."))
+    if _active_dataset_id(scenario_id) is None:
+        raise HTTPException(status_code=400, detail=coded("no_dataset", "Aucun dataset branché. Uploadez un CSV/XLSX d'abord."))
+    return True
+
+
 # `scenario_model_run` naît au démarrage : schema_boot._ensure_model_run_table.
+
+#: The row of a finished training, written active. Its status is bound: 'done' for a
+#: training of the application whose `running` row could not be opened, 'ready' for the
+#: demo seed. The two wrote the same INSERT apart (audit A6-19).
+_RUN_INSERT_SQL = """
+    INSERT INTO scenario_model_run
+        (scenario_id, dataset_id, status, family, task_type, metric,
+         metrics_json, best_params_json, feature_importance_json, summary_json,
+         artifact_path, is_active)
+    VALUES (:sid, :did, :status, :fam, :tt, :met,
+         CAST(:mj AS jsonb), CAST(:bp AS jsonb), CAST(:fi AS jsonb), CAST(:sj AS jsonb),
+         :ap, TRUE)
+    RETURNING id
+"""
 
 
 def _seed_demo_scenarios() -> None:
@@ -146,15 +198,9 @@ def _seed_demo_scenarios() -> None:
             conn.execute(text(
                 "UPDATE scenario_model_run SET is_active = FALSE WHERE scenario_id = :sid AND is_active = TRUE"
             ), {"sid": sid})
-            conn.execute(text("""
-                INSERT INTO scenario_model_run
-                    (scenario_id, dataset_id, status, family, task_type, metric,
-                     metrics_json, best_params_json, feature_importance_json, summary_json,
-                     artifact_path, is_active)
-                VALUES (:sid, :did, 'ready', :fam, :tt, :met,
-                     CAST(:mj AS jsonb), CAST(:bp AS jsonb), CAST(:fi AS jsonb), CAST(:sj AS jsonb),
-                     :ap, TRUE)
-            """), {"sid": sid, "did": did, "fam": result.get("family"), "tt": result.get("task_type"),
+            conn.execute(text(_RUN_INSERT_SQL), {
+                   "sid": sid, "did": did, "status": "ready",
+                   "fam": result.get("family"), "tt": result.get("task_type"),
                    "met": result.get("metric"),
                    "mj": json.dumps(result.get("metrics", {}), default=str),
                    "bp": json.dumps(result.get("best_params", {}), default=str),
@@ -260,16 +306,8 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
                 RETURNING id
             """
         else:
-            _close_sql = """
-                INSERT INTO scenario_model_run
-                    (scenario_id, dataset_id, status, family, task_type, metric,
-                     metrics_json, best_params_json, feature_importance_json, summary_json,
-                     artifact_path, is_active)
-                VALUES (:sid, :did, 'done', :fam, :tt, :met,
-                     CAST(:mj AS jsonb), CAST(:bp AS jsonb), CAST(:fi AS jsonb), CAST(:sj AS jsonb),
-                     :ap, TRUE)
-                RETURNING id
-            """
+            _run_params["status"] = "done"
+            _close_sql = _RUN_INSERT_SQL
         with engine.begin() as conn:
             conn.execute(text(
                 "UPDATE scenario_model_run SET is_active = FALSE WHERE scenario_id = :sid AND is_active = TRUE"
@@ -302,24 +340,11 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
 def train_scenario_model(scenario_id: str, n_trials: int = 25,
                          _: None = Depends(require_api_key)) -> dict[str, Any]:
     """Lance l'entraînement réel (async) du modèle sur le dataset branché."""
-    import threading
-
-    if _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") == "running":
+    if not _ready_to_train(scenario_id):
         return {"status": "already_running", "scenario_id": scenario_id}
-
-    if not _get_model_spec(scenario_id):
-        raise HTTPException(status_code=400, detail=coded("no_model_spec", "Aucun model_spec. Générez puis validez les Variables & Modèle."))
-    with engine.connect() as conn:
-        ds = conn.execute(text(
-            "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
-        ), {"sid": scenario_id}).first()
-    if not ds:
-        raise HTTPException(status_code=400, detail=coded("no_dataset", "Aucun dataset branché. Uploadez un CSV/XLSX d'abord."))
-
     n_trials = max(5, min(int(n_trials or 25), 100))
-    if not _claim_model_train(scenario_id):
+    if not start_training(scenario_id, n_trials):
         return {"status": "already_running", "scenario_id": scenario_id}
-    threading.Thread(target=_run_model_training, args=(scenario_id, n_trials), daemon=True).start()
     return {"status": "started", "scenario_id": scenario_id, "n_trials": n_trials}
 
 
@@ -329,28 +354,13 @@ def compare_scenario_models(scenario_id: str, n_trials: int = 15,
     """Entraîne PLUSIEURS familles (lightgbm/xgboost/GB/RF/linéaire) sur le dataset
     branché, garde la meilleure comme modèle actif et joint le classement complet.
     Partage le registre de jobs et le endpoint de statut avec /model/train."""
-    import threading
-
-    if _MODEL_TRAIN_JOBS.get(scenario_id, {}).get("status") == "running":
+    if not _ready_to_train(scenario_id):
         return {"status": "already_running", "scenario_id": scenario_id}
-
-    if not _get_model_spec(scenario_id):
-        raise HTTPException(status_code=400, detail=coded("no_model_spec", "Aucun model_spec. Générez puis validez les Variables & Modèle."))
-    with engine.connect() as conn:
-        ds = conn.execute(text(
-            "SELECT id FROM scenario_model_dataset WHERE scenario_id = :sid AND is_active = TRUE LIMIT 1"
-        ), {"sid": scenario_id}).first()
-    if not ds:
-        raise HTTPException(status_code=400, detail=coded("no_dataset", "Aucun dataset branché. Uploadez un CSV/XLSX d'abord."))
-
     # La comparaison entraîne N familles → on limite le budget d'essais par famille
     # (défaut 15) pour garder un temps de calcul raisonnable.
     n_trials = max(5, min(int(n_trials or 15), 50))
-    if not _claim_model_train(scenario_id):
+    if not start_training(scenario_id, n_trials, compare=True):
         return {"status": "already_running", "scenario_id": scenario_id}
-    threading.Thread(
-        target=_run_model_training, args=(scenario_id, n_trials), kwargs={"compare": True}, daemon=True
-    ).start()
     return {"status": "started", "scenario_id": scenario_id, "n_trials": n_trials, "mode": "compare"}
 
 
@@ -430,85 +440,6 @@ def get_model_run(scenario_id: str, _: None = Depends(require_api_key)) -> dict[
         "has_artifact": row["has_artifact"],
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
     }
-
-
-#: Rows one prediction request may ask to score.
-MODEL_PREDICT_MAX_ROWS = 10_000
-
-
-@app.post("/scenarios/{scenario_id}/model/predict")
-def predict_scenario_model(scenario_id: str, payload: dict[str, Any],
-                           _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """
-    Prédit avec le modèle entraîné actif. Body: {"rows": [{feature: value, ...}, ...]}.
-    Renvoie les prédictions (et probabilités si classification).
-    """
-    import pandas as pd
-
-    rows = payload.get("rows")
-    if not isinstance(rows, list) or not rows:
-        raise HTTPException(status_code=400, detail=coded("predict_rows_expected", "Body attendu: {\"rows\": [ {feature: value, ...} ]}"))
-    # Rien ne bornait les lignes à scorer (audit A6-28) : la forêt quantile les score par
-    # paquets bornés, mais une requête synchrone garde une borne à elle.
-    if len(rows) > MODEL_PREDICT_MAX_ROWS:
-        raise HTTPException(status_code=413,
-                            detail=f"Au plus {MODEL_PREDICT_MAX_ROWS} lignes par requête ({len(rows)} reçues).")
-
-    with engine.connect() as conn:
-        run = conn.execute(text("""
-            SELECT artifact_path, task_type, summary_json FROM scenario_model_run
-            WHERE scenario_id = :sid AND is_active = TRUE AND artifact_path IS NOT NULL
-            ORDER BY created_at DESC LIMIT 1
-        """), {"sid": scenario_id}).mappings().first()
-    if not run:
-        raise HTTPException(status_code=400, detail=coded("no_trained_model", "Aucun modèle entraîné disponible. Entraînez d'abord le modèle."))
-
-    # Modèle de prévision : pas de prédiction ligne-à-ligne (la sortie est la
-    # prévision temporelle, disponible dans l'onglet Modèle / le monitoring).
-    if run["task_type"] == "forecast":
-        raise HTTPException(status_code=400,
-                            detail="Modèle de prévision : la prédiction se fait sur l'horizon temporel, pas ligne par ligne. Voir la prévision dans l'onglet Modèle.")
-
-    try:
-        import joblib
-        pipeline = joblib.load(run["artifact_path"])
-    except Exception as e:
-        logger.error(f"Model load failed: {e}", exc_info=True)   # détail journalisé serveur, pas renvoyé
-        raise HTTPException(status_code=500, detail=coded("model_load_failed", "Chargement du modèle impossible.")) from e
-
-    df = pd.DataFrame(rows)
-    classes = (run["summary_json"] or {}).get("classes")
-    try:
-        preds = pipeline.predict(df)
-        # Classification : reconvertir les entiers encodés vers les labels d'origine.
-        if run["task_type"] == "classification" and classes:
-            predictions = [classes[int(p)] if 0 <= int(p) < len(classes) else _jsonable(p) for p in preds]
-        else:
-            predictions = [_jsonable(p) for p in preds]
-        out: dict[str, Any] = {"status": "ok", "predictions": predictions}
-        if run["task_type"] == "classification" and hasattr(pipeline, "predict_proba"):
-            proba = pipeline.predict_proba(df)
-            out["classes"] = classes
-            out["probabilities"] = [[float(x) for x in r] for r in proba]
-        # Explication LOCALE par prédiction (contribution de chaque variable) - sans
-        # dépendance externe, via ablation vers le fond. Plafonnée pour rester rapide.
-        summ = run["summary_json"] or {}
-        background = summ.get("explain_background")
-        if background and len(df) <= 50:
-            import model_trainer as _mt
-            used = [{"machine_name": k} for k in background]
-            explanations = []
-            for i in range(len(df)):
-                try:
-                    explanations.append(_mt.explain_prediction(
-                        pipeline, df.iloc[[i]], used, run["task_type"], background))
-                except Exception:
-                    explanations.append(None)
-            out["explanations"] = explanations
-        return out
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=coded("predict_failed", f"Prédiction impossible (colonnes manquantes ?) : {e}",
-                                                         error=str(e)[:200])) from e
 
 
 def _jsonable(v):

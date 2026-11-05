@@ -117,5 +117,7 @@ def test_the_reproduced_articles_are_described_as_what_they_are():
         src = inspect.getsource(fn)
         assert "mieux établis" not in src, fn.__name__
         assert "les plus proches de la question" in src, fn.__name__
+    # The assistant's one prompt (WP-31), which both of its routes call.
+    assert "VERBATIM_BY_QUESTION" in inspect.getsource(assistant.prompt_blocks)
     for fn in (assistant.ask_stream_filtered, assistant.user_scenario_rag_assistant):
-        assert "VERBATIM_BY_QUESTION" in inspect.getsource(fn), fn.__name__
+        assert "prompt_blocks(" in inspect.getsource(fn), fn.__name__

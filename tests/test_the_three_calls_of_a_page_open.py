@@ -117,7 +117,8 @@ def test_filters_options_is_gone():
 
 def test_the_embedding_status_sql_has_the_right_shape():
     sql = SC.embedding_status_sql()
-    from api.pipeline import _EMB_TODO_SQL
+    from api.scenario_store import pending_embedding_sql
+    _EMB_TODO_SQL = pending_embedding_sql("c")
     # No correlated NOT EXISTS per summary chunk: abstract-only is a flag of the document.
     assert "NOT EXISTS" not in sql and "EXISTS (" not in sql
     # ONE read of the scenario's chunks of both types, grouped once by document: the two

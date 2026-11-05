@@ -40,8 +40,8 @@ def test_the_download_counts_texts_and_reports_progress(monkeypatch):
 
 def test_the_pipeline_downloads_after_the_scores_and_waits_for_a_chosen_threshold():
     src = inspect.getsource(P._run_user_scenario_full_pipeline)
-    order = src[src.index("STEP_ORDER = ["):src.index("]", src.index("STEP_ORDER = ["))]
-    assert order.index('"cross_encoder"') < order.index('"fulltext"') < order.index('"pico"')
+    order = list(P.STEP_ORDER)
+    assert order.index("cross_encoder") < order.index("fulltext") < order.index("pico")
     # The step itself sits after the cross-encoder, and reads the shared download.
     assert src.index('update_step("cross_encoder", "running")') < src.index("download_fulltext(")
     assert "rows_without_fulltext(scenario_id, _enrich_scope)" in src

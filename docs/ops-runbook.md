@@ -1971,8 +1971,6 @@ Still open:
 - **`embed_corpus.py` runs every night for nothing new.** The midnight crontab line runs it after
   the living review (section 25), while the API's background worker already embeds every chunk
   without a vector every 30 s; it ignores the `--project gesica` it is given (audit A7-41).
-- **`scripts/ingest_gesica.py` cannot work.** It drives `ingest_pubmed.py`, which posts to the
-  retired `POST /search` (audit A7-40). Use a scenario's search, or the living review, instead.
 - **The index `ix_litdoc_scenario_type` is read by no request** since the alert digests read the
   links alone (4 November 2026). It is small (only the legacy rows are in it) and goes with the
   column.

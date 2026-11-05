@@ -335,15 +335,14 @@ def test_every_preset_is_a_scenario_of_the_catalogue():
     every run ingested their articles linked to nothing, and paid the embedding of their chunks
     (audit A7-26). They carry the catalogue's ids now, and the set of presets outside the
     catalogue is empty. Pinned so that a renamed scenario does not silently stop being linked."""
-    from gesica_scenario_enriched_metadata import GESICA_ENRICHED
+    from gesica_i18n import GESICA_EN as GESICA_ENRICHED   # one entry per catalogue scenario
     assert set(L.SCENARIO_QUERIES) - set(GESICA_ENRICHED) == set()
-    assert set(L.SCENARIO_QUERIES) - set(main.GESICA_SCENARIO_METADATA) == set()
 
 
 def test_a_dry_run_reports_no_preset_without_a_scenario(monkeypatch, tmp_path):
     """The dry run's `presets_without_scenario`, on a database that holds the catalogue (as
     production does, one `user_scenarios` row per catalogue id): empty. It listed three."""
-    from gesica_scenario_enriched_metadata import GESICA_ENRICHED
+    from gesica_i18n import GESICA_EN as GESICA_ENRICHED   # one entry per catalogue scenario
     monkeypatch.setenv("LIVING_REVIEW_REPORT_DIR", str(tmp_path))
     monkeypatch.setattr(L, "_db_ready", lambda: None)
     monkeypatch.setattr(L.time, "sleep", lambda s: None)

@@ -81,28 +81,46 @@ def test_the_whitespace_the_stripping_leaves_is_collapsed():
 
 # ── Les quatre points d'appel ────────────────────────────────────────────────
 
-def test_the_live_fetchers_both_go_through_the_helper():
-    for fn in (S._live_fetch_europepmc, S._live_fetch_preprints):
-        src = inspect.getsource(fn)
-        assert "epmc_query(" in src, (
-            f"{fn.__name__} envoie encore la requête telle quelle à Europe PMC")
-        assert '"query": query' not in src, (
-            f"{fn.__name__} passe encore `query` brute")
+def test_the_live_fetchers_both_go_through_the_helper(monkeypatch):
+    """Sur le fil : les deux requêtes Europe PMC du panneau sont écrites par
+    `europepmc_source_query` (donc `epmc_query`), comme celles du populate, et envoyées
+    telles quelles par le fetcher qu'ils partagent (WP-32). Aucun tag de PubMed n'y arrive."""
+    import requests
+
+    class _Answer:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"hitCount": 0, "resultList": {"result": []}}
+    sent: list = []
+    monkeypatch.setattr(requests, "get", lambda url, params=None, **k: sent.append(dict(params or {})) or _Answer())
+    from api import search as SE
+    q = SE.live_source_queries(HPAI, HPAI, {})
+    S._live_fetch_europepmc(q["EuropePMC"]["query"], 5)
+    S._live_fetch_preprints(q["Preprints"]["query"], 5)
+    assert [p["query"] for p in sent] == [q["EuropePMC"]["query"], q["Preprints"]["query"]]
+    assert sent[0]["query"] == epmc_query(HPAI) and sent[1]["query"] == f"({epmc_query(HPAI)}) AND (SRC:PPR)"
+    assert all("[" not in p["query"] for p in sent), "un tag de PubMed part encore vers Europe PMC"
 
 
 def test_the_populate_fetchers_both_go_through_the_helper():
-    from api import pipeline as P
-    src = inspect.getsource(P._run_user_scenario_populate)
+    from conftest import populate_source
+    src = populate_source()
     # The populate's query is written by the function the plan and the live panel read,
     # which goes through the helper.
     assert "_epmc_q = europepmc_source_query(_boolean)" in src
     from api import search as SE
     assert "epmc_query(boolean)" in inspect.getsource(SE.europepmc_source_query)
-    # Europe PMC et les préprints lisent la variable préparée, pas `_boolean`.
-    assert '"query": _epmc_q' in src, "le fetcher europepmc envoie encore `_boolean`"
-    assert '_pp_query = f"({_epmc_q}) AND (SRC:PPR)"' in src, (
+    # Europe PMC et les préprints lisent la variable préparée, pas `_boolean`, et l'envoient
+    # par le fetcher qu'ils partagent avec le panneau en direct (WP-32).
+    assert "fetch_europepmc(q.epmc_q," in src, "le fetcher europepmc envoie encore `_boolean`"
+    assert '_pp_query = f"({q.epmc_q}) AND (SRC:PPR)"' in src and "fetch_europepmc(_pp_query," in src, (
         "le fetcher préprints envoie encore `_boolean`")
-    assert '"query": _boolean' not in src, "un appel Europe PMC envoie encore la requête taguée"
+    assert '"query": _boolean' not in src and "epmc_q=_epmc_q" in src, (
+        "un appel Europe PMC envoie encore la requête taguée")
 
 
 def test_the_diagnostic_probe_measures_what_the_federation_sends():

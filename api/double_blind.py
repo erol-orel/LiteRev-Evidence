@@ -13,7 +13,7 @@ from sqlalchemy import text
 
 from .core import actor_name_sql, actor_of, app, engine, require_api_key
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
-                             corpus_change, in_gate_sql, mark_corpus_change,
+                             corpus_change, has_abstract_sql, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
 
 def _learning():
@@ -24,11 +24,11 @@ def _learning():
 
 
 class DoubleBlindDecisionIn(BaseModel):
+    """A vote. No `reviewer` field: the role is derived from the reviewer's code, server
+    side (`_reviewer_index_for_code`); letting the client choose it was the cause of the
+    one-reviewer double blind. The field stayed for compatibility, ignored, after the
+    interface stopped sending it; a body that still carries one is read without it."""
     article_id: int
-    # Conservé pour compatibilité ascendante, mais IGNORÉ : le rôle est déduit du code
-    # du relecteur, côté serveur. Le laisser décider par le client était la cause du
-    # « double aveugle à un seul relecteur » (cf. _reviewer_index_for_code).
-    reviewer: int | None = None
     status: str    # 'included' | 'excluded' | 'pending'
     reason: str | None = None
     reviewer_code: str | None = None  # Code reviewer (ex: R-2847)
@@ -340,7 +340,8 @@ def _audit_pool_sql() -> str:
 
     Le vivier : les articles déjà servis comme échantillon d'abord (`double_blind_audit`),
     puis, tirés au hasard (un hachage stable de scénario et article), ceux avec un résumé
-    que la machine a écartés et que personne n'a encore tranchés ni jugés. Un article servi
+    (`has_abstract_sql`, la règle de la porte et du compte des suggestions) que la machine a
+    écartés et que personne n'a encore tranchés ni jugés. Un article servi
     reste dans l'échantillon quoi que les votes ou un relecteur en fassent ensuite : sans
     cela, chaque article tranché sortait du vivier, le hachage en faisait entrer un autre,
     et l'échantillon ne finissait jamais. `IS NOT TRUE`, et non `NOT` : la porte vaut NULL
@@ -353,7 +354,7 @@ def _audit_pool_sql() -> str:
         JOIN literature_document d ON d.id = ars.document_id
         WHERE ars.scenario_id = :sid
           AND d.is_duplicate IS NOT TRUE
-          AND d.abstract IS NOT NULL AND length(d.abstract) > 30
+          AND {has_abstract_sql('d')}
           AND ({_audit_recorded_sql('ars')}
                OR (({status} IS NULL OR {status} = 'pending')
                    AND ars.reviewer_1_status IS NULL AND ars.reviewer_2_status IS NULL
@@ -393,9 +394,9 @@ def submit_double_blind_decision(
         if not exists:
             raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
 
-        # Le rôle vient du REGISTRE du serveur, jamais du client : `payload.reviewer`
-        # est ignoré. Un client qui se donne son propre rôle finit par se le donner deux
-        # fois, et le deuxième relecteur écrase le premier.
+        # Le rôle vient du REGISTRE du serveur, jamais du client. Un client qui se donne
+        # son propre rôle finit par se le donner deux fois, et le deuxième relecteur
+        # écrase le premier.
         reviewer = _reviewer_index_for_code(conn, scenario_id, code)
         col_status = f"reviewer_{reviewer}_status"
         col_reason = f"reviewer_{reviewer}_reason"
@@ -680,7 +681,7 @@ def get_user_scenario_double_blind_queue(
             JOIN literature_document d ON d.id = ars.document_id
             WHERE ars.scenario_id = :sid
               AND d.is_duplicate IS NOT TRUE
-              AND d.abstract IS NOT NULL AND length(d.abstract) > 30
+              AND {has_abstract_sql('d')}
               AND ars.learned_score >= :smin
               AND ({relevant_gate_sql('d', 'ars', ':thr')}) IS NOT TRUE
               AND ars.document_id NOT IN (SELECT document_id FROM audit)

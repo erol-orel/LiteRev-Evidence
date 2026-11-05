@@ -17,7 +17,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 import main
-from api.pipeline import _crossref_year, _pubmed_authors, _pubmed_year
+from api.sources import _crossref_year, _pubmed_authors, _pubmed_year
 
 
 def _article(pubdate: str = "", article_date: str = "", authors: int = 0):

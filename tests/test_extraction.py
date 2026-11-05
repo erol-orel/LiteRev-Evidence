@@ -559,12 +559,15 @@ def test_both_assistant_paths_put_the_extraction_digest_in_their_prompt():
     import inspect
 
     from api import assistant
+    # One prompt for both paths (WP-31): each route calls `prompt_blocks`, which reads the
+    # blocks and tells the model to quote the denominator.
+    prompt = inspect.getsource(assistant.prompt_blocks)
+    assert "_scenario_digest_blocks" in prompt
+    shared = inspect.getsource(assistant._scenario_digest_blocks)
+    assert "extraction_digest" in shared and "extraction_to_prompt" in shared
+    assert "EXTRACTION STRUCTUREE" in assistant._ASSISTANT_SYSTEM, "the model is not told to quote the denominator"
     for fn in (assistant.ask_stream_filtered, assistant.user_scenario_rag_assistant):
-        src = inspect.getsource(fn)
-        assert "_scenario_digest_blocks" in src, fn.__name__       # the blocks both paths share
-        shared = inspect.getsource(assistant._scenario_digest_blocks)
-        assert "extraction_digest" in shared and "extraction_to_prompt" in shared, fn.__name__
-        assert "EXTRACTION STRUCTUREE" in src, f"{fn.__name__} does not tell the model to quote the denominator"
+        assert "prompt_blocks(" in inspect.getsource(fn), fn.__name__
 
 
 def test_the_scenario_assistant_really_receives_the_block(extracted, monkeypatch):

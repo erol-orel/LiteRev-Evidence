@@ -37,6 +37,7 @@ from .scenario_store import (
     _get_user_scenario_or_404,
     corpus_change,
     date_left_undated,
+    has_abstract,
     has_abstract_sql,
     in_gate_sql,
     relevance_order_sql,
@@ -49,6 +50,7 @@ from .scenario_store import (
     scenario_threshold_info,
     scenario_threshold_sql,
     scenario_unscored_count,
+    scorable_text_sql,
     screening_status_sql,
     title_abstract_cuttable_sql,
     unscored_sql,
@@ -108,8 +110,9 @@ def title_abstract_text(title: str | None, abstract: str | None) -> str:
 def _scorable_text_sql(doc: str = "ld") -> str:
     """Un article a-t-il assez de texte pour porter un chunk `title_abstract`, donc un
     score ? La règle de `_backfill_title_abstract_chunks`, la même ici, pour qu'un article
-    ne soit pas scorable par un chemin et pas par l'autre."""
-    return f"length(btrim(coalesce({doc}.title, '') || ' ' || coalesce({doc}.abstract, ''))) >= 30"
+    ne soit pas scorable par un chemin et pas par l'autre : `scenario_store.scorable_text_sql`,
+    que lit aussi la règle du découpeur (`title_abstract_cuttable_sql`)."""
+    return scorable_text_sql(doc)
 
 
 def semantic_scorable_sql(doc: str = "ld") -> str:
@@ -129,8 +132,14 @@ def rerank_scorable_sql(doc: str = "ld") -> str:
     vivait écrite trois fois, dont deux ici, et le contrat de complétude l'ignorait : il
     comptait 9 772 scores manquants sur les quatre revues des partenaires là où 471
     seulement peuvent être posés. Une seule écriture, pour que la sélection du balayage,
-    le compte qu'il annonce et le panneau ne puissent plus se contredire."""
-    return f"{doc}.abstract IS NOT NULL AND length({doc}.abstract) > 30"
+    le compte qu'il annonce et le panneau ne puissent plus se contredire.
+
+    C'est le résumé exploitable de la porte (`has_abstract_sql`, au moins
+    ABSTRACT_MIN_CHARS caractères une fois les espaces ôtés). La règle d'ici en était une
+    autre copie, plus de 30 caractères sans TRIM : un résumé de 30 caractères tout juste
+    était pertinent par son score sans jamais être reclassé, et un résumé trop court
+    rembourré d'espaces était reclassé sans pouvoir être pertinent (audit A7-16)."""
+    return has_abstract_sql(doc)
 
 
 def _fallback_text(row: dict) -> str:
@@ -1226,13 +1235,19 @@ def _cohere_rerank(query: str, docs: list[str], model: str = "rerank-v3.5",
         if failure is not None:
             # `code` pour l'interface, qui le dit dans sa langue (WP-25, audit A3-31) ; la
             # phrase française reste dans `message` une version.
-            failure.update({"status": None, "permanent": True, "code": "cross_encoder_disabled",
+            failure.update({"status": None, "permanent": True, "unsent": True,
+                            "code": "cross_encoder_disabled",
                             "message": "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
                                        "Mesuré sur les décisions de l'ISS, il classe moins "
                                        "bien que le score sémantique, qui est gratuit."})
         return None
     key = os.getenv("COHERE_API_KEY")
-    if not key or not docs:
+    if not key:
+        if failure is not None:
+            failure.update({"status": None, "permanent": True, "unsent": True,
+                            "message": "Aucune clé Cohere (COHERE_API_KEY) : rien n'a été envoyé."})
+        return None
+    if not docs:
         return None
     import time as _t
 
@@ -1613,6 +1628,17 @@ def _rerank_final_entry(n_cosine: int, ce: dict, cos: dict | None = None) -> dic
 # ajoutent : schema_boot._ensure_scenario_settings_table.
 
 
+def _query_embedding_refusal() -> str:
+    """Pourquoi le plongement d'une requête n'a rien rendu, en une phrase : pas de clé, une
+    pause OpenAI en cours, ou un échec que le journal de l'API détaille."""
+    if not os.getenv("OPENAI_API_KEY"):
+        return "Aucune clé OpenAI (OPENAI_API_KEY) : la requête n'a pas pu être plongée."
+    paused = _openai_pause_reason("embedding")
+    if paused is not None:
+        return redact_keys(f"Plongements OpenAI en pause : {paused}")[:200]
+    return "Le plongement de la requête a échoué (le journal de l'API dit pourquoi)."
+
+
 def _embed_query_vector(query: str) -> str | None:
     """Embedding d'une requête → chaîne vecteur pgvector « [x,y,…] », ou None si
     indisponible (pas de clé, cooldown quota, ou erreur). Sert à classer les chunks
@@ -1807,6 +1833,46 @@ def _evidence_fingerprint(doc_ids: list, threshold: float | None, lang: str | No
     return hashlib.sha256(_key.encode("utf-8")).hexdigest()
 
 
+def _scenario_and_query(scenario_id: str) -> tuple[dict[str, Any], str]:
+    """(the scenario's row, the query its articles are scored against): a user scenario's
+    query, a GESICA scenario's first question in natural language, else its title. 404 when
+    the scenario does not exist. The two score threads each looked it up (audit A3-30)."""
+    if scenario_id.startswith("usr-"):
+        row = _get_user_scenario_or_404(scenario_id)
+        return row, row["query"]
+    meta = _get_db_gesica_scenario_or_404(scenario_id)
+    nl_queries = meta.get("nl_queries") or []
+    return meta, (nl_queries[0] if nl_queries else _gesica_title(meta))
+
+
+def _score_scenario(scenario_id: str, job_id: str, query: str,
+                    missing_only: bool) -> tuple[int, dict[str, Any]]:
+    """The cosine phase of a scoring job, written once for its two threads, the rescore
+    asked by hand (`trigger_rerank`) and the automatic one (`_maybe_autorerank`), which each
+    held a copy (audit A3-30). The job says `cosine`; the documents without a summary chunk
+    get one, so they become searchable; then the articles are scored, each batch a sign of
+    life of the job (audit A3-05). `missing_only`: the articles still without a score, and
+    nothing is forgotten or recorded. Otherwise every article, and the full passes are
+    forgotten first and recorded after, so the automatic passes that follow only fill what
+    is missing (the question's vector is kept, see `forget_score_passes`).
+    (articles scored, the pass's report)."""
+    report: dict[str, Any] = {}
+    _rerank_job_update(scenario_id, job_id, phase="cosine")
+    _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk résumé -> searchable
+
+    def _beat(p: dict) -> None:
+        _rerank_job_update(scenario_id, job_id, phase="cosine", **p)
+
+    if missing_only:
+        n = _run_semantic_rerank_inline(scenario_id, query, report=report, missing_only=True,
+                                        progress=_beat)
+    else:
+        forget_score_passes(scenario_id)
+        n = _run_semantic_rerank_inline(scenario_id, query, report=report, progress=_beat)
+        note_full_score_pass(scenario_id, query, "semantic", scored_sha=report.get("scored_query_sha"))
+    return n, report
+
+
 @app.post("/scenarios/{scenario_id}/rerank")
 def trigger_rerank(scenario_id: str, missing_only: bool = False,
                    _: None = Depends(require_api_key)) -> dict[str, Any]:
@@ -1816,14 +1882,7 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
     """
     import threading
 
-    # Récupérer la requête du scénario
-    if scenario_id.startswith("usr-"):
-        row = _get_user_scenario_or_404(scenario_id)
-        query = row["query"]
-    else:
-        meta = _get_db_gesica_scenario_or_404(scenario_id)
-        nl_queries = meta.get("nl_queries") or []
-        query = nl_queries[0] if nl_queries else _gesica_title(meta)
+    _row, query = _scenario_and_query(scenario_id)
 
     job_id = _claim_rerank_job(scenario_id)
     if job_id is None:
@@ -1834,32 +1893,13 @@ def trigger_rerank(scenario_id: str, missing_only: bool = False,
                 "job": {k: v for k, v in (_RERANK_JOBS.get(scenario_id) or {}).items()
                         if k != "job"}}
 
-    def _beat(p: dict) -> None:
-        # Le signe de vie du passage cosinus : chaque lot du repli (audit A3-05).
-        _rerank_job_update(scenario_id, job_id, phase="cosine", **p)
-
     def _run():
         try:
-            n = 0
-            _cos: dict[str, Any] = {}
-            _rerank_job_update(scenario_id, job_id, phase="cosine")
-            _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk -> searchable
-            if missing_only:
-                # Les articles encore sans score cosinus, et eux seuls : c'est le seul
-                # passage à la demande qui les note. Il sautait toute la phase cosinus et
-                # lançait le seul cross-encoder, donc ne faisait rien quand celui-ci est
-                # éteint (audit A3-02). Rien n'est oublié ni réenregistré : ce n'est pas un
-                # passage complet.
-                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, missing_only=True,
-                                                progress=_beat)
-            else:
-                # Un rescore demandé à la main refait TOUT, et le dit : les balayages
-                # enregistrés sont oubliés, puis réenregistrés à la fin, pour que les
-                # passages automatiques qui suivront ne recalculent plus que les manques.
-                # Le vecteur de la question est gardé (cf. `forget_score_passes`).
-                forget_score_passes(scenario_id)
-                n = _run_semantic_rerank_inline(scenario_id, query, report=_cos, progress=_beat)
-                note_full_score_pass(scenario_id, query, "semantic", scored_sha=_cos.get("scored_query_sha"))
+            # `missing_only` : les articles encore sans score cosinus, et eux seuls : c'est le
+            # seul passage à la demande qui les note. Il sautait toute la phase cosinus et
+            # lançait le seul cross-encoder, donc ne faisait rien quand celui-ci est éteint
+            # (audit A3-02). Sinon, un rescore demandé à la main refait TOUT, et le dit.
+            n, _cos = _score_scenario(scenario_id, job_id, query, missing_only)
             # Recalcul COMPLET : après le cosinus, relancer AUSSI le cross-encoder Cohere
             # sur le sous-ensemble pertinent - sinon « Recalculer scores » ne rafraîchissait
             # que le cosinus et les rerank_score restaient figés/partiels.
@@ -2001,7 +2041,11 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
     # les scores du cross-encoder, et DIT ce qui lui a manqué.
     qv = _embed_query_vector(query)
     cosine_error: str | None = None
-    if qv:
+    if not qv:
+        # Sans plongement de la requête, la moitié cosinus est vide AVANT tout SQL : la
+        # sonde le taisait, et rendait des cosinus à None sans dire pourquoi (audit A3-13).
+        cosine_error = _query_embedding_refusal()
+    else:
         try:
             with engine.connect() as conn:
                 for r in conn.execute(text("""
@@ -2024,12 +2068,17 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
         # La requête passe par la même préparation que le balayage (tags de champ retirés,
         # bornée), sinon la version booléenne mesurée ici ne serait pas celle qui tourne.
         ce_query = rerank_query_text(query)
-        scorable = [r for r in rows if (r["abstract"] or "") and len(r["abstract"]) > 30]
+        scorable = [r for r in rows if has_abstract(r["abstract"])]      # rerank_scorable_sql
         for i in range(0, len(scorable), _RERANK_BATCH):
             batch = scorable[i:i + _RERANK_BATCH]
             failure: dict[str, Any] = {}
             scores = _cohere_rerank(ce_query, [rerank_document_text(b["title"], b["abstract"]) for b in batch],
                                     failure=failure)
+            if failure.get("unsent"):
+                # Éteint ou sans clé : rien n'est parti, rien n'est compté, et la sonde dit
+                # pourquoi. Elle comptait un appel par lot qu'elle n'avait pas fait (A3-13).
+                ce["last_error"] = redact_keys(str(failure.get("message") or ""))[:200] or None
+                break
             ce["calls"] += 1
             if scores is None or len(scores) != len(batch):
                 ce["failed"] += 1
@@ -2124,13 +2173,21 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
 
     Pourquoi : /rerank ne SCORE que les liens article_scenarios EXISTANTS ; il ne
     peut donc rien faire pour un scénario dont le corpus est vide (jamais peuplé,
-    ou seulement via l'ancien champ scenario_type). C'est le cas des scénarios
-    « ⚠ VIDÉ » repérés par scripts/migration1_scenario_type_diff.py. Cette route
-    reconstruit leur appartenance puis les score.
+    ou seulement via l'ancien champ scenario_type). Cette route reconstruit leur
+    appartenance puis les score.
 
-    Coût OpenAI minime : ~1 embedding de requête par scénario (la sélection des
-    documents se fait en base locale ; pas d'appel aux sources live). GESICA et
-    user_scenarios partagent la table user_scenarios, donc le traitement est
+    Ce que cela coûte (la sélection se fait en base locale, aucune source n'est
+    interrogée), tout dans la tâche de fond, rien dans la requête :
+      - un appel au modèle de chat quand le scénario n'a ni stratégie enregistrée ni
+        requête booléenne : la stratégie est alors générée depuis sa requête ;
+      - l'embedding de la requête, PLUS celui de chaque article du corpus dont le résumé
+        n'est pas encore vectorisé (le repli du cosinus, `_run_semantic_rerank_inline`) :
+        sur un corpus reconstruit, ce peut être tout le corpus ;
+      - le cross-encoder (Cohere, un appel par lot de candidats) quand il est allumé.
+    La docstring annonçait « ~1 embedding de requête », et la stratégie était générée
+    dans la requête HTTP, avant même de savoir si une reconstruction tournait déjà :
+    un second clic payait l'appel pour répondre `already_running` (audit A3-12).
+    GESICA et user_scenarios partagent la table user_scenarios, donc le traitement est
     identique. Suivi via /scenarios/{id}/rerank/status."""
     import threading
     with engine.connect() as _conn:
@@ -2149,21 +2206,18 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
     filters = row.get("filters") or {}
 
     # Requête BOOLÉENNE (définit l'appartenance, sur la base locale). Priorité :
-    # stratégie stockée → boolean_queries (GESICA) → génération depuis la requête.
+    # stratégie stockée → boolean_queries (GESICA) → génération depuis la requête, qui
+    # appelle le modèle et se fait donc DANS la tâche, une fois le job réservé.
     _strat = row.get("search_strategy")
     _bq = row.get("boolean_queries")
+    boolean: str | None = None
     if isinstance(_strat, dict) and _strat.get("general"):
         boolean = _strat["general"]
     elif isinstance(_bq, list) and _bq:
         boolean = _bq[0]
     elif isinstance(_bq, str) and _bq.strip():
         boolean = _bq
-    elif query:
-        try:
-            boolean = _generate_search_strategy(query).get("general") or query
-        except Exception:
-            boolean = query
-    else:
+    elif not query:
         raise HTTPException(status_code=422,
                             detail="Scénario sans requête exploitable : reconstruction impossible.")
 
@@ -2175,7 +2229,13 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
 
     def _run():
         try:
-            ids = _boolean_corpus_ids(boolean, filters)        # base LOCALE uniquement
+            _boolean = boolean
+            if _boolean is None:                               # un appel au modèle, ici
+                try:
+                    _boolean = _generate_search_strategy(query).get("general") or query
+                except Exception:                              # noqa: BLE001 - la requête suffit
+                    _boolean = query
+            ids = _boolean_corpus_ids(_boolean, filters)       # base LOCALE uniquement
             # Le gel et la dédup datent chacun LEUR mouvement DANS leur transaction
             # (`date_own_move`), lu sur leurs propres lignes : une reconstruction coupée
             # entre l'écriture et la date gardait l'une sans l'autre, et une empreinte du
@@ -2224,7 +2284,7 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             _backfill_title_abstract_chunks(scenario_id)       # chunks résumé manquants
             _cos: dict[str, Any] = {}
             n = _run_semantic_rerank_inline(
-                scenario_id, query or boolean, report=_cos,
+                scenario_id, query or _boolean, report=_cos,
                 progress=lambda p: _rerank_job_update(scenario_id, job_id, phase="cosine", **p))
             _rerank_job_update(scenario_id, job_id, phase="rerank", updated=n, **_cosine_entry(_cos))
             _ce: dict[str, Any] = {}
@@ -2233,7 +2293,7 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             else:
                 try:
                     _ce = _run_cross_encoder_rerank(                         # Cohere (si clé)
-                        scenario_id, query or boolean,
+                        scenario_id, query or _boolean,
                         progress=lambda p: _rerank_job_update(
                             scenario_id, job_id, reranked=p.get("scored", 0),
                             rerank_candidates=p.get("candidates", 0),
@@ -2251,7 +2311,10 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             logger.error(f"Rebuild corpus {scenario_id}: {_e}", exc_info=True)
 
     threading.Thread(target=_run, daemon=True).start()
-    return {"status": "started", "scenario_id": scenario_id, "boolean": str(boolean)[:200]}
+    # `boolean` : la requête de l'appartenance quand elle était déjà écrite ; None quand la
+    # tâche la génère.
+    return {"status": "started", "scenario_id": scenario_id,
+            "boolean": str(boolean)[:200] if boolean is not None else None}
 
 
 def _backfill_title_abstract_chunks(scenario_id: str | None = None) -> int:
@@ -2400,13 +2463,7 @@ def _maybe_autorerank(scenario_id: str) -> bool:
     if _t.time() < (_AUTOSCORE.get(scenario_id) or {}).get("not_before", 0.0):
         return False
     try:
-        if scenario_id.startswith("usr-"):
-            meta = _get_user_scenario_or_404(scenario_id)
-            query = meta["query"]
-        else:
-            meta = _get_db_gesica_scenario_or_404(scenario_id)
-            nl = meta.get("nl_queries") or []
-            query = nl[0] if nl else _gesica_title(meta)
+        meta, query = _scenario_and_query(scenario_id)
         if not query:
             return False
         # Une LECTURE (la page du corpus appelle ceci à chaque affichage) ne lance pas un
@@ -2431,12 +2488,7 @@ def _maybe_autorerank(scenario_id: str) -> bool:
 
     def _run():
         try:
-            _rerank_job_update(scenario_id, job_id, phase="cosine")
-            _backfill_title_abstract_chunks(scenario_id)  # docs sans chunk résumé -> searchable
-            _cos: dict[str, Any] = {}
-            n = _run_semantic_rerank_inline(
-                scenario_id, query, report=_cos, missing_only=True,
-                progress=lambda p: _rerank_job_update(scenario_id, job_id, phase="cosine", **p))
+            n, _cos = _score_scenario(scenario_id, job_id, query, missing_only=True)
             _rerank_job_finish(scenario_id, job_id, {
                 "status": "partial" if _cosine_left_behind(_cos) else "done", "updated": n,
                 **_cosine_entry(_cos)})
