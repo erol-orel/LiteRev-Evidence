@@ -407,7 +407,12 @@ def _tokenize_boolean(query: str) -> list[tuple[str, str | None]]:
     apostrophe orpheline au bord d'un mot est ignorée (`_read_single_quotes`), AVANT le
     retrait des tags : « 'case reports'[pt] » part en entier avec son tag."""
     toks: list[tuple[str, str | None]] = []
-    for m in re.finditer(r'"[^"]*"|[()]|[^\s()]+', _strip_field_tags(_read_single_quotes(query)[0])):
+    # A bare word never takes a double quote: in « OR" Close Contact Transmission*" » (no space
+    # after OR, in two ISS strategies) the word swallowed the opening quote, the phrase fell
+    # apart into loose words, and « or » became a TERM: the reading was « ... AND or AND
+    # close AND contact AND transmission », which CORE refused outright (HTTP 500 "Failed to
+    # parse query string"), measured 5 November 2026. A lone quote is skipped.
+    for m in re.finditer(r'"[^"]*"|[()]|[^\s()"]+', _strip_field_tags(_read_single_quotes(query)[0])):
         raw = m.group(0)
         if raw in ("(", ")"):
             toks.append((raw, None))
@@ -750,7 +755,9 @@ def _boolean_to_generic(ast, top: bool = True) -> str | None:
     typ = ast[0]
     if typ == "term":
         _t = _api_phrase(ast[1])
-        return f'"{_t}"' if _api_needs_quotes(_t) else _t
+        # « and », « or », « not » searched as words: quoted, or CORE's engine (and others
+        # with a Lucene parser) reads them as operators and refuses the query.
+        return f'"{_t}"' if (_api_needs_quotes(_t) or _t.lower() in ("and", "or", "not")) else _t
     if typ == "not":
         inner = _boolean_to_generic(ast[1], top=False)
         return f"NOT {inner}" if inner else None

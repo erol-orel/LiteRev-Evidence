@@ -258,3 +258,21 @@ def test_the_search_screen_may_ask_the_question_of_a_long_combined_expression(mo
     r = _client().post("/scoring-question", json={"query": long}, headers=WRITE_HEADERS)
     assert r.status_code == 200, r.text
     assert r.json()["question"] == QUESTION and asked == [long]
+
+
+def test_an_operator_glued_to_a_quote_keeps_the_phrase():
+    # « OR" Close Contact Transmission*" », no space after OR, as typed in two ISS strategies
+    # (Ebola, MPOX): the word swallowed the quote, the phrase fell apart into loose words and
+    # « or » became a term, a reading CORE refused with HTTP 500 (5 November 2026).
+    q = '"Community Spread" [TIAB] OR" Close Contact Transmission*" [TIAB]'
+    assert S._tokenize_boolean(q) == [("TERM", "community spread"), ("OR", None),
+                                      ("TERM", "close contact transmission*")]
+    assert S._clean_boolean(S._portable_boolean(q)) == '"community spread" OR "close contact transmission"'
+    assert S._clean_boolean(S._portable_boolean('"a b" AND"c d"')) == '"a b" AND "c d"'
+
+
+def test_no_api_receives_a_bare_operator_word_as_a_term():
+    # A term spelled and/or/not reaches the APIs quoted: a Lucene parser (CORE's) reads it
+    # as an operator otherwise.
+    ast = ("and", [("term", "close"), ("term", "or"), ("term", "contact")])
+    assert S._boolean_to_generic(ast) == 'close AND "or" AND contact'
