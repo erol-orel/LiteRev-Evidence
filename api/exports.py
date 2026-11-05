@@ -57,12 +57,29 @@ XLSX_SEND_BYTES = 256 * 1024
 #: garbage collector came, and a schema change on the table waited behind it.
 EXPORT_IDLE_IN_TRANSACTION_S = 600
 
+#: The article's LiteRev ID, as every screen shows it (the chip beside each article) and as
+#: every file that lists articles writes it, in a column of this name: `LR` and the article's
+#: id, the same in the corpus, cluster, concept, selection, screening and extraction files.
+#: A reviewer finds a row of the cluster workbook from the screen, and the other way round,
+#: by this one value. The extraction workbook takes the same prefix by default.
+ARTICLE_ID_PREFIX = "LR"
+ARTICLE_ID_COLUMN = "ID"
+
+
+def article_ref(doc_id: Any, prefix: str = ARTICLE_ID_PREFIX) -> str:
+    """`LR12345` for the article 12345, "" without an id. Pure."""
+    if doc_id is None or str(doc_id).strip() == "":
+        return ""
+    return f"{prefix}{int(doc_id)}"
+
+
 # One row per article, the same columns in every tabular format. `rerank_score` sits next
 # to the cosine because a file that carries a score the screen shows can be checked
 # against it. It no longer drives the order: with the cross-encoder off the rows follow the
 # cosine (relevance_order_sql), and the column is then the record of what was once paid for.
+# The ID comes first, the key a lookup between two files (VLOOKUP, a join) needs.
 EXPORT_COLUMNS = (
-    "rank", "id", "title", "authors", "year", "journal", "doi", "pmid", "url", "source",
+    ARTICLE_ID_COLUMN, "rank", "title", "authors", "year", "journal", "doi", "pmid", "url", "source",
     "study_design", "similarity_score", "rerank_score", "quality_score", "citation_count",
     "screening_status", "keywords", "pico_population", "pico_intervention", "pico_comparator",
     "pico_outcome", "abstract",
@@ -131,7 +148,9 @@ def iter_export_rows(articles: Iterable[dict], include_abstract: bool = True) ->
 def _export_row(i: int, a: dict, include_abstract: bool) -> dict:
     """The export row of article `a`, ranked `i`. Pure."""
     return {
+        ARTICLE_ID_COLUMN: article_ref(a.get("id")),
         "rank": i,
+        # The database integer, kept for the JSON and the BibTeX key; the files show the ID.
         "id": a.get("id"),
         "title": (a.get("title") or "").strip(),
         "authors": (a.get("authors") or "").strip(),
@@ -283,6 +302,10 @@ def _ris_record(r: dict) -> str:
     """Les lignes RIS d'UN enregistrement, de `TY` à `ER`. Pur."""
     ty = _ris_type(r)
     lines = [f"TY  - {ty}"]
+    # `ID` is RIS's own reference identifier; the note below repeats it, since Zotero keeps
+    # the notes and not that tag.
+    if r.get(ARTICLE_ID_COLUMN):
+        lines.append(f"ID  - {r[ARTICLE_ID_COLUMN]}")
     title = _ris_value(r.get("title"))
     if title:
         lines.append(f"TI  - {title}")
@@ -315,7 +338,7 @@ def _ris_record(r: dict) -> str:
         lines.append(f"KW  - {_ris_value(kw)}")
     if r.get("abstract"):
         lines.append(f"AB  - {_ris_value(r['abstract'])}")
-    notes = []
+    notes = [f"ID {r[ARTICLE_ID_COLUMN]}"] if r.get(ARTICLE_ID_COLUMN) else []
     # Le cosinus est une similarité, pas « la pertinence » : l'ordre du fichier est
     # celui du reclassement quand il existe, qui part avec lui.
     if _score_note(r):
@@ -348,6 +371,14 @@ def _score_note(r: dict) -> str:
     return ", ".join(bits)
 
 
+def _bib_note(r: dict) -> str:
+    """`LiteRev ID LR7, cosine similarity 0.81`: the ID a reference manager keeps in its note."""
+    bits = [f"ID {r[ARTICLE_ID_COLUMN]}"] if r.get(ARTICLE_ID_COLUMN) else []
+    if _score_note(r):
+        bits.append(_score_note(r))
+    return f"LiteRev {', '.join(bits)}" if bits else ""
+
+
 def to_bibtex(rows: Iterable[dict]) -> str:
     return "".join(iter_bibtex(rows))
 
@@ -361,7 +392,7 @@ def iter_bibtex(rows: Iterable[dict]) -> Iterator[str]:
                   ("doi", r.get("doi") or ""), ("url", r.get("url") or ""),
                   ("keywords", r.get("keywords") or ""), ("abstract", r.get("abstract") or ""),
                   ("language", r.get("language") or ""),
-                  ("note", f"LiteRev {_score_note(r)}" if _score_note(r) else "")]
+                  ("note", _bib_note(r))]
         body = ",\n".join(f"  {k} = {{{_bib_escape(v)}}}" for k, v in fields if v)
         yield ("" if first else "\n\n") + f"@article{{{_bib_key(r)},\n{body}\n}}"
         first = False
@@ -391,8 +422,9 @@ def iter_markdown(rows: Iterable[dict], title: str = "", provenance: list[str] |
         meta = ", ".join(x for x in (r.get("authors"), str(r.get("year") or ""), r.get("journal")) if x)
         link = f" [{r['doi'] or 'link'}]({r['url']})" if r.get("url") else ""
         lines = [f"{head}{link}"]
-        if meta:
-            lines.append(f"   {meta}")
+        ref = f"`{r[ARTICLE_ID_COLUMN]}`" if r.get(ARTICLE_ID_COLUMN) else ""
+        if meta or ref:
+            lines.append("   " + " · ".join(x for x in (ref, meta) if x))
         extras = []
         if _score_note(r):
             extras.append(_score_note(r))
@@ -508,6 +540,9 @@ def provenance_lines(meta: dict | None) -> list[str]:
         out.append(f"Coverage: {m['coverage']}")
     if m.get("generated_at"):
         out.append(f"Generated: {m['generated_at']}")
+    if out:
+        out.append(f"{ARTICLE_ID_COLUMN}: {ARTICLE_ID_PREFIX} and the article's LiteRev id, as the app shows it "
+                   "beside each article and as every LiteRev export writes it.")
     return out
 
 

@@ -34,7 +34,7 @@ from .diseases import NOT_STATED, fold_disease, spellings_text
 from .extraction import _CONDENSED_MAX_OBSERVATIONS, extraction_digest
 from .extraction_review import review_summary
 from .geography import geography
-from .pooling import pooled_estimates
+from .pooling import _who, pooled_estimates
 from .scenario_store import _get_scenario_threshold, _get_user_scenario_or_404
 
 _FIGURES = 6                                  # forest plots drawn in the PDF
@@ -152,6 +152,12 @@ _S = {
 }
 
 
+def item_labels(lang: str = "en") -> dict[str, str]:
+    """The names of what a paper can report (`COVERAGE_KEYS`), as the report and the extraction
+    view's cards write them."""
+    return dict(_S["fr" if str(lang).lower().startswith("fr") else "en"]["items"])
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Formatting
 # ─────────────────────────────────────────────────────────────────────────────
@@ -181,7 +187,9 @@ def _composition_mark(g: dict, S: dict) -> str:
 
 
 def _author(s: dict) -> str:
-    return f"{s.get('first_author') or '?'} {s.get('year') or ''}".strip()
+    """The study as a reader names it, with its LiteRev ID (`Smith 2021 [LR123]`), the same as
+    the pooled sheets of the workbook write it."""
+    return _who(s)
 
 
 def _disease_name(g: dict, S: dict) -> str:

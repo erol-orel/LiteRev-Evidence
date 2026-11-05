@@ -36,7 +36,7 @@ external = ["BLE001", "A002", "ANN001", "ANN002", "ANN003", "N813"]
 "tests/**" = ["E402"]
 # These modules take fixtures from another test module (`from test_extraction import seeded`)
 # and name them as parameters of their tests, which pyflakes reads as a redefinition.
-"tests/{test_codebook,test_concept_annotation,test_extraction_reads_whole_papers,test_extraction_report,test_extraction_review,test_geography,test_pooling}.py" = ["F811"]
+"tests/{test_article_ids_and_item_exports,test_codebook,test_concept_annotation,test_extraction_reads_whole_papers,test_extraction_report,test_extraction_review,test_geography,test_pooling}.py" = ["F811"]
 
 [lint.flake8-bugbear]
 # Called in a default argument by design, and immutable: FastAPI's dependency markers, and

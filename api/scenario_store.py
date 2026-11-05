@@ -945,11 +945,14 @@ _ACCENT_TO = "aaaaaaceeeeiiiinooooouuuuyy"
 
 
 def _corpus_haystack_sql(doc: str = "d") -> str:
-    """Le texte où l'on cherche : les sept champs, en minuscules, accents repliés."""
+    """Le texte où l'on cherche : les sept champs, en minuscules, accents repliés, puis l'ID
+    LiteRev de l'article entre dièses (`#lr123#`), que seul un terme d'ID atteint
+    (`corpus_search_terms`) : « LR12 » ne trouve pas LR123."""
     fields = (f"{doc}.title", f"{doc}.abstract", f"{doc}.authors", f"{doc}.journal",
               f"{doc}.keywords", f"{doc}.doi", f"{doc}.pmid")
     folded = " || ' ' || ".join(f"COALESCE({f}, '')" for f in fields)
-    return f"translate(lower({folded}), '{_ACCENT_FROM}', '{_ACCENT_TO}')"
+    return (f"translate(lower({folded}), '{_ACCENT_FROM}', '{_ACCENT_TO}')"
+            f" || ' #lr' || {doc}.id::text || '#'")
 
 
 def corpus_search_ids_sql(params: list[str], scope_where: str) -> str:
@@ -998,9 +1001,14 @@ def corpus_search_terms(query: str, max_terms: int = 8) -> list[str]:
         if not term:
             continue
         folded = term.lower().translate(str.maketrans(_ACCENT_FROM, _ACCENT_TO))
-        # LIKE : % et _ seraient des jokers ; \ est l'échappement par défaut.
-        escaped = folded.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        terms.append(f"%{escaped}%")
+        # Un ID LiteRev (« LR12345 », copié depuis la puce d'un article ou un export) trouve
+        # cet article-là, et lui seul : il vise le `#lr12345#` de la botte de foin.
+        if _re.fullmatch(r"lr\d+", folded):
+            terms.append(f"%#{folded}#%")
+        else:
+            # LIKE : % et _ seraient des jokers ; \ est l'échappement par défaut.
+            escaped = folded.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+            terms.append(f"%{escaped}%")
         if len(terms) >= max_terms:
             break
     return terms

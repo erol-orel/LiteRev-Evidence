@@ -44,6 +44,7 @@ from fastapi import Depends, HTTPException, Response
 from sqlalchemy import text
 
 from .core import app, engine, logger, public_base_url, require_api_key
+from .exports import ARTICLE_ID_COLUMN, article_ref
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_abstract_sql, relevant_gate_sql, screening_status_sql)
 
@@ -723,10 +724,11 @@ def export_learned_suggestions(scenario_id: str) -> Response:
                 f" excluded decisions. Cross-validated AUC {state.get('cv_auc')}."
                 f" learned_score is the probability that this review would include the article;"
                 f" above_threshold says which side of the relevance threshold it sits on."])
-    w.writerow(["rank", "id", "title", "year", "journal", "doi", "learned_score",
+    # The ID column of every LiteRev export, first: the screen shows it beside each article.
+    w.writerow([ARTICLE_ID_COLUMN, "rank", "title", "year", "journal", "doi", "learned_score",
                 "similarity_score", "rerank_score", "above_threshold", "url"])
     for i, s in enumerate(rows, start=1):
-        w.writerow([i, s.get("id"), s.get("title"), s.get("year"), s.get("journal"), s.get("doi"),
+        w.writerow([article_ref(s.get("id")), i, s.get("title"), s.get("year"), s.get("journal"), s.get("doi"),
                     f"{float(s['learned_score']):.4f}" if s.get("learned_score") is not None else "",
                     f"{float(s['similarity_score']):.4f}" if s.get("similarity_score") is not None else "",
                     f"{float(s['rerank_score']):.4f}" if s.get("rerank_score") is not None else "",

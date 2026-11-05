@@ -49,6 +49,7 @@ from sqlalchemy import text
 
 from .codebook import Index, get_index
 from .core import app, engine, logger
+from .exports import article_ref
 from .diseases import disease_key, disease_spellings, fold_disease, spellings_text
 from .extraction_review import load_reviews, overlay_annotated
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
@@ -628,16 +629,19 @@ def _listed_comparisons(comps: list[dict[str, Any]]) -> tuple[list[dict[str, Any
 
 POOLED_LABEL_HEADER = ["Sheet", "Group", "Label", "Codebook label", "Disease", "Studies", "Cases", "People",
                        "Pooled proportion", "95% CI low", "95% CI high", "95% PI low", "95% PI high",
-                       "I2 (%)", "tau2", "Disagreement", "Pooled", "Studies (first author year: cases/people)",
+                       "I2 (%)", "tau2", "Disagreement", "Pooled", "Studies (first author year [ID]: cases/people)",
                        "Studies giving the composition of the sample", "Disease as written (studies)"]
 COMPARISON_HEADER = ["Sheet", "Group", "Disease", "Label A", "Label B", "Papers", "Odds ratio (A against B)",
                      "95% CI low", "95% CI high", "95% PI low", "95% PI high", "I2 (%)", "tau2", "Disagreement",
-                     "Studies (first author year: A cases/people vs B cases/people)",
+                     "Studies (first author year [ID]: A cases/people vs B cases/people)",
                      "Papers left out (composition of the sample)", "Disease as written (studies)"]
 
 
 def _who(s: dict[str, Any]) -> str:
-    return f"{s.get('first_author') or '?'} {s.get('year') or ''}".strip()
+    """`Smith 2021 [LR123]`: the study as a reader names it, and the LiteRev ID that finds it in
+    the app and in every other export."""
+    who = f"{s.get('first_author') or '?'} {s.get('year') or ''}".strip()
+    return f"{who} [{article_ref(s['article_id'])}]" if s.get("article_id") is not None else who
 
 
 def pooled_label_rows(groups: list[dict[str, Any]]) -> list[list[Any]]:
