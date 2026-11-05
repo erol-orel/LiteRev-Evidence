@@ -37,6 +37,7 @@ from .scenario_store import (ENRICH_WAIT_REASON, FULLTEXT_SETTLE_ERRORS, STEP_OR
                              scenario_deleted, scenario_row_exists, scenario_scope_sql,
                              scenario_threshold_info)
 from .search import (
+    core_source_query,
     DOAJ_MAX_QUERY_CHARS,
     EPMC_BISECT_DEPTH,
     EXHAUSTIVE_MAX_PER_SOURCE,
@@ -3501,9 +3502,12 @@ def _run_user_scenario_populate(
         _fallback_q = _short_bool or _plain_q
         _bool_query = _clean_bool if _send_bool else _fallback_q          # OpenAlex/DOAJ/CT
         # CORE reçoit sa requête dans le CORPS d'un POST JSON : aucune limite d'URL ne la
-        # concerne, elle prend le booléen entier quelle que soit sa longueur, dans les deux
-        # modes, et ses notices sont natives.
-        _core_q, _core_native = (_clean_bool, True) if _clean_bool else (_bool_query, _send_bool)
+        # concerne, elle prend le booléen entier quelle que soit sa longueur. Ses phrases
+        # partent en mots joints par ET (`core_source_query`) : un groupe de phrases seules
+        # lui faisait répondre 0, ou 500 seul. Ses notices sont donc ré-appariées contre la
+        # vraie stratégie (non natives), et la carte montre la forme envoyée.
+        _core_bool = core_source_query(_boolean) if _bool_is_real else ""
+        _core_q, _core_native = (_core_bool, False) if _core_bool else (_bool_query, False)
         _arxiv_q, _arxiv_native = f"all:{_plain_q}", False                # arXiv : syntaxe dédiée
         if _bool_is_real:
             try:
@@ -3659,6 +3663,8 @@ def _run_user_scenario_populate(
             _fallback_queries["doaj"] = _doaj_q
         if "openaire" in _kw_fallback:
             _fallback_queries["openaire"] = _openaire_q
+        if "core" in _kw_fallback and _core_q:
+            _fallback_queries["core"] = _core_q                         # phrases en mots
         logger.info(f"Populate {scenario_id}: requête réduite pour {', '.join(_kw_fallback) or 'aucune source'} "
                     f"(booléen propre de {len(_clean_bool)} caractères, {_url_encoded_len(_clean_bool)} encodés) ; "
                     f"soumis = « {_fallback_q} » ; OpenAIRE = « {_openaire_q} » ; "

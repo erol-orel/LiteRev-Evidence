@@ -276,3 +276,22 @@ def test_what_a_database_returned_stays_from_one_round_to_the_next(scenario):
     fake.oa_records = []
     run(force_live=True)
     assert _linked(conn) == {EPMC_LATER}
+
+
+# ── CORE: a group of phrases alone made it answer 0 ──────────────────────────
+
+def test_core_receives_each_phrase_as_its_words():
+    q = '("risk perception"[tiab] OR "perceived risk"[tiab]) AND (mpox OR "monkey pox") NOT "kitchen pots"'
+    assert S.core_source_query(q) == ("((risk AND perception) OR (perceived AND risk)) AND "
+                                      "(mpox OR (monkey AND pox)) AND NOT (kitchen AND pots)")
+    # Operators spelled inside a phrase, hyphens and slashes never reach CORE as operators.
+    sent = S.core_source_query('("fluids and secretions" OR "SARS-CoV-2" OR "ME/CFS") AND child*')
+    assert '"' not in sent and "-" not in sent and "/" not in sent
+    assert "(fluids AND secretions)" in sent and "(sars AND cov AND 2)" in sent and "(me AND cfs)" in sent
+    assert S.core_source_query("bird flu in farm workers") == ""
+
+
+def test_the_search_re_matches_what_core_returns():
+    import inspect
+    src = inspect.getsource(P._run_user_scenario_populate)
+    assert "_core_q, _core_native = (_core_bool, False) if _core_bool else (_bool_query, False)" in src

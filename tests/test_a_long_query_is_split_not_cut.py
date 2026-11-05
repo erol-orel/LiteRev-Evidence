@@ -215,19 +215,26 @@ def test_an_exhaustive_search_splits_the_strategy_for_every_url_limited_database
     assert set(fake.params("arxiv", "search_query")) == set(split["arxiv"])
     # Leurs notices sont natives : la carte ne les range plus parmi les stratégies dégradées.
     fallback = set(fig.get("keyword_fallback_sources") or [])
-    assert not fallback & {"openalex", "clinicaltrials", "arxiv", "doaj", "core"}, fallback
+    assert not fallback & {"openalex", "clinicaltrials", "arxiv", "doaj"}, fallback
     # OpenAIRE : quatre opérateurs par morceau en demanderaient trop, elle garde sa réduction.
     assert "openaire" in fallback and "openaire" not in split
     assert all(_count_operators(q) <= OPENAIRE_MAX_OPERATORS for q in fake.params("openaire", "search"))
 
 
 def test_core_gets_the_whole_strategy(federation):
+    """The whole strategy, each phrase as its words joined by AND (`core_source_query`):
+    CORE answered 0 to a group of phrases alone. The card names the form it received, and
+    its records are re-matched against the real strategy."""
+    from api.search import core_source_query
     run, fake = federation
-    whole = _clean_boolean(LONG_Q)
+    whole = core_source_query(LONG_Q)
     fig = run()
     core = [p for u, p in fake.posts if "core.ac.uk" in u]
     assert core and all(p.get("q") == whole for p in core), core[:1]
-    assert "core" not in (fig.get("keyword_fallback_sources") or [])
+    assert '"' not in whole
+    assert "core" in (fig.get("keyword_fallback_sources") or [])
+    assert (fig.get("keyword_fallback_queries") or {}).get("CORE") == whole or \
+        (fig.get("keyword_fallback_queries") or {}).get("core") == whole
 
 
 def test_pubmed_always_gets_the_union_and_a_long_one_goes_out_as_post(federation):

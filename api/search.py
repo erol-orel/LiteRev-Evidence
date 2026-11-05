@@ -770,6 +770,61 @@ def _boolean_to_generic(ast, top: bool = True) -> str | None:
     return None
 
 
+#: Words of a phrase that CORE's parser would read as operators: dropped, not quoted.
+_CORE_STOPWORDS = frozenset({"and", "or", "not", "to"})
+
+
+def _boolean_to_core(ast, top: bool = True) -> str | None:
+    """AST booléen -> the query CORE can parse: each PHRASE becomes its words joined by AND,
+    every operator and group kept. PURE.
+
+    CORE's search engine refuses a query made of quoted phrases alone (HTTP 500, "Illegal
+    arguments in query request: abstract is not a searchable field..."), and a long query
+    holding a group of phrases only (a block of synonyms, "risk perception" OR "perceived
+    risk" OR ...) answers 0: measured on 5 November 2026 on the ISS strategies (MPOX and
+    Ebola, 0 records each), when "mpox" alone gave 4,481. A phrase mixed with words passed.
+    Its words joined by AND are the plainest form CORE reads; LiteRev then re-matches
+    CORE's records against the real strategy (`core_native` False), so the phrase's
+    precision is applied to what CORE returns. Words are letters and digits only (a hyphen
+    or a slash would be an operator), two characters at least unless a number, and
+    truncation is not sent."""
+    if ast is None:
+        return None
+    typ = ast[0]
+    if typ == "term":
+        words = [w for w in re.findall(r"[a-z0-9]+", _api_phrase(ast[1]).lower())
+                 if (len(w) >= 2 or w.isdigit()) and w not in _CORE_STOPWORDS]
+        if not words:
+            return None
+        return words[0] if len(words) == 1 else "(" + " AND ".join(words) + ")"
+    if typ == "not":
+        inner = _boolean_to_core(ast[1], top=False)
+        return f"NOT {inner}" if inner else None
+    if typ in ("and", "or"):
+        parts = [p for p in (_boolean_to_core(c, top=False) for c in ast[1]) if p]
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+        body = (" AND " if typ == "and" else " OR ").join(parts)
+        return body if top else "(" + body + ")"
+    return None
+
+
+def core_source_query(boolean: str) -> str:
+    """The query CORE receives for a strategy: its portable form (field tags stripped),
+    exclusions included, rendered by `_boolean_to_core`. "" when the strategy is not a
+    boolean. One function for the search and the plan. PURE."""
+    portable = _portable_boolean(boolean or "")
+    if not (portable and _looks_boolean(portable)):
+        return ""
+    try:
+        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=True)
+    except Exception:                                    # noqa: BLE001
+        return ""
+    return (_boolean_to_core(ast) or "") if ast is not None else ""
+
+
 def _boolean_to_epmc(ast, top: bool = True) -> str | None:
     """AST booléen → la syntaxe d'Europe PMC : celle des autres API (`_boolean_to_generic`),
     mais un MOT tronqué garde son étoile, qu'Europe PMC applique (« transmiss* »), et une
@@ -4169,7 +4224,9 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
             # own PubMed variant when there is one, OR-ed with the portable boolean, as the
             # search sends it (`pubmed_source_query`). Its year bounds and the preprint
             # exclusion are appended per slice at search time (`pubmed_source_term`).
-            sent = pubmed_source_query(boolean, pubmed, widen=widen) if name == "pubmed" else (clean or portable)
+            sent = (pubmed_source_query(boolean, pubmed, widen=widen) if name == "pubmed"
+                    else (core_source_query(boolean) or clean or portable) if name == "core"
+                    else (clean or portable))
             row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
             # A PubMed variant of its own that PubMed cannot read (a quote left open makes the
             # whole query find nothing): said before the search, which checks it against the
