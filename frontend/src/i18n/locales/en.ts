@@ -316,7 +316,8 @@ export const en: Translations = {
     refused: "This key was refused: it is wrong, or it was revoked.",
     noKey: "No key yet?",
     requestLink: "Request an access key",
-    requestNote: "The link opens an email to {email}: say who you are and what you would use LiteRev for.",
+    requestNote: "The link opens an email to {emails}: say who you are and what you would use LiteRev for.",
+    and: " and ",
     requestSubject: "LiteRev access key request",
     requestBody: "Hello,\n\nI would like an access key for LiteRev.\n\nName:\nInstitution:\nWhat I would use it for:\n\nThank you.",
     // Who made a reviewer's write (WP-39), next to the labels the screens show.

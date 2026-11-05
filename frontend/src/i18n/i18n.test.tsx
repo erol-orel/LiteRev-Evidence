@@ -51,7 +51,7 @@ describe("currentLang", () => {
     expect(currentLang()).toBe("en");
   });
 
-  it("falls back to the browser language, then French", () => {
+  it("falls back to the browser language: French for a French browser, English for any other", () => {
     localStorage.setItem(STORAGE_KEY, "de");                     // not a supported value
     const lang = vi.spyOn(navigator, "language", "get");
     lang.mockReturnValue("en-GB");
@@ -59,14 +59,20 @@ describe("currentLang", () => {
     lang.mockReturnValue("fr-CH");
     expect(currentLang()).toBe("fr");
     lang.mockReturnValue("de-DE");
-    expect(currentLang()).toBe("fr");
+    expect(currentLang()).toBe("en");
+    lang.mockReturnValue("it-IT");                               // the ISS team, in Rome
+    expect(currentLang()).toBe("en");
   });
 
-  it("returns French when storage is not accessible", () => {
+  it("reads the browser language when storage is not accessible", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("storage blocked");
     });
+    const lang = vi.spyOn(navigator, "language", "get");
+    lang.mockReturnValue("fr-FR");
     expect(currentLang()).toBe("fr");
+    lang.mockReturnValue("it-IT");
+    expect(currentLang()).toBe("en");
   });
 });
 
