@@ -1966,3 +1966,34 @@ What the tab's API says (`api/terrain.py`), and what it no longer invents:
   used to write it to `~/.cdsapirc` of the service account and leave it there. After the deploy,
   delete that file if it exists, in the home of the account the service runs as
   (`systemctl show -p User literev-api`; an empty `User=` means root, so `/root/.cdsapirc`).
+
+## 29. The database server's disk filled up (4 and 5 November 2026)
+
+**What happened.** On 4 November at 14:55 UTC the disk of `literev-db-01` (CPX32, 160 GB) was
+full: PostgreSQL could no longer write its temporary files (`could not write to file
+"base/pgsql_tmp/...": No space left on device`, from the full-text search worker and the chunk
+backfill), crashed into recovery, and then refused every connection until the disk grew. The
+site answered 500 on every data route for about 18 hours. Nothing was lost: PostgreSQL recovered
+by itself once it had room, and the nightly dump of 02:32 UTC was intact.
+
+**What fixed it.** The owner rescaled `literev-db-01` in the Hetzner console (Power, Shut down;
+Rescale with "CPU and RAM only" UNticked; Power on) to a dedicated type, CCX33 as advised
+(8 dedicated vCPU, 32 GB RAM, 240 GB disk): check the type on the server's page. The bigger
+shared types were refused: the account's limit of shared vCPUs was
+reached (20 of 20), while 8 dedicated vCPUs were free (Hetzner console, Limits). The database
+held 133 GB after the restart (111 GB of `document_chunk`, 11 GB of `literature_document`, 9 GB
+of `document_search`).
+
+**What was done on the app server.** While the database was down, `LEXICAL_WORKER_ON_STARTUP=0`
+and `ENRICHMENT_WORKER_ON_STARTUP=0` in `/etc/literev-api.env` kept the two growing workers from
+starting with the API; they were put back to 1 once the disk had room (copies of the file
+before each change: `/root/literev-api.env.before-*`). Two searches were cut at their full-text step
+by the outage; a restart marks such runs interrupted (or relaunches those of a scenario created
+less than 48 hours ago): relaunch the others from their card.
+
+**What to watch.** The app server cannot see the database server's disk. Read it in the Hetzner
+console (the server's Graphs, Disk), or compare the database size with the disk:
+`SELECT pg_size_pretty(pg_database_size(current_database()))` (with a 240 GB disk, keep 40 GB
+free for WAL and temporary files). The full texts grow it most: plan the next step (a bigger
+type after a limit increase, or a Hetzner volume for the data) before 200 GB. Hetzner's own
+daily backup of `literev-db-01` is still to be enabled (the server's Backups tab).
