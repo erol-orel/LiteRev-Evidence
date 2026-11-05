@@ -18,6 +18,8 @@
 //   DEMO_BASE_URL     a deployment to film, read-only (default: the local preview)
 //   DEMO_API_KEY      admin key put in the browser, so write controls are shown (local demo
 //                     only: never on a deployment)
+//   DEMO_READ_ONLY_KEY the only key the browser gets on a deployment: a read-only user key,
+//                     refused every write by the server, checked by scripts/demo_video.py
 //   DEMO_SYNTHETIC    1 when the corpus is the synthetic demo corpus (badge on every frame)
 //   DEMO_STRICT       1 to fail on a scene that breaks instead of skipping it
 //   DEMO_SCENES       comma-separated scene ids to record only those (while editing)
@@ -57,8 +59,9 @@ const SCENE_ORDER = BOARD.order;
 const OUT = path.resolve(process.env.DEMO_OUT ?? "demo-out");
 const SCENARIO_ID = process.env.DEMO_SCENARIO_ID ?? "usr-deadbeef0001";
 const REMOTE = Boolean(process.env.DEMO_BASE_URL);
-/** Never a key in the browser of a deployment: the tour only reads there. */
-const API_KEY = REMOTE ? "" : process.env.DEMO_API_KEY ?? "";
+/** On a deployment, a read-only key only (every route needs a key since 31 October 2026, and
+ *  the server refuses this one every write): the tour only reads there. */
+const API_KEY = REMOTE ? process.env.DEMO_READ_ONLY_KEY ?? "" : process.env.DEMO_API_KEY ?? "";
 const SYNTHETIC = process.env.DEMO_SYNTHETIC === "1";
 const STRICT = process.env.DEMO_STRICT === "1";
 const ONLY = (process.env.DEMO_SCENES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -124,7 +127,8 @@ let FACTS: Facts = { records: null, sources: null, total: null, relevant: null, 
 /** A GET of the API, as the page makes it (same origin, /api). Null when it fails. */
 async function getJson(page: Page, p: string): Promise<unknown> {
   try {
-    const r = await page.request.get(`/api${p}`, { timeout: 90_000 });
+    const headers: Record<string, string> = API_KEY ? { "X-API-Key": API_KEY } : {};
+    const r = await page.request.get(`/api${p}`, { timeout: 90_000, headers });
     return r.ok() ? await r.json() : null;
   } catch {
     return null;

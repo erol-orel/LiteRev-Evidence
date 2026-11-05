@@ -16,8 +16,8 @@ the files are not committed twice.
 
 The video is code. A script drives the real interface in a browser, takes the
 screenshots, frames and captions them, and encodes the result, with a voice reading each
-scene when a text-to-speech key is given. When the interface changes, run it again and
-the video follows.
+scene when a text-to-speech key is given. It runs again after every deploy, so the
+video follows the interface (below).
 
 ## What it shows
 
@@ -78,10 +78,13 @@ the next recording films them.
 
 The tour never changes the site it films:
 
-- **No key in the browser.** With `--base-url`, the script gives the browser no key, so it
-  can write nothing. Since 31 October 2026 every route needs a key, reads included, so the
-  live site now shows its access key screen to the tour: filming it waits for a read-only
-  key (docs/ops-runbook.md, section 22). The local demo is not affected.
+- **A read-only key in the browser, never another.** Since 31 October 2026 every route
+  needs a key, reads included. With `--base-url`, the browser gets `DEMO_READ_ONLY_KEY`, a
+  read-only user key (docs/ops-runbook.md, section 22): the server refuses it every write,
+  and every read that would start paid work serves what is stored instead. Before filming,
+  the script checks that the key is one: a write it sends to a path no route has must come
+  back refused as read-only (a key that may write stops the run there), and the key must see
+  the scenario. The admin key of the local demo never reaches a deployment.
 - **A guard on every request.** In the browser, every request to the API that is not a
   GET is aborted, and so is a GET that forces a recomputation. The few GETs that compute
   and store their result when their cache is cold are aborted too (recommended actions,
@@ -99,30 +102,60 @@ The tour never changes the site it films:
 Every screen the tour opens is shown as it is, so choose a scenario whose content may be
 published.
 
-## Make it again
+## After every deploy, by itself
 
-The site's video, from the **Demo video** workflow (`.github/workflows/demo-video.yml`):
-run it from the Actions tab with
+When **CI / Deploy** has deployed a push to main, the **Demo video** workflow
+(`.github/workflows/demo-video.yml`) films the live site again, read-only, with the tour of
+the commit just deployed, and puts the six files on the site: the next opening of the video
+plays the new one. Nobody has to run anything; the video follows the interface.
+
+- **What it needs**, two secrets of the GitHub environment "production": `DEMO_READ_ONLY_KEY`
+  and `DEMO_TTS_API_KEY` (the narration, below). To make the first: open the app with
+  `#admin`, section "Users and keys", name "Demo tour", tick **Read only**, "Issue a key",
+  copy it; in "Who sees each scenario", give HPAI_last (`usr-b1e16a5d9c38`) to "Demo tour";
+  then in GitHub, Settings, Environments, production, "Add environment secret", name
+  `DEMO_READ_ONLY_KEY`, paste. Without either secret the run ends on a notice that says which
+  is missing, and the site keeps the video it plays: no failure, no mail.
+- **What it films**: HPAI_last, or the scenario of the repository variable
+  `DEMO_SCENARIO_ID`.
+- **What stops it**: a deploy that failed or was not a push to main films nothing; a newer
+  deploy cancels the recording of the one before; a language that films fewer than 16 of
+  the 28 screens (French skips up to six whose content is not generated in French yet)
+  fails the run, and nothing goes out.
+- **Where it goes** (the "publish" job, `scripts/demo_publish.sh` on the server): to
+  `/var/lib/literev-demo`, kept across deploys (deploy.sh copies those files over the ones the
+  build took from `docs/demo/`, older), and next to the site under `/demo/`, each file
+  replaced in one rename. The site serves `/demo/` without a cache. The job holds the deploy's
+  SSH key and nothing else: it takes the files from the render job's artifact, and never sees
+  the narration key nor the tour's.
+- **What it does not do**: commit the files. `docs/demo/` (the copy the README links to) moves
+  only when the workflow is started by hand with `commit`: a video committed on every deploy
+  would add 40 MB to the repository each time.
+
+## Make it again, by hand
+
+From the Actions tab, run the **Demo video** workflow with
 
 - `base_url`: `https://literev-scenario.com` (empty: the local demo on its synthetic
   corpus, below);
 - `scenario`: `usr-b1e16a5d9c38`;
 - `commit`: ticked to put the six files (`literev-demo-{en,fr}.{mp4,vtt,jpg}`) into
-  `docs/demo/` on the branch the workflow was started on.
+  `docs/demo/` on the branch the workflow was started on;
+- `publish`: ticked to put them on the site at once, as after a deploy (started from main).
 
 The render job records and encodes both languages (about twenty minutes, an hour at
 most); the narration key reaches its render step only. The commit is a job of its own,
 with the only write token: it takes the files from the render job's artifact, never sees
 the narration key, and pushes as `github-actions[bot]`. A push made with the workflow's
-token starts no other workflow, so the site plays the new video after the next deploy.
-Without `commit`, download the videos from the run's artifacts.
+token starts no other workflow. With `publish`, the site plays the new video at once.
+Without either, download the videos from the run's artifacts.
 
 By hand, with Node and `npm ci` done in `frontend/`, a Playwright Chromium
 (`npx playwright install chromium` in `frontend/`), `ffmpeg` and `Pillow`:
 
 ```bash
-python3 scripts/demo_video.py --base-url https://literev-scenario.com --scenario usr-b1e16a5d9c38 \
-    --lang en --lang fr
+DEMO_READ_ONLY_KEY=lrk_... python3 scripts/demo_video.py --base-url https://literev-scenario.com \
+    --scenario usr-b1e16a5d9c38 --lang en --lang fr
 ```
 
 writes `docs/demo/literev-demo-<lang>.mp4` with its `.vtt` subtitles and its `.jpg`
