@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
@@ -100,6 +100,19 @@ describe("ExtractionSection progress", () => {
     expect(said).not.toContain("OpenAI");
     // The sentence that asked to start it again after midnight is not shown beside it.
     expect(screen.queryByText(/start it again after midnight/)).toBeNull();
+  });
+
+  it("reads the status again after the resume time, so a page left open sees the run start", async () => {
+    const timers = vi.spyOn(window, "setTimeout");
+    show({ request: { requested_at: null, stop: "failures", reason: null, resume_at: null, remaining: 10,
+      resumes: 1, max_resumes: 5, gave_up: false } });
+    await screen.findByTestId("extraction-request");
+    const look = timers.mock.calls.find(([, ms]) => ms === 75_000);
+    expect(look).toBeTruthy();
+    fetchExtractionStatus.mockResolvedValue({ ...STATUS, running: true, request: null,
+      job: { total: 390, done: 1, failed: 0, phase: "extraction" } });
+    await act(async () => { (look![0] as () => void)(); });
+    expect(await screen.findByText(E.runningLabel.replace("{done}", "1").replace("{total}", "390"))).toBeInTheDocument();
   });
 
   it("stops a request carried to its end on demand", async () => {

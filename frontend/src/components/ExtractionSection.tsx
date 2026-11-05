@@ -27,6 +27,10 @@ import { pollJob } from "../lib/poll";
 
 const PAGE = 100;
 const POLL_MS = 4000;
+/** After a request's resume time, the server's worker looks every minute: read the status again
+ *  a little after that, and never wait more than half an hour between two reads. */
+const RESUME_LOOK_MS = 75_000;
+const RESUME_LOOK_MAX_MS = 30 * 60_000;
 
 /** Structured extraction: what each relevant paper reports, in the review template's shape,
  *  with the exact quote behind every value. Counts always say out of how many papers. */
@@ -123,6 +127,21 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
     return () => job.cancel();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- t: the notice reads the language of the moment; a change of language does not restart the poll
   }, [running, scenarioId, reload]);
+
+  // A request waiting to resume: the server starts it again by itself (at `resume_at`, or at its
+  // next look, every minute), so a page left open reads the status once more a little after
+  // that moment, at most every 30 minutes; the poll above takes over when the run has started.
+  const awaitingResume = !!status && !status.running && requestActive(status);
+  const resumeAt = status?.request?.resume_at ?? null;
+  React.useEffect(() => {
+    if (!awaitingResume) return;
+    const at = resumeAt ? new Date(resumeAt).getTime() : 0;
+    const delay = Math.min(Math.max(at - Date.now(), 0) + RESUME_LOOK_MS, RESUME_LOOK_MAX_MS);
+    const id = window.setTimeout(() => {
+      fetchExtractionStatus(scenarioId).then(setStatus).catch(() => undefined);
+    }, delay);
+    return () => window.clearTimeout(id);
+  }, [awaitingResume, resumeAt, status, scenarioId]);
 
   const run = async (retryGivenUp = false, rereadFulltext = false) => {
     if (!status) return;
