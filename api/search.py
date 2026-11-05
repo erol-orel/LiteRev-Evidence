@@ -230,13 +230,29 @@ def _strip_field_tags(query: str) -> str:
 
     Un terme dont le tag n'est pas un champ de texte (`_NON_CONTENT_TAGS` : type de
     publication, date, langue...) part AVEC son tag, et la requête est renettoyée pour
-    rester bien formée. Sans unité de ce genre, la sortie est strictement celle d'avant."""
+    rester bien formée. Sans unité de ce genre, la sortie est strictement celle d'avant.
+
+    Des crochets DANS une phrase entre guillemets font partie du nom, pas un tag :
+    « "benzo[a]pyrene" » devenait « "benzo pyrene" », que PubMed trouve 20 fois contre
+    15 454 (mesuré le 5 novembre 2026), et que la correspondance locale ne trouvait pas
+    dans un texte qui écrit « benzo[a]pyrene »."""
     q = query or ""
     if not _NON_CONTENT_UNIT_RE.search(q):
-        return re.sub(r"\[[^\]]*\]", " ", q)
+        return _strip_tags_outside_phrases(q)
     q = _NON_CONTENT_UNIT_RE.sub(" ", q)
     q = re.sub(r"(?<!\S):(?!\S)", " ", q)                 # la borne « : » d'une plage de dates
-    return _tidy_boolean_operators(re.sub(r"\[[^\]]*\]", " ", q))
+    return _tidy_boolean_operators(_strip_tags_outside_phrases(q))
+
+
+def _strip_tags_outside_phrases(q: str) -> str:
+    """Chaque `[...]` remplacé par une espace, hors des phrases entre guillemets. PUR."""
+    out, last = [], 0
+    for m in re.finditer(r'"[^"]*"', q):
+        out.append(re.sub(r"\[[^\]]*\]", " ", q[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(re.sub(r"\[[^\]]*\]", " ", q[last:]))
+    return "".join(out)
 
 
 class _BooleanTerm(str):
@@ -747,6 +763,37 @@ def _boolean_to_generic(ast, top: bool = True) -> str | None:
     return None
 
 
+def _boolean_to_epmc(ast, top: bool = True) -> str | None:
+    """AST booléen → la syntaxe d'Europe PMC : celle des autres API (`_boolean_to_generic`),
+    mais un MOT tronqué garde son étoile, qu'Europe PMC applique (« transmiss* »), et une
+    PHRASE n'en porte jamais. Mesuré sur son API le 5 novembre 2026 : « "household
+    contact*" » rend 6 076 notices, exactement « "household contact" », quand « "household
+    contacts" » en rend 14 078 : l'étoile d'une phrase est ignorée, et elle alourdit la
+    requête que leur moteur doit finir en dix secondes (cf. EPMC_MAX_QUERY_CHARS).
+    Les exclusions restent (« AND NOT »). PUR/testable."""
+    if ast is None:
+        return None
+    typ = ast[0]
+    if typ == "term":
+        _t = _api_phrase(ast[1])
+        if not _t:
+            return None
+        if _api_needs_quotes(_t):
+            return f'"{_t}"'
+        trunc = (getattr(ast[1], "raw", "") or str(ast[1])).endswith("*")
+        return f"{_t}*" if trunc else _t
+    if typ == "not":
+        inner = _boolean_to_epmc(ast[1], top=False)
+        return f"NOT {inner}" if inner else None
+    if typ in ("and", "or"):
+        parts = [_boolean_to_epmc(c, top=False) for c in ast[1]]
+        if any(p is None for p in parts):
+            return None
+        body = (" AND " if typ == "and" else " OR ").join(parts)
+        return body if top else "(" + body + ")"
+    return None
+
+
 def _clean_boolean(portable: str) -> str:
     """Le booléen ENTIER, exclusions comprises, dans la syntaxe propre que les API
     acceptent dans une URL : AND/OR/NOT en capitales, phrases entre guillemets, un seul
@@ -862,6 +909,23 @@ OPENALEX_SPLIT_MAX_PARTS = 24
 #: Combien de fois un morceau refusé est recoupé en deux : 60 opérateurs en 8 morceaux d'environ
 #: 8 au bout de trois coupes, et un refus qui tient à autre chose (un filtre) n'insiste pas.
 OPENALEX_BISECT_DEPTH = 3
+
+#: Europe PMC answers 503 ("Search service is temporarily unavailable") after about ten
+#: seconds when its engine cannot finish a query, in a URL as in a POST body. Measured on 5
+#: November 2026 with review strategies shaped like the partners' (PubMed tags stripped,
+#: about a hundred terms, truncations): 4,421 characters answered, 4,725 did not, and with
+#: wildcards left inside phrases the limit fell under 3,700; under load the same 1,600
+#: character strategy answered once and failed once. That is why the MPOX and Ebola
+#: scenarios read `europepmc: 0` and `preprints: 0`. A strategy longer than this is sent
+#: in parts whose union is the strategy (`europepmc_source_parts`), and a part Europe PMC
+#: still cannot finish is halved at search time (`EPMC_BISECT_DEPTH`).
+EPMC_MAX_QUERY_CHARS = 1500
+#: More parts than the URL-carried sources: a review strategy of four concept blocks splits
+#: into eight parts at this length.
+EPMC_SPLIT_MAX_PARTS = 24
+#: How many times a part that Europe PMC cannot finish (a 5xx or a timeout at its first
+#: page, after the retries) is halved and asked again.
+EPMC_BISECT_DEPTH = 2
 
 
 def _halves(children: list) -> list:
@@ -1792,7 +1856,8 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
                                    kept_reviewed_links: int = 0,
                                    kept_added_links: int = 0,
                                    year_slices: dict | None = None,
-                                   year_slices_capped: dict | None = None) -> dict[str, Any]:
+                                   year_slices_capped: dict | None = None,
+                                   query_fallbacks: dict | None = None) -> dict[str, Any]:
     """Chiffres PRISMA 2020 de l'étape « identification », calculés à partir de ce qu'une
     recherche a RÉELLEMENT ramené - et non du corpus déjà dédupliqué.
 
@@ -1887,6 +1952,10 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
     year_slices_capped     : parmi elles, les tranches d'une seule année qui en annonçaient
                              encore plus de 10 000, et ce qu'elles annonçaient : seules leurs
                              10 000 plus pertinentes ont pu être lues.
+    query_fallbacks        : les sources lues avec une autre forme de la stratégie parce que
+                             la leur ne trouvait rien, ou moins que la stratégie générale seule
+                             (PubMed, quand la variante est celle du modèle) :
+                             {source: {why, detail, first, first_found, sent, found}}.
 
     PRISMA 2020 : identifiés → doublons retirés → (retirés pour d'autres raisons) →
     passés au screening. « Autres raisons » ici : préprint quand la recherche les exclut,
@@ -2032,6 +2101,13 @@ def _prisma_identification_figures(records_by_source: dict, unique_records: int,
                         for k, v in (year_slices or {}).items() if v},
         "year_slices_capped": {_source_label(k): {str(y): int(n) for y, n in (v or {}).items()}
                                for k, v in (year_slices_capped or {}).items() if v},
+        "query_fallbacks": {_source_label(k): {"why": str(v.get("why") or ""),
+                                               "detail": str(v.get("detail") or "")[:200],
+                                               "first": str(v.get("first") or ""),
+                                               "first_found": int(v.get("first_found") or 0),
+                                               "sent": str(v.get("sent") or ""),
+                                               "found": int(v.get("found") or 0)}
+                            for k, v in (query_fallbacks or {}).items() if isinstance(v, dict) and v},
         "duplicate_records_across_sources": across,
         "duplicate_rows_in_database": rows,
         "duplicates_removed": duplicates,
@@ -3822,6 +3898,44 @@ def pubmed_source_query(boolean: str, pubmed: str | None = None) -> str:
     return pm
 
 
+def pubmed_fallback_query(boolean: str) -> str:
+    """The query PubMed reads instead when the strategy the MODEL wrote for it finds less
+    than this one alone (`_fetch_pubmed`): the general strategy, rendered from its tree, so its
+    quotes and parentheses are balanced whatever the model wrote, without PubMed's field
+    tags (every term goes through PubMed's automatic term mapping, in all fields), single
+    words keeping their truncation. A model's variant with one unbalanced quote turns the
+    rest of the string into one phrase PubMed does not know, and the OR with the portable
+    boolean (`pubmed_source_query`) sits inside that same string. "" when the strategy is not
+    a boolean. PURE."""
+    portable = " ".join(_strip_field_tags(boolean or "").split())
+    if not (portable and _looks_boolean(portable)):
+        return ""
+    try:
+        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=True)
+    except Exception:                                        # noqa: BLE001 - no fallback then
+        return ""
+    return (_boolean_to_epmc(ast) or "") if ast is not None else ""
+
+
+def pubmed_variant_problem(query: str) -> str:
+    """What makes a PubMed query unreadable as written, or "": a double quote left open
+    (PubMed then pairs every later quote with the wrong one, and finds nothing),
+    parentheses that do not close, typographic quotes PubMed does not read as quotes.
+    Parentheses inside a phrase do not count. PURE."""
+    q = query or ""
+    if any(c in q for c in "\u201c\u201d\u00ab\u00bb"):
+        return "typographic quotes"
+    if q.count('"') % 2:
+        return "unbalanced double quote"
+    depth = 0
+    for part in re.split(r'"[^"]*"', q):
+        for c in part:
+            depth += 1 if c == "(" else -1 if c == ")" else 0
+            if depth < 0:
+                return "unbalanced parentheses"
+    return "unbalanced parentheses" if depth else ""
+
+
 def pubmed_source_term(base: str, lo: int | None = None, hi: int | None = None,
                        no_preprints: bool = False) -> str:
     """The term of one PubMed esearch: `base` (`pubmed_source_query`) within the years
@@ -3839,6 +3953,34 @@ def europepmc_source_query(boolean: str, no_preprints: bool = False) -> str:
     from .sources import epmc_query  # lazy: sources is loaded after this module
     q = epmc_query(boolean)
     return f"({q}) NOT SRC:PPR" if no_preprints else q
+
+
+def europepmc_source_parts(boolean: str) -> list[str]:
+    """The queries Europe PMC receives instead of `europepmc_source_query` when that one is
+    longer than EPMC_MAX_QUERY_CHARS: the strategy split with `_boolean_to_epmc` into
+    queries of at most that length whose UNION is the strategy, exclusions kept on each.
+    One query when the strategy fits once rendered that way (duplicates folded, wildcards
+    out of the phrases); [] when the query fits as it is, or when no split fits in
+    EPMC_SPLIT_MAX_PARTS (the search then sends it whole and halves what Europe PMC cannot
+    finish). Without the preprint restriction or exclusion, which the search wraps around
+    each part (`epmc_wrap`). PURE."""
+    from .sources import epmc_query  # lazy: sources is loaded after this module
+    if len(epmc_query(boolean)) <= EPMC_MAX_QUERY_CHARS:
+        return []
+    # Read as the search reads it (single-quoted phrases, orphan parentheses), tags out.
+    portable = _portable_boolean(boolean or "")
+    if not (portable and _looks_boolean(portable)):
+        return []
+    return _split_boolean(portable, EPMC_MAX_QUERY_CHARS, render=_boolean_to_epmc,
+                          max_parts=EPMC_SPLIT_MAX_PARTS)
+
+
+def epmc_wrap(query: str, preprints: bool = False, no_preprints: bool = False) -> str:
+    """One Europe PMC query as a facet sends it: restricted to the preprint servers for the
+    preprint facet, without them when the filters exclude preprints. PURE."""
+    if preprints:
+        return f"({query}) AND (SRC:PPR)"
+    return f"({query}) NOT SRC:PPR" if no_preprints else query
 
 
 def openalex_source_query(boolean: str, plain: str | None = None) -> dict:
@@ -3927,14 +4069,26 @@ def live_source_queries(boolean: str, pubmed: str | None = None, filters: dict |
                                     + ("this reduced form, under OpenAlex's operator cap" if short
                                        else "the keywords"))}
     out["Crossref"] = {"query": plain, "how": "keywords", "note": "this API reads free text, never a boolean"}
-    out["EuropePMC"] = {"query": europepmc_source_query(boolean, no_preprints) if boolean else plain,
-                        "how": "whole", "preprints_excluded": no_preprints}
+    # Europe PMC: its query, or, when the search sends the strategy in parts (its engine
+    # cannot finish a longer one, `EPMC_MAX_QUERY_CHARS`), the reduced form under that length,
+    # since a preview runs one query and the whole one would come back 503.
+    epmc, epmc_how, epmc_note = (europepmc_source_query(boolean) if boolean else plain), "whole", None
+    epmc_parts = europepmc_source_parts(boolean) if boolean else []
+    if len(epmc_parts) == 1:
+        epmc = epmc_parts[0]
+    elif epmc_parts:
+        short = _shorten_boolean(portable, EPMC_MAX_QUERY_CHARS, render=_boolean_to_epmc)
+        epmc, epmc_how = short or plain, "parts"
+        epmc_note = (f"the search sends the whole boolean in {len(epmc_parts)} parts; a preview runs "
+                     f"one query, so it sends " + ("this reduced form" if short else "the keywords"))
+    out["EuropePMC"] = {"query": epmc_wrap(epmc, no_preprints=no_preprints) if boolean else plain, "how": epmc_how,
+                        "preprints_excluded": no_preprints, **({"note": epmc_note} if epmc_note else {})}
     if no_preprints:
         out["Preprints"] = {"query": "", "how": "skipped", "note": "the filters exclude preprints"}
     else:
         # The facet of the search: Europe PMC's query, restricted to its preprint collection.
-        out["Preprints"] = {"query": f"({europepmc_source_query(boolean) if boolean else plain}) AND (SRC:PPR)",
-                            "how": "whole"}
+        out["Preprints"] = {"query": epmc_wrap(epmc, preprints=True), "how": epmc_how,
+                            **({"note": epmc_note} if epmc_note else {})}
     return out
 
 
@@ -3979,11 +4133,32 @@ def source_query_plan(boolean: str, pubmed: str | None = None) -> list[dict]:
             # exclusion are appended per slice at search time (`pubmed_source_term`).
             sent = pubmed_source_query(boolean, pubmed) if name == "pubmed" else (clean or portable)
             row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
+            # A PubMed variant of its own that PubMed cannot read (a quote left open makes the
+            # whole query find nothing): said before the search, which checks it against the
+            # general strategy alone when the model wrote it (`_fetch_pubmed`).
+            _problem = (pubmed_variant_problem(pubmed) if name == "pubmed" and pubmed
+                        and pubmed.strip() != (boolean or "").strip() else "")
+            if _problem:
+                row["note"] = (f"the PubMed variant cannot be read as written ({_problem}): PubMed would find nothing or "
+                               f"too little; a model-written variant is replaced by the general "
+                               f"strategy when that alone finds more")
         elif carriage == "body_above":
-            sent = europepmc_source_query(boolean)
-            enc = _url_encoded_len(sent)
-            row.update(how="body" if enc > EPMC_POST_ABOVE_ENCODED else "whole",
-                       encoded=enc, limit_value=EPMC_POST_ABOVE_ENCODED, sent=[sent])
+            # Above EPMC_MAX_QUERY_CHARS, Europe PMC's engine cannot finish the query in
+            # time and answers 503, in a body as in a URL: the search sends the parts.
+            whole = europepmc_source_query(boolean)
+            parts = europepmc_source_parts(boolean)
+            if len(parts) > 1:
+                # Measured in characters against its limit, like DOAJ's.
+                row.update(how="parts", encoded=len(whole), limit_value=EPMC_MAX_QUERY_CHARS,
+                           parts=len(parts), sent=parts)
+            else:
+                sent = parts[0] if parts else whole
+                enc = _url_encoded_len(sent)
+                row.update(how="body" if enc > EPMC_POST_ABOVE_ENCODED else "whole",
+                           encoded=enc, limit_value=EPMC_POST_ABOVE_ENCODED, sent=[sent])
+                if not parts and len(whole) > EPMC_MAX_QUERY_CHARS:
+                    row["note"] = ("too long for Europe PMC to finish in one query and no split "
+                                   "fits: sent whole, and halved if Europe PMC refuses it")
         elif carriage == "operators":
             # OpenAIRE's query is ALWAYS compiled by `_shorten_boolean`, which also drops
             # the exclusions, or replaced by the split when one exists: the search never

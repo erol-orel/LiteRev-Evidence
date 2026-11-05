@@ -710,10 +710,17 @@ def test_the_plan_and_the_panel_show_what_the_populate_sends(populate, monkeypat
         portable = " ".join(S._strip_field_tags(BOOLEAN).split())
         assert plan["pubmed"]["sent"] == [f"({BOOLEAN}) OR ({portable})"]
 
-    # Europe PMC: one query, the plan's (no filters there) and the panel's.
+    # Europe PMC: the plan's queries (no filters there), the strategy whole or, too long for
+    # its engine to finish, in parts (`europepmc_source_parts`); the panel's when it is one.
     epmc = {q for q in wire.sent("ebi.ac.uk", "query") + wire.sent("europepmc", "query")
             if not q.endswith("AND (SRC:PPR)")}
-    assert epmc == {live["EuropePMC"]["query"]} == {S.europepmc_source_query(planned, no_pp)}, epmc
+    epmc_queries = S.europepmc_source_parts(planned) or [S.europepmc_source_query(planned)]
+    assert epmc == {S.epmc_wrap(p, no_preprints=no_pp) for p in epmc_queries}, epmc
+    if len(epmc_queries) == 1:
+        assert epmc == {live["EuropePMC"]["query"]}
+    else:
+        assert live["EuropePMC"]["how"] == "parts" and "parts" in live["EuropePMC"]["note"]
+        assert len(live["EuropePMC"]["query"]) <= S.EPMC_MAX_QUERY_CHARS
     if not no_pp:
         assert epmc == set(plan["europepmc"]["sent"])
 
