@@ -1666,6 +1666,14 @@ copyQuery: "Copy",
       statThreshold: "Threshold",
       tooltipConnections: "connections",
     },
+    /** Each reviewer's screening decisions, side by side (api/screening_export.py): a file
+     *  for a public deposit, reached from the Double-blind sub-tab and the corpus Export menu. */
+    decisionsExport: {
+      title: "Each reviewer's decisions (CSV / XLSX)",
+      note: "Reviewers are coded Reviewer 1, 2...; for a public deposit. No abstracts.",
+      csv: "Each reviewer's decisions (CSV)",
+      xlsx: "Each reviewer's decisions (XLSX)",
+    },
     doubleBlind: {
       loading: "Loading double-blind screening...",
       title: "Double-Blind Screening",

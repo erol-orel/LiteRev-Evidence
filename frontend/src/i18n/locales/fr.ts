@@ -1666,6 +1666,14 @@ copyQuery: "Copier",
       statThreshold: "Seuil",
       tooltipConnections: "connexions",
     },
+    /** Each reviewer's screening decisions, side by side (api/screening_export.py): a file
+     *  for a public deposit, reached from the Double-blind sub-tab and the corpus Export menu. */
+    decisionsExport: {
+      title: "Les décisions de chaque relecteur (CSV / XLSX)",
+      note: "Les relecteurs sont codés Relecteur 1, 2... ; pour un dépôt public. Sans les résumés.",
+      csv: "Les décisions de chaque relecteur (CSV)",
+      xlsx: "Les décisions de chaque relecteur (XLSX)",
+    },
     doubleBlind: {
       loading: "Chargement du screening double-aveugle...",
       title: "Screening Double-Aveugle",

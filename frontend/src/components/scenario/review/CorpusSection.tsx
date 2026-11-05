@@ -12,7 +12,7 @@ import {
   errorText, fetchScenarioCorpus, appendCorpusPage, importDecisions, previewDecisions,
   undoDecisionImport, uploadScenarioPapers, type ImportDecisionsReport, type ImportDecisionsResult,
   type UploadPapersReport, getRerankStatus, exportRelevantArticles, type ScenarioCorpus,
-  type CorpusCounts,
+  type CorpusCounts, screeningDecisionsExportUrl,
 } from "../../../lib/api";
 import { pollJob } from "../../../lib/poll";
 import { useResourceCache } from "../../../lib/scenarioResource";
@@ -43,8 +43,9 @@ const CORPUS_SCORING_POLL_MS = 4000;
 // The pause in typing (or in moving the threshold slider) after which the list is read.
 const CORPUS_SEARCH_DEBOUNCE_MS = 300;
 
-/** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md. */
-function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; threshold?: number }) {
+/** "Export…" select: the relevant articles as csv, xlsx, ris, bibtex, json or md, and each
+ *  reviewer's decisions (CSV or XLSX, reviewers coded), in a group that says what that file is. */
+export function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; threshold?: number }) {
   const { t } = useI18n();
   return (
     <SubsetExportMenu
@@ -52,6 +53,13 @@ function RelevantExportMenu({ scenarioId, threshold }: { scenarioId: string; thr
       // Le seuil EN COURS (curseur), pas celui enregistré : sinon le fichier décrivait un
       // autre corpus que le compteur affiché juste à côté.
       run={format => exportRelevantArticles(scenarioId, format, { threshold })}
+      extras={{
+        label: t("scenarioDetail.decisionsExport.note"),
+        items: (["csv", "xlsx"] as const).map(f => ({
+          key: `screening-decisions-${f}`, label: t(`scenarioDetail.decisionsExport.${f}`),
+          href: screeningDecisionsExportUrl(scenarioId, f),
+        })),
+      }}
     />
   );
 }

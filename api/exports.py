@@ -429,6 +429,20 @@ _XLSX_WIDTHS = {"title": 60, "authors": 40, "journal": 28, "abstract": 80, "url"
                 "pico_outcome": 30}
 
 
+def xlsx_cell(ws, value: Any) -> Any:
+    """`value` as a cell of the write-only sheet `ws` can hold it: forbidden control characters
+    dropped (`_xlsx_safe`), and a string that starts with "=" kept as text. openpyxl records
+    such a string as a FORMULA: the cell stays text, shown as is and never evaluated (audit
+    A8-34)."""
+    value = _xlsx_safe(value)
+    if isinstance(value, str) and value.startswith("="):
+        from openpyxl.cell import WriteOnlyCell
+        cell = WriteOnlyCell(ws, value=value)
+        cell.data_type = "s"
+        return cell
+    return value
+
+
 def write_xlsx(rows: Iterable[dict], out, sheet_title: str = "Relevant articles",
                provenance: list[str] | None = None) -> int:
     """The workbook of `rows`, written to the file object `out` in openpyxl's write-only
@@ -436,7 +450,6 @@ def write_xlsx(rows: Iterable[dict], out, sheet_title: str = "Relevant articles"
     written inline, so the memory held does not grow with the rows (WP-19, audit A7-18).
     Returns the number of rows written. Pure but for the temporary files."""
     from openpyxl import Workbook
-    from openpyxl.cell import WriteOnlyCell
     from openpyxl.utils import get_column_letter
     wb = Workbook(write_only=True)
     # Un titre de feuille refuse aussi []:*?/\ ; le nom du scénario peut en porter.
@@ -447,19 +460,9 @@ def write_xlsx(rows: Iterable[dict], out, sheet_title: str = "Relevant articles"
     ws.freeze_panes = "A2"
     ws.append(list(EXPORT_COLUMNS))
 
-    def _cell(value: Any) -> Any:
-        value = _xlsx_safe(value)
-        if isinstance(value, str) and value.startswith("="):
-            # openpyxl enregistre une chaîne qui commence par « = » comme une FORMULE : la
-            # cellule reste du texte, affiché tel quel et jamais évalué (audit A8-34).
-            cell = WriteOnlyCell(ws, value=value)
-            cell.data_type = "s"
-            return cell
-        return value
-
     n = 0
     for r in rows:
-        ws.append([_cell(r.get(k)) for k in EXPORT_COLUMNS])
+        ws.append([xlsx_cell(ws, r.get(k)) for k in EXPORT_COLUMNS])
         n += 1
     ws.auto_filter.ref = f"A1:{get_column_letter(len(EXPORT_COLUMNS))}{n + 1}"
     # La provenance sur sa propre FEUILLE : en l'écrivant au-dessus du tableau, on
@@ -681,6 +684,19 @@ def _export_columns_sql(design: str = "d.study_design", include_abstract: bool =
             f" d.pmid, d.source, d.url, d.keywords, d.language")
 
 
+def open_snapshot():
+    """A connection whose reads all see ONE snapshot (REPEATABLE READ), ended by the server
+    after EXPORT_IDLE_IN_TRANSACTION_S idle in its transaction. The caller closes it."""
+    conn = engine.connect().execution_options(isolation_level="REPEATABLE READ")
+    try:
+        conn.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = "
+                          f"'{int(EXPORT_IDLE_IN_TRANSACTION_S)}s'"))
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 class SnapshotRows:
     """The rows of one file, and their number, read in ONE snapshot (REPEATABLE READ): the
     count goes in the `X-Article-Count` header, the JSON `meta` and the Markdown heading
@@ -705,10 +721,8 @@ class SnapshotRows:
         counts = ", ".join(["COUNT(*) AS n"] + [f"COUNT(*) FILTER (WHERE {pred}) AS {name}"
                                                  for name, pred in (extra_counts or {}).items()])
         self._params = params
-        self._conn = engine.connect().execution_options(isolation_level="REPEATABLE READ")
+        self._conn = open_snapshot()
         try:
-            self._conn.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = "
-                                    f"'{int(EXPORT_IDLE_IN_TRANSACTION_S)}s'"))
             got = self._conn.execute(text(f"SELECT {counts} {_EXPORT_FROM} WHERE {where}"),
                                      params).mappings().first() or {}
             self.counts = {k: int(v or 0) for k, v in dict(got).items()}
@@ -842,9 +856,16 @@ def _xlsx_response(rows: Iterable[dict], title: str, provenance: list[str], head
     disk), the rows read to their end and the snapshot given back, then the file sent in
     chunks of XLSX_SEND_BYTES. A zip cannot be streamed while it is being written: its
     directory comes last."""
+    return send_spooled_xlsx(lambda out: write_xlsx(rows, out, title, provenance), headers, on_close)
+
+
+def send_spooled_xlsx(write, headers: dict, on_close=None) -> Response:
+    """The workbook `write(file)` writes, sent from a spooled file (memory up to
+    XLSX_SPOOL_BYTES, then disk) in chunks of XLSX_SEND_BYTES; `on_close` runs once it is
+    written, or failed (the snapshot given back)."""
     spool = tempfile.SpooledTemporaryFile(max_size=XLSX_SPOOL_BYTES)
     try:
-        write_xlsx(rows, spool, title, provenance)
+        write(spool)
         spool.seek(0, io.SEEK_END)
         size = spool.tell()
         spool.seek(0)

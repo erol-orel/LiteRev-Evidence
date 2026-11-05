@@ -2059,6 +2059,13 @@ export function learnedSuggestionsExportUrl(scenarioId: string): string {
   return `${scenarioBase(scenarioId)}/${scenarioId}/learned-ranking/export`;
 }
 
+/** Each reviewer's screening decisions, side by side (every double-blind vote, the final
+ *  decision and who made it, the kappa), reviewers coded "Reviewer 1, 2..." for a public
+ *  deposit, no abstracts. Under /user-scenarios only, the one prefix the route has. */
+export function screeningDecisionsExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/screening-decisions/export?format=${format}`;
+}
+
 export function extractionExportUrl(scenarioId: string, format: "xlsx" | "csv"): string {
   return `${scenarioBase(scenarioId)}/${scenarioId}/extraction/export?format=${format}`;
 }

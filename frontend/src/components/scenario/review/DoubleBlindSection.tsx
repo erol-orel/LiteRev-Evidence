@@ -8,7 +8,7 @@ import { useCrossEncoderOn } from "../../../lib/crossEncoder";
 import { ChevronDown, ChevronUp, Users, X } from "lucide-react";
 import {
   errorText, patchScenarioSettings, fetchKappaStats, fetchDoubleBlindConflicts,
-  fetchDoubleBlindQueue, learnedSuggestionsExportUrl, type DoubleBlindQueue,
+  fetchDoubleBlindQueue, learnedSuggestionsExportUrl, screeningDecisionsExportUrl, type DoubleBlindQueue,
   registerDoubleBlindReviewer, resolveDoubleBlindConflict, submitDoubleBlindDecision,
   changeDoubleBlindDecision, fetchMyDoubleBlindDecisions, type KappaStats, type MyDecisions,
 } from "../../../lib/api";
@@ -31,6 +31,27 @@ const AUDIT_SAMPLE_SIZE = 100;
     elle évite d'écrire le même motif de dix façons. */
 const EXCLUSION_REASONS = ["population", "exposure", "outcome", "design",
                            "setting", "language", "duplicate", "notRetrievable"] as const;
+
+/** Each reviewer's decisions as one file (CSV or XLSX): every vote side by side, the final
+ *  decision and who made it, the kappa. Reviewers are coded, for a public deposit; no abstract. */
+export function ReviewerDecisionsExport({ scenarioId }: { scenarioId: string }) {
+  const { t } = useI18n();
+  return (
+    <div className="rounded-2xl border border-white/8 bg-white/2 px-4 py-3 space-y-1">
+      <div className="flex flex-wrap items-center gap-3">
+        <p className="text-xs font-semibold text-white/70">{t("scenarioDetail.decisionsExport.title")}</p>
+        {(["csv", "xlsx"] as const).map(f => (
+          <KeyedDownloadLink key={f} href={screeningDecisionsExportUrl(scenarioId, f)}
+            fallback={`screening-decisions.${f}`}
+            className="text-[10px] font-semibold text-brand-300 underline hover:text-brand-200">
+            {t(`scenarioDetail.corpus.exportFormats.${f}`)}
+          </KeyedDownloadLink>
+        ))}
+      </div>
+      <p className="text-[10px] text-faint">{t("scenarioDetail.decisionsExport.note")}</p>
+    </div>
+  );
+}
 
 export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
@@ -378,6 +399,9 @@ export function DoubleBlindSection({ scenarioId }: { scenarioId: string }) {
           )}
         </div>
       )}
+
+      {/* The record of every decision, for the review's deposit: one file, reviewers coded. */}
+      <ReviewerDecisionsExport scenarioId={scenarioId} />
 
       {/* ── Le lot à juger ──────────────────────────────────────────────────
           Il n'existait aucun moyen de voter : les deux seuls boutons du panneau

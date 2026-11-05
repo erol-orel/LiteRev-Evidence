@@ -33,6 +33,9 @@ MODULES = (
     "relevance",
     "digest",
     "exports",
+    # Each reviewer's screening decisions, for a public deposit: reads the double blind's
+    # votes and kappa and the exports' snapshot and workbook helpers.
+    "screening_export",
     "review",
     "learning",
     "additions",
