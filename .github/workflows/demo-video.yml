@@ -27,7 +27,7 @@ on:
         type: string
         default: ""
       scenario:
-        description: "Scenario to film on that deployment (e.g. usr-b1e16a5d9c38)"
+        description: "Scenario to film on that deployment (e.g. usr-dcee3a83fb30)"
         type: string
         default: ""
       commit:
@@ -94,9 +94,9 @@ jobs:
     env:
       # The inputs reach the scripts as variables, never pasted into a command. After a
       # deploy: the live site, on the scenario of the repository variable DEMO_SCENARIO_ID
-      # (HPAI_last when it is not set).
+      # (the HEADSTART respiratory scenario when it is not set).
       BASE_URL: ${{ github.event_name == 'workflow_run' && 'https://literev-scenario.com' || inputs.base_url }}
-      SCENARIO: ${{ github.event_name == 'workflow_run' && (vars.DEMO_SCENARIO_ID || 'usr-b1e16a5d9c38') || inputs.scenario }}
+      SCENARIO: ${{ github.event_name == 'workflow_run' && (vars.DEMO_SCENARIO_ID || 'usr-dcee3a83fb30') || inputs.scenario }}
       AFTER_DEPLOY: ${{ github.event_name == 'workflow_run' }}
     steps:
       # filmed = site (a deployment), local (the synthetic demo) or none (nothing to do).
