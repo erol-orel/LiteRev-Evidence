@@ -1,6 +1,7 @@
 import React from "react";
-import { KeyRound } from "lucide-react";
+import { KeyRound, Mail } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
+import { ACCESS_REQUEST_EMAIL, accessRequestHref } from "../lib/accessRequest";
 
 /** The screen LiteRev shows without a key, or after a key was refused.
  *
@@ -48,6 +49,16 @@ export function AccessKeyScreen({ refused, onSubmit }: {
         >
           {t("accessKey.submit")}
         </button>
+        <p className="flex flex-wrap items-center gap-x-1.5 border-t border-white/10 pt-4 text-sm text-white/70">
+          <span>{t("accessKey.noKey")}</span>
+          <a
+            href={accessRequestHref(t("accessKey.requestSubject"), t("accessKey.requestBody"))}
+            className="inline-flex items-center gap-1 font-medium text-brand-300 underline underline-offset-2 hover:text-brand-200"
+          >
+            <Mail size={14} aria-hidden="true" /> {t("accessKey.requestLink")}
+          </a>
+        </p>
+        <p className="text-xs text-white/50">{t("accessKey.requestNote").replace("{email}", ACCESS_REQUEST_EMAIL)}</p>
       </form>
     </div>
   );
