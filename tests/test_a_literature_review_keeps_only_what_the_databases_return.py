@@ -22,6 +22,9 @@ Rules pinned here:
 - what the databases returned is kept round after round of the same query
   (`search_returned_docs`), so a search cut by its budget loses nothing it read; a search
   asked to read everything again starts over.
+- when a source fails, a review keeps from before only what a database returned to the
+  same query, never the library's matches an earlier version of the search had linked;
+  a reviewer's decision stays whatever happens.
 - `pubmed_source_query` widens only a PubMed variant the model wrote.
 """
 import json
@@ -129,9 +132,12 @@ class _Sources:
     def __init__(self):
         self.oa_records = [OA_MATCH, OA_LOOSE]
         self.epmc_records = [EPMC_NATIVE]
+        self.failing: set[str] = set()      # a source that answers 503, e.g. {"crossref"}
 
     def get(self, url, params=None, **kw):
         url, params = str(url), dict(params or {})
+        if any(name in url for name in self.failing):
+            return _Resp(503, {})
         if "europepmc" in url or "ebi.ac.uk" in url:
             res = [] if "SRC:PPR" in str(params.get("query", "")) else [
                 {"pmcid": f"PMC{d}", "title": TITLES[d], "abstractText": TITLES[d] + LONG,
@@ -276,6 +282,52 @@ def test_what_a_database_returned_stays_from_one_round_to_the_next(scenario):
     fake.oa_records = []
     run(force_live=True)
     assert _linked(conn) == {EPMC_LATER}
+
+
+def _link_as_before(conn, *doc_ids, status=None):
+    """The review as an earlier version of the search left it: library matches linked."""
+    with conn.cursor() as cur:
+        for d in doc_ids:
+            cur.execute("INSERT INTO article_scenarios (document_id, scenario_id, screening_status) "
+                        "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING", (d, SID, status))
+
+
+def test_a_failed_source_does_not_bring_back_the_library_s_matches(scenario):
+    # The rerun of 5 November 2026: a review whose earlier search had linked the library's
+    # matches is searched again, and one source fails (CORE answered 500 or 429 on six of
+    # them). A failed source used to keep everything the review held before the search, so
+    # the library's matches would have stayed. Now only what a database returned stays.
+    make, run, fake, conn = scenario
+    make(KIND_REVIEW)
+    _link_as_before(conn, LIB_ONLY, OA_MATCH)
+    fake.failing = {"crossref"}
+    job = run(force_live=True)
+    assert (job.get("prisma_identification") or {}).get("source_outcomes", {}).get("crossref") == "error"
+    assert _linked(conn) == {OA_MATCH, OA_LOOSE, EPMC_NATIVE}
+
+
+def test_a_failed_source_keeps_what_a_database_returned_before(scenario):
+    make, run, fake, conn = scenario
+    make(KIND_REVIEW)
+    run(force_live=True)
+    assert _linked(conn) == {OA_MATCH, OA_LOOSE, EPMC_NATIVE}
+    # Read again from the start, and OpenAlex fails this time: what it returned to the same
+    # query before stays, until a later round reads it again.
+    fake.failing = {"openalex"}
+    run(force_live=True)
+    assert _linked(conn) == {OA_MATCH, OA_LOOSE, EPMC_NATIVE}
+
+
+def test_a_reviewer_s_decision_on_a_library_record_stays(scenario):
+    make, run, fake, conn = scenario
+    make(KIND_REVIEW)
+    _link_as_before(conn, LIB_ONLY, status="included")
+    fake.failing = {"crossref"}
+    run(force_live=True)
+    assert LIB_ONLY in _linked(conn), "a decision is a person's work: no search deletes it"
+    fake.failing = set()
+    run(force_live=True)
+    assert LIB_ONLY in _linked(conn)
 
 
 # ── CORE: a group of phrases alone made it answer 0 ──────────────────────────

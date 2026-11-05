@@ -1598,20 +1598,27 @@ def _save_fetch_cursor(scenario_id: str, fetcher: str, query_hash: str,
 
 
 def _returned_by_databases(scenario_id: str, query_hash: str, returned: set, native: set,
-                           fresh: bool) -> tuple[set, set]:
+                           fresh: bool) -> tuple[set, set, set]:
     """(every record the databases returned for this scenario's search, those of them
-    returned by a source that applied the real boolean), over every round of the SAME
-    query: a search cut by its budget resumes where it stopped (`source_fetch_cursor`),
-    and what it read before the cut belongs to it as much as what it reads after.
+    returned by a source that applied the real boolean, those the databases had returned
+    to the same query before this run), over every round of the SAME query: a search cut
+    by its budget resumes where it stopped (`source_fetch_cursor`), and what it read before
+    the cut belongs to it as much as what it reads after.
 
     This run's records are written first (`search_returned_docs`), then the whole set is
     read back. `fresh` (a search asked to read everything again, `force_live`) forgets the
-    earlier rounds; a changed query forgets the rows of the old one. On any database error,
-    this run's own sets: never fewer records than the run itself saw."""
+    earlier rounds; a changed query forgets the rows of the old one. The third set is read
+    before either: when a source fails this run, the review keeps what a database returned
+    to this query before, and only that (never the library's own matches). On any database
+    error, this run's own sets: never fewer records than the run itself saw."""
     returned = {int(x) for x in (returned or ())}
     native = {int(x) for x in (native or ())}
     try:
         with engine.begin() as _c:
+            earlier = {int(x) for x in _c.execute(text(
+                "SELECT document_id FROM search_returned_docs "
+                "WHERE scenario_id = :s AND query_hash = :h"),
+                {"s": scenario_id, "h": query_hash}).scalars().all()}
             if fresh:
                 _c.execute(text("DELETE FROM search_returned_docs WHERE scenario_id = :s"),
                            {"s": scenario_id})
@@ -1631,10 +1638,11 @@ def _returned_by_databases(scenario_id: str, query_hash: str, returned: set, nat
             rows = _c.execute(text("SELECT document_id, native FROM search_returned_docs "
                                    "WHERE scenario_id = :s AND query_hash = :h"),
                               {"s": scenario_id, "h": query_hash}).all()
-        return {int(r[0]) for r in rows} | returned, {int(r[0]) for r in rows if r[1]} | native
+        return ({int(r[0]) for r in rows} | returned, {int(r[0]) for r in rows if r[1]} | native,
+                earlier)
     except Exception as _e:                                  # noqa: BLE001 - this run's own sets
         logger.warning(f"_returned_by_databases {scenario_id}: {_e}")
-        return returned, native
+        return returned, native, set()
 
 
 def _clear_fetch_cursor(scenario_id: str, fetcher: str | None = None,
@@ -4025,8 +4033,10 @@ def _run_user_scenario_populate(
         # keyword sources sent (their ranking is loose); it no longer adds what no database
         # returned. Over every round of this query (`_returned_by_databases`).
         _native_union = _bool_native_ids
+        _db_returned: set = set()
+        _db_earlier: set = set()
         if _db_only:
-            _db_returned, _native_union = _returned_by_databases(
+            _db_returned, _native_union, _db_earlier = _returned_by_databases(
                 scenario_id, _qhash, fed.returned_ids, _bool_native_ids, fresh=force_live)
             _final_ids = [d for d in _final_ids if int(d) in _db_returned]
             logger.info(f"Populate {scenario_id}: databases only, {len(_db_returned)} records "
@@ -4078,6 +4088,13 @@ def _run_user_scenario_populate(
                         "SELECT document_id FROM article_scenarios WHERE scenario_id = :sid"),
                         {"sid": scenario_id}).scalars().all()]
             _keep = _ids_within_criteria(_before, filters)
+            # A literature review keeps, from before, only what a database returned to this
+            # query (this run or an earlier one): a failed source must not bring back the
+            # library's matches that an earlier version of the search had linked. A
+            # reviewer's decision and a record added by hand stay whatever happens
+            # (`_set_scenario_corpus`).
+            if _db_only:
+                _keep = [d for d in _keep if int(d) in _db_returned or int(d) in _db_earlier]
         _n_corpus = _set_scenario_corpus(scenario_id, _matched, allow_empty=_allow_empty, keep=_keep,
                                          undated=_move_undated)
         # « assemblé, AVANT nettoyage » : les lignes doublons sont retirées juste après -
