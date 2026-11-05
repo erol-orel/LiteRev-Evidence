@@ -1,10 +1,10 @@
 # ── API web ──────────────────────────────────────────────────────────────────
-fastapi>=0.100.0
-uvicorn>=0.22.0
-pydantic>=2.0.0
-python-multipart>=0.0.6
+fastapi>=0.162.0
+uvicorn>=0.54.0
+pydantic>=2.14.2
+python-multipart>=0.0.32
 # ── Base de données ──────────────────────────────────────────────────────────
-sqlalchemy>=2.0.0
+sqlalchemy>=2.0.55
 psycopg>=3.3.6
 # ── Clients externes / LLM ───────────────────────────────────────────────────
 requests>=2.31.0
@@ -15,7 +15,7 @@ requests>=2.31.0
 # `pip install -r requirements.txt`, and pip leaves an already-satisfied requirement
 # alone, so `>=1.0.0` would have kept whatever version the server happened to install
 # first. 1.99 is comfortably past both parameters.
-openai>=1.99.0
+openai>=2.54.0
 # Claude, when the admin panel's LLM_PROVIDER hands it the chat calls. Imported only by
 # claude_provider.py, inside its functions: the API boots, and every OpenAI path works, without
 # it. The floor is the release tested here: the first line to send API version 2026-10-21 (which
@@ -31,13 +31,13 @@ scipy>=1.10.0
 pandas>=2.0.0
 openpyxl>=3.1.0
 umap-learn>=0.5.4
-hdbscan>=0.8.33
-prophet>=1.1.5
-lightgbm>=4.0.0
+hdbscan>=0.8.44
+prophet>=1.5.0
+lightgbm>=4.7.0
 xgboost>=2.0.0
-statsmodels>=0.14.0
+statsmodels>=0.15.0
 optuna>=3.4.0
-joblib>=1.3.0
+joblib>=1.6.0
 # ── Génération PDF (Evidence Brief) ──────────────────────────────────────────
 reportlab>=5.1.0
 # The reader of a PDF added by hand (api/additions.py) when pdftotext (poppler-utils) is
@@ -47,6 +47,6 @@ pypdf>=4.0.0
 cdsapi>=0.6.1
 # ── Migrations ───────────────────────────────────────────────────────────────
 # deploy.sh and the server command run `alembic upgrade` (alembic/env.py).
-alembic>=1.12.0
+alembic>=1.20.1
 # Each line here is imported by the code it serves, or says why not:
 # tests/test_requirements_are_used.py.
