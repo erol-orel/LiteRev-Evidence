@@ -190,9 +190,13 @@ test("runs a two-facet search on the local corpus and names the scenario with th
   await page.getByPlaceholder(en.search.subQueryPlaceholder).fill("wastewater");
   await page.getByRole("button", { name: en.search.combinatorIntersection, exact: true }).click();
 
-  // Live sources stay off (the checkbox is unchecked by default): local corpus only. The
-  // preprint exclusion is off by default too: a search keeps preprints unless asked.
-  await expect(page.getByRole("checkbox", { name: en.search.includeLive })).not.toBeChecked();
+  // Live sources are searched by default (since 5 November 2026: unticked, a new search read
+  // only LiteRev's library, without a word). This run is offline, so it unticks them: local
+  // corpus only. The preprint exclusion is off by default: a search keeps preprints unless asked.
+  const live = page.getByRole("checkbox", { name: en.search.includeLive });
+  await expect(live).toBeChecked();
+  await live.uncheck();
+  await expect(live).not.toBeChecked();
   await expect(page.getByRole("checkbox", { name: en.search.excludePreprints })).not.toBeChecked();
   await page.locator("#search-btn").click();             // the nav tab is also named "Search"
 

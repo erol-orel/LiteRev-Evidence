@@ -255,8 +255,10 @@ export function ScenariosView({
         {/* The whole header opens the card for a mouse; the keyboard and a screen reader use
             the chevron button at its end, which says what it does and whether it is open. */}
         {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- a mouse shortcut for the chevron button below */}
+        {/* On a phone the actions go under the title: eight buttons beside it scrolled the
+            page sideways at 390 px once Rename and Duplicate joined them. */}
         <div
-          className="flex items-start gap-3 cursor-pointer"
+          className="flex flex-wrap sm:flex-nowrap items-start gap-3 cursor-pointer"
           onClick={() => setExpandedId(isExpanded ? null : scenario.id)}
         >
           <div className="mt-1 rounded-xl border border-brand-500/20 bg-brand-500/10 p-2 shrink-0">
@@ -297,7 +299,7 @@ export function ScenariosView({
                 : scenario.description}
             </p>
           </div>
-          <div className="shrink-0 flex items-center gap-1.5">
+          <div className="flex w-full flex-wrap items-center justify-end gap-1.5 sm:w-auto sm:shrink-0">
             <button
               onClick={(e) => { e.stopPropagation(); setDetailInitialTab(undefined); setDetailScenarioId(scenario.id); }}
               className="rounded-xl border border-brand-500/20 bg-brand-500/10 px-2.5 py-1 text-[10px] text-brand-300 hover:bg-brand-500/20 transition font-medium"
