@@ -17,11 +17,12 @@ import {
 import { CONCEPT_TYPE_COLORS, CONCEPT_TYPE_HUE, themedHue } from "../palettes";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu, SubsetNarrowPanel } from "../shared";
 import { ArticleSimilarityGraph } from "./ArticleSimilarityGraph";
+import { NeighboursSection } from "./NeighboursSection";
 import { ArticleIdChip } from "../../ArticleIdChip";
 
 // ─── Section: Knowledge Graph (co-citations) ─────────────────────────────────
 
-// ─── Knowledge graph: concept map (default) and article similarity network ────
+// ─── Knowledge graph: concept map (default), article similarity network, neighbours ────
 //
 // The concept map relates what the articles are ABOUT: typed concepts (pathogen, vector,
 // host, population, exposure, intervention, outcome, method, place, design, setting,
@@ -47,24 +48,33 @@ function conceptLabel(n: ConceptNode, lang: string): string {
   return l || n.label.en || n.label.fr;
 }
 
+/** The three modes and their labels: the concept map, the article similarity network, and
+ *  the neighbours of each article (pairwise similarity read per article). */
+const KG_MODES = {
+  concepts: "scenarioDetail.knowledgeGraph.modeConcepts",
+  articles: "scenarioDetail.knowledgeGraph.modeArticles",
+  neighbours: "scenarioDetail.knowledgeGraph.modeNeighbours",
+} as const;
+type KgMode = keyof typeof KG_MODES;
+
 export function KnowledgeGraphSection({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
-  const [mode, setMode] = React.useState<"concepts" | "articles">("concepts");
+  const [mode, setMode] = React.useState<KgMode>("concepts");
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-2">
-        {(["concepts", "articles"] as const).map(m => (
+        {(Object.keys(KG_MODES) as KgMode[]).map(m => (
           <button key={m} type="button" onClick={() => setMode(m)} aria-pressed={mode === m}
             className={`rounded-lg border px-3 py-1.5 text-xs transition ${mode === m
               ? "border-brand-500/40 bg-brand-500/15 text-brand-200"
               : "border-white/10 bg-white/3 text-white/50 hover:text-white/80"}`}>
-            {t(m === "concepts" ? "scenarioDetail.knowledgeGraph.modeConcepts" : "scenarioDetail.knowledgeGraph.modeArticles")}
+            {t(KG_MODES[m])}
           </button>
         ))}
       </div>
-      {mode === "concepts"
-        ? <ConceptMapView scenarioId={scenarioId} />
-        : <ArticleSimilarityGraph scenarioId={scenarioId} />}
+      {mode === "concepts" && <ConceptMapView scenarioId={scenarioId} />}
+      {mode === "articles" && <ArticleSimilarityGraph scenarioId={scenarioId} />}
+      {mode === "neighbours" && <NeighboursSection scenarioId={scenarioId} />}
     </div>
   );
 }

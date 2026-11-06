@@ -2896,6 +2896,179 @@ export async function fetchKnowledgeGraph(
   return r.json();
 }
 
+// ─── Neighbours (api/neighbours.py) ──────────────────────────────────────────
+// The 12 nearest articles of each article of a scenario, computed exactly on the server and
+// read four ways: near-duplicates, possibly missed papers, outliers, one article's
+// neighbours. The first three answer `{status: "computing"}` while the server computes the
+// graph (the screen polls), and say what the graph covers. These routes are registered under
+// /user-scenarios only, which resolves a built-in scenario by its id as well.
+
+/** An article as the neighbour lists show it. */
+export interface NeighbourArticle {
+  id: number;
+  title: string;
+  year: number | null;
+  journal: string | null;
+  doi: string | null;
+  pmid: string | null;
+  url: string | null;
+  /** The review's decision: included, excluded or pending. */
+  status: string;
+  reason: string | null;
+  /** The cosine against the scenario's question. */
+  similarity_score: number | null;
+  /** Above the threshold or included by hand, never excluded. */
+  relevant: boolean;
+}
+
+/** What a neighbours graph covers. */
+export interface NeighbourGraphInfo {
+  scope: "corpus" | "relevant";
+  k: number;
+  /** Articles per graph (0: no cap). */
+  cap: number;
+  n_total: number;
+  n_without_embedding: number;
+  n_articles: number;
+  n_beyond_cap: number;
+  n_degenerate?: number;
+  built_at?: string | null;
+  duration_ms?: number | null;
+}
+
+/** The answer while the server computes the graph, or when it failed. */
+export interface NeighboursPending {
+  status: "computing" | "error";
+  graph: NeighbourGraphInfo;
+  progress: { done: number; total: number | null };
+  error?: string;
+}
+
+export type DuplicateDecision = "same_record" | "companion" | "distinct";
+
+export interface DuplicatePair {
+  a: NeighbourArticle;
+  b: NeighbourArticle;
+  similarity: number;
+  decision: DuplicateDecision | null;
+  kept_id: number | null;
+  decided_at: string | null;
+}
+
+export interface NeighbourDuplicates {
+  status: "ready";
+  graph: NeighbourGraphInfo;
+  min_similarity: number;
+  n_pairs: number;
+  n_undecided: number;
+  /** Pairs judged in this scenario, at any similarity: what the export holds. */
+  n_decisions: number;
+  limit: number;
+  pairs: DuplicatePair[];
+}
+
+export interface NeighbourRef { id: number; title: string; status: string; similarity?: number | null }
+
+export interface MissedCandidate extends NeighbourArticle {
+  /** The similarity to the nearest included (or relevant) article. */
+  similarity: number;
+  nearest: NeighbourRef;
+}
+
+export interface NeighbourMissed {
+  status: "ready";
+  graph: NeighbourGraphInfo;
+  limit: number;
+  targets: { mode: "included" | "relevant"; n: number; n_included: number;
+             reason: null | "none_included" | "included_without_embedding" };
+  n_candidates: number;
+  n_linked: number;
+  candidates: MissedCandidate[];
+}
+
+export interface OutlierArticle extends NeighbourArticle {
+  mean_similarity: number;
+  k_used: number;
+  nearest: NeighbourRef | null;
+}
+
+export interface NeighbourOutliers {
+  status: "ready";
+  graph: NeighbourGraphInfo;
+  limit: number;
+  n_scored: number;
+  median_mean_similarity: number | null;
+  outliers: OutlierArticle[];
+}
+
+export interface ArticleNeighbour extends NeighbourArticle { similarity: number; rank: number }
+
+export interface ArticleNeighbours {
+  status: "ready";
+  k: number;
+  article: NeighbourArticle;
+  no_embedding: boolean;
+  n_compared: number;
+  n_without_embedding: number;
+  neighbours: ArticleNeighbour[];
+}
+
+const neighboursBase = (scenarioId: string) =>
+  `${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/neighbours`;
+
+export async function fetchNeighbourDuplicates(
+  scenarioId: string, minSimilarity = 0.95,
+): Promise<NeighbourDuplicates | NeighboursPending> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/duplicates?min_similarity=${minSimilarity}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchNeighbourMissed(
+  scenarioId: string, limit = 100,
+): Promise<NeighbourMissed | NeighboursPending> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/missed?limit=${limit}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchNeighbourOutliers(
+  scenarioId: string, limit = 100,
+): Promise<NeighbourOutliers | NeighboursPending> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/outliers?limit=${limit}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export async function fetchArticleNeighbours(scenarioId: string, documentId: number): Promise<ArticleNeighbours> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/article/${documentId}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A reviewer's word on a pair of near-duplicates; `undecided` takes it back. "Same record"
+ *  excludes the record not kept (`keepId`) with the reason "duplicate". */
+export async function decideDuplicatePair(
+  scenarioId: string, documentId: number, otherId: number,
+  decision: DuplicateDecision | "undecided", keepId?: number,
+): Promise<{ decision: DuplicateDecision | null; kept_id: number | null; statuses: Record<string, string> }> {
+  const body: Record<string, unknown> = { document_id: documentId, other_id: otherId, decision };
+  if (keepId != null) body.keep_id = keepId;
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/duplicates/decision`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Every pair a reviewer judged, as CSV. */
+export async function exportDuplicateDecisions(scenarioId: string): Promise<{ blob: Blob; filename: string }> {
+  const r = await safeFetch(`${neighboursBase(scenarioId)}/duplicates/export`, undefined, { timeoutMs: 0 });
+  if (!r.ok) throw await fail(r);
+  const m = /filename="?([^";]+)"?/.exec(r.headers.get("Content-Disposition") ?? "");
+  return { blob: await r.blob(), filename: m?.[1] ?? "duplicate-pairs.csv" };
+}
+
 // ─── Streaming RAG SSE ────────────────────────────────────────────────────────
 
 /** Corpus counts behind an AI answer. `papers_used` is the relevant subset SEARCHED;
