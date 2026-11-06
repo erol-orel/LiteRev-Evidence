@@ -5,7 +5,9 @@ tools and tests.
 """
 from __future__ import annotations
 
+import itertools
 import json
+import math
 import os
 import re
 from typing import Any
@@ -827,18 +829,116 @@ def _boolean_to_core(ast, top: bool = True) -> str | None:
     return None
 
 
-def core_source_query(boolean: str) -> str:
-    """The query CORE receives for a strategy: its portable form (field tags stripped),
-    exclusions included, rendered by `_boolean_to_core`. "" when the strategy is not a
-    boolean. One function for the search and the plan. PURE."""
+#: An OR block of CORE sent whole answers too few records, or none, once it holds more
+#: than this many terms and some of them are word groups (phrases, nested groups). Measured
+#: on 6 November 2026 on the ISS strategy usr-bcf0dc557dda: its 30-term first block, with
+#: the two other blocks, answered 1 record sent whole, and 615, 1, 20, 5 and 1 in chunks of
+#: six. A block of 300 single words is read correctly (a control padded to 3,523
+#: characters kept its 628 records), so the length of the query is not the cause.
+CORE_OR_CHUNK = 6
+#: At most this many queries for one strategy: past it, the chunks grow (fewer, longer)
+#: until the product of the blocks' chunks fits.
+CORE_MAX_PARTS = 24
+
+
+def _core_positive_ast(boolean: str):
+    """The strategy CORE is asked for: the portable boolean (field tags stripped) WITHOUT
+    its exclusions. A NOT block made CORE answer 0 on the ISS MPOX strategy
+    (usr-be61e0ad490a), whose positive blocks alone answer 4,843; LiteRev re-matches
+    CORE's records against the whole strategy, exclusions included (`core_native` False),
+    so what CORE returns beyond them is dropped here. None when there is no boolean."""
     portable = _portable_boolean(boolean or "")
     if not (portable and _looks_boolean(portable)):
-        return ""
+        return None
     try:
-        ast = _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=True)
+        return _positive_boolean(_parse_boolean_ast(_tokenize_boolean(portable)), keep_not=False)
     except Exception:                                    # noqa: BLE001
-        return ""
+        return None
+
+
+def core_drops_exclusions(boolean: str) -> bool:
+    """True when the strategy holds a NOT that CORE's query leaves out. PURE."""
+    portable = _portable_boolean(boolean or "")
+    if not (portable and _looks_boolean(portable)):
+        return False
+    try:
+        ast = _parse_boolean_ast(_tokenize_boolean(portable))
+    except Exception:                                    # noqa: BLE001
+        return False
+
+    def _walk(node) -> bool:
+        if not isinstance(node, tuple):
+            return False
+        if node[0] == "not":
+            return True
+        return node[0] in ("and", "or") and any(_walk(c) for c in node[1])
+    return _walk(ast)
+
+
+def core_source_query(boolean: str) -> str:
+    """The query CORE receives for a strategy, in one piece: its positive part (exclusions
+    dropped, `_core_positive_ast`) rendered by `_boolean_to_core`. "" when the strategy is
+    not a boolean. When a block is too long for CORE to read whole, the search sends
+    `core_source_parts` instead. One function for the search and the plan. PURE."""
+    ast = _core_positive_ast(boolean)
     return (_boolean_to_core(ast) or "") if ast is not None else ""
+
+
+def _core_is_group(node) -> bool:
+    """True when `_boolean_to_core` renders this OR child as a group: a phrase of two words
+    or more, or a nested AND/OR. PURE."""
+    if not isinstance(node, tuple):
+        return False
+    if node[0] != "term":
+        return True
+    words = [w for w in re.findall(r"[a-z0-9]+", _api_phrase(node[1]).lower())
+             if (len(w) >= 2 or w.isdigit()) and w not in _CORE_STOPWORDS]
+    return len(words) > 1
+
+
+def core_source_parts(boolean: str) -> list[str]:
+    """The queries CORE receives instead of `core_source_query` when one of the strategy's
+    OR blocks holds more than CORE_OR_CHUNK terms and some are word groups, which CORE
+    cannot read whole (see CORE_OR_CHUNK): each such block cut into chunks of at most
+    CORE_OR_CHUNK terms, and one query per combination of chunks, so that the UNION of the
+    queries is the positive strategy. Past CORE_MAX_PARTS combinations, the block with the
+    most chunks is cut into one fewer, again and again, until they fit. [] when no block
+    needs cutting (the search then sends `core_source_query`). PURE."""
+    ast = _core_positive_ast(boolean)
+    if ast is None:
+        return []
+    blocks = list(ast[1]) if ast[0] == "and" else [ast]
+    kids = [list(b[1]) if (b[0] == "or" and len(b[1]) > CORE_OR_CHUNK
+                           and any(_core_is_group(c) for c in b[1])) else None
+            for b in blocks]
+    if not any(kids):
+        return []
+    # How many chunks per block, as small as CORE reads them, then fewer until they fit.
+    counts = [(-(-len(k) // CORE_OR_CHUNK) if k else 1) for k in kids]
+    while math.prod(counts) > CORE_MAX_PARTS:
+        i = max(range(len(counts)), key=lambda j: counts[j])
+        counts[i] -= 1
+    variants: list[list] = []
+    for block, k, n in zip(blocks, kids, counts, strict=True):
+        if not k or n <= 1:
+            variants.append([block])
+            continue
+        # n chunks of near-equal size, in the block's order (single words first).
+        size, extra = divmod(len(k), n)
+        chunks, at = [], 0
+        for c in range(n):
+            step = size + (1 if c < extra else 0)
+            piece = k[at:at + step]
+            at += step
+            chunks.append(piece[0] if len(piece) == 1 else ("or", piece))
+        variants.append(chunks)
+    parts: list[str] = []
+    for combo in itertools.product(*variants):
+        node = combo[0] if len(combo) == 1 else ("and", list(combo))
+        q = _boolean_to_core(node)
+        if q and q not in parts:
+            parts.append(q)
+    return parts if len(parts) > 1 else []
 
 
 def _boolean_to_epmc(ast, top: bool = True) -> str | None:
@@ -4243,7 +4343,17 @@ def source_query_plan(boolean: str, pubmed: str | None = None, widen: bool | Non
             sent = (pubmed_source_query(boolean, pubmed, widen=widen) if name == "pubmed"
                     else (core_source_query(boolean) or clean or portable) if name == "core"
                     else (clean or portable))
-            row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
+            _core_parts = core_source_parts(boolean) if name == "core" else []
+            if _core_parts:
+                # A block of word groups longer than CORE reads whole: one query per
+                # combination of its chunks, whose union is the positive strategy.
+                row.update(how="parts", encoded=_url_encoded_len(sent), parts=len(_core_parts),
+                           sent=_core_parts)
+            else:
+                row.update(how="body", encoded=_url_encoded_len(sent), sent=[sent])
+            if name == "core" and core_drops_exclusions(boolean):
+                row["note"] = ("sent without its exclusions, which made CORE answer nothing: "
+                               "LiteRev applies them to the records CORE returns")
             # A PubMed variant of its own that PubMed cannot read (a quote left open makes the
             # whole query find nothing): said before the search, which checks it against the
             # general strategy alone when the model wrote it (`_fetch_pubmed`).

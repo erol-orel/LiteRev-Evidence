@@ -334,8 +334,9 @@ def test_a_reviewer_s_decision_on_a_library_record_stays(scenario):
 
 def test_core_receives_each_phrase_as_its_words():
     q = '("risk perception"[tiab] OR "perceived risk"[tiab]) AND (mpox OR "monkey pox") NOT "kitchen pots"'
+    # Without its exclusions, which made CORE answer 0: LiteRev applies them to its records.
     assert S.core_source_query(q) == ("((risk AND perception) OR (perceived AND risk)) AND "
-                                      "(mpox OR (monkey AND pox)) AND NOT (kitchen AND pots)")
+                                      "(mpox OR (monkey AND pox))")
     # Operators spelled inside a phrase, hyphens and slashes never reach CORE as operators.
     sent = S.core_source_query('("fluids and secretions" OR "SARS-CoV-2" OR "ME/CFS") AND child*')
     assert '"' not in sent and "-" not in sent and "/" not in sent

@@ -80,8 +80,12 @@ boolean, so their hits enter the corpus **directly** (not re-filtered locally). 
 (OpenAlex, ClinicalTrials.gov, arXiv, OpenAIRE) receive the whole boolean when its URL-encoded form fits
 `URL_QUERY_MAX_ENCODED` (1 800 bytes); otherwise the whole boolean split into parts whose union is
 the strategy (as DOAJ), or, past `SPLIT_MAX_PARTS` parts, a reduced form re-filtered locally. CORE
-receives it in a POST body and PubMed always gets the union "(MeSH) OR (portable boolean)" (POST past
-the URL limit), whatever their length. That's why per-source counts differ for the same search.
+receives its query in a POST body, whatever its length, but in the form its engine reads: the positive
+part of the strategy (a NOT block made it answer 0), each phrase as its words joined by AND, and an OR
+block of more than six word groups in chunks, one query per combination (`core_source_parts`); its
+records are re-filtered locally against the whole strategy, exclusions included. PubMed always gets
+the union "(MeSH) OR (portable boolean)" (POST past the URL limit), whatever its length. That's why
+per-source counts differ for the same search.
 
 ### When the scores are computed (never as a separate "search" step)
 - **Corpus membership / count** = the boolean lexical match above. No score involved.
@@ -191,6 +195,12 @@ the corpus count itself stays pure lexical.
 - **Requires `CORE_API_KEY` (free).** Without it the source is **silently skipped**
   (deployment stays green) - so CORE contributes 0 unless the key is set.
 - 429 → 3 s backoff.
+- The query: the positive strategy, phrases as words joined by AND (`core_source_query`), and an
+  OR block of more than `CORE_OR_CHUNK` (6) word groups in chunks, at most `CORE_MAX_PARTS` (24)
+  queries, read one after the other, a record returned twice counted once (`core_source_parts`).
+  Measured on 6 November 2026: a NOT block made CORE answer 0 (4,843 without it), and a 30-term
+  block of phrases answered 1 record whole, and 615, 1, 20, 5 and 1 in chunks of six. Length is not the cause: 300
+  single-word OR terms (3,523 characters) were read correctly.
 
 ### 10. arXiv - `export.arxiv.org/api/query` (`main.py:8121`)
 - `max_results = 100`/page, `start` pagination, Atom XML.

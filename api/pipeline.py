@@ -37,6 +37,7 @@ from .scenario_store import (ENRICH_WAIT_REASON, FULLTEXT_SETTLE_ERRORS, STEP_OR
                              scenario_deleted, scenario_row_exists, scenario_scope_sql,
                              scenario_threshold_info)
 from .search import (
+    core_source_parts,
     core_source_query,
     DOAJ_MAX_QUERY_CHARS,
     EPMC_BISECT_DEPTH,
@@ -1820,6 +1821,11 @@ PUBMED_EFETCH_BATCH = 200
 #: La valeur d'une requête que la préparation n'a pas atteinte (cf. `SourceQueries`).
 UNPLANNED = object()
 
+#: La forme de la requête de CORE, gardée avec sa réponse en cache. 2 : la partie positive
+#: de la stratégie, ses longs blocs de phrases en morceaux (6 novembre 2026). Une réponse
+#: en cache d'une autre forme n'est pas rejouée.
+CORE_QUERY_FORM = 2
+
 
 class SourceQueries:
     """Ce que chaque source reçoit, tel que la recherche l'a préparé : le booléen de PubMed,
@@ -2969,37 +2975,54 @@ def _fetch_core(run: FederationRun) -> tuple[str, int]:
         return ("core", 0)
     count = 0
     try:
-        _core_offset, _core_fetched, _429 = int(run.resume(0) or 0), run.resume_fetched(), 0
-        while _core_fetched < run.cap_strategy:
-            if run.budget_exhausted():
-                break
-            _bulk = min(100, run.cap_strategy - _core_fetched)
-            # Le booléen ENTIER, quelle que soit sa longueur : il voyage dans le corps
-            # JSON d'un POST, qu'aucune limite d'URL ne concerne (cf. `q.core_q`).
-            _r = run.with_retries(lambda _bulk=_bulk, _core_offset=_core_offset: _requests.post(
-                "https://api.core.ac.uk/v3/search/works",
-                headers={"Authorization": f"Bearer {_core_key}"},
-                json={"q": q.core_q, "limit": _bulk, "offset": _core_offset},
-                timeout=25,
-            ), "CORE", retry_429=False)
-            if _r.status_code == 429:
-                run.wait_out_rate_limit(_r, _429, "CORE")
-                _429 += 1
-                continue
-            _429 = 0                          # cette page est passée
-            _r.raise_for_status()
-            _payload = _r.json()
-            run.note_total("core", _payload.get("totalHits"))
-            _n = len(_payload.get("results") or [])
-            if _n == 0:
-                break
-            count += run.ingest_parsed("core", _parse_core(_payload), boolean_native=q.core_native)
-            _core_fetched += _n
-            _core_offset += _bulk
-            run.note_pos(_core_offset, _core_fetched)
-            if _n < _bulk:
-                break
-            _time.sleep(0.3)
+        # Une requête, ou la stratégie en morceaux quand un bloc de phrases est trop long
+        # pour le moteur de CORE (`core_source_parts`) : une notice rendue par deux morceaux
+        # n'est comptée qu'une fois. Reprise PAR MORCEAU, comme arXiv.
+        _core_seen: set = set()
+        _core_queries = list(q.core_parts or [q.core_q])
+        # La position nomme la requête : un décalage écrit pour une autre requête (celle
+        # d'avant, exclusions comprises) ne vaut rien pour celle-ci, la source repart du début.
+        _skip = resume_within(run.part_resume(), _core_queries)
+        _total = [run.resume_fetched() if _skip else 0]
+        for _cq in _core_queries:
+            _core_offset, _429 = 0, 0
+            if _skip:
+                if _skip.get("q") != _cq:
+                    continue                  # morceau déjà lu lors d'un tour précédent
+                _core_offset = int(_skip.get("pos") or 0)
+                _skip = {}
+            while _core_offset < run.cap_strategy:
+                if run.budget_exhausted():
+                    break
+                _bulk = min(100, run.cap_strategy - _core_offset)
+                # Dans le corps JSON d'un POST, qu'aucune limite d'URL ne concerne.
+                _r = run.with_retries(lambda _cq=_cq, _bulk=_bulk, _core_offset=_core_offset: _requests.post(
+                    "https://api.core.ac.uk/v3/search/works",
+                    headers={"Authorization": f"Bearer {_core_key}"},
+                    json={"q": _cq, "limit": _bulk, "offset": _core_offset},
+                    timeout=25,
+                ), "CORE", retry_429=False)
+                if _r.status_code == 429:
+                    run.wait_out_rate_limit(_r, _429, "CORE")
+                    _429 += 1
+                    continue
+                _429 = 0                      # cette page est passée
+                _r.raise_for_status()
+                _payload = _r.json()
+                if not q.core_parts:
+                    run.note_total("core", _payload.get("totalHits"))
+                _n = len(_payload.get("results") or [])
+                if _n == 0:
+                    break
+                _docs = [d for d in _parse_core(_payload) if d.get("external_id") not in _core_seen]
+                _core_seen.update(d.get("external_id") for d in _docs)
+                count += run.ingest_parsed("core", _docs, boolean_native=q.core_native)
+                _core_offset += _bulk
+                _total[0] += _n
+                run.note_pos(json.dumps({"q": _cq, "pos": _core_offset}), _total[0])
+                if _n < _bulk:
+                    break
+                _time.sleep(0.3)
     except Exception as _e:
         logger.warning(f"CORE populate {run.scenario_id}: {_e}")
         run.mark_source_error(_e)
@@ -3343,6 +3366,9 @@ def _run_user_scenario_populate(
                       "native": False}
     _ct_parts: list[str] = []
     _arxiv_parts: list[str] = []
+    # CORE : sa requête en une fois, ou en morceaux quand un bloc de phrases est trop long
+    # pour son moteur (`core_source_parts`).
+    _core_parts: list[str] = []
     # Europe PMC et sa facette préprints : la requête entière, ou le booléen en morceaux
     # quand leur moteur ne la finirait pas (`europepmc_source_parts`).
     _epmc_parts: list[str] = []
@@ -3517,12 +3543,18 @@ def _run_user_scenario_populate(
         _fallback_q = _short_bool or _plain_q
         _bool_query = _clean_bool if _send_bool else _fallback_q          # OpenAlex/DOAJ/CT
         # CORE reçoit sa requête dans le CORPS d'un POST JSON : aucune limite d'URL ne la
-        # concerne, elle prend le booléen entier quelle que soit sa longueur. Ses phrases
-        # partent en mots joints par ET (`core_source_query`) : un groupe de phrases seules
-        # lui faisait répondre 0, ou 500 seul. Ses notices sont donc ré-appariées contre la
-        # vraie stratégie (non natives), et la carte montre la forme envoyée.
+        # concerne. Ses phrases partent en mots joints par ET (`core_source_query`) : un
+        # groupe de phrases seules lui faisait répondre 0, ou 500 seul. Il reçoit la partie
+        # POSITIVE de la stratégie : un bloc NOT lui faisait répondre 0. Et un bloc OU de
+        # phrases trop long pour son moteur part en morceaux (`core_source_parts`), dont
+        # l'union est la stratégie positive. Ses notices sont donc ré-appariées contre la
+        # vraie stratégie, exclusions comprises (non natives), et la carte montre la forme
+        # envoyée.
         _core_bool = core_source_query(_boolean) if _bool_is_real else ""
         _core_q, _core_native = (_core_bool, False) if _core_bool else (_bool_query, False)
+        _core_parts[:] = core_source_parts(_boolean) if _bool_is_real else []
+        if _core_parts:
+            _split_queries["core"] = list(_core_parts)
         _arxiv_q, _arxiv_native = f"all:{_plain_q}", False                # arXiv : syntaxe dédiée
         if _bool_is_real:
             try:
@@ -3607,7 +3639,7 @@ def _run_user_scenario_populate(
         # Les sources qui ont reçu une forme RÉDUITE (ou des mots-clés), source par source.
         _kw_fallback = ([] if _oa_plan["native"] else ["openalex"]) \
             + ([] if _doaj_native else ["doaj"]) \
-            + ([] if _core_native else ["core"]) \
+            + ([] if (_core_native or _core_parts) else ["core"]) \
             + ([] if (_send_bool or _ct_parts) else ["clinicaltrials"]) \
             + ([] if _arxiv_native else ["arxiv"]) \
             + ([] if _openaire_parts else ["openaire"])
@@ -3782,7 +3814,7 @@ def _run_user_scenario_populate(
         s2_bool_q=_s2_bool_q[0], s2_parts=_s2_parts, s2_native=_s2_native[0],
         doaj_parts=_doaj_parts, doaj_q=_doaj_q, doaj_native=_doaj_native,
         ct_parts=_ct_parts, bool_query=_bool_query, send_bool=_send_bool,
-        core_q=_core_q, core_native=_core_native,
+        core_q=_core_q, core_native=_core_native, core_parts=_core_parts,
         arxiv_parts=_arxiv_parts, arxiv_q=_arxiv_q, arxiv_native=_arxiv_native,
         openaire_parts=_openaire_parts, openaire_q=_openaire_q)
 
@@ -3832,6 +3864,11 @@ def _run_user_scenario_populate(
         # fraîche (SOURCE_CACHE_TTL_S) sont rejoués depuis la base, sans appel réseau,
         # avec les mêmes compteurs ; les autres partent normalement.
         _cached = {} if force_live else _load_source_cache(_qhash)
+        # Une réponse de CORE à la forme d'avant (exclusions envoyées, blocs de phrases
+        # entiers, à quoi il répondait 0) n'est pas rejouée : la clé du cache ne décrit pas
+        # ce que chaque source reçoit.
+        if (_cached.get("_fetch_core", {}).get("meta") or {}).get("core_form") != CORE_QUERY_FORM:
+            _cached.pop("_fetch_core", None)
         # D'où chaque source coupée doit repartir. `force_live` veut dire « relis tout
         # depuis le début », donc il oublie aussi les positions : sans cela, une relance
         # demandée pour repartir à neuf aurait sauté ce qui avait déjà été lu.
@@ -3932,6 +3969,8 @@ def _run_user_scenario_populate(
                 # Rejouée, la réponse de PubMed redit qu'elle venait de la stratégie générale.
                 if _fname == "_fetch_pubmed" and fed.query_fallbacks.get("pubmed"):
                     _meta_now["query_fallbacks"] = {"pubmed": dict(fed.query_fallbacks["pubmed"])}
+                if _fname == "_fetch_core":
+                    _meta_now["core_form"] = CORE_QUERY_FORM
             _save_source_cache(_fname, _qhash, query, _links_now, totals=_totals_now, meta=_meta_now)
         # ── L'issue de CHAQUE source, nommée ─────────────────────────────────
         # `_queried` ne distinguait pas « a répondu » de « a échoué » : un fetcher qui
