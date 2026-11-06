@@ -201,6 +201,9 @@ ABSTRACT_MIN_CHARS = 30
 #: qui demande tout doit apprendre à paginer, pas recevoir une autre page sans un mot.
 CORPUS_PAGE_DEFAULT = 200
 CORPUS_PAGE_MAX = 1000
+#: The most identifiers one export by ids takes (POST .../articles/export), and so the most a
+#: corpus view answers with `ids_only` (the export of exactly the records listed).
+CORPUS_IDS_MAX = 20000
 
 
 def not_duplicate_sql(doc: str = "d") -> str:

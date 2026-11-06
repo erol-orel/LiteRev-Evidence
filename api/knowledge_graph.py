@@ -740,19 +740,32 @@ def _iso2(code: Any) -> str | None:
     return s if re.fullmatch(r"[A-Z]{2}", s) and s not in ("NA", "XX", "ZZ") else None
 
 
+#: Where a concept of an article comes from: the AI annotation (`concepts_json`), the
+#: structured fields (country, study design, setting), or the author keywords. Stored with
+#: each row of the concept table (api/concept_table.py).
+CONCEPT_SOURCES = ("annotation", "fields", "keywords")
+
+
 def _article_concepts(row: dict) -> list[tuple[str, str, dict]]:
     """Concepts typés d'un article : (type, clé, libellés {en, fr}). Combine les concepts
     normalisés par le LLM (`concepts_json`), les champs structurés (pays, devis, cadre) et
     les mots-clés. Pur."""
-    out: dict[tuple[str, str], dict] = {}
+    return [(t, k, lab) for t, k, lab, _src in _article_concepts_sourced(row)]
 
-    def add(t: str, en: str | None, fr: str | None = None):
+
+def _article_concepts_sourced(row: dict) -> list[tuple[str, str, dict, str]]:
+    """`_article_concepts` with the source of each concept (CONCEPT_SOURCES): the one
+    reading of an article's concepts, for the map and for the concept table. The first
+    source to name a concept keeps it, the annotation first. Pure."""
+    out: dict[tuple[str, str], tuple[dict, str]] = {}
+
+    def add(t: str, en: str | None, fr: str | None = None, source: str = "annotation"):
         if t not in CONCEPT_TYPES:
             return
         key = (en or "").strip() if t == "place" else _concept_key(en or "")   # a place IS its ISO2 code
         if not key or len(key) < 2 or len(key) > 60:
             return
-        out.setdefault((t, key), {"en": (en or "").strip(), "fr": (fr or en or "").strip()})
+        out.setdefault((t, key), ({"en": (en or "").strip(), "fr": (fr or en or "").strip()}, source))
 
     cj = row.get("concepts_json")
     if isinstance(cj, str):
@@ -791,14 +804,14 @@ def _article_concepts(row: dict) -> list[tuple[str, str, dict]]:
     for code in (row.get("country"), mj.get("country")):
         c2 = _iso2(code)
         if c2:
-            add("place", c2, c2)
+            add("place", c2, c2, "fields")
     design = (_normalise_design(pj.get("study_design")) or _normalise_design(mj.get("study_type"))
               or _normalise_design(row.get("study_design")))
     if design:
-        add("design", _DESIGN_LABELS[design]["en"], _DESIGN_LABELS[design]["fr"])
+        add("design", _DESIGN_LABELS[design]["en"], _DESIGN_LABELS[design]["fr"], "fields")
     setting = str(mj.get("setting") or "").strip().lower().replace(" ", "_")
     if setting in _SETTING_LABELS:
-        add("setting", _SETTING_LABELS[setting]["en"], _SETTING_LABELS[setting]["fr"])
+        add("setting", _SETTING_LABELS[setting]["en"], _SETTING_LABELS[setting]["fr"], "fields")
 
     kw = row.get("keywords")
     if isinstance(kw, list):
@@ -810,11 +823,11 @@ def _article_concepts(row: dict) -> list[tuple[str, str, dict]]:
         term = re.sub(r"\s+", " ", p.strip().strip("*").lower())
         if not term or term in _TOPIC_STOP or len(term) < 3 or len(term.split()) > 4:
             continue
-        add("topic", term, term)
+        add("topic", term, term, "keywords")
         n_topics += 1
         if n_topics >= 8:
             break
-    return [(t, k, lab) for (t, k), lab in out.items()]
+    return [(t, k, lab, src) for (t, k), (lab, src) in out.items()]
 
 
 def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int | None = None,

@@ -5,7 +5,7 @@ import { StaleNote } from "../../StaleNote";
 import { ConceptAnnotationStatus } from "../../ConceptAnnotationStatus";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
-import { ExternalLink, Loader2, Network } from "lucide-react";
+import { ExternalLink, Filter, Loader2, Network } from "lucide-react";
 import {
   errorText, fetchConceptGraph, exportConceptArticles, type ConceptGraphData, type ConceptNode,
   type ConceptType,
@@ -18,6 +18,7 @@ import { CONCEPT_TYPE_COLORS, CONCEPT_TYPE_HUE, themedHue } from "../palettes";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu, SubsetNarrowPanel } from "../shared";
 import { ArticleSimilarityGraph } from "./ArticleSimilarityGraph";
 import { ArticleIdChip } from "../../ArticleIdChip";
+import { conceptDisplayLabel, useCorpusNav } from "../../../lib/corpusConcepts";
 
 // ─── Section: Knowledge Graph (co-citations) ─────────────────────────────────
 
@@ -34,17 +35,10 @@ const CONCEPT_TYPE_ORDER: ConceptType[] = [
   "outcome", "method", "place", "setting", "design", "topic",
 ];
 
-/** Label of a concept in the interface language; a place is an ISO2 code localised by the browser. */
+/** Label of a concept in the interface language; a place is an ISO2 code localised by the
+ *  browser. The same reading as the Corpus tab's concept filter (lib/corpusConcepts.ts). */
 function conceptLabel(n: ConceptNode, lang: string): string {
-  if (n.type === "place") {
-    try {
-      const name = new Intl.DisplayNames([lang], { type: "region" }).of(n.label.en);
-      if (name) return name;
-    } catch { /* unknown code: keep it */ }
-    return n.label.en;
-  }
-  const l = lang === "en" ? n.label.en : n.label.fr;
-  return l || n.label.en || n.label.fr;
+  return conceptDisplayLabel(n, lang);
 }
 
 export function KnowledgeGraphSection({ scenarioId }: { scenarioId: string }) {
@@ -72,6 +66,8 @@ export function KnowledgeGraphSection({ scenarioId }: { scenarioId: string }) {
 function ConceptMapView({ scenarioId }: { scenarioId: string }) {
   const chart = chartColors(useResolvedTheme());
   const { t, lang } = useI18n();
+  // The Corpus tab's concept filter, set from here (null outside a scenario page).
+  const { filterCorpus } = useCorpusNav();
   const [data, setData] = React.useState<ConceptGraphData | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -464,6 +460,15 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
                   <button type="button" onClick={() => setSelected(null)} aria-label={t("common.close")} className="text-faint hover:text-white text-xs">✕</button>
                 </div>
               </div>
+              {/* Every paper carrying the concept, in the Corpus tab, ready to screen or
+                  export: the map lists the most relevant forty at most. */}
+              {filterCorpus && (
+                <button type="button" title={t("scenarioDetail.knowledgeGraph.filterCorpusHint")}
+                  onClick={() => filterCorpus([{ type: sel.type, label: sel.label }])}
+                  className="flex items-center gap-1.5 rounded-lg border border-brand-500/30 bg-brand-500/10 px-2.5 py-1 text-[10px] font-semibold text-brand-300 hover:bg-brand-500/20">
+                  <Filter size={10} aria-hidden="true" />{t("scenarioDetail.knowledgeGraph.filterCorpus")}
+                </button>
+              )}
               {neighbours.length > 0 && (
                 <div className="space-y-1">
                   <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.connectedConcepts")}</p>

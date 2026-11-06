@@ -21,6 +21,8 @@ import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
 import { GLOBAL_KEY, ResourceCache, ScenarioResourceContext } from "../lib/scenarioResource";
 import { ScenarioCountsContext, useCountsPoll, useScenarioCounts } from "../lib/scenarioCounts";
+import { CorpusNavContext, type CorpusConceptRequest, type CorpusNav } from "../lib/corpusConcepts";
+import type { ConceptRef } from "../lib/api";
 import { ErrorBox, LoadingSpinner, MoreList } from "./scenario/shared";
 import { ReviewTab } from "./scenario/review/ReviewTab";
 import { EvidenceTab } from "./scenario/evidence/EvidenceTab";
@@ -183,6 +185,25 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     }),
     [caps],
   );
+  // "Filter the corpus by this concept", from the concept map: the review tab opens on its
+  // corpus, which takes the request and says so (`consume`). Only a user scenario has the
+  // concept table the filter reads.
+  const [corpusRequest, setCorpusRequest] = useState<CorpusConceptRequest | null>(null);
+  const requestNonce = useRef(0);
+  useEffect(() => { setCorpusRequest(null); }, [scenarioId]);
+  const filterCorpus = useCallback((concepts: ConceptRef[]) => {
+    requestNonce.current += 1;
+    setCorpusRequest({ concepts, nonce: requestNonce.current });
+    setActiveSection("review");
+  }, []);
+  const consumeCorpusRequest = useCallback((nonce: number) => {
+    setCorpusRequest((r) => (r && r.nonce === nonce ? null : r));
+  }, []);
+  const corpusNav = useMemo<CorpusNav>(() => ({
+    request: corpusRequest,
+    filterCorpus: isUserScenario(scenarioId) ? filterCorpus : null,
+    consume: consumeCorpusRequest,
+  }), [corpusRequest, scenarioId, filterCorpus, consumeCorpusRequest]);
   // Si la nature change pendant qu'on est sur un onglet qui disparaît, on revient
   // au corpus plutôt que de laisser une page vide.
   React.useEffect(() => {
@@ -339,6 +360,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     <CrossEncoderContext.Provider value={crossEncoderOnIn(detail)}>
     <ScenarioResourceContext.Provider value={resources}>
     <ScenarioCountsContext.Provider value={countsStore}>
+    <CorpusNavContext.Provider value={corpusNav}>
     <div className="space-y-6" aria-busy={refreshing || undefined}>
       {/* En-tête */}
       <div className="flex items-start gap-4">
@@ -507,6 +529,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
         })}
       </React.Fragment>
     </div>
+    </CorpusNavContext.Provider>
     </ScenarioCountsContext.Provider>
     </ScenarioResourceContext.Provider>
     </CrossEncoderContext.Provider>

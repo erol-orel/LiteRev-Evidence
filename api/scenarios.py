@@ -19,6 +19,7 @@ from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger,
                    require_api_key, register_job_registry, visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
+    CORPUS_IDS_MAX,
     CORPUS_LANGUAGE_FILTERS,
     CORPUS_PAGE_DEFAULT,
     CORPUS_PAGE_MAX,
@@ -62,6 +63,8 @@ from .search import (
     source_counters,
 )
 from .alerts import _clean_email, _ensure_alert_subscription
+from .concept_table import (check_concept_mode, concept_filter_sql, ensure_scenario_concepts,
+                            parse_concept_param)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # USER SCENARIOS : Recherches sauvegardées persistées en base
@@ -1562,6 +1565,9 @@ def get_user_scenario_corpus(
     with_abstract: bool = False,
     language: str | None = None,
     no_fulltext: bool = False,
+    concepts: str | None = None,
+    concept_mode: str = "any",
+    ids_only: bool = False,
 ) -> dict[str, Any]:
     """
     Retourne le corpus d'articles pour un scénario utilisateur.
@@ -1582,6 +1588,18 @@ def get_user_scenario_corpus(
     bulk exclusion reads (`corpus_filter_conditions`), so that the list shows exactly the
     records a confirmation counts. Each article carries `language_iso` and
     `language_source`.
+
+    `concepts` (`type:label` items separated by `|`, the label being the concept map's
+    canonical English one, a place its ISO2 code) keeps the records carrying at least one of
+    them (`concept_mode=any`) or every one (`all`), read in the concept table
+    (api/concept_table.py) with the key of the map and of its export; the bulk exclusion
+    reads the same condition. The scenario's relevant records are indexed before the list is
+    read; `concepts_pending` says how many of its other records wait for the background
+    worker.
+
+    `ids_only=true` answers the ids of the whole filtered view, in its order, instead of a
+    page (at most CORPUS_IDS_MAX, `truncated` beyond): the export of exactly the records the
+    list shows goes through them (POST .../articles/export).
 
     `abstract_chars` tronque le résumé de chaque article à N caractères : la page de
     résultats de recherche n'affiche qu'un extrait (600 caractères) et lit le résumé
@@ -1624,6 +1642,9 @@ def get_user_scenario_corpus(
     if (no_abstract and with_abstract) or (fulltext_only and no_fulltext):
         raise HTTPException(status_code=422,
                             detail="no_abstract and with_abstract, or fulltext_only and no_fulltext, exclude each other")
+    concept_refs = parse_concept_param(concepts if isinstance(concepts, str) else None)
+    concept_mode = check_concept_mode(concept_mode)
+    ids_only = ids_only is True
     row = _get_user_scenario_or_404(scenario_id)
     # Endpoint ouvert : la page est bornée par `Query(..., le=CORPUS_PAGE_MAX)`, donc un
     # `?limit=100000` répond 422 avant d'arriver ici. L'ancienne borne (100 000, « couvre
@@ -1687,6 +1708,14 @@ def get_user_scenario_corpus(
     params["threshold"] = eff_threshold
     if relevant_only:
         conditions.append(relevant_gate_sql(doc="d", link="ars", thr=":threshold"))
+    # The concepts a record carries, in the concept table, brought up to date first for the
+    # scenario's relevant records at the threshold of the view.
+    concepts_pending = None
+    if concept_refs:
+        concepts_pending = ensure_scenario_concepts(scenario_id, eff_threshold)["pending"]
+        _concept_sql, _concept_params = concept_filter_sql(concept_refs, concept_mode)
+        conditions.append(_concept_sql)
+        params.update(_concept_params)
     # Recherche DANS le corpus : tous les termes doivent apparaître. Les articles qui les
     # portent sont trouvés UNE fois, parmi ceux du scénario qui passent déjà les filtres
     # ci-dessus, puis les quatre requêtes de la vue les lisent par identifiant
@@ -1696,7 +1725,7 @@ def get_user_scenario_corpus(
     _term_params = {f"cq_{_i}": _term for _i, _term in enumerate(_terms)}
     _screated = row.get("created_at")
     _filtered = bool(year_from or year_to or source or fulltext_only or _terms or relevant_only
-                     or no_abstract or with_abstract or language or no_fulltext)
+                     or no_abstract or with_abstract or language or no_fulltext or concept_refs)
     # The whole answer, unless a later page asks for its articles only (`page_only`). A
     # direct caller gets the plain default, False.
     whole = not (offset > 0 and page_only is True)
@@ -1715,6 +1744,22 @@ def get_user_scenario_corpus(
             conditions.append("d.id = ANY(CAST(:cq_ids AS bigint[]))")
             params["cq_ids"] = [int(i) for i in _hits]
         where = " AND ".join(conditions)
+        if ids_only:
+            # The whole view, its ids only, in the list's order: what an export of "the
+            # records listed" reads, never more than the export by ids takes.
+            _ids = [int(i) for i in conn.execute(text(f"""
+                SELECT d.id
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id AND ars.scenario_id = :sid
+                WHERE {where}
+                ORDER BY {_year_order}{relevance_order_sql('d', 'ars', ':threshold')}
+                LIMIT :ids_cap
+            """), {**{k: v for k, v in params.items() if k not in ('limit', 'offset')},
+                   "ids_cap": CORPUS_IDS_MAX + 1}).scalars().all()]
+            return {"scenario_id": scenario_id, "threshold": eff_threshold,
+                    "ids": _ids[:CORPUS_IDS_MAX], "truncated": len(_ids) > CORPUS_IDS_MAX,
+                    "max": CORPUS_IDS_MAX,
+                    **({"concepts_pending": concepts_pending} if concept_refs else {})}
         # Les compteurs du corpus viennent du comptage COMMUN (scenario_counts) : une
         # instruction, un instantané, les mêmes nombres que /detail et /embedding-status.
         # Les filtres de la vue (année, source, texte intégral) ne changent PAS la
@@ -1789,6 +1834,8 @@ def get_user_scenario_corpus(
         "page_only": not whole,
         "is_user_scenario": True,
     }
+    if concept_refs:
+        out["concepts_pending"] = concepts_pending
     if not whole:
         return out
     total = counts["total"]
