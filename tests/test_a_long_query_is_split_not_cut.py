@@ -221,20 +221,50 @@ def test_an_exhaustive_search_splits_the_strategy_for_every_url_limited_database
     assert all(_count_operators(q) <= OPENAIRE_MAX_OPERATORS for q in fake.params("openaire", "search"))
 
 
-def test_core_gets_the_whole_strategy(federation):
-    """The whole strategy, each phrase as its words joined by AND (`core_source_query`):
-    CORE answered 0 to a group of phrases alone. The card names the form it received, and
-    its records are re-matched against the real strategy."""
-    from api.search import core_source_query
+def test_core_gets_the_whole_strategy_as_flat_groups(federation):
+    """The whole positive strategy in one query, whatever its length, as flat groups with
+    its phrases in quotes (`core_source_query`): CORE reads a group nested in another as its
+    last element only. The card names the form it received, and its records are re-matched
+    against the real strategy."""
+    from api.search import core_source_parts, core_source_query
     run, fake = federation
     whole = core_source_query(LONG_Q)
+    assert core_source_parts(LONG_Q) == []
     fig = run()
     core = [p for u, p in fake.posts if "core.ac.uk" in u]
     assert core and all(p.get("q") == whole for p in core), core[:1]
-    assert '"' not in whole
+    assert '"poultry worker exposure cohort number 01"' in whole
     assert "core" in (fig.get("keyword_fallback_sources") or [])
-    assert (fig.get("keyword_fallback_queries") or {}).get("CORE") == whole or \
-        (fig.get("keyword_fallback_queries") or {}).get("core") == whole
+    assert (fig.get("keyword_fallback_queries") or {}).get("core") == whole
+
+
+def test_a_cached_core_answer_to_the_query_of_before_is_not_replayed(federation):
+    """The cache key describes the strategy, not what each database receives: a CORE answer
+    cached before CORE got the positive strategy as flat groups (0 records, for the strategies
+    it could not read) would be replayed for hours. Its entry carries the form of the query,
+    and an entry of another form is not replayed."""
+    from api import pipeline as P
+    run, fake = federation
+    run()
+    assert any("crossref" in u for u, _p in fake.gets) and any("core.ac.uk" in u for u, _p in fake.posts)
+    with main.engine.connect() as c:
+        meta = c.execute(text("SELECT meta FROM source_query_cache WHERE fetcher = '_fetch_core'")).scalar()
+    assert (meta or {}).get("core_form") == P.CORE_QUERY_FORM, meta
+
+    def again():
+        fake.gets.clear()
+        fake.posts.clear()
+        P._run_user_scenario_populate(SID, "avian influenza in poultry workers", {}, max_results=50,
+                                      include_live=True, auto_pipeline=False, force_live=False)
+        return [p for u, p in fake.posts if "core.ac.uk" in u], [u for u, _p in fake.gets if "crossref" in u]
+
+    core, crossref = again()
+    assert core == [] and crossref == [], "a fresh entry of the current form is replayed"
+    with main.engine.begin() as c:
+        c.execute(text("UPDATE source_query_cache SET meta = '{}'::jsonb WHERE fetcher = '_fetch_core'"))
+    core, crossref = again()
+    assert core, "an entry of the form of before is not replayed: CORE is asked again"
+    assert crossref == [], "the other sources keep their cache"
 
 
 def test_pubmed_always_gets_the_union_and_a_long_one_goes_out_as_post(federation):

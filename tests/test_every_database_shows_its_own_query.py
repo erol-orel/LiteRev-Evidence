@@ -140,9 +140,11 @@ def test_the_plan_sends_what_the_search_derives_and_cannot_drift_from_it():
     # its own renderer, as the search sends it (`europepmc_source_parts`).
     assert plan["europepmc"]["sent"] == S.europepmc_source_parts(LONG)
     assert len(plan["europepmc"]["sent"]) > 1
-    # CORE: the whole boolean in a POST body, whatever its length, each phrase as its words
-    # joined by AND (`core_source_query`): a group of phrases alone made it answer 0.
+    # CORE: the positive boolean in a POST body, whatever its length, as flat groups with
+    # its phrases in quotes (`core_source_query`): CORE reads a group nested in another as
+    # its last element only.
     assert plan["core"]["sent"] == [S.core_source_query(LONG)]
+    assert plan["core"]["how"] == "body"
     # ClinicalTrials.gov: split on the URL limit with the generic renderer.
     assert plan["clinicaltrials"]["sent"] == S._split_boolean(
         portable, S.URL_QUERY_MAX_ENCODED, measure=S._url_encoded_len)

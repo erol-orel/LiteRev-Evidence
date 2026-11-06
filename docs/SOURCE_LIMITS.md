@@ -80,8 +80,12 @@ boolean, so their hits enter the corpus **directly** (not re-filtered locally). 
 (OpenAlex, ClinicalTrials.gov, arXiv, OpenAIRE) receive the whole boolean when its URL-encoded form fits
 `URL_QUERY_MAX_ENCODED` (1 800 bytes); otherwise the whole boolean split into parts whose union is
 the strategy (as DOAJ), or, past `SPLIT_MAX_PARTS` parts, a reduced form re-filtered locally. CORE
-receives it in a POST body and PubMed always gets the union "(MeSH) OR (portable boolean)" (POST past
-the URL limit), whatever their length. That's why per-source counts differ for the same search.
+receives its query in a POST body, whatever its length, but in the form its engine reads: the positive
+part of the strategy (a NOT block made it answer 0) as AND-ed flat groups, phrases in quotes, and a
+group nested in a block as a query of its own (`core_source_parts`); its records are re-filtered
+locally against the whole strategy, exclusions included. PubMed always gets the union "(MeSH) OR
+(portable boolean)" (POST past the URL limit), whatever its length. That's why
+per-source counts differ for the same search.
 
 ### When the scores are computed (never as a separate "search" step)
 - **Corpus membership / count** = the boolean lexical match above. No score involved.
@@ -191,6 +195,14 @@ the corpus count itself stays pure lexical.
 - **Requires `CORE_API_KEY` (free).** Without it the source is **silently skipped**
   (deployment stays green) - so CORE contributes 0 unless the key is set.
 - 429 → 3 s backoff.
+- The query: the positive strategy as AND-ed flat groups, phrases in quotes (`core_source_query`).
+  CORE's engine reads a group that holds another group as its last element only (measured on
+  6 November 2026: "(europe OR (western AND countries))" answers exactly "western AND countries"),
+  so a group nested in a block becomes a query of its own, at most `CORE_MAX_PARTS` (24), past
+  which nested groups are widened to a superset; a heading of several unquoted words
+  ("Mental Disorders[Mesh]") goes as its phrase. The queries are read one after the other, a
+  record returned twice counted once (`core_source_parts`), and the per-source cap holds for all
+  of them together. A NOT block made CORE answer 0: it is left out, and applied by LiteRev.
 
 ### 10. arXiv - `export.arxiv.org/api/query` (`main.py:8121`)
 - `max_results = 100`/page, `start` pagination, Atom XML.

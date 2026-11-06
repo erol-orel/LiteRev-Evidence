@@ -334,12 +334,13 @@ def test_a_reviewer_s_decision_on_a_library_record_stays(scenario):
 
 def test_core_receives_each_phrase_as_its_words():
     q = '("risk perception"[tiab] OR "perceived risk"[tiab]) AND (mpox OR "monkey pox") NOT "kitchen pots"'
-    assert S.core_source_query(q) == ("((risk AND perception) OR (perceived AND risk)) AND "
-                                      "(mpox OR (monkey AND pox)) AND NOT (kitchen AND pots)")
-    # Operators spelled inside a phrase, hyphens and slashes never reach CORE as operators.
+    # Flat groups, phrases in quotes (CORE reads a group nested in another as its last
+    # element only), and no exclusion (a NOT block made it answer 0): LiteRev applies them.
+    assert S.core_source_query(q) == '("risk perception" OR "perceived risk") AND (mpox OR "monkey pox")'
+    # Operators spelled inside a phrase, hyphens and slashes stay inside quotes.
     sent = S.core_source_query('("fluids and secretions" OR "SARS-CoV-2" OR "ME/CFS") AND child*')
-    assert '"' not in sent and "-" not in sent and "/" not in sent
-    assert "(fluids AND secretions)" in sent and "(sars AND cov AND 2)" in sent and "(me AND cfs)" in sent
+    assert '"fluids and secretions"' in sent and '"sars-cov-2"' in sent
+    assert all(("-" not in w and "/" not in w) for w in sent.split('"')[::2]), sent
     assert S.core_source_query("bird flu in farm workers") == ""
 
 
