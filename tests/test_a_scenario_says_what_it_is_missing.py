@@ -630,10 +630,13 @@ def test_a_free_rebuild_refuses_what_costs_a_model_call_and_says_so(seeded, monk
     body = r.json()
     costly = {x["key"]: x for x in body["refused"]}
     assert "brief_report" in costly and costly["brief_report"]["cost"] == ONE_CALL
-    assert "concept_graph" in costly and costly["concept_graph"]["cost"] == ONE_PASS
+    assert "clustering" in costly and costly["clustering"]["cost"] == ONE_CALL
+    # The concept map is a free recount of the annotations stored on each article (the
+    # annotation itself is the `concepts` coverage, with its own route): it is rebuilt.
+    assert "concept_graph" not in costly
     assert all(x["why"] for x in body["refused"]), "a refusal with no reason teaches nothing"
     # The free ones did start, and nothing else.
-    assert started and set(started[0]) <= {"brief_portrait", "knowledge_graph"}
+    assert started and set(started[0]) <= {"brief_portrait", "knowledge_graph", "concept_graph"}
 
 
 def test_a_rebuild_never_touches_a_coverage(seeded, monkeypatch):

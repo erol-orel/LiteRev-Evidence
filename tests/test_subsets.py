@@ -609,8 +609,11 @@ def test_applying_dates_the_caches_computed_on_the_old_corpus(seeded):
                     "corpus_moved_at FROM scenario_settings WHERE scenario_id = %s", (SID,))
         clustering, concepts, actions, moved = cur.fetchone()
     assert moved is not None, "the narrowing was not recorded, so nothing can read as old"
-    for paid in (clustering, concepts, actions):
+    for paid in (clustering, actions):
         assert paid is not None, "a paid artefact was destroyed by a narrowing"
+    # The concept map is a free count of the annotations stored on each article: dropped,
+    # and recounted on read for the narrowed corpus (6 November 2026).
+    assert concepts is None, "the concept map of the previous corpus is still served"
 
     # And it is served as what it is: old, with both dates.
     from api.clustering import _load_viz_cache

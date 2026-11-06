@@ -941,14 +941,18 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
 # Construit à l'appel : la porte lit l'interrupteur du cross-encoder, et une constante
 # de module l'aurait figée à l'import.
 def _concept_scope_sql() -> str:
-    """The articles the concept map reads: the relevant ones with an abstract. The FROM and
-    WHERE of `_concept_rows_sql`, written once for it, the to-do and the reset."""
+    """The articles the concept map reads: every relevant one. The FROM and WHERE of
+    `_concept_rows_sql`, written once for it, the to-do and the reset.
+
+    It required an abstract, so the papers a reviewer included by hand without one (the
+    relevant gate takes them, `relevant_gate_sql`) never appeared on the map, although
+    their structured fields and their PICO, when the extraction read their full text,
+    carry concepts. The gate already leaves out every other paper without an abstract."""
     return f"""
     FROM literature_document d
     JOIN article_scenarios ars ON ars.document_id = d.id
     WHERE ars.scenario_id = :sid
       AND d.is_duplicate IS NOT TRUE
-      AND d.abstract IS NOT NULL
       AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
 """
 
@@ -994,29 +998,9 @@ def _concept_rows(scenario_id: str) -> tuple[list[dict], int]:
         rows = [dict(r) for r in conn.execute(text(_concept_rows_sql()),
                                               {"sid": scenario_id, "thr": thr,
                                                "cap": _cap}).mappings().all()]
-        n_total = conn.execute(text(
-            "SELECT COUNT(*) FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id "
-            "WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL "
-            "AND " + f"{relevant_gate_tail_sql('d', 'ars', ':thr')}"
-        ), {"sid": scenario_id, "thr": thr}).scalar() or 0
+        n_total = conn.execute(text(f"SELECT COUNT(*) {_concept_scope_sql()}"),
+                               {"sid": scenario_id, "thr": thr}).scalar() or 0
     return rows, int(n_total)
-
-
-def _concepts_textless_count(scenario_id: str) -> int:
-    """Articles pertinents sans aucun texte (ni résumé, donc ni PICO) et sans concepts : aucun
-    passage ne peut les annoter. Ils sortaient de la carte ET de son dénominateur, si bien que
-    « tout est annoté » pouvait se lire sur un corpus dont une partie n'avait jamais été lue."""
-    try:
-        thr = _get_scenario_threshold(scenario_id)
-        with engine.connect() as conn:
-            return int(conn.execute(text(
-                "SELECT COUNT(*) FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id "
-                "WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE AND d.abstract IS NULL "
-                "AND d.concepts_json IS NULL AND " + f"{relevant_gate_tail_sql('d', 'ars', ':thr')}"
-            ), {"sid": scenario_id, "thr": thr}).scalar() or 0)
-    except Exception as e:                                       # noqa: BLE001 - a count never breaks the map
-        logger.warning(f"concepts textless count {scenario_id}: {e}")
-        return 0
 
 
 def _compute_concept_graph(scenario_id: str) -> dict[str, Any]:
@@ -1026,11 +1010,14 @@ def _compute_concept_graph(scenario_id: str) -> dict[str, Any]:
     encore annoter, `n_unannotatable` qu'aucun ne peut (dont `n_concepts_given_up` après
     CONCEPTS_MAX_ATTEMPTS échecs, que l'on peut rendre, et `n_without_text`, sans aucun texte)."""
     rows, n_total = _concept_rows(scenario_id)
-    n_textless = _concepts_textless_count(scenario_id)
-    payload = _build_concept_graph(rows, n_total=n_total + n_textless)
+    # The papers without any text are in `rows` now (the scope takes the hand-included
+    # papers without an abstract), and `n_unannotatable` counts them already: adding the
+    # separate count again would count them twice.
+    n_textless = sum(1 for r in rows if not r.get("abstract") and not r.get("concepts_json")
+                     and not isinstance(r.get("pico_json"), dict))
+    payload = _build_concept_graph(rows, n_total=n_total)
     payload["scenario_id"] = scenario_id
     payload["n_without_text"] = n_textless
-    payload["n_unannotatable"] = int(payload.get("n_unannotatable") or 0) + n_textless
     payload["n_concepts_given_up"] = sum(1 for r in rows if not r.get("concepts_json")
                                          and int(r.get("concepts_attempts") or 0) >= CONCEPTS_MAX_ATTEMPTS)
     return payload
@@ -1193,7 +1180,30 @@ def _concepts_ask(client, batch: list[dict], watch: ProviderWatch, split: bool =
 _concept_pass_state: dict[str, dict[str, Any]] = {}
 
 
+#: The scenarios whose concept pass is running in this process. The pass was guarded only
+#: when started from the button (`_start_concept_enrichment`); the pipeline and the rebuild
+#: called it directly, so two passes could annotate the same papers and pay twice (audit of
+#: 5 November 2026). Every caller now goes through the guard below.
+_concept_pass_lock = threading.Lock()
+_concept_pass_running: set[str] = set()
+
+
 def _extract_concepts_for_scenario(scenario_id: str, max_articles: int | None = None) -> int:
+    """`_extract_concepts_unguarded`, at most once at a time per scenario: a second caller
+    returns 0 at once rather than paying for the same articles."""
+    with _concept_pass_lock:
+        if scenario_id in _concept_pass_running:
+            logger.info(f"Concepts {scenario_id}: a pass is already running, not started twice.")
+            return 0
+        _concept_pass_running.add(scenario_id)
+    try:
+        return _extract_concepts_unguarded(scenario_id, max_articles)
+    finally:
+        with _concept_pass_lock:
+            _concept_pass_running.discard(scenario_id)
+
+
+def _extract_concepts_unguarded(scenario_id: str, max_articles: int | None = None) -> int:
     """Normalise par le LLM les concepts des articles pertinents qui n'en ont pas encore
     (`concepts_json`), une fois pour toutes - les autres scénarios les réutilisent.
     Renvoie le nombre d'articles annotés. Sans clé OpenAI : 0, sans erreur. Ne lance aucun

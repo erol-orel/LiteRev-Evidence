@@ -12,7 +12,7 @@ import {
 } from "../../../lib/api";
 import { pollJob, type PollHandle } from "../../../lib/poll";
 import {
-  CONCEPTS_DRAWN_PER_TYPE, composeConceptMap, composedConceptCount, composedFilter,
+  CONCEPTS_DRAWN_PER_TYPE, composeConceptMap, composedConceptCount, composedFilter, conceptKey,
 } from "../../../lib/conceptMap";
 import { CONCEPT_TYPE_COLORS, CONCEPT_TYPE_HUE, themedHue } from "../palettes";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu, SubsetNarrowPanel } from "../shared";
@@ -76,6 +76,9 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [selected, setSelected] = React.useState<number | null>(null);
+  // The link whose papers are listed: a link was a weight and nothing else, and clicking
+  // it selected one of its two concepts (audit of 5 November 2026).
+  const [openLink, setOpenLink] = React.useState<{ source: number; target: number } | null>(null);
   const [hovered, setHovered] = React.useState<number | null>(null);
   const [latestOnly, setLatestOnly] = React.useState(false);
   const [showAll, setShowAll] = React.useState(false);
@@ -85,7 +88,9 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
   // survit au rechargement de la page.
   const filterKey = `literev-kg-filter-${scenarioId}`;
   const [hiddenTypes, setHiddenTypes] = React.useState<Set<ConceptType>>(new Set());
-  const [hiddenNodes, setHiddenNodes] = React.useState<Set<number>>(new Set());
+  // Par clé de concept (`conceptKey`), jamais par identifiant de noeud : l'identifiant n'est
+  // qu'une position dans un calcul, et désignait un autre concept après un recalcul.
+  const [hiddenConcepts, setHiddenConcepts] = React.useState<Set<string>>(new Set());
   const [minArticles, setMinArticles] = React.useState(1);
   const [filtersReady, setFiltersReady] = React.useState(false);
   // Restreindre le corpus invalide la carte en cache : elle décrivait le corpus d'avant.
@@ -101,10 +106,12 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
       const raw = localStorage.getItem(filterKey);
       const saved = raw ? JSON.parse(raw) : null;
       setHiddenTypes(new Set<ConceptType>(saved?.hiddenTypes ?? []));
-      setHiddenNodes(new Set<number>(saved?.hiddenNodes ?? []));
+      // `hiddenNodes` (des positions) d'avant le 6 novembre 2026 n'est pas relu : ses
+      // numéros désignent d'autres concepts depuis le dernier recalcul.
+      setHiddenConcepts(new Set<string>((saved?.hiddenConcepts ?? []).filter((k: unknown) => typeof k === "string")));
       setMinArticles(Number(saved?.minArticles) > 0 ? Number(saved.minArticles) : 1);
     } catch {
-      setHiddenTypes(new Set()); setHiddenNodes(new Set()); setMinArticles(1);
+      setHiddenTypes(new Set()); setHiddenConcepts(new Set()); setMinArticles(1);
     }
     setFiltersReady(true);
   }, [filterKey]);
@@ -113,18 +120,18 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
     if (!filtersReady) return;                       // ne pas écraser avant d'avoir lu
     try {
       localStorage.setItem(filterKey, JSON.stringify({
-        hiddenTypes: [...hiddenTypes], hiddenNodes: [...hiddenNodes], minArticles,
+        hiddenTypes: [...hiddenTypes], hiddenConcepts: [...hiddenConcepts], minArticles,
       }));
     } catch { /* navigation privée : le filtre reste simplement en mémoire */ }
-  }, [filterKey, filtersReady, hiddenTypes, hiddenNodes, minArticles]);
+  }, [filterKey, filtersReady, hiddenTypes, hiddenConcepts, minArticles]);
 
   const toggleType = (ty: ConceptType) => setHiddenTypes(prev => {
     const next = new Set(prev);
     if (next.has(ty)) next.delete(ty); else next.add(ty);
     return next;
   });
-  const hideNode = (id: number) => setHiddenNodes(prev => new Set(prev).add(id));
-  const resetFilters = () => { setHiddenTypes(new Set()); setHiddenNodes(new Set()); setMinArticles(1); };
+  const hideConcept = (n: ConceptNode) => setHiddenConcepts(prev => new Set(prev).add(conceptKey(n)));
+  const resetFilters = () => { setHiddenTypes(new Set()); setHiddenConcepts(new Set()); setMinArticles(1); };
 
   React.useEffect(() => {
     let cancelled = false;
@@ -168,9 +175,9 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
   // l'écran seul : l'export et la restriction envoient les FILTRES, que le serveur
   // applique à l'index complet des concepts (lib/conceptMap.ts).
   const presentTypes = CONCEPT_TYPE_ORDER.filter(ty => data.nodes.some(n => n.type === ty));
-  const keep = (n: ConceptNode) => !hiddenNodes.has(n.id) && n.count >= minArticles;
+  const keep = (n: ConceptNode) => !hiddenConcepts.has(conceptKey(n)) && n.count >= minArticles;
   const countInType = (ty: ConceptType) => data.nodes.filter(n => n.type === ty && keep(n)).length;
-  const mapFilters = { hiddenTypes, hiddenNodes, minArticles };
+  const mapFilters = { hiddenTypes, hiddenConcepts, minArticles };
   const composed = composeConceptMap(data, mapFilters, CONCEPT_TYPE_ORDER);
   const { types, byType, shown, filtersActive } = composed;
   const composedCount = composedConceptCount(data, mapFilters);
@@ -285,9 +292,9 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
             className="w-28 accent-brand-500" />
           <span className="font-mono text-brand-300">{minArticles}</span>
         </label>
-        {hiddenNodes.size > 0 && (
+        {hiddenConcepts.size > 0 && (
           <span className="text-[11px] text-muted">
-            {t("scenarioDetail.knowledgeGraph.removedConcepts").replace("{n}", String(hiddenNodes.size))}
+            {t("scenarioDetail.knowledgeGraph.removedConcepts").replace("{n}", String(hiddenConcepts.size))}
           </span>
         )}
         {filtersActive && (
@@ -430,7 +437,7 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
                     run={format => exportConceptArticles(
                       scenarioId, [{ type: sel.type, label: sel.label.en }], format)}
                   />
-                  <button type="button" onClick={() => { hideNode(sel.id); setSelected(null); }}
+                  <button type="button" onClick={() => { hideConcept(sel); setSelected(null); }}
                     title={t("scenarioDetail.knowledgeGraph.removeConcept")}
                     className="rounded border border-white/10 px-1.5 py-0.5 text-[9px] text-muted hover:border-rose-400/40 hover:text-rose-300">
                     {t("scenarioDetail.knowledgeGraph.removeConcept")}
@@ -501,13 +508,43 @@ function ConceptMapView({ scenarioId }: { scenarioId: string }) {
           {links.length > 0 && (
             <div className="rounded-2xl border border-white/5 bg-white/2 p-3 space-y-1.5">
               <p className="text-[10px] font-bold uppercase tracking-wider text-muted">{t("scenarioDetail.knowledgeGraph.strongestLinks")}</p>
-              {links.map((e, i) => (
-                <button key={i} type="button" onClick={() => setSelected(e.source)}
-                  className="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left text-[10px] hover:bg-white/3">
-                  <span className="truncate text-white/65" title={`${nameOf(e.source)} - ${nameOf(e.target)}`}>{nameOf(e.source)} <span className="text-faint"> - </span> {nameOf(e.target)}</span>
-                  <span className="font-mono text-brand-300 shrink-0">{e.weight}</span>
-                </button>
-              ))}
+              {links.map((e, i) => {
+                const open = openLink?.source === e.source && openLink?.target === e.target;
+                const linkArticles = e.articles.map(id => ({ id, a: data.articles[String(id)] })).filter(x => x.a);
+                return (
+                  <div key={i}>
+                    <button type="button" aria-expanded={open}
+                      onClick={() => setOpenLink(open ? null : { source: e.source, target: e.target })}
+                      className="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-left text-[10px] hover:bg-white/3">
+                      <span className="truncate text-white/65" title={`${nameOf(e.source)} - ${nameOf(e.target)}`}>{nameOf(e.source)} <span className="text-faint"> - </span> {nameOf(e.target)}</span>
+                      <span className="font-mono text-brand-300 shrink-0">{e.weight}</span>
+                    </button>
+                    {open && (
+                      <div className="mt-1 mb-1.5 space-y-1 pl-2 border-l border-white/10">
+                        <p className="text-[9px] text-faint">
+                          {t("scenarioDetail.knowledgeGraph.linkArticles")
+                            .replace("{n}", String(e.weight))
+                            .replace("{listed}", String(linkArticles.length))}
+                        </p>
+                        {linkArticles.map(({ id, a }) => {
+                          const href = a.doi ? `https://doi.org/${a.doi}` : a.pmid ? `https://pubmed.ncbi.nlm.nih.gov/${a.pmid}/` : null;
+                          return (
+                            <div key={id} className="flex items-start gap-1.5 text-[10px]">
+                              <ArticleIdChip id={id} />
+                              <span className="font-mono text-faint shrink-0 w-8">{a.y ?? "-"}</span>
+                              <span className="text-white/65 leading-3 line-clamp-2 flex-1" title={a.t}>{a.t}</span>
+                              {href && <a href={href} target="_blank" rel="noreferrer" className="text-brand-300 shrink-0"><ExternalLink size={10} /></a>}
+                            </div>
+                          );
+                        })}
+                        <button type="button" onClick={() => setSelected(e.source)} className="text-[9px] text-brand-300 hover:underline">
+                          {t("scenarioDetail.knowledgeGraph.openConcept").replace("{name}", nameOf(e.source))}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
 

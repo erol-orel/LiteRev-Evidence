@@ -1237,13 +1237,21 @@ def corpus_search_terms(query: str, max_terms: int = 8) -> list[str]:
 FREE_CACHE_RESET = """
     knowledge_graph_json = NULL, kg_generated_at = NULL,
     seir_projection_json = NULL, seir_projection_generated_at = NULL,
-    evidence_brief_json = NULL, evidence_brief_at = NULL
+    evidence_brief_json = NULL, evidence_brief_at = NULL,
+    concept_graph_json = NULL, concept_graph_generated_at = NULL
 """
-# Ces trois-là ne coûtent rien à refaire (pgvector et du SQL), et leur onglet les
+# Ces quatre-là ne coûtent rien à refaire (pgvector et du SQL), et leur onglet les
 # recalcule tout seul en les trouvant absents : les effacer, c'est les rafraîchir.
 #
-# Le CLUSTERING (un résumé écrit par groupe), la CARTE DES CONCEPTS (une annotation par
-# article) et les ACTIONS RECOMMANDÉES (un appel) sont gardés et datés : `corpus_moved_at`
+# La CARTE DES CONCEPTS en fait partie depuis le 6 novembre 2026. Ce qu'elle coûte, une
+# annotation par article, est rangé SUR L'ARTICLE (`concepts_json`) et n'est jamais
+# effacé ; la carte n'est qu'un comptage de ces annotations, refait en SQL et en Python
+# sans appel au modèle (`_compute_concept_graph`). Gardée et datée comme un résultat
+# payé, elle était servie « périmée » après chaque mouvement du seuil, et son bouton de
+# reconstruction lançait la passe payante pour refaire un comptage gratuit.
+#
+# Le CLUSTERING (un résumé écrit par groupe) et les ACTIONS RECOMMANDÉES (un appel) sont
+# gardés et datés : `corpus_moved_at`
 # ci-dessous porte la date du dernier mouvement, le panneau de complétude les dit « plus
 # vieux que le corpus », et leur propre onglet le dit aussi, sans quoi on servirait
 # l'ancien corpus en le présentant comme l'actuel - ce qui serait pire que de l'effacer.

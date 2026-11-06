@@ -172,7 +172,9 @@ def test_an_article_without_any_text_counts_as_unannotatable(concept_corpus):
                     " VALUES (%s, 9718, 0.9, 'included')", (SID,))
     g = KG._compute_concept_graph(SID)
     assert g["n_without_text"] == 1 and g["n_unannotatable"] >= 1
-    assert g["n_total"] == g["n_articles"] + 1, "the denominator holds the article the map cannot read"
+    # The map reads every relevant article, the one a reviewer included by hand without an
+    # abstract too: it left them out, so they never appeared on it (audit, 5 November 2026).
+    assert g["n_total"] == g["n_articles"], "a relevant article is left out of the map"
 
 
 # ── The endpoints ───────────────────────────────────────────────────────────
@@ -219,3 +221,33 @@ def test_articles_given_up_get_their_attempts_back_in_their_scenario_only(concep
     assert body["n_reset"] == 1 and body["status"] == "started"
     st = _state(concept_corpus)
     assert st[9701] == (False, 0) and st[9704] == (False, 3), "9704 is not relevant to this scenario"
+
+
+def test_two_passes_never_annotate_the_same_papers_at_once(concept_corpus, monkeypatch):
+    """The pass was guarded only when started from the button; the pipeline and the
+    rebuild called it directly, so two passes could pay for the same papers (audit of
+    5 November 2026). Every caller goes through one guard now."""
+    calls: list = []
+    _use(monkeypatch, _client(lambda ids: calls.append(ids) or _all(ids)))
+    KG._concept_pass_running.add(SID)
+    try:
+        assert KG._extract_concepts_for_scenario(SID) == 0 and calls == [], "a second pass started"
+    finally:
+        KG._concept_pass_running.discard(SID)
+    assert KG._extract_concepts_for_scenario(SID) > 0 and calls, "the guard outlived its pass"
+    assert SID not in KG._concept_pass_running
+
+
+def test_rebuilding_the_free_map_never_pays_for_the_annotation():
+    """The map is a count of the concepts stored on each article: rebuilding it from the
+    readiness panel recounts them, and the annotation is the `concepts` coverage, on its
+    own route. The rebuild ran the paid pass to refresh a free count."""
+    import inspect
+
+    import api.outputs as outputs
+    src = inspect.getsource(outputs._rebuild_steps)
+    assert "_precompute_concept_graph(scenario_id, extract=False)" in src
+    by_key = {o["key"]: o for o in outputs.OUTPUTS}
+    assert by_key["concept_graph"]["cost"] == outputs.FREE
+    assert by_key["concepts"]["cost"] == outputs.ONE_PASS
+    assert "concept-graph/annotate" in str(by_key["concepts"].get("rebuild") or by_key["concepts"])
