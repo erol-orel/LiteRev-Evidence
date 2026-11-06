@@ -372,69 +372,124 @@ def _quantile(draws, q):
     return draws[int(q * len(draws))]
 
 
-def test_the_seir_ensemble_draws_a_pooled_parameter_from_its_prediction_interval():
-    """The projection is one more setting, whose parameter falls where a new study's would:
-    the 95% prediction interval, on the pool's own scale. Drawing in the interval of the
-    MEAN collapsed the band; before the meta-analysis the draw was the mean +/- 1.96
-    between-study SDs, which behaved like a prediction interval already."""
-    r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": _eight_r0()}},
+def _draw_by_hand(obs, field="r0"):
+    """mu +/- 1.96 sqrt(tau2 + se^2) on the analysis scale, se the Hartung-Knapp one,
+    widened to the interval of the mean when that is wider; back on the natural scale."""
+    effects, _ = sm.study_effects(obs, field)
+    p = meta_analysis.pool_effects([e["y"] for e in effects], [e["se"] ** 2 for e in effects])
+    half = max(Z * math.sqrt(p["tau2"] + p["se"] ** 2), (p["ci"][1] - p["ci"][0]) / 2)
+    return math.exp(p["mu"] - half), math.exp(p["mu"] + half), p
+
+
+def test_the_seir_ensemble_draws_a_pooled_parameter_where_a_new_setting_would_fall():
+    """The projection is one more setting: its parameter is drawn where a new study's would
+    fall, tau2 included, on the normal (mu +/- 1.96 sqrt(tau2 + se^2) on the pool's scale).
+    Drawing in the interval of the MEAN collapsed the band; the reported prediction
+    interval, on t with k-2 degrees of freedom, is unusable at small k. With eight studies
+    the draw interval stays close to the prediction interval, inside it."""
+    obs = _eight_r0()
+    r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
                                            set(range(1, 9)), {})["params"]["r0"]
-    assert r0["method"] == "random_effects" and r0["pi_low"] < r0["ci_low"] < r0["ci_high"] < r0["pi_high"]
+    assert r0["method"] == "random_effects"
+    lo, hi, _ = _draw_by_hand(obs)
+    assert r0["draw_low"] == pytest.approx(lo, rel=1e-9) and r0["draw_high"] == pytest.approx(hi, rel=1e-9)
+    assert r0["pooling"]["draw_low"] == r0["draw_low"] and r0["pooling"]["draw_high"] == r0["draw_high"]
+    assert r0["pi_low"] < r0["draw_low"] < r0["ci_low"] < r0["ci_high"] < r0["draw_high"] < r0["pi_high"]
+    assert r0["draw_low"] == pytest.approx(r0["pi_low"], rel=0.15)
+    assert r0["draw_high"] == pytest.approx(r0["pi_high"], rel=0.15)
     dist = sm.params_to_distributions({"r0": r0})["r0"]
     assert isinstance(dist, sm.ParamDist) and dist.scale == "log"
-    assert (dist.ci_low, dist.ci_high) == (r0["pi_low"], r0["pi_high"])
+    assert (dist.ci_low, dist.ci_high) == (r0["draw_low"], r0["draw_high"])
     rng = random.Random(7)
     draws = sorted(dist.sample(rng) for _ in range(20_000))
-    # The draws reproduce the prediction interval, asymmetric on the natural scale, and stay
+    # The draws reproduce the draw interval, asymmetric on the natural scale, and stay
     # positive; they reach well past the interval of the mean.
-    assert _quantile(draws, 0.025) == pytest.approx(r0["pi_low"], rel=0.03)
-    assert _quantile(draws, 0.975) == pytest.approx(r0["pi_high"], rel=0.03)
+    assert _quantile(draws, 0.025) == pytest.approx(r0["draw_low"], rel=0.03)
+    assert _quantile(draws, 0.975) == pytest.approx(r0["draw_high"], rel=0.03)
     assert _quantile(draws, 0.5) == pytest.approx(r0["value"], rel=0.02)
     assert _quantile(draws, 0.025) < r0["ci_low"] and _quantile(draws, 0.975) > r0["ci_high"]
     assert draws[0] > 0
-    # A whole projection runs on it, with a proportion drawn on the logit scale from its own
-    # prediction interval (three studies: one exists).
+    # A whole projection runs on it, with a proportion drawn on the logit scale.
     cfr = sm.normalize_extracted_parameters(
         {"applicable": True, "cfr": {"observations": [{"article_id": i, "value": x / n, "n": n}
                                                       for i, (x, n) in enumerate([(2, 50), (10, 120), (9, 60)], 1)]}},
         {1, 2, 3}, {})["params"]["cfr"]
     dists = sm.params_to_distributions({"r0": r0, "cfr": cfr, "infectious_period_days": {"value": 5.0}})
-    assert dists["cfr"].scale == "logit" and (dists["cfr"].ci_low, dists["cfr"].ci_high) == (cfr["pi_low"], cfr["pi_high"])
+    assert dists["cfr"].scale == "logit"
+    assert (dists["cfr"].ci_low, dists["cfr"].ci_high) == (cfr["draw_low"], cfr["draw_high"])
+    assert 0 < cfr["draw_low"] < cfr["draw_high"] < 1
     dists.update({"population": 1_000_000, "initial_infected": 20})
     ens = sm.simulate_ensemble(dists, days=200, n_samples=200, seed=3)
     assert ens["model"] == "SIRD"
     band = ens["summary"]["r0"]
     assert band["lower"] < r0["ci_low"] and band["upper"] > r0["ci_high"]       # not the mean's band
-    assert r0["pi_low"] * 0.85 <= band["lower"] <= band["median"] <= band["upper"] <= r0["pi_high"] * 1.15
+    assert r0["draw_low"] * 0.9 <= band["lower"] <= band["median"] <= band["upper"] <= r0["draw_high"] * 1.1
 
 
-def test_three_studies_draw_from_their_prediction_interval_too():
+def test_three_studies_draw_far_inside_their_prediction_interval():
+    """Three studies of R0 (1.8, 2.4, 3.4): the prediction interval on t with one degree of
+    freedom runs from about 0.03 to 184, which no projection can use. The draw interval
+    contains the interval of the mean and is far narrower: the normal bound (1.23 to 4.70)
+    falls inside the interval of the mean (1.10 to 5.29, on t with two degrees of freedom),
+    so the draw is that interval, never narrower."""
     r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": _three_r0()}},
                                            {1, 2, 3, 4}, {})["params"]["r0"]
-    assert r0["n_studies"] == 3 and r0["pi_low"] is not None
+    assert r0["n_studies"] == 3
+    assert r0["pi_low"] < 0.05 and r0["pi_high"] > 150                    # reported, unchanged
+    assert r0["draw_low"] <= r0["ci_low"] < r0["ci_high"] <= r0["draw_high"]
+    assert math.log(r0["draw_high"] / r0["draw_low"]) < 0.25 * math.log(r0["pi_high"] / r0["pi_low"])
+    lo, hi, p = _draw_by_hand(_three_r0()[:3])
+    assert (r0["draw_low"], r0["draw_high"]) == (pytest.approx(lo, rel=1e-9), pytest.approx(hi, rel=1e-9))
+    normal_half = Z * math.sqrt(p["tau2"] + p["se"] ** 2)
+    assert math.exp(p["mu"] - normal_half) == pytest.approx(1.234, abs=1e-3)
+    assert math.exp(p["mu"] + normal_half) == pytest.approx(4.700, abs=1e-3)
     dist = sm.params_to_distributions({"r0": r0})["r0"]
-    assert (dist.ci_low, dist.ci_high, dist.scale) == (r0["pi_low"], r0["pi_high"], "log")
+    assert (dist.ci_low, dist.ci_high, dist.scale) == (r0["draw_low"], r0["draw_high"], "log")
 
 
-def test_without_a_prediction_interval_the_draw_is_from_the_interval():
-    # A quality-weighted mean has no scale and no prediction interval: its own interval,
-    # drawn as a normal on the natural scale.
+def test_without_a_draw_interval_the_draw_is_from_the_interval():
+    # A quality-weighted mean has no scale and no draw interval: its own interval, drawn as
+    # a normal on the natural scale.
     obs = [{"article_id": 1, "value": 2.0, "ci_low": 1.8, "ci_high": 2.2, "interval": "ci"},
            {"article_id": 2, "value": 2.6}, {"article_id": 3, "value": 3.1}]
     mean = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": obs}},
                                              {1, 2, 3}, {1: 0.7, 2: 0.7, 3: 0.7})["params"]["r0"]
-    assert mean["method"] == "quality_weighted_mean"
+    assert mean["method"] == "quality_weighted_mean" and "draw_low" not in mean
     d = sm.params_to_distributions({"r0": mean})["r0"]
     assert (d.ci_low, d.ci_high, d.scale) == (mean["ci_low"], mean["ci_high"], "linear")
-    # A pool stored without a prediction interval: its interval, on its scale.
+    # A pool stored with no draw interval (no tau2 nor se kept): its interval, on its scale,
+    # never the t-based prediction interval.
     d = sm.params_to_distributions({"r0": {"value": 2.5, "ci_low": 2.0, "ci_high": 3.1, "scale": "log",
-                                           "pi_low": None, "pi_high": None}})["r0"]
+                                           "pi_low": 0.04, "pi_high": 150.0}})["r0"]
     assert (d.ci_low, d.ci_high, d.scale) == (2.0, 3.1, "log")
-    # A value typed by hand over a pool (api/seir.py drops the scale): the interval as typed,
-    # never the pool's prediction interval it replaced.
-    d = sm.params_to_distributions({"r0": {"value": 2.0, "ci_low": 1.9, "ci_high": 2.1, "pi_low": 0.5,
-                                           "pi_high": 9.0, "overridden": True}})["r0"]
+    # A value typed by hand over a pool (api/seir.py drops the scale and the bounds): the
+    # interval as typed.
+    d = sm.params_to_distributions({"r0": {"value": 2.0, "ci_low": 1.9, "ci_high": 2.1, "draw_low": 0.5,
+                                           "draw_high": 9.0, "overridden": True}})["r0"]
     assert (d.ci_low, d.ci_high, d.scale) == (1.9, 2.1, "linear")
+
+
+def test_a_user_override_drops_the_pools_bounds(monkeypatch):
+    """Through the projection: a value typed over a pooled R0 keeps none of the pool's
+    scale, prediction interval or draw interval, and the literature parameter keeps them
+    all, so the SEIR tab shows each as what it is."""
+    import main
+    from conftest import patch_app
+    r0 = sm.normalize_extracted_parameters({"applicable": True, "r0": {"observations": _eight_r0()}},
+                                           set(range(1, 9)), {})["params"]["r0"]
+    spec = {"epidemic_parameters": {"applicable": True, "disease": "X",
+                                    "params": {"r0": r0, "infectious_period_days": {"value": 5.0, "unit": "days"}}}}
+    patch_app(monkeypatch, "_get_model_spec", lambda _sid: spec)
+    out = main._seir_projection_payload("usr-test00000001", days=60, n_samples=20,
+                                        overrides={"r0": {"value": 2.0, "ci_low": 1.9, "ci_high": 2.1}})
+    eff = out["effective_parameters"]["r0"]
+    assert eff["overridden"] is True and (eff["ci_low"], eff["ci_high"]) == (1.9, 2.1)
+    assert not {"scale", "pi_low", "pi_high", "draw_low", "draw_high"} & set(eff)
+    src = out["parameters"]["r0"]
+    assert (src["draw_low"], src["draw_high"]) == (r0["draw_low"], r0["draw_high"])
+    # Without the override, the projection carries the draw interval it drew from.
+    out = main._seir_projection_payload("usr-test00000001", days=60, n_samples=20)
+    assert out["effective_parameters"]["r0"]["draw_low"] == r0["draw_low"]
 
 
 def test_a_linear_interval_is_drawn_as_before():

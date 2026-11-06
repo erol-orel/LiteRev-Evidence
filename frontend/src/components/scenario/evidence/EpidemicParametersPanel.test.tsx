@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { LanguageProvider } from "../../../i18n/LanguageProvider";
 import { modelDataTemplateUrl, prismaExportUrl, type PooledEpidemicParameter } from "../../../lib/api";
-import { EpiMethodNote } from "./EpidemicParametersPanel";
+import { EpiDrawNote, EpiMethodNote } from "./EpidemicParametersPanel";
 
 /** A random-effects pool as seir_model.normalize_extracted_parameters stores it. */
 const RANDOM: PooledEpidemicParameter = {
@@ -52,6 +52,23 @@ describe("each parameter says how it was pooled", () => {
     document.body.innerHTML = "";
     show({ value: 2.0, n_studies: 1, unit: "ratio" });
     expect(screen.queryByTestId("epi-method")).toBeNull();
+  });
+});
+
+describe("the SEIR tab says what the projection draws from", () => {
+  it("a pooled parameter gives its draw interval, a typed value and a plain one say nothing", () => {
+    localStorage.setItem("literev-lang", "en");
+    render(<LanguageProvider><EpiDrawNote p={{ draw_low: 1.69, draw_high: 3.72, unit: "ratio" }} /></LanguageProvider>);
+    expect(screen.getByTestId("epi-draw").textContent).toContain("The projection draws it within [1.69 – 3.72]");
+    document.body.innerHTML = "";
+    localStorage.setItem("literev-lang", "fr");
+    render(<LanguageProvider><EpiDrawNote p={{ draw_low: 0.021, draw_high: 0.33, unit: "proportion" }} /></LanguageProvider>);
+    expect(screen.getByTestId("epi-draw").textContent).toContain("La projection le tire dans [2.1 – 33] %");
+    document.body.innerHTML = "";
+    render(<LanguageProvider><EpiDrawNote p={{ draw_low: 1.2, draw_high: 4.8, overridden: true }} /></LanguageProvider>);
+    expect(screen.queryByTestId("epi-draw")).toBeNull();
+    render(<LanguageProvider><EpiDrawNote p={{ unit: "ratio" }} /></LanguageProvider>);
+    expect(screen.queryByTestId("epi-draw")).toBeNull();
   });
 });
 

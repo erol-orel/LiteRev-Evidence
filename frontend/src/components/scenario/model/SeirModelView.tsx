@@ -13,7 +13,7 @@ import {
 import { useResourceCache } from "../../../lib/scenarioResource";
 import { _SEIR_COLOR, _SEIR_SERIES, _SEIR_SERIES_OPT, type SeirSeriesKey } from "../palettes";
 import { ArticleSourceLink, LoadingSpinner, MoreList } from "../shared";
-import { EpiMethodNote } from "../evidence/EpidemicParametersPanel";
+import { EpiDrawNote, EpiMethodNote } from "../evidence/EpidemicParametersPanel";
 import { specKey, unitLabel, useDataConnectors } from "../sharedValues";
 
 // The parameter table's names, symbols and units are in the locale files
@@ -582,6 +582,9 @@ export function SeirModelView({ scenarioId }: { scenarioId: string }) {
                 {!p.overridden && (
                   <div className="col-span-12">
                     <EpiMethodNote p={p} />
+                    {/* The interval the projection draws from, which is neither the
+                        interval of the mean nor the prediction interval shown above. */}
+                    <EpiDrawNote p={p} />
                   </div>
                 )}
               </div>

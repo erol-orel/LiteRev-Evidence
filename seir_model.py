@@ -1110,10 +1110,14 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
             params[name]["pooling"] = pooling
         if method == "random_effects" and pooling is not None:
             # L'échelle de l'intervalle, que l'ensemble SEIR tire sur elle
-            # (`params_to_distributions`), et l'intervalle de prédiction.
+            # (`params_to_distributions`), l'intervalle de prédiction (affiché), et
+            # l'intervalle dans lequel la projection tire (`draw_low`, `draw_high`), que
+            # l'onglet SEIR affiche aussi : les deux disent la même chose.
             params[name]["scale"] = pooling["scale"]
             params[name]["pi_low"] = pooling["pi_low"]
             params[name]["pi_high"] = pooling["pi_high"]
+            params[name]["draw_low"] = pooling["draw_low"]
+            params[name]["draw_high"] = pooling["draw_high"]
     applicable = bool(raw.get("applicable")) and bool(params)
     disease = None
     if raw.get("population_disease"):
@@ -1130,13 +1134,14 @@ def params_to_distributions(params) -> dict:
     disponible, sinon la valeur seule. Pur ; les paramètres non consommés par le modèle
     sont inoffensifs.
 
-    Quel intervalle : celui de PRÉDICTION à 95 % d'une méta-analyse à effets aléatoires
-    quand elle en a un (k >= 3), son IC sinon. L'IC dit où est la MOYENNE des études, et se
-    resserre à mesure qu'elles s'accumulent ; une épidémie projetée est UN cadre de plus,
-    dont le paramètre tombe là où tomberait celui d'une nouvelle étude, ce que dit
-    l'intervalle de prédiction (tau2 compris). Tirer dans l'IC de la moyenne écrasait la
-    bande de la projection ; avant la méta-analyse, le tirage se faisait dans moyenne
-    ± 1.96 écarts-types entre études, qui se comportait déjà comme une prédiction."""
+    Quel intervalle : pour une méta-analyse à effets aléatoires, celui de TIRAGE que le
+    pool a calculé (`draw_low`, `draw_high`, cf. `random_effects_pool`) : où tomberait le
+    paramètre d'un cadre de plus, tau2 compris, sur la loi normale ; son IC sinon (un
+    paramètre sans tau2 ni erreur type, une valeur saisie à la main). L'IC dit où est la
+    MOYENNE des études, et tirer en lui écrasait la bande de la projection ; l'intervalle de
+    prédiction affiché (t à k-2 degrés de liberté) couvre 0.03 à 184 pour trois études
+    d'un R0 de 2.4, inutilisable pour projeter. Avant la méta-analyse, le tirage se faisait
+    dans moyenne ± 1.96 écarts-types entre études."""
     out: dict = {}
     for name, blk in (params or {}).items():
         if not isinstance(blk, dict):
@@ -1148,13 +1153,13 @@ def params_to_distributions(params) -> dict:
         hi = _num_or_none(blk.get("ci_high"))
         # Un intervalle de méta-analyse à effets aléatoires est symétrique sur son échelle
         # (log, logit) et se tire sur elle ; tout autre reste une normale en clair. Une
-        # valeur saisie à la main n'a plus d'échelle (api/seir.py la retire), donc plus de
-        # prédiction : son intervalle se lit tel qu'écrit.
+        # valeur saisie à la main n'a plus d'échelle ni d'intervalle de tirage (api/seir.py
+        # les retire) : son intervalle se lit tel qu'écrit.
         scale = blk.get("scale") if blk.get("scale") in ("log", "logit") else "linear"
         if scale != "linear":
-            p_lo, p_hi = _num_or_none(blk.get("pi_low")), _num_or_none(blk.get("pi_high"))
-            if p_lo is not None and p_hi is not None and p_hi > p_lo:
-                lo, hi = p_lo, p_hi
+            d_lo, d_hi = _num_or_none(blk.get("draw_low")), _num_or_none(blk.get("draw_high"))
+            if d_lo is not None and d_hi is not None and d_hi > d_lo:
+                lo, hi = d_lo, d_hi
         if lo is not None and hi is not None and hi > lo:
             out[name] = ParamDist(mean=val, ci_low=lo, ci_high=hi, scale=scale)
         else:
@@ -1647,6 +1652,16 @@ def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
     se_q = se_q_model * (p["se"] / p["se_dl"])
     tq = t975(p["df"])
     value, value_q = _back(scale, p["mu"]), _back(scale, mu_q)
+    # What the SEIR projection draws from (`params_to_distributions`): where the parameter of
+    # one more setting would fall, mu +/- 1.96 sqrt(tau2 + se^2) on the analysis scale, the
+    # normal quantile where the reported prediction interval takes t on k-2 degrees of
+    # freedom (12.7 at k = 3: unusable to project). `se` is the Hartung-Knapp-Sidik-Jonkman
+    # standard error of the pooled estimate (pool_effects' `se`, never below the
+    # DerSimonian-Laird one), the one of the reported interval. Never narrower than that
+    # interval: at small k its t on k-1 degrees of freedom can be wider than the normal
+    # bound (three studies of R0: CI 1.10 to 5.29, normal bound 1.23 to 4.70), and a new
+    # setting is no surer than the mean of the studies.
+    draw_half = max(_Z * math.sqrt(p["tau2"] + p["se"] ** 2), (hi - lo) / 2.0)
     left_out = list(without_uncertainty or [])
     return {
         "method": "random_effects",
@@ -1654,6 +1669,9 @@ def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
         "ci_low": _back(scale, lo), "ci_high": _back(scale, hi),
         "pi_low": _back(scale, p["pi"][0]) if p["pi"] else None,
         "pi_high": _back(scale, p["pi"][1]) if p["pi"] else None,
+        "draw_low": _back(scale, p["mu"] - draw_half),
+        "draw_high": _back(scale, p["mu"] + draw_half),
+        "draw": "normal_tau2_se_hksj_at_least_ci",
         "k": p["k"],
         "scale": scale,
         "heterogeneity": {"Q": p["Q"], "df": p["df"], "p": p["p_Q"], "I2": p["I2"],

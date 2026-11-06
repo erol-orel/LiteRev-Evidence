@@ -2197,6 +2197,7 @@ copyQuery: "Copier",
       quality: "pondéré par la qualité (analyse de sensibilité) : {value} {ci}",
       assumed: "{n} avec un intervalle de nature non dite, lu comme un IC à 95 %",
       withoutUncertainty: "{n} sans incertitude, citées mais non mises en commun",
+      drawn: "La projection le tire dans {interval} : là où tomberait un cadre de plus (variance entre études comprise, sur la loi normale), jamais plus étroit que l'intervalle de la moyenne",
     },
     enrichment: {
       errorPrefix: "Erreur :",

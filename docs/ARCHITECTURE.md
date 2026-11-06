@@ -322,9 +322,11 @@ erDiagram
   is a sensitivity analysis beside it (an unscored study takes the median score). Under
   three, the quality-weighted mean (`seir_model.pool_weighted`) stays, and the parameter
   says which method it used (`method`, `pooling`). The value served to the model comes
-  from real studies, each one clickable, and the SEIR ensemble draws each pooled
-  parameter from its 95% prediction interval (its interval when it has none), on its
-  own scale. A
+  from real studies, each one clickable. The SEIR ensemble draws each pooled parameter,
+  on its own scale, from mu +/- 1.96 sqrt(tau2 + se^2), never narrower than its interval
+  (`draw_low`, `draw_high`, which the SEIR tab shows), and its interval when it has none;
+  the prediction interval on t with k-2 degrees of freedom is reported, not drawn from,
+  as it is unusable at small k. A
   measured transmission parameter also settles `applicable`, whatever the first pass
   answered. `/scenarios/{id}/epidemic-parameters/candidates` lists what the corpus
   holds without calling any LLM; `POST …/extract` re-runs the extraction alone and

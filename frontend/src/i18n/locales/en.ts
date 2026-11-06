@@ -2197,6 +2197,7 @@ copyQuery: "Copy",
       quality: "weighted by quality (sensitivity analysis): {value} {ci}",
       assumed: "{n} with an interval of unstated kind, read as a 95% CI",
       withoutUncertainty: "{n} without an uncertainty, cited but not pooled",
+      drawn: "The projection draws it within {interval}: where one more setting would fall (between-study variance included, on the normal), never narrower than the interval of the mean",
     },
     enrichment: {
       errorPrefix: "Error:",

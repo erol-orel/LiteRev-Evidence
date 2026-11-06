@@ -61,6 +61,21 @@ export function EpiMethodNote({ p }: {
   );
 }
 
+/** What the SEIR projection draws a pooled parameter from, said beside it in the SEIR tab
+ *  so the tab and the projection agree. Nothing for a parameter without that interval (not
+ *  a random-effects pool, or a value typed by hand). */
+export function EpiDrawNote({ p }: {
+  p: { draw_low?: number | null; draw_high?: number | null; overridden?: boolean; unit?: string | null };
+}) {
+  const { t } = useI18n();
+  if (p.overridden || p.draw_low == null || p.draw_high == null) return null;
+  return (
+    <p data-testid="epi-draw" className="text-[10px] leading-4 text-muted">
+      {t("scenarioDetail.epiParams.drawn").replace("{interval}", formatEpiInterval(p.draw_low, p.draw_high, p.unit))}
+    </p>
+  );
+}
+
 /** Les paramètres épidémiologiques mis en commun sur le corpus pertinent.
  *
  *  Posé DANS l'onglet des preuves, et non dans la moitié prédictive, parce qu'un R0

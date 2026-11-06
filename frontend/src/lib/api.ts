@@ -5085,6 +5085,10 @@ export interface EpiPooling {
   scale?: "log" | "logit";
   pi_low?: number | null;
   pi_high?: number | null;
+  /** What the SEIR projection draws from: mu +/- 1.96 sqrt(tau2 + se^2) on the pool's scale,
+   *  never narrower than its interval (the t-based prediction interval is for display). */
+  draw_low?: number | null;
+  draw_high?: number | null;
   heterogeneity?: { Q: number; df: number; p: number; I2: number; tau2: number; band: string };
   /** Quality: a sensitivity analysis beside a random-effects pool, the weights of the mean. */
   quality?: { role: "sensitivity" | "weights"; value?: number; ci_low?: number; ci_high?: number;
@@ -5420,6 +5424,10 @@ export interface SeirParamValue {
   overridden?: boolean;
   method?: EpiPoolingMethod | null;
   pooling?: EpiPooling | null;
+  /** The interval the projection draws this parameter from (a random-effects pool only;
+   *  a value typed by hand has none). */
+  draw_low?: number | null;
+  draw_high?: number | null;
 }
 export interface SeirOverride { value: number; ci_low?: number | null; ci_high?: number | null; }
 export interface SeirProjection {
