@@ -8,11 +8,13 @@ from __future__ import annotations
 import json
 import os
 import os as _os_mod
+import re
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, HTTPException, Query
 from fastapi import UploadFile, File
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -305,7 +307,9 @@ async def upload_model_dataset(
         if ext in ("xlsx", "xls"):
             df = pd.read_excel(io.BytesIO(content))
         else:
-            df = pd.read_csv(io.BytesIO(content))
+            # The blank template's description block (lines starting with #) may still head
+            # the file: it is read past, never taken for the header.
+            df = pd.read_csv(io.BytesIO(without_leading_comments(content)))
     except Exception as e:
         raise HTTPException(status_code=400, detail=_msg(
             lang, f"Lecture du fichier impossible : {e}", f"The file cannot be read: {e}")) from e
@@ -623,6 +627,216 @@ def get_model_dataset(scenario_id: str, _: None = Depends(require_api_key)) -> d
         "is_synthetic": bool(row["is_synthetic"]),
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
     }
+
+
+# ─── The blank data template, to download and fill ──────────────────────────
+# The upload wants the spec's `data_template` headers exactly, and nothing could be
+# downloaded: the screen listed the columns, and a user retyped them. The template is a file
+# with those headers and nothing else to type, and says what each column is: in CSV, a block
+# of lines starting with # above the header (the upload reads past it,
+# `without_leading_comments`); in Excel, a second sheet. The meaning and the unit come from
+# the variables' detail (the outcome's definition and unit, each predictor's definition).
+
+#: The formats of `GET /scenarios/{id}/model/data/template`. Excel needs openpyxl, which
+#: requirements.txt installs; without it the route says so (501) and CSV still works.
+DATA_TEMPLATE_FORMATS = ("csv", "xlsx")
+
+_TEMPLATE_TEXT: dict[str, dict[str, str]] = {
+    "en": {
+        "intro": "LiteRev data template: {scenario}. The header line below is what the upload "
+                 "expects, exactly: one row per observation, under it.",
+        "ignored": "Lines starting with # are read past at upload: keep or delete them.",
+        "outcome": "outcome (predicted)", "feature": "predictor", "datetime": "date",
+        "required": "required", "optional": "optional",
+        "float": "decimal number", "int": "whole number", "bool": "true or false (or 1 / 0)",
+        "category": "a label (text)", "datetime_fmt": "date, YYYY-MM-DD",
+        "user": "your data", "public_api": "public data, the auto-fetch panel fills it ({provider}): "
+                "leave it empty or delete the column",
+        "seir": "derived by the epidemic submodel: leave it empty or delete the column",
+        "unit": "unit", "data_sheet": "data", "columns_sheet": "columns",
+        "h_column": "Column", "h_label": "Variable", "h_role": "Role", "h_required": "Required",
+        "h_type": "Type", "h_unit": "Unit", "h_meaning": "Meaning", "h_source": "Source",
+        "sheet_note": "Fill the sheet \"{sheet}\": one row per observation under its header, "
+                      "which is the one the upload expects exactly.",
+    },
+    "fr": {
+        "intro": "Modèle de données LiteRev : {scenario}. La ligne d'en-tête ci-dessous est celle "
+                 "que le dépôt attend, exactement : une ligne par observation, en dessous.",
+        "ignored": "Les lignes qui commencent par # sont ignorées au dépôt : gardez-les ou "
+                   "supprimez-les.",
+        "outcome": "issue (à prédire)", "feature": "variable explicative", "datetime": "date",
+        "required": "obligatoire", "optional": "facultative",
+        "float": "nombre décimal", "int": "nombre entier", "bool": "vrai ou faux (ou 1 / 0)",
+        "category": "une modalité (texte)", "datetime_fmt": "date, AAAA-MM-JJ",
+        "user": "vos données", "public_api": "donnée publique, le panneau de récupération la "
+                "remplit ({provider}) : laissez-la vide ou supprimez la colonne",
+        "seir": "dérivée du sous-modèle épidémique : laissez-la vide ou supprimez la colonne",
+        "unit": "unité", "data_sheet": "donnees", "columns_sheet": "colonnes",
+        "h_column": "Colonne", "h_label": "Variable", "h_role": "Rôle", "h_required": "Obligatoire",
+        "h_type": "Type", "h_unit": "Unité", "h_meaning": "Signification", "h_source": "Source",
+        "sheet_note": "Remplissez la feuille « {sheet} » : une ligne par observation sous son "
+                      "en-tête, qui est celui que le dépôt attend exactement.",
+    },
+}
+
+
+def data_template_columns(data_template: dict, variables: dict | None, lang: str = "en") -> list[dict]:
+    """Each column of the template, in its order, with what it is: its exact name, its role,
+    whether it is required, its type and the format a cell takes, its unit, its meaning and
+    who fills it. The label, meaning and unit come from the variables' detail (`variables`:
+    the outcome by its role, a predictor by its machine name). PURE."""
+    T = _TEMPLATE_TEXT["fr" if lang == "fr" else "en"]
+    variables = variables if isinstance(variables, dict) else {}
+    po = variables.get("primary_outcome") if isinstance(variables.get("primary_outcome"), dict) else {}
+    pvs = {str(pv.get("machine_name")): pv for pv in (variables.get("predictor_variables") or [])
+           if isinstance(pv, dict) and pv.get("machine_name")}
+    out = []
+    for col in data_template.get("columns") or []:
+        if not isinstance(col, dict) or not col.get("name"):
+            continue
+        name, role, dtype = str(col["name"]), str(col.get("role") or "feature"), str(col.get("dtype") or "float")
+        detail = po if role == "outcome" else pvs.get(name, {})
+        source = str(col.get("source") or "user")
+        meaning = str(detail.get("definition") or "").strip()
+        if role == "outcome" and str(po.get("measurement") or "").strip():
+            meaning = f"{meaning} {str(po['measurement']).strip()}".strip()
+        out.append({
+            "name": name,
+            "label": str(detail.get("name") or col.get("description") or "").strip(),
+            "role": T.get(role, role),
+            "required": T["required"] if col.get("required") else T["optional"],
+            "type": dtype,
+            "format": T["datetime_fmt"] if dtype == "datetime" else T.get(dtype, dtype),
+            "unit": str(detail.get("unit") or "").strip(),
+            "meaning": meaning,
+            "source": T.get(source, T["user"]).format(provider=col.get("public_provider") or "-"),
+        })
+    return out
+
+
+def data_template_csv(columns: list[dict], scenario: str, lang: str = "en") -> str:
+    """The CSV template: the description block, each line one quoted cell starting with #
+    (a spreadsheet keeps it in column A, and never reads it as a formula), then the header.
+    PURE."""
+    import csv
+    import io
+    T = _TEMPLATE_TEXT["fr" if lang == "fr" else "en"]
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    notes = [T["intro"].format(scenario=scenario), T["ignored"], ""]
+    for c in columns:
+        parts = [f"{c['role']}, {c['required']}", f"{c['format']}"]
+        if c["unit"]:
+            parts.append(f"{T['unit']}: {c['unit']}")
+        sentences = [f"{c['name']}: " + "; ".join(parts)]
+        if c["label"] and c["label"] != c["name"]:
+            sentences.append(c["label"])
+        if c["meaning"]:
+            sentences.append(c["meaning"])
+        sentences.append(f"{T['h_source']}: {c['source']}")
+        notes.append(" ".join(s if s.endswith((".", "!", "?")) else s + "." for s in sentences))
+    for note in notes:
+        w.writerow([f"# {note}".rstrip()])
+    w.writerow([c["name"] for c in columns])
+    return "﻿" + buf.getvalue()
+
+
+def data_template_xlsx(columns: list[dict], scenario: str, lang: str = "en") -> bytes:
+    """The Excel template: a first sheet with the header row alone (the one the upload
+    reads), a second describing each column. Text is kept as text (`xlsx_cell`)."""
+    import io
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+    from .exports import _xlsx_safe
+    T = _TEMPLATE_TEXT["fr" if lang == "fr" else "en"]
+
+    def put(ws, row: int, col: int, value, bold: bool = False):
+        cell = ws.cell(row=row, column=col, value=_xlsx_safe(value))
+        if isinstance(cell.value, str) and cell.value.startswith("="):
+            cell.data_type = "s"                       # a definition, never a formula
+        if bold:
+            cell.font = Font(bold=True)
+        return cell
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = T["data_sheet"]
+    for j, c in enumerate(columns, 1):
+        put(ws, 1, j, c["name"], bold=True)
+        ws.column_dimensions[get_column_letter(j)].width = max(12, len(c["name"]) + 4)
+    ws.freeze_panes = "A2"
+    doc = wb.create_sheet(T["columns_sheet"])
+    put(doc, 1, 1, T["intro"].format(scenario=scenario), bold=True)
+    put(doc, 2, 1, T["sheet_note"].format(sheet=T["data_sheet"]))
+    heads = ("h_column", "h_label", "h_role", "h_required", "h_type", "h_unit", "h_meaning", "h_source")
+    keys = ("name", "label", "role", "required", "format", "unit", "meaning", "source")
+    for j, h in enumerate(heads, 1):
+        put(doc, 4, j, T[h], bold=True)
+    for i, c in enumerate(columns, 5):
+        for j, k in enumerate(keys, 1):
+            put(doc, i, j, c[k])
+    for j, width in enumerate((22, 28, 20, 12, 22, 14, 60, 40), 1):
+        doc.column_dimensions[get_column_letter(j)].width = width
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def without_leading_comments(content: bytes) -> bytes:
+    """A CSV's bytes without the lines before its header that start with # (or with a quote
+    then #, as a spreadsheet saves a cell), and without the blank lines among them: the
+    description block of the downloaded template. Read on the bytes, whatever the encoding
+    the spreadsheet saved; unchanged when there is no such line. PURE."""
+    bom = b"\xef\xbb\xbf"
+    body = content[len(bom):] if content.startswith(bom) else content
+    pos = 0
+    while pos < len(body):
+        end = body.find(b"\n", pos)
+        end = len(body) if end < 0 else end + 1
+        line = body[pos:end].strip().lstrip(b'"')
+        if line and not line.startswith(b"#"):
+            break
+        pos = end
+    return content if pos == 0 else body[pos:]
+
+
+@app.get("/scenarios/{scenario_id}/model/data/template")
+def download_model_data_template(scenario_id: str, format: str = Query("csv"),
+                                 lang: str | None = Query(None),
+                                 _: None = Depends(require_api_key)) -> Response:
+    """The blank data template of the scenario's model: the exact headers the upload
+    (`POST /scenarios/{id}/model/data`) expects, and what each column is, as `csv` (a block
+    of # lines above the header, read past at upload) or `xlsx` (a second sheet).
+    Authenticated, as the dataset summary is: it gives the data's schema."""
+    fmt = (format or "csv").lower()
+    if fmt not in DATA_TEMPLATE_FORMATS:
+        raise HTTPException(status_code=422, detail=f"format must be one of {', '.join(DATA_TEMPLATE_FORMATS)}")
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
+        ), {"sid": scenario_id}).mappings().first()
+    variables = dict(row["variables_json"]) if row and row["variables_json"] else {}
+    data_template = (variables.get("model_spec") or {}).get("data_template") or {}
+    if not data_template.get("columns"):
+        raise HTTPException(status_code=400, detail=coded(
+            "no_data_template", "data_template absent du model_spec. Relancez la génération des variables."))
+    language = "fr" if str(lang or "").lower().startswith("fr") else "en"
+    scenario = str(((variables.get("primary_outcome") or {}).get("name")) or scenario_id)
+    columns = data_template_columns(data_template, variables, language)
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", scenario_id)
+    if fmt == "csv":
+        data = data_template_csv(columns, scenario, language).encode("utf-8")
+        media = "text/csv; charset=utf-8"
+    else:
+        try:
+            data = data_template_xlsx(columns, scenario, language)
+        except ModuleNotFoundError:
+            raise HTTPException(status_code=501, detail=coded(
+                "excel_unavailable", "Export Excel indisponible (openpyxl absent) : prenez le CSV.")) from None
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return Response(content=data, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="data_template_{safe}.{fmt}"'})
 
 
 @app.post("/scenarios/{scenario_id}/model/data/synthetic")

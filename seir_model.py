@@ -1,8 +1,9 @@
 """Modèles compartimentaux de la famille SEIR, paramétrés par la littérature.
 
 Fonctions PURES - pas de base de données, pas de réseau, **bibliothèque standard
-seulement** (`math`, `random`). Les numériques sont donc testables en CI sans
-scipy/numpy. Intégrateur RK4 déterministe + un ensemble de propagation
+seulement** (`math`, `random`, `statistics`, et `meta_analysis`, pur lui aussi, pour la
+méta-analyse à effets aléatoires des paramètres). Les numériques sont donc testables en CI
+sans scipy/numpy. Intégrateur RK4 déterministe + un ensemble de propagation
 d'incertitude qui échantillonne les distributions de paramètres issues des articles.
 
 Sélection AUTOMATIQUE du modèle : la structure la plus riche que les paramètres
@@ -31,6 +32,9 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
+from statistics import NormalDist
+
+from meta_analysis import heterogeneity_band, pool_effects, t975
 
 # 8 compartiments d'état intégrés : S, E, I, R, D, C, V, Q (C = infections cumulées,
 # accumulateur monotone distinct - hors conservation S+E+I+R+D+V+Q = N). V (vaccinés) et
@@ -334,17 +338,40 @@ class ParamDist:
     Sans cette distinction, un plancher de 1e-9 - correct pour un taux - s'appliquait à
     une durée et fabriquait, dans ~2 % des tirages de CHAQUE ensemble, une maladie dont
     la période infectieuse valait un milliardième de jour. Ces trajectoires absurdes
-    (pics à 10⁷–10¹¹ cas/j) remontaient telles quelles dans l'IC publié."""
+    (pics à 10⁷–10¹¹ cas/j) remontaient telles quelles dans l'IC publié.
+
+    `scale` dit sur quelle échelle l'IC est symétrique : « linear » (défaut), ou l'échelle
+    sur laquelle la méta-analyse à effets aléatoires l'a calculé, « log » pour R0 et les
+    durées, « logit » pour une proportion (cf. `random_effects_pool`). Un tel IC est
+    asymétrique en clair : le tirage se fait alors sur son échelle, normale de centre
+    log(moyenne) ou logit(moyenne), puis se ramène en clair, et l'IC tiré est celui du
+    pool. Une échelle que les bornes ne permettent pas (borne nulle, proportion hors de
+    ]0, 1[) retombe sur la normale en clair."""
     mean: float
     ci_low: float | None = None
     ci_high: float | None = None
     kind: str = "rate"
+    scale: str = "linear"
 
     def sd(self) -> float:
         if (self.ci_low is not None and self.ci_high is not None
                 and self.ci_high > self.ci_low):
             return (self.ci_high - self.ci_low) / (2.0 * _Z)
         return 0.0
+
+    def _transformed(self) -> tuple[float, float, object] | None:
+        """(centre, écart-type, retour en clair) sur l'échelle `scale`, ou None quand elle
+        ne s'applique pas (échelle linéaire, bornes absentes ou hors de son domaine)."""
+        lo, hi, m = self.ci_low, self.ci_high, float(self.mean)
+        if lo is None or hi is None or not hi > lo:
+            return None
+        if self.scale == "log" and lo > 0 and m > 0:
+            return math.log(m), (math.log(hi) - math.log(lo)) / (2.0 * _Z), math.exp
+        if self.scale == "logit" and 0 < lo and hi < 1 and 0 < m < 1:
+            def _lg(x: float) -> float:
+                return math.log(x / (1.0 - x))
+            return _lg(m), (_lg(hi) - _lg(lo)) / (2.0 * _Z), (lambda y: 1.0 / (1.0 + math.exp(-y)))
+        return None
 
     def bounds(self) -> tuple[float, float]:
         """Domaine physique (min, max) du paramètre, selon son unité."""
@@ -358,6 +385,18 @@ class ParamDist:
         sd = self.sd()
         lo, hi = self.bounds()
         if sd <= 0.0:
+            return min(max(float(self.mean), lo), hi)
+        tr = self._transformed()
+        if tr is not None:
+            centre, tsd, back = tr
+            # Le même rejet qu'en clair : une durée tirée sous le plancher physique est retirée.
+            for _ in range(64):
+                try:
+                    v = back(rng.gauss(centre, tsd))
+                except OverflowError:
+                    continue
+                if lo <= v <= hi:
+                    return v
             return min(max(float(self.mean), lo), hi)
         # Normale TRONQUÉE par rejet : on retire tant que le tirage sort du domaine,
         # plutôt que de l'écraser sur la borne (ce qui empilait des valeurs impossibles
@@ -399,7 +438,7 @@ def _as_dist(v, field: str | None = None) -> ParamDist | None:
     if isinstance(v, ParamDist):
         # Une distribution construite sans `kind` explicite hérite de celui du champ.
         if field and v.kind == "rate" and kind != "rate":
-            return ParamDist(v.mean, v.ci_low, v.ci_high, kind)
+            return ParamDist(v.mean, v.ci_low, v.ci_high, kind, v.scale)
         return v
     return ParamDist(mean=float(v), kind=kind)
 
@@ -833,6 +872,12 @@ def _normalise_cfr_block(blk: dict, notes: dict) -> dict:
             for k in ("ci_low", "ci_high"):
                 if k in o:
                     o2[k], _h = cfr_as_fraction(o.get(k), ohow == "percent")
+            # Un écart-type ou une erreur type suit la valeur : en points de pourcentage
+            # quand elle l'était (la méta-analyse en tire l'erreur type de l'étude).
+            for k in ("sd", "se"):
+                _d = _num_or_none(o.get(k))
+                if _d is not None and ohow == "percent":
+                    o2[k] = _d / 100.0
             obs.append(o2)
         out["observations"] = obs
     # Tout est désormais une proportion : l'unité le dit, et la conversion d'unité plus
@@ -878,9 +923,12 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
     ``{applicable, disease, params:{nom:{value,ci_low,ci_high,unit,n_studies,provenance}},
     params_context, cited}``.
     Si `quality_by_id` est fourni ET qu'un paramètre porte des `observations` par étude,
-    l'estimation « narrative » du LLM est REMPLACÉE par un POOL NUMÉRIQUE pondéré par la
-    qualité (cf. pool_weighted) dès qu'au moins deux études pèsent - plus rigoureux et
-    reproductible. Pur (aucune I/O) : testable sans base ni réseau.
+    l'estimation « narrative » du LLM est REMPLACÉE par un POOL NUMÉRIQUE - plus rigoureux
+    et reproductible : une méta-analyse à effets aléatoires (`random_effects_pool`, sur
+    l'échelle log ou logit) dès que `RE_MIN_STUDIES` études revues par les pairs disent
+    leur incertitude, la qualité y servant d'analyse de sensibilité ; la moyenne pondérée
+    par la qualité (`pool_weighted`) sinon. Chaque paramètre dit lequel (`method`) et en
+    porte le détail (`pooling`). Pur (aucune I/O) : testable sans base ni réseau.
 
     `grey_ids` - les observations issues de LITTÉRATURE GRISE (rapports de situation
     ReliefWeb, communiqués). Elles sont soumises à deux règles, car `quality_by_id` EST
@@ -932,8 +980,13 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
         except (TypeError, ValueError):
             n_studies = 0
 
-        # Pooling NUMÉRIQUE pondéré par la qualité (prioritaire sur l'estimation LLM)
-        # dès qu'au moins deux études réelles fournissent une observation.
+        # Pooling NUMÉRIQUE (prioritaire sur l'estimation LLM) dès qu'une étude réelle
+        # fournit une observation : une méta-analyse à effets aléatoires quand au moins
+        # RE_MIN_STUDIES études disent leur incertitude, la moyenne pondérée par la qualité
+        # sinon. `method` et `pooling` disent lequel, et pourquoi.
+        method = "narrative" if val is not None else None
+        pooling: dict | None = None
+        also_cited: list[int] = []
         if quality_by_id is not None and isinstance(blk.get("observations"), list):
             _obs, _grey_obs = [], []
             for o in blk["observations"]:
@@ -946,47 +999,80 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
                 if valid is not None and _aid not in valid:
                     continue
                 (_grey_obs if _aid in grey else _obs).append(o)
-            # Règle 1 : sans socle revu par les pairs, la grise ne poole pas du tout.
-            _weights = dict(quality_by_id)
-            if _grey_obs:
-                if len(_obs) >= max(1, int(min_peer_studies)):
-                    # Règle 2 : elle entre, mais avec un poids plafonné.
-                    for _o in _grey_obs:
-                        _gid = int(_o["article_id"])
-                        _weights[_gid] = min(float(_weights.get(_gid) or grey_weight_cap),
-                                             float(grey_weight_cap))
-                    _obs = _obs + _grey_obs
-                else:
+            # Les études revues par les pairs qui disent leur incertitude : assez d'entre
+            # elles, et le paramètre est une méta-analyse. La littérature grise n'y entre
+            # pas : l'intervalle d'un rapport de situation est rarement celui d'un
+            # échantillon, et un poids d'inverse de variance la laisserait piloter.
+            _effects, _without = study_effects(_obs, name)
+            if len(_effects) >= RE_MIN_STUDIES:
+                re_pool = random_effects_pool(_effects, name, quality_by_id, _without)
+                val, lo, hi = re_pool["value"], re_pool["ci_low"], re_pool["ci_high"]
+                value_source, method = "pooled", "random_effects"
+                prov = list(re_pool["provenance"]) or prov
+                n_studies = re_pool["k"]
+                also_cited = list(re_pool["without_uncertainty"])
+                pooling = {k: v for k, v in re_pool.items()
+                           if k not in ("value", "ci_low", "ci_high", "provenance")}
+                pooling["min_studies"] = RE_MIN_STUDIES
+                if _grey_obs:
                     _ctx = pool_weighted(_grey_obs, quality_by_id)
                     if _ctx:
                         params_context[name] = {
                             "value": _ctx["value"], "ci_low": _ctx["ci_low"],
                             "ci_high": _ctx["ci_high"], "n_reports": _ctx["n_studies"],
                             "provenance": _ctx["provenance"], "grey": True,
-                            "reason": "field-reported; not pooled (no peer-reviewed basis)",
+                            "reason": "field-reported; not pooled (random-effects pool of "
+                                      "peer-reviewed studies)",
                         }
-            # `_weights` reste LOCAL au paramètre : plafonner globalement ferait fuiter
-            # le plafond d'un paramètre sur les suivants.
-            pooled = pool_weighted(_obs, _weights)
-            # ── UNE règle pour tous les paramètres ───────────────────────────
-            # Le pool n'était retenu qu'à partir de DEUX études, alors qu'une valeur
-            # écrite par la passe narrative sur les 25 articles les plus pertinents
-            # était retenue quel que soit le nombre d'études. Un paramètre mesuré par UNE
-            # étude ne survivait donc que si le modèle avait aussi deviné un nombre, et
-            # c'était le nombre DEVINÉ qui était gardé, pas l'observation.
-            # Une observation réelle vaut mieux qu'une estimation narrative : le pool est
-            # autoritaire dès une étude, sans intervalle inventé, et `n_studies` le dit.
-            if pooled and pooled["n_studies"] >= 1:
-                val, lo, hi = pooled["value"], pooled["ci_low"], pooled["ci_high"]
-                value_source = "pooled"
-                # L'IC du pool est moyenne ± 1.96·écart-type : sur une dispersion
-                # inter-études large il descend sous zéro, ce qui n'a de sens pour
-                # AUCUNE de ces grandeurs (R0, durées, létalité sont ≥ 0).
-                if lo is not None and lo < 0.0:
-                    lo = 0.0
-                if pooled["provenance"]:
-                    prov = pooled["provenance"]
-                n_studies = max(n_studies, pooled["n_studies"])
+            else:
+                # Règle 1 : sans socle revu par les pairs, la grise ne poole pas du tout.
+                _weights = dict(quality_by_id)
+                if _grey_obs:
+                    if len(_obs) >= max(1, int(min_peer_studies)):
+                        # Règle 2 : elle entre, mais avec un poids plafonné.
+                        for _o in _grey_obs:
+                            _gid = int(_o["article_id"])
+                            _weights[_gid] = min(float(_weights.get(_gid) or grey_weight_cap),
+                                                 float(grey_weight_cap))
+                        _obs = _obs + _grey_obs
+                    else:
+                        _ctx = pool_weighted(_grey_obs, quality_by_id)
+                        if _ctx:
+                            params_context[name] = {
+                                "value": _ctx["value"], "ci_low": _ctx["ci_low"],
+                                "ci_high": _ctx["ci_high"], "n_reports": _ctx["n_studies"],
+                                "provenance": _ctx["provenance"], "grey": True,
+                                "reason": "field-reported; not pooled (no peer-reviewed basis)",
+                            }
+                # `_weights` reste LOCAL au paramètre : plafonner globalement ferait fuiter
+                # le plafond d'un paramètre sur les suivants.
+                pooled = pool_weighted(_obs, _weights)
+                # ── UNE règle pour tous les paramètres ───────────────────────────
+                # Le pool n'était retenu qu'à partir de DEUX études, alors qu'une valeur
+                # écrite par la passe narrative sur les 25 articles les plus pertinents
+                # était retenue quel que soit le nombre d'études. Un paramètre mesuré par UNE
+                # étude ne survivait donc que si le modèle avait aussi deviné un nombre, et
+                # c'était le nombre DEVINÉ qui était gardé, pas l'observation.
+                # Une observation réelle vaut mieux qu'une estimation narrative : le pool est
+                # autoritaire dès une étude, sans intervalle inventé, et `n_studies` le dit.
+                if pooled and pooled["n_studies"] >= 1:
+                    val, lo, hi = pooled["value"], pooled["ci_low"], pooled["ci_high"]
+                    value_source = "pooled"
+                    method = "quality_weighted_mean" if pooled["n_studies"] >= 2 else "single_study"
+                    # Pourquoi pas une méta-analyse : trop peu d'études disent leur
+                    # incertitude. Le nombre qui en a une est dit, et le seuil.
+                    pooling = {"method": method, "k_with_uncertainty": len(_effects),
+                               "min_studies": RE_MIN_STUDIES,
+                               "reason": "fewer_studies_with_uncertainty",
+                               "quality": {"role": "weights"}}
+                    # L'IC du pool est moyenne ± 1.96·écart-type : sur une dispersion
+                    # inter-études large il descend sous zéro, ce qui n'a de sens pour
+                    # AUCUNE de ces grandeurs (R0, durées, létalité sont ≥ 0).
+                    if lo is not None and lo < 0.0:
+                        lo = 0.0
+                    if pooled["provenance"]:
+                        prov = pooled["provenance"]
+                    n_studies = max(n_studies, pooled["n_studies"])
 
         if val is None:
             continue  # ni valeur LLM ni pool numérique → paramètre ignoré
@@ -998,19 +1084,33 @@ def normalize_extracted_parameters(raw, valid_ids=None, quality_by_id=None,
             val = min(max(val, 0.0), 1.0)
             lo = min(max(lo, 0.0), 1.0) if lo is not None else None
             hi = min(max(hi, 0.0), 1.0) if hi is not None else None
-        for i in prov:
+        for i in [*prov, *also_cited]:
             if i not in cited:
                 cited.append(i)
         params[name] = {
             "value": val, "ci_low": lo, "ci_high": hi,
             "unit": unit,
-            "n_studies": max(n_studies, len(prov)),
+            # Une méta-analyse compte les études qu'elle a mises en commun, pas le nombre
+            # que la passe narrative avait annoncé.
+            "n_studies": (n_studies if method == "random_effects"
+                          else max(n_studies, len(prov))),
             # D'où vient la VALEUR : du pool pondéré des observations par étude, ou de
             # l'estimation narrative du modèle sur les articles reproduits. Les deux
             # n'ont pas le même statut, et rien ne les distinguait.
             "value_source": value_source,
+            # Et COMMENT elle a été mise en commun : random_effects, quality_weighted_mean,
+            # single_study ou narrative ; `pooling` en donne le détail.
+            "method": method,
             "provenance": prov,
         }
+        if pooling is not None:
+            params[name]["pooling"] = pooling
+        if method == "random_effects" and pooling is not None:
+            # L'échelle de l'intervalle, que l'ensemble SEIR tire sur elle
+            # (`params_to_distributions`), et l'intervalle de prédiction.
+            params[name]["scale"] = pooling["scale"]
+            params[name]["pi_low"] = pooling["pi_low"]
+            params[name]["pi_high"] = pooling["pi_high"]
     applicable = bool(raw.get("applicable")) and bool(params)
     disease = None
     if raw.get("population_disease"):
@@ -1035,7 +1135,10 @@ def params_to_distributions(params) -> dict:
         lo = _num_or_none(blk.get("ci_low"))
         hi = _num_or_none(blk.get("ci_high"))
         if lo is not None and hi is not None and hi > lo:
-            out[name] = ParamDist(mean=val, ci_low=lo, ci_high=hi)
+            # Un intervalle de méta-analyse à effets aléatoires est symétrique sur son échelle
+            # (log, logit) et se tire sur elle ; tout autre reste une normale en clair.
+            scale = blk.get("scale") if blk.get("scale") in ("log", "logit") else "linear"
+            out[name] = ParamDist(mean=val, ci_low=lo, ci_high=hi, scale=scale)
         else:
             out[name] = val
     return out
@@ -1187,6 +1290,309 @@ def pool_weighted(observations, quality_by_id=None) -> dict | None:
         "ci_high": (mean + _Z * sd) if sd > 0 else None,
         "n_studies": len(pts),
         "provenance": prov,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Random-effects meta-analysis of a parameter (R0, durations, case fatality)
+# ─────────────────────────────────────────────────────────────────────────────
+# The quality-weighted mean above treats the spread BETWEEN studies as the uncertainty of
+# their mean: its interval is the mean +/- 1.96 standard deviations of the study values,
+# whatever each study's own precision. A parameter whose studies say how sure they are (a
+# confidence interval, a standard deviation and a sample size, an interquartile range) is
+# pooled instead as a meta-analysis: each study weighted by its precision, the between-study
+# variance tau2 by DerSimonian-Laird, the Hartung-Knapp-Sidik-Jonkman interval and a
+# prediction interval (`meta_analysis.pool_effects`, the method of api/pooling.py).
+#
+#   - the scale: R0 and the durations are strictly positive and skewed, so they are pooled
+#     as logarithms; a proportion (the case fatality) as a logit. The pooled value, its
+#     interval and the prediction interval are taken back to the natural scale, where they
+#     are asymmetric and never leave the parameter's domain;
+#   - one study is one paper: a paper giving several estimates enters with their
+#     inverse-variance mean and the variance of its MOST precise estimate, so it never weighs
+#     more than its best single estimate (the same sample reported twice is not two studies);
+#   - quality is a sensitivity analysis, not the weights: the same pool with each study's
+#     weight multiplied by its quality score is reported beside the main estimate, with how
+#     far it moves it;
+#   - under `RE_MIN_STUDIES` studies with an uncertainty, the quality-weighted mean stays, and
+#     the parameter says it was pooled that way, and why.
+
+#: Studies WITH an uncertainty needed for a random-effects pool; under it, the
+#: quality-weighted mean (`pool_weighted`), labelled as such.
+RE_MIN_STUDIES = 3
+#: The proportions, pooled on the logit scale; every other extracted parameter is strictly
+#: positive (R0, durations in days) and pooled on the log scale.
+_LOGIT_FIELDS = _FRACTION_FIELDS
+#: What the bounds of one observation can be: a confidence (or credible) interval, an
+#: interquartile range, or the minimum and maximum.
+INTERVAL_KINDS = ("ci", "iqr", "range")
+#: How the standard error of a study was obtained, in the order they are tried.
+SE_SOURCES = ("ci", "interval_assumed_ci95", "se", "sd_n", "iqr_n_wan", "range_n_wan",
+              "binomial_n", "combined")
+_NORMAL = NormalDist()
+
+
+def pooling_scale(field: str) -> str:
+    """The scale a parameter is pooled on: "logit" for a proportion, "log" otherwise."""
+    return "logit" if field in _LOGIT_FIELDS else "log"
+
+
+def _logit(p: float) -> float:
+    return math.log(p / (1.0 - p))
+
+
+def _expit(y: float) -> float:
+    return 1.0 / (1.0 + math.exp(-y))
+
+
+def _back(scale: str, y: float) -> float:
+    """From the analysis scale back to the parameter's own."""
+    if scale == "logit":
+        return _expit(y)
+    try:
+        return math.exp(y)
+    except OverflowError:
+        return float("inf")
+
+
+def _positive(v) -> float | None:
+    f = _num_or_none(v)
+    return f if f is not None and f > 0 else None
+
+
+def _sample_size(v) -> int | None:
+    """A sample size: a whole number of at least 1 (a float that is one is accepted)."""
+    f = _num_or_none(v)
+    if f is None or f < 1 or not float(f).is_integer():
+        return None
+    return int(f)
+
+
+def z_for_level(level) -> float:
+    """The normal quantile of a two-sided interval at `level` percent (a fraction such as 0.9
+    is read as 90 percent). Absent or unreadable: 95 percent."""
+    lv = _num_or_none(level)
+    if lv is not None and 0 < lv < 1:
+        lv *= 100.0
+    if lv is None or not 50.0 <= lv < 100.0:
+        lv = 95.0
+    return _NORMAL.inv_cdf(0.5 + lv / 200.0)
+
+
+def wan_sd_from_iqr(q1: float, q3: float, n: int) -> float | None:
+    """The standard deviation from the first and third quartiles of `n` values (Wan, Wang,
+    Liu and Tong, BMC Medical Research Methodology 2014, 14:135):
+    (q3 - q1) / (2 * Phi^-1((0.75 n - 0.125) / (n + 0.25)))."""
+    if n < 2 or not q3 > q1:
+        return None
+    eta = 2.0 * _NORMAL.inv_cdf((0.75 * n - 0.125) / (n + 0.25))
+    return (q3 - q1) / eta if eta > 0 else None
+
+
+def wan_sd_from_range(a: float, b: float, n: int) -> float | None:
+    """The standard deviation from the minimum and maximum of `n` values (Wan et al. 2014):
+    (b - a) / (2 * Phi^-1((n - 0.375) / (n + 0.25)))."""
+    if n < 2 or not b > a:
+        return None
+    xi = 2.0 * _NORMAL.inv_cdf((n - 0.375) / (n + 0.25))
+    return (b - a) / xi if xi > 0 else None
+
+
+def observation_effect(o: dict, field: str) -> dict | None:
+    """One observation on the analysis scale with its standard error: ``{y, se, se_from}``,
+    or None when it carries no usable uncertainty (or its value is outside the scale's
+    domain). PURE.
+
+    The standard error is obtained, in this order:
+
+      - ``ci``: from a confidence (or credible) interval at its level, 95 percent when none
+        is given, as (f(hi) - f(lo)) / (2 z) on the analysis scale f, or by the delta method
+        from (hi - lo) / (2 z) when a bound is outside f's domain (a symmetric interval of a
+        small R0 crossing zero);
+      - ``interval_assumed_ci95``: the same, from bounds whose kind the extraction did not
+        say (the extractions written before it was asked), read as a 95 percent interval
+        and named so;
+      - ``se``: a standard error given as such;
+      - ``sd_n``: a standard deviation and the sample size, SD / sqrt(n);
+      - ``iqr_n_wan``, ``range_n_wan``: an interquartile range or a range and the sample
+        size, the standard deviation by Wan et al. (2014), then SD / sqrt(n);
+      - ``binomial_n``: a proportion and its sample size, the binomial variance of its
+        logit, 1 / (n p) + 1 / (n (1 - p)), with 0.5 added to each cell at 0 or n.
+
+    A natural-scale standard error goes to the analysis scale by the delta method: divided
+    by the value on the log scale, by p (1 - p) on the logit scale. Bounds that do not
+    contain the value are a misreading and are not used."""
+    scale = pooling_scale(field)
+    v = _num_or_none(o.get("value"))
+    if v is None:
+        return None
+    n = _sample_size(o.get("n"))
+    if scale == "log":
+        if v <= 0:
+            return None
+        y = math.log(v)
+        deriv = v                                   # d(exp y)/dy at the value
+        f, f_ok = math.log, (lambda x: x > 0)
+    else:
+        if not 0.0 <= v <= 1.0:
+            return None
+        if v in (0.0, 1.0):
+            if n is None:
+                return None
+            x = v * n
+            a, b = x + 0.5, n - x + 0.5
+            return {"y": math.log(a / b), "se": math.sqrt(1.0 / a + 1.0 / b), "se_from": "binomial_n"}
+        y = _logit(v)
+        deriv = v * (1.0 - v)
+        f, f_ok = _logit, (lambda x: 0.0 < x < 1.0)
+    lo, hi = _num_or_none(o.get("ci_low")), _num_or_none(o.get("ci_high"))
+    kind = str(o.get("interval") or "").strip().lower() or None
+    if kind not in INTERVAL_KINDS:
+        kind = None
+    bounds = lo is not None and hi is not None and lo < hi and lo <= v <= hi
+    se: float | None = None
+    how: str | None = None
+    if bounds and kind in (None, "ci"):
+        z = z_for_level(o.get("level") if kind == "ci" else None)
+        se = ((f(hi) - f(lo)) / (2.0 * z) if f_ok(lo) and f_ok(hi)
+              else (hi - lo) / (2.0 * z) / deriv)
+        how = "ci" if kind == "ci" else "interval_assumed_ci95"
+    if se is None and (s := _positive(o.get("se"))) is not None:
+        se, how = s / deriv, "se"
+    if se is None and n is not None and n >= 2 and (sd := _positive(o.get("sd"))) is not None:
+        se, how = sd / math.sqrt(n) / deriv, "sd_n"
+    if se is None and bounds and n is not None and kind in ("iqr", "range"):
+        sd = wan_sd_from_iqr(lo, hi, n) if kind == "iqr" else wan_sd_from_range(lo, hi, n)
+        if sd is not None:
+            se, how = sd / math.sqrt(n) / deriv, f"{kind}_n_wan"
+    if se is None and scale == "logit" and n is not None:
+        x = v * n
+        if 0.0 < x < n:
+            se, how = math.sqrt(1.0 / x + 1.0 / (n - x)), "binomial_n"
+    if se is None or not math.isfinite(se) or se <= 0.0:
+        return None
+    return {"y": y, "se": se, "se_from": how}
+
+
+def study_effects(observations, field: str) -> tuple[list[dict], list[dict]]:
+    """The studies of a parameter: (those with an effect and its standard error, those
+    without), one per paper. PURE.
+
+    A paper with several estimates enters with their inverse-variance mean and the standard
+    error of its most precise one: it never weighs more than its best single estimate,
+    because the same sample reported twice (or by two passes of the extraction) is not two
+    studies. Its estimates without an uncertainty are then set aside; a paper with none
+    goes to the second list, with the mean of its values. An observation without
+    `article_id` is a study of its own."""
+    order: list[tuple] = []
+    by_key: dict[tuple, dict] = {}
+    for o in observations or []:
+        if not isinstance(o, dict):
+            continue
+        v = _num_or_none(o.get("value"))
+        if v is None:
+            continue
+        try:
+            aid: int | None = int(o.get("article_id"))
+        except (TypeError, ValueError):
+            aid = None
+        key = ("article", aid) if aid is not None else ("observation", len(order))
+        if key not in by_key:
+            by_key[key] = {"article_id": aid, "values": [], "effects": []}
+            order.append(key)
+        by_key[key]["values"].append(v)
+        eff = observation_effect(o, field)
+        if eff is not None:
+            by_key[key]["effects"].append(eff)
+    with_se: list[dict] = []
+    without: list[dict] = []
+    for key in order:
+        st = by_key[key]
+        effs = st["effects"]
+        if not effs:
+            without.append({"article_id": st["article_id"],
+                            "value": sum(st["values"]) / len(st["values"])})
+            continue
+        ws = [1.0 / (e["se"] ** 2) for e in effs]
+        y = sum(w * e["y"] for w, e in zip(ws, effs, strict=True)) / sum(ws)
+        hows = {e["se_from"] for e in effs}
+        with_se.append({"article_id": st["article_id"], "y": y,
+                        "se": min(e["se"] for e in effs),
+                        "se_from": hows.pop() if len(hows) == 1 else "combined",
+                        "n_estimates": len(effs)})
+    return with_se, without
+
+
+def _quality_of(aid, quality_by_id) -> float:
+    """A study's quality score as a weight multiplier: the score when it is a positive
+    number, 1.0 otherwise (the default of `pool_weighted`)."""
+    if aid is None or not quality_by_id:
+        return 1.0
+    try:
+        q = float(quality_by_id.get(aid))
+    except (TypeError, ValueError):
+        return 1.0
+    return q if math.isfinite(q) and q > 0 else 1.0
+
+
+def random_effects_pool(effects: list[dict], field: str, quality_by_id=None,
+                        without_uncertainty: list[dict] | None = None) -> dict:
+    """Random-effects meta-analysis of the studies `effects` (from `study_effects`, at least
+    two). Returns the pooled value with its 95% interval (Hartung-Knapp-Sidik-Jonkman) and
+    95% prediction interval on the parameter's scale, the heterogeneity (Q, I2, tau2 on the
+    analysis scale), each study with its own interval, weight and quality, and the quality
+    sensitivity analysis. PURE.
+
+    The sensitivity analysis keeps tau2 and multiplies each study's random-effects weight
+    1 / (v + tau2) by its quality score; its variance is sum(w^2 (v + tau2)) / (sum w)^2,
+    its interval on t with k-1 degrees of freedom."""
+    scale = pooling_scale(field)
+    ys = [s["y"] for s in effects]
+    vs = [s["se"] ** 2 for s in effects]
+    p = pool_effects(ys, vs)
+    lo, hi = p["ci"]
+    studies = []
+    for s, wt in zip(effects, p["weights_pct"], strict=True):
+        studies.append({
+            "article_id": s["article_id"],
+            "value": _back(scale, s["y"]),
+            "ci_low": _back(scale, s["y"] - _Z * s["se"]),
+            "ci_high": _back(scale, s["y"] + _Z * s["se"]),
+            "se": s["se"], "se_from": s["se_from"],
+            "weight_pct": wt,
+            "quality": _quality_of(s["article_id"], quality_by_id),
+        })
+    qw = [st["quality"] / (v + p["tau2"]) for st, v in zip(studies, vs, strict=True)]
+    sqw = sum(qw)
+    mu_q = sum(w * y for w, y in zip(qw, ys, strict=True)) / sqw
+    se_q = math.sqrt(sum(w * w * (v + p["tau2"]) for w, v in zip(qw, vs, strict=True))) / sqw
+    tq = t975(p["df"])
+    value, value_q = _back(scale, p["mu"]), _back(scale, mu_q)
+    left_out = list(without_uncertainty or [])
+    return {
+        "method": "random_effects",
+        "value": value,
+        "ci_low": _back(scale, lo), "ci_high": _back(scale, hi),
+        "pi_low": _back(scale, p["pi"][0]) if p["pi"] else None,
+        "pi_high": _back(scale, p["pi"][1]) if p["pi"] else None,
+        "k": p["k"],
+        "scale": scale,
+        "heterogeneity": {"Q": p["Q"], "df": p["df"], "p": p["p_Q"], "I2": p["I2"],
+                          "tau2": p["tau2"], "band": heterogeneity_band(p["I2"])},
+        "quality": {
+            "role": "sensitivity",
+            "weights": "quality_times_random_effects",
+            "value": value_q,
+            "ci_low": _back(scale, mu_q - tq * se_q), "ci_high": _back(scale, mu_q + tq * se_q),
+            "shift_pct": (value_q - value) / value * 100.0 if value else None,
+        },
+        "studies": studies,
+        "se_from": {how: sum(1 for st in studies if st["se_from"] == how)
+                    for how in SE_SOURCES if any(st["se_from"] == how for st in studies)},
+        "n_interval_assumed": sum(1 for st in studies if st["se_from"] == "interval_assumed_ci95"),
+        "without_uncertainty": [s["article_id"] for s in left_out if s.get("article_id") is not None],
+        "n_without_uncertainty": len(left_out),
+        "provenance": [s["article_id"] for s in effects if s["article_id"] is not None],
     }
 
 

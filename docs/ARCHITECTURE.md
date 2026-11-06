@@ -65,7 +65,7 @@ graph TD
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
   68,000 lines of Python in the `api` package, 61 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 285 routes (one per method and path of `main.app.routes`),
+  `api/umap_projection.py`, 287 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -310,8 +310,17 @@ erDiagram
   corpus is now scanned for the articles that **measure** a parameter (measurement
   terms in the title or abstract, English and French, word-bounded so `Macro0` is not
   an R0), best evidence first, and only those go to the LLM, one observation per
-  study. The observations join the quality-weighted pool (`seir_model.pool_weighted`),
-  so the value served to the model is a mean of real studies, each one clickable. A
+  study, with what it says of its uncertainty (the kind of its bounds, their level, a
+  standard deviation, the sample size). When at least three studies carry one, the
+  parameter is a random-effects meta-analysis (`seir_model.random_effects_pool`, the
+  statistics of `meta_analysis.py`, shared with `api/pooling.py`): DerSimonian-Laird tau2,
+  Hartung-Knapp-Sidik-Jonkman interval, prediction interval, I2, on the log scale for R0
+  and the durations and the logit scale for the case fatality; each study's standard error
+  from its interval, its SD and n, or its IQR or range and n (Wan et al. 2014); quality is
+  a sensitivity analysis beside it. Under three, the quality-weighted mean
+  (`seir_model.pool_weighted`) stays, and the parameter says which method it used
+  (`method`, `pooling`). The value served to the model comes from real studies, each one
+  clickable, and the SEIR ensemble draws a pooled interval on its own scale. A
   measured transmission parameter also settles `applicable`, whatever the first pass
   answered. `/scenarios/{id}/epidemic-parameters/candidates` lists what the corpus
   holds without calling any LLM; `POST …/extract` re-runs the extraction alone and

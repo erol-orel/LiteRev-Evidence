@@ -196,6 +196,9 @@ def _seir_projection_payload(
         blk["value"] = v
         blk["ci_low"] = seir_model._num_or_none(ov.get("ci_low"))
         blk["ci_high"] = seir_model._num_or_none(ov.get("ci_high"))
+        # The interval typed by the user is read as written, on the natural scale: the log or
+        # logit scale of a random-effects pool belongs to the pool's own interval.
+        blk.pop("scale", None)
         blk["overridden"] = True
         blk.setdefault("unit", (src_params.get(name) or {}).get("unit", ""))
         blk.setdefault("provenance", [])

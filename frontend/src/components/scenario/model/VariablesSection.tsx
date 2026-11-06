@@ -16,7 +16,9 @@ import {
   getModelTrainStatus, listOutcomeTemplates, applyOutcomeTemplate, type OutcomeTemplate,
   type ScenarioDetail, type ModelEvidence, type ScenarioVariables, editModelSpec,
   type EditSpecPayload, type ModelRun, type ModelDataset, type ModelSpecResponse, type ProvArticle,
+  modelDataTemplateUrl,
 } from "../../../lib/api";
+import { ExportButton } from "../../ExportButton";
 import { pollJob, type PollHandle } from "../../../lib/poll";
 import { useResourceCache } from "../../../lib/scenarioResource";
 import { ArticleSourceLink, ErrorBox, MoreList, SectionHeader } from "../shared";
@@ -832,6 +834,20 @@ export function VariablesSection({ detail, scenarioId, onGoToModel }: { detail: 
               </div>
             )}
           </div>
+
+          {/* The blank template: the exact headers the upload expects, and what each column
+              is. Retyping the column names listed above made a typo a missing column. */}
+          {modelSpec?.status === "ready" && (
+            <div data-testid="data-template" className="flex flex-wrap items-center gap-2"
+                 title={t("scenarioDetail.variables.templateHint")}>
+              <span className="text-[11px] text-muted">{t("scenarioDetail.variables.templateLabel")}</span>
+              {(["csv", "xlsx"] as const).map((f) => (
+                <ExportButton key={f} href={modelDataTemplateUrl(scenarioId, f, lang)}
+                  label={t(f === "csv" ? "scenarioDetail.variables.templateCsv" : "scenarioDetail.variables.templateXlsx")}
+                  title={t("scenarioDetail.variables.templateHint")} />
+              ))}
+            </div>
+          )}
 
           {file && (
             <button
