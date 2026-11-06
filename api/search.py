@@ -5,7 +5,6 @@ tools and tests.
 """
 from __future__ import annotations
 
-import itertools
 import json
 import math
 import os
@@ -788,65 +787,29 @@ def _boolean_to_generic(ast, top: bool = True) -> str | None:
     return None
 
 
-#: Words of a phrase that CORE's parser would read as operators: dropped, not quoted.
-_CORE_STOPWORDS = frozenset({"and", "or", "not", "to"})
-
-
-def _boolean_to_core(ast, top: bool = True) -> str | None:
-    """AST booléen -> the query CORE can parse: each PHRASE becomes its words joined by AND,
-    every operator and group kept. PURE.
-
-    CORE's search engine refuses a query made of quoted phrases alone (HTTP 500, "Illegal
-    arguments in query request: abstract is not a searchable field..."), and a long query
-    holding a group of phrases only (a block of synonyms, "risk perception" OR "perceived
-    risk" OR ...) answers 0: measured on 5 November 2026 on the ISS strategies (MPOX and
-    Ebola, 0 records each), when "mpox" alone gave 4,481. A phrase mixed with words passed.
-    Its words joined by AND are the plainest form CORE reads; LiteRev then re-matches
-    CORE's records against the real strategy (`core_native` False), so the phrase's
-    precision is applied to what CORE returns. Words are letters and digits only (a hyphen
-    or a slash would be an operator), two characters at least unless a number, and
-    truncation is not sent."""
-    if ast is None:
-        return None
-    typ = ast[0]
-    if typ == "term":
-        words = [w for w in re.findall(r"[a-z0-9]+", _api_phrase(ast[1]).lower())
-                 if (len(w) >= 2 or w.isdigit()) and w not in _CORE_STOPWORDS]
-        if not words:
-            return None
-        return words[0] if len(words) == 1 else "(" + " AND ".join(words) + ")"
-    if typ == "not":
-        inner = _boolean_to_core(ast[1], top=False)
-        return f"NOT {inner}" if inner else None
-    if typ in ("and", "or"):
-        parts = [p for p in (_boolean_to_core(c, top=False) for c in ast[1]) if p]
-        if not parts:
-            return None
-        if len(parts) == 1:
-            return parts[0]
-        body = (" AND " if typ == "and" else " OR ").join(parts)
-        return body if top else "(" + body + ")"
-    return None
-
-
-#: An OR block of CORE sent whole answers too few records, or none, once it holds more
-#: than this many terms and some of them are word groups (phrases, nested groups). Measured
-#: on 6 November 2026 on the ISS strategy usr-bcf0dc557dda: its 30-term first block, with
-#: the two other blocks, answered 1 record sent whole, and 615, 1, 20, 5 and 1 in chunks of
-#: six. A block of 300 single words is read correctly (a control padded to 3,523
-#: characters kept its 628 records), so the length of the query is not the cause.
-CORE_OR_CHUNK = 6
-#: At most this many queries for one strategy: past it, the chunks grow (fewer, longer)
-#: until the product of the blocks' chunks fits.
+#: CORE's engine (Azure Search behind its API, as its error messages say) reads a group in
+#: parentheses that holds another group as that group's LAST element only. Measured on
+#: 6 November 2026: « (europe OR (western AND countries)) » answers 189,646, exactly
+#: « western AND countries », when the same without the outer parentheses answers 2,054,720;
+#: « ((mental AND health) OR zzqqxx) AND lockdown » answers 0 and « (zzqqxx OR (mental AND
+#: health)) AND lockdown » 8,726. A flat group, words and quoted phrases only, is read right:
+#: « (europe OR "western countries") AND covid » 28,181. So every ISS strategy whose blocks
+#: held phrases written as word groups was read as the last phrase of each block, or as 0.
+#: A query of quoted phrases alone, not in parentheses, is refused (HTTP 500); in
+#: parentheses it is read (« ("western countries" OR "eastern europe") », 150,235).
+#: A NOT block made CORE answer 0 (usr-be61e0ad490a): CORE gets the positive strategy, and
+#: LiteRev applies the exclusions to its records (`core_native` False).
+#:
+#: So CORE receives the strategy as AND-ed flat groups. A group nested in a block (« A OR
+#: (B AND C) ») becomes a query of its own, the union of the queries being the strategy,
+#: up to CORE_MAX_PARTS queries; past them, the nested groups with the most queries are
+#: widened to a superset of flat terms (LiteRev's re-match removes what they let in).
 CORE_MAX_PARTS = 24
 
 
 def _core_positive_ast(boolean: str):
     """The strategy CORE is asked for: the portable boolean (field tags stripped) WITHOUT
-    its exclusions. A NOT block made CORE answer 0 on the ISS MPOX strategy
-    (usr-be61e0ad490a), whose positive blocks alone answer 4,843; LiteRev re-matches
-    CORE's records against the whole strategy, exclusions included (`core_native` False),
-    so what CORE returns beyond them is dropped here. None when there is no boolean."""
+    its exclusions. None when there is no boolean. PURE."""
     portable = _portable_boolean(boolean or "")
     if not (portable and _looks_boolean(portable)):
         return None
@@ -875,70 +838,155 @@ def core_drops_exclusions(boolean: str) -> bool:
     return _walk(ast)
 
 
-def core_source_query(boolean: str) -> str:
-    """The query CORE receives for a strategy, in one piece: its positive part (exclusions
-    dropped, `_core_positive_ast`) rendered by `_boolean_to_core`. "" when the strategy is
-    not a boolean. When a block is too long for CORE to read whole, the search sends
-    `core_source_parts` instead. One function for the search and the plan. PURE."""
-    ast = _core_positive_ast(boolean)
-    return (_boolean_to_core(ast) or "") if ast is not None else ""
+def _core_term(term) -> str | None:
+    """One term as CORE reads it: a word of letters and digits as it is, with its truncation
+    star (« countr* » answered 6,856,716 and « countries » 4,831,910); a phrase, or a word
+    that keeps a dot or a hyphen (« pm2.5 », « covid-19 »), in double quotes, where no
+    character of it is an operator, and without a star, which a phrase ignores; the words
+    « and », « or », « not » quoted. PURE."""
+    t = _api_phrase(term).replace('"', " ").replace("\\", " ")
+    t = " ".join(t.split())
+    if not t:
+        return None
+    plain = re.fullmatch(r"[^\W_]+", t) and t.lower() not in ("and", "or", "not")
+    if not plain:
+        return f'"{t}"'
+    trunc = (getattr(term, "raw", "") or str(term)).rstrip().endswith("*")
+    return f"{t}*" if trunc else t
 
 
-def _core_is_group(node) -> bool:
-    """True when `_boolean_to_core` renders this OR child as a group: a phrase of two words
-    or more, or a nested AND/OR. PURE."""
-    if not isinstance(node, tuple):
-        return False
-    if node[0] != "term":
-        return True
-    words = [w for w in re.findall(r"[a-z0-9]+", _api_phrase(node[1]).lower())
-             if (len(w) >= 2 or w.isdigit()) and w not in _CORE_STOPWORDS]
-    return len(words) > 1
+def _core_word_phrases(node, in_or: bool = False):
+    """The tree with each group of single words nested in an OR (« ... OR Mental
+    Disorders[Mesh] OR ... », which the parser reads as « mental AND disorders ») turned into
+    the phrase of those words, as PubMed reads a tagged heading. CORE reads no group nested
+    in another, and each such group would otherwise cost a query of its own. PURE."""
+    if node[0] == "term":
+        return node
+    kids = [_core_word_phrases(c, in_or=(node[0] == "or")) for c in node[1]]
+    if (in_or and node[0] == "and" and kids
+            and all(k[0] == "term" and " " not in _api_phrase(k[1]).strip() for k in kids)):
+        return ("term", " ".join(_api_phrase(k[1]) for k in kids))
+    return (node[0], kids)
 
 
-def core_source_parts(boolean: str) -> list[str]:
-    """The queries CORE receives instead of `core_source_query` when one of the strategy's
-    OR blocks holds more than CORE_OR_CHUNK terms and some are word groups, which CORE
-    cannot read whole (see CORE_OR_CHUNK): each such block cut into chunks of at most
-    CORE_OR_CHUNK terms, and one query per combination of chunks, so that the UNION of the
-    queries is the positive strategy. Past CORE_MAX_PARTS combinations, the block with the
-    most chunks is cut into one fewer, again and again, until they fit. [] when no block
-    needs cutting (the search then sends `core_source_query`). PURE."""
+def _core_count(node) -> int:
+    """How many flat queries `_core_alternatives` makes of a node. PURE."""
+    if node[0] == "term":
+        return 1
+    if node[0] == "and":
+        return math.prod(_core_count(c) for c in node[1])
+    has_terms = any(c[0] == "term" for c in node[1])
+    return (1 if has_terms else 0) + sum(_core_count(c) for c in node[1] if c[0] != "term")
+
+
+def _core_superset_terms(node) -> list:
+    """Flat terms whose OR matches every record `node` matches: the term itself, every term
+    of an OR, and for an AND the terms of ONE of its members (the one with the fewest, the
+    narrowest). PURE."""
+    if node[0] == "term":
+        return [node]
+    if node[0] == "or":
+        return [t for c in node[1] for t in _core_superset_terms(c)]
+    return min((_core_superset_terms(c) for c in node[1]), key=len)
+
+
+def _core_widen_once(ast):
+    """The tree with ONE group nested in an OR replaced by its superset terms, spliced into
+    that OR: the nested group that makes the most queries. None when no OR holds a nested
+    group any more. PURE."""
+    best: list = [None, 0]
+
+    def _walk(node, path):
+        if node[0] == "term":
+            return
+        for i, c in enumerate(node[1]):
+            if node[0] == "or" and c[0] != "term" and _core_count(c) > best[1]:
+                best[0], best[1] = path + (i,), _core_count(c)
+            _walk(c, path + (i,))
+    _walk(ast, ())
+    if best[0] is None:
+        return None
+
+    def _replace(node, path):
+        kids = list(node[1])
+        if len(path) == 1:
+            kids[path[0]:path[0] + 1] = _core_superset_terms(kids[path[0]])
+        else:
+            kids[path[0]] = _replace(kids[path[0]], path[1:])
+        return (node[0], kids)
+    return _replace(ast, best[0])
+
+
+def _core_alternatives(node) -> list[list[list]]:
+    """The node as a union of conjunctions of flat OR clauses: a list of alternatives, each a
+    list of clauses, each a list of terms. An OR keeps its terms in one clause and makes one
+    alternative more per group nested in it; an AND combines its members'. PURE."""
+    if node[0] == "term":
+        return [[[node]]]
+    if node[0] == "and":
+        out: list = [[]]
+        for c in node[1]:
+            out = [a + b for a in out for b in _core_alternatives(c)]
+        return out
+    terms = [c for c in node[1] if c[0] == "term"]
+    out = [[terms]] if terms else []
+    for c in node[1]:
+        if c[0] != "term":
+            out += _core_alternatives(c)
+    return out
+
+
+def _core_render(clauses: list) -> str:
+    """One flat query: each clause in parentheses, its terms joined by OR, the clauses by
+    AND. A clause of quoted phrases alone is read in parentheses, refused without. PURE."""
+    out = []
+    for clause in clauses:
+        seen: list[str] = []
+        for t in clause:
+            r = _core_term(t[1])
+            if r and r not in seen:
+                seen.append(r)
+        if seen:
+            out.append("(" + " OR ".join(seen) + ")")
+    return " AND ".join(out)
+
+
+def _core_queries(boolean: str) -> list[str]:
+    """Every flat query CORE receives for a strategy, their union being its positive part,
+    nested groups widened until they are at most CORE_MAX_PARTS. [] without a boolean. PURE."""
     ast = _core_positive_ast(boolean)
     if ast is None:
         return []
-    blocks = list(ast[1]) if ast[0] == "and" else [ast]
-    kids = [list(b[1]) if (b[0] == "or" and len(b[1]) > CORE_OR_CHUNK
-                           and any(_core_is_group(c) for c in b[1])) else None
-            for b in blocks]
-    if not any(kids):
-        return []
-    # How many chunks per block, as small as CORE reads them, then fewer until they fit.
-    counts = [(-(-len(k) // CORE_OR_CHUNK) if k else 1) for k in kids]
-    while math.prod(counts) > CORE_MAX_PARTS:
-        i = max(range(len(counts)), key=lambda j: counts[j])
-        counts[i] -= 1
-    variants: list[list] = []
-    for block, k, n in zip(blocks, kids, counts, strict=True):
-        if not k or n <= 1:
-            variants.append([block])
-            continue
-        # n chunks of near-equal size, in the block's order (single words first).
-        size, extra = divmod(len(k), n)
-        chunks, at = [], 0
-        for c in range(n):
-            step = size + (1 if c < extra else 0)
-            piece = k[at:at + step]
-            at += step
-            chunks.append(piece[0] if len(piece) == 1 else ("or", piece))
-        variants.append(chunks)
-    parts: list[str] = []
-    for combo in itertools.product(*variants):
-        node = combo[0] if len(combo) == 1 else ("and", list(combo))
-        q = _boolean_to_core(node)
-        if q and q not in parts:
-            parts.append(q)
-    return parts if len(parts) > 1 else []
+    ast = _core_word_phrases(ast)
+    while _core_count(ast) > CORE_MAX_PARTS:
+        wider = _core_widen_once(ast)
+        if wider is None:
+            break
+        ast = wider
+    queries: list[str] = []
+    for alt in _core_alternatives(ast):
+        q = _core_render(alt)
+        if q and q not in queries:
+            queries.append(q)
+    return queries
+
+
+def core_source_query(boolean: str) -> str:
+    """The query CORE receives for a strategy when one is enough (see CORE_MAX_PARTS): its
+    positive part as AND-ed flat groups, phrases in quotes. When a block holds a nested
+    group, the search sends `core_source_parts` instead, and this is the first of them.
+    "" when the strategy is not a boolean. One function for the search and the plan. PURE."""
+    queries = _core_queries(boolean)
+    return queries[0] if queries else ""
+
+
+def core_source_parts(boolean: str) -> list[str]:
+    """The queries CORE receives instead of `core_source_query` when a block of the strategy
+    holds a nested group (« A OR (B AND C) »), which CORE would read as that group alone:
+    one flat query per alternative, their union being the positive strategy. [] when one
+    query is enough. PURE."""
+    queries = _core_queries(boolean)
+    return queries if len(queries) > 1 else []
 
 
 def _boolean_to_epmc(ast, top: bool = True) -> str | None:

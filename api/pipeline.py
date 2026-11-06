@@ -1822,8 +1822,9 @@ PUBMED_EFETCH_BATCH = 200
 UNPLANNED = object()
 
 #: La forme de la requête de CORE, gardée avec sa réponse en cache. 2 : la partie positive
-#: de la stratégie, ses longs blocs de phrases en morceaux (6 novembre 2026). Une réponse
-#: en cache d'une autre forme n'est pas rejouée.
+#: de la stratégie en groupes plats, phrases entre guillemets, un groupe imbriqué en requête
+#: à part (6 novembre 2026, `core_source_parts`). Une réponse en cache d'une autre forme
+#: n'est pas rejouée.
 CORE_QUERY_FORM = 2
 
 
@@ -2975,9 +2976,9 @@ def _fetch_core(run: FederationRun) -> tuple[str, int]:
         return ("core", 0)
     count = 0
     try:
-        # Une requête, ou la stratégie en morceaux quand un bloc de phrases est trop long
-        # pour le moteur de CORE (`core_source_parts`) : une notice rendue par deux morceaux
-        # n'est comptée qu'une fois. Reprise PAR MORCEAU, comme arXiv.
+        # Une requête, ou la stratégie en morceaux quand un bloc tient un groupe imbriqué
+        # (`core_source_parts`) : une notice rendue par deux morceaux n'est comptée qu'une
+        # fois. Reprise PAR MORCEAU, comme arXiv.
         _core_seen: set = set()
         _core_queries = list(q.core_parts or [q.core_q])
         # La position nomme la requête : un décalage écrit pour une autre requête (celle
@@ -3372,8 +3373,8 @@ def _run_user_scenario_populate(
                       "native": False}
     _ct_parts: list[str] = []
     _arxiv_parts: list[str] = []
-    # CORE : sa requête en une fois, ou en morceaux quand un bloc de phrases est trop long
-    # pour son moteur (`core_source_parts`).
+    # CORE : sa requête en une fois, ou en morceaux quand un bloc tient un groupe imbriqué,
+    # que son moteur lirait seul (`core_source_parts`).
     _core_parts: list[str] = []
     # Europe PMC et sa facette préprints : la requête entière, ou le booléen en morceaux
     # quand leur moteur ne la finirait pas (`europepmc_source_parts`).
@@ -3549,13 +3550,13 @@ def _run_user_scenario_populate(
         _fallback_q = _short_bool or _plain_q
         _bool_query = _clean_bool if _send_bool else _fallback_q          # OpenAlex/DOAJ/CT
         # CORE reçoit sa requête dans le CORPS d'un POST JSON : aucune limite d'URL ne la
-        # concerne. Ses phrases partent en mots joints par ET (`core_source_query`) : un
-        # groupe de phrases seules lui faisait répondre 0, ou 500 seul. Il reçoit la partie
-        # POSITIVE de la stratégie : un bloc NOT lui faisait répondre 0. Et un bloc OU de
-        # phrases trop long pour son moteur part en morceaux (`core_source_parts`), dont
-        # l'union est la stratégie positive. Ses notices sont donc ré-appariées contre la
-        # vraie stratégie, exclusions comprises (non natives), et la carte montre la forme
-        # envoyée.
+        # concerne. Son moteur lit un groupe qui en contient un autre comme son DERNIER
+        # élément seul : il reçoit donc la stratégie en groupes plats, phrases entre
+        # guillemets (`core_source_query`), et un groupe imbriqué dans un bloc part en
+        # requête à part (`core_source_parts`), l'union des requêtes étant la stratégie.
+        # Sans ses exclusions : un bloc NOT lui faisait répondre 0. Ses notices sont donc
+        # ré-appariées contre la vraie stratégie, exclusions comprises (non natives), et la
+        # carte montre la forme envoyée.
         _core_bool = core_source_query(_boolean) if _bool_is_real else ""
         _core_q, _core_native = (_core_bool, False) if _core_bool else (_bool_query, False)
         _core_parts[:] = core_source_parts(_boolean) if _bool_is_real else []

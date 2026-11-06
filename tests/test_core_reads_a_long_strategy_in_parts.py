@@ -1,22 +1,26 @@
-"""CORE reads a long strategy in parts, without its exclusions.
+"""CORE reads the strategy as flat groups, without its exclusions, in parts when it must.
 
-Measured on 6 November 2026 on CORE's API (v3, /search/works) with the ISS strategies:
+Measured on 6 November 2026 on CORE's API (v3, /search/works, an Azure Search engine behind
+it), with the ISS strategies it answered 0 or almost nothing:
 
-- a NOT block made CORE answer 0: the MPOX strategy (usr-be61e0ad490a) answered 0 whole and
-  4,843 without its exclusions;
-- an OR block of more than six word groups answered too few records, or none: the first
-  block of usr-bcf0dc557dda (30 terms), with the other two blocks, answered 1 record sent
-  whole, and 615, 1, 20, 5 and 1 in chunks of six;
-- the length of the query is not the cause: a control padded with 300 single-word OR terms
-  to 3,523 characters kept its 628 records.
+- a group in parentheses that holds another group is read as its LAST element only:
+  « (europe OR (western AND countries)) » answers 189,646, exactly « western AND countries »,
+  and « ((mental AND health) OR zzqqxx) AND lockdown » answers 0. LiteRev wrote every phrase
+  as a group of words joined by AND, so each block was read as its last phrase;
+- a flat group, words and quoted phrases only, is read right: « (europe OR "western
+  countries") AND covid » 28,181; quoted phrases alone are refused (HTTP 500) unless in
+  parentheses;
+- a NOT block made CORE answer 0 (usr-be61e0ad490a).
 
-So CORE receives the positive part of the strategy (LiteRev re-matches its records against
-the whole strategy, exclusions included), and a long OR block of word groups in chunks, one
-query per combination of chunks, whose union is the positive strategy. The search reads the
-queries one after the other, counts a record returned by two of them once, and resumes at the
+So CORE receives the positive strategy as AND-ed flat groups, phrases in quotes; a group
+nested in a block becomes a query of its own (their union is the strategy), up to
+CORE_MAX_PARTS queries, past which nested groups are widened to a superset that LiteRev's
+re-match narrows again. The search reads the queries one after the other, counts a record
+returned by two of them once, shares the per-source cap between them, and resumes at the
 query and offset it had reached.
 """
 import json
+import re
 import time
 
 import pytest
@@ -30,66 +34,76 @@ from api import search as S
 
 SID = "usr-core-parts"
 
-_EXPOSURES = [f'"poultry worker exposure {i:02d}"' for i in range(30)]
-LONG = "(" + " OR ".join(_EXPOSURES) + ') AND ("avian influenza" OR h5n1) NOT (mice OR "animal model")'
+
+def _depth(q: str) -> int:
+    d = deepest = 0
+    for ch in re.sub(r'"[^"]*"', "", q):
+        if ch == "(":
+            d += 1
+            deepest = max(deepest, d)
+        elif ch == ")":
+            d -= 1
+    return deepest
 
 
 # ── What CORE is asked (pure) ────────────────────────────────────────────────
 
-def test_core_is_sent_the_strategy_without_its_exclusions():
-    q = '("risk perception" OR "perceived risk") AND (mpox OR "monkey pox") NOT "kitchen pots"'
-    assert S.core_source_query(q) == "((risk AND perception) OR (perceived AND risk)) AND (mpox OR (monkey AND pox))"
+def test_core_is_sent_flat_groups_with_phrases_in_quotes_and_no_exclusion():
+    q = '("risk perception"[tiab] OR "perceived risk"[tiab]) AND (mpox OR "monkey pox") NOT "kitchen pots"'
+    assert S.core_source_query(q) == '("risk perception" OR "perceived risk") AND (mpox OR "monkey pox")'
+    assert S.core_source_parts(q) == []
     assert S.core_drops_exclusions(q)
     assert not S.core_drops_exclusions('(mpox OR "monkey pox") AND vaccine')
     assert S.core_drops_exclusions("mpox AND (vaccine NOT (mice OR rats))")
     assert S.core_source_query("bird flu in farm workers") == "" and S.core_source_parts("bird flu") == []
 
 
-def test_a_long_block_of_word_groups_is_cut_in_chunks_of_six():
-    parts = S.core_source_parts(LONG)
-    assert len(parts) == 5
-    for p in parts:
-        assert "NOT" not in p and "mice" not in p and '"' not in p
-        # Each part keeps the other block whole.
-        assert p.endswith("AND (h5n1 OR (avian AND influenza))"), p
-        assert p.count("(poultry AND worker AND exposure AND") == 6
-    # The union of the parts is the block: every term once, none lost.
-    for i in range(30):
-        assert sum(f"(poultry AND worker AND exposure AND {i:02d})" in p for p in parts) == 1, i
+def test_a_group_nested_in_a_block_becomes_a_query_of_its_own():
+    q = "(A OR B OR (C AND (D OR E))) AND (H OR I)"
+    assert S.core_source_parts(q) == ["(a OR b) AND (h OR i)", "(c) AND (d OR e) AND (h OR i)"]
+    assert all(_depth(p) == 1 for p in S.core_source_parts(q))
 
 
-def test_what_core_reads_whole_is_not_cut():
-    # Six word groups: read whole.
-    six = "(" + " OR ".join(_EXPOSURES[:6]) + ") AND h5n1"
-    assert S.core_source_parts(six) == []
-    # Many single words: read whole (300 of them kept their records on CORE).
-    words = "(" + " OR ".join(f"word{i}" for i in range(80)) + ") AND h5n1"
-    assert S.core_source_parts(words) == []
-    assert S.core_source_parts('(mpox OR "monkey pox") AND vaccine') == []
+def test_a_heading_of_several_words_is_a_phrase_and_a_hyphen_is_quoted():
+    # « Mental Disorders[Mesh] » is parsed as « mental AND disorders » nested in the block:
+    # CORE gets the phrase, as PubMed reads a tagged heading, not a query of its own.
+    q = "(Mental Disorders[Mesh] OR anxiety) AND (COVID-19 OR SARS-CoV-2[Mesh])"
+    assert S.core_source_query(q) == '(anxiety OR "mental disorders") AND ("covid-19" OR "sars-cov-2")'
+    assert S.core_source_parts(q) == []
+    # A truncated word keeps its star, which CORE applies; a phrase never takes one.
+    assert S.core_source_query('(vaccin* OR "health worker*") AND hospitali*') == \
+        '(vaccin* OR "health worker") AND (hospitali*)'
+    # Operator words inside a phrase stay inside its quotes.
+    assert S.core_source_query('("fluids and secretions" OR child) AND x') == '(child OR "fluids and secretions") AND (x)'
 
 
-def test_several_long_blocks_stay_under_the_cap_and_lose_no_term():
-    a = [f'"exposure route {i}"' for i in range(30)]
-    b = [f'"virus name {i}"' for i in range(40)]
-    c = [f'"outcome measure {i}"' for i in range(20)]
-    q = "(" + " OR ".join(a) + ") AND (" + " OR ".join(b) + ") AND (" + " OR ".join(c) + ")"
+def test_no_query_holds_a_group_inside_a_group_and_none_is_a_bare_phrase():
+    for q in ['("a b" OR "c d")', '"bird flu"', '(x OR (y AND (z OR w))) AND ("p q" OR (r AND s AND (t OR u)))']:
+        for sent in (S.core_source_parts(q) or [S.core_source_query(q)]):
+            assert _depth(sent) == 1, sent
+            assert sent.startswith("("), sent
+
+
+def test_many_nested_groups_stay_under_the_cap_and_lose_no_block():
+    blocks = [" OR ".join([f"w{b}x{i}" for i in range(4)]
+                          + [f"(g{b}x{i} AND (h{b}x{i} OR k{b}x{i}))" for i in range(6)]) for b in range(3)]
+    q = " AND ".join(f"({b})" for b in blocks)
     parts = S.core_source_parts(q)
-    assert 1 < len(parts) <= S.CORE_MAX_PARTS
-    assert len(set(parts)) == len(parts)
-    for i in range(30):
-        assert any(f"(exposure AND route AND {i})" in p for p in parts), i
-    for i in range(40):
-        assert any(f"(virus AND name AND {i})" in p for p in parts), i
-    for i in range(20):
-        assert any(f"(outcome AND measure AND {i})" in p for p in parts), i
+    assert 1 < len(parts) <= S.CORE_MAX_PARTS and len(set(parts)) == len(parts)
+    assert all(_depth(p) == 1 for p in parts)
+    # Every plain word of every block still reaches CORE: the parts are a superset.
+    for b in range(3):
+        for i in range(4):
+            assert any(f"w{b}x{i}" in p for p in parts), (b, i)
 
 
 def test_the_plan_shows_the_parts_and_says_the_exclusions_are_applied_here():
-    row = {r["source"]: r for r in S.source_query_plan(LONG)}["core"]
-    assert row["how"] == "parts" and row["sent"] == S.core_source_parts(LONG) and row["parts"] == 5
+    q = "(A OR B OR (C AND (D OR E))) AND (H OR I) NOT mice"
+    row = {r["source"]: r for r in S.source_query_plan(q)}["core"]
+    assert row["how"] == "parts" and row["sent"] == S.core_source_parts(q) and row["parts"] == 2
     assert "exclusions" in row["note"]
     short = {r["source"]: r for r in S.source_query_plan('(mpox OR "monkey pox") AND vaccine')}["core"]
-    assert short["how"] == "body" and short["sent"] == ["(mpox OR (monkey AND pox)) AND vaccine"]
+    assert short["how"] == "body" and short["sent"] == ['(mpox OR "monkey pox") AND (vaccine)']
     assert "note" not in short
 
 

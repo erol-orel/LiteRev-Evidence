@@ -221,27 +221,27 @@ def test_an_exhaustive_search_splits_the_strategy_for_every_url_limited_database
     assert all(_count_operators(q) <= OPENAIRE_MAX_OPERATORS for q in fake.params("openaire", "search"))
 
 
-def test_core_gets_the_whole_strategy_in_parts(federation):
-    """The whole positive strategy, each phrase as its words joined by AND, and its block of
-    45 phrases in chunks CORE can read (`core_source_parts`): CORE answered 0 to a group of
-    phrases alone, and too few records or none to a long block of them. The card lists the
-    parts it received, and its records are re-matched against the real strategy."""
-    from api.search import core_source_parts
+def test_core_gets_the_whole_strategy_as_flat_groups(federation):
+    """The whole positive strategy in one query, whatever its length, as flat groups with
+    its phrases in quotes (`core_source_query`): CORE reads a group nested in another as its
+    last element only. The card names the form it received, and its records are re-matched
+    against the real strategy."""
+    from api.search import core_source_parts, core_source_query
     run, fake = federation
-    parts = core_source_parts(LONG_Q)
-    assert len(parts) > 1
+    whole = core_source_query(LONG_Q)
+    assert core_source_parts(LONG_Q) == []
     fig = run()
-    core = [p.get("q") for u, p in fake.posts if "core.ac.uk" in u]
-    assert set(core) == set(parts), core[:1]
-    assert all('"' not in p for p in parts)
-    assert (fig.get("split_queries") or {}).get("core") == parts, fig.get("split_queries")
-    assert "core" not in (fig.get("keyword_fallback_sources") or [])
+    core = [p for u, p in fake.posts if "core.ac.uk" in u]
+    assert core and all(p.get("q") == whole for p in core), core[:1]
+    assert '"poultry worker exposure cohort number 01"' in whole
+    assert "core" in (fig.get("keyword_fallback_sources") or [])
+    assert (fig.get("keyword_fallback_queries") or {}).get("core") == whole
 
 
 def test_a_cached_core_answer_to_the_query_of_before_is_not_replayed(federation):
     """The cache key describes the strategy, not what each database receives: a CORE answer
-    cached before CORE got the positive strategy in parts (0 records, for the strategies it
-    could not read) would be replayed for hours. Its entry carries the form of the query,
+    cached before CORE got the positive strategy as flat groups (0 records, for the strategies
+    it could not read) would be replayed for hours. Its entry carries the form of the query,
     and an entry of another form is not replayed."""
     from api import pipeline as P
     run, fake = federation
