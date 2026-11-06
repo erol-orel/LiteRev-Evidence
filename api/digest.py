@@ -39,6 +39,9 @@ _raw_design_d = raw_design_sql("d")
 
 from .scenario_store import (_get_scenario_threshold, has_fulltext_chunk_sql,  # noqa: E402
                              relevant_gate_sql, screening_status_sql)
+from .concept_gaps import (GAP_MAX_SHARED, GAP_MIN_SUPPORT, default_gap_axes, gap_grid,  # noqa: E402
+                           grid_from_counts)
+from .concept_table import ensure_scenario_concepts  # noqa: E402
 
 # Sous-ensemble PERTINENT : même porte que partout ailleurs (jamais les exclus ; inclus
 # manuellement OU au-dessus du seuil). Une seule définition, reprise par chaque agrégat.
@@ -83,10 +86,13 @@ def _rows(conn, sql: str, sid: str, thr: float, **extra) -> list[dict]:
 # beside the digest, in SQL, with no LLM: a gap asserted by a model is an opinion, and a
 # gap counted over every relevant article is a finding about the corpus.
 #
-# The axes are two concept TYPES from `concepts_json` (intervention, outcome, pathogen,
-# vector, population, ...), extracted once per article by the map step. Intervention
-# against outcome is the PICO cross-tab a reviewer actually wants: it answers "which
-# intervention has nobody measured against which outcome".
+# The axes are two concept TYPES (intervention, outcome, pathogen, vector, population, ...),
+# extracted once per article by the map step and read in the concept table
+# (api/concept_table.py) with the scenario's synonyms, as the gap map of the concept
+# section reads them. Intervention against outcome is the PICO cross-tab a reviewer actually
+# wants: it answers "which intervention has nobody measured against which outcome". A gap
+# is the one rule of the application (`concept_gaps.is_gap`): two concepts each carried by
+# at least GAP_MIN_SUPPORT relevant papers, none carrying both, none naming both in its text.
 
 #: How many labels each axis keeps. The matrix is for reading, and a 40x40 grid is not
 #: read. The COUNTS are over the full corpus; only the axes are truncated, and
@@ -140,36 +146,47 @@ def concept_types(scenario_id: str, threshold: float | None = None) -> dict[str,
 
 
 def default_axes(types: dict[str, Any], rows: str | None = None, cols: str | None = None) -> tuple[str, str]:
-    """The axes the matrix is drawn on when the caller names none: the two most populated
-    concept types, the second one distinct from the first. Pure."""
+    """The axes the matrix is drawn on when the caller names none: those of the gap map
+    (`concept_gaps.default_gap_axes`: intervention x outcome, else exposure x outcome, else
+    the two most populated types), so that the Evidence tab and the concept section open on
+    the same grid. A single axis named keeps it, and the other is the default's or the most
+    populated type distinct from it. Pure."""
     names = [t["value"] for t in (types.get("available_types") or [])]
-    rows = rows or (names[0] if names else "")
-    cols = cols or next((t for t in names if t != rows), rows)
+    d_rows, d_cols = default_gap_axes({t["value"]: int(t.get("n") or 0) for t in (types.get("available_types") or [])})
+    rows = rows or (d_rows if d_rows != cols else next((t for t in names if t != cols), d_rows))
+    cols = cols or (d_cols if d_cols != rows else next((t for t in names if t != rows), rows))
     return rows, cols
 
 
 def concept_matrix(scenario_id: str, row_type: str, col_type: str,
                    threshold: float | None = None,
                    max_labels: int = _MATRIX_MAX_LABELS,
-                   types: dict[str, Any] | None = None) -> dict[str, Any]:
+                   types: dict[str, Any] | None = None,
+                   min_support: int = GAP_MIN_SUPPORT) -> dict[str, Any]:
     """Articles pairing each `row_type` concept with each `col_type` concept.
 
-    Every relevant article is counted. An article is counted once per (row, col) pair it
-    carries, and `DISTINCT` guards the case of an article carrying the same label twice.
+    Every relevant article is counted, in the concept table (api/concept_table.py) with
+    the scenario's synonyms, by the grid of the gap map (`concept_gaps.gap_grid`): the
+    Evidence tab and the concept section count the same papers and call the same cells
+    gaps. An article is counted once per (row, col) pair it carries.
 
     What an empty cell means, exactly, and what it does not: no article in this corpus
     carries both labels. It is not evidence that the pairing is unstudied in the
     literature, and it cannot be, because the corpus is one search over a few sources. It
     also cannot see articles whose concepts were never extracted, which is why
     `coverage` reports how many relevant articles the matrix could read at all. A gap
-    figure that hides its own denominator is the thing this is meant to replace.
+    figure that hides its own denominator is the thing this is meant to replace. And an
+    empty cell is a GAP only by the one rule (`concept_gaps.is_gap`): both concepts carried
+    by at least `min_support` relevant papers, and no relevant title or abstract naming
+    both (those are `index_artefacts`).
 
     `types`: what `concept_types` already returned for this scenario and threshold, so the
     coverage and the types are not read a second time. Without an axis there is no pair to
     count, and the pair query is not sent: its answer could only be empty."""
     thr = _get_scenario_threshold(scenario_id) if threshold is None else float(threshold)
     out: dict[str, Any] = {"scenario_id": scenario_id, "threshold": thr,
-                           "row_type": row_type, "col_type": col_type}
+                           "row_type": row_type, "col_type": col_type,
+                           "min_support": max(1, int(min_support)), "max_shared": GAP_MAX_SHARED}
     if types is None or not types.get("complete") or float(types.get("threshold", thr)) != thr:
         types = concept_types(scenario_id, thr)
     if not types.get("complete"):
@@ -179,24 +196,14 @@ def concept_matrix(scenario_id: str, row_type: str, col_type: str,
     out["coverage"] = types["coverage"]
     out["available_types"] = types["available_types"]
     try:
-        pairs: list[dict] = []
+        grid = None
         if row_type and col_type:
+            ensure_scenario_concepts(scenario_id, thr)
             with engine.connect() as conn:
-                pairs = _rows(conn, f"""
-                    SELECT r->>'en' AS row_label, c->>'en' AS col_label,
-                           COUNT(DISTINCT d.id) AS n
-                    FROM literature_document d
-                    JOIN article_scenarios ars ON ars.document_id = d.id
-                    CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS r
-                    CROSS JOIN LATERAL jsonb_array_elements(d.concepts_json->'concepts') AS c
-                    WHERE ars.scenario_id = :sid
-                      AND {relevant_gate_sql('d', 'ars', ':thr')}
-                      AND jsonb_typeof(d.concepts_json->'concepts') = 'array'
-                      AND r->>'t' = :row_type AND c->>'t' = :col_type
-                      AND r->>'en' IS NOT NULL AND c->>'en' IS NOT NULL
-                    GROUP BY 1, 2
-                """, scenario_id, thr, row_type=row_type, col_type=col_type)
-        out.update(build_matrix(pairs, max_labels=max_labels))
+                grid = gap_grid(conn, scenario_id, thr, row_type, col_type, rows_limit=max_labels,
+                                cols_limit=max_labels, min_support=min_support,
+                                n_relevant=int((types.get("coverage") or {}).get("relevant") or 0))
+        out.update(matrix_view(grid) if grid else build_matrix([], max_labels=max_labels))
         out["complete"] = True
     except Exception as e:                                   # noqa: BLE001 - jamais bloquant
         logger.warning(f"concept_matrix {scenario_id} {row_type}x{col_type}: {e}")
@@ -205,15 +212,43 @@ def concept_matrix(scenario_id: str, row_type: str, col_type: str,
     return out
 
 
-def build_matrix(pairs, max_labels: int = _MATRIX_MAX_LABELS) -> dict[str, Any]:
+def matrix_view(grid: dict[str, Any]) -> dict[str, Any]:
+    """The Evidence tab's matrix from a gap map grid (`concept_gaps.grid_from_counts`):
+    the concepts by their labels, every cell of the shown grid with its count, the gaps and
+    the index artefacts by their labels. Pure."""
+    rows, cols = grid["rows"], grid["cols"]
+    counts = {(c["r"], c["c"]): c["n"] for c in grid["cells"]}
+    cells = [{"row": r["label"]["en"], "col": c["label"]["en"], "n": counts.get((i, j), 0)}
+             for i, r in enumerate(rows) for j, c in enumerate(cols)]
+    return {
+        "rows": [{"label": r["label"]["en"], "n": r["n"]} for r in rows],
+        "cols": [{"label": c["label"]["en"], "n": c["n"]} for c in cols],
+        "rows_total": grid["rows_total"], "cols_total": grid["cols_total"],
+        "cells": cells,
+        "gaps": [{"row": rows[g["r"]]["label"]["en"], "col": cols[g["c"]]["label"]["en"]} for g in grid["gaps"]],
+        "index_artefacts": [{"row": rows[g["r"]]["label"]["en"], "col": cols[g["c"]]["label"]["en"],
+                             "mentioned": g["mentioned"]} for g in grid.get("index_artefacts", [])],
+        "gaps_beyond": grid.get("gaps_beyond", 0),
+        "pairs_observed": len([c for c in cells if c["n"] > 0]),
+        "cells_shown": len(cells),
+    }
+
+
+def build_matrix(pairs, max_labels: int = _MATRIX_MAX_LABELS, *, min_support: int = GAP_MIN_SUPPORT,
+                 support: dict[str, dict[str, int]] | None = None,
+                 mentioned: dict[tuple[str, str], int] | None = None) -> dict[str, Any]:
     """The grid, from (row_label, col_label, n) triples. Pure, so it is testable.
 
-    Axes are ordered by how many articles carry the label, descending, and truncated to
-    `max_labels`. `rows_total` keeps the untruncated count, because an axis silently cut
-    to its ten biggest labels would make the matrix look more complete than it is.
+    Axes are ordered by how many articles carry the label, descending, ties by label, and
+    truncated to `max_labels`. `rows_total` keeps the untruncated count, because an axis
+    silently cut to its ten biggest labels would make the matrix look more complete than it
+    is. `support` ({"rows": {label: n}, "cols": {...}}): the articles carrying each label;
+    without it, the sum of its pairs.
 
-    `gaps` lists the empty cells of the SHOWN grid, which is the only region where an
-    empty cell is informative: outside it, a zero may simply be a label that was cut."""
+    `gaps` lists the cells of the SHOWN grid that the one rule calls gaps
+    (`concept_gaps.is_gap`, at `min_support`, `mentioned` its text check), which is the only
+    region where an empty cell is informative: outside it, a zero may simply be a label
+    that was cut."""
     row_totals: dict[str, int] = {}
     col_totals: dict[str, int] = {}
     counts: dict[tuple[str, str], int] = {}
@@ -224,22 +259,17 @@ def build_matrix(pairs, max_labels: int = _MATRIX_MAX_LABELS) -> dict[str, Any]:
         counts[(row, col)] = counts.get((row, col), 0) + n
         row_totals[row] = row_totals.get(row, 0) + n
         col_totals[col] = col_totals.get(col, 0) + n
+    if support:
+        row_totals = {**row_totals, **(support.get("rows") or {})}
+        col_totals = {**col_totals, **(support.get("cols") or {})}
 
     def _axis(totals):
-        return [label for label, _ in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))]
+        return [{"key": label, "label": {"en": label, "fr": label}, "n": n}
+                for label, n in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))]
 
-    all_rows, all_cols = _axis(row_totals), _axis(col_totals)
-    rows, cols = all_rows[:max_labels], all_cols[:max_labels]
-    cells = [{"row": r, "col": c, "n": counts.get((r, c), 0)} for r in rows for c in cols]
-    return {
-        "rows": [{"label": r, "n": row_totals[r]} for r in rows],
-        "cols": [{"label": c, "n": col_totals[c]} for c in cols],
-        "rows_total": len(all_rows), "cols_total": len(all_cols),
-        "cells": cells,
-        "gaps": [{"row": c["row"], "col": c["col"]} for c in cells if c["n"] == 0],
-        "pairs_observed": len([c for c in cells if c["n"] > 0]),
-        "cells_shown": len(cells),
-    }
+    grid = grid_from_counts(_axis(row_totals), _axis(col_totals), counts, rows_limit=max_labels,
+                            cols_limit=max_labels, min_support=min_support, mentioned=mentioned)
+    return matrix_view(grid)
 
 
 def _findings(conn, scenario_id: str, thr: float) -> dict[str, Any]:

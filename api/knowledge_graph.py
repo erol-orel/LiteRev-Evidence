@@ -722,13 +722,17 @@ def _concept_key(label: str) -> str:
     return " ".join(_singularise(w) for w in s.split(" ") if w)
 
 
-def _best_label(key, votes: dict, fallback: dict) -> dict:
+def _best_label(key, votes: dict, fallback: dict, merged_votes: dict | None = None) -> dict:
     """La graphie la PLUS EMPLOYÉE pour ce concept, à égalité la plus courte.
 
     Départage déterministe (fréquence, longueur, ordre alphabétique) : deux calculs du
     même corpus doivent donner exactement le même graphe, sinon les copies d'écran d'une
-    présentation ne correspondent plus à ce qui s'affiche."""
-    c = votes.get(key)
+    présentation ne correspondent plus à ce qui s'affiche.
+
+    `merged_votes`: the spellings of the keys a reviewer merged into this concept
+    (`apply_synonyms`), read only when no article names the concept itself, as the concept
+    table's reads do (`concept_table.BEST_LABEL_SQL`)."""
+    c = votes.get(key) or (merged_votes or {}).get(key)
     if not c:
         return fallback.get(key, {"en": key[1], "fr": key[1]})
     en, fr = sorted(c.items(), key=lambda kv: (-kv[1], len(kv[0][0]), kv[0][0]))[0][0]
@@ -830,9 +834,20 @@ def _article_concepts_sourced(row: dict) -> list[tuple[str, str, dict, str]]:
     return [(t, k, lab, src) for (t, k), (lab, src) in out.items()]
 
 
+def apply_synonyms(concepts: list[tuple[str, str, dict]],
+                   synonyms: dict[tuple[str, str], str] | None) -> list[tuple[str, str, dict, bool]]:
+    """An article's concepts (`_article_concepts`) as a scenario reads them: each key a
+    reviewer merged is read as its target (api/concept_table.py, `scenario_synonyms`).
+    (type, key, labels, own): `own` is false for a merged key, whose spelling names the
+    target only when nothing else does. Pure."""
+    syn = synonyms or {}
+    return [(t, syn.get((t, k), k), lab, (t, k) not in syn) for t, k, lab in concepts]
+
+
 def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int | None = None,
                          n_total: int | None = None,
-                         full_articles: bool = False) -> dict[str, Any]:
+                         full_articles: bool = False,
+                         synonyms: dict[tuple[str, str], str] | None = None) -> dict[str, Any]:
     """Construit la carte des concepts à partir des lignes d'articles (pur, testé hors base).
 
     `rows` : dicts {id, title, year, quality, doi, pmid, country, study_design, pico_json,
@@ -843,8 +858,17 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     d'affichage. Réservé à l'EXPORT : la charge utile servie à l'interface reste plafonnée
     (elle ne sert qu'à peupler un panneau), mais un fichier exporté qui s'arrêterait à 40
     articles sur un concept qui en compte 1 200 serait un échantillon silencieux, ce que ce
-    projet n'autorise nulle part."""
+    projet n'autorise nulle part.
+
+    `synonyms`: the scenario's merges ({(type, from_key): to_key}, `apply_synonyms`): a
+    merged key is counted as its target, as in every read of the concept table.
+
+    The gaps are those of the one rule of the application (`concept_gaps.is_gap`), among
+    the subjects, exposures and interventions drawn against the outcomes drawn, checked
+    against the titles and abstracts read here."""
     from collections import Counter, defaultdict
+
+    from .concept_gaps import is_gap  # lazy: concept_gaps is loaded after this module
 
     n_articles = len(rows)
     n_total = n_articles if n_total is None else int(n_total)
@@ -859,6 +883,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     # celui du premier article rencontré : un nœud « arterial calcification » qui
     # s'afficherait « arterial calcifications » aurait l'air d'un bug.
     label_votes: dict[tuple[str, str], Counter] = {}
+    merged_votes: dict[tuple[str, str], Counter] = {}
     labels: dict[tuple[str, str], dict] = {}
     count: Counter = Counter()
     n_with_concepts = 0
@@ -869,10 +894,10 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
         if any(t in _LLM_CONCEPT_TYPES and t != "place" for t, _, _ in cs):
             n_with_concepts += 1
         keys = set()
-        for t, k, lab in cs:
+        for t, k, lab, own in apply_synonyms(cs, synonyms):
             keys.add((t, k))
             labels.setdefault((t, k), lab)
-            label_votes.setdefault((t, k), Counter())[
+            (label_votes if own else merged_votes).setdefault((t, k), Counter())[
                 (str(lab.get("en") or ""), str(lab.get("fr") or ""))] += 1
         per_article[int(r["id"])] = keys
         count.update(keys)
@@ -936,7 +961,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
         i = node_id[k]
         arts = node_articles.get(i, [])
         nodes.append({
-            "id": i, "type": k[0], "label": _best_label(k, label_votes, labels),
+            "id": i, "type": k[0], "label": _best_label(k, label_votes, labels, merged_votes),
             "count": len(arts), "new_count": int(node_new.get(i, 0)),
             "articles": list(arts) if full_articles else arts[:ARTICLES_PER_NODE],
             # Combien la charge utile en transporte réellement : « Tout afficher » sur un
@@ -964,7 +989,8 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
                for t, c in triple_c.most_common(8) if c >= (1 if small else 2)]
 
     # Lacunes : sujets × issues et expositions/interventions × issues les plus documentés,
-    # sans aucun article commun - classées par « attente » (produit des tailles).
+    # sans aucun article commun - classées par « attente » (produit des tailles). The rule
+    # is the application's one (`is_gap`); the text check below is its `mentioned` clause.
     by_type: dict[str, list[dict]] = defaultdict(list)
     for n in nodes:
         by_type[n["type"]].append(n)
@@ -977,7 +1003,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     for a in lefts:
         for o in outcomes:
             i, j = sorted((a["id"], o["id"]))
-            if pair_c.get((i, j), 0) == 0 and a["count"] >= 2 and o["count"] >= 2:
+            if is_gap(a["count"], o["count"], pair_c.get((i, j), 0)):
                 gaps.append({"nodes": [a["id"], o["id"]], "expected": a["count"] * o["count"]})
     gaps.sort(key=lambda g: -g["expected"])
     # ── Une lacune VÉRIFIÉE contre le texte, pas contre l'index ──────────────
@@ -1003,7 +1029,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     _verified = []
     for g in gaps:
         _a, _o = g["nodes"]
-        if _mentions_both(_a, _o):
+        if not is_gap(_by_id[_a]["count"], _by_id[_o]["count"], 0, mentioned=int(_mentions_both(_a, _o))):
             continue                      # lacune de l'index, pas de la littérature
         # Ce sur quoi la lacune repose, dit avec elle : un index de N concepts par
         # article, plus une vérification sur les titres et résumés lus.
@@ -1072,24 +1098,30 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
 # articles, lus dans les mêmes colonnes que la carte (concepts_json et champs
 # structurés), sans appel au modèle.
 
-def concept_index(rows: list[dict]) -> dict[tuple[str, str], dict[str, Any]]:
+def concept_index(rows: list[dict],
+                  synonyms: dict[tuple[str, str], str] | None = None) -> dict[tuple[str, str], dict[str, Any]]:
     """{(type, clé): {type, key, label, articles}} pour TOUS les concepts des lignes. Pur.
 
     Les articles suivent l'ordre des lignes (la pertinence) ; le libellé est la graphie
-    la plus employée, comme sur la carte, pour qu'un concept s'y lise de la même façon."""
+    la plus employée, comme sur la carte, pour qu'un concept s'y lise de la même façon.
+    `synonyms`: the scenario's merges, as on the map (`apply_synonyms`); an article
+    carrying two keys of one merged concept is listed once under it."""
     from collections import Counter
 
     votes: dict[tuple[str, str], Counter] = {}
+    merged_votes: dict[tuple[str, str], Counter] = {}
     labels: dict[tuple[str, str], dict] = {}
     arts: dict[tuple[str, str], list[int]] = {}
     for r in rows:
         aid = int(r["id"])
-        for t, k, lab in _article_concepts(r):
+        for t, k, lab, own in apply_synonyms(_article_concepts(r), synonyms):
             labels.setdefault((t, k), lab)
-            votes.setdefault((t, k), Counter())[
+            (votes if own else merged_votes).setdefault((t, k), Counter())[
                 (str(lab.get("en") or ""), str(lab.get("fr") or ""))] += 1
-            arts.setdefault((t, k), []).append(aid)
-    return {key: {"type": key[0], "key": key[1], "label": _best_label(key, votes, labels),
+            ids = arts.setdefault((t, k), [])
+            if not ids or ids[-1] != aid:
+                ids.append(aid)
+    return {key: {"type": key[0], "key": key[1], "label": _best_label(key, votes, labels, merged_votes),
                   "articles": ids}
             for key, ids in arts.items()}
 
@@ -1122,7 +1154,8 @@ def parse_concept_refs(parts: list[str] | None) -> list[tuple[str, str]]:
 def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None = None,
                     mode: str = "any", exclude_types: set[str] | None = None,
                     min_count: int = 1,
-                    exclude: list[tuple[str, str]] | None = None) -> dict[str, Any]:
+                    exclude: list[tuple[str, str]] | None = None,
+                    synonyms: dict[tuple[str, str], str] | None = None) -> dict[str, Any]:
     """Les articles derrière une sélection de concepts, résolue sur l'index COMPLET. Pur.
 
     Deux façons de sélectionner :
@@ -1135,8 +1168,16 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
         Ni le plafond de noeuds ni les quatorze par type n'y entrent : ce sont des
         coupes d'affichage, pas des choix.
 
+    `synonyms`: the scenario's merges: a concept named by a merged key is its target.
+
     Renvoie {ids, labels, missing, n_concepts, n_with_concepts, description}."""
-    index = concept_index(rows)
+    syn = synonyms or {}
+
+    def _key(t: str, lab: str) -> tuple[str, str]:
+        tk = concept_index_key(t, lab)
+        return tk[0], syn.get(tk, tk[1])
+
+    index = concept_index(rows, syn)
     n_with = sum(1 for r in rows
                  if any(t in _LLM_CONCEPT_TYPES and t != "place" for t, _, _ in _article_concepts(r)))
     if concepts:
@@ -1144,7 +1185,7 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
         labels: list[str] = []
         missing: list[str] = []
         for t, lab in concepts:
-            entry = index.get(concept_index_key(t, lab))
+            entry = index.get(_key(t, lab))
             if entry is None:
                 missing.append(f"{t}:{lab}")
                 continue
@@ -1158,7 +1199,7 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
                 "description": (" OU " if mode == "any" else " ET ").join(labels)}
 
     hidden = {str(t).strip().lower() for t in (exclude_types or set()) if str(t).strip()}
-    removed = {concept_index_key(t, lab) for t, lab in (exclude or [])}
+    removed = {_key(t, lab) for t, lab in (exclude or [])}
     floor = max(1, int(min_count or 1))
     kept = [e for key, e in index.items()
             if e["type"] not in hidden and len(e["articles"]) >= floor and key not in removed]
@@ -1247,14 +1288,16 @@ def _compute_concept_graph(scenario_id: str) -> dict[str, Any]:
 
     Elle dit aussi où en est l'annotation : `n_missing_concepts` articles qu'un passage peut
     encore annoter, `n_unannotatable` qu'aucun ne peut (dont `n_concepts_given_up` après
-    CONCEPTS_MAX_ATTEMPTS échecs, que l'on peut rendre, et `n_without_text`, sans aucun texte)."""
+    CONCEPTS_MAX_ATTEMPTS échecs, que l'on peut rendre, et `n_without_text`, sans aucun texte).
+    The scenario's synonym merges apply (`concept_table.scenario_synonyms`)."""
+    from .concept_table import scenario_synonyms  # lazy: concept_table is loaded after this module
     rows, n_total = _concept_rows(scenario_id)
     # The papers without any text are in `rows` now (the scope takes the hand-included
     # papers without an abstract), and `n_unannotatable` counts them already: adding the
     # separate count again would count them twice.
     n_textless = sum(1 for r in rows if not r.get("abstract") and not r.get("concepts_json")
                      and not isinstance(r.get("pico_json"), dict))
-    payload = _build_concept_graph(rows, n_total=n_total)
+    payload = _build_concept_graph(rows, n_total=n_total, synonyms=scenario_synonyms(scenario_id))
     payload["scenario_id"] = scenario_id
     payload["n_without_text"] = n_textless
     payload["n_concepts_given_up"] = sum(1 for r in rows if not r.get("concepts_json")

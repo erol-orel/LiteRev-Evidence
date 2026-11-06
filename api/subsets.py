@@ -534,6 +534,7 @@ def _concept_membership(scenario_id: str, concepts: list[str], mode: str,
     excluait les articles de tous les concepts que l'écran ne montrait pas. Deux formes :
     `concepts` (liste explicite, union ou intersection selon `mode`), ou `concept_filter`
     ({exclude_types, min_count, exclude}), la carte telle que l'utilisateur l'a composée."""
+    from .concept_table import scenario_synonyms  # lazy, as the other concept readings
     from .knowledge_graph import _concept_rows, parse_concept_refs, select_concepts
 
     cf = concept_filter if isinstance(concept_filter, dict) else None
@@ -553,7 +554,7 @@ def _concept_membership(scenario_id: str, concepts: list[str], mode: str,
     known = {int(r["id"]) for r in rows if r.get("concepts_json")}
     sel = select_concepts(rows, concepts=wanted or None, mode=mode,
                           exclude_types={str(t) for t in ((cf or {}).get("exclude_types") or [])},
-                          min_count=floor, exclude=removed)
+                          min_count=floor, exclude=removed, synonyms=scenario_synonyms(scenario_id))
     if sel["missing"]:
         raise HTTPException(status_code=404,
                             detail=f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "

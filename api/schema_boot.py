@@ -3161,6 +3161,31 @@ def _ensure_document_concepts() -> None:
     _exec_ddl_isolated(document_concepts_ddl(), "_ensure_document_concepts")
 
 
+def scenario_concept_synonyms_ddl() -> list[str]:
+    """The synonyms a reviewer merged for ONE scenario (api/concept_table.py): `from_key` of
+    `type` is read as `to_key` in every read of that scenario's concepts, nowhere else. Flat:
+    a `to_key` is never itself a `from_key` of the same scenario and type (the merge route
+    keeps it so), so a read resolves a key in one join, never a chain. No CHECK on
+    `from_key <> to_key`: the route refuses it, and the table stays writable by the generic
+    fixtures of the tests. Idempotent. Pure."""
+    return [
+        """CREATE TABLE IF NOT EXISTS scenario_concept_synonyms (
+               scenario_id VARCHAR NOT NULL,
+               type        VARCHAR NOT NULL,
+               from_key    VARCHAR NOT NULL,
+               to_key      VARCHAR NOT NULL,
+               created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+               created_by  VARCHAR,
+               PRIMARY KEY (scenario_id, type, from_key)
+           )""",
+    ]
+
+
+def _ensure_scenario_concept_synonyms() -> None:
+    """The per-scenario synonyms of the concepts (`scenario_concept_synonyms_ddl`)."""
+    _exec_ddl_isolated(scenario_concept_synonyms_ddl(), "_ensure_scenario_concept_synonyms")
+
+
 def _ensure_scenario_settings_table():
     """Table pour stocker les paramètres par scénario (seuil, etc.). Elle naissait à l'import
     d'api/relevance.py ; elle naît ici, AVANT les colonnes que d'autres modules lui ajoutent
@@ -3558,6 +3583,7 @@ STARTUP_SCHEMA = (
     _ensure_scoring_tables,
     _ensure_extraction_columns,
     _ensure_document_concepts,
+    _ensure_scenario_concept_synonyms,
     _ensure_scenario_settings_table,
     _ensure_spec_proposal_columns,
     _ensure_codebook_column,

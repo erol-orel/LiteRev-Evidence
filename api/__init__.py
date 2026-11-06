@@ -32,6 +32,9 @@ MODULES = (
     # The concepts of every article as a table, kept by triggers and read again by the
     # worker; the concept filter of the Corpus tab and its counts read it in SQL.
     "concept_table",
+    # The evidence gap map, the one gap rule (read by digest and alerts), and the concepts
+    # around one concept by lift: SQL over the concept table.
+    "concept_gaps",
     "double_blind",
     # The full-text stage of the double blind (its votes, conflicts, kappa and PRISMA figures).
     "fulltext_stage",

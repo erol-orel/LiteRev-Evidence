@@ -1133,6 +1133,7 @@ def export_scenario_concept_subset(
     dans le corpus). Les concepts sont désignés par `type:label` (le libellé canonique
     anglais, ou toute graphie qui s'y ramène) et non par leur identifiant de noeud, qui
     n'est qu'une position dans un calcul donné."""
+    from .concept_table import scenario_synonyms  # lazy, as the other concept readings
     from .knowledge_graph import _concept_rows, parse_concept_refs, select_concepts
 
     fmt = _normalize_format(format)
@@ -1148,7 +1149,7 @@ def export_scenario_concept_subset(
     rows, n_total = _concept_rows(scenario_id)
     sel = select_concepts(rows, concepts=wanted or None, mode=mode,
                           exclude_types=_csv_set(exclude_types), min_count=min_count,
-                          exclude=removed)
+                          exclude=removed, synonyms=scenario_synonyms(scenario_id))
     if sel["missing"]:
         raise HTTPException(
             status_code=404,

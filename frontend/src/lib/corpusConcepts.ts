@@ -46,10 +46,12 @@ export function conceptDisplayLabel(c: ConceptRef, lang: string): string {
   return l || c.label.en || c.label.fr;
 }
 
-/** A request to open the Corpus tab with its list filtered by these concepts. `nonce` tells
- *  two requests for the same concept apart. */
+/** A request to open the Corpus tab with its list filtered by these concepts, combined by
+ *  `mode` (any of them, or all: a cell of the gap map asks for the papers carrying both of its
+ *  concepts). `nonce` tells two requests for the same concept apart. */
 export interface CorpusConceptRequest {
   concepts: ConceptRef[];
+  mode?: ConceptMode;
   nonce: number;
 }
 
@@ -57,7 +59,7 @@ export interface CorpusConceptRequest {
  *  outside a scenario page, where no Corpus tab exists), and the way to say it was applied. */
 export interface CorpusNav {
   request: CorpusConceptRequest | null;
-  filterCorpus: ((concepts: ConceptRef[]) => void) | null;
+  filterCorpus: ((concepts: ConceptRef[], mode?: ConceptMode) => void) | null;
   consume: (nonce: number) => void;
 }
 

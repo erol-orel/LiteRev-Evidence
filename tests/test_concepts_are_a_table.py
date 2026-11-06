@@ -132,7 +132,7 @@ def test_the_filter_reads_the_key_of_the_map_and_combines_with_or_and_and():
     assert sql.startswith("d.id IN (SELECT") and "HAVING" not in sql
     assert sorted(params.values()) == sorted(["pathogen", "dengue virus", "vector", "aedes albopictus"])
     sql_all, _ = CT.concept_filter_sql([("pathogen", "dengue virus"), ("vector", "Aedes albopictus")], "all")
-    assert "HAVING COUNT(*) = 2" in sql_all
+    assert "HAVING COUNT(DISTINCT cf_v.g) = 2" in sql_all
     # Two spellings of one concept are one concept: "all" over them asks for it once.
     one, p1 = CT.concept_filter_sql([("pathogen", "dengue virus"), ("pathogen", "DENGUE VIRUS")], "all")
     assert "HAVING" not in one and len(p1) == 2

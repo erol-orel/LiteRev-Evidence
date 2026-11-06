@@ -1359,6 +1359,17 @@ records `document_concepts_v<N>` in `schema_migration`; until then, every read f
 concepts) indexes that scenario's relevant articles itself before it counts. To see where it
 stands: `SELECT COUNT(*) FROM document_concepts_state WHERE stale`; nothing to do by hand.
 
+**A review's synonyms, and what a gap is.** A reviewer merges concepts of one type for one
+scenario (`POST /user-scenarios/{id}/concept-synonyms`, `{type, source, target}`, with a key;
+undone by `DELETE .../concept-synonyms?type=&source=`). They live in
+`scenario_concept_synonyms`, are read by every read of that scenario's concepts (the concept
+list, the gap map, the Corpus tab's filter, the bulk exclusion, the concept map, its export and
+its narrowing), go with the decisions when a scenario is duplicated, and leave with the scenario.
+A merge drops the cached concept map, which the next read recounts for free. A gap is one rule
+(`api/concept_gaps.py`, `is_gap`): two concepts of at least three relevant papers each
+(`GAP_MIN_SUPPORT`), none carrying both, none naming both in its title or abstract. The alert
+digest signals a gap only when a new relevant paper fills one (`gaps_filled`).
+
 **A scoring question changed.** `PUT /user-scenarios/{id}/scoring-question` rescores nothing and
 dates no move: until a full score pass answers the new question, the relevant subset is still the
 old question's, and a run paid for all of it (the bill's articles that no scenario counted as

@@ -52,7 +52,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from .concept_table import (check_concept_mode, concept_filter_sql, concepts_phrase,
-                            ensure_scenario_concepts, parse_concept_param)
+                            ensure_scenario_concepts, parse_concept_param, scenario_synonyms)
 from .core import actor_name_sql, actor_of, app, coded, engine, logger, may_spend, require_api_key
 from .languages import classify_language
 from .scenario_store import (CORPUS_LANGUAGE_FILTERS, _get_user_scenario_or_404, corpus_change,
@@ -355,7 +355,9 @@ def _plan(conn, scenario_id: str, abstract: bool | None, language: str | None,
         "concept_labels": [lab for _t, lab in concepts],
         "criteria": criteria, "reason": bulk_reason(criteria, concepts, concept_mode),
         **(_preview(conn, scenario_id, abstract, language, fulltext,
-                    concept_filter_sql(concepts, concept_mode)) if counts else {}),
+                    concept_filter_sql(concepts, concept_mode,
+                                       synonyms=scenario_synonyms(scenario_id, conn)))
+           if counts else {}),
         "double_blind": _double_blind(conn, scenario_id),
         "languages_pending": 0, "ready": True, "blocked": None,
     }
@@ -428,7 +430,7 @@ def apply_bulk_exclusion(scenario_id: str, payload: BulkExclusionIn, request: Re
     f = payload
     refs = parse_concept_param(f.concepts)
     concept_mode = check_concept_mode(f.concept_mode)
-    concept = concept_filter_sql(refs, concept_mode)
+    concept = concept_filter_sql(refs, concept_mode, synonyms=scenario_synonyms(scenario_id))
     if refs:
         ensure_scenario_concepts(scenario_id)
     by = actor_of(request)

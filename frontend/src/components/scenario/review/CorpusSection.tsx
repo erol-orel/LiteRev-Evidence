@@ -608,7 +608,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   // The concepts the records listed carry (api/concept_table.py); the bulk exclusion and the
   // export of the list act on the same set.
   const [conceptFilter, setConceptFilter] = useState<CorpusConceptFilter>(
-    () => (opened ? { concepts: opened.concepts, mode: "any" } : NO_CONCEPT_FILTER));
+    () => (opened ? { concepts: opened.concepts, mode: opened.mode ?? "any" } : NO_CONCEPT_FILTER));
   const [searching, setSearching] = useState(false);
   const search = useMemo(
     () => ({ ...(query.trim() ? { q: query.trim() } : {}), ...(relevantOnly ? { relevantOnly: true } : {}),
@@ -633,7 +633,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
       setQuery("");
       setFilters(NO_CORPUS_FILTER);
       setRelevantOnly(true);
-      setConceptFilter({ concepts: conceptRequest.concepts, mode: "any" });
+      setConceptFilter({ concepts: conceptRequest.concepts, mode: conceptRequest.mode ?? "any" });
     }
     consumeRequest(conceptRequest.nonce);
     conceptBar.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });

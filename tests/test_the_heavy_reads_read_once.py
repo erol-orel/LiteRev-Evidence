@@ -412,7 +412,9 @@ def _kinds(seen: list[str]) -> dict[str, int]:
     """How many times each gap-matrix query was sent."""
     return {"coverage": sum("AS with_concepts" in s for s in seen),
             "types": sum("c->>'t' AS value" in s for s in seen),
-            "pairs": sum("AS row_label" in s for s in seen)}
+            # The gap grid of the concept table (api/concept_gaps.py): its axes, then its pairs.
+            "axes": sum("AS axis_key" in s for s in seen),
+            "pairs": sum("AS row_key" in s for s in seen)}
 
 
 def test_the_default_gaps_view_reads_the_types_once(corpus):
@@ -424,12 +426,12 @@ def test_the_default_gaps_view_reads_the_types_once(corpus):
         _with_concepts(cur)
     with _statements() as seen:
         got = main.get_user_scenario_evidence_gaps(SID, rows=None, cols=None, max_labels=10)
-    assert _kinds(seen) == {"coverage": 1, "types": 1, "pairs": 1}, _kinds(seen)
+    assert _kinds(seen) == {"coverage": 1, "types": 1, "axes": 1, "pairs": 1}, _kinds(seen)
     assert got["row_type"] and got["col_type"] and got["cells"]
     assert got == concept_matrix(SID, got["row_type"], got["col_type"], max_labels=10)
     with _statements() as seen:                                 # both axes named: no type probe
         main.get_user_scenario_evidence_gaps(SID, rows=got["row_type"], cols=got["col_type"], max_labels=10)
-    assert _kinds(seen) == {"coverage": 1, "types": 1, "pairs": 1}
+    assert _kinds(seen) == {"coverage": 1, "types": 1, "axes": 1, "pairs": 1}
 
 
 def test_without_concepts_the_gaps_say_so_without_a_pair_query(corpus):
@@ -438,7 +440,7 @@ def test_without_concepts_the_gaps_say_so_without_a_pair_query(corpus):
     with _statements() as seen:
         got = main.get_user_scenario_evidence_gaps(SID, rows=None, cols=None, max_labels=10)
     assert "aucun concept" in got["note"] and got["cells"] == [] and got["complete"] is True
-    assert _kinds(seen) == {"coverage": 1, "types": 1, "pairs": 0}
+    assert _kinds(seen) == {"coverage": 1, "types": 1, "axes": 0, "pairs": 0}
 
 
 def _store_llm_brief(cur) -> None:
@@ -470,7 +472,7 @@ def test_the_report_reads_the_cached_portrait_and_the_matrix_once(corpus, monkey
     monkeypatch.setattr(evidence, "_build_evidence_brief", _never)
     with _statements() as seen:
         warm = main.evidence_report(SID, download=False, gaps_rows=None, gaps_cols=None, lang=None)
-    assert _kinds(seen) == {"coverage": 1, "types": 1, "pairs": 1}, _kinds(seen)
+    assert _kinds(seen) == {"coverage": 1, "types": 1, "axes": 1, "pairs": 1}, _kinds(seen)
     assert warm == cold
 
 
