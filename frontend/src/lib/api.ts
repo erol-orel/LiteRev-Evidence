@@ -2741,8 +2741,20 @@ export interface KGNode {
   journal: string | null;
   design: string;
   quality: number;
+  /** The article's cluster in the Clusters tab; -1: in no group (unclustered, not reached
+   *  by the clustering, or the only drawn article of its cluster). */
   cluster: number;
+  /** Links of the article at the requested k. */
   degree: number;
+  /** Weighted degree: the sum of the cosines of its links. */
+  strength?: number;
+  /** Position in the unit square, from the server's force layout of the links. */
+  x?: number;
+  y?: number;
+  doi?: string | null;
+  pmid?: string | null;
+  /** The decision in this review, read when the graph is served. */
+  screening_status?: string | null;
 }
 
 export interface KGEdge {
@@ -2754,7 +2766,9 @@ export interface KGEdge {
 export interface KGCluster {
   id: number;
   size: number;
-  /** Étiquette thématique (mots-clés des titres). */
+  /** The cluster's name in the Clusters tab ("Cluster 3"). */
+  name?: string | null;
+  /** Its key words in the Clusters tab. */
   label?: string;
   years: number[];
   designs: string[];
@@ -2772,9 +2786,28 @@ export interface KnowledgeGraphData {
   n_nodes: number;
   n_edges: number;
   n_clusters: number;
-  /** Nombre total d'articles éligibles (n_nodes peut être un sous-ensemble). */
+  /** Relevant articles that can be drawn (an abstract and an embedding); n_nodes can be a subset. */
   n_total?: number;
+  /** Every relevant article, and those the graph cannot draw (no abstract or no
+   *  embedding: `n_included_not_drawable` of them were included by hand), and those the
+   *  `max_nodes` cap left out (`n_capped`). Absent from a graph of before. */
+  n_relevant?: number;
+  n_not_drawable?: number;
+  n_included_not_drawable?: number;
+  n_capped?: number;
+  max_nodes?: number | null;
+  /** Links per article: each article is linked to its k nearest neighbours (k_max: the bound). */
+  k?: number;
+  k_max?: number;
+  /** A floor on the links' cosine (0: none). */
   min_similarity: number;
+  /** "force" when the positions come from the server's layout. */
+  layout?: string;
+  n_ungrouped?: number;
+  /** The most connected articles by weighted degree, most first. */
+  hubs?: number[];
+  /** Where the groups come from: the Clusters tab's cache, or nowhere yet. */
+  groups?: { source: "clustering" | null; stale: boolean; built_at: string | null };
   nodes: KGNode[];
   edges: KGEdge[];
   clusters: KGCluster[];
@@ -2899,15 +2932,15 @@ export async function startConceptAnnotation(
   return r.json();
 }
 
+/** The article similarity graph: each article linked to its `k` nearest neighbours. Every k
+ *  is served from the same cached graph, so the positions do not move from one to the next. */
 export async function fetchKnowledgeGraph(
   scenarioId: string,
   maxNodes = 400,
-  minSimilarity = 0.35,
+  k = 5,
 ): Promise<KnowledgeGraphData> {
   const base = scenarioBase(scenarioId);
-  const r = await safeFetch(
-    `${base}/${scenarioId}/knowledge-graph?max_nodes=${maxNodes}&min_similarity=${minSimilarity}`,
-  );
+  const r = await safeFetch(`${base}/${scenarioId}/knowledge-graph?max_nodes=${maxNodes}&k=${k}`);
   if (!r.ok) throw await fail(r);
   return r.json();
 }
