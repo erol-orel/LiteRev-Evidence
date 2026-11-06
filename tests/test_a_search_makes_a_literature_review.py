@@ -56,6 +56,7 @@ def _forget(cur) -> None:
             cur.execute(f"DELETE FROM {table} WHERE scenario_id = %s", (sid,))
         cur.execute("DELETE FROM user_scenarios WHERE id = %s", (sid,))
         SC._user_scenario_pipeline_jobs.pop(sid, None)
+        SC._user_scenario_populate_jobs.pop(sid, None)
         V._VARIABLES_GENERATION_JOBS.pop(sid, None)
         for lang in ("en", "fr"):
             A._ACTIONS_JOBS.pop(f"{sid}:{lang}", None)
@@ -275,6 +276,37 @@ def test_a_switch_during_a_pipeline_that_has_not_reached_them_leaves_them_to_it(
                   "actions": {"status": "pending"}}}
     steps = _switch(client, sid).json()["predictive_steps"]
     assert steps["status"] == "in_pipeline"
+    assert paid.calls == []
+
+
+def test_a_switch_during_a_search_leaves_them_to_the_pipeline_that_follows(clean, monkeypatch):
+    """A search that runs chains its pipeline, which reads the nature at its variables step:
+    starting the paid steps at the switch too would pay twice, on the corpus of before."""
+    client = TestClient(main.app)
+    sid = _create(client).json()["id"]
+    _with_a_corpus(clean, sid)
+    paid = _Paid(monkeypatch)
+    SC._user_scenario_populate_jobs[sid] = {"status": "running", "started_at": time.time(),
+                                            "heartbeat": time.time()}
+    steps = _switch(client, sid).json()["predictive_steps"]
+    assert steps["status"] == "in_pipeline", steps
+    assert paid.calls == []
+
+
+def test_a_pipeline_that_will_wait_for_a_threshold_is_not_promised(clean, monkeypatch):
+    """Without a chosen threshold, the running pipeline skips the paid steps: the answer says
+    `waiting`, not that the pipeline makes them."""
+    monkeypatch.setenv("PIPELINE_AUTO_ENRICH_MAX_ARTICLES", "0")
+    client = TestClient(main.app)
+    sid = _create(client).json()["id"]
+    _with_a_corpus(clean, sid, chosen=False)
+    paid = _Paid(monkeypatch)
+    SC._user_scenario_pipeline_jobs[sid] = {
+        "overall_status": "running", "started_at": time.time(), "heartbeat": time.time(),
+        "steps": {"pico": {"status": "running"}, "variables": {"status": "pending"},
+                  "actions": {"status": "pending"}}}
+    steps = _switch(client, sid).json()["predictive_steps"]
+    assert steps["status"] == "waiting" and steps["reason"], steps
     assert paid.calls == []
 
 

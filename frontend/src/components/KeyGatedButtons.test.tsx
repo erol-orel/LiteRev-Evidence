@@ -111,3 +111,35 @@ describe("the switch of a review to predictive", () => {
     expect(predictiveStepsNote(undefined, t)).toBeNull();
   });
 });
+
+describe("a decision on an article and the notes about a missing button", () => {
+  const article = {
+    id: 7, title: "An article", year: 2024, journal: null, doi: null, pmid: null, url: null,
+    status: "pending", reason: null, similarity_score: 0.5,
+  } as import("../lib/api").NeighbourArticle;
+  const N = en.scenarioDetail.neighbours;
+
+  it("shows the decision to a key that writes, and not to a read-only key", async () => {
+    const { ScreeningButtons } = await import("./scenario/NeighbourList");
+    primeKeyAccess("user");
+    const first = wrap(<ScreeningButtons scenarioId="usr-abc" article={article} onScreened={() => undefined} />);
+    expect(screen.getByRole("button", { name: N.include })).toBeInTheDocument();
+    first.unmount();
+    primeKeyAccess("read_only");
+    wrap(<ScreeningButtons scenarioId="usr-abc" article={article} onScreened={() => undefined} />);
+    expect(screen.queryByRole("button", { name: N.include })).toBeNull();
+  });
+
+  it("says nothing about a missing button while the role is not known yet", () => {
+    // forgetKeyAccess() in beforeEach: the server has not answered.
+    wrap(<AlertsSection scenarioId="usr-abc" />);
+    expect(screen.queryByText(A.readOnlyNote)).toBeNull();
+    expect(screen.queryByText(A.dryRunMasterOnly)).toBeNull();
+  });
+
+  it("says why to a key the server has named read-only", () => {
+    primeKeyAccess("read_only");
+    wrap(<AlertsSection scenarioId="usr-abc" />);
+    expect(screen.getByText(A.readOnlyNote)).toBeInTheDocument();
+  });
+});

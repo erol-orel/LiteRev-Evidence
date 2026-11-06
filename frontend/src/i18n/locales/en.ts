@@ -761,6 +761,7 @@ export const en: Translations = {
       "E.g. ambulance demand forecasting  or  ambulance AND forecasting",
     searching: "Searching...",
     searchButton: "Search",
+    readOnlyNote: "This key only reads: a new search needs a key that can write.",
     includeLive:
       "Include live API sources (PubMed, OpenAlex, Crossref, EuropePMC, Semantic Scholar, DOAJ, ClinicalTrials.gov, CORE, arXiv, OpenAIRE, Europe PMC preprints: bioRxiv, medRxiv, Research Square…)",
     includeLiveHint:

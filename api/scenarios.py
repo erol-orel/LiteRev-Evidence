@@ -15,7 +15,7 @@ from fastapi import Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
-from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger,
+from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger, redact_keys,
                    require_api_key, register_job_registry, visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
@@ -1268,10 +1268,6 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
     return out
 
 
-#: The two paid steps a literature review's pipeline skips, and a switch to predictive starts.
-PREDICTIVE_STEPS = ("variables", "actions")
-
-
 def start_predictive_steps(scenario_id: str, lang: str | None = None) -> dict[str, Any]:
     """Start the two paid steps a review's pipeline skipped, on its switch to predictive: the
     variables and model spec, and the recommended actions. Each only when it is missing: what
@@ -1291,13 +1287,19 @@ def start_predictive_steps(scenario_id: str, lang: str | None = None) -> dict[st
     - `error`: a read failed (`reason`). The switch itself is saved either way."""
     out: dict[str, Any] = {"status": None, "variables": None, "actions": None, "reason": None}
     try:
+        gate = pipeline_enrich_gate(scenario_id, "relevant")
+        # A search that runs (its pipeline follows it) or a pipeline that has not reached the
+        # variables reads the nature at that step and makes them itself: starting them here
+        # too would pay twice, on the corpus of before. Unless that step will wait for a
+        # threshold, as it would here: then the answer is `waiting`, not a promise.
         with _pipeline_jobs_lock:
             job = _user_scenario_pipeline_jobs.get(scenario_id)
-            in_pipeline = _pipeline_job_active(job) and (
-                ((job or {}).get("steps") or {}).get("variables") or {}).get("status", "pending") == "pending"
-        if in_pipeline:
+            pipeline_past_variables = _pipeline_job_active(job) and (
+                ((job or {}).get("steps") or {}).get("variables") or {}).get("status", "pending") != "pending"
+        if _scenario_job_active(scenario_id) and not pipeline_past_variables:
+            if gate["waits"]:
+                return {**out, "status": "waiting", "reason": gate["reason"]}
             return {**out, "status": "in_pipeline", "variables": "in_pipeline", "actions": "in_pipeline"}
-        gate = pipeline_enrich_gate(scenario_id, "relevant")
         if gate["waits"]:
             return {**out, "status": "waiting", "reason": gate["reason"]}
         if int(gate.get("relevant") or 0) == 0:
@@ -1330,8 +1332,8 @@ def start_predictive_steps(scenario_id: str, lang: str | None = None) -> dict[st
                          else "started" if any(s in ("started", "already_running") for s in states)
                          else "not_started")
     except Exception as e:                                   # noqa: BLE001 - the switch is saved
-        logger.warning(f"start_predictive_steps {scenario_id}: {e}")
-        return {**out, "status": "error", "reason": str(e)[:300]}
+        logger.warning(f"start_predictive_steps {scenario_id}: {redact_keys(str(e))}")
+        return {**out, "status": "error", "reason": redact_keys(str(e))[:300]}
     logger.info(f"Scénario {scenario_id} passé en prédictif : {out}")
     return out
 

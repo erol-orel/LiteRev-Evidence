@@ -762,6 +762,7 @@ export const fr = {
       "Ex. prévision de la demande d'ambulances  ou  ambulance AND forecasting",
     searching: "Recherche...",
     searchButton: "Rechercher",
+    readOnlyNote: "Cette clé ne fait que lire : une nouvelle recherche demande une clé qui écrit.",
     includeLive:
       "Inclure les sources API en direct (PubMed, OpenAlex, Crossref, EuropePMC, Semantic Scholar, DOAJ, ClinicalTrials.gov, CORE, arXiv, OpenAIRE, préprints Europe PMC : bioRxiv, medRxiv, Research Square…)",
     includeLiveHint:

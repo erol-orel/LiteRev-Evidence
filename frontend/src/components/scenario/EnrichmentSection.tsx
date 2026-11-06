@@ -9,7 +9,7 @@ import {
   fetchEnrichmentStatus, type EnrichmentStatus, type EnrichmentScope, isUserScenario,
 } from "../../lib/api";
 import { pollJob, type PollHandle } from "../../lib/poll";
-import { useIsMaster } from "../../lib/access";
+import { useIsKnownNotMaster, useIsMaster } from "../../lib/access";
 import { SectionHeader } from "./shared";
 
 // ─── Section: Enrichissement LLM Batch ────────────────────────────────────────
@@ -25,6 +25,7 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
   // server refuses it to a user key, even on its own scenario, whose pipeline enriches the
   // relevant articles by itself. The coverage stays readable by every key.
   const master = useIsMaster();
+  const notMaster = useIsKnownNotMaster();
   const [status, setStatus] = React.useState<EnrichmentStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = React.useState(false);
   // Les lots tels que le SERVEUR les décrit : ils tournent en arrière-plan, et un lot
@@ -315,7 +316,7 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
           </div>
         ))}
       </div>
-      {!master && (
+      {notMaster && (
         <p className="text-[11px] text-muted">{t("scenarioDetail.enrichment.masterOnly")}</p>
       )}
 

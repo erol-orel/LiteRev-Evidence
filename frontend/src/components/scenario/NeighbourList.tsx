@@ -4,6 +4,7 @@
 import React from "react";
 import { ArrowLeft, CheckCircle2, ExternalLink, Loader2, Network, X, XCircle } from "lucide-react";
 import { useI18n } from "../../i18n/LanguageProvider";
+import { useCanWrite } from "../../lib/access";
 import {
   errorText, fetchArticleNeighbours, screenArticle, type ArticleNeighbours, type NeighbourArticle,
 } from "../../lib/api";
@@ -61,6 +62,9 @@ export function ScreeningButtons({ scenarioId, article, onScreened }: {
     await screenArticle(scenarioId, article.id, status, reason);
     onScreened(article.id, status);
   });
+  // A key that only reads is not shown a decision it would be refused.
+  const mayWrite = useCanWrite();
+  if (!mayWrite) return null;
   const base = "flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition disabled:opacity-40";
   return (
     <div className="space-y-1.5">

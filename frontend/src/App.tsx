@@ -37,7 +37,7 @@ import {
 import type { DetailView, SearchResult, SearchSort } from "./types/search";
 import { AccessKeyScreen } from "./components/AccessKeyScreen";
 import { AccessKeyButton } from "./components/AccessKeyButton";
-import { forgetKeyAccess, loadKeyAccess } from "./lib/access";
+import { forgetKeyAccess, loadKeyAccess, useIsReadOnly } from "./lib/access";
 import { Backdrop } from "./components/Backdrop";
 import { moveFocusAmongTabs } from "./lib/a11y";
 import { useEscape } from "./lib/useEscape";
@@ -111,6 +111,9 @@ const APP_TABS: readonly AppTab[] = ["search", "scenarios", "stats", "terrain"];
 
 export default function App() {
   const { t, lang, setLang } = useI18n();
+  // A key the server has said only reads may not start a search: the button says so rather
+  // than answer with the refusal. Not before the server has answered.
+  const searchReadOnly = useIsReadOnly();
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     // Un `?scenario=` entrant (email, lien partagé) implique l'onglet Scénarios : c'est
     // le seul où la page de détail est montée.
@@ -1561,12 +1564,16 @@ export default function App() {
                     id="search-btn"
                     type="button"
                     onClick={handleSearch}
-                    disabled={loading}
+                    disabled={loading || searchReadOnly}
+                    title={searchReadOnly ? t("search.readOnlyNote") : undefined}
                     className="min-h-14 rounded-2xl bg-brand-400 px-6 font-semibold text-forest-950 transition hover:bg-brand-300 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {loading ? t("search.searching") : t("search.searchButton")}
                   </button>
                 </div>
+                {searchReadOnly && (
+                  <p className="text-xs text-muted">{t("search.readOnlyNote")}</p>
+                )}
 
                 {/* Chip type détecté (parité avec les sous-requêtes) : auto → Booléen → Naturel */}
                 {query.trim() && (() => {

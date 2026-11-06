@@ -5,7 +5,7 @@ import { useI18n } from "../../i18n/LanguageProvider";
 import { ActionError } from "../ActionError";
 import { RefreshCw, CheckCircle2, Loader2, Bell, BellOff, Rss } from "lucide-react";
 import { errorText, subscribeAlerts, triggerLivingReview, unsubscribeAlerts } from "../../lib/api";
-import { useCanWrite, useIsMaster } from "../../lib/access";
+import { useCanWrite, useIsKnownNotMaster, useIsMaster, useIsReadOnly } from "../../lib/access";
 import { SectionHeader } from "./shared";
 
 // ─── Section: Alertes & Living Review ────────────────────────────────────────
@@ -16,6 +16,10 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
   // run is the master key's (lib/access.ts).
   const mayWrite = useCanWrite();
   const master = useIsMaster();
+  // The notes about a missing button wait for the server's answer: never shown to a key
+  // that may write while its role is still being asked.
+  const readOnly = useIsReadOnly();
+  const notMaster = useIsKnownNotMaster();
   const [email, setEmail] = React.useState('');
   const [frequency, setFrequency] = React.useState<'daily'|'weekly'|'immediate'>('weekly');
   const [subscribed, setSubscribed] = React.useState(false);
@@ -101,7 +105,7 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
         </div>
         <p className="text-xs text-white/50">{t("scenarioDetail.alerts.emailAlertsHint")}</p>
         {!mayWrite ? (
-          <p className="text-[11px] text-muted">{t("scenarioDetail.alerts.readOnlyNote")}</p>
+          readOnly ? <p className="text-[11px] text-muted">{t("scenarioDetail.alerts.readOnlyNote")}</p> : null
         ) : subscribed ? (
           <div className="space-y-2">
             <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 flex items-center gap-2 text-xs text-brand-300">
@@ -185,9 +189,9 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
             {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
             {t("scenarioDetail.alerts.simulateDryRun")}
           </button>
-        ) : (
+        ) : notMaster ? (
           <p className="text-[11px] text-muted">{t("scenarioDetail.alerts.dryRunMasterOnly")}</p>
-        )}
+        ) : null}
         <ActionError error={dryRunError} className="block" />
         {lrStatus && (
           <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 text-xs text-brand-300 space-y-1">

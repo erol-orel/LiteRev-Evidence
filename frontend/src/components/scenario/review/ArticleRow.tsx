@@ -1,6 +1,7 @@
 // One article of the corpus list, folded or open, with its scores and the reviewer's decision.
 import React from "react";
 import { useI18n } from "../../../i18n/LanguageProvider";
+import { useCanWrite } from "../../../lib/access";
 import { useCrossEncoderOn } from "../../../lib/crossEncoder";
 import { useAction } from "../../../lib/useAction";
 import { ActionError } from "../../ActionError";
@@ -46,6 +47,7 @@ export const ArticleRow = React.memo(function ArticleRow({
   onShowNeighbours?: (articleId: number) => void;
 }) {
   const { t } = useI18n();
+  const mayWrite = useCanWrite();
   const detailsId = React.useId();
   // Le score de rerank d'un article, même stocké, ne s'affiche que cross-encoder allumé.
   const ceOn = useCrossEncoderOn();
@@ -214,7 +216,9 @@ export const ArticleRow = React.memo(function ArticleRow({
 
       {isExpanded && (
         <div id={detailsId} className="border-t border-white/5 bg-white/1 p-4 text-xs space-y-4">
-          {/* Screening PRISMA : Interface avancée */}
+          {/* Screening PRISMA : Interface avancée. A key that only reads does not see the
+              decision it would be refused; the status badge above still says where it stands. */}
+          {mayWrite && (
           <div className="rounded-xl border border-white/8 bg-white/3 p-3 space-y-3">
             <h5 className="text-[10px] font-semibold text-white/50 uppercase tracking-wider flex items-center gap-1">
               <CheckCircle2 size={10} />{t("scenarioDetail.articleRow.screeningDecision")}
@@ -297,6 +301,7 @@ export const ArticleRow = React.memo(function ArticleRow({
                 error={t("scenarioDetail.articleRow.screenFailed").replace("{reason}", screening.error)} />
             )}
           </div>
+          )}
 
           {/* PICO */}
           {picoLoading ? (

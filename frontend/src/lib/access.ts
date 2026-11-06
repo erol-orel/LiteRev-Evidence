@@ -94,6 +94,19 @@ export function isMasterIn(s: KeyAccessState): boolean {
   return s.status === "known" && s.role === "master";
 }
 
+/** Whether the server has said the key only reads: what a note about a missing write
+ *  button waits for, so that the note never shows to a key that may write while its role is
+ *  still being asked. */
+export function isReadOnlyIn(s: KeyAccessState): boolean {
+  return s.status === "known" && s.role === "read_only";
+}
+
+/** Whether the server has said the key is not the master: what a note about a master-only
+ *  action waits for. */
+export function isKnownNotMasterIn(s: KeyAccessState): boolean {
+  return s.status === "known" && s.role !== "master";
+}
+
 export function canWrite(): boolean {
   return canWriteIn(state);
 }
@@ -132,4 +145,12 @@ export function useIsMaster(): boolean {
 }
 
 /** The name `useCanWrite` had first. */
+export function useIsReadOnly(): boolean {
+  return isReadOnlyIn(useKeyAccess());
+}
+
+export function useIsKnownNotMaster(): boolean {
+  return isKnownNotMasterIn(useKeyAccess());
+}
+
 export const useKeyMayWrite = useCanWrite;
