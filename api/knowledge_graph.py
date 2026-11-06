@@ -9,6 +9,7 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any
 
 from fastapi import Depends, Query
@@ -304,15 +305,18 @@ def _compute_user_kg(scenario_id: str, max_nodes: int = 400, min_similarity: flo
     return _build_knowledge_graph(scenario_id, rows, min_similarity, int(n_total))
 
 
-def _precompute_user_kg(scenario_id: str) -> None:
+def _precompute_user_kg(scenario_id: str, concepts: bool = True) -> None:
     """Précalcule + met en cache (DB) le knowledge graph aux paramètres par défaut, et la
     carte des concepts à partir de ce qui est déjà en base (l'annotation LLM des articles
-    sans concepts est faite par le pipeline complet, qui suit)."""
+    sans concepts est faite par le pipeline complet, qui suit). `concepts=False`: the caller
+    computes the concept map itself right after (the pipeline's step), which computed it
+    twice."""
     try:
         _save_viz_cache(scenario_id, "kg", _compute_user_kg(scenario_id))
     except Exception as _e:
         logger.warning(f"Précalcul KG {scenario_id}: {_e}")
-    _precompute_concept_graph(scenario_id, extract=False)
+    if concepts:
+        _precompute_concept_graph(scenario_id, extract=False)
 
 
 @app.get("/user-scenarios/{scenario_id}/knowledge-graph")
@@ -669,6 +673,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     edge_w: Counter = Counter()
     edge_articles: dict[tuple[int, int], list[int]] = defaultdict(list)
     triple_c: Counter = Counter()
+    triple_articles: dict[tuple[int, int, int], list[int]] = defaultdict(list)
     pair_c: Counter = Counter()      # co-occurrences toutes paires (pour les lacunes)
     subj_types = {"pathogen", "host", "population", "vector"}
     rel_types = {"exposure", "intervention", "vector"}
@@ -697,6 +702,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
                     continue
                 for o in obj:
                     triple_c[(s, x, o)] += 1
+                    triple_articles[(s, x, o)].append(aid)
 
     nodes = []
     for k in chosen:
@@ -723,8 +729,12 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
         if len(edges) >= 200:
             break
 
-    triples = [{"nodes": list(t), "count": int(c)} for t, c in triple_c.most_common(8)
-               if c >= (1 if small else 2)]
+    # A chain carries its papers, as a link does: "pathogen > exposure > outcome, 14" led
+    # nowhere (audit of 5 November 2026).
+    triples = [{"nodes": list(t), "count": int(c),
+                "articles": triple_articles[t][:ARTICLES_PER_EDGE],
+                "articles_listed": min(len(triple_articles[t]), ARTICLES_PER_EDGE)}
+               for t, c in triple_c.most_common(8) if c >= (1 if small else 2)]
 
     # Lacunes : sujets × issues et expositions/interventions × issues les plus documentés,
     # sans aucun article commun - classées par « attente » (produit des tailles).
@@ -782,6 +792,8 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
         referenced.update(n["articles"])
     for e in edges:
         referenced.update(e["articles"])
+    for tr in triples:
+        referenced.update(tr["articles"])
     articles = {}
     for r in rows:
         aid = int(r["id"])
@@ -1316,7 +1328,9 @@ def _precompute_concept_graph(scenario_id: str, extract: bool = True) -> dict[st
 
 def _start_concept_enrichment(scenario_id: str) -> bool:
     """Lance en arrière-plan (une fois par scénario à la fois) l'annotation LLM puis la
-    reconstruction du cache. Renvoie True si un job a démarré ou tourne déjà."""
+    reconstruction du cache. Renvoie True si un job a démarré ou tourne déjà. At its end,
+    while it still counts as running, the scenario's request is settled
+    (`_settle_concept_request`): cleared when nothing is left, otherwise dated for its resume."""
     if not os.getenv("OPENAI_API_KEY"):
         return False
     with _concept_jobs_lock:
@@ -1326,13 +1340,209 @@ def _start_concept_enrichment(scenario_id: str) -> bool:
 
     def _run():
         try:
+            before = _concept_pass_state.get(scenario_id)
             _precompute_concept_graph(scenario_id, extract=True)
+            after = _concept_pass_state.get(scenario_id)
+            # The state of THIS pass, or none when the guard gave way to a pass already
+            # running (the pipeline's): then nothing was annotated here.
+            _settle_concept_request(scenario_id, after if after is not before else None)
         finally:
             with _concept_jobs_lock:
                 _concept_jobs_running.discard(scenario_id)
 
     threading.Thread(target=_run, daemon=True, name=f"concepts-{scenario_id}").start()
     return True
+
+
+# ── The annotation someone asked for is carried to its end ───────────────────
+# The pass the button starts lived in memory only: a deploy, the daily cost ceiling or a
+# provider outage stopped it, and the rest waited for a second click (audit of 5 November
+# 2026, as the full extraction did before it). The request is now written on the scenario
+# (`scenario_settings.concept_request`) and the background worker starts it again once its
+# cause lifts (`resume_requested_concept_passes`), with the extraction's rules and their pure
+# helpers (`api/extraction.py`): after midnight in Geneva for the ceiling, at every look for
+# the brake, after a wait doubled at each resume that annotated nothing otherwise, and about a
+# minute after a restart. A resume pays only what is left: the articles without concepts that
+# can still be annotated (three failed attempts give an article up). The record goes when
+# nothing is left; it stays, `gave_up`, after EXTRACTION_MAX_RESUMES resumes in a row that
+# annotated nothing, until the next click. Not with an operational cap on the pass
+# (`CONCEPT_MAX_ARTICLES`): resuming it would lift the cap batch after batch.
+
+#: How often the background worker looks for requests to resume (its cycle is 30 s).
+CONCEPT_RESUME_EVERY_S = 60
+_concept_resume_last = [time.time()]
+
+
+def _concept_request_persistable() -> bool:
+    return int(CONCEPT_MAX_ARTICLES or 0) <= 0
+
+
+def _load_concept_request(scenario_id: str) -> dict | None:
+    """The scenario's unfinished annotation request, or None. Never raises."""
+    try:
+        with engine.connect() as conn:
+            rec = conn.execute(text("SELECT concept_request FROM scenario_settings WHERE scenario_id = :sid"),
+                               {"sid": scenario_id}).scalar()
+        return rec if isinstance(rec, dict) else None
+    except Exception as e:                                   # noqa: BLE001 - read as none
+        logger.warning(f"concept request {scenario_id}: unreadable ({e})")
+        return None
+
+
+def _store_concept_request(scenario_id: str, rec: dict | None) -> None:
+    """Write the record, or clear it (None). Never raises."""
+    try:
+        with engine.begin() as conn:
+            if rec is None:
+                conn.execute(text("UPDATE scenario_settings SET concept_request = NULL WHERE scenario_id = :sid"),
+                             {"sid": scenario_id})
+            else:
+                conn.execute(text(
+                    "INSERT INTO scenario_settings (scenario_id, concept_request) VALUES (:sid, CAST(:j AS jsonb)) "
+                    "ON CONFLICT (scenario_id) DO UPDATE SET concept_request = EXCLUDED.concept_request"),
+                    {"sid": scenario_id, "j": json.dumps(rec, ensure_ascii=False, default=str)})
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"concept request {scenario_id}: not written ({e})")
+
+
+def _record_concept_request(scenario_id: str, mode: str, stop: str | None = None,
+                            reason: str | None = None) -> dict | None:
+    """Write the request and the outcome of its start. `mode`: `new` (someone asked: a fresh
+    record, a request that had given up starts over) or `resume` (the worker started it
+    again: one more resume when a pass did start). `stop`: None for a pass started, else why
+    none could start. None, and nothing written, under an operational cap."""
+    if not _concept_request_persistable():
+        return None
+    from .extraction import _now_utc, _resume_at       # lazy: extraction is loaded after this module
+    rec = (_load_concept_request(scenario_id) if mode == "resume" else None) or {
+        "requested_at": _now_utc().isoformat()}
+    resumes = int(rec.get("resumes") or 0) if mode == "resume" else 0
+    if mode == "resume" and stop is None:
+        resumes += 1
+    rec.update({"resumes": resumes, "stop": stop, "reason": str(reason)[:300] if reason else None,
+                "gave_up": False, "resume_at": _resume_at(stop, resumes)})
+    _store_concept_request(scenario_id, rec)
+    return rec
+
+
+def _concepts_remaining(scenario_id: str) -> int:
+    """How many articles a pass would annotate now (`_concepts_todo`, counted in the
+    database). Raises on a database error."""
+    thr = _get_scenario_threshold(scenario_id)
+    todo_where = f"AND {_concepts_missing_sql('d')} AND {concepts_annotatable_sql('d')} {_within_graph_cap_sql()}"
+    with engine.connect() as conn:
+        return int(conn.execute(text(f"SELECT COUNT(*) FROM ({_concept_rows_sql(todo_where)}) q"),
+                                {"sid": scenario_id, "thr": thr, "cap": None,
+                                 "graph_cap": CONCEPT_GRAPH_MAX_ARTICLES}).scalar() or 0)
+
+
+def _settle_concept_request(scenario_id: str, state: dict | None) -> None:
+    """At the end of a pass started for the request, what becomes of it: cleared when nothing
+    is left to annotate; otherwise kept, with why the pass stopped (`stop`), what is left
+    (`remaining`) and when it resumes (`resume_at`). `state`: the pass's
+    `_concept_pass_state`, or None when no pass ran here (one was already running): then the
+    worker looks again at its next look, and no resume is counted. Never raises."""
+    try:
+        rec = _load_concept_request(scenario_id)
+        if rec is None:
+            return
+        remaining = _concepts_remaining(scenario_id)
+        if remaining <= 0:
+            _store_concept_request(scenario_id, None)
+            logger.info(f"concepts {scenario_id}: request complete, nothing left to annotate")
+            return
+        from .extraction import (_STOPS_THAT_LIFT, EXTRACTION_MAX_RESUMES, _now_utc,  # lazy, see above
+                                 _resume_at, _stop_of)
+        if state is None:
+            rec.update({"remaining": remaining, "resume_at": None})
+            _store_concept_request(scenario_id, rec)
+            return
+        done = int(state.get("annotated") or 0)
+        stop = _stop_of(state.get("reason"))
+        resumes = 0 if done > 0 else int(rec.get("resumes") or 0)
+        gave_up = done <= 0 and resumes >= EXTRACTION_MAX_RESUMES and stop not in _STOPS_THAT_LIFT
+        rec.update({"stop": stop, "reason": str(state.get("reason") or "")[:300] or None,
+                    "remaining": remaining, "resumes": resumes, "gave_up": gave_up,
+                    "resume_at": None if gave_up else _resume_at(stop, resumes),
+                    "stopped_at": _now_utc().isoformat()})
+        _store_concept_request(scenario_id, rec)
+        logger.info(f"concepts {scenario_id}: {remaining} articles left ({stop}); "
+                    + ("gave up resuming by itself" if gave_up else f"resumes at {rec['resume_at'] or 'the next look'}"))
+    except Exception as e:                                   # noqa: BLE001 - the pass is over
+        logger.warning(f"concepts {scenario_id}: request not settled ({e})")
+
+
+def concept_request_view(rec: dict | None) -> dict | None:
+    """What the page reads of a request: None when there is none. Pure."""
+    if not isinstance(rec, dict):
+        return None
+    return {"requested_at": rec.get("requested_at"), "stop": rec.get("stop"), "reason": rec.get("reason"),
+            "resume_at": rec.get("resume_at"), "remaining": rec.get("remaining"),
+            "resumes": int(rec.get("resumes") or 0), "gave_up": bool(rec.get("gave_up"))}
+
+
+def resume_requested_concept_passes(force: bool = False) -> dict[str, int]:
+    """Start again the annotation requests a pass left unfinished, once they are due
+    (`resume_at`, None being "now"): the background worker calls it every cycle, and it looks
+    at most once per CONCEPT_RESUME_EVERY_S (`force`: the tests). A request whose scenario is
+    gone is cleared; one that gave up waits for a click; one whose scenario runs a pass waits
+    for its end. A start that cannot call (the ceiling, the brake, an outage) writes when to
+    look again, and counts no resume. Never raises; returns the counts."""
+    out = {"requests": 0, "started": 0, "waiting": 0, "cleared": 0}
+    if not force and time.time() - _concept_resume_last[0] < CONCEPT_RESUME_EVERY_S:
+        return out
+    _concept_resume_last[0] = time.time()
+    if not os.getenv("OPENAI_API_KEY"):
+        return out
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT scenario_id, concept_request FROM scenario_settings "
+                                     "WHERE concept_request IS NOT NULL")).all()
+    except Exception as e:                                   # noqa: BLE001 - the next look
+        logger.warning(f"resume_requested_concept_passes: {e}")
+        return out
+    from fastapi import HTTPException
+    from .extraction import _now_utc, _request_when, _stop_of    # lazy, see above
+    now = _now_utc()
+    for sid, rec in rows:
+        sid = str(sid)
+        if not isinstance(rec, dict) or rec.get("gave_up"):
+            continue
+        out["requests"] += 1
+        if sid in _concept_jobs_running or sid in _concept_pass_running:
+            continue
+        due = _request_when(rec.get("resume_at"))
+        if due is not None and due > now:
+            out["waiting"] += 1
+            continue
+        try:
+            _get_user_scenario_or_404(sid)
+        except HTTPException:
+            _store_concept_request(sid, None)
+            out["cleared"] += 1
+            continue
+        except Exception as e:                               # noqa: BLE001 - the next look
+            logger.warning(f"resume_requested_concept_passes {sid}: {e}")
+            continue
+        try:
+            probe = ProviderWatch(cooldown=_openai_pause_reason)
+            if probe.preflight("concepts"):
+                rec.update({"stop": _stop_of(probe.reason), "reason": str(probe.reason)[:300]})
+                from .extraction import _resume_at        # lazy, see above
+                rec["resume_at"] = _resume_at(rec["stop"], int(rec.get("resumes") or 0))
+                _store_concept_request(sid, rec)
+                out["waiting"] += 1
+                continue
+            _record_concept_request(sid, "resume")
+            if _start_concept_enrichment(sid):
+                out["started"] += 1
+                logger.info(f"concepts {sid}: request resumed (last stop: {rec.get('stop') or 'cut by a restart'}, "
+                            f"{rec.get('remaining')} left)")
+            else:
+                out["waiting"] += 1
+        except Exception as e:                               # noqa: BLE001 - one scenario never stops the others
+            logger.warning(f"resume_requested_concept_passes {sid}: {e}")
+    return out
 
 
 def get_user_scenario_concept_graph_payload(scenario_id: str, refresh: bool = False) -> dict[str, Any]:
@@ -1349,11 +1559,13 @@ def get_user_scenario_concept_graph_payload(scenario_id: str, refresh: bool = Fa
         if cached and cached.get("kind") == "concepts" and cached.get("version") == CONCEPTS_VERSION:
             cached["enriching"] = scenario_id in _concept_jobs_running
             cached["annotation"] = _concept_pass_state.get(scenario_id)
+            cached["request"] = concept_request_view(_load_concept_request(scenario_id))
             return cached
     payload = _compute_concept_graph(scenario_id)
     _save_viz_cache(scenario_id, "concepts", payload)
     payload["enriching"] = scenario_id in _concept_jobs_running
     payload["annotation"] = _concept_pass_state.get(scenario_id)
+    payload["request"] = concept_request_view(_load_concept_request(scenario_id))
     return payload
 
 
@@ -1381,13 +1593,20 @@ def annotate_user_scenario_concepts(scenario_id: str, retry_given_up: bool = Fal
     if not os.getenv("OPENAI_API_KEY"):
         out: dict[str, Any] = {"status": "no_llm"}
     else:
+        # The request is written before the pass starts, and carried to its end even when no
+        # call can be made now: it resumes by itself once the ceiling, the brake or the
+        # outage lifts (`resume_requested_concept_passes`).
         probe = ProviderWatch(cooldown=_openai_pause_reason)
         if probe.preflight("concepts"):
+            from .extraction import _stop_of                 # lazy: extraction is loaded after this module
+            rec = _record_concept_request(scenario_id, "new", stop=_stop_of(probe.reason), reason=probe.reason)
             out = {"status": "paused", "reason": probe.reason}
         else:
+            rec = _record_concept_request(scenario_id, "new")
             running = scenario_id in _concept_jobs_running
             out = {"status": "running" if running else ("started" if _start_concept_enrichment(scenario_id)
                                                         else "no_llm")}
+        out["request"] = concept_request_view(rec)
     if retry_given_up:
         out["n_reset"] = n_reset
     return out

@@ -10,7 +10,7 @@
 // distincts : l'écran dessine `byType`, l'export et la restriction envoient au serveur
 // les FILTRES (`composedFilter`), qu'il applique à l'index complet des concepts.
 
-import type { ConceptGraphData, ConceptNode, ConceptType } from "./api";
+import type { ConceptGraphData, ConceptNode, ConceptRequest, ConceptType } from "./api";
 
 /** Concepts dessinés au plus par colonne : une coupe d'affichage, jamais une sélection. */
 export const CONCEPTS_DRAWN_PER_TYPE = 14;
@@ -108,4 +108,27 @@ export function composedFilter(
     min_count: Math.max(1, Math.floor(f.minArticles) || 1),
     exclude: [...f.hiddenConcepts].sort(),
   };
+}
+
+/** What a saved annotation request waits for and when it resumes, in one sentence, or null:
+ *  no request, or a pass is running (the running banner says it). `when` writes the server's
+ *  ISO date in the interface's language and zone; `T` reads
+ *  `scenarioDetail.knowledgeGraph.annotation.*`. `left`: the articles still to annotate. */
+export function conceptRequestSentence(
+  req: ConceptRequest | null | undefined, running: boolean, left: number,
+  T: (key: string) => string, when: (iso: string) => string,
+): string | null {
+  if (!req || running) return null;
+  const at = req.resume_at && new Date(req.resume_at).getTime() > Date.now()
+    ? T("request.at").replace("{time}", when(req.resume_at)) : T("request.soon");
+  const fill = (key: string) => T(key)
+    .replace("{n}", left.toLocaleString()).replace("{when}", at)
+    .replace("{reason}", req.reason ?? "").replace("{resumes}", String(req.resumes));
+  if (req.gave_up) return fill("request.gaveUp");
+  switch (req.stop) {
+    case "ceiling": return fill("request.ceiling");
+    case "brake": return fill("request.brake");
+    case "provider": return fill("request.provider");
+    default: return fill("request.other");
+  }
 }

@@ -303,6 +303,8 @@ NOT_AN_OUTPUT = {
     "seir_observed_json": "data a reviewer uploads, not something we produce",
     "extraction_request": "the state of an extraction someone asked for, carried to its end; "
                           "its result is the extraction declared above",
+    "concept_request": "the state of a concept annotation someone asked for, carried to its end; "
+                       "its result is the concepts declared above",
 }
 
 

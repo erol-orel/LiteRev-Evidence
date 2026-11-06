@@ -251,3 +251,116 @@ def test_rebuilding_the_free_map_never_pays_for_the_annotation():
     assert by_key["concept_graph"]["cost"] == outputs.FREE
     assert by_key["concepts"]["cost"] == outputs.ONE_PASS
     assert "concept-graph/annotate" in str(by_key["concepts"].get("rebuild") or by_key["concepts"])
+
+
+# ── The request someone made is carried to its end ──────────────────────────
+def _request(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT concept_request FROM scenario_settings WHERE scenario_id = %s", (SID,))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
+@pytest.fixture()
+def no_request(concept_corpus):
+    with concept_corpus.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET concept_request = NULL WHERE scenario_id = %s", (SID,))
+    yield concept_corpus
+    with concept_corpus.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET concept_request = NULL WHERE scenario_id = %s", (SID,))
+
+
+def test_a_request_survives_a_restart_and_the_worker_starts_it_again(no_request, monkeypatch):
+    """The pass the button starts lived in memory only: a deploy killed it and the rest
+    waited for a second click (audit of 5 November 2026). The request is written on the
+    scenario, and the background worker starts it again."""
+    from fastapi.testclient import TestClient
+    started: list = []
+    patch_app(monkeypatch, "_start_concept_enrichment", lambda sid: started.append(sid) or True)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    body = TestClient(main.app).post(f"/user-scenarios/{SID}/concept-graph/annotate", headers=HDR).json()
+    assert body["status"] == "started" and body["request"]["resumes"] == 0
+    rec = _request(no_request)
+    assert rec and rec["stop"] is None and rec["resume_at"] is None
+    # A restart: no pass in memory, the request still on the scenario.
+    started.clear()
+    out = KG.resume_requested_concept_passes(force=True)
+    assert out["started"] == 1 and started == [SID]
+    assert _request(no_request)["resumes"] == 1
+    # A pass running for the scenario: the worker waits for its end, which settles the request.
+    KG._concept_jobs_running.add(SID)
+    try:
+        started.clear()
+        assert KG.resume_requested_concept_passes(force=True)["started"] == 0 and started == []
+    finally:
+        KG._concept_jobs_running.discard(SID)
+
+
+def test_the_request_goes_once_nothing_is_left_to_annotate(no_request, monkeypatch):
+    _use(monkeypatch, _client(lambda ids: _all(ids)))
+    KG._record_concept_request(SID, "new")
+    KG._extract_concepts_for_scenario(SID)
+    KG._settle_concept_request(SID, KG._concept_pass_state[SID])
+    assert _request(no_request) is None, "every relevant article is annotated: the request is complete"
+
+
+def test_a_pass_stopped_by_the_provider_resumes_later_and_one_that_cannot_call_counts_no_resume(
+        no_request, monkeypatch):
+    monkeypatch.setattr(KG, "_CONCEPT_BATCH", 1)
+    monkeypatch.setattr(KG, "_CONCEPT_WORKERS", 1)
+    monkeypatch.setattr(KG, "ProviderWatch", lambda **kw: llm_usage.ProviderWatch(limit=2, **kw))
+    _use(monkeypatch, _client(lambda ids: TimeoutError("Request timed out.")))
+    KG._record_concept_request(SID, "new")
+    KG._extract_concepts_for_scenario(SID)
+    KG._settle_concept_request(SID, KG._concept_pass_state[SID])
+    rec = _request(no_request)
+    assert rec["stop"] == "provider" and rec["remaining"] == 4 and rec["resume_at"] and not rec["gave_up"]
+    started: list = []
+    patch_app(monkeypatch, "_start_concept_enrichment", lambda sid: started.append(sid) or True)
+    assert KG.resume_requested_concept_passes(force=True)["waiting"] == 1 and started == [], "not due yet"
+    # Due, but no call can be made: the worker writes why and when to look again, and counts
+    # no resume.
+    with no_request.cursor() as cur:
+        cur.execute("UPDATE scenario_settings SET concept_request = jsonb_set(concept_request, '{resume_at}', "
+                    "'null'::jsonb) WHERE scenario_id = %s", (SID,))
+    monkeypatch.setenv("OPENAI_ENABLED", "0")
+    assert KG.resume_requested_concept_passes(force=True)["waiting"] == 1 and started == []
+    rec = _request(no_request)
+    assert rec["stop"] == "provider" and rec["resumes"] == 0 and rec["resume_at"]
+
+
+def test_a_request_made_while_no_call_can_be_made_is_kept_for_later(no_request, monkeypatch):
+    from fastapi.testclient import TestClient
+    patch_app(monkeypatch, "_start_concept_enrichment",
+              lambda sid: (_ for _ in ()).throw(AssertionError("no pass while calls are refused")))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_ENABLED", "0")
+    body = TestClient(main.app).post(f"/user-scenarios/{SID}/concept-graph/annotate", headers=HDR).json()
+    assert body["status"] == "paused" and body["request"]["stop"] == "provider" and body["request"]["resume_at"]
+    assert _request(no_request)["stop"] == "provider"
+
+
+def test_a_request_whose_scenario_is_gone_is_cleared(no_request, monkeypatch):
+    KG._record_concept_request(SID, "new")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    from fastapi import HTTPException
+
+    def gone(sid):
+        raise HTTPException(status_code=404)
+    patch_app(monkeypatch, "_get_user_scenario_or_404", gone)
+    assert KG.resume_requested_concept_passes(force=True)["cleared"] == 1
+    assert _request(no_request) is None
+
+
+def test_an_operator_cap_is_never_lifted_by_a_resume(no_request, monkeypatch):
+    monkeypatch.setattr(KG, "CONCEPT_MAX_ARTICLES", 2)
+    assert KG._record_concept_request(SID, "new") is None and _request(no_request) is None
+
+
+def test_the_pipeline_computes_the_concept_map_once():
+    import inspect
+
+    import api.pipeline as pipeline
+    src = inspect.getsource(pipeline)
+    assert "_precompute_user_kg(scenario_id, concepts=False)" in src
+    assert src.count("_precompute_concept_graph(scenario_id, extract=not _enrich_waits)") == 1

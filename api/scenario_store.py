@@ -1676,6 +1676,8 @@ SCENARIO_SETTINGS_COPY: dict[str, str] = {
     "extraction_started_at": "never", "extraction_finished_at": "never",
     # A pending extraction request is the original reviewer's: the copy starts with none.
     "extraction_request": "never",
+    # Likewise for a pending concept annotation request.
+    "concept_request": "never",
 }
 
 

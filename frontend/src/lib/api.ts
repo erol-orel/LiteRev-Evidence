@@ -2849,6 +2849,10 @@ export interface ConceptGraphData {
   n_without_text?: number;
   /** The last annotation pass in this server process: paused when the provider was unavailable. */
   annotation?: { status: "done" | "paused"; reason: string | null; annotated: number; charged: number; pending: number } | null;
+  /** The annotation someone asked for and that is not finished: it survives a restart and
+   *  resumes by itself (`resume_at`, null meaning at the server's next look) until nothing
+   *  is left, or gives up after several resumes that annotated nothing (`gave_up`). */
+  request?: ConceptRequest | null;
   source: "llm" | "structured";
   /** True while the API normalises the missing concepts with the LLM; re-fetch later. */
   enriching?: boolean;
@@ -2856,9 +2860,21 @@ export interface ConceptGraphData {
   types: { type: ConceptType; count: number }[];
   nodes: ConceptNode[];
   edges: ConceptEdge[];
-  triples: { nodes: number[]; count: number }[];
+  /** Documented chains (subject, exposure or intervention, outcome) and up to 20 of their
+   *  papers; absent from a map cached before they carried them. */
+  triples: { nodes: number[]; count: number; articles?: number[]; articles_listed?: number }[];
   gaps: { nodes: number[]; expected: number }[];
   articles: Record<string, ConceptArticle>;
+}
+
+export interface ConceptRequest {
+  requested_at: string | null;
+  stop: string | null;
+  reason: string | null;
+  resume_at: string | null;
+  remaining: number | null;
+  resumes: number;
+  gave_up: boolean;
 }
 
 export async function fetchConceptGraph(scenarioId: string, refresh = false): Promise<ConceptGraphData> {
@@ -2874,7 +2890,7 @@ export async function fetchConceptGraph(scenarioId: string, refresh = false): Pr
  *  One route for every scenario: the built-in ones are scenarios of the same table. */
 export async function startConceptAnnotation(
   scenarioId: string, retryGivenUp = false,
-): Promise<{ status: string; reason?: string; n_reset?: number }> {
+): Promise<{ status: string; reason?: string; n_reset?: number; request?: ConceptRequest | null }> {
   const q = retryGivenUp ? "?retry_given_up=true" : "";
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concept-graph/annotate${q}`, {
     method: "POST", headers: authHeaders(),
