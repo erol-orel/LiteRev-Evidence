@@ -1293,17 +1293,29 @@ def test_a_question_or_a_kind_changed_during_the_run_is_not_recorded_as_read(see
         run(SID, QUERY, {}, lang="fr")
         assert _sha_written() and S._pipeline_is_current(SID, QUERY, "fr") is True
 
-        # A review turned into a model after the variables step skipped them.
+        # A review turned into a model after the variables step skipped them. A review skips
+        # the actions too (6 November 2026), so the change comes right after the run has read
+        # the nature, the one read both steps follow.
         with seeded.cursor() as cur:
             cur.execute("UPDATE user_scenarios SET kind = 'review' WHERE id = %s", (SID,))
 
         def _to_model():
             with seeded.cursor() as cur:
                 cur.execute("UPDATE user_scenarios SET kind = 'model' WHERE id = %s", (SID,))
-        change["during_actions"] = _to_model
+        from api import scenario_store as SS
+        read_the_kind = SS.scenario_can
+
+        def _read_then_changed(sid, capability, conn=None):
+            out = read_the_kind(sid, capability, conn=conn)
+            if sid == SID:
+                _to_model()
+            return out
+        monkeypatch.setattr(SS, "scenario_can", _read_then_changed)
         run(SID, QUERY, {}, lang="fr")
+        monkeypatch.setattr(SS, "scenario_can", read_the_kind)
         job = P._user_scenario_pipeline_jobs[SID]
         assert job["steps"]["variables"]["status"] == "skipped"
+        assert job["steps"]["actions"]["status"] == "skipped"
         assert not _sha_written(), "a kind changed during the run was recorded as read"
         assert S._pipeline_is_current(SID, QUERY, "fr") is False
     finally:

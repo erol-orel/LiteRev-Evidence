@@ -2,9 +2,10 @@ import React from "react";
 import { AlertTriangle, Loader2, X } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
-  errorText, applyScenarioSubset, downloadScenarioSubset, fetchScenarioSubsetState, hasApiKey,
+  errorText, applyScenarioSubset, downloadScenarioSubset, fetchScenarioSubsetState,
   previewScenarioSubset, undoScenarioSubset,
 } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import type { SubsetCondition, SubsetPlan, SubsetState } from "../lib/api";
 import { ExportButton } from "./ExportButton";
 
@@ -36,7 +37,8 @@ export function SelectionBar({ scenarioId, conditions, combine, onCombine, onRem
   const [busy, setBusy] = React.useState(false);
   const [note, setNote] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
-  const keyed = hasApiKey();
+  // Narrowing the corpus writes on this scenario: never offered to a read-only key.
+  const keyed = useCanWrite();
 
   // Les conditions COMPLÈTES : une variable sans valeur ni borne ne se prévisualise pas.
   const ready = React.useMemo(

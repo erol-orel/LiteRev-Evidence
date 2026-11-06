@@ -3,6 +3,7 @@
 // by its group in the Clusters tab.
 import React from "react";
 import { useI18n } from "../../../i18n/LanguageProvider";
+import { useCanWrite } from "../../../lib/access";
 import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
 import { CheckCircle2, CircleDashed, ExternalLink, Loader2, Network, XCircle } from "lucide-react";
 import {
@@ -187,6 +188,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
   const onSelect = React.useCallback((id: number | null) => { setSelectedId(id); setReason(""); }, []);
   const onHover = React.useCallback((id: number | null) => setHoveredId(id), []);
 
+  const mayWrite = useCanWrite();
   const screening = useAction(async (id: number, status: Decision) => {
     await screenArticle(scenarioId, id, status, status === "excluded" ? reason : undefined);
     setDecided((d) => ({ ...d, [id]: status }));
@@ -382,7 +384,9 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
                 </div>
               )}
 
-              {/* The decision, through the Corpus tab's route; an exclusion names its reason. */}
+              {/* The decision, through the Corpus tab's route; an exclusion names its reason.
+                  Not shown to a key that only reads, which would be refused it. */}
+              {mayWrite && (
               <div className="space-y-2 rounded-xl border border-white/5 bg-white/2 p-2.5">
                 <label className="block text-[10px] text-muted">
                   {R("exclusionReasonLabel")}
@@ -416,6 +420,7 @@ export function ArticleSimilarityGraph({ scenarioId }: { scenarioId: string }) {
                 <ActionError error={screening.error} />
                 <p className="text-[9px] text-faint">{T("decisionNote")}</p>
               </div>
+              )}
 
               {(links.get(selected.id) ?? []).length > 0 && (
                 <div className="space-y-1">

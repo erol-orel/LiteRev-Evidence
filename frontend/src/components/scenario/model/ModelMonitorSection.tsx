@@ -11,7 +11,7 @@ import {
 import {
   errorText, getModelRun, getScenarioModelSpec, trainModel, compareModels, generateSyntheticData,
   getModelTrainStatus, getModelMonitor, datasetCut, type DatasetRows, exportModelBundle,
-  exportModelXlsx, proposeSpec, getSpecProposal, validateSpecProposal, hasApiKey, type ModelRun,
+  exportModelXlsx, proposeSpec, getSpecProposal, validateSpecProposal, type ModelRun,
   type ModelSpecResponse, type ModelMonitor, type SpecProposal,
 } from "../../../lib/api";
 import { pollJob, type PollHandle } from "../../../lib/poll";
@@ -333,10 +333,10 @@ export function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
     setLoading(true);
     const readSpec = () => getScenarioModelSpec(scenarioId);
     Promise.all([
-      // Le modèle entraîné et son statut live se lisent avec la clé, comme les données
-      // chargées dont ils sont tirés : sans clé, pas d'appel, et la carte dit pourquoi.
-      hasApiKey() ? getModelRun(scenarioId).catch(() => null) : Promise.resolve(null),
-      hasApiKey() ? getModelMonitor(scenarioId).catch(() => null) : Promise.resolve(null),
+      // The trained model and its live status are reads: every key that opens the scenario
+      // reads them (inside the app a key is always set, and the gate checks the rest).
+      getModelRun(scenarioId).catch(() => null),
+      getModelMonitor(scenarioId).catch(() => null),
       getSpecProposal(scenarioId).catch(() => null),
       (fromCache ? resources.read(specKey(scenarioId), readSpec)
         : resources.revalidate(specKey(scenarioId), readSpec)).catch(() => null),
@@ -357,9 +357,8 @@ export function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
       delayAfter: () => MODEL_MONITOR_POLL_MS,
       running: () => true,
       // Each read on its own: one failing leaves the other's answer on screen.
-      read: () => (hasApiKey()
-        ? Promise.all([getModelMonitor(scenarioId).catch(() => undefined), getModelRun(scenarioId).catch(() => undefined)])
-        : Promise.resolve<[ModelMonitor | undefined, ModelRun | undefined]>([undefined, undefined])),
+      read: () => Promise.all([getModelMonitor(scenarioId).catch(() => undefined),
+        getModelRun(scenarioId).catch(() => undefined)]),
       onStatus: ([m, r]) => {
         if (m !== undefined) setMonitor(m);
         if (r !== undefined) setRun(r);
@@ -677,7 +676,7 @@ export function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
             </div>
           ) : (
             <p className="text-xs text-white/50">
-              {hasApiKey() ? (run?.message ?? t("scenarioDetail.model.noTrainedModel")) : t("scenarioDetail.model.needsKey")}
+              {run?.message ?? t("scenarioDetail.model.noTrainedModel")}
             </p>
           )}
           <div className="flex flex-col gap-2 sm:flex-row">

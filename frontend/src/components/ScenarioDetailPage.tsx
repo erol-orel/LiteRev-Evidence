@@ -17,6 +17,8 @@ import {
   fetchScenarioDetail, errorText, patchUserScenario, type ScenarioCapability, type ScenarioKind,
   type ScenarioDetail, isUserScenario,
 } from "../lib/api";
+import { useCanWrite } from "../lib/access";
+import { predictiveStepsNote } from "../lib/predictiveSteps";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
 import { GLOBAL_KEY, ResourceCache, ScenarioResourceContext } from "../lib/scenarioResource";
@@ -237,9 +239,17 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   });
 
   // The nature of the question, saved from the header: a refusal was swallowed, and the
-  // toggle came back on the old nature without a word.
+  // toggle came back on the old nature without a word. A new search is a review (6 November
+  // 2026); made predictive, it generates its variables and model spec and its recommended
+  // actions at once: the cost is said before the switch, and what started after it.
+  const mayWrite = useCanWrite();
+  const [kindNote, setKindNote] = useState<string | null>(null);
+  useEffect(() => { setKindNote(null); }, [scenarioId]);
   const kindAction = useAction(async (k: ScenarioKind) => {
-    await patchUserScenario(scenarioId, { kind: k });
+    if (k === "predictive" && detail?.kind === "review"
+        && !window.confirm(t("scenarioDetail.page.kindPredictiveConfirm"))) return;
+    const saved = await patchUserScenario(scenarioId, { kind: k });
+    setKindNote(predictiveStepsNote(saved.predictive_steps, t));
     setDetail(await fetchScenarioDetail(scenarioId));
   });
   const savingKind = kindAction.busy;
@@ -393,7 +403,8 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
                       if (detail.kind === k || savingKind) return;
                       void kindAction.run(k);
                     }}
-                    disabled={savingKind}
+                    disabled={savingKind || !mayWrite}
+                    aria-pressed={(detail.kind ?? "predictive") === k}
                     className={`rounded-lg px-2.5 py-1 text-[11px] transition disabled:opacity-50 ${
                       (detail.kind ?? "predictive") === k
                         ? "bg-pill text-onpill font-semibold"
@@ -408,6 +419,10 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               </div>
             )}
             <ActionError error={kindAction.error} />
+            {kindNote && (
+              <span role="status" data-testid="predictive-steps-note"
+                className="max-w-xl text-[11px] leading-4 text-gold-300/90">{kindNote}</span>
+            )}
             {isUserScenario(scenarioId) && onDuplicate && (
               <button type="button" onClick={() => setDuplicateOpen(true)}
                 className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:text-white hover:bg-white/10 transition"

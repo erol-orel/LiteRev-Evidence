@@ -5,12 +5,21 @@ import { useI18n } from "../../i18n/LanguageProvider";
 import { ActionError } from "../ActionError";
 import { RefreshCw, CheckCircle2, Loader2, Bell, BellOff, Rss } from "lucide-react";
 import { errorText, subscribeAlerts, triggerLivingReview, unsubscribeAlerts } from "../../lib/api";
+import { useCanWrite, useIsKnownNotMaster, useIsMaster, useIsReadOnly } from "../../lib/access";
 import { SectionHeader } from "./shared";
 
 // ─── Section: Alertes & Living Review ────────────────────────────────────────
 
 export function AlertsSection({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
+  // A subscription is a write (a user key subscribes to its own scenario); the living review's
+  // run is the master key's (lib/access.ts).
+  const mayWrite = useCanWrite();
+  const master = useIsMaster();
+  // The notes about a missing button wait for the server's answer: never shown to a key
+  // that may write while its role is still being asked.
+  const readOnly = useIsReadOnly();
+  const notMaster = useIsKnownNotMaster();
   const [email, setEmail] = React.useState('');
   const [frequency, setFrequency] = React.useState<'daily'|'weekly'|'immediate'>('weekly');
   const [subscribed, setSubscribed] = React.useState(false);
@@ -95,7 +104,9 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
           <h4 className="text-sm font-semibold text-white">{t("scenarioDetail.alerts.emailAlerts")}</h4>
         </div>
         <p className="text-xs text-white/50">{t("scenarioDetail.alerts.emailAlertsHint")}</p>
-        {subscribed ? (
+        {!mayWrite ? (
+          readOnly ? <p className="text-[11px] text-muted">{t("scenarioDetail.alerts.readOnlyNote")}</p> : null
+        ) : subscribed ? (
           <div className="space-y-2">
             <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 flex items-center gap-2 text-xs text-brand-300">
               <CheckCircle2 size={13}/>
@@ -169,12 +180,18 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
             </div>
           ))}
         </div>
-        <button onClick={handleDryRun} disabled={lrLoading}
-          className="flex items-center gap-2 rounded-xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
-        >
-          {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
-          {t("scenarioDetail.alerts.simulateDryRun")}
-        </button>
+        {/* POST /gesica/living-review/trigger acts on the server's watch: the master key's,
+            even for a dry run of this scenario. */}
+        {master ? (
+          <button onClick={handleDryRun} disabled={lrLoading}
+            className="flex items-center gap-2 rounded-xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
+          >
+            {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
+            {t("scenarioDetail.alerts.simulateDryRun")}
+          </button>
+        ) : notMaster ? (
+          <p className="text-[11px] text-muted">{t("scenarioDetail.alerts.dryRunMasterOnly")}</p>
+        ) : null}
         <ActionError error={dryRunError} className="block" />
         {lrStatus && (
           <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 text-xs text-brand-300 space-y-1">

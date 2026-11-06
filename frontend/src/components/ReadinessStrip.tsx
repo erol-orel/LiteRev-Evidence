@@ -3,8 +3,9 @@ import { AlertTriangle, Check, Clock, HelpCircle, Loader2, Minus, RefreshCw } fr
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import { formatDate } from "../lib/formatDate";
 import {
-  errorText, fetchRebuildStatus, fetchScenarioOutputs, hasApiKey, rebuildScenarioOutputs,
+  errorText, fetchRebuildStatus, fetchScenarioOutputs, rebuildScenarioOutputs,
 } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import type { ScenarioOutput, ScenarioOutputs } from "../lib/api";
 import { outputsShown, useCrossEncoderOn } from "../lib/crossEncoder";
 import { pollJob, type PollHandle } from "../lib/poll";
@@ -31,6 +32,8 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
   const { t, lang } = useI18n();
   const T = (k: string) => t(`scenarioDetail.readiness.${k}`);
   const crossEncoderOn = useCrossEncoderOn();
+  // A rebuild writes: a user key on its own scenario, the master key; never a read-only key.
+  const keyed = useCanWrite();
   const [data, setData] = React.useState<ScenarioOutputs | null>(null);
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
@@ -117,7 +120,6 @@ export function ReadinessStrip({ scenarioId, onGoTo }: {
     (o) => data.todo.includes(o.key) && o.shape === "artefact");
   const free = todoArtefacts.filter((o) => o.cost === "free").length;
   const calls = todoArtefacts.filter((o) => o.cost === "one_call").length;
-  const keyed = hasApiKey();
   // Le PRIX d'une passe par article est son MANQUE, pas la taille du corpus : un article
   // déjà lu ne l'est pas deux fois. Dire « lit chaque article » d'une carte des concepts
   // à laquelle il manque neuf articles sur 881 dissuade de presser un bouton qui coûte

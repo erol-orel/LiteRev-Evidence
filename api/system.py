@@ -21,6 +21,7 @@ from .core import (
     _process_stats,
     app,
     caller_of,
+    caller_role,
     engine,
     key_is_valid,
     logger,
@@ -185,11 +186,14 @@ def health(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
 @app.get("/access/me")
 def access_me(request: Request) -> dict[str, Any]:
     """What the key in hand may do, for the interface to show only the actions it can take:
-    `kind` (`master` or `user`), `read_only` (the public demo tour's key, refused every write
-    by the gate, `access_refusal`), and the user's name. Never the key, its hash nor an id.
-    With the gate off, the master key: the only one that opens anything then."""
+    `role`, one of the three the gate knows (`caller_role`: `master` everything, `user` the
+    shared library and its own scenarios, `read_only` reads only), the same as `kind`
+    (`master` or `user`) with `read_only` (the public demo tour's key, refused every write by
+    the gate, `access_refusal`), and the user's name. Never the key, its hash nor an id. With
+    the gate off, the master key: the only one that opens anything then."""
     caller = caller_of(request)
-    return {"kind": caller.kind, "read_only": bool(caller.read_only), "name": caller.name}
+    return {"role": caller_role(caller), "kind": caller.kind, "read_only": bool(caller.read_only),
+            "name": caller.name}
 
 
 @app.get("/llm-usage")

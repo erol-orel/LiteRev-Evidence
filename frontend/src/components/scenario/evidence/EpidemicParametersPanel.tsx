@@ -5,8 +5,9 @@ import { formatEpiInterval, formatEpiNumber } from "../../../lib/epiFormat";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import {
   errorText, getScenarioVariables, fetchEpidemicParameterCandidates, extractEpidemicParameters,
-  hasApiKey, type EpidemicParameterCandidates, type PooledEpidemicParameter,
+  type EpidemicParameterCandidates, type PooledEpidemicParameter,
 } from "../../../lib/api";
+import { useCanWrite } from "../../../lib/access";
 import { unitLabel } from "../sharedValues";
 
 /** Les paramètres épidémiologiques mis en commun sur le corpus pertinent.
@@ -18,6 +19,8 @@ import { unitLabel } from "../sharedValues";
  *  scénarios qui en font leur objet même. */
 export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
+  // The extraction writes and pays: a user key on its own scenario, the master key.
+  const mayWrite = useCanWrite();
   const [cands, setCands] = React.useState<EpidemicParameterCandidates | null>(null);
   const [pooled, setPooled] = React.useState<Record<string, PooledEpidemicParameter> | null>(null);
   const [running, setRunning] = React.useState(false);
@@ -66,7 +69,7 @@ export function EpidemicParametersPanel({ scenarioId }: { scenarioId: string }) 
             {t("scenarioDetail.epiParams.subtitle")}
           </p>
         </div>
-        {hasApiKey() ? (
+        {mayWrite ? (
           <button
             onClick={run}
             disabled={running}

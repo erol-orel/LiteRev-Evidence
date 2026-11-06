@@ -9,11 +9,11 @@ import { Combine, Filter, ListTree, Loader2, Undo2, X } from "lucide-react";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
 import {
-  errorText, fetchConceptCooccurring, fetchScenarioConcepts, hasApiKey, mergeConcepts, unmergeConcept,
+  errorText, fetchConceptCooccurring, fetchScenarioConcepts, mergeConcepts, unmergeConcept,
   type ConceptCooccurrence, type ConceptMode, type ConceptRef, type ConceptType, type ScenarioConcept,
   type ScenarioConcepts,
 } from "../../../lib/api";
-import { useKeyMayWrite } from "../../../lib/access";
+import { useCanWrite } from "../../../lib/access";
 import { addConcept, conceptDisplayLabel, hasConcept, removeConcept, useCorpusNav } from "../../../lib/corpusConcepts";
 import { trendYears } from "../../../lib/gapMap";
 import { CONCEPT_TYPE_COLORS, CONCEPT_TYPE_HUE, themedHue } from "../palettes";
@@ -57,7 +57,7 @@ export function ConceptBrowser({ scenarioId }: { scenarioId: string }) {
   const typeName = (ty: string) => t(`scenarioDetail.knowledgeGraph.conceptTypes.${ty}`);
   const chart = chartColors(useResolvedTheme());
   const { filterCorpus } = useCorpusNav();
-  const mayWrite = useKeyMayWrite() && hasApiKey();
+  const mayWrite = useCanWrite();
   const [q, setQ] = React.useState("");
   const [type, setType] = React.useState("");
   const [data, setData] = React.useState<ScenarioConcepts | null>(null);

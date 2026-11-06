@@ -15,7 +15,7 @@ from fastapi import Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
-from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger,
+from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger, redact_keys,
                    require_api_key, register_job_registry, visible_scenarios_sql)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
@@ -23,7 +23,10 @@ from .scenario_store import (
     CORPUS_LANGUAGE_FILTERS,
     CORPUS_PAGE_DEFAULT,
     CORPUS_PAGE_MAX,
+    KIND_PREDICTIVE,
+    KIND_REVIEW,
     KINDS,
+    NEW_SCENARIO_KIND,
     STEP_ORDER,
     _get_user_scenario_or_404,
     capabilities_for,
@@ -39,6 +42,7 @@ from .scenario_store import (
     normalise_kind,
     pending_embedding_sql,
     pending_steps,
+    pipeline_enrich_gate,
     relevance_order_sql,
     relevant_gate_sql,
     scenario_counts,
@@ -474,11 +478,27 @@ class UserScenarioIn(BaseModel):
     scoring_question: str | None = Field(default=None, max_length=2000)
     #: `model` (proposée telle quelle) ou `reviewer` (réécrite avant de chercher).
     scoring_question_by: str | None = Field(default=None, max_length=16)
+    #: The nature of a NEW scenario, `review` or `predictive`; absent, `NEW_SCENARIO_KIND` (a
+    #: literature review). A scenario the creation finds and returns instead (a search run
+    #: again, a recent search promoted by a pin) keeps its own: only the INSERT writes this.
+    kind: str | None = Field(default=None, max_length=_MODE_MAX)
 
     @field_validator("name", mode="before")
     @classmethod
     def _cap_name(cls, v: Any) -> Any:
         return _truncate_display_name(v)
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _known_kind(cls, v: Any) -> Any:
+        # Refused (422) rather than stored: an unknown nature reads as predictive, as NULL
+        # does, while the caller believed it had chosen.
+        if v is None:
+            return None
+        value = str(v).strip().lower()
+        if value not in KINDS:
+            raise ValueError(f"unknown nature {v!r} (expected: {', '.join(KINDS)})")
+        return value
 
     @model_validator(mode="after")
     def _clean_sub_queries(self) -> "UserScenarioIn":
@@ -1011,10 +1031,13 @@ def create_user_scenario(payload: UserScenarioIn, request: Request = None, lang:
     new_id = "usr-" + str(uuid.uuid4()).replace("-", "")[:12]
     with engine.begin() as conn:
         conn.execute(text("""
-            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip, owner_user_id)
-            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip, :owner_user_id)
+            INSERT INTO user_scenarios (id, name, query, mode, filters, result_count, pinned, folder_id, search_strategy, sub_queries, combinator, owner_email, created_ip, owner_user_id, kind)
+            VALUES (:id, :name, :query, :mode, CAST(:filters AS jsonb), :result_count, :pinned, :folder_id, CAST(:strategy AS jsonb), CAST(:sub_queries AS jsonb), :combinator, :owner_email, :created_ip, :owner_user_id, :kind)
         """), {
             "id": new_id,
+            # A new search is a literature review unless the caller says otherwise: the paid
+            # steps that only serve a forecast wait until the scenario is made predictive.
+            "kind": payload.kind or NEW_SCENARIO_KIND,
             "name": payload.name,
             "query": payload.query,
             "mode": payload.mode,
@@ -1183,8 +1206,12 @@ def delete_user_scenario(scenario_id: str, _: None = Depends(require_api_key)) -
 def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str | None = Query(None),
                         request: Request = None,
                         _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Met à jour le nom, le pin, le mode ou les filtres d'un scénario utilisateur."""
-    _get_user_scenario_or_404(scenario_id)
+    """Met à jour le nom, le pin, le mode ou les filtres d'un scénario utilisateur.
+
+    A review made predictive starts at once the two paid steps its pipeline skipped
+    (`start_predictive_steps`), and the answer says, under `predictive_steps`, what became of
+    each: never silently left out."""
+    before = _get_user_scenario_or_404(scenario_id)
     if payload.folder_id:
         # Le dossier d'un autre utilisateur n'existe pas pour une clé d'utilisateur (404).
         _require_folder_access(request, payload.folder_id)
@@ -1230,8 +1257,85 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
             _launch_full_pipeline(scenario_id, lang=lang, only_if_changed=True)
         except Exception as _e:
             logger.warning(f"auto full-pipeline on patch-pin {scenario_id}: {_e}")
+    # After the pin: a pipeline it started reaches the two steps itself, and says so.
+    predictive = None
+    if payload.kind == KIND_PREDICTIVE and normalise_kind((before or {}).get("kind")) == KIND_REVIEW:
+        predictive = start_predictive_steps(scenario_id, lang)
     row = _get_user_scenario_or_404(scenario_id)
-    return _user_scenario_to_gesica_format(row)
+    out = _user_scenario_to_gesica_format(row)
+    if predictive is not None:
+        out["predictive_steps"] = predictive
+    return out
+
+
+def start_predictive_steps(scenario_id: str, lang: str | None = None) -> dict[str, Any]:
+    """Start the two paid steps a review's pipeline skipped, on its switch to predictive: the
+    variables and model spec, and the recommended actions. Each only when it is missing: what
+    a predictive past produced is kept, as the switch to review kept it.
+
+    Never silently skipped: the answer says what became of each, and the header shows it.
+    `status` is
+    - `started`: at least one of them runs now (`variables` and `actions` each say `started`,
+      `already_running`, `present` or `not_started`, with the job's last error in `reason`);
+    - `present`: both were already there;
+    - `in_pipeline`: a full pipeline runs and has not reached them: it reads the nature at that
+      step and makes them itself;
+    - `waiting`: the relevance threshold is not chosen and the default keeps more papers than
+      the pipeline's paid steps take without one (`enrich_gate`): `reason` says it, and the
+      Variables tab generates them once the threshold is set;
+    - `empty`: no relevant paper to build them on;
+    - `error`: a read failed (`reason`). The switch itself is saved either way."""
+    out: dict[str, Any] = {"status": None, "variables": None, "actions": None, "reason": None}
+    try:
+        gate = pipeline_enrich_gate(scenario_id, "relevant")
+        # A search that runs (its pipeline follows it) or a pipeline that has not reached the
+        # variables reads the nature at that step and makes them itself: starting them here
+        # too would pay twice, on the corpus of before. Unless that step will wait for a
+        # threshold, as it would here: then the answer is `waiting`, not a promise.
+        with _pipeline_jobs_lock:
+            job = _user_scenario_pipeline_jobs.get(scenario_id)
+            pipeline_past_variables = _pipeline_job_active(job) and (
+                ((job or {}).get("steps") or {}).get("variables") or {}).get("status", "pending") != "pending"
+        if _scenario_job_active(scenario_id) and not pipeline_past_variables:
+            if gate["waits"]:
+                return {**out, "status": "waiting", "reason": gate["reason"]}
+            return {**out, "status": "in_pipeline", "variables": "in_pipeline", "actions": "in_pipeline"}
+        if gate["waits"]:
+            return {**out, "status": "waiting", "reason": gate["reason"]}
+        if int(gate.get("relevant") or 0) == 0:
+            return {**out, "status": "empty"}
+        # Lazy: both modules are loaded after this one.
+        from .actions import _ACTIONS_JOBS, _actions_by_lang, _maybe_generate_actions
+        from .variables import generate_scenario_variables
+        lang_norm = _norm_lang(lang) or "fr"
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT variables_json, recommended_actions_json, recommended_actions_lang "
+                "FROM scenario_settings WHERE scenario_id = :sid"), {"sid": scenario_id}).mappings().first()
+        spec = (row or {}).get("variables_json")
+        if isinstance(spec, dict) and spec.get("model_spec"):
+            out["variables"] = "present"
+        else:
+            out["variables"] = generate_scenario_variables(scenario_id, lang=lang_norm).get("status")
+        if row and _actions_by_lang(row["recommended_actions_json"],
+                                    row["recommended_actions_lang"]).get(lang_norm):
+            out["actions"] = "present"
+        elif _maybe_generate_actions(scenario_id, lang=lang_norm):
+            out["actions"] = "started"
+        else:
+            last = _ACTIONS_JOBS.get(f"{scenario_id}:{lang_norm}") or {}
+            out["actions"] = "already_running" if last.get("status") == "running" else "not_started"
+            if out["actions"] == "not_started":
+                out["reason"] = last.get("error")
+        states = (out["variables"], out["actions"])
+        out["status"] = ("present" if states == ("present", "present")
+                         else "started" if any(s in ("started", "already_running") for s in states)
+                         else "not_started")
+    except Exception as e:                                   # noqa: BLE001 - the switch is saved
+        logger.warning(f"start_predictive_steps {scenario_id}: {redact_keys(str(e))}")
+        return {**out, "status": "error", "reason": redact_keys(str(e))[:300]}
+    logger.info(f"Scénario {scenario_id} passé en prédictif : {out}")
+    return out
 
 
 # ── Copie d'un scénario ───────────────────────────────────────────────────────

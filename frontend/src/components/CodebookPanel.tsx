@@ -3,13 +3,14 @@ import { AlertTriangle, ChevronDown, ChevronUp, Download, FileText, Upload } fro
 import { useI18n, currentLang } from "../i18n/LanguageProvider";
 import {
   errorText, addCodebookSynonym, codebookExportUrl, fetchCodebook, fetchCodebookTemplates,
-  fetchUnmappedLabelsUpTo, hasApiKey, importCodebookCsv, loadCodebookTemplate,
+  fetchUnmappedLabelsUpTo, importCodebookCsv, loadCodebookTemplate,
   readCodebookAnnex, resetCodebook, writeCodebook,
 } from "../lib/api";
 import type {
   CodebookProposal, CodebookResponse, CodebookTemplate, UnmappedResponse,
 } from "../lib/api";
 import { mappedShare, nodeOptions } from "../lib/codebook";
+import { useCanWrite } from "../lib/access";
 import { KeyedDownloadLink } from "./KeyedDownloadLink";
 
 // Lignes de la proposition montrées d'un coup. Une annexe de deux cents valeurs se lit,
@@ -43,7 +44,8 @@ export function CodebookPanel({ scenarioId, onChanged }: { scenarioId: string; o
   // Les vocabulaires de départ. Chargés à l'ouverture du panneau seulement : ils ne
   // dépendent pas du scénario, et une revue qui n'ouvre pas le codebook n'en a pas besoin.
   const [templates, setTemplates] = React.useState<CodebookTemplate[] | null>(null);
-  const keyed = hasApiKey();
+  // The codebook is this scenario's: a user key changes its own, a read-only key reads it.
+  const keyed = useCanWrite();
   // How many labels the table lists; a mapping reloads that many, not the first 50.
   const wanted = React.useRef(UNMAPPED_PAGE);
 

@@ -1077,6 +1077,19 @@ class Caller:
     read_only: bool = False
 
 
+#: The three kinds of key the gate knows, as `GET /access/me` names them (`caller_role`).
+ROLE_MASTER, ROLE_USER, ROLE_READ_ONLY = "master", "user", "read_only"
+
+
+def caller_role(caller: Caller) -> str:
+    """The role of a key, as the interface reads it to show only what the key can do: `master`
+    (every route), `user` (the shared library and its own scenarios, read and write) or
+    `read_only` (reads only, `access_refusal`). Pure."""
+    if caller.kind == "master":
+        return ROLE_MASTER
+    return ROLE_READ_ONLY if caller.read_only else ROLE_USER
+
+
 MASTER_CALLER = Caller("master")
 USER_KEY_PREFIX = "lrk_"
 _ACCESS_CACHE_TTL_S = 30.0

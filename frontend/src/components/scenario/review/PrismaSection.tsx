@@ -5,8 +5,9 @@ import { formatDate } from "../../../lib/formatDate";
 import { useCrossEncoderOn } from "../../../lib/crossEncoder";
 import { Database, RefreshCw, Shield, Loader2, BookOpen, Sparkles, ClipboardList, FileText } from "lucide-react";
 import {
-  errorText, fetchScenarioPrisma, retryFailedSources, hasApiKey, type ScenarioPrisma,
+  errorText, fetchScenarioPrisma, retryFailedSources, type ScenarioPrisma,
 } from "../../../lib/api";
+import { useCanWrite } from "../../../lib/access";
 import { ErrorBox, LoadingSpinner, SectionHeader } from "../shared";
 
 // ─── Section: PRISMA ──────────────────────────────────────────────────────────
@@ -130,6 +131,8 @@ function PrismaConnector() {
 
 export function PrismaSection({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
+  // Querying a failed source again writes on this scenario: never offered to a read-only key.
+  const mayWrite = useCanWrite();
   // Le seuil de rerank, même stocké, ne figure pas au PRISMA tant que le cross-encoder est
   // éteint : la porte le lit 0, il ne retire rien.
   const ceOn = useCrossEncoderOn();
@@ -483,7 +486,7 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                   </span>
                 ))}
               </p>
-              {failedSources.length > 0 && hasApiKey() && (
+              {failedSources.length > 0 && mayWrite && (
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"

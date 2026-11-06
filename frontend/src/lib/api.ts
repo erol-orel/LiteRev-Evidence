@@ -3839,6 +3839,19 @@ export interface UserScenario extends GesicaScenario {
   folder_id?: string | null;
   /** The scenario this one is a copy of (`duplicateUserScenario`), or null. */
   duplicated_from?: string | null;
+  /** Only in the answer of a patch that made a review predictive: what became of the two
+   *  steps its pipeline skipped (api/scenarios.py, `start_predictive_steps`). */
+  predictive_steps?: PredictiveSteps;
+}
+
+/** What a switch from review to predictive did about the variables and model spec and the
+ *  recommended actions: each `started`, `already_running`, `present` or `not_started`, or the
+ *  whole held (`in_pipeline`, `waiting` for a chosen threshold, `empty`, `error`). */
+export interface PredictiveSteps {
+  status: "started" | "present" | "in_pipeline" | "waiting" | "empty" | "not_started" | "error";
+  variables: string | null;
+  actions: string | null;
+  reason: string | null;
 }
 
 /** Is this card of the dashboard a user scenario (a search saved as a scenario), rather
@@ -3905,6 +3918,9 @@ export interface UserScenarioCreatePayload {
    *  returned by the upsert keeps its own, which is what protects a review under way. */
   scoring_question?: string | null;
   scoring_question_by?: "model" | "reviewer";
+  /** The nature of a NEW scenario; absent, the server makes it a literature review (since
+   *  6 November 2026). A scenario the creation finds and returns keeps its own. */
+  kind?: ScenarioKind;
 }
 
 export interface PipelineStepStatus {
@@ -4128,8 +4144,10 @@ export async function duplicateUserScenario(
 }
 
 /** What the key in hand may do (`GET /access/me`): a read-only key, the public demo tour's,
- *  is refused every write by the server. */
+ *  is refused every write by the server. `role` names the three kinds of key at once (absent
+ *  from a server older than it: lib/access.ts reads `kind` and `read_only` then). */
 export interface KeyAccess {
+  role?: "master" | "user" | "read_only";
   kind: "master" | "user";
   read_only: boolean;
   name: string | null;

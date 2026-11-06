@@ -9,6 +9,7 @@ import {
   fetchEnrichmentStatus, type EnrichmentStatus, type EnrichmentScope, isUserScenario,
 } from "../../lib/api";
 import { pollJob, type PollHandle } from "../../lib/poll";
+import { useIsKnownNotMaster, useIsMaster } from "../../lib/access";
 import { SectionHeader } from "./shared";
 
 // ─── Section: Enrichissement LLM Batch ────────────────────────────────────────
@@ -20,6 +21,11 @@ const ENRICHMENT_KINDS: EnrichmentKind[] = ["pico", "metadata", "fulltext"];
 
 export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
   const { t } = useI18n();
+  // A batch (POST /pico/extract, /metadata/extract, /fulltext/fetch) is the master key's: the
+  // server refuses it to a user key, even on its own scenario, whose pipeline enriches the
+  // relevant articles by itself. The coverage stays readable by every key.
+  const master = useIsMaster();
+  const notMaster = useIsKnownNotMaster();
   const [status, setStatus] = React.useState<EnrichmentStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = React.useState(false);
   // Les lots tels que le SERVEUR les décrit : ils tournent en arrière-plan, et un lot
@@ -289,6 +295,7 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
               // (et, pour les liens d'accès ouvert, par leur plafond par exécution).
               const n = typeof job.todo === "number" ? Math.min(job.todo, job.cap) : null;
               const isRunning = jobs[job.key]?.status === "running";
+              if (!master) return null;
               return (
                 <button
                   onClick={() => run(job.key)}
@@ -309,6 +316,9 @@ export function EnrichmentSection({ scenarioId }: { scenarioId?: string }) {
           </div>
         ))}
       </div>
+      {notMaster && (
+        <p className="text-[11px] text-muted">{t("scenarioDetail.enrichment.masterOnly")}</p>
+      )}
 
       {/* Résultat dernier job */}
       {lastResult && (

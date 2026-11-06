@@ -5988,10 +5988,12 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
         # ── Variables & Modèle (spec déterministe : outcome, features, algorithme,
         # data_template, paramètres SEIR) - le scénario est « modèle-prêt » d'emblée.
         #
-        # La SEULE étape des onze qui ne serve qu'à un scénario prédictif, et la seule
-        # qui coûte un appel de modèle pour une question qui n'en attend pas. Une revue
-        # de littérature la saute : la décision est prise AVANT la dépense, au lieu
-        # d'être découverte après par les écrans qui refusent ensuite de s'ouvrir.
+        # One of the two steps that only serve a predictive scenario, with the actions below,
+        # and each costs a model call for a question that does not call for one. A literature
+        # review (the nature of every new search since 6 November 2026) skips both: the
+        # decision is taken BEFORE the spend, read once for the two, instead of being found
+        # out afterwards by the screens that then refuse to open. Made predictive later, the
+        # scenario gets both from its switch (`scenarios.start_predictive_steps`).
         # La lecture de la nature est DANS le try de l'étape : elle ouvre une connexion,
         # et une connexion peut échouer. Laissée dehors, son exception remontait au
         # gestionnaire du pipeline entier, qui saute alors non seulement cette étape
@@ -6038,7 +6040,12 @@ def _run_user_scenario_full_pipeline(scenario_id: str, query: str, filters: dict
 
         # ── Actions recommandées (carte du tableau de bord) : générées ICI, dans la
         # langue de l'interface - elles l'étaient à la première ouverture de la carte.
-        if _enrich_waits:
+        # They serve the forecast too: a review skips them, on the nature read above.
+        if not _wants_model:
+            update_step("actions", "skipped",
+                        reason="Revue de littérature : pas d'actions recommandées")
+            logger.info(f"Actions recommandées ignorées pour {scenario_id} : revue de littérature")
+        elif _enrich_waits:
             update_step("actions", "skipped", reason=_WAIT_REASON)
         else:
             try:

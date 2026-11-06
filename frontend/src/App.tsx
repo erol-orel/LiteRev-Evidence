@@ -6,7 +6,7 @@ import type { ActivityItem, UnrankedScoring } from "./lib/api";
 import { useI18n } from "./i18n/LanguageProvider";
 import { stillKept, type Kept } from "./lib/keptFor";
 import {
-  Activity, BarChart2, BookOpen, Cloud, AlertTriangle, RotateCcw, Lock, KeyRound, PlayCircle, X,
+  Activity, BarChart2, BookOpen, Cloud, AlertTriangle, RotateCcw, PlayCircle, X,
 } from "lucide-react";
 import {
   fetchDocumentDetail, fetchGesicaScenarios, fetchCorpusStats, getYearBounds, getReadableExcerpt,
@@ -36,6 +36,8 @@ import {
 } from "./lib/searchText";
 import type { DetailView, SearchResult, SearchSort } from "./types/search";
 import { AccessKeyScreen } from "./components/AccessKeyScreen";
+import { AccessKeyButton } from "./components/AccessKeyButton";
+import { forgetKeyAccess, loadKeyAccess, useIsReadOnly } from "./lib/access";
 import { Backdrop } from "./components/Backdrop";
 import { moveFocusAmongTabs } from "./lib/a11y";
 import { useEscape } from "./lib/useEscape";
@@ -52,7 +54,7 @@ import { SubQueriesPanel } from "./components/search/SubQueriesPanel";
 // et partent désormais avec la recherche (yearBoundsFilter).
 
 // The pages a visitor of the search page may never open are loaded when first opened (audit
-// A0-09, A9-22): the Corpus page, the field data, and, from the Scenarios page, the page of a
+// A0-09, A9-22): the Library page, the field data, and, from the Scenarios page, the page of a
 // scenario. The search page and the scenario list stay in the entry chunk. While a page loads,
 // its place shows what the page itself shows while it reads its data.
 const StatsView = lazy(() => import("./components/StatsView").then((m) => ({ default: m.StatsView })));
@@ -109,6 +111,9 @@ const APP_TABS: readonly AppTab[] = ["search", "scenarios", "stats", "terrain"];
 
 export default function App() {
   const { t, lang, setLang } = useI18n();
+  // A key the server has said only reads may not start a search: the button says so rather
+  // than answer with the refusal. Not before the server has answered.
+  const searchReadOnly = useIsReadOnly();
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     // Un `?scenario=` entrant (email, lien partagé) implique l'onglet Scénarios : c'est
     // le seul où la page de détail est montée.
@@ -135,23 +140,23 @@ export default function App() {
     globalThis.addEventListener(ACCESS_KEY_REFUSED_EVENT, onRefused);
     return () => globalThis.removeEventListener(ACCESS_KEY_REFUSED_EVENT, onRefused);
   }, []);
+  // What the key may do (master, user, read-only), read once at start-up: every button that
+  // writes reads the answer (lib/access.ts), and the header names the kind of key.
+  useEffect(() => {
+    if (apiKeySet) void loadKeyAccess();
+  }, [apiKeySet]);
   // La vidéo de démonstration, ouverte depuis l'en-tête.
   const [showDemo, setShowDemo] = useState(false);
   // The length of the video being played, read from the file itself once it has loaded:
   // the title never announces a length the file does not have.
   const [demoMinutes, setDemoMinutes] = useState<number | null>(null);
-  const handleManageApiKey = () => {
-    if (apiKeySet) {
-      if (window.confirm(t("header.removeKeyConfirm"))) {
-        clearApiKey();
-        setApiKeySet(false);
-      }
-      return;
-    }
-    const entered = window.prompt(t("header.setKeyPrompt"));
-    if (entered === null) return;
-    setApiKey(entered);
-    setApiKeySet(hasApiKey());
+  // Inside the app a key is always set (the access key screen stands in front otherwise): the
+  // header's key button only removes it, and the screen then asks for one again.
+  const handleRemoveApiKey = () => {
+    if (!window.confirm(t("header.removeKeyConfirm"))) return;
+    clearApiKey();
+    forgetKeyAccess();
+    setApiKeySet(false);
   };
   // Ticked by default (5 November 2026): unticked, a new search read only LiteRev's own
   // library and no database, without a word, and a systematic review needs the databases.
@@ -1256,19 +1261,7 @@ export default function App() {
                 ))}
               </div>
               <ThemeSwitch />
-              <button
-                type="button"
-                onClick={handleManageApiKey}
-                title={apiKeySet ? t("header.adminKeyActiveTooltip") : t("header.adminKeySetTooltip")}
-                className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
-                  apiKeySet
-                    ? "border-brand-500/40 bg-brand-700/30 text-brand-200 hover:bg-brand-700/50"
-                    : "border-white/10 bg-white/5 text-white/50 hover:text-white hover:bg-white/10"
-                }`}
-              >
-                {apiKeySet ? <KeyRound size={13} /> : <Lock size={13} />}
-                {apiKeySet ? t("header.adminKeyActive") : t("header.readOnly")}
-              </button>
+              <AccessKeyButton onRemove={handleRemoveApiKey} />
               <img src="/logo.jpg" alt="LiteRev arbre" className="h-20 w-20 rounded-2xl object-cover shadow-xl opacity-90" />
             </div>
           </div>
@@ -1571,12 +1564,16 @@ export default function App() {
                     id="search-btn"
                     type="button"
                     onClick={handleSearch}
-                    disabled={loading}
+                    disabled={loading || searchReadOnly}
+                    title={searchReadOnly ? t("search.readOnlyNote") : undefined}
                     className="min-h-14 rounded-2xl bg-brand-400 px-6 font-semibold text-forest-950 transition hover:bg-brand-300 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {loading ? t("search.searching") : t("search.searchButton")}
                   </button>
                 </div>
+                {searchReadOnly && (
+                  <p className="text-xs text-muted">{t("search.readOnlyNote")}</p>
+                )}
 
                 {/* Chip type détecté (parité avec les sous-requêtes) : auto → Booléen → Naturel */}
                 {query.trim() && (() => {

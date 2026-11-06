@@ -229,6 +229,13 @@ erDiagram
   knowledge-graph caches are rebuilt at each corpus build and otherwise kept for
   30 days (`VIZ_CACHE_TTL_S`), not 24 h: an expiry only re-ran a 40 s computation
   in front of the user the day after the build.
+- **A search makes a literature review (6 November 2026).** `POST /user-scenarios` writes
+  `kind = 'review'` on the scenario it creates (`scenario_store.NEW_SCENARIO_KIND`); NULL, the
+  nature of every scenario made before, still reads predictive, and a search run again keeps
+  the nature of the scenario it finds. A review's pipeline skips the two steps that only serve
+  a forecast, the variables and model specification and the recommended actions. `PATCH
+  /user-scenarios/{id}` with `kind: predictive` on a review starts both
+  (`scenarios.start_predictive_steps`) and says under `predictive_steps` what became of each.
 - **A re-run does not ask the sources again.** Each fetcher's answer to a query
   (the documents it linked, with their source and Boolean-native flag) is kept in
   `source_query_cache` when its paging went to the end without error, keyed by
@@ -774,8 +781,8 @@ A lean React 19 + Vite + TypeScript + Tailwind SPA. Deliberately minimal: **no
 router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
 **hand-rolled i18n** (no i18n dependency). The shell, its header and the search page are
 `frontend/src/App.tsx` (about 1,800 lines), with the search page's results, progress and
-sub-queries in `frontend/src/components/search/`; the Scenarios and Corpus pages have a module
-each.
+sub-queries in `frontend/src/components/search/`; the Scenarios and Library pages have a module
+each (the Library, `?tab=stats`, was called Corpus until 6 November 2026).
 The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 500
 lines), over one module per tab and section under `frontend/src/components/scenario/`, the
 largest `frontend/src/components/scenario/review/CorpusSection.tsx` (about 1,200 lines), with
@@ -819,7 +826,7 @@ graph TD
   module under `components/scenario/` (`review/`, `evidence/`, `viz/`, `model/`, and one
   file for each tab of one section).
 - **Code splitting (WP-37, audit A0-09, A9-22).** The entry chunk holds the shell, the
-  search page and the scenario list, about 190 kB where it was 996 kB. The Corpus page, the
+  search page and the scenario list, about 190 kB where it was 996 kB. The Library page, the
   field data, the scenario page and its predictive tab are `React.lazy` chunks, fetched when
   first opened behind a `Suspense` that shows the page's own loading state; a review scenario
   never fetches the predictive tab. The two locale dictionaries are a chunk of their own,

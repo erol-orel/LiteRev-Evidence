@@ -7,8 +7,9 @@ import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
 import { Brain, Layers, RotateCcw, Info } from "lucide-react";
 import {
   errorText, fetchScenarioClustering, fetchScenarioClusteringStatus, projectionNote,
-  exportClusterArticles, hasApiKey, type ScenarioClustering, type ClusterResult, type ClusterPoint,
+  exportClusterArticles, type ScenarioClustering, type ClusterResult, type ClusterPoint,
 } from "../../../lib/api";
+import { useCanWrite } from "../../../lib/access";
 import { pollJob, type PollHandle } from "../../../lib/poll";
 import { getClusterColor } from "../palettes";
 import { ArticleIdChip } from "../../ArticleIdChip";
@@ -21,6 +22,7 @@ export function ClusteringSection({ scenarioId }: { scenarioId: string }) {
   // `lang` est une dépendance du chargement : les résumés de clusters sont servis dans
   // la langue demandée (régénérés côté serveur si le cache est dans l'autre langue).
   const { t, lang } = useI18n();
+  const mayWrite = useCanWrite();
   const [data, setData] = useState<ScenarioClustering | null>(null);
   const [loading, setLoading] = useState(false);
   const [polling, setPolling] = useState(false);
@@ -119,12 +121,12 @@ export function ClusteringSection({ scenarioId }: { scenarioId: string }) {
           title={t("scenarioDetail.clustering.title")}
           subtitle={t("scenarioDetail.clustering.subtitle")}
         />
-        {/* A forced computation pays the cluster summaries again: the server asks the key
-            for it, and the button is off without one. */}
+        {/* A forced computation pays the cluster summaries again: a read-only key is refused
+            it, and the button is off for one. */}
         <button
           onClick={() => load(true)}
-          disabled={loading || polling || !hasApiKey()}
-          title={hasApiKey() ? undefined : t("scenarioDetail.clustering.needsKey")}
+          disabled={loading || polling || !mayWrite}
+          title={mayWrite ? undefined : t("scenarioDetail.clustering.needsKey")}
           className="flex items-center gap-1.5 rounded-xl border border-brand-500/20 bg-brand-500/10 px-3 py-1.5 text-xs text-brand-300 hover:bg-brand-500/20 transition disabled:opacity-50"
         >
           <RotateCcw size={11} className={loading ? "animate-spin" : ""} />
