@@ -178,8 +178,9 @@ describe("the URL says where one is", () => {
     stubApi();
     window.history.replaceState({}, "", `/?scenario=${SCENARIO.id}`);
     const first = showApp();
-    // The scenario's page is open (here on its error, the detail read answering 404).
-    await screen.findByText(en.scenarioDetail.page.backToScenarios);
+    // The scenario's page is open (here on its error, the detail read answering 404). The whole
+    // shell renders first and the page is loaded lazily: the default second is short for it.
+    await screen.findByText(en.scenarioDetail.page.backToScenarios, {}, { timeout: 5000 });
     expect(new URLSearchParams(window.location.search).get("scenario")).toBe(SCENARIO.id);
     fireEvent.click(tab(en.nav.search));
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("scenario")).toBeNull());
