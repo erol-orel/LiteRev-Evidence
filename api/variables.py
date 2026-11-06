@@ -14,7 +14,7 @@ from fastapi import Depends, Query, Request
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
-                   engine, logger, may_spend, require_api_key, register_job_registry)
+                   engine, logger, may_spend, require_api_key, register_job_registry, asked_lang, TwoLanguageError)
 from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
 from .gesica import _get_scenario_name
@@ -1502,7 +1502,8 @@ Retourne UNIQUEMENT le JSON valide."""
                 _raw, _cut = _c.content, True
             variables = _loads_lenient(_raw, report=_parse)
             if not variables:
-                raise ValueError("Réponse LLM (variables) vide ou illisible même après réparation.")
+                raise TwoLanguageError("The model's answer (variables) is empty or unreadable, even repaired.",
+                                       "Réponse LLM (variables) vide ou illisible même après réparation.")
 
             # Paramètres épidémiologiques : extraction CIBLÉE sur les articles du corpus
             # qui les MESURENT (les 25 plus pertinents n'en rapportent presque jamais).
@@ -1629,7 +1630,8 @@ Retourne UNIQUEMENT le JSON valide."""
 
     except Exception as e:
         logger.error(f"Variables generation {scenario_id}: {e}", exc_info=True)
-        return {"error": str(e)}
+        # A job has no request: the language is the one the generation was asked in.
+        return {"error": _msg(lang, e.fr, e.en) if isinstance(e, TwoLanguageError) else str(e)}
 
 
 def _detect_variables_lang(variables: dict) -> str:
@@ -2188,9 +2190,12 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
     if row and row["variables_json"]:
         # Affichage localisé (traduction non destructive mise en cache par langue) :
         # le contenu fonctionnel (machine_name, model_spec) reste celui de variables_json.
-        result = dict(_get_localized_variables(
+        # The bands of an outcome template carry their two labels: shown in the language asked.
+        import outcome_templates
+        result = dict(outcome_templates.localize_bands(_get_localized_variables(
             scenario_id, lang, base_variables=dict(row["variables_json"]),
-            variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")))
+            variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")),
+            lang or asked_lang()))
         result["_validated"] = row["variables_validated"]
         result["_generated_at"] = row["variables_generated_at"].isoformat() if row["variables_generated_at"] else None
         return result
@@ -2212,7 +2217,8 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
     # une boucle de regénération quand la génération échoue de façon persistante).
     _vj = _VARIABLES_GENERATION_JOBS.get(scenario_id, {})
     if _vj.get("status") == "error":
-        return {"status": "error", "message": _vj.get("error", "Échec de la génération des variables.")}
+        return {"status": "error", "message": _vj.get("error") or _msg(
+            lang, "Échec de la génération des variables.", "The variables could not be generated.")}
 
     # ── Un GET ne DÉPENSE pas ───────────────────────────────────────────────
     # Cette lecture appelait `generate_scenario_variables`, pourtant déclaré avec

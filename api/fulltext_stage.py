@@ -33,7 +33,7 @@ from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key
+from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key, say
 from .double_blind import (_kappa_stats, _learning, _normalise_reviewer_code,
                            _reviewer_index_for_code, _reviewer_index_lookup, _write_ars_screening)
 from .scenario_store import (_get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
@@ -127,13 +127,15 @@ def fulltext_reason(code: str | None, other: str | None = None) -> str:
     PURE but for the refusal."""
     code = (code or "").strip().lower()
     if code not in FULLTEXT_REASONS:
-        raise HTTPException(status_code=422, detail=(
-            "A full-text exclusion names its reason, one of " + ", ".join(FULLTEXT_REASONS)))
+        raise HTTPException(status_code=422, detail=say(
+            "A full-text exclusion names its reason, one of " + ", ".join(FULLTEXT_REASONS),
+            "Une exclusion en texte intégral nomme sa raison, parmi " + ", ".join(FULLTEXT_REASONS)))
     if code != "other":
         return code
     note = " ".join((other or "").split())[:_OTHER_MAX_CHARS]
     if not note:
-        raise HTTPException(status_code=422, detail="The reason 'other' needs its text (reason_text).")
+        raise HTTPException(status_code=422, detail=say("The reason 'other' needs its text (reason_text).",
+                                                        "La raison « other » demande son texte (reason_text)."))
     return f"other: {note}"
 
 
@@ -197,7 +199,8 @@ def submit_fulltext_vote(
     stage. Two votes that agree decide the record; an exclusion names its reason."""
     _get_user_scenario_or_404(scenario_id)
     if payload.status not in ("included", "excluded"):
-        raise HTTPException(status_code=422, detail="status must be included or excluded")
+        raise HTTPException(status_code=422, detail=say("status must be included or excluded",
+                                                        "status doit être included ou excluded"))
     reason = fulltext_reason(payload.reason, payload.reason_text) if payload.status == "excluded" else None
     code = _normalise_reviewer_code(payload.reviewer_code)
     by = actor_of(request)
@@ -210,9 +213,11 @@ def submit_fulltext_vote(
             WHERE ars.scenario_id = :sid AND ars.document_id = :doc AND {fulltext_population_sql()}
         """), params).first()
         if not inside:
-            raise HTTPException(status_code=409, detail=(
+            raise HTTPException(status_code=409, detail=say(
                 "This record is not in the full-text stage: only a record retained at title "
-                "and abstract (its decision is included) is read in full."))
+                "and abstract (its decision is included) is read in full.",
+                "Cet article n'est pas à l'étape du texte intégral : seul un article retenu sur "
+                "titre et résumé (sa décision est included) se lit en entier."))
         reviewer = _reviewer_index_for_code(conn, scenario_id, code)
         col = f"reviewer_{reviewer}"
         conn.execute(text("INSERT INTO fulltext_screening (scenario_id, document_id) VALUES (:sid, :doc)"
@@ -224,9 +229,11 @@ def submit_fulltext_vote(
             RETURNING reviewer_1_status, reviewer_2_status, reviewer_1_reason, reviewer_2_reason
         """), {**params, "status": payload.status, "reason": reason, "by": by}).mappings().first()
         if row is None:
-            raise HTTPException(status_code=409, detail=(
+            raise HTTPException(status_code=409, detail=say(
                 f"Reviewer {reviewer} ({code}) has already voted on this record at full text; "
-                "a disagreement is settled by the arbitration."))
+                "a disagreement is settled by the arbitration.",
+                f"Le relecteur {reviewer} ({code}) a déjà voté sur cet article en texte intégral ; "
+                "un désaccord se tranche par l'arbitrage."))
         r1, r2 = row["reviewer_1_status"], row["reviewer_2_status"]
         agreement = (r1 == r2) if (r1 and r2) else None
         if agreement:
@@ -256,7 +263,8 @@ def resolve_fulltext_conflict(
     for an exclusion. Only a conflict is arbitrated (two votes that differ)."""
     _get_user_scenario_or_404(scenario_id)
     if final_status not in ("included", "excluded"):
-        raise HTTPException(status_code=422, detail="final_status must be included or excluded")
+        raise HTTPException(status_code=422, detail=say("final_status must be included or excluded",
+                                                        "final_status doit être included ou excluded"))
     stored = fulltext_reason(reason, reason_text) if final_status == "excluded" else None
     with engine.begin() as conn:
         row = conn.execute(text("""
@@ -264,12 +272,15 @@ def resolve_fulltext_conflict(
             WHERE scenario_id = :sid AND document_id = :doc FOR UPDATE
         """), {"sid": scenario_id, "doc": article_id}).first()
         if row is None or not (row[0] and row[1]) or row[0] == row[1]:
-            raise HTTPException(status_code=409, detail=(
-                "No full-text conflict on this record: an arbitration settles two votes that differ."))
+            raise HTTPException(status_code=409, detail=say(
+                "No full-text conflict on this record: an arbitration settles two votes that differ.",
+                "Pas de conflit en texte intégral sur cet article : un arbitrage tranche deux "
+                "votes qui diffèrent."))
         if row[2] is not None:
             # Arbitrated once: a second arbitration would have to put back what the first
             # one's exclusion replaced on the link. It is refused instead.
-            raise HTTPException(status_code=409, detail="This full-text conflict is already arbitrated.")
+            raise HTTPException(status_code=409, detail=say("This full-text conflict is already arbitrated.",
+                                                            "Ce conflit en texte intégral est déjà arbitré."))
         _decide(conn, scenario_id, article_id, final_status, stored, arbitrator_notes,
                 actor_of(request), resolved=True)
     if final_status == "excluded":

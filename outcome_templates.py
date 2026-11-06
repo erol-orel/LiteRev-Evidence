@@ -48,10 +48,14 @@ TEMPLATES: list[dict[str, Any]] = [
             {"name": "Admissions (24 h)", "machine_name": "admissions", "dtype": "int"},
             {"name": "Sorties (24 h)", "machine_name": "discharges", "dtype": "int"},
         ],
+        # `label` is the French one, as stored before; `label_fr` and `label_en` let the
+        # monitor and the Variables tab show the band in the interface's language
+        # (`band_label`, `localize_bands`).
         "alert_thresholds": {
-            "green": {"range": "< 85", "label": "Normal"},
-            "orange": {"range": "85–95", "label": "Tendu"},
-            "red": {"range": "> 95", "label": "Saturation"},
+            "green": {"range": "< 85", "label": "Normal", "label_fr": "Normal", "label_en": "Normal"},
+            "orange": {"range": "85–95", "label": "Tendu", "label_fr": "Tendu", "label_en": "Strained"},
+            "red": {"range": "> 95", "label": "Saturation", "label_fr": "Saturation",
+                    "label_en": "Saturated"},
         },
     },
     {
@@ -115,6 +119,30 @@ def as_list(lang: str | None = None) -> list[dict]:
         }
         for t in TEMPLATES
     ]
+
+
+def band_label(band: Any, lang: str | None) -> str | None:
+    """The label of one alert band in `lang`: its `label_en` or `label_fr` when it carries
+    them (a template's band), else its `label` as stored (a band the model wrote, which the
+    variables' translation renders)."""
+    if not isinstance(band, dict):
+        return None
+    own = band.get("label_en" if _english(lang) else "label_fr")
+    return own if isinstance(own, str) and own else band.get("label")
+
+
+def localize_bands(variables: Any, lang: str | None) -> Any:
+    """`variables` with each alert band's `label` in `lang`, where the band carries its two
+    labels. The same object when no band does, or when no language is named."""
+    bands = variables.get("alert_thresholds") if isinstance(variables, dict) else None
+    if not lang or not isinstance(bands, dict) or not any(
+            isinstance(b, dict) and ("label_en" in b or "label_fr" in b) for b in bands.values()):
+        return variables
+    out = dict(variables)
+    out["alert_thresholds"] = {
+        level: ({**band, "label": band_label(band, lang)} if isinstance(band, dict) else band)
+        for level, band in bands.items()}
+    return out
 
 
 def get(template_id: str) -> dict | None:

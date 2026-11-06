@@ -51,7 +51,7 @@ from .codebook import (annotate, asked_variable_keys, codebook_prompt, get_codeb
                        get_index, normalise, sheet_key)
 from .diseases import disease_key
 from .core import (_env_int, _is_openai_quota_error, _openai_pause_reason, _pause_after_llm_error, app,
-                   engine, logger, redact_keys, require_api_key, register_job_registry)
+                   engine, logger, redact_keys, require_api_key, register_job_registry, say)
 from .extraction_review import load_reviews, overlay, overlay_annotated
 from .geography import geography, get_nuts_index, resolve_location
 from .pico_map import ARTICLES_ARE_DATA
@@ -3199,7 +3199,9 @@ def reverify_scenario_quotes(scenario_id: str, _: None = Depends(require_api_key
     _get_user_scenario_or_404(scenario_id)
     with _jobs_lock:
         if _jobs.get(scenario_id, {}).get("running"):
-            raise HTTPException(status_code=409, detail="An extraction run is in progress: re-check the quotes when it ends.")
+            raise HTTPException(status_code=409, detail=say(
+                "An extraction run is in progress: re-check the quotes when it ends.",
+                "Une extraction est en cours : revérifiez les citations quand elle aura fini."))
     return reverify_quotes(scenario_id)
 
 
@@ -3253,7 +3255,8 @@ def get_article_text_window(scenario_id: str, article_id: int, quote: str | None
             WHERE ars.scenario_id = :sid AND d.id = :id
         """), {"sid": scenario_id, "id": article_id}).mappings().first()
         if not row:
-            raise HTTPException(status_code=404, detail="Article not in this scenario.")
+            raise HTTPException(status_code=404, detail=say("Article not in this scenario.",
+                                                        "Article absent de ce scénario."))
         body, source, truncated = _article_text(conn, dict(row))
     hit = locate_quote(body, quote)
     if hit:
@@ -3374,7 +3377,8 @@ def get_article_extraction(scenario_id: str, article_id: int) -> dict[str, Any]:
             WHERE ars.scenario_id = :sid AND d.id = :id
         """), {"sid": scenario_id, "id": article_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="Article not in this scenario.")
+        raise HTTPException(status_code=404, detail=say("Article not in this scenario.",
+                                                        "Article absent de ce scénario."))
     ex = row["extraction_json"]
     stale: list[dict] = []
     if isinstance(ex, dict) and isinstance(ex.get("observations"), list):

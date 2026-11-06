@@ -17,7 +17,7 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import text
 
 from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
-                   require_api_key, register_job_registry)
+                   require_api_key, register_job_registry, say)
 from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_update_params
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
@@ -362,7 +362,8 @@ def _scope(scope: Optional[str]) -> str:
     if value not in SCOPES:
         raise HTTPException(
             status_code=400,
-            detail=f"Portée inconnue : {scope!r} (attendu : {', '.join(SCOPES)})")
+            detail=say(f"Unknown scope: {scope!r} (expected: {', '.join(SCOPES)})",
+                       f"Portée inconnue : {scope!r} (attendu : {', '.join(SCOPES)})"))
     return value
 
 
@@ -398,7 +399,8 @@ def extract_pico_batch(
     scope = _scope(scope)
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
 
     # Les articles que le lot prend : LA règle (`pico_todo_sql`), celle du panneau.
     with engine.connect() as conn:
@@ -435,7 +437,8 @@ def extract_pico_batch(
         _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pico_batch")
         counts = run_pico_rows(rows, _client, label="PICO batch", watch=watch, progress=progress)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}") from e
+        raise HTTPException(status_code=500, detail=say(f"The batch call to the model failed: {e}",
+                                                        f"Erreur LLM batch : {e}")) from e
 
     extracted = counts["done"]
     skipped = counts["skipped"] + counts["busy"]
@@ -468,7 +471,8 @@ def extract_metadata_batch(
     scope = _scope(scope)
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
 
     # Ce que la ligne sait déjà entre dans le score : année, citations, accès ouvert, et
     # le devis ou l'effectif qu'une extraction précédente aurait laissés. Les articles pris :
@@ -527,7 +531,8 @@ def extract_metadata_batch(
             else:
                 errors += 1
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}") from e
+        raise HTTPException(status_code=500, detail=say(f"The batch call to the model failed: {e}",
+                                                        f"Erreur LLM batch : {e}")) from e
 
     return {
         "extracted": extracted,
@@ -1052,11 +1057,12 @@ def start_enrichment_batch(kind: str, scenario_id: Optional[str], limit: Optiona
     `retry_recent` (texte intégral seulement) : redemander aussi les articles cherchés il
     y a moins de FULLTEXT_RECHECK_AFTER_S."""
     if kind not in ENRICHMENT_KINDS:
-        raise HTTPException(status_code=400, detail=f"Lot inconnu : {kind!r}")
+        raise HTTPException(status_code=400, detail=say(f"Unknown batch: {kind!r}", f"Lot inconnu : {kind!r}"))
     scope_v = _scope(scope)
     lim = int(limit) if limit and int(limit) > 0 else None
     if kind != "fulltext" and not os.getenv("OPENAI_API_KEY"):
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
     worker = _batch_worker(kind)
     # Passé au lot seulement quand on le demande : les autres lots ne le connaissent pas.
     opts: dict[str, Any] = {"retry_recent": True} if (kind == "fulltext" and retry_recent) else {}

@@ -31,7 +31,7 @@ from fastapi import Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy import text
 
-from .core import actor_of, app, engine, logger, require_api_key
+from .core import TwoLanguageError, actor_of, app, engine, logger, require_api_key, say
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
 
@@ -341,8 +341,9 @@ def codebook_template(key: str) -> list[dict[str, Any]]:
     """The nodes of one starter, validated. Raises ValueError on an unknown key."""
     spec = next((t for t in TEMPLATES if t["key"] == key), None)
     if spec is None:
-        raise ValueError(f"unknown codebook template {key!r}; "
-                         f"available: {', '.join(t['key'] for t in TEMPLATES)}")
+        known = ", ".join(t["key"] for t in TEMPLATES)
+        raise TwoLanguageError(f"unknown codebook template {key!r}; available: {known}",
+                               f"modèle de codebook inconnu {key!r} ; disponibles : {known}")
     return validate_nodes([dict(n) for n in spec["builder"]()])
 
 
@@ -368,15 +369,18 @@ def template_list(lang: str = "en") -> list[dict[str, Any]]:
 # ─────────────────────────────────────────────────────────────────────────────
 def _clean_node(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
-        raise ValueError("a codebook node must be an object")
+        raise TwoLanguageError("a codebook node must be an object",
+                               "un nœud du codebook doit être un objet")
     sheet = sheet_key(raw.get("sheet"))
     if sheet is None:
-        raise ValueError(f"unknown sheet {raw.get('sheet')!r}; use one of {', '.join(CODEBOOK_SHEETS)}")
+        raise TwoLanguageError(
+            f"unknown sheet {raw.get('sheet')!r}; use one of {', '.join(CODEBOOK_SHEETS)}",
+            f"feuille inconnue {raw.get('sheet')!r} ; utilisez l'une de {', '.join(CODEBOOK_SHEETS)}")
     l1, l2, l3 = (key_slug(raw.get(k)) or None for k in ("l1", "l2", "l3"))
     if not l1:
-        raise ValueError("level 1 is required")
+        raise TwoLanguageError("level 1 is required", "le niveau 1 est requis")
     if l3 and not l2:
-        raise ValueError("level 3 needs level 2")
+        raise TwoLanguageError("level 3 needs level 2", "le niveau 3 demande le niveau 2")
     syn_in = raw.get("synonyms") or []
     if isinstance(syn_in, str):
         syn_in = re.split(r"[|;]", syn_in)
@@ -387,8 +391,12 @@ def _clean_node(raw: Any) -> dict[str, Any]:
             syn.append(c)
     if len(syn) > _MAX_SYNONYMS:
         # Refused, not cut: the import kept the first 40 and dropped the rest without a word.
-        raise ValueError(f"{sheet} > {l1}" + (f" > {l2}" if l2 else "") + f" has {len(syn)} distinct "
-                         f"synonyms; the maximum is {_MAX_SYNONYMS}. Split the node or merge synonyms.")
+        node = f"{sheet} > {l1}" + (f" > {l2}" if l2 else "")
+        raise TwoLanguageError(
+            f"{node} has {len(syn)} distinct synonyms; the maximum is {_MAX_SYNONYMS}. "
+            "Split the node or merge synonyms.",
+            f"{node} a {len(syn)} synonymes distincts ; le maximum est {_MAX_SYNONYMS}. "
+            "Scindez le nœud ou fusionnez des synonymes.")
     return {"sheet": sheet, "l1": l1, "l2": l2, "l3": l3, "synonyms": syn,
             "label_en": (str(raw.get("label_en") or "").strip()[:120] or None),
             "label_fr": (str(raw.get("label_fr") or "").strip()[:120] or None)}
@@ -397,19 +405,22 @@ def _clean_node(raw: Any) -> dict[str, Any]:
 def validate_nodes(nodes: Any) -> list[dict[str, Any]]:
     """The nodes, cleaned. Raises ValueError with a message a person can act on."""
     if not isinstance(nodes, list) or not nodes:
-        raise ValueError("the codebook needs at least one node")
+        raise TwoLanguageError("the codebook needs at least one node",
+                               "le codebook demande au moins un nœud")
     if len(nodes) > _MAX_NODES:
-        raise ValueError(f"too many nodes (maximum {_MAX_NODES})")
+        raise TwoLanguageError(f"too many nodes (maximum {_MAX_NODES})",
+                               f"trop de nœuds (maximum {_MAX_NODES})")
     out, seen = [], set()
     for i, raw in enumerate(nodes, 1):
         try:
             n = _clean_node(raw)
         except ValueError as e:
-            raise ValueError(f"node {i}: {e}") from None
+            why_en, why_fr = (e.en, e.fr) if isinstance(e, TwoLanguageError) else (str(e), str(e))
+            raise TwoLanguageError(f"node {i}: {why_en}", f"nœud {i} : {why_fr}") from None
         key = (n["sheet"], n["l1"], n["l2"], n["l3"])
         if key in seen:
-            raise ValueError(f"node {i}: duplicate of {n['sheet']} > {n['l1']}"
-                             + (f" > {n['l2']}" if n["l2"] else ""))
+            twin = f"{n['sheet']} > {n['l1']}" + (f" > {n['l2']}" if n["l2"] else "")
+            raise TwoLanguageError(f"node {i}: duplicate of {twin}", f"nœud {i} : doublon de {twin}")
         seen.add(key)
         out.append(n)
     return out
@@ -455,7 +466,7 @@ def parse_codebook_csv(content: str) -> list[dict[str, Any]]:
     synonyms (separated by | or ;), label_en, label_fr. Headers are matched loosely."""
     reader = csv.DictReader(io.StringIO(content.lstrip("﻿")))
     if not reader.fieldnames:
-        raise ValueError("the file has no header row")
+        raise TwoLanguageError("the file has no header row", "le fichier n'a pas de ligne d'en-tête")
     cols = {re.sub(r"[^a-z0-9]", "", f.lower()): f for f in reader.fieldnames}
 
     def pick(row: dict, *names: str) -> str:
@@ -465,7 +476,8 @@ def parse_codebook_csv(content: str) -> list[dict[str, Any]]:
         return ""
 
     if "sheet" not in cols or not ({"level1", "l1"} & set(cols)):
-        raise ValueError("the file needs at least the columns: sheet, level1")
+        raise TwoLanguageError("the file needs at least the columns: sheet, level1",
+                               "le fichier demande au moins les colonnes : sheet, level1")
     nodes = []
     for row in reader:
         if not any((v or "").strip() for v in row.values()):
@@ -881,17 +893,22 @@ def add_synonym(scenario_id: str, payload: dict[str, Any], request: Request = No
     l1, l2 = key_slug(payload.get("l1")) or None, key_slug(payload.get("l2")) or None
     label = clean_label(payload.get("label"))
     if sheet is None or not l1 or not label:
-        raise HTTPException(status_code=422, detail="sheet, l1 and label are required")
+        raise HTTPException(status_code=422, detail=say("sheet, l1 and label are required",
+                                                        "sheet, l1 et label sont requis"))
     cb = get_codebook(scenario_id)
     target = next((n for n in cb["nodes"] if n["sheet"] == sheet and n["l1"] == l1 and n.get("l2") == l2), None)
     if target is None:
-        raise HTTPException(status_code=404, detail="no such node in the codebook: add it first")
+        raise HTTPException(status_code=404, detail=say("no such node in the codebook: add it first",
+                                                        "ce nœud n'est pas dans le codebook : ajoutez-le d'abord"))
     if label not in target["synonyms"]:
         if len(target["synonyms"]) >= _MAX_SYNONYMS:
             # Said, not stored: the label used to be appended then cut off, with a 200.
-            raise HTTPException(status_code=422, detail=(
-                f"{sheet} > {l1}" + (f" > {l2}" if l2 else "") + f" already has {_MAX_SYNONYMS} synonyms, "
-                f"the maximum: '{label}' was not added. Split the node, or remove a synonym first."))
+            node = f"{sheet} > {l1}" + (f" > {l2}" if l2 else "")
+            raise HTTPException(status_code=422, detail=say(
+                f"{node} already has {_MAX_SYNONYMS} synonyms, the maximum: '{label}' was not "
+                "added. Split the node, or remove a synonym first.",
+                f"{node} a déjà {_MAX_SYNONYMS} synonymes, le maximum : « {label} » n'a pas été "
+                "ajouté. Scindez le nœud, ou retirez d'abord un synonyme."))
         target["synonyms"] = target["synonyms"] + [label]
     _store(scenario_id, cb["nodes"], by=actor_of(request))
     return {"scenario_id": scenario_id, "source": "custom", "node": {"sheet": sheet, "l1": l1, "l2": l2},

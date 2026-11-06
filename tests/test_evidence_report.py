@@ -356,6 +356,9 @@ def test_the_report_refuses_to_generate_a_brief_it_does_not_have(db_conn):
     try:
         got = TestClient(main.app).get(f"/user-scenarios/{SID}/evidence-report").json()
         assert got["status"] == "no_brief"
+        assert "it does not write one" in got["message"]
+        got = TestClient(main.app).get(f"/user-scenarios/{SID}/evidence-report",
+                                       headers={"X-LiteRev-Lang": "fr"}).json()
         assert "il n'en produit pas" in got["message"]
     finally:
         _cleanup(db_conn)

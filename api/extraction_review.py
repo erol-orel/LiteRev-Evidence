@@ -34,7 +34,8 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy import text
 
 from .codebook import CODEBOOK_SHEETS, annotate, clean_label, get_index
-from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key
+from .core import (TwoLanguageError, actor_name_sql, actor_of, app, engine, logger, require_api_key,
+                   say)
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
 from .schema_boot import _exec_ddl_isolated
@@ -135,9 +136,9 @@ def _num(v: Any) -> float | int | None:
     try:
         f = float(str(v).strip().replace(",", ".")) if not isinstance(v, (int, float)) else float(v)
     except ValueError:
-        raise ValueError(f"{v!r} is not a number") from None
+        raise TwoLanguageError(f"{v!r} is not a number", f"{v!r} n'est pas un nombre") from None
     if f != f or f in (float("inf"), float("-inf")):
-        raise ValueError(f"{v!r} is not a number")
+        raise TwoLanguageError(f"{v!r} is not a number", f"{v!r} n'est pas un nombre")
     return int(f) if f.is_integer() and abs(f) < 1e15 else f
 
 
@@ -145,7 +146,8 @@ def clean_edits(raw: Any) -> dict[str, Any]:
     """The fields a reviewer may correct, validated. Numbers are numbers (or null to clear
     one); text is trimmed and bounded; the sheet must be a real one."""
     if not isinstance(raw, dict) or not raw:
-        raise ValueError("an edit needs at least one field")
+        raise TwoLanguageError("an edit needs at least one field",
+                               "une correction demande au moins un champ")
     out: dict[str, Any] = {}
     for k, v in raw.items():
         if k in _NUMBER_FIELDS:
@@ -154,19 +156,22 @@ def clean_edits(raw: Any) -> dict[str, Any]:
             out[k] = (re.sub(r"\s+", " ", str(v)).strip()[:_TEXT_FIELDS[k]] or None) if v is not None else None
         elif k == "sheet":
             if v not in CODEBOOK_SHEETS:
-                raise ValueError(f"unknown sheet {v!r}")
+                raise TwoLanguageError(f"unknown sheet {v!r}", f"feuille inconnue {v!r}")
             out[k] = v
         else:
-            raise ValueError(f"field {k!r} cannot be edited")
+            raise TwoLanguageError(f"field {k!r} cannot be edited", f"le champ {k!r} ne se corrige pas")
     if not out:
-        raise ValueError("an edit needs at least one field")
+        raise TwoLanguageError("an edit needs at least one field",
+                               "une correction demande au moins un champ")
     return out
 
 
 def clean_reviewer(raw: Any) -> str:
     name = re.sub(r"\s+", " ", str(raw or "")).strip()
     if not (_REVIEWER_MIN <= len(name) <= _REVIEWER_MAX):
-        raise ValueError(f"the reviewer name must be {_REVIEWER_MIN} to {_REVIEWER_MAX} characters")
+        raise TwoLanguageError(
+            f"the reviewer name must be {_REVIEWER_MIN} to {_REVIEWER_MAX} characters",
+            f"le nom du relecteur fait de {_REVIEWER_MIN} à {_REVIEWER_MAX} caractères")
     return name
 
 
@@ -353,9 +358,11 @@ def review_observation(scenario_id: str, article_id: int, payload: dict[str, Any
     with engine.connect() as conn:
         obs = _observations_of(conn, scenario_id, article_id)
     if obs is None:
-        raise HTTPException(status_code=404, detail="Article not in this scenario.")
+        raise HTTPException(status_code=404, detail=say("Article not in this scenario.",
+                                                        "Article absent de ce scénario."))
     if key not in observation_keys(obs):
-        raise HTTPException(status_code=404, detail="No such observation in this extraction.")
+        raise HTTPException(status_code=404, detail=say("No such observation in this extraction.",
+                                                        "Cette observation n'est pas dans l'extraction."))
     with engine.begin() as conn:
         if status == "clear":
             conn.execute(text("DELETE FROM extraction_review WHERE scenario_id = :sid AND document_id = :d "
@@ -395,7 +402,8 @@ def review_bulk(scenario_id: str, article_id: int, payload: dict[str, Any],
     with engine.connect() as conn:
         obs = _observations_of(conn, scenario_id, article_id)
     if obs is None:
-        raise HTTPException(status_code=404, detail="Article not in this scenario.")
+        raise HTTPException(status_code=404, detail=say("Article not in this scenario.",
+                                                        "Article absent de ce scénario."))
     keys = observation_keys(obs)
     wanted = payload.get("obs_keys")
     if isinstance(wanted, list):

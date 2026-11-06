@@ -12,7 +12,7 @@ from typing import Any, Optional
 from fastapi import HTTPException
 from sqlalchemy import text
 
-from .core import engine, logger
+from .core import engine, logger, say
 
 # ── Helpers internes ──────────────────────────────────────────────────────────
 
@@ -31,7 +31,8 @@ def _get_user_scenario_or_404(scenario_id: str) -> dict[str, Any]:
             FROM user_scenarios WHERE id = :id
         """), {"id": scenario_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail=f"Scénario utilisateur '{scenario_id}' non trouvé")
+        raise HTTPException(status_code=404, detail=say(f"User scenario '{scenario_id}' not found",
+                                                        f"Scénario utilisateur '{scenario_id}' non trouvé"))
     return dict(row)
 
 #: Le seuil de DÉPART, celui qu'on applique tant que personne n'en a choisi un. Rien ne

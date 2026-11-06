@@ -17,7 +17,7 @@ from sqlalchemy import text
 import lexical_search as _lex
 
 from .core import (_norm_lang, app, engine, key_is_valid, logger, require_api_key,
-                   require_scenario_access)
+                   require_scenario_access, say)
 from .documents import PREPRINT_DOI_RE, _strategy_is_degraded, same_work_survivors
 from .scenario_store import (_get_user_scenario_or_404, added_by_hand_sql, date_own_move,
                              gate_rows_written, has_abstract_sql, relevant_ids_among,
@@ -145,7 +145,8 @@ def _build_where(filters: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
         try:
             return int(value)
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail=f"{name} doit être une année (entier)") from None
+            raise HTTPException(status_code=422, detail=say(f"{name} must be a year (an integer)",
+                                                            f"{name} doit être une année (entier)")) from None
     year_min = filters.get("year_min")
     year_max = filters.get("year_max")
     if year_min not in (None, ""):
@@ -3616,7 +3617,8 @@ def put_search_strategy(scenario_id: str, payload: StrategyEditIn,
     general = payload.general.strip()
     pubmed = (payload.pubmed or general).strip()
     if not general:
-        raise HTTPException(status_code=422, detail="La stratégie ne peut pas être vide.")
+        raise HTTPException(status_code=422, detail=say("The strategy cannot be empty.",
+                                                        "La stratégie ne peut pas être vide."))
     previous = row.get("search_strategy") if isinstance(row.get("search_strategy"), dict) else {}
     stored = {k: v for k, v in previous.items() if k in ("explanation", "synonyms")}
     from datetime import datetime as _datetime
@@ -3749,15 +3751,22 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
         # Le cross-encoder n'est nommé que s'il est allumé : éteint, rien de payant ne
         # repasse, et annoncer une dépense qui ne viendra pas fait hésiter pour rien.
         _ce_note = ", cross-encoder payant compris" if cross_encoder_enabled() else ""
+        _ce_note_en = ", the paid cross-encoder included" if cross_encoder_enabled() else ""
         raise HTTPException(
             status_code=409,
-            detail=(f"Ce scénario porte déjà {scored:,} article{_s} scoré{_s}".replace(",", " ")
-                    + ", dont les scores répondent au texte actuel. Changer la question les "
-                      f"périme : le prochain passage rescorera le corpus entier{_ce_note}. "
-                      "Et le seuil de pertinence sera à REchoisir : un autre "
-                      "texte donne une autre échelle de scores, donc le seuil actuel ne "
-                      "découpe plus le même sous-ensemble. Confirmez pour l'enregistrer "
-                      "quand même."))
+            detail=say(f"This scenario already holds {scored:,} scored article{_s}, whose scores "
+                       "answer the current text. Changing the question makes them stale: the "
+                       f"next pass will score the whole corpus again{_ce_note_en}. And the "
+                       "relevance threshold will have to be chosen AGAIN: another text gives "
+                       "another scale of scores, so the current threshold no longer cuts the "
+                       "same subset. Confirm to save it anyway.",
+                       f"Ce scénario porte déjà {scored:,} article{_s} scoré{_s}".replace(",", " ")
+                       + ", dont les scores répondent au texte actuel. Changer la question les "
+                         f"périme : le prochain passage rescorera le corpus entier{_ce_note}. "
+                         "Et le seuil de pertinence sera à REchoisir : un autre "
+                         "texte donne une autre échelle de scores, donc le seuil actuel ne "
+                         "découpe plus le même sous-ensemble. Confirmez pour l'enregistrer "
+                         "quand même."))
     asked = payload.question
     if asked is None:
         # Une recherche multi-facettes : la question de TOUTES ses facettes, avec leurs
@@ -3770,9 +3779,12 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
         if not question:
             raise HTTPException(
                 status_code=503,
-                detail="Le modèle n'a pas rendu de question utilisable pour cette "
-                       "stratégie. La stratégie reste la question des deux scores ; "
-                       "réessayez, ou écrivez la phrase vous-même.")
+                detail=say("The model returned no usable question for this strategy. The "
+                           "strategy stays the question of both scores; try again, or write "
+                           "the sentence yourself.",
+                           "Le modèle n'a pas rendu de question utilisable pour cette "
+                           "stratégie. La stratégie reste la question des deux scores ; "
+                           "réessayez, ou écrivez la phrase vous-même."))
         by = "model"
     else:
         question = " ".join(asked.split())
@@ -3781,8 +3793,9 @@ def put_scoring_question(scenario_id: str, payload: ScoringQuestionIn,
         stored = store_scoring_question(scenario_id, question, by=by)
     except Exception as _e:                                  # noqa: BLE001
         logger.warning(f"put_scoring_question {scenario_id}: {_e}")
-        raise HTTPException(status_code=500, detail="La question n'a pas pu être "
-                                                   "enregistrée.") from _e
+        raise HTTPException(status_code=500, detail=say("The question could not be saved.",
+                                                        "La question n'a pas pu être "
+                                                        "enregistrée.")) from _e
     # Les scores en base répondent-ils à un autre texte que celui qu'on vient d'écrire ?
     # `needs_full_score_pass` résout la question elle-même : elle compare donc bien la
     # NOUVELLE phrase à l'empreinte du dernier balayage complet.

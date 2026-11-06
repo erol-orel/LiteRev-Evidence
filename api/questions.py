@@ -25,7 +25,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import actor_of, app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key, say
 from .exports import article_ref
 from .scenario_store import _get_scenario_threshold, _get_user_scenario_or_404
 
@@ -324,7 +324,7 @@ def get_scenario_question(scenario_id: str, question_id: int) -> dict[str, Any]:
             "SELECT * FROM scenario_question WHERE id = :qid AND scenario_id = :sid"),
             {"qid": question_id, "sid": scenario_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="Question non trouvée")
+        raise HTTPException(status_code=404, detail=say("Question not found", "Question non trouvée"))
     return _row_to_question(row)
 
 
@@ -336,7 +336,7 @@ def delete_scenario_question(scenario_id: str, question_id: int,
             "DELETE FROM scenario_question WHERE id = :qid AND scenario_id = :sid"),
             {"qid": question_id, "sid": scenario_id}).rowcount
     if not n:
-        raise HTTPException(status_code=404, detail="Question non trouvée")
+        raise HTTPException(status_code=404, detail=say("Question not found", "Question non trouvée"))
     return {"deleted": True, "id": question_id}
 
 
@@ -389,7 +389,8 @@ def decide_proposal(scenario_id: str, question_id: int, payload: ProposalDecisio
     proposals = question.get("proposals") or []
     target = next((p for p in proposals if p.get("key") == payload.key), None)
     if target is None:
-        raise HTTPException(status_code=404, detail=f"Proposition '{payload.key}' non trouvée")
+        raise HTTPException(status_code=404, detail=say(f"Proposal '{payload.key}' not found",
+                                                        f"Proposition '{payload.key}' non trouvée"))
     target["decision"] = payload.decision
     target["decided_at"] = datetime.now(timezone.utc).isoformat()
     target["decided_by"] = actor_of(request)
@@ -427,8 +428,10 @@ def decide_proposal(scenario_id: str, question_id: int, payload: ProposalDecisio
                 if not isinstance(spec, dict):
                     raise HTTPException(
                         status_code=409,
-                        detail="Ce scénario n'a pas encore de spécification de modèle : "
-                               "générez les variables avant d'adopter un paramètre.")
+                        detail=say("This scenario has no model specification yet: generate "
+                                   "the variables before adopting a parameter.",
+                                   "Ce scénario n'a pas encore de spécification de modèle : "
+                                   "générez les variables avant d'adopter un paramètre."))
                 epi = spec.setdefault("epidemic_parameters", {"applicable": True, "disease": None,
                                                               "params": {}})
                 if not isinstance(epi.get("params"), dict):
@@ -448,7 +451,8 @@ def decide_proposal(scenario_id: str, question_id: int, payload: ProposalDecisio
         except Exception as e:                                    # noqa: BLE001
             logger.warning(f"decide_proposal store {scenario_id}: {e}")
             raise HTTPException(status_code=500,
-                                detail="Paramètre non enregistré") from e
+                                detail=say("The parameter was not saved",
+                                           "Paramètre non enregistré")) from e
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -663,7 +667,8 @@ def export_scenario_question(scenario_id: str, question_id: int,
     fmt = (format or "pdf").lower().strip()
     if fmt not in _EXPORT_TYPES:
         raise HTTPException(status_code=422,
-                            detail=f"format doit être l'un de {', '.join(_EXPORT_TYPES)}")
+                            detail=say(f"format must be one of {', '.join(_EXPORT_TYPES)}",
+                                       f"format doit être l'un de {', '.join(_EXPORT_TYPES)}"))
     question = get_scenario_question(scenario_id, question_id)
     row = _get_user_scenario_or_404(scenario_id)
     md = question_markdown(question, scenario_name=row.get("name") or "")

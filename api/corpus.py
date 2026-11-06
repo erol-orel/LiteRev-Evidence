@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy import text, bindparam
 
 from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
-                   require_api_key, visible_scenarios_sql)
+                   require_api_key, visible_scenarios_sql, say)
 from .documents import EmbeddingStopped, _embed_chunks_resilient
 from .scenario_store import has_fulltext_chunk_sql, pending_embedding_sql
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
@@ -662,7 +662,8 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     garde sa cause dans `error`."""
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
     reason = _openai_pause_reason("embedding")
     if reason:
         return {"embedded": 0, "remaining": None, "cooldown": True, "reason": redact_keys(reason)}

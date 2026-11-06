@@ -275,3 +275,5 @@ def test_the_question_change_warning_names_the_cross_encoder_only_when_it_is_on(
     src = inspect.getsource(SE.put_scoring_question)
     assert "cross_encoder_enabled()" in src
     assert '", cross-encoder payant compris" if cross_encoder_enabled() else ""' in src
+    # The same warning in English (api/messages.py, `say`), with the same condition.
+    assert '", the paid cross-encoder included" if cross_encoder_enabled() else ""' in src

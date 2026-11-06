@@ -57,7 +57,7 @@ from typing import Any, NamedTuple
 from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import TwoLanguageError, app, engine, logger, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevant_gate_sql)
 
@@ -709,11 +709,13 @@ def parse_nuts_csv(content: str) -> list[tuple[str, int, str, str, str | None]]:
     (NUTS_ID, LEVL_CODE, CNTR_CODE, NAME_LATN, NUTS_NAME), or from a plain `code,level,name`."""
     reader = csv.DictReader(io.StringIO(content.lstrip("﻿")))
     if not reader.fieldnames:
-        raise ValueError("the file has no header row")
+        raise TwoLanguageError("the file has no header row", "le fichier n'a pas de ligne d'en-tête")
     cols = {re.sub(r"[^a-z0-9]", "", f.lower()): f for f in reader.fieldnames}
     code_c = cols.get("nutsid") or cols.get("code")
     if not code_c or not (cols.get("nutsname") or cols.get("namelatn") or cols.get("name")):
-        raise ValueError("the file needs the columns NUTS_ID (or code) and NUTS_NAME (or NAME_LATN, or name)")
+        raise TwoLanguageError(
+            "the file needs the columns NUTS_ID (or code) and NUTS_NAME (or NAME_LATN, or name)",
+            "le fichier demande les colonnes NUTS_ID (ou code) et NUTS_NAME (ou NAME_LATN, ou name)")
     out = []
     for row in reader:
         code = (row.get(code_c) or "").strip().upper()
@@ -728,10 +730,12 @@ def parse_nuts_csv(content: str) -> list[tuple[str, int, str, str, str | None]]:
         if lc and (row.get(lc) or "").strip().isdigit():
             level = int(row[lc])
         if level not in (1, 2, 3) or level != len(code) - 2:
-            raise ValueError(f"{code}: level {level} does not match the code")
+            raise TwoLanguageError(f"{code}: level {level} does not match the code",
+                                   f"{code} : le niveau {level} ne correspond pas au code")
         out.append((code, level, iso_of_nuts0(code[:2]), name, alt))
     if not out:
-        raise ValueError("no NUTS 1, 2 or 3 row found in the file")
+        raise TwoLanguageError("no NUTS 1, 2 or 3 row found in the file",
+                               "aucune ligne NUTS 1, 2 ou 3 dans le fichier")
     return out
 
 

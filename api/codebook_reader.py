@@ -34,7 +34,7 @@ from fastapi import Depends, HTTPException, Query, Request
 
 from .additions import MAX_FILE_BYTES, PdfReaderMissing, _decode, pdf_text
 from .codebook import CODEBOOK_SHEETS, get_codebook, validate_nodes
-from .core import _env_int, app, logger, require_api_key
+from .core import TwoLanguageError, _env_int, app, logger, require_api_key, say
 from .scenario_store import _get_user_scenario_or_404
 from llm_usage import json_content
 from llm_usage import model_for as _model
@@ -57,11 +57,14 @@ def _docx_text(data: bytes) -> str:
         z = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
         # Le cas courant : un .doc renommé en .docx. Message actionnable, pas une 502.
-        raise ValueError("this file is not a .docx (a .docx is a zip); save it again from "
-                         "Word as .docx, or paste the table into a .csv") from None
+        raise TwoLanguageError("this file is not a .docx (a .docx is a zip); save it again from "
+                               "Word as .docx, or paste the table into a .csv",
+                               "ce fichier n'est pas un .docx (un .docx est un zip) : enregistrez-le "
+                               "de nouveau en .docx depuis Word, ou collez le tableau dans un .csv") from None
     with z:
         if "word/document.xml" not in z.namelist():
-            raise ValueError("this .docx has no word/document.xml")
+            raise TwoLanguageError("this .docx has no word/document.xml",
+                                   "ce .docx n'a pas de word/document.xml")
         xml = z.read("word/document.xml").decode("utf-8", "replace")
     xml = re.sub(r"</w:(p|tr|tc)>", "\n", xml)
     xml = re.sub(r"<w:tab[^>]*/>", "\t", xml)
@@ -76,12 +79,14 @@ def _xlsx_text(data: bytes) -> str:
     try:
         from openpyxl import load_workbook
     except ImportError:
-        raise ValueError("spreadsheets cannot be read on this server: save the sheet as "
-                         ".csv") from None
+        raise TwoLanguageError("spreadsheets cannot be read on this server: save the sheet as .csv",
+                               "les classeurs ne se lisent pas sur ce serveur : enregistrez la "
+                               "feuille en .csv") from None
     try:
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception as e:                                       # noqa: BLE001
-        raise ValueError(f"this spreadsheet could not be opened: {str(e)[:120]}") from None
+        raise TwoLanguageError(f"this spreadsheet could not be opened: {str(e)[:120]}",
+                               f"ce classeur n'a pas pu être ouvert : {str(e)[:120]}") from None
     out: list[str] = []
     for ws in wb.worksheets:
         out.append(f"# sheet: {ws.title}")
@@ -97,7 +102,7 @@ def annex_text(filename: str, data: bytes) -> tuple[str, str]:
     person can act on: a format nobody can read is not a 500."""
     name = (filename or "").lower().strip()
     if not data:
-        raise ValueError("the file is empty")
+        raise TwoLanguageError("the file is empty", "le fichier est vide")
     if name.endswith(".docx"):
         return _docx_text(data), "docx"
     if name.endswith((".xlsx", ".xlsm")):
@@ -106,13 +111,17 @@ def annex_text(filename: str, data: bytes) -> tuple[str, str]:
         try:
             return pdf_text(data), "pdf"
         except PdfReaderMissing as e:
-            raise ValueError(f"PDF cannot be read on this server: {e}") from None
+            raise TwoLanguageError(f"PDF cannot be read on this server: {e}",
+                                   f"les PDF ne se lisent pas sur ce serveur : {e}") from None
     if name.endswith((".csv", ".tsv", ".txt", ".md", ".json")):
         return _decode(data), name.rsplit(".", 1)[-1]
     if name.endswith(".doc"):
-        raise ValueError("the old .doc format cannot be read: save it as .docx, or paste "
-                         "the table into a .csv")
-    raise ValueError("readable formats: .docx, .xlsx, .pdf, .csv, .tsv, .txt, .md")
+        raise TwoLanguageError("the old .doc format cannot be read: save it as .docx, or paste "
+                               "the table into a .csv",
+                               "l'ancien format .doc ne se lit pas : enregistrez-le en .docx, ou "
+                               "collez le tableau dans un .csv")
+    raise TwoLanguageError("readable formats: .docx, .xlsx, .pdf, .csv, .tsv, .txt, .md",
+                           "formats lisibles : .docx, .xlsx, .pdf, .csv, .tsv, .txt, .md")
 
 
 _SHEET_LIST = " | ".join(CODEBOOK_SHEETS)
@@ -195,7 +204,7 @@ def _rows_to_nodes(payload: Any) -> tuple[list[dict[str, Any]], list[str]]:
     two variables short is worse than one that arrives with a warning."""
     raw = (payload or {}).get("nodes")
     if not isinstance(raw, list) or not raw:
-        raise ValueError("the model returned no node")
+        raise TwoLanguageError("the model returned no node", "le modèle n'a rendu aucun nœud")
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     for i, r in enumerate(raw, 1):
@@ -225,12 +234,14 @@ def read_annex(filename: str, data: bytes, lang: str = "en",
     review's."""
     text_, kind = annex_text(filename, data)
     if not text_.strip():
-        raise ValueError("nothing readable in this file")
+        raise TwoLanguageError("nothing readable in this file", "rien de lisible dans ce fichier")
     cut = len(text_) > ANNEX_MAX_CHARS
     body = text_[:ANNEX_MAX_CHARS]
     if not os.getenv("OPENAI_API_KEY"):
-        raise HTTPException(status_code=503, detail="No model key is configured on this "
-                                                    "server: use the strict CSV import.")
+        raise HTTPException(status_code=503, detail=say("No model key is configured on this "
+                                                        "server: use the strict CSV import.",
+                                                        "Aucune clé de modèle n'est configurée sur ce "
+                                                        "serveur : utilisez l'import CSV strict."))
     from llm_usage import MeteredOpenAI as _OAI
 
     client = _OAI(timeout=_TIMEOUT_S)
@@ -285,7 +296,8 @@ async def read_codebook_annex(scenario_id: str, request: Request,
     # quelques pages, et un fichier de cette taille est autre chose.
     if len(data) > MAX_FILE_BYTES:
         raise HTTPException(status_code=413,
-                            detail=f"larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
+                            detail=say(f"larger than {MAX_FILE_BYTES // (1024 * 1024)} MB",
+                                       f"plus de {MAX_FILE_BYTES // (1024 * 1024)} Mo"))
     try:
         return read_annex(filename, data, lang,
                           existing=(get_codebook(scenario_id) or {}).get("nodes") or [])
@@ -296,5 +308,5 @@ async def read_codebook_annex(scenario_id: str, request: Request,
     except Exception as e:                                   # noqa: BLE001
         logger.warning(f"read_codebook_annex {scenario_id}: {e}")
         raise HTTPException(status_code=502,
-                            detail=f"The document could not be turned into a codebook: "
-                                   f"{str(e)[:200]}") from None
+                            detail=say(f"The document could not be turned into a codebook: {str(e)[:200]}",
+                                       f"Le document n'a pas pu devenir un codebook : {str(e)[:200]}")) from None

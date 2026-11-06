@@ -16,7 +16,7 @@ from fastapi import UploadFile, File
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import _msg, app, coded, engine, logger, require_api_key
+from .core import _msg, app, coded, engine, logger, require_api_key, say
 from .variables import _norm_col
 
 # HORS de l'arbre git. Le défaut était /opt/literev-api/uploads_datasets, c'est-à-dire
@@ -412,7 +412,10 @@ def auto_fetch_model_dataset(
     spec = _get_model_spec(scenario_id)
     if not spec:
         raise HTTPException(status_code=400,
-                            detail="Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.")
+                            detail=say("No model specification. Generate then validate the "
+                                       "Variables & Model first.",
+                                       "Aucune spécification de modèle. Générez puis validez les "
+                                       "Variables & Modèle d'abord."))
     data_template = spec.get("data_template") or {}
     if not data_template.get("columns"):
         raise HTTPException(status_code=400, detail=coded("no_data_template", "data_template absent du model_spec. Relancez la génération des variables."))
@@ -438,7 +441,9 @@ def auto_fetch_model_dataset(
                 "connector_variable": _c["seir_column"],
             })
     if not mapping_dicts:
-        raise HTTPException(status_code=422, detail=(
+        raise HTTPException(status_code=422, detail=say(
+            "Nothing to fetch: no mapping was given and the data template has no column "
+            "derived from the SEIR sub-model.",
             "Rien à récupérer : aucun mapping fourni et aucune colonne dérivée du "
             "sous-modèle SEIR dans le data_template."))
 
@@ -475,7 +480,9 @@ def auto_fetch_model_dataset(
         frames, mapping_dicts, freq, _dt_col)
     if assembled is None or assembled.empty:
         raise HTTPException(status_code=422, detail={
-            "message": "Aucune donnée assemblée depuis les connecteurs (mappings/fenêtre à vérifier).",
+            "message": say("No data could be assembled from the connectors (check the mappings "
+                           "and the window).",
+                           "Aucune donnée assemblée depuis les connecteurs (mappings/fenêtre à vérifier)."),
             "fetch_errors": fetch_errors,
         })
 
@@ -610,7 +617,9 @@ def get_model_dataset(scenario_id: str, _: None = Depends(require_api_key)) -> d
         """), {"sid": scenario_id}).mappings().first()
 
     if not row:
-        return {"status": "empty", "message": "Aucun jeu de données branché. Uploadez un CSV/XLSX correspondant au data_template."}
+        return {"status": "empty", "message": say(
+            "No dataset connected. Upload a CSV or XLSX that matches the data template.",
+            "Aucun jeu de données branché. Uploadez un CSV/XLSX correspondant au data_template.")}
 
     return {
         "status": "ready",
@@ -641,7 +650,10 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
     spec = _get_model_spec(scenario_id)
     if not spec:
         raise HTTPException(status_code=400,
-                            detail="Aucune spécification de modèle. Générez puis validez les Variables & Modèle d'abord.")
+                            detail=say("No model specification. Generate then validate the "
+                                       "Variables & Model first.",
+                                       "Aucune spécification de modèle. Générez puis validez les "
+                                       "Variables & Modèle d'abord."))
     if not (spec.get("data_template") or {}).get("columns"):
         raise HTTPException(status_code=400, detail=coded("no_data_template", "data_template absent du model_spec. Relancez la génération des variables."))
 
@@ -673,9 +685,11 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
     # qu'après l'écriture du fichier.
     if stored_path is None:
         raise HTTPException(status_code=500,
-                            detail="Échec du stockage du dataset synthétique "
-                                   "(espace disque, ou répertoire de données absent). "
-                                   "Le dataset précédent est conservé.")
+                            detail=say("The synthetic dataset could not be stored (disk space, "
+                                       "or a missing data directory). The previous dataset is kept.",
+                                       "Échec du stockage du dataset synthétique "
+                                       "(espace disque, ou répertoire de données absent). "
+                                       "Le dataset précédent est conservé."))
 
     with engine.begin() as conn:
         conn.execute(text(
@@ -704,5 +718,7 @@ def generate_synthetic_model_dataset(scenario_id: str, n_rows: int = 400,
         "stored": stored_path is not None,
         "validation": report,
         "training_started": _maybe_autotrain(scenario_id, report) if auto_train else False,
-        "note": "Données synthétiques de démonstration - à remplacer par des données réelles pour un usage opérationnel.",
+        "note": say("Synthetic demonstration data: replace it with real data for operational use.",
+                    "Données synthétiques de démonstration - à remplacer par des données réelles "
+                    "pour un usage opérationnel."),
     }

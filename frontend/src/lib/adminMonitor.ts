@@ -7,6 +7,8 @@
 // feature renders, for anyone. The server answers 404 where it has no admin key (the feature
 // does not exist there) and 401 for a key it refuses.
 
+import { currentLang } from "../i18n/LanguageProvider";
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "/api";
 
 export const ADMIN_KEY_STORAGE = "literev_admin_key";
@@ -81,7 +83,8 @@ export function isRateLimited(err: unknown): boolean {
 }
 
 async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers: Record<string, string> = { "X-Admin-Key": getAdminKey() };
+  // The interface's language too: the server's refusals come back in it (api/messages.py).
+  const headers: Record<string, string> = { "X-Admin-Key": getAdminKey(), "X-LiteRev-Lang": currentLang() };
   if (init.body) headers["Content-Type"] = "application/json";
   const resp = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
   if (resp.status === 401) throw new AdminKeyRefused();

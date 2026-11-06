@@ -61,6 +61,7 @@ from .core import (
     hash_user_key,
     new_user_key,
     require_admin_key,
+    say,
 )
 
 #: Seconds the assembled monitor payload is served again before it is rebuilt.
@@ -911,7 +912,8 @@ def _put_limits(changes: Any) -> dict[str, Any]:
     except _runtime_settings.SettingsRejected as e:
         raise HTTPException(status_code=422, detail={"errors": e.errors}) from None
     except _runtime_settings.SettingsUnavailable as e:
-        raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
+        raise HTTPException(status_code=503, detail=say(f"the settings table cannot be written ({e})",
+                                                        f"la table des réglages ne peut pas être écrite ({e})")) from None
     effects = _after(done)
     return {"changed": done, "effects": effects, **_limits_payload()}
 
@@ -942,7 +944,8 @@ def delete_admin_limit(name: str) -> dict[str, Any]:
     except _runtime_settings.SettingsRejected as e:
         raise HTTPException(status_code=422, detail={"errors": e.errors}) from None
     except _runtime_settings.SettingsUnavailable as e:
-        raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
+        raise HTTPException(status_code=503, detail=say(f"the settings table cannot be written ({e})",
+                                                        f"la table des réglages ne peut pas être écrite ({e})")) from None
     effects = _after([done]) if done else {}
     return {"changed": [done] if done else [], "effects": effects, **_limits_payload()}
 
@@ -991,9 +994,9 @@ async def create_api_user(request: Request) -> dict[str, Any]:
     email = (str((body or {}).get("email") or "").strip().lower() or None)
     read_only = (body or {}).get("read_only") is True
     if not name:
-        raise HTTPException(status_code=422, detail="A name is required")
+        raise HTTPException(status_code=422, detail=say("A name is required", "Un nom est requis"))
     if email and ("@" not in email or len(email) > 255):
-        raise HTTPException(status_code=422, detail="Not an email address")
+        raise HTTPException(status_code=422, detail=say("Not an email address", "Ce n'est pas une adresse email"))
     import uuid
     key = new_user_key()
     user_id = "usk-" + uuid.uuid4().hex[:12]
@@ -1024,7 +1027,7 @@ def revoke_api_user(user_id: str) -> dict[str, Any]:
             "RETURNING *, (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = :id) AS scenarios"),
             {"id": user_id}).mappings().first()
     if row is None:
-        raise HTTPException(status_code=404, detail="Unknown user")
+        raise HTTPException(status_code=404, detail=say("Unknown user", "Utilisateur inconnu"))
     forget_access_cache()
     logger.info(f"admin: user key revoked for {user_id}")
     return {"user": _user_row(row)}
@@ -1066,9 +1069,9 @@ async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, An
             return "ok" if n else "no_scenario"
     outcome = await run_in_threadpool(_set)
     if outcome == "no_user":
-        raise HTTPException(status_code=422, detail="Unknown user")
+        raise HTTPException(status_code=422, detail=say("Unknown user", "Utilisateur inconnu"))
     if outcome == "no_scenario":
-        raise HTTPException(status_code=404, detail="Unknown scenario")
+        raise HTTPException(status_code=404, detail=say("Unknown scenario", "Scénario inconnu"))
     forget_access_cache()
     logger.info(f"admin: scenario {scenario_id} handed to {user_id or 'the master key'}")
     return {"scenario_id": scenario_id, "owner_user_id": user_id}

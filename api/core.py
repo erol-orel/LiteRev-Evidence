@@ -26,11 +26,22 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import PlainTextResponse
 from sqlalchemy import create_engine, text
 
+# The language of the request and the sentences written in both: re-exported for the
+# modules of the package, which import them from here.
+from .messages import (LANG_HEADER, RequestLanguageMiddleware, TwoLanguageError,  # noqa: F401
+                       asked_lang, both, norm_lang, pick, request_lang, say)
 
 def _msg(lang, fr: str, en: str) -> str:
-    """Texte utilisateur dans la langue demandée (français par défaut) : pour les
-    messages d'état renvoyés par l'API et affichés tels quels par l'interface."""
-    return en if (isinstance(lang, str) and lang.strip().lower().startswith("en")) else fr
+    """Texte utilisateur dans la langue demandée : le `lang` que la route a reçu, sinon la
+    langue de la requête (en-tête X-LiteRev-Lang, api/messages.py), sinon le français (le
+    défaut historique, celui des tâches de fond). Pour les messages d'état renvoyés par
+    l'API et affichés tels quels par l'interface. Un message nouveau s'écrit `say(en, fr)`."""
+    if isinstance(lang, str) and lang.strip():
+        return en if lang.strip().lower().startswith("en") else fr
+    asked = asked_lang()
+    if asked:
+        return en if asked == "en" else fr
+    return fr
 
 
 def coded(code: str, message: str, **params: Any) -> dict[str, Any]:
@@ -645,7 +656,8 @@ async def rate_limit_middleware(request: Request, call_next):
         from starlette.responses import JSONResponse as _JSONResponse
         return _JSONResponse(
             status_code=429,
-            content={"detail": "Too many requests. Please try again later."},
+            content={"detail": say("Too many requests. Please try again later.",
+                                   "Trop de requêtes. Réessayez dans un moment.")},
             headers={"Retry-After": str(limiter.window_seconds)},
         )
 
@@ -686,8 +698,10 @@ async def rate_limit_middleware(request: Request, call_next):
         from starlette.responses import JSONResponse as _JSONResponse
         return _JSONResponse(
             status_code=429,
-            content={"detail": "The server's ceiling on expensive requests is reached for this "
-                               "minute. Please try again later."},
+            content={"detail": say("The server's ceiling on expensive requests is reached for "
+                                   "this minute. Please try again later.",
+                                   "Le plafond du serveur sur les requêtes coûteuses est atteint "
+                                   "pour cette minute. Réessayez dans un moment.")},
             headers={"Retry-After": str(global_expensive_limiter.window_seconds)},
         )
 
@@ -825,6 +839,10 @@ class SecurityHeadersMiddleware:
             raise
 
 
+# The language of each request (X-LiteRev-Lang, else `lang`), for `say` and `_msg`: outside
+# the limiter and the key gate, so that their refusals speak it too.
+app.add_middleware(RequestLanguageMiddleware)
+
 # Added last, so outermost: the answers the middlewares added before it produce themselves
 # (a 429 of the limiter, a refused CORS preflight) carry the headers too.
 app.add_middleware(SecurityHeadersMiddleware)
@@ -842,7 +860,7 @@ def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     # routeur, a refusé ceux des autres et les routes de tout le serveur (`access_refusal`).
     # Sans ce contrôle (ACCESS_GATE=0), rien ne la bornerait : elle ne vaut alors rien.
     if not key_is_valid(x_api_key) and not (access_gate_enabled() and resolve_caller(x_api_key) is not None):
-        raise HTTPException(status_code=401, detail="Invalid API key")
+        raise HTTPException(status_code=401, detail=say("Invalid API key", "Clé d'API invalide"))
 
 
 def require_api_key_if_forced(force_refresh: bool = False,
@@ -877,7 +895,7 @@ def refuse_read_only(x_api_key: str | None) -> None:
     if access_gate_enabled() and not key_is_valid(x_api_key):
         caller = resolve_caller(x_api_key)
         if caller is not None and caller.read_only:
-            raise HTTPException(status_code=403, detail=READ_ONLY_REFUSAL)
+            raise HTTPException(status_code=403, detail=read_only_refusal())
 
 
 def key_is_valid(x_api_key: str | None) -> bool:
@@ -1206,7 +1224,7 @@ def require_scenario_access(request: Request | None, scenario_id: str | None) ->
     """For a scenario named in a request BODY (the gate reads paths and query strings only):
     404 for a user that does not own it, as if it did not exist."""
     if scenario_id and not caller_owns(caller_of(request), str(scenario_id)):
-        raise HTTPException(status_code=404, detail="Scenario not found")
+        raise HTTPException(status_code=404, detail=say("Scenario not found", "Scénario introuvable"))
 
 
 def visible_scenarios_sql(who: Request | Caller | None, *, owner: str | None = None,
@@ -1275,6 +1293,14 @@ user_key_failures = _FailedAttempts(50, 600)
 #: What a read-only key may send: reads. Everything else is refused before the router.
 _READ_METHODS = frozenset({"GET", "HEAD"})
 READ_ONLY_REFUSAL = "This key is read-only: it can open and read, not change anything."
+READ_ONLY_REFUSAL_FR = "Cette clé est en lecture seule : elle ouvre et lit, elle ne change rien."
+
+
+def read_only_refusal() -> str:
+    """READ_ONLY_REFUSAL in the language of the request (English for a script)."""
+    return say(READ_ONLY_REFUSAL, READ_ONLY_REFUSAL_FR)
+
+
 #: True while the request being served carries a read-only key (set by the gate in
 #: `rate_limit_middleware`). Read through `may_spend`.
 _read_only_request: _contextvars.ContextVar[bool] = _contextvars.ContextVar(
@@ -1300,30 +1326,32 @@ def access_refusal(request: Request) -> tuple[int, str] | None:
     acts on the whole server."""
     ip = client_ip(request)
     if user_key_failures.blocked(ip):
-        return 429, "Too many refused keys; try again later."
+        return 429, say("Too many refused keys; try again later.",
+                        "Trop de clés refusées ; réessayez plus tard.")
     caller = resolve_caller(request.headers.get("x-api-key"))
     if caller is None:
         user_key_failures.record(ip)
-        return 401, "An access key is required"
+        return 401, say("An access key is required", "Une clé d'accès est requise")
     request.state.caller = caller
     if caller.kind == "master":
         return None
     path, method = _route_path(request), request.method.upper()
     if caller.read_only and method not in _READ_METHODS:
-        return 403, READ_ONLY_REFUSAL
+        return 403, read_only_refusal()
+    not_found = say("Scenario not found", "Scénario introuvable")
     query = request.query_params
     for name in ("scenario_id", "sid"):
         if query.get(name) and not caller_owns(caller, query.get(name)):
-            return 404, "Scenario not found"
+            return 404, not_found
     m = _SCENARIO_PATH.match(path)
     if m and m.group(1) not in _NOT_A_SCENARIO:
-        return None if caller_owns(caller, m.group(1)) else (404, "Scenario not found")
+        return None if caller_owns(caller, m.group(1)) else (404, not_found)
     if any(meth == method and rx.match(path) for meth, rx in _USER_ROUTES):
         return None
     if query.get("scenario_id") and any(meth == method and rx.match(path)
                                         for meth, rx in _USER_ROUTES_FOR_A_SCENARIO):
         return None
-    return 403, "This needs the master key"
+    return 403, say("This needs the master key", "Il faut la clé maîtresse")
 
 
 # Seuil minimal de similarité (cosinus) pour qu'un chunk soit jugé pertinent par

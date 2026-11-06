@@ -76,7 +76,7 @@ describe("ConceptAnnotationStatus", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/user-scenarios/usr-abc/concept-graph/annotate");
     expect((init as RequestInit).method).toBe("POST");
-    expect((init as RequestInit).headers).toEqual({ "X-API-Key": "secret" });
+    expect((init as RequestInit).headers).toEqual({ "X-API-Key": "secret", "X-LiteRev-Lang": "en" });
 
     fireEvent.click(screen.getByRole("button", { name: A.retry }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));

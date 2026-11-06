@@ -32,6 +32,9 @@ import math
 import random
 from dataclasses import dataclass
 
+# Pure (the standard library only): an error in both languages, `str()` in the request's.
+from api.messages import TwoLanguageError, say
+
 # 8 compartiments d'état intégrés : S, E, I, R, D, C, V, Q (C = infections cumulées,
 # accumulateur monotone distinct - hors conservation S+E+I+R+D+V+Q = N). V (vaccinés) et
 # Q (isolés/quarantaine) sont DÉSACTIVÉS (restent 0) sans leur paramètre → modèles de base
@@ -104,7 +107,9 @@ def _rates(p: SeirParams) -> dict:
         per = DEFAULT_INFECTIOUS_PERIOD_DAYS
         infectious_period_source = "assumed"
     if not math.isfinite(float(per)) or float(per) < _MIN_PERIOD_DAYS:
-        raise ValueError(
+        raise TwoLanguageError(
+            f"SEIR: implausible infectious period ({per!r} d; at least "
+            f"{_MIN_PERIOD_DAYS} d). A missing parameter, or one in the wrong unit?",
             f"SEIR: période infectieuse implausible ({per!r} j ; minimum "
             f"{_MIN_PERIOD_DAYS} j). Paramètre manquant ou dans la mauvaise unité ?")
     gamma = 1.0 / float(per)
@@ -117,7 +122,8 @@ def _rates(p: SeirParams) -> dict:
     # courbe épidémique d'allure crédible. On refuse.
     for _n, _v in (("r0", p.r0), ("beta", p.beta)):
         if _v is not None and float(_v) <= 0.0:
-            raise ValueError(
+            raise TwoLanguageError(
+                f"SEIR: {_n} = {_v!r} is invalid (it must be > 0). A parameter extracted wrongly?",
                 f"SEIR: {_n} = {_v!r} est invalide (doit être > 0). Paramètre mal extrait ?")
     r0_source = "literature"
     if p.beta is not None and p.beta > 0:
@@ -271,7 +277,9 @@ def simulate(p: SeirParams, days: int = 365, dt: float = 0.25) -> dict:
             # (`nan < 0.0` vaut False), donc sans ce test le NaN se propageait jusqu'au
             # résumé - attack_rate = nan, peak_prevalence = inf - sans la moindre erreur.
             if not all(math.isfinite(v) for v in y):
-                raise ValueError(
+                raise TwoLanguageError(
+                    f"SEIR: the integration diverged on day {day} "
+                    f"(beta·dt too large? parameters out of range?)",
                     f"SEIR: l'intégration a divergé au jour {day} "
                     f"(beta·dt trop grand ? paramètres hors domaine ?)")
             # borne les micro-négatifs dus à l'arithmétique flottante (tous compartiments)
@@ -490,7 +498,8 @@ def simulate_ensemble(
         runs.append(res)
 
     if not runs:
-        raise ValueError("SEIR ensemble: aucune trajectoire valide (paramètres invalides ?)")
+        raise TwoLanguageError("SEIR ensemble: no valid trajectory (invalid parameters?)",
+                               "SEIR ensemble: aucune trajectoire valide (paramètres invalides ?)")
 
     out: dict = {
         "model": runs[0]["model"],
@@ -620,7 +629,8 @@ def calibrate_to_observed(observed, base_params: dict, column: str = "incidence"
         if math.isfinite(dd) and math.isfinite(vv) and dd >= 0:
             pts.append((dd, vv))
     if len(pts) < 3:
-        return {"ok": False, "reason": "au moins 3 points observés requis", "n_points": len(pts)}
+        return {"ok": False, "reason": say("at least 3 observed points are required",
+                                           "au moins 3 points observés requis"), "n_points": len(pts)}
     if column not in ("incidence", "prevalence", "cumulative", "deaths"):
         column = "incidence"
     xs = [d for d, _ in pts]

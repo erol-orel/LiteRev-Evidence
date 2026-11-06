@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
 from .core import (InMemoryRateLimiter, _FailedAttempts, _msg, app, client_ip, engine, logger,
-                   public_base_url, require_api_key, require_scenario_access, visible_scenarios_sql)
+                   public_base_url, require_api_key, require_scenario_access, visible_scenarios_sql, TwoLanguageError)
 from .gesica import _get_scenario_name
 from .scenario_store import _get_scenario_threshold, relevance_order_sql, relevant_gate_tail_sql
 
@@ -102,7 +102,8 @@ class AlertSubscriptionIn(BaseModel):
     @classmethod
     def _validate_frequency(cls, v: str) -> str:
         if v not in ("daily", "weekly", "immediate"):
-            raise ValueError("frequency doit être 'daily', 'weekly' ou 'immediate'")
+            raise TwoLanguageError("frequency must be 'daily', 'weekly' or 'immediate'",
+                                   "frequency doit être 'daily', 'weekly' ou 'immediate'")
         return v
 
 

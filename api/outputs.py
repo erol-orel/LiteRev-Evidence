@@ -39,7 +39,7 @@ from typing import Any
 
 from fastapi import Depends, HTTPException, Query
 
-from .core import _norm_lang, app, engine, logger, require_api_key, register_job_registry
+from .core import _norm_lang, app, engine, logger, require_api_key, register_job_registry, say
 from .digest import _rows
 from .enrichment import pico_extractable_sql
 from .extraction import extraction_possible_sql
@@ -665,7 +665,7 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
     asked = [k.strip() for k in keys.split(",") if k.strip()] if keys else list(state["todo"])
     unknown = [k for k in asked if k not in OUTPUT_KEYS]
     if unknown:
-        raise HTTPException(status_code=422, detail=f"Résultats inconnus : {unknown}")
+        raise HTTPException(status_code=422, detail=say(f"Unknown outputs: {unknown}", f"Résultats inconnus : {unknown}"))
 
     # Ce qui ne se refait PAS d'ici, chacun avec sa raison : la réponse le dit plutôt que
     # de laisser croire qu'un bouton a tout couvert.
@@ -710,7 +710,8 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
         # Le fil n'a pas démarré : le travail ne doit pas rester « en cours » pour autant.
         _REBUILD_JOBS[scenario_id]["status"] = "error"
         _REBUILD_JOBS[scenario_id]["error"] = str(e)[:300]
-        raise HTTPException(status_code=503, detail=f"Rebuild non démarré : {e}") from e
+        raise HTTPException(status_code=503, detail=say(f"The rebuild did not start: {e}",
+                                                        f"La reconstruction n'a pas démarré : {e}")) from e
     return {"scenario_id": scenario_id, "status": "started", "started": run,
             "refused": refused, "spend": spend, "n_relevant": state["n_relevant"]}
 

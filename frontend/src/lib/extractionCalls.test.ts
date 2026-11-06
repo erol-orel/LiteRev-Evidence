@@ -29,7 +29,7 @@ describe("the extraction's own calls", () => {
     expect(await reverifyExtractionQuotes("usr-abc")).toEqual(counts);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/user-scenarios/usr-abc/extraction/reverify");
-    expect(init).toEqual({ method: "POST", headers: { "X-API-Key": "secret" } });
+    expect(init).toEqual({ method: "POST", headers: { "X-API-Key": "secret", "X-LiteRev-Lang": "en" } });
     await expect(reverifyExtractionQuotes("usr-abc")).rejects.toThrow("An extraction run is in progress");
   });
 
@@ -45,7 +45,7 @@ describe("the extraction's own calls", () => {
     expect(await startConceptAnnotation("influenza-surveillance", true)).toEqual({ status: "started" });
     expect(fetchMock.mock.calls[0][0])
       .toBe("/api/user-scenarios/influenza-surveillance/concept-graph/annotate?retry_given_up=true");
-    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual({ "X-API-Key": "secret" });
+    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual({ "X-API-Key": "secret", "X-LiteRev-Lang": "en" });
   });
 
   it("shows why a synonym was refused instead of a bare status", async () => {

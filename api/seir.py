@@ -14,7 +14,7 @@ from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import app, coded, engine, logger, require_api_key
+from .core import app, coded, engine, logger, require_api_key, say
 from .scenario_store import _get_scenario_threshold, relevant_gate_tail_sql
 from .search import _combined_query_text
 from .model_data import _get_model_spec
@@ -553,7 +553,8 @@ def post_seir_observed(scenario_id: str, payload: SeirObservedIn,
                 pts.append({"date": d, "value": v})
     if len(pts) < 3:
         raise HTTPException(status_code=400,
-                            detail="Au moins 3 points observés (date/jour + valeur) sont requis.")
+                            detail=say("At least 3 observed points (date or day, and value) are required.",
+                                       "Au moins 3 points observés (date/jour + valeur) sont requis."))
     col = payload.column if payload.column in ("incidence", "prevalence", "cumulative", "deaths") else "incidence"
     _store_seir_observed(scenario_id, {"points": pts, "column": col, "label": label, "source": source})
     al = seir_model.align_observed(pts)

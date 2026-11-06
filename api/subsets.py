@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query, Request, Response
 from sqlalchemy import text
 
-from .core import actor_of, app, coded, engine, logger, require_api_key
+from .core import TwoLanguageError, actor_of, app, coded, engine, logger, require_api_key, say
 from .scenario_store import (
     mark_corpus_moved,
     _get_scenario_threshold,
@@ -91,9 +91,10 @@ def plan_subset(
     défaut, parce qu'une projection plafonnée n'est pas un avis).
     """
     if combine not in ("all", "any"):
-        raise ValueError("combine doit valoir 'all' ou 'any'")
+        raise TwoLanguageError("combine must be 'all' or 'any'", "combine doit valoir 'all' ou 'any'")
     if unassigned not in ("keep", "exclude"):
-        raise ValueError("unassigned doit valoir 'keep' ou 'exclude'")
+        raise TwoLanguageError("unassigned must be 'keep' or 'exclude'",
+                               "unassigned doit valoir 'keep' ou 'exclude'")
 
     verdicts: list[tuple[str, Any]] = []
     unclustered = 0
@@ -166,9 +167,12 @@ def plan_subset(
         verdicts.append((str(name), fn))
 
     if not verdicts:
-        raise ValueError("aucune dimension de sélection : donnez des clusters, des concepts, "
-                         "des devis d'étude, des niveaux de preuve, des pays, ou une condition "
-                         "sur une variable du registre")
+        raise TwoLanguageError(
+            "no dimension of selection: give clusters, concepts, study designs, levels of "
+            "evidence, countries, or a condition on a variable of the register",
+            "aucune dimension de sélection : donnez des clusters, des concepts, "
+            "des devis d'étude, des niveaux de preuve, des pays, ou une condition "
+            "sur une variable du registre")
 
     keep: list[int] = []
     drop: list[int] = []
@@ -544,11 +548,12 @@ def _concept_membership(scenario_id: str, concepts: list[str], mode: str,
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not wanted and cf is None:
-        raise HTTPException(status_code=400, detail="Aucun concept demandé.")
+        raise HTTPException(status_code=400, detail=say("No concept was asked for.", "Aucun concept demandé."))
     try:
         floor = max(1, int((cf or {}).get("min_count") or 1))
     except (TypeError, ValueError):
-        raise HTTPException(status_code=422, detail="concept_filter.min_count doit être un entier.") from None
+        raise HTTPException(status_code=422, detail=say("concept_filter.min_count must be an integer.",
+                                                        "concept_filter.min_count doit être un entier.")) from None
 
     rows, n_total = _concept_rows(scenario_id)
     known = {int(r["id"]) for r in rows if r.get("concepts_json")}
@@ -557,8 +562,11 @@ def _concept_membership(scenario_id: str, concepts: list[str], mode: str,
                           min_count=floor, exclude=removed, synonyms=scenario_synonyms(scenario_id))
     if sel["missing"]:
         raise HTTPException(status_code=404,
-                            detail=f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
-                                   f"Les libellés sont ceux de la carte (anglais canonique).")
+                            detail=say(f"Concept(s) not found in the relevant articles: "
+                                       f"{', '.join(sel['missing'])}. The labels are the map's "
+                                       "(canonical English).",
+                                       f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
+                                       "Les libellés sont ceux de la carte (anglais canonique)."))
     # Le motif nomme les concepts gardés ; pour une carte composée, la règle qui la définit.
     labels = sel["labels"] if wanted else [f"de la carte composée : {sel['description']}"]
     meta = {"labels": labels, "concept_mode": mode if wanted else "any",
@@ -587,13 +595,15 @@ def _fold_conditions(payload: dict[str, Any]) -> tuple[dict[str, Any], list[dict
     if raw is None:
         return payload, []
     if not isinstance(raw, list):
-        raise HTTPException(status_code=422, detail="`conditions` doit être une liste.")
+        raise HTTPException(status_code=422, detail=say("`conditions` must be a list.",
+                                                        "`conditions` doit être une liste."))
     folded = dict(payload)
     generic: list[dict[str, Any]] = []
     for i, c in enumerate(raw, 1):
         if not isinstance(c, dict) or not str(c.get("variable") or "").strip():
             raise HTTPException(status_code=422,
-                                detail=f"condition {i} : il faut `variable`.")
+                                detail=say(f"condition {i}: `variable` is required.",
+                                           f"condition {i} : il faut `variable`."))
         var = str(c["variable"]).strip()
         values = c.get("values")
         slot = ROUTED_TO_SUBSETS.get(var)
@@ -604,7 +614,8 @@ def _fold_conditions(payload: dict[str, Any]) -> tuple[dict[str, Any], list[dict
                 values = [EUROPE_KEY]
             if not values:
                 raise HTTPException(status_code=422,
-                                    detail=f"condition {i} ({var}) : il faut `values`.")
+                                    detail=say(f"condition {i} ({var}): `values` is required.",
+                                               f"condition {i} ({var}) : il faut `values`."))
             folded[slot] = list(folded.get(slot) or []) + list(values)
             continue
         generic.append({"variable": var, "values": values,
@@ -630,8 +641,10 @@ def _generic_conditions(scenario_id: str, threshold: float,
         if "." not in var and var not in allowed:
             raise HTTPException(
                 status_code=404,
-                detail=f"La variable « {var} » ne se filtre pas. Filtrables : "
-                       f"{', '.join(sorted(allowed))}, ou un groupe du codebook (sheet.group).")
+                detail=say(f"The variable '{var}' cannot be filtered on. Filterable: "
+                           f"{', '.join(sorted(allowed))}, or a codebook group (sheet.group).",
+                           f"La variable « {var} » ne se filtre pas. Filtrables : "
+                           f"{', '.join(sorted(allowed))}, ou un groupe du codebook (sheet.group)."))
         try:
             got = variable_membership(scenario_id, var, threshold)
         except ValueError as e:
@@ -642,27 +655,33 @@ def _generic_conditions(scenario_id: str, threshold: float,
         if kind == "number":
             if c.get("min") is None and c.get("max") is None:
                 raise HTTPException(status_code=422,
-                                    detail=f"« {var} » est un nombre : donnez `min` et/ou `max`.")
+                                    detail=say(f"'{var}' is a number: give `min`, `max` or both.",
+                                               f"« {var} » est un nombre : donnez `min` et/ou `max`."))
             try:
                 lo = None if c.get("min") is None else float(c["min"])
                 hi = None if c.get("max") is None else float(c["max"])
             except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail=f"« {var} » : `min` et `max` sont des nombres.") from None
+                raise HTTPException(status_code=422, detail=say(f"'{var}': `min` and `max` are numbers.",
+                                                                f"« {var} » : `min` et `max` sont des nombres.")) from None
             if lo is not None and hi is not None and lo > hi:
-                raise HTTPException(status_code=422, detail=f"« {var} » : `min` dépasse `max`.")
+                raise HTTPException(status_code=422, detail=say(f"'{var}': `min` is above `max`.",
+                                                                f"« {var} » : `min` dépasse `max`."))
             bounds = " ".join(filter(None, [f"à partir de {lo:g}" if lo is not None else "",
                                             f"jusqu'à {hi:g}" if hi is not None else ""]))
             phrases.append(f"{var} {bounds}")
         else:
             asked = {str(v) for v in (c.get("values") or []) if str(v).strip()}
             if not asked:
-                raise HTTPException(status_code=422, detail=f"« {var} » : aucune valeur demandée.")
+                raise HTTPException(status_code=422, detail=say(f"'{var}': no value was asked for.",
+                                                                f"« {var} » : aucune valeur demandée."))
             missing = sorted(asked - set(got["present"]))
             if missing:
                 raise HTTPException(
                     status_code=404,
-                    detail=f"Valeur(s) absente(s) de ce corpus pour « {var} » : {missing} "
-                           f"(présentes : {', '.join(got['present'][:25]) or 'aucune'}).")
+                    detail=say(f"Value(s) not in this corpus for '{var}': {missing} "
+                               f"(present: {', '.join(got['present'][:25]) or 'none'}).",
+                               f"Valeur(s) absente(s) de ce corpus pour « {var} » : {missing} "
+                               f"(présentes : {', '.join(got['present'][:25]) or 'aucune'})."))
             phrases.append(f"{var} " + ", ".join(labels.get(v, v) for v in sorted(asked)))
         out.append((var, condition_verdict(of, kind, asked, lo, hi)))
         meta[var] = {"kind": kind, "n_with_value": len(of), "n_values": len(got["present"])}
@@ -681,13 +700,17 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     unassigned = str(payload.get("unassigned") or "keep")
     concept_mode = str(payload.get("concept_mode") or "any")
     if concept_mode not in ("any", "all"):
-        raise HTTPException(status_code=422, detail="concept_mode doit valoir 'any' ou 'all'")
+        raise HTTPException(status_code=422, detail=say("concept_mode must be 'any' or 'all'",
+                                                        "concept_mode doit valoir 'any' ou 'all'"))
     if not clusters and not concepts and not concept_filter and not designs and not levels \
             and not countries and not generic:
         raise HTTPException(status_code=422,
-                            detail="Donnez au moins une condition (`conditions`), ou `clusters`, "
-                                   "`concepts`, `concept_filter`, `designs`, `levels` ou `countries` : "
-                                   "sans dimension de sélection il n'y a rien à découper.")
+                            detail=say("Give at least one condition (`conditions`), or `clusters`, "
+                                       "`concepts`, `concept_filter`, `designs`, `levels` or `countries`: "
+                                       "without a dimension of selection there is nothing to cut.",
+                                       "Donnez au moins une condition (`conditions`), ou `clusters`, "
+                                       "`concepts`, `concept_filter`, `designs`, `levels` ou `countries` : "
+                                       "sans dimension de sélection il n'y a rien à découper."))
 
     threshold = _get_scenario_threshold(scenario_id)
     relevant = _relevant_ids(scenario_id, threshold)
@@ -699,13 +722,16 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             wanted_clusters = {int(c) for c in clusters}
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail="`clusters` doit être une liste d'entiers.") from None
+            raise HTTPException(status_code=422, detail=say("`clusters` must be a list of integers.",
+                                                            "`clusters` doit être une liste d'entiers.")) from None
         cluster_of, cluster_names, cmeta = _cluster_membership(scenario_id)
         unknown_ids = sorted(wanted_clusters - set(cluster_names))
         if unknown_ids:
             raise HTTPException(status_code=404,
-                                detail=f"Cluster(s) inconnu(s) : {unknown_ids} "
-                                       f"(disponibles : {sorted(cluster_names)}).")
+                                detail=say(f"Unknown cluster(s): {unknown_ids} "
+                                           f"(available: {sorted(cluster_names)}).",
+                                           f"Cluster(s) inconnu(s) : {unknown_ids} "
+                                           f"(disponibles : {sorted(cluster_names)})."))
         meta["clustering"] = cmeta
 
     concept_match = concept_known = None
@@ -730,8 +756,10 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             unknown_labels = sorted(wanted_designs - known)
             if unknown_labels:
                 raise HTTPException(status_code=404,
-                                    detail=f"Devis inconnu(s) dans ce corpus : {unknown_labels} "
-                                           f"(disponibles : {sorted(known)}).")
+                                    detail=say(f"Study design(s) not in this corpus: {unknown_labels} "
+                                               f"(available: {sorted(known)}).",
+                                               f"Devis inconnu(s) dans ce corpus : {unknown_labels} "
+                                               f"(disponibles : {sorted(known)})."))
             design_of = design_map
         if levels:
             wanted_levels = {str(x) for x in levels}
@@ -739,8 +767,10 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             unknown_levels = sorted(wanted_levels - known_levels)
             if unknown_levels:
                 raise HTTPException(status_code=404,
-                                    detail=f"Niveau(x) inconnu(s) dans ce corpus : {unknown_levels} "
-                                           f"(disponibles : {sorted(known_levels)}).")
+                                    detail=say(f"Level(s) not in this corpus: {unknown_levels} "
+                                               f"(available: {sorted(known_levels)}).",
+                                               f"Niveau(x) inconnu(s) dans ce corpus : {unknown_levels} "
+                                               f"(disponibles : {sorted(known_levels)})."))
             level_of = level_map
 
     country_of = None
@@ -751,7 +781,8 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             countries = [p for p in countries.split(",") if p.strip()]
         asked = {str(x).strip().upper() for x in countries if str(x).strip()}
         if not asked:
-            raise HTTPException(status_code=422, detail="`countries` ne nomme aucun pays.")
+            raise HTTPException(status_code=422, detail=say("`countries` names no country.",
+                                                            "`countries` ne nomme aucun pays."))
         country_of, cnmeta = _country_membership(scenario_id, threshold)
         from .geography import COUNTRY_NAME, NUTS_ISO
 
@@ -769,8 +800,10 @@ def _build_plan(scenario_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             if code not in present:
                 raise HTTPException(
                     status_code=404,
-                    detail=f"Aucun article placé en « {code} » dans ce corpus "
-                           f"(disponibles : {', '.join(sorted(present)) or 'aucun'}).")
+                    detail=say(f"No article placed in '{code}' in this corpus "
+                               f"(available: {', '.join(sorted(present)) or 'none'}).",
+                               f"Aucun article placé en « {code} » dans ce corpus "
+                               f"(disponibles : {', '.join(sorted(present)) or 'aucun'})."))
             wanted_countries.add(code)
             labels.append(COUNTRY_NAME.get(code, code))
         country_labels = labels
@@ -909,8 +942,10 @@ def apply_scenario_subset(scenario_id: str, payload: dict[str, Any], request: Re
                 "message": "La sélection ne retire aucun article : rien n'a été écrit."}
     if plan["keep"] == 0:
         raise HTTPException(status_code=422,
-                            detail="Cette sélection ne laisserait aucun article. Un corpus vide "
-                                   "n'est pas un découpage : élargissez la sélection.")
+                            detail=say("This selection would leave no article. An empty corpus "
+                                       "is not a cut: widen the selection.",
+                                       "Cette sélection ne laisserait aucun article. Un corpus vide "
+                                       "n'est pas un découpage : élargissez la sélection."))
     reason = str(payload.get("reason") or plan["reason"])
     if not reason.startswith(SUBSET_REASON_PREFIX):
         reason = f"{SUBSET_REASON_PREFIX} {reason}"

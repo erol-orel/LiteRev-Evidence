@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
 from .core import (_msg, _norm_lang, app, caller_of, client_ip, engine, logger,
-                   require_api_key, register_job_registry, visible_scenarios_sql)
+                   require_api_key, register_job_registry, visible_scenarios_sql, say)
 from .documents import _strategy_is_degraded
 from .scenario_store import (
     CORPUS_IDS_MAX,
@@ -537,7 +537,8 @@ def _check_folder(conn, folder_id: str | None) -> None:
         return
     if conn.execute(text("SELECT 1 FROM user_scenario_folders WHERE id = :id"),
                     {"id": folder_id}).first() is None:
-        raise HTTPException(status_code=422, detail=f"Dossier inconnu : {folder_id!r}")
+        raise HTTPException(status_code=422, detail=say(f"Unknown folder: {folder_id!r}",
+                                                        f"Dossier inconnu : {folder_id!r}"))
 
 
 def _model_summary(m: Any) -> dict[str, Any]:
@@ -1107,7 +1108,7 @@ def set_user_scenario_owner(scenario_id: str, payload: ScenarioOwnerIn,
     propres scénarios (notification des nouveaux articles à son email)."""
     email = _clean_email(payload.email)
     if not email:
-        raise HTTPException(status_code=400, detail="Adresse email invalide.")
+        raise HTTPException(status_code=400, detail=say("Invalid email address.", "Adresse email invalide."))
     freq = payload.frequency if payload.frequency in ("daily", "weekly", "immediate") else "weekly"
     _get_user_scenario_or_404(scenario_id)
     with engine.begin() as conn:
@@ -1202,8 +1203,9 @@ def patch_user_scenario(scenario_id: str, payload: UserScenarioPatch, lang: str 
     if payload.kind is not None:
         if payload.kind not in KINDS:
             raise HTTPException(status_code=400,
-                                detail=f"Nature inconnue : {payload.kind!r} "
-                                       f"(attendu : {', '.join(KINDS)})")
+                                detail=say(f"Unknown kind: {payload.kind!r} (expected: {', '.join(KINDS)})",
+                                           f"Nature inconnue : {payload.kind!r} "
+                                           f"(attendu : {', '.join(KINDS)})"))
         updates.append("kind = :kind")
         params["kind"] = payload.kind
     if payload.filters is not None:
@@ -1330,7 +1332,9 @@ def duplicate_user_scenario(scenario_id: str, payload: ScenarioDuplicateIn | Non
                 f"INSERT INTO user_scenarios ({', '.join(cols)}) "
                 f"SELECT {', '.join(exprs)} FROM user_scenarios src WHERE src.id = :src"), params).rowcount
             if not inserted:                                 # deleted meanwhile
-                raise HTTPException(status_code=404, detail=f"Scénario utilisateur '{scenario_id}' non trouvé")
+                raise HTTPException(status_code=404, detail=say(
+                    f"User scenario '{scenario_id}' not found",
+                    f"Scénario utilisateur '{scenario_id}' non trouvé"))
             copied = copy_scenario_children(conn, scenario_id, new_id, decisions=payload.copy_decisions)
     logger.info(f"duplicate {scenario_id} -> {new_id} (decisions: {payload.copy_decisions}): "
                 f"{ {k: v for k, v in copied.items() if v} }")
@@ -1402,7 +1406,7 @@ def _require_folder_access(request: Request, folder_id: str) -> None:
         owner = conn.execute(text("SELECT owner_user_id FROM user_scenario_folders WHERE id = :id"),
                              {"id": folder_id}).first()
     if owner is None or owner[0] != caller.user_id:
-        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+        raise HTTPException(status_code=404, detail=say("Folder not found", "Dossier non trouvé"))
 
 
 @app.patch("/user-scenario-folders/{folder_id}")
@@ -1417,7 +1421,7 @@ def patch_folder(folder_id: str, payload: FolderIn, request: Request = None,
             WHERE id = :id
         """), {"id": folder_id, "name": payload.name, "color": payload.color, "sort_order": payload.sort_order})
         if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Dossier non trouvé")
+            raise HTTPException(status_code=404, detail=say("Folder not found", "Dossier non trouvé"))
     scenarios, sparams = visible_scenarios_sql(request, owner="s.owner_user_id")
     with engine.connect() as conn:
         row = conn.execute(text(f"""
@@ -1444,7 +1448,7 @@ def delete_folder(folder_id: str, request: Request = None,
         conn.execute(text("UPDATE user_scenarios SET folder_id = NULL WHERE folder_id = :id"), {"id": folder_id})
         result = conn.execute(text("DELETE FROM user_scenario_folders WHERE id = :id"), {"id": folder_id})
         if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Dossier non trouvé")
+            raise HTTPException(status_code=404, detail=say("Folder not found", "Dossier non trouvé"))
     return {"deleted": True, "id": folder_id}
 
 
@@ -1631,7 +1635,8 @@ def get_user_scenario_corpus(
     from .relevance import _maybe_autorerank, _rerank_job_active  # lazy: relevance is loaded after this module
     if sort not in ("relevance", "year_desc", "year_asc"):
         raise HTTPException(status_code=422,
-                            detail="sort doit valoir relevance, year_desc ou year_asc")
+                            detail=say("sort must be relevance, year_desc or year_asc",
+                                       "sort doit valoir relevance, year_desc ou year_asc"))
     # A direct caller (another route that delegates here) leaves these to their defaults.
     with_abstract = with_abstract is True
     no_fulltext = no_fulltext is True
@@ -1641,7 +1646,10 @@ def get_user_scenario_corpus(
                             detail=f"language must be one of {', '.join(CORPUS_LANGUAGE_FILTERS)}")
     if (no_abstract and with_abstract) or (fulltext_only and no_fulltext):
         raise HTTPException(status_code=422,
-                            detail="no_abstract and with_abstract, or fulltext_only and no_fulltext, exclude each other")
+                            detail=say("no_abstract and with_abstract, or fulltext_only and no_fulltext, "
+                                       "exclude each other",
+                                       "no_abstract et with_abstract, ou fulltext_only et no_fulltext, "
+                                       "s'excluent l'un l'autre"))
     concept_refs = parse_concept_param(concepts if isinstance(concepts, str) else None)
     concept_mode = check_concept_mode(concept_mode)
     ids_only = ids_only is True
@@ -2218,15 +2226,18 @@ def retry_user_scenario_failed_sources(
     row = _get_user_scenario_or_404(scenario_id)
     state = get_user_scenario_failed_sources(scenario_id)
     if state["search_running"]:
-        raise HTTPException(status_code=409, detail="Une recherche est déjà en cours pour ce scénario.")
+        raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
+                                                        "Une recherche est déjà en cours pour ce scénario."))
     if not state["failed"]:
         raise HTTPException(status_code=422,
-                            detail="Aucune source en échec dans la dernière recherche de ce scénario.")
+                            detail=say("No source failed in this scenario's last search.",
+                                       "Aucune source en échec dans la dernière recherche de ce scénario."))
     status = _launch_populate_job(scenario_id, row["query"], row.get("filters") or {}, LIVE_MAX_PER_SOURCE,
                                   include_live=True, lang=_norm_lang(lang), force_live=False,
                                   auto_pipeline=auto_pipeline)
     if status == "already_running":
-        raise HTTPException(status_code=409, detail="Une recherche est déjà en cours pour ce scénario.")
+        raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
+                                                        "Une recherche est déjà en cours pour ce scénario."))
     return {
         "scenario_id": scenario_id,
         "status": "started",
@@ -2268,11 +2279,14 @@ def rerun_user_scenario_source(
     name = _source_label((source or "").strip().lower())
     if name not in FEDERATION_SOURCES:
         raise HTTPException(status_code=404,
-                            detail=f"Source inconnue : {source!r} "
-                                   f"(attendu : {', '.join(FEDERATION_SOURCES)})")
+                            detail=say(f"Unknown source: {source!r} "
+                                       f"(expected: {', '.join(FEDERATION_SOURCES)})",
+                                       f"Source inconnue : {source!r} "
+                                       f"(attendu : {', '.join(FEDERATION_SOURCES)})"))
     job = _user_scenario_populate_jobs.get(scenario_id) or {}
     if job.get("status") == "running":
-        raise HTTPException(status_code=409, detail="Une recherche est déjà en cours pour ce scénario.")
+        raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
+                                                        "Une recherche est déjà en cours pour ce scénario."))
     from .pipeline import (_clear_fetch_cursor, _clear_source_cache,  # lazy: a later module
                            _load_source_cache)
     from .search import scenario_source_hash
@@ -2286,7 +2300,8 @@ def rerun_user_scenario_source(
                                   include_live=True, lang=_norm_lang(lang), force_live=False,
                                   auto_pipeline=auto_pipeline)
     if status == "already_running":
-        raise HTTPException(status_code=409, detail="Une recherche est déjà en cours pour ce scénario.")
+        raise HTTPException(status_code=409, detail=say("A search is already running for this scenario.",
+                                                        "Une recherche est déjà en cours pour ce scénario."))
     return {
         "scenario_id": scenario_id,
         "status": "started",

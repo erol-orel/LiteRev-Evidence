@@ -11,7 +11,7 @@ from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, actor_of, app, coded, engine, logger,
-                   require_api_key, register_job_registry)
+                   require_api_key, register_job_registry, say, asked_lang)
 from .variables import (
     MODEL_SPEC_SCHEMA,
     _DTYPES,
@@ -45,19 +45,27 @@ def get_scenario_model_spec(scenario_id: str, lang: str | None = Query(None)) ->
         """), {"sid": scenario_id}).mappings().first()
 
     if not (row and row["variables_json"]):
-        return {"status": "empty", "message": "Aucune spécification de modèle. Générez d'abord les Variables & Modèle."}
+        return {"status": "empty", "message": say(
+            "No model specification. Generate the Variables & Model first.",
+            "Aucune spécification de modèle. Générez d'abord les Variables & Modèle.")}
 
     # Variables localisées (affichage FR/EN) : le model_spec miroir porte les noms et
     # la justification traduits, mais les machine_name / data_template sont intacts.
-    vj = dict(_get_localized_variables(
+    # The bands of an outcome template carry their two labels: shown in the language asked.
+    import outcome_templates
+    vj = dict(outcome_templates.localize_bands(_get_localized_variables(
         scenario_id, lang, base_variables=dict(row["variables_json"]),
-        variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")))
+        variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")),
+        lang or asked_lang()))
     spec = vj.get("model_spec")
     if not spec:
         # Spec générée avant la Phase 1 : pas encore de schéma machine.
         return {
             "status": "legacy",
-            "message": "Spécification antérieure au schéma machine. Relancez la génération des Variables & Modèle pour obtenir le data_template.",
+            "message": say("This specification predates the machine schema. Generate the "
+                           "Variables & Model again to get the data template.",
+                           "Spécification antérieure au schéma machine. Relancez la génération "
+                           "des Variables & Modèle pour obtenir le data_template."),
             "validated": row["variables_validated"],
         }
 
@@ -302,7 +310,8 @@ def get_scenario_spec_proposal(scenario_id: str) -> dict[str, Any]:
     """Proposition de spec en attente + diff vs spec actif."""
     job = _SPEC_PROPOSAL_JOBS.get(scenario_id, {})
     if job.get("status") == "running":
-        return {"status": "generating", "message": "Régénération en cours, réessayez bientôt."}
+        return {"status": "generating", "message": say("Regeneration in progress, try again soon.",
+                                                       "Régénération en cours, réessayez bientôt.")}
 
     with engine.connect() as conn:
         row = conn.execute(text("""
@@ -755,7 +764,8 @@ def get_scenario_change_report(scenario_id: str) -> dict[str, Any]:
     job = _SPEC_PROPOSAL_JOBS.get(scenario_id, {})
     if job.get("status") == "running":
         return {"status": "generating", "scenario_id": scenario_id,
-                "message": "Régénération en cours, réessayez bientôt."}
+                "message": say("Regeneration in progress, try again soon.",
+                               "Régénération en cours, réessayez bientôt.")}
     if job.get("status") == "error":
         return {"status": "error", "scenario_id": scenario_id, "error": job.get("error")}
 
@@ -767,8 +777,10 @@ def get_scenario_change_report(scenario_id: str) -> dict[str, Any]:
         """), {"sid": scenario_id}).mappings().first()
     if not (row and row["variables_proposal_json"]):
         return {"status": "empty", "scenario_id": scenario_id,
-                "message": "Aucune régénération à comparer. Lancez POST "
-                           "/scenarios/{id}/model/spec/propose, puis relisez ce rapport."}
+                "message": say("No regeneration to compare. Run POST "
+                               "/scenarios/{id}/model/spec/propose, then read this report again.",
+                               "Aucune régénération à comparer. Lancez POST "
+                               "/scenarios/{id}/model/spec/propose, puis relisez ce rapport.")}
 
     proposal = dict(row["variables_proposal_json"])
     active = dict(row["variables_json"]) if row["variables_json"] else {}
