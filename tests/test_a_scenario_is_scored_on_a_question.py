@@ -330,7 +330,11 @@ def test_a_scored_review_refuses_the_first_call_and_says_what_it_would_cost(seed
     r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={},
                       headers=WRITE_HEADERS)
     assert r.status_code == 409, r.text
-    assert "1 article scoré" in r.json()["detail"], r.text
+    assert "1 scored article" in r.json()["detail"], r.text
+    # In the interface's language (api/messages.py): the French one when it is French.
+    r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={},
+                      headers={**WRITE_HEADERS, "X-LiteRev-Lang": "fr"})
+    assert r.status_code == 409 and "1 article scoré" in r.json()["detail"], r.text
     assert _stored_question(seeded) == (None, None)
     assert R.scoring_query_text(SID, BOOLEAN) == BOOLEAN
 
@@ -479,7 +483,10 @@ def test_the_refusal_says_the_threshold_has_to_be_chosen_again(seeded):
     r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={"question": QUESTION},
                       headers=WRITE_HEADERS)
     assert r.status_code == 409
-    assert "seuil" in r.json()["detail"]
+    assert "threshold" in r.json()["detail"]
+    r = _client().put(f"/user-scenarios/{SID}/scoring-question", json={"question": QUESTION},
+                      headers={**WRITE_HEADERS, "X-LiteRev-Lang": "fr"})
+    assert r.status_code == 409 and "seuil" in r.json()["detail"]
 
 
 def test_the_strategy_tab_reads_the_question_beside_the_strategy(seeded):

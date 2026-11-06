@@ -5,8 +5,10 @@ import { formatDate } from "../../../lib/formatDate";
 import { useCrossEncoderOn } from "../../../lib/crossEncoder";
 import { Database, RefreshCw, Shield, Loader2, BookOpen, Sparkles, ClipboardList, FileText } from "lucide-react";
 import {
-  errorText, fetchScenarioPrisma, retryFailedSources, hasApiKey, type ScenarioPrisma,
+  errorText, fetchScenarioPrisma, prismaExportUrl, retryFailedSources, type ScenarioPrisma,
 } from "../../../lib/api";
+import { useCanWrite } from "../../../lib/access";
+import { ExportButton } from "../../ExportButton";
 import { ErrorBox, LoadingSpinner, SectionHeader } from "../shared";
 
 // ─── Section: PRISMA ──────────────────────────────────────────────────────────
@@ -130,6 +132,8 @@ function PrismaConnector() {
 
 export function PrismaSection({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
+  // Querying a failed source again writes on this scenario: never offered to a read-only key.
+  const mayWrite = useCanWrite();
   // Le seuil de rerank, même stocké, ne figure pas au PRISMA tant que le cross-encoder est
   // éteint : la porte le lit 0, il ne retire rien.
   const ceOn = useCrossEncoderOn();
@@ -271,6 +275,19 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
         title={t("scenarioDetail.prisma.title")}
         subtitle={t("scenarioDetail.prisma.subtitle")}
       />
+
+      {/* The diagram as a file, drawn by the server from the same answer as this card: the
+          numbers of the file are the card's (api/review.py, prisma_flow). */}
+      <div data-testid="prisma-export" className="flex flex-wrap items-center justify-end gap-2"
+           title={t("scenarioDetail.prisma.exportHint")}>
+        <span className="text-[11px] text-muted">{t("scenarioDetail.prisma.exportLabel")}</span>
+        {(["svg", "png", "docx"] as const).map((f) => (
+          <ExportButton key={f} href={prismaExportUrl(scenarioId, f, lang)}
+            label={t(f === "svg" ? "scenarioDetail.prisma.exportSvg"
+              : f === "png" ? "scenarioDetail.prisma.exportPng" : "scenarioDetail.prisma.exportDocx")}
+            title={t("scenarioDetail.prisma.exportHint")} />
+        ))}
+      </div>
 
       <div className="max-w-xl mx-auto space-y-1">
 
@@ -483,7 +500,7 @@ export function PrismaSection({ scenarioId }: { scenarioId: string }) {
                   </span>
                 ))}
               </p>
-              {failedSources.length > 0 && hasApiKey() && (
+              {failedSources.length > 0 && mayWrite && (
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"

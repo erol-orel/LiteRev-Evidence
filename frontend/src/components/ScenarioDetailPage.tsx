@@ -17,6 +17,8 @@ import {
   fetchScenarioDetail, errorText, patchUserScenario, type ScenarioCapability, type ScenarioKind,
   type ScenarioDetail, isUserScenario,
 } from "../lib/api";
+import { ScenarioWritersContext, useCanWrite, useIsKnownNotMaster } from "../lib/access";
+import { predictiveStepsNote } from "../lib/predictiveSteps";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
 import { GLOBAL_KEY, ResourceCache, ScenarioResourceContext } from "../lib/scenarioResource";
@@ -158,6 +160,9 @@ function CountsBanners({ justFinished, onDismiss, onRefreshAll }: {
 
 export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, onDuplicate }: ScenarioDetailPageProps) {
   const { t, lang } = useI18n();
+  // A built-in scenario is read by every key and changed by the master only: a key the server
+  // has named is told so, rather than shown a page whose writes are gone without a word.
+  const builtInNotMaster = useIsKnownNotMaster() && !isUserScenario(scenarioId);
   const [detail, setDetail] = useState<ScenarioDetail | null>(null);
   // The copy dialog, opened from the header.
   const [duplicateOpen, setDuplicateOpen] = useState(false);
@@ -186,8 +191,8 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     [caps],
   );
   // "Filter the corpus by this concept", from the concept map: the review tab opens on its
-  // corpus, which takes the request and says so (`consume`). Only a user scenario has the
-  // concept table the filter reads.
+  // corpus, which takes the request and says so (`consume`). Every scenario has the concept
+  // table the filter reads, a built-in one included (its routes are the /user-scenarios ones).
   const [corpusRequest, setCorpusRequest] = useState<CorpusConceptRequest | null>(null);
   const requestNonce = useRef(0);
   useEffect(() => { setCorpusRequest(null); }, [scenarioId]);
@@ -201,9 +206,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   }, []);
   const corpusNav = useMemo<CorpusNav>(() => ({
     request: corpusRequest,
-    filterCorpus: isUserScenario(scenarioId) ? filterCorpus : null,
+    filterCorpus,
     consume: consumeCorpusRequest,
-  }), [corpusRequest, scenarioId, filterCorpus, consumeCorpusRequest]);
+  }), [corpusRequest, filterCorpus, consumeCorpusRequest]);
   // Si la nature change pendant qu'on est sur un onglet qui disparaît, on revient
   // au corpus plutôt que de laisser une page vide.
   React.useEffect(() => {
@@ -230,16 +235,25 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
       .catch(() => {});
   }, [resources, scenarioId]);
   // The counts: read at once, then every 5 s while a search or a pipeline runs. The poll
-  // writes into a store that only the header and the review tab read (audit A8-12).
-  const countsStore = useCountsPoll(scenarioId, isUserScenario(scenarioId), () => {
+  // writes into a store that only the header and the review tab read (audit A8-12). Every
+  // scenario has its counts, a built-in one included (`/user-scenarios/{id}/counts`).
+  const countsStore = useCountsPoll(scenarioId, true, () => {
     setJustFinished(true);
     reloadAll();
   });
 
   // The nature of the question, saved from the header: a refusal was swallowed, and the
-  // toggle came back on the old nature without a word.
+  // toggle came back on the old nature without a word. A new search is a review (6 November
+  // 2026); made predictive, it generates its variables and model spec and its recommended
+  // actions at once: the cost is said before the switch, and what started after it.
+  const mayWrite = useCanWrite();
+  const [kindNote, setKindNote] = useState<string | null>(null);
+  useEffect(() => { setKindNote(null); }, [scenarioId]);
   const kindAction = useAction(async (k: ScenarioKind) => {
-    await patchUserScenario(scenarioId, { kind: k });
+    if (k === "predictive" && detail?.kind === "review"
+        && !window.confirm(t("scenarioDetail.page.kindPredictiveConfirm"))) return;
+    const saved = await patchUserScenario(scenarioId, { kind: k });
+    setKindNote(predictiveStepsNote(saved.predictive_steps, t));
     setDetail(await fetchScenarioDetail(scenarioId));
   });
   const savingKind = kindAction.busy;
@@ -358,6 +372,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     // L'interrupteur du cross-encoder, lu une fois dans le détail du scénario, pour toute la
     // page : éteint, aucune section ne montre rien du rerank (lib/crossEncoder.ts).
     <CrossEncoderContext.Provider value={crossEncoderOnIn(detail)}>
+    {/* A built-in scenario is changed by the master key only (api/core.py, scenario_refusal):
+        inside it, every button that writes asks for the master key (lib/access.ts). */}
+    <ScenarioWritersContext.Provider value={isUserScenario(scenarioId) ? "any" : "master"}>
     <ScenarioResourceContext.Provider value={resources}>
     <ScenarioCountsContext.Provider value={countsStore}>
     <CorpusNavContext.Provider value={corpusNav}>
@@ -393,7 +410,8 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
                       if (detail.kind === k || savingKind) return;
                       void kindAction.run(k);
                     }}
-                    disabled={savingKind}
+                    disabled={savingKind || !mayWrite}
+                    aria-pressed={(detail.kind ?? "predictive") === k}
                     className={`rounded-lg px-2.5 py-1 text-[11px] transition disabled:opacity-50 ${
                       (detail.kind ?? "predictive") === k
                         ? "bg-pill text-onpill font-semibold"
@@ -408,6 +426,10 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
               </div>
             )}
             <ActionError error={kindAction.error} />
+            {kindNote && (
+              <span role="status" data-testid="predictive-steps-note"
+                className="max-w-xl text-[11px] leading-4 text-gold-300/90">{kindNote}</span>
+            )}
             {isUserScenario(scenarioId) && onDuplicate && (
               <button type="button" onClick={() => setDuplicateOpen(true)}
                 className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/60 hover:text-white hover:bg-white/10 transition"
@@ -430,6 +452,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
                   .replace("{chars}", (detail.combined_query || detail.query || "").length.toLocaleString())
               : detail.description}
           </p>
+          {builtInNotMaster && (
+            <p className="mt-1 text-xs text-muted">{t("scenarioDetail.page.builtInReadOnly")}</p>
+          )}
 
           {/* Mots-clés : sur un scénario utilisateur ils sont découpés dans le booléen et
               donnent des bribes comme « #((("Disease », qui n'aident personne. */}
@@ -532,6 +557,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     </CorpusNavContext.Provider>
     </ScenarioCountsContext.Provider>
     </ScenarioResourceContext.Provider>
+    </ScenarioWritersContext.Provider>
     </CrossEncoderContext.Provider>
   );
 }

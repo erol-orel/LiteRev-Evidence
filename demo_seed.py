@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import os
 
+from api.messages import say
+
 # Stable id → the startup seed is idempotent (matches the app's usr-<12 hex> format).
 DEMO_SCENARIO_ID = "usr-deadbeef0001"
 DEMO_SCENARIO_NAME = "Influenza & environment - Switzerland (demo)"
@@ -68,8 +70,10 @@ def _demo_epidemic_parameters() -> dict:
         "applicable": True,
         "disease": "Influenza (seasonal)",
         "is_demo": True,
-        "note": ("Valeurs de démonstration : ordres de grandeur publiés pour la grippe "
-                 "saisonnière, non extraits d'un corpus. Aucune provenance revendiquée."),
+        "note": say("Demonstration values: published orders of magnitude for seasonal "
+                    "influenza, not extracted from a corpus. No provenance claimed.",
+                    "Valeurs de démonstration : ordres de grandeur publiés pour la grippe "
+                    "saisonnière, non extraits d'un corpus. Aucune provenance revendiquée."),
         "params": {
             "r0": _p(1.3, 1.2, 1.4),
             "incubation_period_days": _p(2.0, 1.4, 2.6, "days"),

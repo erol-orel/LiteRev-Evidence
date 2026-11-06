@@ -449,6 +449,9 @@ def test_a_selection_that_would_empty_the_corpus_is_refused(seeded):
                                        {0: "Everything", 7: "Elsewhere"}), SID))
     r = _client().post(f"/user-scenarios/{SID}/subset/apply",
                        json={"clusters": [7]}, headers=HDR)
+    assert r.status_code == 422 and "no article" in r.json()["detail"].lower()
+    r = _client().post(f"/user-scenarios/{SID}/subset/apply", json={"clusters": [7]},
+                       headers={**HDR, "X-LiteRev-Lang": "fr"})
     assert r.status_code == 422 and "aucun article" in r.json()["detail"].lower()
     with seeded.cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM article_scenarios WHERE scenario_id = %s "
@@ -681,8 +684,11 @@ def test_the_tally_names_the_new_dimensions():
 
 
 def test_selecting_nothing_at_all_is_still_refused():
-    with pytest.raises(ValueError, match="aucune dimension"):
+    # Outside a request (a job, this test), the French one (api/messages.py); a request
+    # that names no language reads the English one.
+    with pytest.raises(ValueError, match="aucune dimension") as refused:
         plan_subset([1, 2])
+    assert refused.value.en.startswith("no dimension of selection")
 
 
 def test_the_reason_names_the_designs_in_words():

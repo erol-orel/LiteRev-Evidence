@@ -16,6 +16,7 @@ import {
   fetchAdminMonitor,
   formatAge,
   formatClock,
+  formatDay,
   formatUsd,
   groupRolePauses,
   hasAdminKey,
@@ -25,6 +26,7 @@ import {
   putAdminLimits,
   resetAdminLimit,
   ripeLookupUrl,
+  scheduledSummary,
   setAdminKey,
   shareTone,
   spendLabel,
@@ -33,6 +35,7 @@ import {
   type LimitsPayload,
   type MonitorPayload,
   type MonitorProcess,
+  type ScheduledOverview,
   type SettingValue,
 } from "../lib/adminMonitor";
 import { isAdminPause, pauseReasonText } from "../lib/llmPause";
@@ -110,6 +113,63 @@ function ProcessLine({ p }: { p: MonitorProcess }) {
         </div>
       )}
     </li>
+  );
+}
+
+/** The jobs the API runs once a day by itself (the living review, the model monitor, the alert
+ *  digests): each job's hour, today's runs, its last and next run, and the recent failures.
+ *  Times in Geneva, the schedule's zone. */
+function ScheduledJobs({ s }: { s: ScheduledOverview }) {
+  const { t, lang } = useI18n();
+  const S = (k: string) => t(`admin.scheduled.${k}`);
+  const named = (group: string, key: string) => {
+    const said = t(`admin.scheduled.${group}.${key}`);
+    return said.startsWith("admin.") ? key : said;
+  };
+  const when = (iso: string | null | undefined) =>
+    iso ? `${formatDay(iso, lang, s.timezone)} ${formatClock(iso, lang, s.timezone)}` : "-";
+  return (
+    <div className="space-y-1.5 text-[11px]" data-testid="admin-scheduled">
+      {!s.enabled && <p className="text-amber-300">{S("off")}</p>}
+      {s.error && <p className="text-rose-300">{S("readError").replace("{error}", s.error)}</p>}
+      <ul className="space-y-1.5">
+        {s.jobs.map((j) => {
+          const summary = scheduledSummary(j.today, (state) => named("states", state));
+          return (
+            <li key={j.job} className="rounded-lg border border-white/10 px-2.5 py-1.5 text-white/65">
+              <p className="flex flex-wrap items-baseline justify-between gap-x-2">
+                <span className="font-medium text-white">{named("jobs", j.job)}</span>
+                <span className="text-white/50">{j.at ? S("at").replace("{time}", j.at) : S("jobOff")}</span>
+              </p>
+              <p className="text-white/55">
+                {summary ? S("today").replace("{summary}", summary) : S("nothingToday")}
+                {j.new_papers_today > 0 && ` · ${S("newPapers").replace("{n}", String(j.new_papers_today))}`}
+              </p>
+              {j.last_run && (
+                <p className={j.last_run.state === "done" || j.last_run.state === "running" ? "text-white/50" : "text-amber-300"}>
+                  {S("lastRun").replace("{time}", when(j.last_run.finished_at ?? j.last_run.started_at))
+                    .replace("{state}", named("states", j.last_run.state))}
+                </p>
+              )}
+              {j.next_run_at && <p className="text-white/50">{S("nextRun").replace("{time}", when(j.next_run_at))}</p>}
+            </li>
+          );
+        })}
+      </ul>
+      {s.failures.length > 0 && (
+        <div>
+          <p className="font-medium text-white/80">{S("failures")}</p>
+          <ul className="mt-0.5 space-y-0.5 text-rose-300">
+            {s.failures.map((f) => (
+              <li key={f.id} className="break-words">
+                {S("failure").replace("{job}", named("jobs", f.job)).replace("{scenario}", f.scenario_id)
+                  .replace("{error}", f.error ?? named("states", f.state))}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -583,6 +643,12 @@ export function AdminMonitor() {
               </>
             )}
           </Section>
+
+          {data?.scheduled && (
+            <Section title={A("scheduled.title")}>
+              <ScheduledJobs s={data.scheduled} />
+            </Section>
+          )}
 
           <Section title={A("users.title")}>
             <AdminUsers />

@@ -166,23 +166,30 @@ function _isOwnApi(input: RequestInfo | URL): boolean {
   }
 }
 
-/** The stored key on every call to the API: reads need it too since 31 October 2026, and
- *  each user has its own (one key per user, scenarios not shared). A call that already sets
- *  the header keeps its own. */
+/** The header that tells the API the interface's language (api/messages.py): its refusals
+ *  and status messages come back in it. */
+const LANG_HEADER = "X-LiteRev-Lang";
+
+/** Two headers on every call to the API. The stored key: reads need it too since 31 October
+ *  2026, and each user has its own (one key per user, scenarios not shared). The interface's
+ *  language: the API wrote its refusals in French whatever the toggle said. A call that
+ *  already sets a header keeps its own. */
 function _withAccessKey(input: RequestInfo | URL, init?: RequestInit): RequestInit | undefined {
+  if (!_isOwnApi(input)) return init;
+  const added: Record<string, string> = { [LANG_HEADER]: currentLang() };
   const key = getApiKey();
-  if (!key || !_isOwnApi(input)) return init;
+  if (key) added["X-API-Key"] = key;
   const given = init?.headers ?? (input instanceof Request ? input.headers : undefined);
   // The headers keep the shape the caller gave them (a plain object stays one).
   if (given instanceof Headers) {
-    if (given.has("X-API-Key")) return init;
     const headers = new Headers(given);
-    headers.set("X-API-Key", key);
+    for (const [name, value] of Object.entries(added)) if (!headers.has(name)) headers.set(name, value);
     return { ...(init ?? {}), headers };
   }
-  const entries = Array.isArray(given) ? Object.fromEntries(given) : { ...(given ?? {}) };
-  if (Object.keys(entries).some((k) => k.toLowerCase() === "x-api-key")) return init;
-  return { ...(init ?? {}), headers: { ...entries, "X-API-Key": key } };
+  const entries: Record<string, string> = Array.isArray(given) ? Object.fromEntries(given) : { ...(given ?? {}) };
+  const present = new Set(Object.keys(entries).map((k) => k.toLowerCase()));
+  const missing = Object.fromEntries(Object.entries(added).filter(([name]) => !present.has(name.toLowerCase())));
+  return { ...(init ?? {}), headers: { ...entries, ...missing } };
 }
 
 /** A GET export, downloaded with the key: a plain link cannot send it, and the export routes
@@ -1810,6 +1817,12 @@ export async function fetchScenarioClusteringStatus(scenarioId: string): Promise
   return response.json();
 }
 
+/** The PRISMA 2020 diagram as a file, drawn from the same answer as the card. Its route lives
+ *  with the PRISMA route of every scenario, built-in or not (api/review.py). */
+export function prismaExportUrl(scenarioId: string, format: "svg" | "png" | "docx", lang: string): string {
+  return `${API_BASE_URL}/user-scenarios/${scenarioId}/prisma/export?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
+}
+
 export async function fetchScenarioPrisma(scenarioId: string): Promise<ScenarioPrisma> {
   const base = scenarioBase(scenarioId);
   const response = await safeFetch(`${base}/${scenarioId}/prisma`);
@@ -2144,6 +2157,12 @@ export interface ModelDataUploadResponse {
   n_cols?: number;
   validation?: ModelDataset['validation'];
   training_started?: boolean;
+}
+
+/** The blank data template of the scenario's model, to fill and upload: the exact headers the
+ *  upload expects, and what each column is (api/model_data.py). */
+export function modelDataTemplateUrl(scenarioId: string, format: "csv" | "xlsx", lang: string): string {
+  return `${API_BASE_URL}/scenarios/${scenarioId}/model/data/template?format=${format}&lang=${lang.toLowerCase().startsWith("fr") ? "fr" : "en"}`;
 }
 
 // Branche les données sur le pipeline modèle (valide vs data_template, stocke,
@@ -3786,22 +3805,26 @@ export async function fetchDoubleBlindConflicts(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Retourne true si l'ID est un scénario utilisateur (préfixe "usr-").
- * Utilisé pour router vers /user-scenarios/... au lieu de /gesica/scenarios/...
+ * Retourne true si l'ID est un scénario utilisateur (préfixe "usr-"), false pour un scénario
+ * du catalogue (GESICA). It says what the scenario is (a user's search, or a catalogue entry
+ * with its own description and keywords), never which URL to call: that is `scenarioBase`.
  */
 export function isUserScenario(scenarioId: string): boolean {
   return scenarioId.startsWith('usr-');
 }
 
 /**
- * Retourne le préfixe d'URL correct selon le type de scénario.
- * - Scénario GESICA : /gesica/scenarios
- * - Scénario utilisateur : /user-scenarios
+ * The URL prefix of a scenario's routes: `/user-scenarios`, for every scenario. A built-in
+ * (GESICA) scenario was sent to `/gesica/scenarios`, where about twenty of the seventy-odd
+ * paths built here existed: its extraction, codebook, geography, pooled estimates, variables
+ * register, readiness strip, double-blind queue, corpus facets and bulk exclusions answered
+ * 404 (audit A7-10). The `/user-scenarios` routes resolve a built-in by id like any scenario,
+ * and every key reads one (api/core.py, `scenario_refusal`). The old prefix still answers, by
+ * a 307 to this one (api/gesica_routes.py), for the links saved from it. The argument stays
+ * so that each call names the scenario it builds a URL for.
  */
-function scenarioBase(scenarioId: string): string {
-  return isUserScenario(scenarioId)
-    ? `${API_BASE_URL}/user-scenarios`
-    : `${API_BASE_URL}/gesica/scenarios`;
+function scenarioBase(_scenarioId: string): string {
+  return `${API_BASE_URL}/user-scenarios`;
 }
 
 // ─── Types user-scenarios ─────────────────────────────────────────────────────
@@ -3839,6 +3862,19 @@ export interface UserScenario extends GesicaScenario {
   folder_id?: string | null;
   /** The scenario this one is a copy of (`duplicateUserScenario`), or null. */
   duplicated_from?: string | null;
+  /** Only in the answer of a patch that made a review predictive: what became of the two
+   *  steps its pipeline skipped (api/scenarios.py, `start_predictive_steps`). */
+  predictive_steps?: PredictiveSteps;
+}
+
+/** What a switch from review to predictive did about the variables and model spec and the
+ *  recommended actions: each `started`, `already_running`, `present` or `not_started`, or the
+ *  whole held (`in_pipeline`, `waiting` for a chosen threshold, `empty`, `error`). */
+export interface PredictiveSteps {
+  status: "started" | "present" | "in_pipeline" | "waiting" | "empty" | "not_started" | "error";
+  variables: string | null;
+  actions: string | null;
+  reason: string | null;
 }
 
 /** Is this card of the dashboard a user scenario (a search saved as a scenario), rather
@@ -3905,6 +3941,9 @@ export interface UserScenarioCreatePayload {
    *  returned by the upsert keeps its own, which is what protects a review under way. */
   scoring_question?: string | null;
   scoring_question_by?: "model" | "reviewer";
+  /** The nature of a NEW scenario; absent, the server makes it a literature review (since
+   *  6 November 2026). A scenario the creation finds and returns keeps its own. */
+  kind?: ScenarioKind;
 }
 
 export interface PipelineStepStatus {
@@ -4128,8 +4167,10 @@ export async function duplicateUserScenario(
 }
 
 /** What the key in hand may do (`GET /access/me`): a read-only key, the public demo tour's,
- *  is refused every write by the server. */
+ *  is refused every write by the server. `role` names the three kinds of key at once (absent
+ *  from a server older than it: lib/access.ts reads `kind` and `read_only` then). */
 export interface KeyAccess {
+  role?: "master" | "user" | "read_only";
   kind: "master" | "user";
   read_only: boolean;
   name: string | null;
@@ -4410,6 +4451,57 @@ export async function triggerLivingReview(
   const params = new URLSearchParams({ dry_run: String(dryRun), lang: currentLang() });
   if (scenarioId) params.set("scenario_id", scenarioId);
   const r = await safeFetch(`${API_BASE_URL}/gesica/living-review/trigger?${params}`, { method: 'POST', headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Who ran a daily job: the API's schedule, the server's old crontab, or someone by hand. */
+export type ScheduledTrigger = "worker" | "cron" | "manual";
+/** `partial`: it ended, with some of its work failed, said in `error`. */
+export type ScheduledState = "running" | "done" | "partial" | "error" | "interrupted";
+
+/** One run of a daily job (`scheduled_job_run`). */
+export interface ScheduledRun {
+  id: number;
+  job: string;
+  scenario_id: string;
+  run_day: string;
+  scheduled: boolean;
+  triggered_by: ScheduledTrigger;
+  state: ScheduledState;
+  started_at: string | null;
+  finished_at: string | null;
+  new_papers: number | null;
+  linked: number | null;
+  error: string | null;
+  attempts: number | null;
+}
+
+export interface JobSchedule {
+  job: string;
+  /** "HH:MM" in Geneva, or null when the job is off. */
+  at: string | null;
+  timezone: string;
+  /** False when this server does not run the schedule (worker off, schedule off). */
+  enabled: boolean;
+}
+
+/** The daily watch of one scenario, as its Alerts tab shows it. */
+export interface LivingReviewStatus {
+  scenario_id: string;
+  covered: boolean;
+  reason: "no_owner" | "no_query" | null;
+  reason_text: string | null;
+  schedule: JobSchedule & { days: number };
+  next_run_at: string | null;
+  last_run: ScheduledRun | null;
+  runs: ScheduledRun[];
+  alerts: { schedule: JobSchedule; last_run: ScheduledRun | null; next_run_at: string | null };
+}
+
+export async function getLivingReviewStatus(scenarioId: string): Promise<LivingReviewStatus> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${encodeURIComponent(scenarioId)}/living-review/status?lang=${currentLang()}`,
+    { headers: authHeaders() });
   if (!r.ok) throw await fail(r);
   return r.json();
 }
@@ -5061,12 +5153,44 @@ export interface ScenarioVariables {
 /** Un paramètre épidémiologique mis en commun sur le corpus pertinent : la valeur
  *  pondérée par la qualité, son intervalle, le nombre d'études. Produit de REVUE
  *  autant que de prévision, d'où un accès qui ne passe pas par le modèle. */
+/** How a parameter was pooled (seir_model.normalize_extracted_parameters): a random-effects
+ *  meta-analysis, a quality-weighted mean (fewer than `min_studies` studies give an
+ *  uncertainty), one study, or the model's narrative estimate. */
+export type EpiPoolingMethod = "random_effects" | "quality_weighted_mean" | "single_study" | "narrative";
+
+export interface EpiPooling {
+  method: Exclude<EpiPoolingMethod, "narrative">;
+  /** Random effects: the studies pooled, the scale, the heterogeneity (tau2 on that scale). */
+  k?: number;
+  scale?: "log" | "logit";
+  pi_low?: number | null;
+  pi_high?: number | null;
+  /** What the SEIR projection draws from: mu +/- 1.96 sqrt(tau2 + se^2) on the pool's scale,
+   *  never narrower than its interval (the t-based prediction interval is for display). */
+  draw_low?: number | null;
+  draw_high?: number | null;
+  heterogeneity?: { Q: number; df: number; p: number; I2: number; tau2: number; band: string };
+  /** Quality: a sensitivity analysis beside a random-effects pool, the weights of the mean. */
+  quality?: { role: "sensitivity" | "weights"; value?: number; ci_low?: number; ci_high?: number;
+              shift_pct?: number | null };
+  se_from?: Record<string, number>;
+  n_interval_assumed?: number;
+  n_without_uncertainty?: number;
+  /** The fallback: how many studies give an uncertainty, against the minimum. */
+  k_with_uncertainty?: number;
+  min_studies?: number;
+}
+
 export interface PooledEpidemicParameter {
   value: number | null;
   ci_low: number | null;
   ci_high: number | null;
   n_studies: number | null;
   unit: string | null;
+  method?: EpiPoolingMethod | null;
+  pi_low?: number | null;
+  pi_high?: number | null;
+  pooling?: EpiPooling | null;
 }
 
 export interface EpidemicParameterCandidates {
@@ -5222,8 +5346,28 @@ export interface ModelMonitor {
   window?: number;
   model?: { run_id: number; family: string; task_type: string; metric: string; metrics: Record<string, number> };
   alert_thresholds?: Record<string, { label?: string; condition?: string }>;
-  generated_at?: string;
+  /** When this monitor was computed (stored runs: by the daily schedule, by hand, or at the
+   *  first read of a new model), not when it was read. `generated_at` repeats it. */
+  computed_at?: string | null;
+  generated_at?: string | null;
+  stored?: boolean;
+  monitor_run_id?: number | null;
+  triggered_by?: "worker" | "manual" | "first_read" | null;
+  /** The last stored runs, oldest first. */
+  history?: ModelMonitorPoint[];
+  schedule?: { at: string | null; timezone: string; enabled: boolean };
+  next_run_at?: string | null;
   message?: string;
+}
+
+export interface ModelMonitorPoint {
+  id: number;
+  computed_at: string | null;
+  status: string;
+  status_color: string | null;
+  value: number | null;
+  model_run_id: number | null;
+  triggered_by: string | null;
 }
 
 export interface SpecDiff {
@@ -5362,7 +5506,16 @@ export async function getModelTrainStatus(scenarioId: string): Promise<{ status:
 
 export async function getModelMonitor(scenarioId: string): Promise<ModelMonitor> {
   // Authentifié : la valeur courante est calculée sur les dernières lignes des données chargées.
+  // Le dernier calcul STOCKÉ, avec sa date et son historique : la lecture ne recalcule pas.
   const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor?lang=${currentLang()}`, { headers: authHeaders() });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** "Run now": compute the monitor of the active model and store it (write key). */
+export async function runModelMonitor(scenarioId: string): Promise<ModelMonitor> {
+  const r = await safeFetch(`${API_BASE_URL}/scenarios/${scenarioId}/model/monitor/run?lang=${currentLang()}`,
+    { method: "POST", headers: authHeaders() });
   if (!r.ok) throw await fail(r);
   return r.json();
 }
@@ -5378,6 +5531,12 @@ export interface SeirParamValue {
   n_studies?: number;
   provenance?: number[];
   overridden?: boolean;
+  method?: EpiPoolingMethod | null;
+  pooling?: EpiPooling | null;
+  /** The interval the projection draws this parameter from (a random-effects pool only;
+   *  a value typed by hand has none). */
+  draw_low?: number | null;
+  draw_high?: number | null;
 }
 export interface SeirOverride { value: number; ci_low?: number | null; ci_high?: number | null; }
 export interface SeirProjection {
@@ -5552,9 +5711,8 @@ async function _exportResponse(
 // selection cannot judge (outside the capped clustering, or with no extracted concepts).
 // They are kept unless `unassigned: "exclude"` says otherwise.
 //
-// These four go to /user-scenarios directly rather than through `scenarioBase`: that is
-// the only prefix the routes are registered under, and the lookup behind them resolves a
-// system scenario by id just as well, so the gesica prefix would only produce a 404.
+// These four go to /user-scenarios directly, the prefix `scenarioBase` gives every scenario:
+// the lookup behind them resolves a built-in scenario by id just as well.
 
 export interface SubsetSelection {
   clusters?: number[];

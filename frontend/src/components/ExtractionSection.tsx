@@ -13,8 +13,9 @@ import type { Detail } from "./ObservationPanel";
 import { ReviewSummaryCard } from "./ReviewSummaryCard";
 import {
   errorText, extractionExportUrl, extractionItemExportUrl, extractionReportUrl, fetchAllExtractionArticles, fetchArticleExtraction,
-  fetchExtractionDigest, fetchExtractionStatus, hasApiKey, reverifyExtractionQuotes, startExtraction, stopExtraction,
+  fetchExtractionDigest, fetchExtractionStatus, reverifyExtractionQuotes, startExtraction, stopExtraction,
 } from "../lib/api";
+import { useCanWrite } from "../lib/access";
 import type {
   ExtractionArticle, ExtractionArticlesResponse, ExtractionDigest, ExtractionObservation, ExtractionStatus,
 } from "../lib/api";
@@ -38,6 +39,9 @@ const RESUME_LOOK_MAX_MS = 30 * 60_000;
  *  with the exact quote behind every value. Counts always say out of how many papers. */
 export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
   const { t, lang } = useI18n();
+  // Starting, stopping and rechecking write: a user key on its own scenario, or the master key;
+  // never a read-only key (lib/access.ts). Reading and downloading need no more than a key.
+  const mayWrite = useCanWrite();
   const T = (k: string) => t(`scenarioDetail.extraction.${k}`);
 
   const [status, setStatus] = React.useState<ExtractionStatus | null>(null);
@@ -341,7 +345,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
             <span className="text-[10px] text-amber-300/80">
               {T("scoresStale").replace("{date}", formatDate(status.scores_stale_since, lang, DATE_TIME))}
             </span>
-          ) : (status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0) && hasApiKey() ? (
+          ) : (status.n_pending > 0 || (status.n_waiting_fulltext ?? 0) > 0) && mayWrite ? (
             <button onClick={() => run()}
               className="flex items-center gap-1.5 rounded-xl border border-brand-500/40 bg-brand-500/15 px-3 py-1.5 text-[11px] font-medium text-brand-300 hover:bg-brand-500/25 transition">
               <Sparkles size={12} />
@@ -360,7 +364,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
               <CheckCircle2 size={12} />{T("runNothing")}
             </span>
           )}
-          {(status.running || requestActive(status)) && hasApiKey() && (
+          {(status.running || requestActive(status)) && mayWrite && (
             <button onClick={stop} title={T("stopHint")}
               className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] text-white/70 hover:bg-white/10 transition">
               <Square size={11} />{T("stop")}
@@ -378,7 +382,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
               <Download size={11} />{f === "pdf" ? T("downloadReportPdf") : T("downloadReportWord")}
             </KeyedDownloadLink>
           ))}
-          {extracted > 0 && hasApiKey() && !status.running && (
+          {extracted > 0 && mayWrite && !status.running && (
             <button onClick={recheckQuotes} disabled={recheck.busy} title={T("recheckHint")}
               className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-[11px] text-white/70 hover:bg-white/10 transition disabled:opacity-50">
               {recheck.busy ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />}{T("recheckQuotes")}
@@ -408,7 +412,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
               " " + T("givenUpTimeout").replace("{n}", String(status.n_given_up_timeout))
             )}
             {/* Once the cause of the failures is fixed, they can be tried again. */}
-            {!status.running && hasApiKey() && (
+            {!status.running && mayWrite && (
               <button onClick={() => run(true)} className="ml-2 underline text-brand-300 hover:text-brand-200">
                 {T("retryGivenUp")}
               </button>
@@ -454,7 +458,7 @@ export function ExtractionSection({ scenarioId }: { scenarioId: string }) {
         {(status.n_upgradable ?? 0) > 0 && !status.running && (
           <p className="text-[10px] text-muted">
             {T("upgradeFulltext").replace("{n}", String(status.n_upgradable))}
-            {hasApiKey() && (
+            {mayWrite && (
               <button onClick={() => run(false, true)} className="ml-2 underline text-brand-300 hover:text-brand-200">
                 {T("upgradeFulltextRun").replace("{cost}", (status.upgrade_estimate_usd ?? 0).toFixed(2))}
               </button>

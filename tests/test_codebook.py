@@ -95,7 +95,7 @@ def test_the_default_codebook_is_itself_valid():
 
 
 # ── Validation and CSV ──────────────────────────────────────────────────────
-def test_validation_says_what_is_wrong():
+def test_validation_says_what_is_wrong(as_a_script):
     v = codebook.validate_nodes
     with pytest.raises(ValueError, match="at least one"):
         v([])
@@ -111,7 +111,7 @@ def test_validation_says_what_is_wrong():
     assert ok[0]["sheet"] == "human_susc" and ok[0]["synonyms"] == ["man", "boy", "he"]
 
 
-def test_a_csv_in_the_reviewers_shape_is_read():
+def test_a_csv_in_the_reviewers_shape_is_read(as_a_script):
     csv_text = ("sheet,level1,level2,level3,synonyms,label_en,label_fr\n"
                 "HUMAN_COV_SUSC,sex,,,sexe|gender,Sex,Sexe\n"
                 "HUMAN_COV_SUSC,sex,male,,men|males,Male,Homme\n"
@@ -245,7 +245,7 @@ def test_the_workbook_and_csv_carry_the_codebook_label(extracted):
 
 
 # ── Synonyms beyond the limit are refused, never dropped ────────────────────
-def test_a_node_takes_200_synonyms_and_the_201st_is_refused_with_its_count():
+def test_a_node_takes_200_synonyms_and_the_201st_is_refused_with_its_count(as_a_script):
     """The import kept the first 40 synonyms of a node and dropped the rest without a word."""
     syn = "|".join(f"label number {i}" for i in range(200))
     ok = codebook.validate_nodes([{"sheet": "human_exp", "l1": "occupation", "l2": "farmer", "synonyms": syn}])

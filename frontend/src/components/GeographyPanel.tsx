@@ -2,9 +2,10 @@ import React from "react";
 import { AlertTriangle, Loader2, Upload } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
 import {
-  errorText, applyScenarioSubset, fetchGeography, fetchNutsStatus, hasApiKey, importNutsCsv,
+  errorText, applyScenarioSubset, fetchGeography, fetchNutsStatus, importNutsCsv,
   previewScenarioSubset,
 } from "../lib/api";
+import { useCanWrite, useIsMaster } from "../lib/access";
 import type { GeographyResponse, GeoUnresolvedReason, SubsetPlan } from "../lib/api";
 import { share } from "../lib/extraction";
 
@@ -34,7 +35,10 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
   const [showUnres, setShowUnres] = React.useState(false);
   const [showAll, setShowAll] = React.useState(false);   // every country, every region
   const fileRef = React.useRef<HTMLInputElement>(null);
-  const keyed = hasApiKey();
+  // Narrowing the corpus writes on this scenario: a user key on its own, or the master key.
+  // The NUTS list serves every scenario of the server (POST /geo/nuts/import): the master's.
+  const mayWrite = useCanWrite();
+  const master = useIsMaster();
   // The countries ticked, the preview they produce, and what the apply said.
   const [picked, setPicked] = React.useState<string[]>([]);
   const [plan, setPlan] = React.useState<SubsetPlan | null>(null);
@@ -190,7 +194,7 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
                 </span>
               </label>
               <div className="flex flex-wrap items-center gap-2">
-                {keyed ? (
+                {mayWrite ? (
                   <button onClick={() => void applyNarrowing()} disabled={busy || !plan || plan.keep === 0}
                     className="flex items-center gap-1.5 rounded-lg border border-brand-500/40 bg-brand-500/15 px-2.5 py-1 text-[11px] font-medium text-brand-300 hover:bg-brand-500/25 transition disabled:opacity-50">
                     {busy && <Loader2 size={11} className="animate-spin" />}{T("narrowApply")}
@@ -222,7 +226,7 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
         <div className="flex flex-wrap items-center gap-2 text-[10px] text-muted">
           <span className="text-white/55">{T("sourceLoaded").replace("{n}", String(regions ?? 0))}</span>
           <span title={T("loadedHint")} className="cursor-help text-faint">ⓘ</span>
-          {keyed && (
+          {master && (
             <>
               <button onClick={() => fileRef.current?.click()}
                 className="text-faint underline underline-offset-2 hover:text-white/70">
@@ -238,7 +242,7 @@ export function GeographyPanel({ scenarioId, onNarrowed }: {
         <>
           <div className="flex flex-wrap items-center gap-3 text-[10px] text-muted">
             <span className="rounded-md border border-white/10 bg-white/5 px-2 py-1 text-white/60">{T("sourceBuiltin")}</span>
-            {keyed ? (
+            {master ? (
               <>
                 <button onClick={() => fileRef.current?.click()}
                   className="flex items-center gap-1.5 rounded-lg border border-brand-500/30 bg-brand-500/10 px-2.5 py-1 text-brand-300 hover:bg-brand-500/20 transition">

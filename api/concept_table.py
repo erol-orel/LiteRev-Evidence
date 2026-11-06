@@ -62,7 +62,7 @@ from fastapi import Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import actor_of, app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key, say
 from .knowledge_graph import CONCEPT_TYPES, _article_concepts_sourced, concept_index_key, parse_concept_refs
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, not_duplicate_sql,
                              relevant_gate_sql)
@@ -120,7 +120,8 @@ def parse_concept_param(value: str | list[str] | None) -> list[tuple[str, str]]:
         raise HTTPException(status_code=422, detail=f"Unknown concept type(s): {', '.join(unknown)}; "
                                                     f"one of {', '.join(CONCEPT_TYPES)}.")
     if len(refs) > CONCEPT_FILTER_MAX:
-        raise HTTPException(status_code=422, detail=f"At most {CONCEPT_FILTER_MAX} concepts in one filter.")
+        raise HTTPException(status_code=422, detail=say(f"At most {CONCEPT_FILTER_MAX} concepts in one filter.",
+                                                        f"Au plus {CONCEPT_FILTER_MAX} concepts dans un filtre."))
     return refs
 
 
@@ -687,16 +688,19 @@ def merge_concepts(scenario_id: str, type_: str, source: str, target: str,
     src = concept_index_key(t, source)[1]
     dst = concept_index_key(t, target)[1]
     if not src or not dst or src == dst:
-        raise HTTPException(status_code=422, detail="A concept cannot be merged into itself.")
+        raise HTTPException(status_code=422, detail=say("A concept cannot be merged into itself.",
+                                                        "Un concept ne se fusionne pas avec lui-même."))
     with engine.begin() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"concept-synonyms:{scenario_id}"})
         synonyms = scenario_synonyms(scenario_id, conn)
         final = resolve_key(synonyms, t, dst)
         if final == src:
-            raise HTTPException(status_code=409, detail=(
-                f"'{target}' is already merged into '{source}': undo that merge first."))
+            raise HTTPException(status_code=409, detail=say(
+                f"'{target}' is already merged into '{source}': undo that merge first.",
+                f"« {target} » est déjà fusionné dans « {source} » : annulez d'abord cette fusion."))
         if len(synonyms) >= SYNONYMS_MAX and (t, src) not in synonyms:
-            raise HTTPException(status_code=409, detail=f"At most {SYNONYMS_MAX} merges per scenario.")
+            raise HTTPException(status_code=409, detail=say(f"At most {SYNONYMS_MAX} merges per scenario.",
+                                                            f"Au plus {SYNONYMS_MAX} fusions par scénario."))
         conn.execute(text("""
             INSERT INTO scenario_concept_synonyms (scenario_id, type, from_key, to_key, created_by)
             VALUES (:sid, :t, :src, :dst, :by)
@@ -721,7 +725,8 @@ def unmerge_concept(scenario_id: str, type_: str, source: str) -> dict[str, Any]
                               " WHERE scenario_id = :sid AND type = :t AND from_key = :src"),
                          {"sid": scenario_id, "t": t, "src": src}).rowcount
         if not n:
-            raise HTTPException(status_code=404, detail=f"'{source}' is not merged in this scenario.")
+            raise HTTPException(status_code=404, detail=say(f"'{source}' is not merged in this scenario.",
+                                                            f"« {source} » n'est pas fusionné dans ce scénario."))
         _forget_concept_map(conn, scenario_id)
     return {"type": t, "from_key": src, **synonyms_view(scenario_id)}
 

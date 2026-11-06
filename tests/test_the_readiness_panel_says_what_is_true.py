@@ -579,14 +579,20 @@ def test_every_writer_of_the_move_date_applies_the_one_rule():
 
 # ── The GESICA alias of the portrait passes `refresh` through ───────────────
 
-def test_the_gesica_alias_of_the_portrait_recounts_when_asked(monkeypatch):
+def test_the_gesica_alias_of_the_portrait_recounts_when_asked(monkeypatch, write_headers):
     from fastapi.testclient import TestClient
 
     from conftest import patch_app
     seen: list = []
     patch_app(monkeypatch, "get_user_scenario_evidence_brief",
               lambda sid, refresh=False: seen.append((sid, refresh)) or {"scenario_id": sid})
-    r = TestClient(main.app).get("/gesica/scenarios/gesica-wp13/evidence-brief?refresh=true")
+    # The recount rewrites the portrait everyone is served: it asks a key, as its twin does
+    # (`require_api_key_if_refresh`), and the read-only key is refused it.
+    assert TestClient(main.app).get(
+        "/gesica/scenarios/gesica-wp13/evidence-brief?refresh=true").status_code == 401
+    assert seen == []
+    r = TestClient(main.app).get("/gesica/scenarios/gesica-wp13/evidence-brief?refresh=true",
+                                 headers=write_headers)
     assert r.status_code == 200, r.text
     assert seen == [("gesica-wp13", True)], "the Recount button served the cached portrait"
     TestClient(main.app).get("/gesica/scenarios/gesica-wp13/evidence-brief")

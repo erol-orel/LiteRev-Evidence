@@ -12,9 +12,9 @@ from sqlalchemy import text
 
 from gesica_i18n import localize_gesica as _localize_gesica
 
-from .core import _msg, app, engine, visible_scenarios_sql
-from .scenario_store import (CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, cross_encoder_enabled, has_fulltext_chunk_sql,
-                             screening_status_sql)
+from .core import _msg, app, asked_lang, engine, say, visible_scenarios_sql
+from .scenario_store import (CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, capabilities_for, cross_encoder_enabled,
+                             has_fulltext_chunk_sql, normalise_kind, screening_status_sql)
 
 # `/gesica/stats` (a regex pass over every document of the library, behind a cache) and
 # `/geoai4ei/stats` are gone with their client function: no screen called them (audit
@@ -59,7 +59,8 @@ def _get_db_gesica_scenario_or_404(scenario_id: str, conn=None) -> dict[str, Any
     else:
         row = conn.execute(sql, params).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail=f"Scénario '{scenario_id}' non trouvé")
+        raise HTTPException(status_code=404, detail=say(f"Scenario '{scenario_id}' not found",
+                                                        f"Scénario '{scenario_id}' non trouvé"))
     return _without_creator_address(dict(row))
 
 
@@ -72,10 +73,10 @@ def _without_creator_address(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _list_db_gesica_scenarios(conn, who: Any = None) -> list[dict[str, Any]]:
-    """The preset scenarios, those `who` may see (`visible_scenarios_sql`): all of them for
-    the master key and the jobs (`who` None), none for a user key, since they belong to no
-    user, unless the admin panel handed one over."""
-    visible, vparams = visible_scenarios_sql(who, owner="owner_user_id")
+    """The preset scenarios, those `who` may see (`visible_scenarios_sql`): all of them, for
+    every key. They are shared showcases, read by every valid key and changed by the master
+    key only (api/core.py, `scenario_refusal`)."""
+    visible, vparams = visible_scenarios_sql(who, owner="owner_user_id", system="is_system")
     rows = conn.execute(text(f"""
         SELECT *
         FROM user_scenarios
@@ -97,9 +98,10 @@ def get_gesica_scenarios(lang: str | None = Query(None), request: Request = None
     Les scénarios sont triés par nombre d'articles décroissant, puis alphabétiquement.
     `lang=en` rend le catalogue (titre, description, actions) en anglais.
 
-    Une clé d'utilisateur n'en reçoit aucun : ils sont à la clé maîtresse (api/core.py,
-    `visible_scenarios_sql`), et leurs comptes avec eux. La page d'accueil lit cette liste
-    avec celle des scénarios de l'utilisateur : refusée (403), elle faisait échouer les deux.
+    Toute clé valide les reçoit tous : ce sont des vitrines partagées, que toute clé lit et
+    que seule la clé maîtresse modifie (api/core.py, `scenario_refusal`). La page d'accueil
+    lit cette liste avec celle des scénarios de l'utilisateur : refusée (403), elle faisait
+    échouer les deux.
     """
     with engine.connect() as conn:
         scenario_rows = _list_db_gesica_scenarios(conn, request)
@@ -151,7 +153,7 @@ def get_gesica_scenarios(lang: str | None = Query(None), request: Request = None
         # les articles d'un scénario se lisent, paginés, sur /gesica/scenarios/{id}/corpus.
         result = []
         for meta in scenario_rows:
-            meta = _localize_gesica(meta, lang)
+            meta = _localize_gesica(meta, lang or asked_lang())
             scenario_id = str(meta["id"])
             title = _gesica_title(meta)
             article_count = int(db_counts.get(scenario_id, 0) or 0)
@@ -201,10 +203,16 @@ def get_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dic
     - Prompt d'extraction d'évidence spécifique au scénario
     - Informations sur le modèle IA (algorithme, variables, fréquence de mise à jour)
     - Seuils d'alerte vert/orange/rouge
-    `lang=en` rend le titre, la description et les actions du catalogue en anglais.
+    `lang=en` (ou l'en-tête X-LiteRev-Lang) rend le titre, la description, les actions, le
+    contexte clinique et les mots-clés du catalogue en anglais.
+
+    The one detail of a built-in scenario, under either URL: `/user-scenarios/{id}/detail`
+    serves it for a built-in (api/scenarios.py). It carries the scenario's `kind` and its
+    `capabilities`, read as a user scenario's are (`capabilities_for`), so that the page shows
+    the tabs the scenario has.
     """
     with engine.connect() as conn:
-        meta = _localize_gesica(_get_db_gesica_scenario_or_404(scenario_id, conn), lang)
+        meta = _localize_gesica(_get_db_gesica_scenario_or_404(scenario_id, conn), lang or asked_lang())
         # A full text held: the stored flag (`has_fulltext_chunk`), never a probe per row.
         stats = conn.execute(text(f"""
             SELECT
@@ -243,6 +251,10 @@ def get_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dic
             "year_min": stats["year_min"],
             "year_max": stats["year_max"],
         },
+        "is_user_scenario": False,
+        "is_system": True,
+        "kind": normalise_kind(meta.get("kind")),
+        "capabilities": sorted(capabilities_for(meta.get("kind"))),
         # Comme le détail d'un scénario utilisateur : la page ne montre rien du rerank
         # tant que l'interrupteur du cross-encoder est éteint.
         "cross_encoder_enabled": cross_encoder_enabled(),

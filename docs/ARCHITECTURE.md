@@ -64,8 +64,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  68,000 lines of Python in the `api` package, 61 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 285 routes (one per method and path of `main.app.routes`),
+  68,000 lines of Python in the `api` package, 62 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 290 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -229,6 +229,13 @@ erDiagram
   knowledge-graph caches are rebuilt at each corpus build and otherwise kept for
   30 days (`VIZ_CACHE_TTL_S`), not 24 h: an expiry only re-ran a 40 s computation
   in front of the user the day after the build.
+- **A search makes a literature review (6 November 2026).** `POST /user-scenarios` writes
+  `kind = 'review'` on the scenario it creates (`scenario_store.NEW_SCENARIO_KIND`); NULL, the
+  nature of every scenario made before, still reads predictive, and a search run again keeps
+  the nature of the scenario it finds. A review's pipeline skips the two steps that only serve
+  a forecast, the variables and model specification and the recommended actions. `PATCH
+  /user-scenarios/{id}` with `kind: predictive` on a review starts both
+  (`scenarios.start_predictive_steps`) and says under `predictive_steps` what became of each.
 - **A re-run does not ask the sources again.** Each fetcher's answer to a query
   (the documents it linked, with their source and Boolean-native flag) is kept in
   `source_query_cache` when its paging went to the end without error, keyed by
@@ -310,8 +317,23 @@ erDiagram
   corpus is now scanned for the articles that **measure** a parameter (measurement
   terms in the title or abstract, English and French, word-bounded so `Macro0` is not
   an R0), best evidence first, and only those go to the LLM, one observation per
-  study. The observations join the quality-weighted pool (`seir_model.pool_weighted`),
-  so the value served to the model is a mean of real studies, each one clickable. A
+  study, with what it says of its uncertainty (the kind of its bounds, their level, a
+  standard deviation, the sample size). When at least three studies carry one, the
+  parameter is a random-effects meta-analysis (`seir_model.random_effects_pool`, the
+  statistics of `meta_analysis.py`, shared with `api/pooling.py`): DerSimonian-Laird tau2,
+  Hartung-Knapp-Sidik-Jonkman interval, prediction interval, I2, on the log scale for R0
+  and the durations and the logit scale for the case fatality; each study's standard error
+  from its interval or a stated SE, then, for a duration measured on individual cases
+  only, its SD and n or its IQR or range and n (Wan et al. 2014), for a proportion its n
+  (binomial), and nothing more for R0, whose SD or range is a spread of estimates; quality
+  is a sensitivity analysis beside it (an unscored study takes the median score). Under
+  three, the quality-weighted mean (`seir_model.pool_weighted`) stays, and the parameter
+  says which method it used (`method`, `pooling`). The value served to the model comes
+  from real studies, each one clickable. The SEIR ensemble draws each pooled parameter,
+  on its own scale, from mu +/- 1.96 sqrt(tau2 + se^2), never narrower than its interval
+  (`draw_low`, `draw_high`, which the SEIR tab shows), and its interval when it has none;
+  the prediction interval on t with k-2 degrees of freedom is reported, not drawn from,
+  as it is unusable at small k. A
   measured transmission parameter also settles `applicable`, whatever the first pass
   answered. `/scenarios/{id}/epidemic-parameters/candidates` lists what the corpus
   holds without calling any LLM; `POST …/extract` re-runs the extraction alone and
@@ -352,11 +374,18 @@ erDiagram
   type for one scenario (`scenario_concept_synonyms`, `.../concept-synonyms`, undoable);
   every read of that scenario's concepts applies them, the concept map included.
   The built-in (GESICA) catalogue is stored in French; `gesica_i18n.py` carries
-  its English titles, descriptions and recommended actions, applied by the list
-  and detail endpoints when `lang=en`. Status labels and messages that the
-  interface shows raw (model monitor, generators, living review) follow `lang`
-  too. PICO fields are extracted once per article in the article's language and
-  are not translated per toggle.
+  its English titles, descriptions, recommended actions, clinical rationales and
+  keywords, applied by the list and detail endpoints when `lang=en`. Status labels
+  and messages that the interface shows raw (model monitor, generators, living
+  review) follow `lang` too, and every refusal follows the `X-LiteRev-Lang` header
+  (`say(en, fr)`, `api/messages.py`; tests/test_messages_come_in_the_interface_language.py
+  fails on a refusal, a validator's message or a returned status message written in
+  French alone). A request that names no language (a script, curl) gets English; a
+  background job's thread, outside any request, gets French, as `_msg` and the
+  interface do, and an error it stores for a later request keeps both texts
+  (`both(e)`) and is served in the reader's language (`pick`): the training status,
+  the comparison's failed families, the rebuild's steps. PICO fields are extracted once
+  per article in the article's language and are not translated per toggle.
 - **Neighbours** (`neighbours.py`): pairwise similarity read per article, not drawn
   as one ball. For each article of a scenario, its 12 nearest articles of the same
   scenario by cosine of their embeddings, computed exactly (every other article, no
@@ -369,8 +398,8 @@ erDiagram
   neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
   articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 46 tables, and no single file
-> holds them all. A fresh database gets 41 of them from `schema.sql` plus the startup DDL;
+> **Schema note (real, worth knowing):** the code creates 48 tables, and no single file
+> holds them all. A fresh database gets 43 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
 > route writes DDL (WP-17). `article_scenarios` was long created by no file of the repo
@@ -403,6 +432,7 @@ erDiagram
 > | `geo_nuts` | `api/schema_boot.py` |
 > | `literature_document` | `schema.sql` |
 > | `llm_usage` | `schema.sql`, `llm_usage.py` |
+> | `model_monitor_runs` | `api/schema_boot.py` |
 > | `reliefweb_quota` | `api/schema_boot.py` |
 > | `runtime_setting` | `runtime_settings.py` |
 > | `runtime_setting_change` | `runtime_settings.py` |
@@ -416,6 +446,7 @@ erDiagram
 > | `scenario_reviewer` | `api/double_blind.py` |
 > | `scenario_score_pass` | `api/schema_boot.py` |
 > | `scenario_settings` | `api/schema_boot.py` |
+> | `scheduled_job_run` | `api/schema_boot.py` |
 > | `schema_migration` | `api/schema_boot.py` |
 > | `screening_bulk_action` | `api/bulk_screening.py` |
 > | `screening_bulk_prior` | `api/bulk_screening.py` |
@@ -549,7 +580,7 @@ for the scripts, tools and tests.
 
 | Module | What it holds |
 |---|---|
-| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), the key gate of every route (`access_refusal`: the master key, a user key on its own scenarios), `require_api_key`, `require_admin_key`, `redact_keys`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
+| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), the key gate of every route (`access_refusal`: the master key, a user key on its own scenarios), `require_api_key`, `require_admin_key`, `redact_keys`, OpenAI quota cooldown, `_msg`/`_norm_lang`, the request's language (`say`, from `api/messages.py`), `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
 | `languages` | a record's language as ISO 639-1: the source's own word (`eng`, `fr`, `English`) normalised, else a deterministic stop-word detector on its title and abstract (seven languages, no model, no dependency), else unknown; pure, read by the ingestion and the corpus filters |
 | `study_design` | one controlled vocabulary of study designs and one GRADE scale for the whole app, the legacy free text still parsed |
 | `pico_map` | the per-article map of the house rule: what each article is asked for its PICO and main finding, what is kept, which text the model reads |
@@ -596,7 +627,8 @@ for the scripts, tools and tests.
 | `model_data` | dataset table, validation against the template, public data connectors, upload, auto-fetch, synthetic data |
 | `seir` | SEIR projection, observed data, calibration |
 | `situation_reports` | ReliefWeb tables, budget, ingestion and listing |
-| `model_training` | training jobs, demo seed, training, comparison, run, prediction, export, monitoring |
+| `model_training` | training jobs, demo seed, training, comparison, run, prediction, export, monitoring (the stored monitor of a model, `model_monitor_runs`: computed once a day by the worker and by `POST /scenarios/{id}/model/monitor/run`, served with its date and its history) |
+| `scheduled_jobs` | the jobs the API runs once a day by itself, at an hour of Geneva (`*_SCHEDULE_AT`): the living review, the model monitor, the alert digests. The background worker looks every minute (`run_due_jobs`, from `_enrichment_cycle`) and runs what is due in a thread of its own; each run is a row of `scheduled_job_run` (start, end, new papers, links, error, who ran it), and a run of the schedule takes the day's lock, one row per (job, scenario, day) under a unique partial index, so that two processes, a restart or the old crontab never run a day twice; the status of one scenario's watch (`/user-scenarios/{id}/living-review/status`) and the server's (`/admin/monitor`, `scheduled`) |
 | `gesica_routes` | the `/gesica/*` forwarders and the URL aliases |
 | `diseases` | one key per disease, decided when the extraction is read, so one infection worded six ways pools once |
 | `codebook` | the label codebook of the extraction (up to three levels per sheet), applied at read time, never rewritten into the stored extraction |
@@ -678,7 +710,13 @@ delegator: e.g. `POST /gesica/.../rag` is literally
 with `is_system = TRUE`, so there is **one** pipeline behind both URL families.
 (Not every `/gesica/*` route is a forwarder: the catalogue's list, detail and corpus
 live in `api/gesica.py`, its exports in `api/exports.py`, and the living review trigger
-in `api/living_review.py`.)
+in `api/living_review.py`.) The interface no longer calls the family: it reaches a
+built-in scenario through `/user-scenarios/{id}/*` like any other (the old family held
+about twenty of the seventy-odd paths the client builds, audit A7-10), and
+`/user-scenarios/{id}/detail` serves a built-in its catalogue detail, with `kind` and
+`capabilities`. The forwarders keep answering, and any other
+`GET /gesica/scenarios/{id}/{path}` answers 307 to `../user-scenarios/{id}/{path}`
+(relative, for nginx's `/api/` prefix), so that a saved link still opens.
 
 **The background-job pattern.** Expensive work runs in daemon threads tracked by
 in-memory dicts keyed by `scenario_id`: `_RERANK_JOBS`, `_BRIEF_GENERATION_JOBS`,
@@ -774,9 +812,9 @@ A lean React 19 + Vite + TypeScript + Tailwind SPA. Deliberately minimal: **no
 router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
 **hand-rolled i18n** (no i18n dependency). The shell, its header and the search page are
 `frontend/src/App.tsx` (about 1,800 lines), with the search page's results, progress and
-sub-queries in `frontend/src/components/search/`; the Scenarios and Corpus pages have a module
-each.
-The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 500
+sub-queries in `frontend/src/components/search/`; the Scenarios and Library pages have a module
+each (the Library, `?tab=stats`, was called Corpus until 6 November 2026).
+The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 560
 lines), over one module per tab and section under `frontend/src/components/scenario/`, the
 largest `frontend/src/components/scenario/review/CorpusSection.tsx` (about 1,200 lines), with
 what the tabs share in `scenario/shared.tsx`, `scenario/palettes.ts` and
@@ -819,7 +857,7 @@ graph TD
   module under `components/scenario/` (`review/`, `evidence/`, `viz/`, `model/`, and one
   file for each tab of one section).
 - **Code splitting (WP-37, audit A0-09, A9-22).** The entry chunk holds the shell, the
-  search page and the scenario list, about 190 kB where it was 996 kB. The Corpus page, the
+  search page and the scenario list, about 190 kB where it was 996 kB. The Library page, the
   field data, the scenario page and its predictive tab are `React.lazy` chunks, fetched when
   first opened behind a `Suspense` that shows the page's own loading state; a review scenario
   never fetches the predictive tab. The two locale dictionaries are a chunk of their own,
@@ -829,8 +867,8 @@ graph TD
   `import.meta.env.VITE_API_BASE_URL ?? "/api"` - **relative `/api`** by default,
   so it just works behind nginx. A `safeFetch` wrapper retries transient errors
   (429/502/503/504). The write key is attached as the **`X-API-Key`** header via
-  `authHeaders()`. A `scenarioBase(id)` helper routes to `/user-scenarios` for
-  `usr-*` ids and `/gesica/scenarios` otherwise. Functions cover every area:
+  `authHeaders()`. A `scenarioBase(id)` helper gives every scenario, a built-in
+  (GESICA) one included, the `/user-scenarios` prefix. Functions cover every area:
   `createUserScenario`, `populateUserScenario`, `fetchScenarioCorpus`,
   `screenArticle`, `fetchScenarioPrisma`, `extractPicoBatch`,
   `generateEvidenceBrief`, `askScenarioRagStreamFiltered` (SSE),
@@ -841,7 +879,8 @@ graph TD
   `localStorage["literev-lang"]`, then browser language, then `fr`) is importable
   outside React - `lib/api.ts` uses it to thread the language into every call
   (`?lang=` on GETs, `lang:` in POST bodies), so the backend's LLM answers come
-  back in the user's language. **Default language: French.**
+  back in the user's language, and `safeFetch` sends it as the `X-LiteRev-Lang`
+  header on every call to the API, so its refusals and status messages do too. **Default language: French.**
 
 ---
 

@@ -120,9 +120,9 @@ describe("the concept browser", () => {
     expect(del.url).toContain(`/concept-synonyms?type=intervention&source=itn`);
   });
 
-  it("offers no merge without a write key", async () => {
+  it("offers no merge to a read-only key", async () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => answer(
-      String(url).includes("/access/me") ? { read_only: false }
+      String(url).includes("/access/me") ? { role: "read_only", kind: "user", read_only: true, name: "Tour" }
         : String(url).includes("/cooccurring") ? COMPANY : LIST)));
     wrap(<ConceptBrowser scenarioId={SID} />);
     fireEvent.click(await screen.findByRole("button", { name: "ITN" }));

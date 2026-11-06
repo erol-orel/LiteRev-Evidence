@@ -2,8 +2,9 @@
 
 The catalogue is written in French and stored in the database as the system
 scenarios (`user_scenarios`, GESICA folder). The interface has a language toggle, but the
-catalogue's titles, descriptions and recommended actions came back in French under
-English. This module carries the English versions, keyed by scenario id, and
+catalogue's titles, descriptions, recommended actions, clinical rationales and keywords
+came back in French under English. This module carries the English versions, keyed by
+scenario id, and
 `localize_gesica()` applies them to a scenario payload when the requested language
 is English. The French text stays the source of truth; only the rendering changes.
 """
@@ -285,15 +286,122 @@ GESICA_EN: dict[str, dict[str, Any]] = {
     },
 }
 
-_LOCALIZED_KEYS = ("title", "description", "recommended_actions")
+#: The clinical rationale and the keywords of the scenarios whose rows carry them (the
+#: detail page shows them under the title), in English. The French is the database's: the
+#: rows were seeded from the catalogue's enriched metadata, the copy removed in WP-28.
+_CONTEXT_EN: dict[str, dict[str, Any]] = {
+    "cardiac-arrest-prediction": {
+        "keywords": ["Cardiac arrest", "OHCA", "Chain of survival", "AED", "First responders",
+                     "Gasping", "Cardiopulmonary resuscitation"],
+        "clinical_rationale": (
+            "Out-of-hospital cardiac arrest (OHCA) remains a major cause of death. Each minute "
+            "without resuscitation lowers the chance of survival by 10%. Spatio-temporal "
+            "prediction and early recognition (notably through acoustic analysis of the calls) "
+            "make it possible to dispatch first responders and adjust the positioning of "
+            "ambulances, so as to intervene within the 'golden minute'."),
+    },
+    "stroke-detection": {
+        "keywords": ["Stroke", "Thrombolysis", "Thrombectomy", "FAST score", "NIHSS score",
+                     "Large-vessel occlusion", "Time is brain"],
+        "clinical_rationale": (
+            "In stroke, every minute lost costs 1.9 million neurons. Reliable prehospital "
+            "detection makes it possible to bypass general emergency departments and route the "
+            "patient directly to a stroke unit able to perform thrombolysis or mechanical "
+            "thrombectomy."),
+    },
+    "trauma-severity-assessment": {
+        "keywords": ["Major trauma", "Polytrauma patient", "Trauma centre", "ISS score",
+                     "Massive transfusion", "Damage control"],
+        "clinical_rationale": (
+            "Major trauma (road and mountain accidents) requires immediate routing to a level 1 "
+            "trauma centre to reduce preventable deaths. Early risk stratification makes it "
+            "possible to trigger the massive transfusion and damage-control protocols from the "
+            "prehospital phase onwards."),
+    },
+    "emergency-call-qualification": {
+        "keywords": ["Medical dispatch", "Speech-to-Text", "NLP", "CamemBERT",
+                     "Classification of call reasons", "Real-time transcription"],
+        "clinical_rationale": (
+            "The dispatch centre receives heavy call volumes under high pressure. Natural "
+            "language processing (NLP) and real-time transcription assist the dispatcher by "
+            "instantly extracting weak signals and critical symptoms, which shortens the time "
+            "needed to qualify the call."),
+    },
+    "call-prioritization": {
+        "keywords": ["Prioritisation", "Call queue", "Call triage", "Undertriage",
+                     "Triage algorithm", "Life-threatening emergency"],
+        "clinical_rationale": (
+            "During activity peaks, automated prioritisation of incoming calls ensures that "
+            "immediately life-threatening emergencies (myocardial infarction, cardiac arrest) "
+            "are handled first by the dispatchers, avoiding the loss of chance caused by waiting "
+            "on the line."),
+    },
+    "triage-support": {
+        "keywords": ["Emergency triage", "Triage nurse", "Triage scale", "EST", "Patient routing",
+                     "Triage agreement"],
+        "clinical_rationale": (
+            "On arrival at the emergency department, clinical triage by the triage nurse sets "
+            "the maximum safe waiting time. AI assistance improves inter-rater agreement, lowers "
+            "the risk of triage error and anticipates the need for downstream admission."),
+    },
+    "dispatch-decision-support": {
+        "keywords": ["Decision support", "Dispatch", "Emergency resource", "Cross-border mobile ICU",
+                     "Dispatch appropriateness", "Over-dispatch"],
+        "clinical_rationale": (
+            "Choosing the resource to send (basic ambulance, mobile ICU medical team, "
+            "helicopter) is crucial. A decision-support tool optimises the appropriateness of "
+            "dispatch, avoiding needless medical over-dispatch while securing the rapid dispatch "
+            "of medical teams for critical cases."),
+    },
+    "response-time-optimization": {
+        "keywords": ["Response time", "Dynamic routing", "Real-time traffic", "Emergency route",
+                     "Traffic signal priority"],
+        "clinical_rationale": (
+            "The response time of emergency services is a major determinant of survival in "
+            "time-critical emergencies. Optimising routes with predictive algorithms that account "
+            "for urban congestion and cross-border bottlenecks saves precious minutes."),
+    },
+    "ambulance-dispatch-optimization": {
+        "keywords": ["Fleet management", "Operational coverage", "Dynamic relocation", "MCLP model",
+                     "Preventive positioning"],
+        "clinical_rationale": (
+            "Rather than waiting passively at their bases, ambulances can be relocated "
+            "pre-emptively according to the predicted risk of demand. This keeps the territorial "
+            "coverage even and guarantees an access time under 10 minutes for the whole "
+            "population."),
+    },
+    "hospital-capacity-forecasting": {
+        "keywords": ["Hospital capacity", "Bed management", "Emergency department crowding",
+                     "NEDOCS score", "Downstream beds", "Ambulance diversion"],
+        "clinical_rationale": (
+            "Emergency department crowding seriously harms patient safety. Predicting hospital "
+            "saturation 24 to 48 hours ahead makes it possible to free downstream beds in time, "
+            "organise smooth transfers and avoid diverting ambulances to other hospitals "
+            "(ambulance diversion)."),
+    },
+    "demand-forecasting": {
+        "keywords": ["Demand forecasting", "Time series", "Weather sensitivity",
+                     "Epidemic surveillance", "Workforce planning"],
+        "clinical_rationale": (
+            "The demand for prehospital emergency care varies with the weather, the calendar and "
+            "epidemics. Predicting these variations accurately makes it possible to size the "
+            "dispatch teams and the on-duty ambulances appropriately, avoiding both an overloaded "
+            "system and wasted resources."),
+    },
+}
+for _sid, _context in _CONTEXT_EN.items():
+    GESICA_EN[_sid].update(_context)
+
+_LOCALIZED_KEYS = ("title", "description", "recommended_actions", "clinical_rationale", "keywords")
 
 
 def localize_gesica(meta: dict[str, Any], lang: str | None) -> dict[str, Any]:
     """Return `meta` rendered in `lang`: a shallow copy with the English title,
-    description and recommended actions when lang is English and the scenario is
-    in the catalogue; the payload untouched otherwise (French is the stored text).
-    `name` follows `title` so list cards and headers agree. Actions edited in the
-    database (different count from the catalogue) are left as they are."""
+    description, recommended actions, clinical rationale and keywords when lang is English
+    and the scenario is in the catalogue; the payload untouched otherwise (French is the
+    stored text). `name` follows `title` so list cards and headers agree. Actions and
+    keywords edited in the database (a count different from the catalogue's) are left as
+    they are, and a rationale or keywords the row does not carry are not added."""
     if not isinstance(meta, dict) or not (isinstance(lang, str) and lang.strip().lower().startswith("en")):
         return meta
     en = GESICA_EN.get(str(meta.get("id") or ""))
@@ -303,10 +411,16 @@ def localize_gesica(meta: dict[str, Any], lang: str | None) -> dict[str, Any]:
     for key in _LOCALIZED_KEYS:
         if key not in en:
             continue
+        current = meta.get(key)
         if key == "recommended_actions":
-            current = meta.get("recommended_actions")
             if isinstance(current, list) and current and len(current) != len(en[key]):
                 continue                                   # edited on the server: keep as is
+        elif key == "keywords":
+            if not (isinstance(current, list) and len(current) == len(en[key])):
+                continue                                   # none stored, or edited: as is
+        elif key == "clinical_rationale":
+            if not (isinstance(current, str) and current.strip()):
+                continue                                   # none stored: none shown
         out[key] = en[key]
     if "title" in en:
         out["name"] = en["title"]

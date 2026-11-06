@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-285 routes (one per method and path), in the modules of the `api` package
+290 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -24,12 +24,21 @@ its credential) alone answer without one. The key goes in the **`X-API-Key`** he
 - the **master key**, the running service's `WRITE_API_KEY` (compared in constant time): it
   sees and does everything, as before;
 - a **user key** (`lrk_...`), issued from the admin panel (`#admin`, "Users and keys") or by
-  `POST /admin/users`: it sees the shared library and the scenarios its user owns, nothing
-  else. A scenario of another user, or one created before the keys (no owner), answers 404 to
-  it, by path, by query string (`scenario_id=`) and by request body; a route that acts on the
-  whole server (`/admin/*`, `/llm-usage`, `/gesica/*`, `/alerts/subscriptions`, ingest,
-  living review) answers 403. The lists and counts over several scenarios (the home page, the
-  Stats tab's matrices, the folders, `/activity`) keep its own. A **read-only** user key
+  `POST /admin/users`: it sees the shared library, the scenarios its user owns and the
+  built-in scenarios (GESICA, `is_system`), nothing else. A scenario of another user, or one
+  created before the keys (no owner), answers 404 to it, by path, by query string
+  (`scenario_id=`) and by request body; a built-in scenario is read by every key and changed
+  by the master key only: a user key that sends it anything but a read, or a GET that asks a
+  recomputation (`refresh` or `force_refresh` set to any value but a false one), gets 403
+  (`scenario_refusal` in `api/core.py`), its alert subscriptions included; the five POSTs
+  that only read (a question to the assistant `/rag`, an export of named articles
+  `/articles/export`, a subset previewed or exported `/subset/preview` and
+  `/subset/export`, a SEIR projection `/seir/projection`) pass. Its double-blind queue is
+  served to such a key without recording what it served. A route that acts on the
+  whole server (`/admin/*`, `/llm-usage`, `/gesica/living-review/trigger`,
+  `/alerts/subscriptions`, ingest, living review) answers 403. The lists and counts over
+  several scenarios (the home page, the Stats tab's matrices, the folders, `/activity`) keep
+  its own, and the list of the built-ins (`/gesica/scenarios`) holds them all. A **read-only** user key
   (`read_only`, the public demo tour's) is refused 403 on every request but a GET, and on a GET
   that asks a recomputation. A plain GET that would produce on a cache miss what it shows
   (the recommended actions, the variables or the cluster summaries in the other language, the
@@ -45,7 +54,7 @@ key, or a user key on its own scenario*. Without a key, or with a wrong or revok
 | POST | `/admin/users` | admin | `{name, email?, read_only?}`: issues a key, returned **once**; a read-only key is refused 403 on every request but a read |
 | POST | `/admin/users/{id}/revoke` | admin | the key stops working at once; the scenarios stay |
 | GET | `/admin/scenario-owners` | admin | every user scenario and its owner (null: the master key's) |
-| PUT | `/admin/scenario-owners/{scenario_id}` | admin | `{user_id \| null}`: hands a scenario to a user, or back |
+| PUT | `/admin/scenario-owners/{scenario_id}` | admin | `{user_id \| null}`: hands a scenario to a user, or back; a built-in scenario only goes back (null), handing one to a user answers 409 |
 
 *admin* = the `X-Admin-Key` header (`ADMIN_API_KEY`), as for `/admin/monitor`.
 
@@ -162,9 +171,10 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 
 | Method | Path | Auth | Key params |
 |--------|------|------|-----------|
-| GET | `/living-review/status` | open | last report, and `run`: running · done · error · interrupted |
-| POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review (detached; `days` optional, applies to every scenario run, otherwise each preset keeps its own window) |
-| POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests |
+| GET | `/living-review/status` | open | last report, and `run`: running · done · error · interrupted; `schedule`: the hour the API's worker runs it every day |
+| GET | `/user-scenarios/{id}/living-review/status?lang=` | open | one scenario's daily watch, as its Alerts tab shows it: `covered` (or `reason`: `no_owner`, `no_query`), the schedule (hour in Geneva, window in days), `last_run` (start, end, `new_papers`, `linked`, `error`, `triggered_by`), `next_run_at`, the runs before, and the alert digests' last run |
+| POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review by hand (detached; `days` optional, applies to every scenario run, otherwise each preset keeps its own window); recorded in `scheduled_job_run`, never locked |
+| POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests, once a day: a call that is not a dry run takes the day's lock that the API's worker also takes (07:10 in Geneva), and answers `already_ran_today` after it; `force=true` sends the due ones again |
 | POST | `/alerts/send-digest` | ✅ | send one subscription's digest |
 | GET | `/alerts/subscriptions?email=` | ✅ | an address's active subscriptions, on the scenarios the key sees (the master key: all; a user key is refused it, 403) |
 | DELETE | `/alerts/unsubscribe?email=&scenario_id=` | ✅ | stop one address's alerts on one scenario (the scenario's Alerts tab) |
@@ -178,13 +188,16 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
 | GET | `/user-scenarios` | open | list |
-| GET | `/access/me` | open | what the key in hand may do: `kind` (master or user), `read_only`, the user's name; the interface hides what a read-only key would be refused |
+| GET | `/access/me` | open | what the key in hand may do: `role` (`master`, `user` or `read_only`), the same as `kind` (master or user) with `read_only`, the user's name; read once at start-up (`frontend/src/lib/access.ts`), the interface shows the master's actions on the whole server to the master key only and no write to a read-only key |
 | GET | `/user-scenarios/by-owner?owner=<email>` | ✅ | the scenarios of one owner's address |
 | POST | `/user-scenarios` | ✅ | create (body: `{name, query, mode, filters, search_strategy, sub_queries, combinator}`) |
 | PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder (an empty name is refused 422) |
 | POST | `/user-scenarios/{id}/duplicate?lang=` | ✅ | a copy of the scenario, the caller's own, with the same article set, scores, settings and codebook, nothing searched or paid again (body, optional: `{name, copy_decisions}`; the screening decisions, double-blind votes and extraction reviews only with `copy_decisions`; 409 while its search or pipeline runs) |
 | DELETE | `/user-scenarios/{id}` | ✅ | delete |
+| POST | `/scenarios/{id}/model/monitor/run?lang=` | ✅ | compute the monitor of the scenario's active model now and store it (`model_monitor_runs`; the worker does it once a day at `MODEL_MONITOR_SCHEDULE_AT`); the model tab's read serves the latest stored one with its `computed_at` and the last 30 as `history` |
 | GET | `/user-scenarios/{id}/detail` · `/user-scenarios/{id}/corpus?limit=…&offset=…` | open | detail / paginated corpus |
+| GET | `/user-scenarios/{id}/prisma/export?format=svg\|png\|docx&lang=en\|fr` | open | the PRISMA 2020 flow diagram as a file, drawn from this scenario's `/prisma` answer at the same `threshold`: SVG (each number names its field, `data-field`), PNG (matplotlib; 501 `png_unavailable` without it), Word (the picture and the table of its figures) |
+| GET | `/scenarios/{id}/model/data/template?format=csv\|xlsx&lang=en\|fr` | key | the blank data template: the exact headers of the spec's `data_template`, and each column's role, type, unit and meaning (a block of `#` lines above the CSV header, which the upload reads past; a second Excel sheet) |
 
 ---
 
@@ -204,6 +217,8 @@ name the code reads, with its default, is in `.env.example`.
 | `OPENAI_API_KEY` | - | embeddings + LLM extraction |
 | `COHERE_RERANK_ENABLED` / `COHERE_API_KEY` | off / - | the cross-encoder rerank: both are needed for it to spend anything |
 | `RAG_MIN_SIMILARITY` | 0.18 | RAG passage-match floor |
+| `LIVING_REVIEW_SCHEDULE_AT` / `MODEL_MONITOR_SCHEDULE_AT` / `ALERT_DIGESTS_SCHEDULE_AT` | 00:00 / 06:00 / 07:10 | the hour, in Geneva, at which the API's worker runs each daily job ("off" stops one); `SCHEDULED_JOBS_ENABLED=0` stops all three |
+| `LIVING_REVIEW_SCHEDULE_DAYS` | 7 | the window, in days, of the scheduled living review |
 
 > The **Server command (manual)** GitHub Action (`Actions → Server command`) runs `diagnose`
 > (in its public mode: states and counts, no journal), `migrate`, `restart`, `deploy`, or a

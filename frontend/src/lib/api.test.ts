@@ -12,9 +12,11 @@ import {
   fetchUnmappedLabelsUpTo,
   startEnrichmentBatch,
   fetchConceptGraph,
+  fetchExtractionStatus,
   fetchGesicaScenarios,
   fetchScenarioCorpus,
   fetchScenarioDetail,
+  fetchScenarioOutputs,
   fetchSearchLimits,
   fetchThresholdCurve,
   fetchUserScenarios,
@@ -103,6 +105,26 @@ describe("safeFetch", () => {
     const fetchMock = stubFetch(reply(404), reply(200));
     expect((await safeFetch("/api/x")).status).toBe(404);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  // The API wrote its refusals in French whatever the toggle said: it now answers in the
+  // language each call names (api/messages.py).
+  it("names the interface's language on every call to the API, and to no other site", async () => {
+    const fetchMock = stubFetch(reply(200), reply(200), reply(200), reply(200));
+    localStorage.setItem("literev-lang", "fr");
+    await safeFetch("/api/user-scenarios");
+    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual({ "X-LiteRev-Lang": "fr" });
+    localStorage.setItem("literev-lang", "en");
+    await safeFetch("/api/user-scenarios", { headers: new Headers({ Accept: "text/csv" }) });
+    const sent = (fetchMock.mock.calls[1][1] as RequestInit).headers as Headers;
+    expect(sent.get("X-LiteRev-Lang")).toBe("en");
+    expect(sent.get("Accept")).toBe("text/csv");
+    // A call that names its own language keeps it; a third-party URL gets nothing added.
+    await safeFetch("/api/x", { headers: { "x-literev-lang": "fr" } });
+    expect((fetchMock.mock.calls[2][1] as RequestInit).headers).toEqual({ "x-literev-lang": "fr" });
+    await safeFetch("https://example.org/data.json");
+    expect((fetchMock.mock.calls[3][1] as RequestInit | undefined)?.headers).toBeUndefined();
+    localStorage.removeItem("literev-lang");
   });
 });
 
@@ -301,21 +323,28 @@ describe("scenario endpoints", () => {
     expect(await out.blob.text()).toBe("TY  - JOUR");
   });
 
-  it("reads the concept map from the scenario's own base path", async () => {
+  it("reads the concept map of a built-in and of a user scenario under one prefix", async () => {
     const fetchMock = stubFetch(reply(200, { kind: "concepts", nodes: [] }), reply(200, { kind: "concepts", nodes: [] }));
     await fetchConceptGraph("usr-abc");
     await fetchConceptGraph("influenza-surveillance", true);
     expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios/usr-abc/concept-graph");
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/gesica/scenarios/influenza-surveillance/concept-graph?refresh=true");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/influenza-surveillance/concept-graph?refresh=true");
   });
 
-  it("routes built-in and user scenarios to their own base path, with the language", async () => {
+  it("routes built-in and user scenarios to the same base path, with the language", async () => {
+    // A built-in scenario went to /gesica/scenarios, where most of its panels answered 404
+    // (audit A7-10): every scenario now has the /user-scenarios family.
     localStorage.setItem("literev-lang", "en");
-    const fetchMock = stubFetch(reply(200, {}), reply(200, {}));
+    const fetchMock = stubFetch(reply(200, {}), reply(200, {}), reply(200, {}), reply(200, {}));
     await fetchScenarioDetail("usr-abc");
     await fetchScenarioDetail("influenza-surveillance");
+    await fetchExtractionStatus("influenza-surveillance");
+    await fetchScenarioOutputs("influenza-surveillance", "en");
     expect(fetchMock.mock.calls[0][0]).toBe("/api/user-scenarios/usr-abc/detail?lang=en");
-    expect(fetchMock.mock.calls[1][0]).toBe("/api/gesica/scenarios/influenza-surveillance/detail?lang=en");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/user-scenarios/influenza-surveillance/detail?lang=en");
+    expect(fetchMock.mock.calls[2][0]).toBe("/api/user-scenarios/influenza-surveillance/extraction/status");
+    expect(fetchMock.mock.calls[3][0]).toBe("/api/user-scenarios/influenza-surveillance/outputs?lang=en");
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/gesica/"))).toBe(false);
   });
 
   it("asks for the catalogue in the interface language and maps the rows", async () => {
@@ -342,14 +371,17 @@ describe("scenario endpoints", () => {
     expect(url).toBe("/api/scenarios/usr-abc/settings");
     expect(init).toEqual({
       method: "PATCH",
-      headers: { "X-API-Key": "secret", "Content-Type": "application/json" },
+      headers: { "X-API-Key": "secret", "Content-Type": "application/json", "X-LiteRev-Lang": "en" },
       body: JSON.stringify({ similarity_threshold: 0.5 }),
     });
 
     clearApiKey();
     const denied = stubFetch(reply(401));
     await expect(patchScenarioSettings("usr-abc", { similarity_threshold: 0.5 })).rejects.toThrow(en.errors.unauthorized);
-    expect((denied.mock.calls[0][1] as RequestInit).headers).toEqual({ "Content-Type": "application/json" });
+    // Without a key the call still names the interface's language: the refusal comes back in it.
+    expect((denied.mock.calls[0][1] as RequestInit).headers).toEqual({
+      "Content-Type": "application/json", "X-LiteRev-Lang": "en",
+    });
   });
 
   it("asks for a threshold curve, with the target only when there is one", async () => {
@@ -382,7 +414,7 @@ describe("scenario endpoints", () => {
     // A preview writes nothing, but every route needs a key since 31 October 2026 (one per
     // user, its own scenarios only): it carries it like every call to the API.
     expect((previewInit as RequestInit).headers).toEqual({
-      "Content-Type": "application/json", "X-API-Key": "secret",
+      "Content-Type": "application/json", "X-API-Key": "secret", "X-LiteRev-Lang": "en",
     });
     expect((previewInit as RequestInit).body).toBe(JSON.stringify({ clusters: [0, 1] }));
 
@@ -390,7 +422,7 @@ describe("scenario endpoints", () => {
     const [applyUrl, applyInit] = fetchMock.mock.calls[1];
     expect(applyUrl).toBe("/api/user-scenarios/usr-abc/subset/apply");
     expect((applyInit as RequestInit).headers).toEqual({
-      "X-API-Key": "secret", "Content-Type": "application/json",
+      "X-API-Key": "secret", "Content-Type": "application/json", "X-LiteRev-Lang": "en",
     });
     clearApiKey();
   });

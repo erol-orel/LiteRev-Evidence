@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger, may_spend, register_job_registry
+from .core import _norm_lang, app, engine, logger, may_spend, register_job_registry, _msg
 from .documents import _llm_lang_directive
 from .gesica import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
@@ -272,8 +272,11 @@ def _maybe_generate_actions(scenario_id: str, lang: str | None = None) -> bool:
                 # réponde « erreur » et que le prochain appel réessaie.
                 _ACTIONS_JOBS[_job_key] = {
                     "status": "error", "attempts": _attempts + 1,
-                    "error": "La génération n'a produit aucune action (appel au modèle "
-                             "en échec, ou corpus sans article pertinent).",
+                    # The job has no request: the language is the one it was asked in.
+                    "error": _msg(lang, "La génération n'a produit aucune action (appel au modèle "
+                                        "en échec, ou corpus sans article pertinent).",
+                                  "The generation produced no action (a failed call to the "
+                                  "model, or a corpus without a relevant article)."),
                 }
         except Exception as e:
             _ACTIONS_JOBS[_job_key] = {"status": "error", "error": str(e),
@@ -308,6 +311,12 @@ def get_recommended_actions(scenario_id: str, lang: str | None = Query(None)) ->
                 "generated_at": row["actions_generated_at"].isoformat() if row["actions_generated_at"] else None,
                 "stale": is_stale(row["actions_generated_at"], row["corpus_moved_at"]),
                 "corpus_moved_at": row["corpus_moved_at"].isoformat() if row["corpus_moved_at"] else None}
+    # A literature review has no recommended actions to make: they serve the forecast, and a
+    # read must not pay for them where its pipeline skipped them. Said in the shape the
+    # variables use (`not_applicable`); those a predictive past produced are served above.
+    from .scenario_store import CAP_MODEL, capability_refusal, scenario_can
+    if not scenario_can(scenario_id, CAP_MODEL):
+        return {"status": "not_applicable", "actions": [], **capability_refusal(scenario_id, CAP_MODEL)}
     started = _maybe_generate_actions(scenario_id, lang=lang)
     job = _ACTIONS_JOBS.get(f"{scenario_id}:{_lang_norm}", {})
     if job.get("status") == "error":

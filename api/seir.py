@@ -14,7 +14,7 @@ from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import app, coded, engine, logger, require_api_key
+from .core import app, coded, engine, logger, refuse_read_only, require_api_key, say
 from .scenario_store import _get_scenario_threshold, relevant_gate_tail_sql
 from .search import _combined_query_text
 from .model_data import _get_model_spec
@@ -160,6 +160,11 @@ def _check_projection_inputs(population, initial_infected, overrides) -> None:
                     _finite(f"overrides.{name}.{k}", ov.get(k), low=0.0)
 
 
+#: What a random-effects pool adds to a parameter and a value typed by hand drops: its scale,
+#: its prediction interval, and the interval the projection draws from.
+SEIR_POOL_ONLY_KEYS = ("scale", "pi_low", "pi_high", "draw_low", "draw_high")
+
+
 def _seir_projection_payload(
     scenario_id: str, days: int = 365, start_date: str | None = None,
     population: float | None = None, initial_infected: float | None = None,
@@ -196,6 +201,11 @@ def _seir_projection_payload(
         blk["value"] = v
         blk["ci_low"] = seir_model._num_or_none(ov.get("ci_low"))
         blk["ci_high"] = seir_model._num_or_none(ov.get("ci_high"))
+        # The interval typed by the user is read as written, on the natural scale: the log or
+        # logit scale of a random-effects pool, its prediction interval and the interval the
+        # projection draws from (seir_model.params_to_distributions) belong to the pool alone.
+        for _k in SEIR_POOL_ONLY_KEYS:
+            blk.pop(_k, None)
         blk["overridden"] = True
         blk.setdefault("unit", (src_params.get(name) or {}).get("unit", ""))
         blk.setdefault("provenance", [])
@@ -252,14 +262,22 @@ def _seir_projection_payload(
             "scenario_id": scenario_id,
             "is_demo": is_demo,
             "reason_code": "no_parameters",
-            "reason": ("Aucun paramètre épidémiologique extrait de la littérature "
-                       "(scénario non transmissible, ou paramètres non rapportés). "
-                       f"{_sc['articles_reporting_parameters']} article(s) du corpus mentionnent "
-                       f"un paramètre, "
-                       + ("et l'extraction de leurs valeurs n'a jamais été lancée sur ce "
-                          "scénario : relancez-la avant de conclure."
-                          if _sc.get("values_never_extracted")
-                          else f"{_sc['articles_with_values']} en donnent une valeur.")),
+            "reason": say("No epidemiological parameter extracted from the literature "
+                          "(a non-transmissible scenario, or parameters not reported). "
+                          f"{_sc['articles_reporting_parameters']} article(s) of the corpus mention "
+                          f"a parameter, "
+                          + ("and the extraction of their values was never run on this "
+                             "scenario: run it before concluding."
+                             if _sc.get("values_never_extracted")
+                             else f"{_sc['articles_with_values']} give a value."),
+                          "Aucun paramètre épidémiologique extrait de la littérature "
+                          "(scénario non transmissible, ou paramètres non rapportés). "
+                          f"{_sc['articles_reporting_parameters']} article(s) du corpus mentionnent "
+                          f"un paramètre, "
+                          + ("et l'extraction de leurs valeurs n'a jamais été lancée sur ce "
+                             "scénario : relancez-la avant de conclure."
+                             if _sc.get("values_never_extracted")
+                             else f"{_sc['articles_with_values']} en donnent une valeur.")),
             **_sc,
         }
     # Porte 1 - le LLM a EXPLICITEMENT jugé le scénario non transmissible. Sans ce
@@ -271,23 +289,29 @@ def _seir_projection_payload(
             "scenario_id": scenario_id,
             "is_demo": is_demo,
             "reason_code": "not_transmissible",
-            "reason": "Scénario marqué NON transmissible à l'extraction : pas de "
-                      "modèle compartimental applicable.",
+            "reason": say("Scenario marked NOT transmissible at extraction: no "
+                          "compartmental model applies.",
+                          "Scénario marqué NON transmissible à l'extraction : pas de "
+                          "modèle compartimental applicable."),
         }
     # Porte 2 - un paramètre extrait ne suffit pas, il faut un paramètre qui PILOTE
     # la dynamique. Sans r0 ni beta, `_rates` retombait sur un R0 = 2.5 codé en dur et
     # l'UI présentait la courbe qui en découle comme « issue de la littérature ».
     if not ({"r0", "beta"} & set(dists)) and not forced:
-        _have = ", ".join(sorted(dists)) or "aucun"
+        _have = ", ".join(sorted(dists)) or say("none", "aucun")
         return {
             "applicable": False,
             "scenario_id": scenario_id,
             "is_demo": is_demo,
             "reason_code": "no_transmission_parameter",
-            "reason": ("Paramètre de transmission manquant : ni R₀ ni β n'a été extrait "
-                       f"(disponibles : {_have}). Une projection reposerait sur une "
-                       "valeur par défaut, pas sur la littérature - saisissez R₀ "
-                       "manuellement pour explorer un scénario."),
+            "reason": say("Transmission parameter missing: neither R₀ nor β was extracted "
+                          f"(available: {_have}). A projection would rest on a "
+                          "default value, not on the literature - enter R₀ "
+                          "by hand to explore a scenario.",
+                          "Paramètre de transmission manquant : ni R₀ ni β n'a été extrait "
+                          f"(disponibles : {_have}). Une projection reposerait sur une "
+                          "valeur par défaut, pas sur la littérature - saisissez R₀ "
+                          "manuellement pour explorer un scénario."),
             "missing": ["r0"],
             "available_parameters": sorted(dists),
             **_scan_counts(),
@@ -477,11 +501,14 @@ def get_seir_projection(
 
     La projection par défaut reste ouverte. Toute autre (une population, un horizon, un
     nombre de tirages saisis, ou `refresh`, qui réécrit le cache servi à tous) calcule à
-    la demande jusqu'à 1 000 tirages sur dix ans : elle demande la clé (audit A6-07)."""
+    la demande jusqu'à 1 000 tirages sur dix ans : elle demande la clé (audit A6-07).
+    `refresh` rewrites the cache everyone is served: a write, so a read-only key is refused it
+    (403), as every other recomputation is (`require_api_key_if_refresh`)."""
     if (days == 365 and start_date is None and population is None
             and initial_infected is None and n_samples == 300):
         if refresh:
             require_api_key(x_api_key)
+            refuse_read_only(x_api_key)
         return _default_seir_projection(scenario_id, refresh=refresh)
     require_api_key(x_api_key)
     return _seir_projection_payload(scenario_id, days, start_date, population,
@@ -553,7 +580,8 @@ def post_seir_observed(scenario_id: str, payload: SeirObservedIn,
                 pts.append({"date": d, "value": v})
     if len(pts) < 3:
         raise HTTPException(status_code=400,
-                            detail="Au moins 3 points observés (date/jour + valeur) sont requis.")
+                            detail=say("At least 3 observed points (date or day, and value) are required.",
+                                       "Au moins 3 points observés (date/jour + valeur) sont requis."))
     col = payload.column if payload.column in ("incidence", "prevalence", "cumulative", "deaths") else "incidence"
     _store_seir_observed(scenario_id, {"points": pts, "column": col, "label": label, "source": source})
     al = seir_model.align_observed(pts)

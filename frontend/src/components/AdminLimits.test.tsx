@@ -494,9 +494,11 @@ describe("the admin monitor", () => {
     expect(save.className).toContain("text-onsolid");
     expect(save.className).not.toMatch(/bg-brand-(600|700|400)/);
     expect(save.className).not.toMatch(/hover:bg-brand-(400|600)/);
-    // Named apart from the header's "Admin key", which is the write key.
+    // Named apart from the header's access key (X-API-Key), which opens the app.
     expect(screen.getByRole("dialog", { name: en.admin.promptTitle })).toHaveTextContent(en.admin.promptBody);
     expect(en.admin.promptTitle).not.toBe(en.header.adminKeyActive);
+    expect(en.admin.promptBody).not.toContain("Admin key");
+    expect(en.admin.promptBody.toLowerCase()).toContain(en.header.adminKeyActive.toLowerCase());
   });
 
   it("says the recent spend is unknown when it cannot be read, instead of zeros", async () => {

@@ -1,20 +1,23 @@
-// The Corpus page: the figures of the whole library, its maintenance and its enrichment.
-// Loaded only when the page is opened.
+// The Library page (the `stats` tab, `?tab=stats`): the figures of the whole library, its
+// maintenance and its enrichment. Loaded only when the page is opened. The maintenance, the
+// forced indexing and the enrichment batches act on the whole server: the master key's only.
 import { useState } from "react";
 import { EnrichmentSection } from "./scenario/EnrichmentSection";
 import { useI18n } from "../i18n/LanguageProvider";
 import { Activity, BarChart2, BookOpen, AlertTriangle, RefreshCw, Lock, Wrench, Trash2 } from "lucide-react";
 import {
   corpusMaintenance, embedPending, type CorpusStats, type CorpusStatsByYear, type GesicaScenario,
-  type FulltextStats, type CorpusMaintenanceReport, hasApiKey, errorText,
+  type FulltextStats, type CorpusMaintenanceReport, errorText,
 } from "../lib/api";
+import { useIsMaster } from "../lib/access";
 
 function ForceIndexButton({ onDone }: { onDone?: () => void }) {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [warn, setWarn] = useState(false);
-  if (!hasApiKey()) return null;
+  const master = useIsMaster();
+  if (!master) return null;
   const run = async () => {
     setBusy(true);
     setMsg(null);
@@ -58,7 +61,7 @@ function CorpusMaintenancePanel({ onRefresh }: { onRefresh?: () => void }) {
   const [report, setReport] = useState<CorpusMaintenanceReport | null>(null);
   const [applied, setApplied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const keyed = hasApiKey();
+  const keyed = useIsMaster();
 
   const actionable = (r: CorpusMaintenanceReport) =>
     r.duplicates.documents + r.legacy_chunks.junk_to_delete +

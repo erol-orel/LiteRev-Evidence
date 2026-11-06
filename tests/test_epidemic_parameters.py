@@ -83,6 +83,71 @@ def test_extraction_keeps_only_real_values_from_real_articles(monkeypatch):
     assert [a["id"] for a in out["articles"]] == [1, 2]          # provenance pool for the spec
 
 
+def test_the_extraction_keeps_what_a_study_says_of_its_uncertainty(monkeypatch):
+    """The kind of the bounds, the level of an interval, a standard deviation, the sample
+    size: what the random-effects pool derives a study's standard error from. Each is kept
+    only when it is readable, and a kind without bounds means nothing."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    patch_app(monkeypatch, "_epi_llm_client", lambda: object())
+    patch_app(monkeypatch, "_epi_cache_write", lambda results, sources, hint: 0)
+    patch_app(monkeypatch, "_epi_stamp_considered", lambda sid, thr, ids: 0)
+    patch_app(monkeypatch, "_parameter_candidate_articles", lambda sid, thr=None, cap=0: [
+        {"id": i, "title": "t", "abstract": "a", "params_mentioned": ["incubation_period_days"],
+         "quality_score": 0.5, "year": 2024, "doi": None, "study_design": None, "source": None}
+        for i in (1, 2, 3)])
+    patch_app(monkeypatch, "_epi_extract_batch", lambda client, batch, hint: [
+        {"id": 1, "parameters": [{"name": "incubation_period_days", "value": 5.2, "ci_low": 4.1,
+                                  "ci_high": 7.0, "interval": "IQR", "n": 125, "sd": None}]},
+        {"id": 2, "parameters": [{"name": "incubation_period_days", "value": 6.4, "sd": 2.3, "n": "88",
+                                  "interval": "ci", "level": 90}]},     # a kind without bounds
+        {"id": 3, "parameters": [{"name": "incubation_period_days", "value": 5.0, "ci_low": 4.5,
+                                  "ci_high": 5.6, "interval": "ci", "level": 90, "n": 12.5}]},
+    ])
+    obs = main.extract_epidemic_observations(SID)["params"]["incubation_period_days"]["observations"]
+    assert obs == [
+        {"article_id": 1, "value": 5.2, "ci_low": 4.1, "ci_high": 7.0, "interval": "iqr", "n": 125},
+        {"article_id": 2, "value": 6.4, "sd": 2.3, "n": 88},
+        {"article_id": 3, "value": 5.0, "ci_low": 4.5, "ci_high": 5.6, "interval": "ci", "level": 90},
+    ]
+    # And the three are a random-effects pool, each with the conversion it allows.
+    import seir_model as sm
+    p = sm.normalize_extracted_parameters({"applicable": True, "incubation_period_days": {"observations": obs}},
+                                          {1, 2, 3}, {})["params"]["incubation_period_days"]
+    assert p["method"] == "random_effects"
+    assert p["pooling"]["se_from"] == {"ci": 1, "sd_n": 1, "iqr_n_wan": 1}
+
+
+def test_a_level_written_as_a_fraction_is_read_in_percent():
+    """A 90 percent interval written `level: 0.9` was dropped, and the interval then read
+    as a 95 percent one. A fraction (0 < x < 1) is now x * 100; a level out of 50 to 100
+    still means nothing."""
+    ci = {"interval": "ci"}
+    assert main._epi_uncertainty_fields({**ci, "level": 0.9}, 1.0, 2.0) == {"interval": "ci", "level": 90.0}
+    assert main._epi_uncertainty_fields({**ci, "level": 0.95}, 1.0, 2.0)["level"] == 95.0
+    assert main._epi_uncertainty_fields({**ci, "level": 90}, 1.0, 2.0)["level"] == 90
+    assert "level" not in main._epi_uncertainty_fields({**ci, "level": 0.3}, 1.0, 2.0)    # 30 percent
+    assert "level" not in main._epi_uncertainty_fields({**ci, "level": 1}, 1.0, 2.0)      # 1 percent
+    # And the pool reads it as 90 percent: the same standard error as `level: 90`.
+    import seir_model as sm
+    obs = {"value": 5.0, "ci_low": 4.0, "ci_high": 6.2}
+    as_fraction = {**obs, **main._epi_uncertainty_fields({**ci, "level": 0.9}, 4.0, 6.2)}
+    as_percent = {**obs, "interval": "ci", "level": 90}
+    assert (sm.observation_effect(as_fraction, "incubation_period_days")["se"]
+            == sm.observation_effect(as_percent, "incubation_period_days")["se"])
+
+
+def test_the_merge_keeps_the_reading_that_states_its_uncertainty():
+    """The narrative pass gives a paper's value alone; the targeted pass, the same value with
+    its interval. The interval stays, or the random-effects pool would lose the study."""
+    narrative = {"r0": {"observations": [{"article_id": 7, "value": 2.0}, {"article_id": 8, "value": 3.0}]}}
+    targeted = {"params": {"r0": {"observations": [
+        {"article_id": 7, "value": 2.0, "ci_low": 1.7, "ci_high": 2.4, "interval": "ci"},
+        {"article_id": 8, "value": 3.0}]}}}
+    merged = main.merge_epidemic_observations(narrative, targeted)["r0"]["observations"]
+    assert merged == [{"article_id": 7, "value": 2.0, "ci_low": 1.7, "ci_high": 2.4, "interval": "ci"},
+                      {"article_id": 8, "value": 3.0}]
+
+
 def test_without_an_openai_key_the_candidates_are_still_counted(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "")
     patch_app(monkeypatch, "_parameter_candidate_articles", lambda sid, thr=None, cap=40: [

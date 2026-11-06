@@ -13,7 +13,7 @@ import {
   type GesicaScenario, isCopyRelated, isKeptApart, isUserScenarioCard, errorText, type UserScenario, type ScenarioFolder,
   type SubQuery,
 } from "../lib/api";
-import { useKeyMayWrite } from "../lib/access";
+import { useCanWrite } from "../lib/access";
 import { compactQueryText, scenarioQueryText } from "../lib/searchText";
 import { readUrlParam, writeUrlParam } from "../lib/urlParams";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
@@ -58,17 +58,17 @@ export function ScenariosView({
   savedSearches = [],
   userScenarios = [],
   onReplaySearch,
-  onDeleteSearch,
-  onTogglePin,
-  onPopulateUserScenario,
+  onDeleteSearch: onDeleteSearchProp,
+  onTogglePin: onTogglePinProp,
+  onPopulateUserScenario: onPopulateUserScenarioProp,
   pipelineStatuses = {},
   openScenarioId = null,
   onOpenedScenario,
   folders = [],
-  onCreateFolder,
-  onDeleteFolder,
-  onRenameFolder,
-  onAssignFolder,
+  onCreateFolder: onCreateFolderProp,
+  onDeleteFolder: onDeleteFolderProp,
+  onRenameFolder: onRenameFolderProp,
+  onAssignFolder: onAssignFolderProp,
   onRenameScenario,
   onDuplicateScenario,
 }: {
@@ -102,11 +102,19 @@ export function ScenariosView({
   onDuplicateScenario?: (scenarioId: string, choice: DuplicateChoice) => Promise<UserScenario>;
 }) {
   const { t, lang } = useI18n();
-  // A read-only key (the demo tour's) is not shown the rename and the copy, which it would be
-  // refused; nor is anyone, until the server has said what the key may do.
-  const mayWrite = useKeyMayWrite();
+  // A read-only key (the demo tour's) is not shown a write it would be refused: the rename,
+  // the copy, the pin, the delete, the relaunch, the folders; nor is anyone, until the server
+  // has said what the key may do. Each card hides a button whose handler is absent.
+  const mayWrite = useCanWrite();
   const renameScenario = mayWrite ? onRenameScenario : undefined;
   const duplicateScenario = mayWrite ? onDuplicateScenario : undefined;
+  const onDeleteSearch = mayWrite ? onDeleteSearchProp : undefined;
+  const onTogglePin = mayWrite ? onTogglePinProp : undefined;
+  const onPopulateUserScenario = mayWrite ? onPopulateUserScenarioProp : undefined;
+  const onCreateFolder = mayWrite ? onCreateFolderProp : undefined;
+  const onDeleteFolder = mayWrite ? onDeleteFolderProp : undefined;
+  const onRenameFolder = mayWrite ? onRenameFolderProp : undefined;
+  const onAssignFolder = mayWrite ? onAssignFolderProp : undefined;
   // The scenario the copy dialog is open for, from its card.
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -488,8 +496,12 @@ export function ScenariosView({
               </p>
             )}
 
-            {/* Actions recommandées (hooks isolés dans le composant hoisté) */}
-            <RecommendedActions scenario={scenario} isUser={isUser} />
+            {/* Actions recommandées (hooks isolés dans le composant hoisté). Not on a literature
+                review: they serve the forecast, its pipeline skips them, and a read would start
+                nothing (the server answers `not_applicable`). */}
+            {!(user && user.kind === "review") && (
+              <RecommendedActions scenario={scenario} isUser={isUser} />
+            )}
 
             {/* Modèle Prédictif - carte générique (scénarios utilisateur). Pas sur
                 une revue de littérature : son bouton « Entraîner & prédire » ouvrait
@@ -753,15 +765,19 @@ export function ScenariosView({
                       {folder.name} <span className="text-xs font-normal opacity-60">({folderScenarios.length})</span>
                     </h3>
                   )}
-                  {editingFolderId !== folder.id && (
+                  {editingFolderId !== folder.id && (onRenameFolder || onDeleteFolder) && (
                     <div className="flex gap-1">
-                      <button type="button" onClick={() => { setEditingFolderId(folder.id); setEditFolderName(folder.name); setEditFolderColor(folder.color); }} className="rounded-lg border border-white/10 px-2 py-1 text-xs text-faint hover:text-white transition" title={t("scenarios.renameTooltip")} aria-label={t("scenarios.renameTooltip")}>✏</button>
-                      <button type="button" disabled={folderAction.busyOn(folder.id)}
-                        onClick={() => {
-                          if (!onDeleteFolder || !confirmFolderDelete(folder)) return;
-                          void folderAction.runOn(folder.id, () => onDeleteFolder(folder.id));
-                        }}
-                        className="rounded-lg border border-white/10 px-2 py-1 text-xs text-faint hover:text-red-400 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>
+                      {onRenameFolder && (
+                        <button type="button" onClick={() => { setEditingFolderId(folder.id); setEditFolderName(folder.name); setEditFolderColor(folder.color); }} className="rounded-lg border border-white/10 px-2 py-1 text-xs text-faint hover:text-white transition" title={t("scenarios.renameTooltip")} aria-label={t("scenarios.renameTooltip")}>✏</button>
+                      )}
+                      {onDeleteFolder && (
+                        <button type="button" disabled={folderAction.busyOn(folder.id)}
+                          onClick={() => {
+                            if (!confirmFolderDelete(folder)) return;
+                            void folderAction.runOn(folder.id, () => onDeleteFolder(folder.id));
+                          }}
+                          className="rounded-lg border border-white/10 px-2 py-1 text-xs text-faint hover:text-red-400 transition disabled:opacity-50" title={t("scenarios.deleteTooltip")} aria-label={t("scenarios.deleteTooltip")}>✕</button>
+                      )}
                     </div>
                   )}
                 </div>

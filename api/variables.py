@@ -14,7 +14,7 @@ from fastapi import Depends, Query, Request
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _env_int, _job_beat, _job_is_active, _msg, _norm_lang, app,
-                   engine, logger, may_spend, require_api_key, register_job_registry)
+                   engine, logger, may_spend, require_api_key, register_job_registry, asked_lang, TwoLanguageError)
 from .documents import _llm_lang_directive
 from .scenario_store import _get_scenario_threshold, relevant_gate_sql, relevant_gate_tail_sql
 from .gesica import _get_scenario_name
@@ -41,9 +41,12 @@ register_job_registry("variables", _VARIABLES_GENERATION_JOBS)
 #
 # On CHERCHE donc, dans tout le sous-ensemble pertinent, les articles qui MESURENT un
 # paramètre (termes de mesure dans le titre ou le résumé), et on n'extrait que sur
-# ceux-là, une observation par étude. Le regroupement pondéré par la qualité
-# (seir_model.pool_weighted, déjà en place) fait le reste : la valeur servie au modèle
-# reste une moyenne d'études réelles, chacune cliquable.
+# ceux-là, une observation par étude, avec ce qu'elle dit de son incertitude (intervalle
+# et sa nature, écart-type, effectif). La mise en commun fait le reste : une méta-analyse
+# à effets aléatoires dès que trois études disent leur incertitude
+# (seir_model.random_effects_pool), la moyenne pondérée par la qualité sinon
+# (seir_model.pool_weighted) ; la valeur servie au modèle reste tirée d'études réelles,
+# chacune cliquable, et dit comment elle a été mise en commun.
 
 # Les termes de MESURE par paramètre (EN + FR) et leur regex vivent dans api/param_terms.py,
 # avec le drapeau rangé par article qui en dit la présence dans le titre ou le résumé : une
@@ -285,12 +288,51 @@ _EPI_EXTRACT_SYSTEM = (
     "infectious_period_days and immunity_duration_days are in DAYS; cfr is a PROPORTION "
     "between 0 and 1 (a case fatality of 1.5 percent is 0.015). When a study gives a "
     "range or an interval, put its central value in value and the bounds in ci_low and "
-    "ci_high. Return ONLY JSON: {\"articles\": [{\"id\": <id>, \"disease\": <name or null>, "
-    "\"parameters\": [{\"name\": <one of r0, serial_interval_days, incubation_period_days, "
-    "infectious_period_days, cfr, immunity_duration_days>, \"value\": <number>, "
-    "\"ci_low\": <number or null>, \"ci_high\": <number or null>}]}]}. An article that "
-    "reports no usable value gets an empty parameters list."
+    "ci_high, and say what the bounds are in interval: \"ci\" for a confidence or credible "
+    "interval (its level in percent in level, 95 when the text does not say), \"iqr\" for "
+    "an interquartile range, \"range\" for a minimum and a maximum, null when the text does "
+    "not say. Give sd when the text reports a standard deviation (in the unit of value), "
+    "and n, the number of cases, patients or transmission pairs the estimate rests on, "
+    "when the text states it; never guess them. Return ONLY JSON: {\"articles\": [{\"id\": "
+    "<id>, \"disease\": <name or null>, \"parameters\": [{\"name\": <one of r0, "
+    "serial_interval_days, incubation_period_days, infectious_period_days, cfr, "
+    "immunity_duration_days>, \"value\": <number>, \"ci_low\": <number or null>, "
+    "\"ci_high\": <number or null>, \"interval\": <\"ci\", \"iqr\", \"range\" or null>, "
+    "\"level\": <number or null>, \"sd\": <number or null>, \"n\": <integer or null>}]}]}. "
+    "An article that reports no usable value gets an empty parameters list."
 )
+
+#: What the extraction may say of an observation's bounds, and the fields that let the
+#: random-effects pool derive its standard error (seir_model.observation_effect). Each is
+#: kept only when it is readable; a result cached before they were asked has none, and its
+#: bounds are read as a 95 percent interval, named so in the pool.
+_EPI_INTERVAL_KINDS = ("ci", "iqr", "range")
+
+
+def _epi_uncertainty_fields(p: dict, lo: float | None, hi: float | None) -> dict[str, Any]:
+    """The uncertainty an extracted parameter carries beyond its bounds, cleaned: the kind
+    of its bounds (only with bounds), the level of a confidence interval in percent (one
+    written as a fraction, 0.9, is 90 percent), a positive standard deviation, a whole
+    sample size of at least 1. Pure."""
+    import seir_model as _seir
+    out: dict[str, Any] = {}
+    kind = str(p.get("interval") or "").strip().lower()
+    if lo is not None and hi is not None and kind in _EPI_INTERVAL_KINDS:
+        out["interval"] = kind
+        level = _seir._num_or_none(p.get("level"))
+        if level is not None and 0 < level < 1:
+            # A level written as a fraction (0.9) was dropped, and the interval then read
+            # as a 95 percent one: as seir_model.z_for_level reads it, it is 90 percent.
+            level *= 100.0
+        if kind == "ci" and level is not None and 50 <= level < 100:
+            out["level"] = level
+    sd = _seir._num_or_none(p.get("sd"))
+    if sd is not None and sd > 0:
+        out["sd"] = sd
+    n = _seir._num_or_none(p.get("n"))
+    if n is not None and n >= 1 and float(n).is_integer():
+        out["n"] = int(n)
+    return out
 
 
 def _epi_llm_client():
@@ -362,6 +404,8 @@ def _epi_extract_resilient(client, batch: list[dict], disease_hint: str | None) 
 
 
 #: Version du format mis en cache. L'incrémenter invalide les lignes déjà extraites.
+#: Not bumped for the per-parameter standard errors, the fractional level or the prediction
+#: draw: the cache keeps the raw answer, and each is applied when it is read.
 EPI_PARAM_VERSION = 1
 
 
@@ -605,6 +649,11 @@ def extract_epidemic_observations(scenario_id: str, disease_hint: str | None = N
                 lo, hi = _seir._num_or_none(p.get("ci_low")), _seir._num_or_none(p.get("ci_high"))
                 if lo is not None and hi is not None and lo < hi:
                     obs["ci_low"], obs["ci_high"] = lo, hi
+                else:
+                    lo = hi = None
+                # What the bounds are, and the sample size and standard deviation: what the
+                # random-effects pool needs to weigh the study (seir_model.observation_effect).
+                obs.update(_epi_uncertainty_fields(p, lo, hi))
                 out["params"].setdefault(name, {"observations": []})["observations"].append(obs)
                 got = True
             if got:
@@ -646,6 +695,12 @@ def _epi_meta(targeted: dict) -> dict[str, Any]:
     }
 
 
+def _uncertainty_size(o: dict) -> int:
+    """How much of its uncertainty an observation states: its bounds, their kind, a
+    standard deviation, a sample size. Pure."""
+    return sum(1 for k in ("ci_low", "interval", "sd", "n") if o.get(k) is not None)
+
+
 def merge_epidemic_observations(block, targeted) -> dict:
     """Fusionne les observations CIBLÉES dans le bloc `epidemic_parameters` du LLM
     narratif (PUR, testé hors ligne).
@@ -660,11 +715,17 @@ def merge_epidemic_observations(block, targeted) -> dict:
     for name, blk in tparams.items():
         cur = dict(merged.get(name)) if isinstance(merged.get(name), dict) else {}
         obs = [o for o in (cur.get("observations") or []) if isinstance(o, dict)]
-        seen = {(o.get("article_id"), o.get("value")) for o in obs}
+        seen = {(o.get("article_id"), o.get("value")): i for i, o in enumerate(obs)}
         for o in blk.get("observations") or []:
-            if (o.get("article_id"), o.get("value")) not in seen:
+            key = (o.get("article_id"), o.get("value"))
+            if key not in seen:
+                seen[key] = len(obs)
                 obs.append(o)
-                seen.add((o.get("article_id"), o.get("value")))
+            elif _uncertainty_size(o) > _uncertainty_size(obs[seen[key]]):
+                # The same value of the same paper, read by both passes: the targeted one
+                # keeps it when it says how sure the paper is (the narrative pass gives the
+                # value alone), or the random-effects pool would lose that study's weight.
+                obs[seen[key]] = o
         cur["observations"] = obs
         # Provenance = les articles réellement mesurés (l'UI les rend cliquables).
         prov = list(dict.fromkeys([o["article_id"] for o in obs if o.get("article_id") is not None]))
@@ -1502,7 +1563,8 @@ Retourne UNIQUEMENT le JSON valide."""
                 _raw, _cut = _c.content, True
             variables = _loads_lenient(_raw, report=_parse)
             if not variables:
-                raise ValueError("Réponse LLM (variables) vide ou illisible même après réparation.")
+                raise TwoLanguageError("The model's answer (variables) is empty or unreadable, even repaired.",
+                                       "Réponse LLM (variables) vide ou illisible même après réparation.")
 
             # Paramètres épidémiologiques : extraction CIBLÉE sur les articles du corpus
             # qui les MESURENT (les 25 plus pertinents n'en rapportent presque jamais).
@@ -1629,7 +1691,8 @@ Retourne UNIQUEMENT le JSON valide."""
 
     except Exception as e:
         logger.error(f"Variables generation {scenario_id}: {e}", exc_info=True)
-        return {"error": str(e)}
+        # A job has no request: the language is the one the generation was asked in.
+        return {"error": _msg(lang, e.fr, e.en) if isinstance(e, TwoLanguageError) else str(e)}
 
 
 def _detect_variables_lang(variables: dict) -> str:
@@ -2108,8 +2171,12 @@ def _run_epidemic_parameter_extraction(scenario_id: str, max_articles: int = 0,
         "failed_article_ids": targeted.get("failed_article_ids") or [],
         "disease": _epi.get("disease") or targeted.get("disease"),
         "applicable": bool(_epi.get("applicable")),
+        # With how each was pooled (`method`, `pooling`: random effects, quality-weighted
+        # mean, one study or the narrative estimate), which the panel says beside the value.
         "parameters": {k: {"value": v.get("value"), "ci_low": v.get("ci_low"), "ci_high": v.get("ci_high"),
-                           "n_studies": v.get("n_studies"), "unit": v.get("unit")}
+                           "n_studies": v.get("n_studies"), "unit": v.get("unit"),
+                           "method": v.get("method"), "pi_low": v.get("pi_low"),
+                           "pi_high": v.get("pi_high"), "pooling": v.get("pooling")}
                        for k, v in (_epi.get("params") or {}).items()},
     }
 
@@ -2188,9 +2255,12 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
     if row and row["variables_json"]:
         # Affichage localisé (traduction non destructive mise en cache par langue) :
         # le contenu fonctionnel (machine_name, model_spec) reste celui de variables_json.
-        result = dict(_get_localized_variables(
+        # The bands of an outcome template carry their two labels: shown in the language asked.
+        import outcome_templates
+        result = dict(outcome_templates.localize_bands(_get_localized_variables(
             scenario_id, lang, base_variables=dict(row["variables_json"]),
-            variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")))
+            variables_lang=row.get("variables_lang"), variables_i18n=row.get("variables_i18n")),
+            lang or asked_lang()))
         result["_validated"] = row["variables_validated"]
         result["_generated_at"] = row["variables_generated_at"].isoformat() if row["variables_generated_at"] else None
         return result
@@ -2212,7 +2282,8 @@ def get_scenario_variables(scenario_id: str, lang: str | None = Query(None)) -> 
     # une boucle de regénération quand la génération échoue de façon persistante).
     _vj = _VARIABLES_GENERATION_JOBS.get(scenario_id, {})
     if _vj.get("status") == "error":
-        return {"status": "error", "message": _vj.get("error", "Échec de la génération des variables.")}
+        return {"status": "error", "message": _vj.get("error") or _msg(
+            lang, "Échec de la génération des variables.", "The variables could not be generated.")}
 
     # ── Un GET ne DÉPENSE pas ───────────────────────────────────────────────
     # Cette lecture appelait `generate_scenario_variables`, pourtant déclaré avec

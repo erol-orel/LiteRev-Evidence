@@ -16,7 +16,7 @@ from fastapi import Depends, Query
 from sqlalchemy import text
 
 from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, logger, require_api_key,
-                   require_api_key_if_refresh)
+                   require_api_key_if_refresh, TwoLanguageError)
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              relevance_order_sql, relevant_gate_tail_sql, screening_status_sql)
 from .clustering import _load_viz_cache, _save_viz_cache
@@ -1145,7 +1145,9 @@ def parse_concept_refs(parts: list[str] | None) -> list[tuple[str, str]]:
         if not part:
             continue
         if ":" not in part:
-            raise ValueError(f"« {part} » doit s'écrire type:label (ex. pathogen:dengue virus).")
+            raise TwoLanguageError(
+                f"'{part}' must be written type:label (e.g. pathogen:dengue virus).",
+                f"« {part} » doit s'écrire type:label (ex. pathogen:dengue virus).")
         t, lab = part.split(":", 1)
         out.append((t.strip().lower(), lab.strip()))
     return out

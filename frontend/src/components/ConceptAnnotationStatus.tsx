@@ -1,7 +1,8 @@
 import React from "react";
 import { Loader2, Sparkles } from "lucide-react";
 import { useI18n } from "../i18n/LanguageProvider";
-import { errorText, hasApiKey, startConceptAnnotation } from "../lib/api";
+import { errorText, startConceptAnnotation } from "../lib/api";
+import { useCanWrite, useIsReadOnly } from "../lib/access";
 import type { ConceptGraphData } from "../lib/api";
 import { ceilingSentence, pauseReasonText } from "../lib/llmPause";
 import { conceptRequestSentence } from "../lib/conceptMap";
@@ -17,6 +18,9 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
   const T = (k: string) => t(`scenarioDetail.knowledgeGraph.annotation.${k}`);
   const [busy, setBusy] = React.useState(false);
   const [msg, setMsg] = React.useState<string | null>(null);
+  // A user key annotates its own scenario; a read-only key reads the counts only.
+  const mayWrite = useCanWrite();
+  const readOnly = useIsReadOnly();
   const missing = data.n_missing_concepts ?? 0;
   const unannotatable = data.n_unannotatable ?? 0;
   const givenUp = data.n_concepts_given_up ?? 0;
@@ -27,7 +31,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
     data.request?.remaining ?? missing, T, when);
   const paused = !data.enriching && !requestLine && data.annotation?.status === "paused";
   if (!missing && !unannotatable && !paused && !requestLine && !msg) return null;
-  const canRun = hasApiKey() && !data.enriching;
+  const canRun = mayWrite && !data.enriching;
 
   const run = async (retryGivenUp: boolean) => {
     const n = retryGivenUp ? givenUp + missing : missing;
@@ -75,7 +79,7 @@ export function ConceptAnnotationStatus({ scenarioId, data, onStarted }: {
           {T("retry")}
         </button>
       )}
-      {!hasApiKey() && missing > 0 && <span className="text-faint">{T("needsKey")}</span>}
+      {readOnly && missing > 0 && <span className="text-faint">{T("needsKey")}</span>}
       {msg && <span className="text-rose-300">{msg}</span>}
     </div>
   );

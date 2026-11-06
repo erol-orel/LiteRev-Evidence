@@ -28,8 +28,7 @@ from .core import (
     logger,
     redact_keys,
     register_job_registry,
-    require_api_key,
-)
+    require_api_key, say)
 from .documents import _truncate_to_tokens
 from .scenario_store import (
     _get_scenario_rerank_threshold,
@@ -1234,18 +1233,22 @@ def _cohere_rerank(query: str, docs: list[str], model: str = "rerank-v3.5",
     if not CROSS_ENCODER_ENABLED:
         if failure is not None:
             # `code` pour l'interface, qui le dit dans sa langue (WP-25, audit A3-31) ; la
-            # phrase française reste dans `message` une version.
+            # phrase reste dans `message`, dans la langue de la requête (api/messages.py).
             failure.update({"status": None, "permanent": True, "unsent": True,
                             "code": "cross_encoder_disabled",
-                            "message": "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
-                                       "Mesuré sur les décisions de l'ISS, il classe moins "
-                                       "bien que le score sémantique, qui est gratuit."})
+                            "message": say("The cross-encoder is off (COHERE_RERANK_ENABLED). "
+                                           "Measured on the ISS's decisions, it ranks worse "
+                                           "than the semantic score, which is free.",
+                                           "Le cross-encoder est éteint (COHERE_RERANK_ENABLED). "
+                                           "Mesuré sur les décisions de l'ISS, il classe moins "
+                                           "bien que le score sémantique, qui est gratuit.")})
         return None
     key = os.getenv("COHERE_API_KEY")
     if not key:
         if failure is not None:
             failure.update({"status": None, "permanent": True, "unsent": True,
-                            "message": "Aucune clé Cohere (COHERE_API_KEY) : rien n'a été envoyé."})
+                            "message": say("No Cohere key (COHERE_API_KEY): nothing was sent.",
+                                           "Aucune clé Cohere (COHERE_API_KEY) : rien n'a été envoyé.")})
         return None
     if not docs:
         return None
@@ -1584,10 +1587,14 @@ def _cosine_entry(cos: dict | None) -> dict:
         "retry_after_s": cos.get("retry_after_s"),
     }
     if _cosine_left_behind(cos):
-        out["message"] = (f"{cos.get('unscored') or 0} article(s) sans score, "
-                          f"nouvel essai automatique ({cos.get('partial_reason')})."
-                          + (f" Le fournisseur a répondu : {out['cosine_error']}"
-                             if out.get("cosine_error") else ""))
+        out["message"] = say(f"{cos.get('unscored') or 0} article(s) without a score, "
+                             f"tried again automatically ({cos.get('partial_reason')})."
+                             + (f" The provider answered: {out['cosine_error']}"
+                                if out.get("cosine_error") else ""),
+                             f"{cos.get('unscored') or 0} article(s) sans score, "
+                             f"nouvel essai automatique ({cos.get('partial_reason')})."
+                             + (f" Le fournisseur a répondu : {out['cosine_error']}"
+                                if out.get("cosine_error") else ""))
     return out
 
 
@@ -2002,7 +2009,7 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
     query = (body.query if body.query is not None
              else scoring_query_text(scenario_id, row.get("query") or "")).strip()
     if not query:
-        raise HTTPException(status_code=400, detail="Aucune requête à essayer.")
+        raise HTTPException(status_code=400, detail=say("No query to try.", "Aucune requête à essayer."))
 
     ids = [int(i) for i in (body.ids or [])]
     with engine.connect() as conn:
@@ -2016,10 +2023,12 @@ def relevance_probe(scenario_id: str, body: RelevanceProbeIn,
             """), {"sid": scenario_id}).all()]
         if len(ids) > PROBE_MAX_DOCS:
             raise HTTPException(status_code=400,
-                                detail=f"{len(ids)} articles demandés, {PROBE_MAX_DOCS} au plus.")
+                                detail=say(f"{len(ids)} articles asked for, {PROBE_MAX_DOCS} at most.",
+                                           f"{len(ids)} articles demandés, {PROBE_MAX_DOCS} au plus."))
         if not ids:
             return {"scenario_id": scenario_id, "n": 0, "articles": [],
-                    "message": "Aucun article tranché par un relecteur, et aucune liste donnée."}
+                    "message": say("No article decided by a reviewer, and no list given.",
+                                   "Aucun article tranché par un relecteur, et aucune liste donnée.")}
         rows = conn.execute(text(f"""
             SELECT d.id, d.title, d.abstract,
                    {screening_status_sql('d', 'ars')} AS status,
@@ -2195,7 +2204,8 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
             text("SELECT * FROM user_scenarios WHERE id = :id"), {"id": scenario_id}
         ).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail=f"Scénario '{scenario_id}' non trouvé")
+        raise HTTPException(status_code=404, detail=say(f"Scenario '{scenario_id}' not found",
+                                                        f"Scénario '{scenario_id}' non trouvé"))
     row = dict(row)
 
     # Requête en langage naturel (sert à l'embedding de scoring).
@@ -2219,7 +2229,8 @@ def rebuild_corpus(scenario_id: str, _: None = Depends(require_api_key)) -> dict
         boolean = _bq
     elif not query:
         raise HTTPException(status_code=422,
-                            detail="Scénario sans requête exploitable : reconstruction impossible.")
+                            detail=say("This scenario has no usable query: it cannot be rebuilt.",
+                                       "Scénario sans requête exploitable : reconstruction impossible."))
 
     job_id = _claim_rerank_job(scenario_id)
     if job_id is None:
@@ -2654,7 +2665,8 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
                "double_blind_below_sample"}
     updates = {k: v for k, v in payload.items() if k in allowed}
     if not updates:
-        raise HTTPException(status_code=422, detail="Aucun champ valide à mettre à jour")
+        raise HTTPException(status_code=422, detail=say("No valid field to update",
+                                                        "Aucun champ valide à mettre à jour"))
     # Les deux seuils bornent un score, et un score hors de [0, 1] ne veut rien dire. Sans
     # cette garde, un 45 tapé pour 0.45 vidait le corpus sans un mot d'explication.
     for _k in ("similarity_threshold", "rerank_threshold"):
@@ -2662,17 +2674,21 @@ def update_scenario_settings(scenario_id: str, payload: dict[str, Any],
             try:
                 _v = float(updates[_k])
             except (TypeError, ValueError):
-                raise HTTPException(status_code=422, detail=f"{_k} doit être un nombre") from None
+                raise HTTPException(status_code=422, detail=say(f"{_k} must be a number",
+                                                                f"{_k} doit être un nombre")) from None
             if not (0.0 <= _v <= 1.0):
-                raise HTTPException(status_code=422, detail=f"{_k} doit être compris entre 0 et 1")
+                raise HTTPException(status_code=422, detail=say(f"{_k} must be between 0 and 1",
+                                                                f"{_k} doit être compris entre 0 et 1"))
             updates[_k] = _v
     if "double_blind_below_sample" in updates:
         try:
             _n = int(updates["double_blind_below_sample"])
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail="double_blind_below_sample doit être un entier") from None
+            raise HTTPException(status_code=422, detail=say("double_blind_below_sample must be an integer",
+                                                            "double_blind_below_sample doit être un entier")) from None
         if not (0 <= _n <= AUDIT_SAMPLE_MAX):
-            raise HTTPException(status_code=422, detail=(
+            raise HTTPException(status_code=422, detail=say(
+                f"double_blind_below_sample must be between 0 and {AUDIT_SAMPLE_MAX}",
                 f"double_blind_below_sample doit être compris entre 0 et {AUDIT_SAMPLE_MAX}"))
         updates["double_blind_below_sample"] = _n
 
@@ -2839,7 +2855,8 @@ def _threshold_curve_inputs(scenario_id: str, score: str = "similarity") -> dict
     from .param_terms import PARAM_RX, param_terms_join_sql, reports_param_ta_sql   # lazy: chargé après
     if score not in CURVE_SCORES:
         raise HTTPException(status_code=422,
-                            detail=f"score inconnu : '{score}' (attendu : {', '.join(CURVE_SCORES)})")
+                            detail=say(f"Unknown score: '{score}' (expected: {', '.join(CURVE_SCORES)})",
+                                       f"score inconnu : '{score}' (attendu : {', '.join(CURVE_SCORES)})"))
     rerank = score == "rerank"
     col = "ars.rerank_score" if rerank else "COALESCE(ars.similarity_score, 0)"
     raw = "ars.rerank_score" if rerank else "ars.similarity_score"
@@ -3069,7 +3086,8 @@ def get_threshold_curve(scenario_id: str, target: int | None = None,
     if target is not None:
         t = int(target)
         if t < 1:
-            raise HTTPException(status_code=422, detail="target doit être un entier positif")
+            raise HTTPException(status_code=422, detail=say("target must be a positive integer",
+                                                            "target doit être un entier positif"))
         targets.insert(0, t)                    # en tête : elle l'emporte sur le barème
     curve = threshold_curve(rows, free, targets, current, data["decided"])
     out: dict[str, Any] = {

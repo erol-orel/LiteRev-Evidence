@@ -518,7 +518,10 @@ def _page() -> str:
 def test_one_status_table_and_an_unknown_status_is_never_green():
     src = _page()
     assert "STATUS_COLORS" not in src and "_DASH_STATUS" not in src
-    assert src.count("modelStatus(monitor?.status_color)") >= 2
+    # One status card since delivery 1 (the dashboard; the "live status" card that repeated
+    # its value is gone), and it reads the status through the one table.
+    assert src.count("modelStatus(monitor?.status_color)") >= 1
+    assert "scenarioDetail.model.liveStatus" not in src
     assert '? (color as ModelStatus) : "unavailable"' in src
 
 

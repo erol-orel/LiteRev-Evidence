@@ -1,9 +1,10 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConceptAnnotationStatus } from "./ConceptAnnotationStatus";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { clearApiKey, setApiKey } from "../lib/api";
+import { forgetKeyAccess, primeKeyAccess } from "../lib/access";
 import type { ConceptGraphData } from "../lib/api";
 
 const A = en.scenarioDetail.knowledgeGraph.annotation;
@@ -26,6 +27,10 @@ function show(over: Partial<ConceptGraphData>, onStarted = vi.fn()) {
 function answer(body: unknown) {
   return { ok: true, status: 200, json: async () => body } as unknown as Response;
 }
+
+beforeEach(() => {
+  forgetKeyAccess();
+});
 
 afterEach(() => {
   clearApiKey();
@@ -62,6 +67,7 @@ describe("ConceptAnnotationStatus", () => {
 
   it("counts what is not annotated yet and what cannot be, and starts the pass only on request", async () => {
     setApiKey("secret");
+    primeKeyAccess("user");                                      // its own scenario: it writes
     const fetchMock = vi.fn().mockResolvedValue(answer({ status: "started" }));
     vi.stubGlobal("fetch", fetchMock);
     vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -76,7 +82,7 @@ describe("ConceptAnnotationStatus", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/user-scenarios/usr-abc/concept-graph/annotate");
     expect((init as RequestInit).method).toBe("POST");
-    expect((init as RequestInit).headers).toEqual({ "X-API-Key": "secret" });
+    expect((init as RequestInit).headers).toEqual({ "X-API-Key": "secret", "X-LiteRev-Lang": "en" });
 
     fireEvent.click(screen.getByRole("button", { name: A.retry }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
@@ -85,6 +91,7 @@ describe("ConceptAnnotationStatus", () => {
 
   it("says why nothing started when no call can be made", async () => {
     setApiKey("secret");
+    primeKeyAccess("user");
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer({ status: "paused", reason: "calls refused: budget" })));
     vi.spyOn(window, "confirm").mockReturnValue(true);
     const { onStarted } = show({ n_missing_concepts: 4 });
@@ -93,7 +100,8 @@ describe("ConceptAnnotationStatus", () => {
     expect(onStarted).not.toHaveBeenCalled();
   });
 
-  it("says when the last pass stopped early, and offers no button without the key", () => {
+  it("says when the last pass stopped early, and offers no button to a read-only key", () => {
+    primeKeyAccess("read_only");
     show({ n_missing_concepts: 4, annotation: { status: "paused", reason: "4 failures in a row", annotated: 0, charged: 0, pending: 4 } });
     expect(screen.getByText(A.lastPaused.replace("{reason}", "4 failures in a row"))).toBeInTheDocument();
     expect(screen.getByText(A.needsKey)).toBeInTheDocument();

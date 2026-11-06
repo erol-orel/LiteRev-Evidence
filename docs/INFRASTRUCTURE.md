@@ -299,7 +299,7 @@ curl -sI "https://literev-scenario.com/$JS" | grep -i '^strict-transport\|^x-con
 
 ## Tables DB
 
-Le code crée 46 tables : `schema.sql`, le DDL de démarrage (`api/schema_boot.py`) et quelques
+Le code crée 48 tables : `schema.sql`, le DDL de démarrage (`api/schema_boot.py`) et quelques
 modules. La liste, avec le fichier qui crée chacune : `docs/ARCHITECTURE.md`, section 3
 (« Schema note »). Les plus lues : `literature_document` (une ligne par article de la
 bibliothèque partagée), `document_chunk` (les morceaux de texte et leurs embeddings),
@@ -314,7 +314,7 @@ chemin d'un fichier `.py` dans le dépôt = son chemin sur le serveur.
 | Emplacement | Contenu | Règle |
 |-------------|---------|-------|
 | `api/` | Le backend : un module par domaine, dans l'ordre de `api.MODULES` (`docs/ARCHITECTURE.md`, section 5). `main.py` n'est que le point d'entrée (`uvicorn main:app`). | - |
-| **racine** (`/opt/literev-api/*.py`) | Modules **importés par l'API** (`main.py`, `env_files.py`, `llm_usage.py`, `runtime_settings.py`, `claude_provider.py`, `lexical_search.py`, `data_connectors.py`, `model_trainer.py`, `model_export.py`, `outcome_templates.py`, `seir_model.py`, `reliefweb_source.py`, `gesica_i18n.py`, `demo_seed.py`) **+** scripts câblés au runtime ou au cron (ci-dessous) | Ne PAS déplacer : cela casserait un `import`, un `subprocess`, ou une tâche cron. |
+| **racine** (`/opt/literev-api/*.py`) | Modules **importés par l'API** (`main.py`, `env_files.py`, `llm_usage.py`, `runtime_settings.py`, `claude_provider.py`, `lexical_search.py`, `data_connectors.py`, `model_trainer.py`, `model_export.py`, `outcome_templates.py`, `seir_model.py`, `meta_analysis.py`, `reliefweb_source.py`, `gesica_i18n.py`, `demo_seed.py`) **+** scripts câblés au runtime ou au cron (ci-dessous) | Ne PAS déplacer : cela casserait un `import`, un `subprocess`, ou une tâche cron. |
 | `scripts/` | Outils **manuels / hors-ligne** (backfills, maintenance, mesures, sauvegarde), lancés à la main (`.venv/bin/python scripts/<x>.py …`), **et** quelques scripts que l'outillage appelle : `check_health.py` (test de fumée du déploiement), `nginx_site_headers.py` (`deploy.sh`), `ssh_to_server.sh` (les workflows), `smoke_e2e.py` et `check_skips.py` (la CI), `literev_backup.sh` (la sauvegarde de nuit, installé comme `/usr/local/sbin/literev-backup.sh`, unités dans `scripts/systemd/`). | Aucun n'est importé par l'API ; un script que l'outillage appelle ne se déplace qu'avec son appelant. |
 | `scripts/archive/` | Backfills et opérations de maintenance historiques (one-shot déjà exécutés, `MAINTENANCE_OPS.md`). | Conservés pour référence, non maintenus. |
 | `tools/` | Scripts de **diagnostic / vérification** des sources (voir en-têtes). Lancés sous le venv : `.venv/bin/python tools/<x>.py`. | - |
@@ -325,7 +325,7 @@ chemin d'un fichier `.py` dans le dépôt = son chemin sur le serveur.
 
 Déplacer ces fichiers casserait une invocation *invisible depuis le code applicatif* :
 
-- **`living_review_scheduler.py`** - (1) importé par `api/living_review.py` (l'état de la revue vivante) et lancé par lui en processus détaché, au chemin `Path(__file__).resolve().parent.parent / "living_review_scheduler.py"` (la racine du dépôt) ; (2) tâche **cron** quotidienne de minuit, avec l'interpréteur du venv (`docs/GESICA_User_Guide.md`, section 13, et `docs/ops-runbook.md`, section 25).
-- **`embed_corpus.py`** - la même ligne de cron, après la revue vivante. Il calcule l'embedding de tous les morceaux qui n'ont pas encore de vecteur, quel que soit le projet : l'option `--project gesica` qu'il reçoit n'est pas lue. Le worker de l'API fait déjà ce travail toutes les 30 s (audit A7-41).
+- **`living_review_scheduler.py`** - (1) importé par `api/living_review.py` (l'état de la revue vivante) et lancé par lui en processus détaché, au chemin `Path(__file__).resolve().parent.parent / "living_review_scheduler.py"` (la racine du dépôt) ; (2) importé et lancé chaque jour à minuit (heure de Genève) par le worker de l'API (`api/scheduled_jobs.py`) ; l'ancienne tâche **cron** de minuit est à retirer juste après le déploiement : tant qu'elle reste, elle et le worker peuvent interroger PubMed la même nuit (`docs/ops-runbook.md`, section 30).
+- **`embed_corpus.py`** - la même ligne de cron, après la revue vivante, à retirer avec elle. Il calcule l'embedding de tous les morceaux qui n'ont pas encore de vecteur, quel que soit le projet : l'option `--project gesica` qu'il reçoit n'est pas lue. Le worker de l'API fait déjà ce travail toutes les 30 s (audit A7-41).
 
 > Pour déplacer l'un d'eux plus tard : mettre à jour **en même temps** le `crontab` du serveur et/ou le chemin dans `api/living_review.py`, sinon la fonction concernée échoue silencieusement.

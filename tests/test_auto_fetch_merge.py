@@ -179,7 +179,10 @@ def test_nothing_to_fetch_is_an_explicit_error(client_and_scenario):
     r = cl.post(f"/scenarios/{sid}/model/data/auto-fetch", headers=key, json={
         "start_date": "2024-01-01", "end_date": "2024-01-28", "mappings": []})
     assert r.status_code == 422
-    assert "Rien à récupérer" in r.text
+    assert "Nothing to fetch" in r.text
+    r = cl.post(f"/scenarios/{sid}/model/data/auto-fetch", headers={**key, "X-LiteRev-Lang": "fr"},
+                json={"start_date": "2024-01-01", "end_date": "2024-01-28", "mappings": []})
+    assert r.status_code == 422 and "Rien à récupérer" in r.text
 
 
 def test_an_unknown_frequency_is_refused_by_name(client_and_scenario, monkeypatch):

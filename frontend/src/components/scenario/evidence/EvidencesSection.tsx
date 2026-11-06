@@ -21,6 +21,7 @@ import { ErrorBox, LoadingSpinner, SectionHeader, SubsetNarrowPanel } from "../s
 import { DEFAULT_SIMILARITY_THRESHOLD } from "../sharedValues";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { articleRef } from "../../../lib/articleId";
+import { useCanWrite } from "../../../lib/access";
 
 /**
  * Which study design is which level of evidence, and why. Served from the same table the
@@ -257,6 +258,7 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
 /** EvidencesSection : Stats corpus + 5 articles PICO + Brief narratif LLM fusionnés */
 export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; detail: ScenarioDetail }) {
   const { t, lang } = useI18n();
+  const mayWrite = useCanWrite();
   // ── Evidence Brief data ──────────────────────────────────────────────────────
   const [briefData, setBriefData] = React.useState<EvidenceBriefData | null>(null);
   const [briefLoading, setBriefLoading] = React.useState(true);
@@ -423,13 +425,19 @@ export function EvidencesSection({ scenarioId, detail }: { scenarioId: string; d
           {!meta && briefData && (
             <p className="text-[10px] text-faint mt-1">
               {t("scenarioDetail.evidences.generatedOn")} {formatDate(briefData.generated_at, lang, LONG_DATE)}
-              {" · "}
-              <button type="button" onClick={() => loadBrief(true)} disabled={briefLoading}
-                title={t("scenarioDetail.evidences.recountPortraitHint")}
-                className="inline-flex items-center gap-1 text-brand-300 hover:text-brand-200 disabled:opacity-50">
-                {briefLoading ? <Loader2 size={9} className="animate-spin" /> : <RefreshCw size={9} />}
-                {t("scenarioDetail.evidences.recountPortrait")}
-              </button>
+              {/* The recount writes the portrait: not offered to a key that would be refused it
+                  (a read-only key; a user key on a built-in scenario). */}
+              {mayWrite && (
+                <>
+                  {" · "}
+                  <button type="button" onClick={() => loadBrief(true)} disabled={briefLoading}
+                    title={t("scenarioDetail.evidences.recountPortraitHint")}
+                    className="inline-flex items-center gap-1 text-brand-300 hover:text-brand-200 disabled:opacity-50">
+                    {briefLoading ? <Loader2 size={9} className="animate-spin" /> : <RefreshCw size={9} />}
+                    {t("scenarioDetail.evidences.recountPortrait")}
+                  </button>
+                </>
+              )}
             </p>
           )}
         </div>

@@ -3,14 +3,170 @@
 import React from "react";
 import { useI18n } from "../../i18n/LanguageProvider";
 import { ActionError } from "../ActionError";
-import { RefreshCw, CheckCircle2, Loader2, Bell, BellOff, Rss } from "lucide-react";
-import { errorText, subscribeAlerts, triggerLivingReview, unsubscribeAlerts } from "../../lib/api";
+import { RefreshCw, CheckCircle2, Loader2, Bell, BellOff, Rss, CalendarClock } from "lucide-react";
+import {
+  errorText, getLivingReviewStatus, subscribeAlerts, triggerLivingReview, unsubscribeAlerts,
+  type LivingReviewStatus, type ScheduledRun,
+} from "../../lib/api";
+import { useCanWrite, useIsKnownNotMaster, useIsMaster, useIsReadOnly } from "../../lib/access";
+import { DATE_TIME, formatDate } from "../../lib/formatDate";
 import { SectionHeader } from "./shared";
+
+// ─── The daily watch: its last run, the next, what it found ─────────────────
+// The living review runs every day from the API's own worker (api/scheduled_jobs.py). It ran
+// from a crontab on the server, stopped silently once, and nobody noticed for weeks: its status
+// route existed and no screen read it. This panel reads it.
+
+const STATE_TEXT: Record<string, string> = {
+  running: "text-sky-300", done: "text-brand-300", partial: "text-amber-300",
+  error: "text-rose-300", interrupted: "text-amber-300",
+};
+
+function RunLine({ run }: { run: ScheduledRun }) {
+  const { t, lang } = useI18n();
+  const said = (k: string, fallback: string) => {
+    const v = t(k);
+    return v === k ? fallback : v;
+  };
+  return (
+    <span>
+      {formatDate(run.finished_at ?? run.started_at, lang, DATE_TIME, "-")}
+      {" · "}
+      <span className={STATE_TEXT[run.state] ?? "text-white/60"}>
+        {said(`scenarioDetail.alerts.watchStates.${run.state}`, run.state)}
+      </span>
+      {" · "}
+      {said(`scenarioDetail.alerts.watchBy.${run.triggered_by}`, run.triggered_by)}
+    </span>
+  );
+}
+
+/** `version`: bumped by the subscription above, which can bring the scenario into the watch. */
+export function DailyWatchPanel({ scenarioId, version = 0 }: { scenarioId: string; version?: number }) {
+  const { t, lang } = useI18n();
+  const [status, setStatus] = React.useState<LivingReviewStatus | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  // When the status was read: "due now" compares the next run with it, not with the render.
+  const [readAt, setReadAt] = React.useState(0);
+
+  React.useEffect(() => {
+    let alive = true;
+    setError(null);
+    // Read again in the language of the interface: the reason a scenario is left out is the
+    // server's sentence. An answer without its schedule or runs (an older server, a stub)
+    // reads as an empty watch rather than throwing in the render.
+    getLivingReviewStatus(scenarioId).then(
+      (s) => {
+        if (!alive) return;
+        setStatus({ ...s, schedule: s?.schedule ?? { enabled: false, at: null, days: 0 },
+                    runs: Array.isArray(s?.runs) ? s.runs : [] } as LivingReviewStatus);
+        setReadAt(Date.now());
+      },
+      (e) => { if (alive) setError(errorText(e)); });
+    return () => { alive = false; };
+  }, [scenarioId, lang, version]);
+
+  const last = status?.last_run ?? null;
+  const next = status?.next_run_at ?? null;
+  const due = next != null && readAt > 0 && new Date(next).getTime() <= readAt;
+  const digests = status?.alerts?.last_run ?? null;
+  const said = (k: string, fallback: string) => {
+    const v = t(k);
+    return v === k ? fallback : v;
+  };
+
+  return (
+    <div className="rounded-3xl border border-white/10 bg-white/3 p-5 space-y-3" data-testid="daily-watch">
+      <div className="flex items-center gap-2">
+        <CalendarClock size={13} className="text-brand-400"/>
+        <h4 className="text-sm font-semibold text-white">{t("scenarioDetail.alerts.watchTitle")}</h4>
+      </div>
+      {error && (
+        <p className="text-[11px] text-rose-300" role="status">
+          {t("scenarioDetail.alerts.watchUnreadable").replace("{error}", error)}
+        </p>
+      )}
+      {!status && !error && <Loader2 size={12} className="animate-spin text-muted"/>}
+      {status && (
+        <>
+          <p className="text-xs text-white/50">
+            {status.schedule.enabled && status.schedule.at
+              ? t("scenarioDetail.alerts.watchSchedule")
+                  .replace("{time}", status.schedule.at).replace("{days}", String(status.schedule.days))
+              : t("scenarioDetail.alerts.watchOff")}
+          </p>
+          {!status.covered && (
+            <p className="rounded-xl border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300"
+              data-testid="daily-watch-not-covered">
+              {status.reason_text ?? t("scenarioDetail.alerts.watchNotCovered")}
+            </p>
+          )}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11px]">
+            <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2 space-y-0.5" data-testid="daily-watch-last">
+              <div className="text-muted">{t("scenarioDetail.alerts.watchLastRun")}</div>
+              {last ? (
+                <>
+                  <div className="text-white/80"><RunLine run={last}/></div>
+                  {last.new_papers != null && (
+                    <div className="font-mono text-white/70">
+                      {t("scenarioDetail.alerts.watchNewPapers").replace("{n}", String(last.new_papers))}
+                      {last.linked != null && ` · ${t("scenarioDetail.alerts.watchLinked").replace("{n}", String(last.linked))}`}
+                    </div>
+                  )}
+                  {last.error && (
+                    <div className="break-words text-rose-300">
+                      {t("scenarioDetail.alerts.watchError").replace("{error}", last.error)}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="text-white/50">{t("scenarioDetail.alerts.watchNever")}</div>
+              )}
+            </div>
+            <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2 space-y-0.5" data-testid="daily-watch-next">
+              <div className="text-muted">{t("scenarioDetail.alerts.watchNextRun")}</div>
+              <div className="text-white/80">
+                {formatDate(next, lang, DATE_TIME, "-")}
+                {due && <span className="text-amber-300"> · {t("scenarioDetail.alerts.watchDue")}</span>}
+              </div>
+            </div>
+          </div>
+          {status.runs.length > 1 && (
+            <div className="text-[10px] text-white/50 space-y-0.5">
+              <div className="text-muted">{t("scenarioDetail.alerts.watchEarlier")}</div>
+              {status.runs.slice(1, 6).map((r) => (
+                <div key={r.id}>
+                  <RunLine run={r}/>
+                  {r.new_papers != null && <span className="font-mono"> · +{r.new_papers}</span>}
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="text-[10px] text-white/50">
+            {digests
+              ? t("scenarioDetail.alerts.watchDigests")
+                  .replace("{time}", formatDate(digests.finished_at ?? digests.started_at, lang, DATE_TIME, "-"))
+                  .replace("{state}", said(`scenarioDetail.alerts.watchStates.${digests.state}`, digests.state))
+              : t("scenarioDetail.alerts.watchDigestsNever")}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
 
 // ─── Section: Alertes & Living Review ────────────────────────────────────────
 
 export function AlertsSection({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
+  // A subscription is a write (a user key subscribes to its own scenario); the living review's
+  // run is the master key's (lib/access.ts).
+  const mayWrite = useCanWrite();
+  const master = useIsMaster();
+  // The notes about a missing button wait for the server's answer: never shown to a key
+  // that may write while its role is still being asked.
+  const readOnly = useIsReadOnly();
+  const notMaster = useIsKnownNotMaster();
   const [email, setEmail] = React.useState('');
   const [frequency, setFrequency] = React.useState<'daily'|'weekly'|'immediate'>('weekly');
   const [subscribed, setSubscribed] = React.useState(false);
@@ -25,6 +181,8 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
   // The way out of the alerts from the app: what a digest without an unsubscribe link names.
   const [unsubscribing, setUnsubscribing] = React.useState(false);
   const [unsubscribed, setUnsubscribed] = React.useState(false);
+  // Read the watch's status again after a subscription: owning a scenario brings it in.
+  const [watchVersion, setWatchVersion] = React.useState(0);
 
   const handleSubscribe = async () => {
     if (!email.trim()) return;
@@ -35,6 +193,7 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
       const res = await subscribeAlerts(email, scenarioId, frequency);
       setSubscribed(true);
       setOwnerCovered(!!res.owner_set);
+      setWatchVersion((v) => v + 1);
     } catch (e) {
       setSubscribeError(errorText(e));
     } finally {
@@ -95,7 +254,9 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
           <h4 className="text-sm font-semibold text-white">{t("scenarioDetail.alerts.emailAlerts")}</h4>
         </div>
         <p className="text-xs text-white/50">{t("scenarioDetail.alerts.emailAlertsHint")}</p>
-        {subscribed ? (
+        {!mayWrite ? (
+          readOnly ? <p className="text-[11px] text-muted">{t("scenarioDetail.alerts.readOnlyNote")}</p> : null
+        ) : subscribed ? (
           <div className="space-y-2">
             <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 flex items-center gap-2 text-xs text-brand-300">
               <CheckCircle2 size={13}/>
@@ -142,6 +303,9 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
         <ActionError error={subscribeError} className="block" />
       </div>
 
+      {/* The daily watch: the last run, the next, what it found, any error. */}
+      <DailyWatchPanel scenarioId={scenarioId} version={watchVersion} />
+
       {/* Living Review */}
       <div className="rounded-3xl border border-white/10 bg-white/3 p-5 space-y-4">
         <div className="flex items-center gap-2">
@@ -169,12 +333,18 @@ export function AlertsSection({ scenarioId }: { scenarioId: string }) {
             </div>
           ))}
         </div>
-        <button onClick={handleDryRun} disabled={lrLoading}
-          className="flex items-center gap-2 rounded-xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
-        >
-          {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
-          {t("scenarioDetail.alerts.simulateDryRun")}
-        </button>
+        {/* POST /gesica/living-review/trigger acts on the server's watch: the master key's,
+            even for a dry run of this scenario. */}
+        {master ? (
+          <button onClick={handleDryRun} disabled={lrLoading}
+            className="flex items-center gap-2 rounded-xl border border-brand-500/30 bg-brand-500/10 hover:bg-brand-500/20 text-brand-300 font-semibold px-4 py-2 text-xs transition disabled:opacity-50"
+          >
+            {lrLoading ? <Loader2 size={12} className="animate-spin"/> : <RefreshCw size={12}/>}
+            {t("scenarioDetail.alerts.simulateDryRun")}
+          </button>
+        ) : notMaster ? (
+          <p className="text-[11px] text-muted">{t("scenarioDetail.alerts.dryRunMasterOnly")}</p>
+        ) : null}
         <ActionError error={dryRunError} className="block" />
         {lrStatus && (
           <div className="rounded-xl border border-brand-500/20 bg-brand-500/5 p-3 text-xs text-brand-300 space-y-1">

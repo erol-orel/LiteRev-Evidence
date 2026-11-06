@@ -61,7 +61,9 @@ from .core import (
     hash_user_key,
     new_user_key,
     require_admin_key,
+    say,
 )
+from .scheduled_jobs import overview as _scheduled_overview
 
 #: Seconds the assembled monitor payload is served again before it is rebuilt.
 MONITOR_CACHE_S = 3.0
@@ -586,7 +588,10 @@ def monitor_payload() -> dict[str, Any]:
         if cached is not None and time.monotonic() - _monitor_cache["at"] < MONITOR_CACHE_S:
             return cached
     payload = {"generated_at": datetime.now(timezone.utc).isoformat(),
-               "spend": _spend(), "pauses": _pauses(), "processes": _processes(), "system": _system()}
+               "spend": _spend(), "pauses": _pauses(), "processes": _processes(), "system": _system(),
+               # The jobs the API runs once a day (living review, digests, model monitor): the
+               # last run of each, the next, today's by state, and the recent failures.
+               "scheduled": _scheduled_overview()}
     with _monitor_lock:
         _monitor_cache.update(at=time.monotonic(), payload=payload)
     return payload
@@ -597,8 +602,9 @@ def get_admin_monitor() -> dict[str, Any]:
     """The owner's live monitor: today's OpenAI chat spend against the ceiling, with the day's
     embeddings beside it (never capped), the last quarter of an hour and the last hour, the
     chat rate and when it reaches the ceiling, today's cost by purpose; the OpenAI pauses in
-    force; everything running in this process; the process itself. Admin key only
-    (X-Admin-Key); 404 where the deployment has none."""
+    force; everything running in this process; the process itself; the daily jobs of the
+    schedule (`scheduled`, api/scheduled_jobs.py). Admin key only (X-Admin-Key); 404 where
+    the deployment has none."""
     return monitor_payload()
 
 
@@ -911,7 +917,8 @@ def _put_limits(changes: Any) -> dict[str, Any]:
     except _runtime_settings.SettingsRejected as e:
         raise HTTPException(status_code=422, detail={"errors": e.errors}) from None
     except _runtime_settings.SettingsUnavailable as e:
-        raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
+        raise HTTPException(status_code=503, detail=say(f"the settings table cannot be written ({e})",
+                                                        f"la table des réglages ne peut pas être écrite ({e})")) from None
     effects = _after(done)
     return {"changed": done, "effects": effects, **_limits_payload()}
 
@@ -942,7 +949,8 @@ def delete_admin_limit(name: str) -> dict[str, Any]:
     except _runtime_settings.SettingsRejected as e:
         raise HTTPException(status_code=422, detail={"errors": e.errors}) from None
     except _runtime_settings.SettingsUnavailable as e:
-        raise HTTPException(status_code=503, detail=f"the settings table cannot be written ({e})") from None
+        raise HTTPException(status_code=503, detail=say(f"the settings table cannot be written ({e})",
+                                                        f"la table des réglages ne peut pas être écrite ({e})")) from None
     effects = _after([done]) if done else {}
     return {"changed": [done] if done else [], "effects": effects, **_limits_payload()}
 
@@ -991,9 +999,9 @@ async def create_api_user(request: Request) -> dict[str, Any]:
     email = (str((body or {}).get("email") or "").strip().lower() or None)
     read_only = (body or {}).get("read_only") is True
     if not name:
-        raise HTTPException(status_code=422, detail="A name is required")
+        raise HTTPException(status_code=422, detail=say("A name is required", "Un nom est requis"))
     if email and ("@" not in email or len(email) > 255):
-        raise HTTPException(status_code=422, detail="Not an email address")
+        raise HTTPException(status_code=422, detail=say("Not an email address", "Ce n'est pas une adresse email"))
     import uuid
     key = new_user_key()
     user_id = "usk-" + uuid.uuid4().hex[:12]
@@ -1024,7 +1032,7 @@ def revoke_api_user(user_id: str) -> dict[str, Any]:
             "RETURNING *, (SELECT count(*) FROM user_scenarios s WHERE s.owner_user_id = :id) AS scenarios"),
             {"id": user_id}).mappings().first()
     if row is None:
-        raise HTTPException(status_code=404, detail="Unknown user")
+        raise HTTPException(status_code=404, detail=say("Unknown user", "Utilisateur inconnu"))
     forget_access_cache()
     logger.info(f"admin: user key revoked for {user_id}")
     return {"user": _user_row(row)}
@@ -1033,7 +1041,8 @@ def revoke_api_user(user_id: str) -> dict[str, Any]:
 @app.get("/admin/scenario-owners", dependencies=[Depends(require_admin_key)], include_in_schema=False)
 def list_scenario_owners() -> dict[str, Any]:
     """Every user scenario with its owner (None: the master key's alone), for the panel's
-    hand-over list. System scenarios (GESICA) stay the master key's and are not listed."""
+    hand-over list. System scenarios (GESICA) are not listed: every key reads them and only the
+    master key changes them, so there is nothing to hand over."""
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT id, name, owner_user_id, created_at FROM user_scenarios
@@ -1048,7 +1057,8 @@ def list_scenario_owners() -> dict[str, Any]:
 @app.put("/admin/scenario-owners/{scenario_id}", dependencies=[Depends(require_admin_key)],
          include_in_schema=False)
 async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, Any]:
-    """{user_id: "usk-..." | null}: hand a scenario to a user, or back to the master key alone."""
+    """{user_id: "usk-..." | null}: hand a scenario to a user, or back to the master key alone.
+    A built-in scenario only goes back (null); handing one to a user answers 409."""
     try:
         body = await request.json()
     except Exception:                                        # noqa: BLE001
@@ -1061,14 +1071,32 @@ async def set_scenario_owner(scenario_id: str, request: Request) -> dict[str, An
             if user_id and not conn.execute(text("SELECT 1 FROM api_users WHERE id = :id"),
                                             {"id": user_id}).first():
                 return "no_user"
-            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id"),
+            # A built-in scenario is never handed to a user: it belongs to no user, every key
+            # reads it and only the master key changes it (api/core.py, `scenario_refusal`).
+            # Handing one back to the master key alone (null) stays open, so that a hand-over
+            # made before built-ins were refused can still be cleared. The condition is chosen
+            # here rather than written `:u IS NULL OR ...`, whose NULL parameter Postgres
+            # cannot type.
+            only_a_user_scenario = " AND COALESCE(is_system, FALSE) = FALSE" if user_id else ""
+            n = conn.execute(text("UPDATE user_scenarios SET owner_user_id = :u WHERE id = :id"
+                                  + only_a_user_scenario),
                              {"u": user_id, "id": scenario_id}).rowcount
-            return "ok" if n else "no_scenario"
+            if n:
+                return "ok"
+            exists = conn.execute(text("SELECT 1 FROM user_scenarios WHERE id = :id"),
+                                  {"id": scenario_id}).first()
+            return "built_in" if exists else "no_scenario"
     outcome = await run_in_threadpool(_set)
     if outcome == "no_user":
-        raise HTTPException(status_code=422, detail="Unknown user")
+        raise HTTPException(status_code=422, detail=say("Unknown user", "Utilisateur inconnu"))
+    if outcome == "built_in":
+        raise HTTPException(status_code=409, detail=say(
+            "A built-in scenario belongs to no user: every key reads it and only the master "
+            "key changes it. It can only be handed back to the master key alone (null).",
+            "Un scénario intégré n'appartient à aucun utilisateur : toute clé le lit et seule la "
+            "clé maîtresse le modifie. Il ne peut être rendu qu'à la clé maîtresse seule (null)."))
     if outcome == "no_scenario":
-        raise HTTPException(status_code=404, detail="Unknown scenario")
+        raise HTTPException(status_code=404, detail=say("Unknown scenario", "Scénario inconnu"))
     forget_access_cache()
     logger.info(f"admin: scenario {scenario_id} handed to {user_id or 'the master key'}")
     return {"scenario_id": scenario_id, "owner_user_id": user_id}

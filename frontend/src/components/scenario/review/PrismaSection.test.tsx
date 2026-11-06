@@ -5,9 +5,11 @@ import type { ScenarioPrisma } from "../../../lib/api";
 import { PrismaSection } from "./PrismaSection";
 
 // Every test serves the section its own PRISMA answer through fetchScenarioPrisma.
-const { fetchScenarioPrisma } = vi.hoisted(() => ({ fetchScenarioPrisma: vi.fn() }));
+const { fetchScenarioPrisma, downloadUrl } = vi.hoisted(() => ({
+  fetchScenarioPrisma: vi.fn(), downloadUrl: vi.fn(async () => undefined),
+}));
 vi.mock("../../../lib/api", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../lib/api")>()), fetchScenarioPrisma,
+  ...(await importOriginal<typeof import("../../../lib/api")>()), fetchScenarioPrisma, downloadUrl,
 }));
 
 /** A natural-language scenario as production showed it: Europe PMC failed (503), PubMed
@@ -67,5 +69,18 @@ describe("each source says what its count answers", () => {
     const note = await screen.findByTestId("query-fallback");
     expect(note.textContent).toContain("stratégie générale");
     expect(note.textContent).not.toContain("{");
+  });
+});
+
+describe("the diagram can be exported", () => {
+  it("offers SVG, PNG and Word, each from the PRISMA route of the scenario, in the reader's language", async () => {
+    show("fr");
+    const bar = await screen.findByTestId("prisma-export");
+    const buttons = Array.from(bar.querySelectorAll("button"));
+    expect(buttons.map((b) => b.textContent)).toEqual(["SVG", "PNG", "Word"]);
+    buttons[2].click();
+    await vi.waitFor(() => expect(downloadUrl).toHaveBeenCalled());
+    const url = String((downloadUrl.mock.calls.at(-1) as unknown[] | undefined)?.[0] ?? "");
+    expect(url).toMatch(/\/user-scenarios\/s\/prisma\/export\?format=docx&lang=fr$/);
   });
 });

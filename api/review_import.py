@@ -39,7 +39,8 @@ from sqlalchemy import text
 from .additions import (MAX_FILE_BYTES, MAX_RECORDS_PER_FILE, TABLE_COLUMNS, _clean, _fold_name,
                         add_records, detect_kind, make_record, parse_bibtex, parse_nbib, parse_ris,
                         year_of)
-from .core import actor_name_sql, actor_of, app, engine, logger, require_api_key
+from .core import (TwoLanguageError, actor_name_sql, actor_of, app, engine, logger, require_api_key,
+                   say)
 from .documents import _normalize_doi, _normalize_title
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
@@ -190,7 +191,8 @@ def rows_from_table(data: bytes, kind: str) -> tuple[list[dict], list]:
         try:
             df = pd.read_excel(io.BytesIO(data), dtype=str)
         except Exception as e:                               # noqa: BLE001 - not a readable workbook
-            raise ValueError(f"Excel unreadable: {str(e)[:200]}") from None
+            raise TwoLanguageError(f"Excel unreadable: {str(e)[:200]}",
+                                   f"Excel illisible : {str(e)[:200]}") from None
         df = df.where(df.notna(), None)
         return df.to_dict(orient="records"), [str(c) for c in df.columns]
     from .additions import _decode
@@ -201,7 +203,7 @@ def rows_from_table(data: bytes, kind: str) -> tuple[list[dict], list]:
     try:
         rows = [{k: v for k, v in r.items() if k is not None} for r in reader]
     except csv.Error as e:                                   # a cell past the limit, a broken quote
-        raise ValueError(f"CSV unreadable: {e}") from None
+        raise TwoLanguageError(f"CSV unreadable: {e}", f"CSV illisible : {e}") from None
     return rows, list(reader.fieldnames or [])
 
 
@@ -215,10 +217,13 @@ def records_with_decisions(data: bytes, kind: str, mapping: dict | None = None) 
     if kind in ("csv", "xlsx"):
         rows, header = rows_from_table(data, kind)
         if len(rows) > MAX_ROWS:
-            raise ValueError(f"{len(rows)} rows: at most {MAX_ROWS} per file")
+            raise TwoLanguageError(f"{len(rows)} rows: at most {MAX_ROWS} per file",
+                                   f"{len(rows)} lignes : au plus {MAX_ROWS} par fichier")
         cols = dict(mapping) if mapping else map_decision_columns(header)
         if "title" not in cols and "doi" not in cols and "pmid" not in cols:
-            raise ValueError("no title, DOI or PMID column: nothing could be matched to the corpus")
+            raise TwoLanguageError("no title, DOI or PMID column: nothing could be matched to the corpus",
+                                   "aucune colonne de titre, de DOI ou de PMID : rien n'a pu être "
+                                   "rapproché du corpus")
         out = []
         for r in rows:
             rec = make_record(r.get(cols.get("title")), r.get(cols.get("abstract")), r.get(cols.get("doi")),
@@ -255,7 +260,9 @@ def records_with_decisions(data: bytes, kind: str, mapping: dict | None = None) 
         return out, header, cols
     parser = {"ris": parse_ris, "nbib": parse_nbib, "bibtex": parse_bibtex}.get(kind)
     if parser is None:
-        raise ValueError(f"a decision file must be a table (CSV, Excel) or a reference file; got {kind}")
+        raise TwoLanguageError(
+            f"a decision file must be a table (CSV, Excel) or a reference file; got {kind}",
+            f"un fichier de décisions est un tableau (CSV, Excel) ou un fichier de références ; reçu {kind}")
     from .additions import _decode
     recs = parser(_decode(data))
     for rec in recs:
@@ -503,7 +510,8 @@ async def _read_file(file: UploadFile) -> tuple[str, bytes]:
     data = await file.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
         raise HTTPException(status_code=413,
-                            detail=f"{file.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
+                            detail=say(f"{file.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB",
+                                       f"{file.filename} : plus de {MAX_FILE_BYTES // (1024 * 1024)} Mo"))
     return os.path.basename(file.filename or "decisions"), data
 
 
@@ -515,11 +523,14 @@ def _prepare(scenario_id: str, name: str, data: bytes, mapping: dict | None,
     kind = detect_kind(name, data[:4096])
     if kind is None:
         raise HTTPException(status_code=422,
-                            detail="Format not recognised (CSV, Excel .xlsx, RIS, BibTeX, PubMed nbib).")
+                            detail=say("Format not recognised (CSV, Excel .xlsx, RIS, BibTeX, PubMed nbib).",
+                                       "Format non reconnu (CSV, Excel .xlsx, RIS, BibTeX, PubMed nbib)."))
     if kind == "pdf":
         raise HTTPException(status_code=422,
-                            detail="A PDF carries no decision column. Upload the screening export "
-                                   "(CSV, Excel) or add the paper itself with /articles/upload.")
+                            detail=say("A PDF carries no decision column. Upload the screening export "
+                                       "(CSV, Excel) or add the paper itself with /articles/upload.",
+                                       "Un PDF ne porte aucune colonne de décision. Envoyez l'export du "
+                                       "tri (CSV, Excel), ou ajoutez l'article lui-même par /articles/upload."))
     header: list = []
     unreadable: str | None = None
     try:
@@ -643,9 +654,11 @@ def undo_decision_import(scenario_id: str, import_id: int | None = None, request
             ORDER BY id DESC LIMIT 1
         """), {"sid": scenario_id, **({"iid": int(import_id)} if import_id else {})}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="No import to undo for this scenario.")
+        raise HTTPException(status_code=404, detail=say("No import to undo for this scenario.",
+                                                        "Aucun import à annuler pour ce scénario."))
     if row["undone_at"]:
-        raise HTTPException(status_code=409, detail="That import has already been undone.")
+        raise HTTPException(status_code=409, detail=say("That import has already been undone.",
+                                                        "Cet import a déjà été annulé."))
     entries = row["undo"] if isinstance(row["undo"], list) else json.loads(row["undo"] or "[]")
     with engine.begin() as conn:
         change = CORPUS_KEPT

@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from sqlalchemy import text
 
-from .core import actor_of, app, engine, logger, require_api_key
+from .core import actor_of, app, coded, engine, logger, require_api_key, say
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
                              relevant_gate_sql, relevant_gate_tail_sql, screening_status_sql)
@@ -572,7 +575,8 @@ def get_user_scenario_prisma(
             "with_fulltext": with_fulltext,
             "without_fulltext": max(0, evidence_total - with_fulltext),
             "pct": round(with_fulltext / evidence_total * 100, 1) if evidence_total > 0 else 0.0,
-            "note": "Texte intégral via PMC / EuropePMC / Unpaywall / Semantic Scholar",
+            "note": say("Full text through PMC / EuropePMC / Unpaywall / Semantic Scholar",
+                        "Texte intégral via PMC / EuropePMC / Unpaywall / Semantic Scholar"),
         },
         "manual_curation": {
             "included": man_included,
@@ -652,9 +656,586 @@ def get_user_scenario_prisma(
             "screened": screened,
             "to_screen": unique,
             "note": "" if screening_done
-                    else f"Screening manuel en cours : {screened} jugés sur {unique}.",
+                    else say(f"Manual screening under way: {screened} judged out of {unique}.",
+                             f"Screening manuel en cours : {screened} jugés sur {unique}."),
         },
     }
+
+
+# ─── The PRISMA 2020 flow diagram as a file: SVG, PNG, Word ──────────────────
+# The PRISMA card drew the flow on screen and nothing else: a review going to a journal
+# redrew it by hand from the numbers. The export draws it from the PRISMA route's own
+# answer (`get_user_scenario_prisma`), so the file and the card can never disagree: every
+# number in the file is a field of that answer, and the SVG names the field beside each
+# number (`data-field`, `data-n`), which is what the tests check.
+#
+#   - SVG: written here, no library;
+#   - PNG: the same layout drawn by matplotlib (its object API, no pyplot state), installed
+#     on the server with prophet and pinned in constraints.txt. Where it is missing the
+#     route answers 501 `png_unavailable`, and the Word file goes without the picture;
+#   - Word: the picture, then a table of every box and line with its number, written as
+#     the other Word exports are (api/extraction_report.py), without python-docx.
+
+#: The formats of `GET /user-scenarios/{id}/prisma/export`.
+PRISMA_EXPORT_FORMATS = ("svg", "png", "docx")
+
+#: The names the card gives the sources (PrismaSection.tsx, SOURCE_LABELS_MAP).
+_PRISMA_SOURCE_NAMES = {
+    "pubmed": "PubMed", "pmc": "PMC", "openalex": "OpenAlex", "europepmc": "Europe PMC",
+    "crossref": "Crossref", "medrxiv": "medRxiv", "biorxiv": "bioRxiv",
+    "semantic_scholar": "Semantic Scholar", "doaj": "DOAJ", "clinicaltrials": "ClinicalTrials.gov",
+    "core": "CORE", "arxiv": "arXiv", "openaire": "OpenAIRE", "preprint": "Preprints (Europe PMC)",
+    "preprints": "Preprints (Europe PMC)", "biorxiv_medrxiv": "bioRxiv / medRxiv",
+}
+
+#: The full-text exclusion reasons (api/fulltext_stage.FULLTEXT_REASONS), as the card says them.
+_PRISMA_TEXT: dict[str, dict[str, str]] = {
+    "en": {
+        "title": "PRISMA 2020 flow diagram",
+        "identification": "Identification", "screening": "Screening",
+        "eligibility": "Eligibility", "included_stage": "Included",
+        "identified": "Records identified", "databases": "From the databases searched",
+        "library": "From the local library (other methods)",
+        "all_searches": "From the databases, over all {n} searches of the review",
+        "all_searches_library": "From the local library, over all {n} searches of the review",
+        "floor": "At least, over the searches before they were recorded",
+        "removed": "Records removed before screening",
+        "duplicates": "Duplicate records removed",
+        "not_matching": "Not matching the query (automation tool)",
+        "preprints": "Preprints removed",
+        "no_abstract_removed": "Without an abstract",
+        "other_reasons": "Removed for other reasons",
+        "kept_previous": "Kept from the corpus before an incomplete search",
+        "kept_reviewed": "Kept: links a reviewer judged",
+        "kept_added": "Kept: papers added by hand",
+        "added_after": "Added to the corpus since the search",
+        "removed_after": "Removed from the corpus since the search",
+        "screened": "Records screened",
+        "above": "Above the similarity threshold ({thr})",
+        "below": "Below the similarity threshold",
+        "no_abstract": "Without an abstract, judged on the title",
+        "below_rerank": "Under the rerank threshold ({thr})",
+        "decisions": "Title and abstract decisions",
+        "dec_included": "Included by a reviewer", "dec_excluded": "Excluded",
+        "dec_by_rule": "of which by a rule, before screening", "dec_pending": "Awaiting a decision",
+        "reason_other": "Other reasons ({n})",
+        "assessed": "Reports assessed for eligibility",
+        "retrieved": "Full text retrieved", "not_retrieved": "Full text not retrieved",
+        "ft_excluded": "Reports excluded at full text",
+        "ft_awaiting": "Awaiting a full-text decision",
+        "included": "Studies included in the review",
+        "auto_selected": "Selected by the relevance gate",
+        "rescued": "Rescued by a reviewer",
+        "in_progress": "Screening in progress: {screened} of {total} records judged.",
+        "footer": "{scenario} · {date} · LiteRev, from the figures of the PRISMA card",
+        "table_title": "The figures of the diagram",
+        "col_stage": "Stage", "col_item": "Box and line", "col_n": "n",
+        "no_picture": "The picture needs matplotlib on the server; the figures are below, "
+                      "and the SVG export draws the diagram.",
+        "wrong_population": "Wrong population", "wrong_exposure": "Wrong exposure or intervention",
+        "wrong_outcome": "Wrong outcome", "wrong_design": "Wrong study design",
+        "no_full_text": "Full text not available", "duplicate": "Duplicate", "other": "Other",
+    },
+    "fr": {
+        "title": "Diagramme de flux PRISMA 2020",
+        "identification": "Identification", "screening": "Sélection",
+        "eligibility": "Éligibilité", "included_stage": "Inclusion",
+        "identified": "Enregistrements identifiés", "databases": "Dans les bases interrogées",
+        "library": "Dans la bibliothèque locale (autres méthodes)",
+        "all_searches": "Dans les bases, sur les {n} recherches de la revue",
+        "all_searches_library": "Dans la bibliothèque locale, sur les {n} recherches de la revue",
+        "floor": "Au moins, sur les recherches d'avant leur enregistrement",
+        "removed": "Enregistrements retirés avant la sélection",
+        "duplicates": "Doublons retirés",
+        "not_matching": "Hors de la requête (outil automatique)",
+        "preprints": "Préprints retirés",
+        "no_abstract_removed": "Sans résumé",
+        "other_reasons": "Retirés pour d'autres raisons",
+        "kept_previous": "Gardés du corpus d'avant une recherche incomplète",
+        "kept_reviewed": "Gardés : liens jugés par un relecteur",
+        "kept_added": "Gardés : articles ajoutés à la main",
+        "added_after": "Ajoutés au corpus depuis la recherche",
+        "removed_after": "Retirés du corpus depuis la recherche",
+        "screened": "Enregistrements passés à la sélection",
+        "above": "Au-dessus du seuil de similarité ({thr})",
+        "below": "Sous le seuil de similarité",
+        "no_abstract": "Sans résumé, jugés sur le titre",
+        "below_rerank": "Sous le seuil de rerank ({thr})",
+        "decisions": "Décisions sur titre et résumé",
+        "dec_included": "Inclus par un relecteur", "dec_excluded": "Exclus",
+        "dec_by_rule": "dont par une règle, avant la sélection", "dec_pending": "En attente de décision",
+        "reason_other": "Autres motifs ({n})",
+        "assessed": "Rapports évalués pour l'éligibilité",
+        "retrieved": "Texte intégral obtenu", "not_retrieved": "Texte intégral non obtenu",
+        "ft_excluded": "Rapports exclus sur texte intégral",
+        "ft_awaiting": "En attente d'une décision sur texte intégral",
+        "included": "Études incluses dans la revue",
+        "auto_selected": "Retenues par la porte de pertinence",
+        "rescued": "Repêchées par un relecteur",
+        "in_progress": "Sélection en cours : {screened} enregistrements jugés sur {total}.",
+        "footer": "{scenario} · {date} · LiteRev, d'après les chiffres de la carte PRISMA",
+        "table_title": "Les chiffres du diagramme",
+        "col_stage": "Étape", "col_item": "Cadre et ligne", "col_n": "n",
+        "no_picture": "L'image demande matplotlib sur le serveur ; les chiffres suivent, et "
+                      "l'export SVG dessine le diagramme.",
+        "wrong_population": "Population hors sujet", "wrong_exposure": "Exposition ou intervention hors sujet",
+        "wrong_outcome": "Critère de jugement hors sujet", "wrong_design": "Type d'étude hors sujet",
+        "no_full_text": "Texte intégral indisponible", "duplicate": "Doublon", "other": "Autre",
+    },
+}
+
+
+def _prisma_n(v: Any) -> int | None:
+    """A count of the PRISMA answer, or None when the field is absent or not a number."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        return None
+    return int(v)
+
+
+def prisma_flow(p: dict[str, Any], lang: str = "en") -> dict[str, Any]:
+    """The PRISMA 2020 diagram of the PRISMA answer `p` as stages of boxes. PURE.
+
+    Each stage has a main box (the flow down) and a side box (what leaves it); each box a
+    list of lines ``{text, n, field, level, bold}``, where `field` is the path of `n` in `p`
+    (`identification.by_source.pubmed`, `manual_curation.excluded_by_reason[0].articles`).
+    Nothing is counted here: a line shows a field of `p`, and a line whose field is absent
+    is left out, as the card leaves it out.
+
+    A sub-line (level 1 or 2) is always a part of its box, counted over the same records:
+    a figure over another population (the searches before this one, the evidence set once
+    the full-text stage has a vote) is no sub-line of a box it could exceed. With a vote,
+    the eligibility and inclusion boxes are the full-text stage's, as the card shows them
+    (PrismaFullTextCard): assessed, of which awaiting, then excluded with its reasons, and
+    the studies it included."""
+    T = _PRISMA_TEXT["fr" if lang == "fr" else "en"]
+    ident = p.get("identification") or {}
+    sem = p.get("semantic_screening") or {}
+    mc = p.get("manual_curation") or {}
+    el = p.get("eligibility") or {}
+    ev = p.get("evidence") or {}
+    inc = p.get("included") or {}
+
+    def line(text: str, section: dict, key: str, path: str, level: int = 0, bold: bool = False,
+             keep_zero: bool = True) -> dict | None:
+        n = _prisma_n(section.get(key))
+        if n is None or (n == 0 and not keep_zero):
+            return None
+        return {"text": text, "n": n, "field": f"{path}.{key}", "level": level, "bold": bold}
+
+    def box(*lines: dict | None) -> list[dict]:
+        return [ln for ln in lines if ln is not None]
+
+    # ── Identification ──
+    sources = sorted(((k, _prisma_n(v)) for k, v in (ident.get("by_source") or {}).items()
+                      if k != "db_cache" and (_prisma_n(v) or 0) > 0), key=lambda kv: -(kv[1] or 0))
+    has_library = (_prisma_n(ident.get("records_identified_library")) or 0) > 0
+    rounds = _prisma_n(ident.get("rounds_count")) or 0
+    identified = box(
+        line(T["identified"], ident, "total_records", "identification", bold=True),
+        line(T["databases"], ident, "records_identified_databases", "identification", 1) if has_library else None,
+        *[{"text": _PRISMA_SOURCE_NAMES.get(k, k), "n": n, "field": f"identification.by_source.{k}",
+           "level": 2 if has_library else 1, "bold": False} for k, n in sources],
+        line(T["library"], ident, "records_identified_library", "identification", 1) if has_library else None,
+        # Over every search of a review searched more than once: the databases and the library
+        # apart, as the card's sum is their sum. Another population than this search's total
+        # (they can exceed it), so lines of their own, not parts of it, as the card sets
+        # them apart.
+        line(T["all_searches"].format(n=rounds), ident, "records_identified_databases_all", "identification", 0)
+        if rounds > 1 else None,
+        line(T["all_searches_library"].format(n=rounds), ident, "records_identified_library_all",
+             "identification", 0, keep_zero=False) if rounds > 1 else None,
+        line(T["floor"], ident, "records_identified_floor", "identification", 0, keep_zero=False)
+        if rounds <= 1 else None,
+    )
+    run = ident.get("figures_from") == "search_run"
+    removed = box(
+        {"text": T["removed"], "n": None, "field": None, "level": 0, "bold": True},
+        line(T["duplicates"], ident, "duplicates_removed", "identification", 1),
+        *([line(T["not_matching"], ident, "removed_not_matching", "identification", 1),
+           line(T["preprints"], ident, "removed_preprints", "identification", 1)
+           if ident.get("preprints_excluded") else None,
+           line(T["no_abstract_removed"], ident, "removed_no_abstract", "identification", 1, keep_zero=False),
+           line(T["other_reasons"], ident, "removed_other_reasons", "identification", 1, keep_zero=False),
+           line(T["kept_previous"], ident, "kept_previous_links", "identification", 1, keep_zero=False),
+           line(T["kept_reviewed"], ident, "kept_reviewed_links", "identification", 1, keep_zero=False),
+           line(T["kept_added"], ident, "kept_added_links", "identification", 1, keep_zero=False),
+           line(T["added_after"], ident, "added_after_search", "identification", 1, keep_zero=False),
+           line(T["removed_after"], ident, "removed_after_search", "identification", 1, keep_zero=False)]
+          if run else []),
+    )
+    # ── Screening ──
+    thr = sem.get("threshold")
+    thr_txt = f"{float(thr) * 100:.0f}%" if isinstance(thr, (int, float)) else "-"
+    rerank = sem.get("rerank_threshold")
+    screened = box(
+        line(T["screened"], ident, "records_screened", "identification", bold=True)
+        or line(T["screened"], ident, "unique_records", "identification", bold=True),
+        line(T["above"].format(thr=thr_txt), sem, "above_threshold", "semantic_screening", 1),
+        line(T["below"], sem, "below_threshold", "semantic_screening", 1),
+        line(T["no_abstract"], sem, "no_abstract", "semantic_screening", 1, keep_zero=False),
+        line(T["below_rerank"].format(thr=f"{float(rerank):.2f}" if isinstance(rerank, (int, float)) else "-"),
+             sem, "below_rerank_threshold", "semantic_screening", 1)
+        if isinstance(rerank, (int, float)) and rerank > 0 else None,
+    )
+    reasons = []
+    for i, r in enumerate(mc.get("excluded_by_reason") or []):
+        if not isinstance(r, dict) or _prisma_n(r.get("articles")) is None:
+            continue
+        label = (T["reason_other"].format(n=_prisma_n(r.get("reasons")) or 0) if r.get("other")
+                 else str(r.get("reason") or T["other"]))
+        reasons.append({"text": label, "n": _prisma_n(r["articles"]),
+                        "field": f"manual_curation.excluded_by_reason[{i}].articles", "level": 2, "bold": False})
+    decisions = box(
+        {"text": T["decisions"], "n": None, "field": None, "level": 0, "bold": True},
+        line(T["dec_included"], mc, "included", "manual_curation", 1),
+        line(T["dec_excluded"], mc, "excluded", "manual_curation", 1),
+        *reasons,
+        line(T["dec_by_rule"], mc, "excluded_by_rule", "manual_curation", 2, keep_zero=False),
+        line(T["dec_pending"], mc, "pending", "manual_curation", 1),
+    )
+    # ── Eligibility ──
+    ft_reasons = [{"text": T.get(str(r.get("reason")), str(r.get("reason"))), "n": _prisma_n(r.get("articles")),
+                   "field": f"eligibility.fulltext_excluded_by_reason[{i}].articles", "level": 1, "bold": False}
+                  for i, r in enumerate(el.get("fulltext_excluded_by_reason") or [])
+                  if isinstance(r, dict) and _prisma_n(r.get("articles")) is not None]
+    # Once the full-text stage has a vote, `fulltext_assessed` and `total_included` are its
+    # own figures (the records retained at title and abstract, those it included), while
+    # `fulltext_retrieved` and the evidence split stay counted over the evidence set: as
+    # sub-lines they exceeded their box. The card shows neither at that stage.
+    ft_vote = bool(el.get("fulltext_stage"))
+    assessed = box(
+        line(T["assessed"], el, "fulltext_assessed", "eligibility", bold=True),
+        *([line(T["ft_awaiting"], el, "fulltext_awaiting", "eligibility", 1)] if ft_vote else
+          [line(T["retrieved"], el, "fulltext_retrieved", "eligibility", 1),
+           line(T["not_retrieved"], el, "fulltext_not_retrieved", "eligibility", 1)]),
+    )
+    # What leaves the stage: the excluded and their reasons (the awaiting are no part of
+    # them, and sit under the records assessed).
+    ft_excluded = box(
+        line(T["ft_excluded"], el, "fulltext_excluded", "eligibility", bold=True),
+        *ft_reasons,
+    ) if ft_vote else []
+    # ── Included ──
+    included = box(
+        line(T["included"], inc, "total_included", "included", bold=True),
+        *([] if ft_vote else
+          [line(T["auto_selected"], ev, "ai_auto_selected", "evidence", 1),
+           line(T["rescued"], ev, "manually_rescued", "evidence", 1)]),
+    )
+    notes = []
+    if not mc.get("screening_complete") and _prisma_n(mc.get("to_screen")):
+        notes.append(T["in_progress"].format(screened=_prisma_fmt(_prisma_n(mc.get("screened")) or 0, lang),
+                                             total=_prisma_fmt(_prisma_n(mc.get("to_screen")) or 0, lang)))
+    return {
+        "lang": "fr" if lang == "fr" else "en",
+        "title": T["title"],
+        "scenario": str(p.get("scenario_title") or p.get("scenario_id") or ""),
+        "scenario_id": str(p.get("scenario_id") or ""),
+        "stages": [
+            {"label": T["identification"], "main": identified, "side": removed},
+            {"label": T["screening"], "main": screened, "side": decisions},
+            {"label": T["eligibility"], "main": assessed, "side": ft_excluded},
+            {"label": T["included_stage"], "main": included, "side": []},
+        ],
+        "notes": notes,
+        "text": T,
+    }
+
+
+def _prisma_fmt(n: int, lang: str) -> str:
+    """A count as the reader's language writes it: 3,226 or 3 226."""
+    s = f"{int(n):,}"
+    return s.replace(",", " ") if lang == "fr" else s
+
+
+def _prisma_line_text(ln: dict, lang: str) -> str:
+    return ln["text"] if ln["n"] is None else f"{ln['text']} (n = {_prisma_fmt(ln['n'], lang)})"
+
+
+# Layout, in pixels of the SVG (and of the PNG at 1x): a band for the stage names, the main
+# column, the side column. The widths in characters are those of 12 px DejaVu Sans, the
+# widest of the fonts the SVG names, so a line drawn in any of them stays in its box.
+_PX_W, _PX_BAND_X, _PX_BAND_W = 940, 12, 30
+_PX_MAIN_X, _PX_MAIN_W, _PX_SIDE_X, _PX_SIDE_W = 56, 430, 530, 396
+_PX_LINE, _PX_PAD, _PX_GAP, _PX_TOP = 16, 10, 34, 64
+_WRAP = {"main": 56, "side": 51}
+
+
+def prisma_layout(flow: dict[str, Any]) -> dict[str, Any]:
+    """The diagram as drawing primitives, shared by the SVG and the PNG: rectangles, lines
+    of text (with the field of their number) and arrows, in a canvas `width` x `height`. PURE."""
+    import textwrap
+    lang = flow["lang"]
+    rects: list[dict] = []
+    texts: list[dict] = []
+    arrows: list[tuple[float, float, float, float]] = []
+    texts.append({"x": _PX_MAIN_X, "y": 30, "s": flow["title"], "size": 17, "bold": True})
+    texts.append({"x": _PX_MAIN_X, "y": 50, "s": flow["scenario"][:120], "size": 12, "bold": False})
+
+    def lay_box(lines: list[dict], x: float, w: float, y: float, column: str, fill: str) -> float:
+        rows: list[tuple[str, int, bool, dict | None]] = []
+        for ln in lines:
+            indent = 12 * ln["level"]
+            width = _WRAP[column] - 2 * ln["level"] - (4 if ln["bold"] else 0)
+            parts = textwrap.wrap(_prisma_line_text(ln, lang), max(20, width)) or [""]
+            for j, part in enumerate(parts):
+                rows.append((part, indent + (12 if j else 0), ln["bold"], ln if j == len(parts) - 1 else None))
+        h = 2 * _PX_PAD + _PX_LINE * len(rows)
+        rects.append({"x": x, "y": y, "w": w, "h": h, "fill": fill, "stroke": "#333333"})
+        for i, (s, indent, bold, owner) in enumerate(rows):
+            t = {"x": x + _PX_PAD + indent, "y": y + _PX_PAD + _PX_LINE * (i + 1) - 4, "s": s,
+                 "size": 12, "bold": bold}
+            if owner is not None and owner.get("field"):
+                t["field"], t["n"] = owner["field"], owner["n"]
+            texts.append(t)
+        return h
+
+    y = _PX_TOP
+    prev_bottom = None
+    for stage in flow["stages"]:
+        if not stage["main"]:
+            continue
+        if prev_bottom is not None:
+            arrows.append((_PX_MAIN_X + _PX_MAIN_W / 2, prev_bottom, _PX_MAIN_X + _PX_MAIN_W / 2, y))
+        h_main = lay_box(stage["main"], _PX_MAIN_X, _PX_MAIN_W, y, "main", "#FFFFFF")
+        h_side = lay_box(stage["side"], _PX_SIDE_X, _PX_SIDE_W, y, "side", "#F4F4F4") if stage["side"] else 0
+        if h_side:
+            mid = y + min(h_main, h_side) / 2
+            arrows.append((_PX_MAIN_X + _PX_MAIN_W, mid, _PX_SIDE_X, mid))
+        row_h = max(h_main, h_side)
+        rects.append({"x": _PX_BAND_X, "y": y, "w": _PX_BAND_W, "h": row_h, "fill": "#D6E4F2",
+                      "stroke": "#7A9CC0", "band": True})
+        texts.append({"x": _PX_BAND_X + _PX_BAND_W / 2 + 4, "y": y + row_h / 2, "s": stage["label"],
+                      "size": 12, "bold": True, "rotate": True})
+        prev_bottom = y + h_main
+        y += row_h + _PX_GAP
+    y -= _PX_GAP - 24
+    for note in flow["notes"]:
+        texts.append({"x": _PX_MAIN_X, "y": y, "s": note, "size": 11, "bold": False})
+        y += 18
+    footer = flow["text"]["footer"].format(scenario=flow["scenario"][:80],
+                                           date=datetime.now(timezone.utc).date().isoformat())
+    texts.append({"x": _PX_MAIN_X, "y": y + 4, "s": footer, "size": 10, "bold": False, "muted": True})
+    return {"width": _PX_W, "height": int(y + 20), "rects": rects, "texts": texts, "arrows": arrows}
+
+
+def prisma_svg(flow: dict[str, Any]) -> str:
+    """The diagram as an SVG document. Each number carries the field of the PRISMA answer it
+    shows (`data-field`) and its value (`data-n`). PURE."""
+    from xml.sax.saxutils import quoteattr
+    from xml.sax.saxutils import escape as _esc
+    lay = prisma_layout(flow)
+    w, h = lay["width"], lay["height"]
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
+           f'font-family="Arial, Helvetica, \'DejaVu Sans\', sans-serif" role="img" '
+           f'aria-label={quoteattr(flow["title"])}>',
+           f"<title>{_esc(flow['title'])}: {_esc(flow['scenario'])}</title>",
+           '<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" '
+           'markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#333333"/>'
+           "</marker></defs>",
+           f'<rect x="0" y="0" width="{w}" height="{h}" fill="#FFFFFF"/>']
+    for r in lay["rects"]:
+        rx = 4 if r.get("band") else 2
+        out.append(f'<rect x="{r["x"]:.1f}" y="{r["y"]:.1f}" width="{r["w"]:.1f}" height="{r["h"]:.1f}" '
+                   f'rx="{rx}" fill="{r["fill"]}" stroke="{r["stroke"]}" stroke-width="1"/>')
+    for x1, y1, x2, y2 in lay["arrows"]:
+        out.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2 - 2 if x1 == x2 else y2:.1f}" '
+                   'stroke="#333333" stroke-width="1.2" marker-end="url(#arrow)"/>')
+    for t in lay["texts"]:
+        attrs = [f'x="{t["x"]:.1f}"', f'y="{t["y"]:.1f}"', f'font-size="{t["size"]}"',
+                 f'fill="{"#666666" if t.get("muted") else "#111111"}"']
+        if t.get("bold"):
+            attrs.append('font-weight="bold"')
+        if t.get("rotate"):
+            attrs += ['text-anchor="middle"', f'transform="rotate(-90 {t["x"]:.1f} {t["y"]:.1f})"']
+        if t.get("field"):
+            attrs += [f"data-field={quoteattr(t['field'])}", f'data-n="{t["n"]}"']
+        out.append(f"<text {' '.join(attrs)}>{_esc(t['s'])}</text>")
+    out.append("</svg>")
+    return "\n".join(out)
+
+
+def prisma_png(flow: dict[str, Any], scale: float = 2.0) -> bytes | None:
+    """The diagram as a PNG, drawn by matplotlib from the same layout, at `scale` times the
+    SVG's pixels; None where matplotlib is not installed."""
+    try:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
+    except ImportError:
+        return None
+    import io
+    lay = prisma_layout(flow)
+    w, h = lay["width"], lay["height"]
+    fig = Figure(figsize=(w / 100, h / 100), dpi=100)
+    FigureCanvasAgg(fig)
+    ax = fig.add_axes((0, 0, 1, 1))
+    ax.set_xlim(0, w)
+    ax.set_ylim(h, 0)
+    ax.axis("off")
+    for r in lay["rects"]:
+        ax.add_patch(FancyBboxPatch((r["x"], r["y"]), r["w"], r["h"], boxstyle="round,pad=0,rounding_size=2",
+                                    facecolor=r["fill"], edgecolor=r["stroke"], linewidth=1))
+    for x1, y1, x2, y2 in lay["arrows"]:
+        ax.add_patch(FancyArrowPatch((x1, y1), (x2, y2), arrowstyle="-|>", mutation_scale=12,
+                                     color="#333333", linewidth=1.2, shrinkA=0, shrinkB=1))
+    for t in lay["texts"]:
+        # 1 px of the layout is 1 point at 72 dpi: a size in px is size * 0.72 points at 100 dpi.
+        ax.text(t["x"], t["y"], t["s"], fontsize=t["size"] * 0.72, parse_math=False,
+                fontweight="bold" if t.get("bold") else "normal",
+                color="#666666" if t.get("muted") else "#111111",
+                rotation=90 if t.get("rotate") else 0,
+                ha="center" if t.get("rotate") else "left",
+                va="center" if t.get("rotate") else "baseline")
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=100 * scale, facecolor="#FFFFFF")
+    return buf.getvalue()
+
+
+def prisma_docx(flow: dict[str, Any], png: bytes | None) -> bytes:
+    """The diagram as a Word document: the picture (when there is one), then the table of
+    every line with its number. Written without a library, as api/extraction_report.py
+    writes its own."""
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape as _esc
+    T, lang = flow["text"], flow["lang"]
+
+    def run(txt: str, bold: bool = False, size: int = 21, color: str | None = None, italic: bool = False) -> str:
+        pr = (("<w:b/>" if bold else "") + ("<w:i/>" if italic else "")
+              + (f'<w:color w:val="{color}"/>' if color else "") + f'<w:sz w:val="{size}"/>')
+        return f'<w:r><w:rPr>{pr}</w:rPr><w:t xml:space="preserve">{_esc(str(txt))}</w:t></w:r>'
+
+    def para(txt: str, **kw) -> str:
+        return f'<w:p><w:pPr><w:spacing w:before="40" w:after="80"/></w:pPr>{run(txt, **kw)}</w:p>'
+
+    body = [para(flow["title"], bold=True, size=36), para(flow["scenario"], bold=True, size=24)]
+    lay = prisma_layout(flow)
+    if png:
+        cx = int(6.3 * 914400)
+        cy = int(cx * lay["height"] / lay["width"])
+        body.append(
+            '<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">'
+            f'<wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name={_q(flow["title"])}/>'
+            '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            '<pic:nvPicPr><pic:cNvPr id="0" name="prisma.png"/><pic:cNvPicPr/></pic:nvPicPr>'
+            '<pic:blipFill><a:blip r:embed="rIdPrisma"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+            f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData>'
+            '</a:graphic></wp:inline></w:drawing></w:r></w:p>')
+    else:
+        body.append(para(T["no_picture"], italic=True, size=18, color="666666"))
+    for note in flow["notes"]:
+        body.append(para(note, size=20))
+    body.append(para(T["table_title"], bold=True, size=26))
+    border = "".join(f'<w:{s} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
+                     for s in ("top", "left", "bottom", "right", "insideH", "insideV"))
+    widths = (1900, 6500, 1238)
+
+    def tc(txt: str, width: int, head: bool = False, bold: bool = False, right: bool = False) -> str:
+        shade = '<w:shd w:val="clear" w:color="auto" w:fill="E8EEF5"/>' if head else ""
+        jc = '<w:jc w:val="right"/>' if right else ""
+        return (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/>{shade}</w:tcPr><w:p><w:pPr>'
+                f'<w:spacing w:before="20" w:after="20"/>{jc}</w:pPr>{run(txt, bold=head or bold, size=18)}</w:p></w:tc>')
+
+    rows = ['<w:tr><w:trPr><w:tblHeader/></w:trPr>' + tc(T["col_stage"], widths[0], True)
+            + tc(T["col_item"], widths[1], True) + tc(T["col_n"], widths[2], True, right=True) + "</w:tr>"]
+    for stage in flow["stages"]:
+        for ln in stage["main"] + stage["side"]:
+            rows.append("<w:tr>" + tc(stage["label"], widths[0])
+                        + tc("    " * ln["level"] + ln["text"], widths[1], bold=ln["bold"])
+                        + tc("" if ln["n"] is None else _prisma_fmt(ln["n"], lang), widths[2], right=True)
+                        + "</w:tr>")
+    body.append('<w:tbl><w:tblPr><w:tblW w:w="9638" w:type="dxa"/><w:tblBorders>' + border
+                + '</w:tblBorders></w:tblPr><w:tblGrid>' + "".join(f'<w:gridCol w:w="{x}"/>' for x in widths)
+                + "</w:tblGrid>" + "".join(rows) + "</w:tbl>")
+    body.append(para(T["footer"].format(scenario=flow["scenario"][:80],
+                                        date=datetime.now(timezone.utc).date().isoformat()),
+                     italic=True, size=16, color="666666"))
+    document = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+                'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>'
+                + "".join(body) + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+                '<w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr></w:body></w:document>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + ('<Relationship Id="rIdPrisma" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+               'relationships/image" Target="media/prisma.png"/>' if png else "")
+            + "</Relationships>")
+    parts = {
+        "[Content_Types].xml": ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                                '<Default Extension="xml" ContentType="application/xml"/>'
+                                '<Default Extension="png" ContentType="image/png"/>'
+                                '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-'
+                                'officedocument.wordprocessingml.document.main+xml"/>'
+                                '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-'
+                                'package.core-properties+xml"/></Types>'),
+        "_rels/.rels": ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                        'relationships/officeDocument" Target="word/document.xml"/>'
+                        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/'
+                        'relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>'),
+        "docProps/core.xml": ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                              '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/'
+                              'metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                              f'<dc:title>{_esc(flow["title"])}: {_esc(flow["scenario"])}</dc:title>'
+                              '</cp:coreProperties>'),
+        "word/document.xml": document,
+        "word/_rels/document.xml.rels": rels,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, content in parts.items():
+            z.writestr(name, content)
+        if png:
+            z.writestr("word/media/prisma.png", png)
+    return buf.getvalue()
+
+
+def _q(value: str) -> str:
+    from xml.sax.saxutils import quoteattr
+    return quoteattr(str(value))
+
+
+_PRISMA_MEDIA = {"svg": "image/svg+xml", "png": "image/png",
+                 "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+
+
+@app.get("/user-scenarios/{scenario_id}/prisma/export")
+def export_user_scenario_prisma(
+    scenario_id: str,
+    format: str = Query("svg"),
+    lang: str = Query("en"),
+    threshold: float = Query(None),
+) -> Response:
+    """The PRISMA 2020 flow diagram of the scenario as a file: `svg`, `png` or `docx` (Word,
+    the picture and the table of its figures). Drawn from this scenario's
+    `GET /user-scenarios/{id}/prisma` answer, at the same threshold, so the file and the card
+    show the same numbers. `lang`: en or fr."""
+    fmt = (format or "svg").lower()
+    if fmt not in PRISMA_EXPORT_FORMATS:
+        raise HTTPException(status_code=422, detail=f"format must be one of {', '.join(PRISMA_EXPORT_FORMATS)}")
+    flow = prisma_flow(get_user_scenario_prisma(scenario_id, threshold),
+                       "fr" if str(lang or "").lower().startswith("fr") else "en")
+    if fmt == "svg":
+        data = prisma_svg(flow).encode("utf-8")
+    elif fmt == "png":
+        png = prisma_png(flow)
+        if png is None:
+            raise HTTPException(status_code=501, detail=coded(
+                "png_unavailable", "Export PNG indisponible (matplotlib absent du serveur) : prenez le SVG."))
+        data = png
+    else:
+        data = prisma_docx(flow, prisma_png(flow))
+    name = f"prisma_{re.sub(r'[^A-Za-z0-9_-]', '_', scenario_id)}.{fmt}"
+    return Response(content=data, media_type=_PRISMA_MEDIA[fmt],
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 #: Les deux portées de la liste PICO. `relevant` est le défaut, et c'est le seul qui ait
@@ -685,7 +1266,8 @@ def get_user_scenario_pico_bulk(scenario_id: str, limit: int = 100000, offset: i
     scope = (scope or "relevant").strip().lower()
     if scope not in PICO_SCOPES:
         raise HTTPException(status_code=422,
-                            detail=f"scope doit valoir {' ou '.join(PICO_SCOPES)}, pas « {scope} ».")
+                            detail=say(f"scope must be {' or '.join(PICO_SCOPES)}, not '{scope}'.",
+                                       f"scope doit valoir {' ou '.join(PICO_SCOPES)}, pas « {scope} »."))
     _requested = max(1, int(limit))
     limit = min(_requested, PICO_BULK_MAX_PAGE)
     offset = max(0, int(offset))
@@ -784,13 +1366,15 @@ def screen_user_scenario_article(
     qui l'a prise (`screened_by`, WP-39)."""
     _get_user_scenario_or_404(scenario_id)
     if status not in ("included", "excluded", "pending"):
-        raise HTTPException(status_code=422, detail="status doit être 'included', 'excluded' ou 'pending'")
+        raise HTTPException(status_code=422, detail=say("status must be 'included', 'excluded' or 'pending'",
+                                                        "status doit être 'included', 'excluded' ou 'pending'"))
     with engine.connect() as conn:
         exists = conn.execute(text("""
             SELECT 1 FROM article_scenarios WHERE document_id = :doc_id AND scenario_id = :sid
         """), {"doc_id": article_id, "sid": scenario_id}).first()
     if not exists:
-        raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario utilisateur")
+        raise HTTPException(status_code=404, detail=say("Article not found in this user scenario",
+                                                        "Article non trouvé dans ce scénario utilisateur"))
     # La décision est écrite SUR LA REVUE, et nulle part ailleurs.
     #
     # Elle était aussi écrite sur `literature_document.screening_status`, une ligne
@@ -826,7 +1410,8 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
     _get_user_scenario_or_404(scenario_id)
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
     with engine.connect() as conn:
         row = conn.execute(text("""
             SELECT ld.id, ld.title, ld.abstract
@@ -836,13 +1421,15 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
             LIMIT 1
         """), {"sid": scenario_id, "aid": article_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
+        raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                        "Article non trouvé dans ce scénario"))
     title = row["title"] or ""
     abstract = row["abstract"] or ""
     with engine.connect() as _ftc:
         chunks = pico_fulltext_chunks(_ftc, article_id)
     if len(abstract.strip()) < 30 and pico_source_text(title, abstract, chunks)[1] != "fulltext":
-        raise HTTPException(status_code=422, detail="Article sans texte exploitable pour l'extraction PICO")
+        raise HTTPException(status_code=422, detail=say("The article has no usable text for the PICO extraction",
+                                                        "Article sans texte exploitable pour l'extraction PICO"))
     try:
         from llm_usage import MeteredOpenAI as _OAI
         from datetime import datetime, timezone
@@ -850,9 +1437,11 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
         pico, pico_source = extract_pico(_client, title, abstract, chunks,
                                          label=f"PICO article {article_id}")
     except PicoUnreadable as e:
-        raise HTTPException(status_code=502, detail=f"Réponse PICO invalide: {str(e)[:200]}") from e
+        raise HTTPException(status_code=502, detail=say(f"Unreadable PICO answer: {str(e)[:200]}",
+                                                        f"Réponse PICO invalide : {str(e)[:200]}")) from e
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Échec de l'extraction PICO: {str(e)[:200]}") from e
+        raise HTTPException(status_code=502, detail=say(f"The PICO extraction failed: {str(e)[:200]}",
+                                                        f"Échec de l'extraction PICO : {str(e)[:200]}")) from e
     with engine.begin() as conn:
         conn.execute(text("""
             UPDATE literature_document
@@ -879,7 +1468,8 @@ def get_user_scenario_article_pico(scenario_id: str, article_id: int) -> dict[st
             LIMIT 1
         """), {"sid": scenario_id, "aid": article_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
+        raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                        "Article non trouvé dans ce scénario"))
     pico = row["pico_json"] if isinstance(row["pico_json"], dict) else None
     return {
         "article_id": article_id,

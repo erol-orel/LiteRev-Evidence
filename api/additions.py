@@ -43,7 +43,7 @@ from fastapi import Depends, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 
-from .core import actor_of, app, engine, logger, require_api_key, register_job_registry
+from .core import actor_of, app, engine, logger, require_api_key, register_job_registry, say
 from .documents import _normalize_doi, sanitize_db_text
 from .double_blind import _write_ars_screening
 from .learning import schedule_retrain
@@ -755,7 +755,8 @@ def _process_one_file(scenario_id: str, name: str, data: bytes, include: bool,
     try:
         records = records_from_file(kind, data)
     except PdfReaderMissing as e:
-        raise HTTPException(status_code=503, detail=f"PDF reading is not available on this server: {e}") from e
+        raise HTTPException(status_code=503, detail=say(f"PDF reading is not available on this server: {e}",
+                                                        f"La lecture des PDF n'est pas disponible sur ce serveur : {e}")) from e
     except Exception as e:                                   # noqa: BLE001 - one file, said
         rep["error"] = f"could not be read: {str(e)[:200]}"
         return rep, []
@@ -816,15 +817,17 @@ async def upload_scenario_articles(
     wanted as it is."""
     _get_user_scenario_or_404(scenario_id)
     if not files:
-        raise HTTPException(status_code=422, detail="No file")
+        raise HTTPException(status_code=422, detail=say("No file", "Aucun fichier"))
     if len(files) > MAX_FILES:
-        raise HTTPException(status_code=422, detail=f"At most {MAX_FILES} files per upload")
+        raise HTTPException(status_code=422, detail=say(f"At most {MAX_FILES} files per upload",
+                                                        f"Au plus {MAX_FILES} fichiers par envoi"))
     # Every size is checked before anything is read or added: the multipart parser has
     # already spooled each file (to disk past a megabyte), and its size is known there.
     for f in files:
         if _upload_size(f) > MAX_FILE_BYTES:
             raise HTTPException(status_code=413,
-                                detail=f"{f.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
+                                detail=say(f"{f.filename}: larger than {MAX_FILE_BYTES // (1024 * 1024)} MB",
+                                           f"{f.filename} : plus de {MAX_FILE_BYTES // (1024 * 1024)} Mo"))
     # Then ONE file in memory at a time: read, processed, released. All fifty were read
     # first, up to 1.5 GB held by one request (audit A4-35).
     reports: list[dict] = []

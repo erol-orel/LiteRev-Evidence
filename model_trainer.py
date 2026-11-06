@@ -16,6 +16,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+# Pure (the standard library only): the training job keeps a refusal in both languages.
+from api.messages import TwoLanguageError, both
+
 logger = logging.getLogger(__name__)
 
 CLF_FAMILIES = {"gradient_boosting", "lightgbm", "xgboost", "random_forest", "logistic_regression", "svm", "mlp", "knn"}
@@ -330,7 +333,8 @@ def resolve_columns(df, spec: dict):
 
     tcol = norm_map.get(_norm(target))
     if tcol is None:
-        raise ValueError(f"Colonne cible '{target}' absente du dataset.")
+        raise TwoLanguageError(f"The target column '{target}' is not in the dataset.",
+                               f"Colonne cible '{target}' absente du dataset.")
 
     used, rename = [], {}
     for f in features:
@@ -341,7 +345,8 @@ def resolve_columns(df, spec: dict):
         used.append({"machine_name": mn, "dtype": f.get("dtype", "float"), "source_col": col})
         rename[col] = mn
     if not used:
-        raise ValueError("Aucune variable explicative du spec n'est présente dans le dataset.")
+        raise TwoLanguageError("None of the specification's explanatory variables is in the dataset.",
+                               "Aucune variable explicative du spec n'est présente dans le dataset.")
 
     X = df[[u["source_col"] for u in used]].rename(columns=rename)
     y = df[tcol]
@@ -655,6 +660,7 @@ def regression_diagnostics(pipe, X, y, used: list[dict]) -> dict:
         resid = yv - pred
         n = int(len(resid))
         if n < 8 or float(np.sum(resid ** 2)) < 1e-12:
+            # fr-only: the diagnostics are written in the training's thread and stored in French.
             return {"checks": [], "applies": None, "note": "résidus insuffisants pour les diagnostics"}
 
         pre = pipe.named_steps["pre"]
@@ -944,6 +950,7 @@ def distribution_shift(X, used: list[dict]) -> dict:
              "status": "ok", "features": []}
     n = len(X)
     if n < 40:
+        # fr-only: the diagnostics are written in the training's thread and stored in French.
         check["detail"] = "Trop peu de lignes pour évaluer une dérive temporelle (min. 40)."
         return check
     time_col = next((u["machine_name"] for u in used
@@ -977,12 +984,12 @@ def distribution_shift(X, used: list[dict]) -> dict:
         check["status"] = "warn"
     if flagged:
         names = ", ".join(f"{c} (PSI {p:.2f})" for c, p in sorted(flagged, key=lambda x: -x[1])[:4])
-        check["detail"] = (
+        check["detail"] = (  # fr-only: written in the training's thread, stored in French
             f"Distribution décalée entre la 1re et la 2de moitié de la période : {names}. "
             "Le modèle entraîné sur le passé peut mal se généraliser au présent - "
             "envisager un ré-entraînement régulier / une fenêtre glissante.")
     else:
-        check["detail"] = "Distributions stables dans le temps (PSI < 0.25 pour toutes les variables)."
+        check["detail"] = "Distributions stables dans le temps (PSI < 0.25 pour toutes les variables)."  # fr-only
     return check
 
 
@@ -1013,7 +1020,8 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
     outcome = spec.get("outcome") or {}
     task_type = (outcome.get("task_type") or "classification").strip().lower()
     if task_type == "survival":
-        raise ValueError("task_type 'survival' non supporté en Phase 3 (nécessiterait lifelines).")
+        raise TwoLanguageError("task_type 'survival' is not supported (it would need lifelines).",
+                               "task_type 'survival' non supporté en Phase 3 (nécessiterait lifelines).")
 
     algo = spec.get("algorithm") or {}
     family = _effective_family(algo.get("family", "gradient_boosting"), task_type)
@@ -1055,12 +1063,15 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
             y = pd.Series(le.fit_transform(y_str))
             classes = [str(c) for c in le.classes_]
         if len(classes) < 2:
-            raise ValueError("La cible n'a qu'une seule classe : impossible d'entraîner un classifieur.")
+            raise TwoLanguageError("The target has a single class: no classifier can be trained.",
+                                   "La cible n'a qu'une seule classe : impossible d'entraîner un classifieur.")
         min_class = int(pd.Series(y).value_counts().min())
         # Une classe à un seul exemple ne peut être ni stratifiée ni validée en CV :
         # message clair plutôt qu'une erreur sklearn cryptique en aval.
         if min_class < 2:
-            raise ValueError(
+            raise TwoLanguageError(
+                "The rarest class has a single example: it cannot be stratified or "
+                "validated. Add data or merge classes.",
                 "La classe la moins représentée n'a qu'un seul exemple : impossible de "
                 "stratifier/valider. Ajoutez des données ou fusionnez des classes."
             )
@@ -1071,7 +1082,8 @@ def train_model(df, spec: dict, n_trials: int = 25, random_state: int = 42, test
         X, y = X.loc[keep.values].reset_index(drop=True), y.loc[keep.values].reset_index(drop=True)
 
     if len(X) < 20:
-        raise ValueError(f"Pas assez de lignes exploitables ({len(X)}). Minimum 20.")
+        raise TwoLanguageError(f"Not enough usable rows ({len(X)}). At least 20.",
+                               f"Pas assez de lignes exploitables ({len(X)}). Minimum 20.")
 
     scoring = _scoring(metric, task_type, n_classes=(len(classes) if classes else None))
     scoring_label = scoring if isinstance(scoring, str) else "score"
@@ -1268,7 +1280,9 @@ def compare_models(df, spec: dict, families: list[str] | None = None,
         try:
             r = train_model(df, _spec, n_trials=n_trials, random_state=random_state, test_size=test_size)
         except Exception as e:
-            entries.append({"family": fam, "error": str(e)[:300]})
+            # Both languages kept (`error_i18n`): this runs in the training's thread, and
+            # /model/run serves the reason in the language of the screen that reads it.
+            entries.append({"family": fam, "error": str(e)[:300], "error_i18n": both(e, 300)})
             continue
         metric_key = r["metric"]
         val = r["metrics"].get(metric_key)
@@ -1393,7 +1407,8 @@ def train_timeseries_model(df, spec: dict, family: str = "prophet",
         norm_map.setdefault(_norm(c), c)
     tcol = norm_map.get(_norm(target))
     if tcol is None:
-        raise ValueError(f"Colonne cible '{target}' absente du dataset.")
+        raise TwoLanguageError(f"The target column '{target}' is not in the dataset.",
+                               f"Colonne cible '{target}' absente du dataset.")
 
     # Colonne temporelle : 1re feature datetime du spec présente, sinon 1re colonne
     # réellement parsable en dates (>80 % de valeurs valides).
@@ -1407,7 +1422,8 @@ def train_timeseries_model(df, spec: dict, family: str = "prophet",
                 time_col = c
                 break
     if time_col is None:
-        raise ValueError("La prévision temporelle exige une colonne de date (aucune trouvée dans le dataset).")
+        raise TwoLanguageError("A time-series forecast needs a date column (none found in the dataset).",
+                               "La prévision temporelle exige une colonne de date (aucune trouvée dans le dataset).")
 
     # Série propre : dates parsées + cible numérique, triée, doublons de date agrégés.
     s = pd.DataFrame({
@@ -1417,7 +1433,8 @@ def train_timeseries_model(df, spec: dict, family: str = "prophet",
     s = s.groupby("ds", as_index=False)["y"].mean()
     n = len(s)
     if n < 16:
-        raise ValueError(f"Série trop courte pour une prévision ({n} points exploitables). Minimum 16.")
+        raise TwoLanguageError(f"The series is too short for a forecast ({n} usable points). At least 16.",
+                               f"Série trop courte pour une prévision ({n} points exploitables). Minimum 16.")
 
     # Holdout temporel : derniers H points (≥2 ; ≤1/3 de la série).
     H = int(horizon) if horizon else max(3, min(int(round(n * test_size)), 24))
@@ -1455,7 +1472,8 @@ def train_timeseries_model(df, spec: dict, family: str = "prophet",
             except Exception as e:
                 logger.warning(f"SARIMAX {order}x{sorder}: {e}")
         if best is None:
-            raise ValueError("SARIMAX n'a convergé pour aucun ordre candidat.")
+            raise TwoLanguageError("SARIMAX converged for no candidate order.",
+                                   "SARIMAX n'a convergé pour aucun ordre candidat.")
         # Ordre choisi par AIC sur le TRAIN (et NON par le plus petit RMSE holdout de la
         # grille : sélectionner sur les points mêmes qui servent à mesurer l'erreur
         # produisait un RMSE « test » optimiste - biais de sélection sur le test). Le

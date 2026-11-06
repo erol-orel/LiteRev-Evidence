@@ -11,7 +11,7 @@ from fastapi import Depends, Query
 from sqlalchemy import text
 
 from .core import (GENERATION_JOB_STALE_S, _job_beat, _job_is_active, _msg, app, engine, logger,
-                   require_api_key, register_job_registry)
+                   require_api_key, require_api_key_if_refresh, register_job_registry, say)
 from .documents import _GRADE_LEVEL_CASE, _STUDY_DESIGN_CASE, _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
                              has_fulltext_chunk_sql, relevance_order_sql, relevant_gate_sql,
@@ -168,7 +168,8 @@ def claim_strength(designs, ceiling: str = LEVEL_HIGH) -> dict[str, Any]:
         return {"strength": LEVEL_UNKNOWN,
                 "basis": {"n_articles": 0, "designs": {}, "from_designs": LEVEL_UNKNOWN,
                           "downgraded_single_study": False, "capped_by_corpus": False,
-                          "note": "aucun article vérifiable cité"}}
+                          "note": say("no verifiable article cited",
+                                      "aucun article vérifiable cité")}}
     from_designs = strongest(design_level(d) for d in designs)
     level = from_designs
     # Une seule étude perd un niveau, sauf si le devis n'est pas sur l'échelle
@@ -264,8 +265,10 @@ def get_user_scenario_evidence_gaps(
             # Rien d'extrait : on le dit, au lieu de renvoyer une grille vide qui se lit
             # comme « aucune lacune ».
             probe = concept_matrix(scenario_id, "", "", thr, max_labels=max_labels, types=types)
-            probe["note"] = ("aucun concept extrait sur ce corpus : la matrice ne peut "
-                             "rien affirmer, ni présence ni lacune")
+            probe["note"] = say("no concept extracted on this corpus: the matrix can assert "
+                                "nothing, neither presence nor gap",
+                                "aucun concept extrait sur ce corpus : la matrice ne peut "
+                                "rien affirmer, ni présence ni lacune")
             return probe
     return concept_matrix(scenario_id, rows, cols, thr, max_labels=max_labels, types=types)
 
@@ -437,7 +440,8 @@ def store_evidence_brief(scenario_id: str, brief: dict[str, Any]) -> bool:
 
 
 @app.get("/user-scenarios/{scenario_id}/evidence-brief")
-def get_user_scenario_evidence_brief(scenario_id: str, refresh: bool = False) -> dict[str, Any]:
+def get_user_scenario_evidence_brief(scenario_id: str, refresh: bool = False,
+                                     _: None = Depends(require_api_key_if_refresh)) -> dict[str, Any]:
     """Evidence Brief d'un scénario utilisateur, SERVI DEPUIS LE CACHE quand il existe.
 
     Le portrait tient en six agrégats sur tout le corpus : dix secondes sur les 52 765
@@ -445,7 +449,11 @@ def get_user_scenario_evidence_brief(scenario_id: str, refresh: bool = False) ->
     Preuves les relançait à chaque ouverture, d'où « Chargement des statistiques du
     corpus… » à chaque visite. Ils ne dépendent que du corpus, donc ils se calculent une
     fois : le pipeline les écrit après un changement de seuil, et toute modification du
-    corpus efface le cache (FREE_CACHE_RESET : le portrait est du SQL, le refaire ne coûte rien). `refresh=1` force le recalcul."""
+    corpus efface le cache (FREE_CACHE_RESET : le portrait est du SQL, le refaire ne coûte rien). `refresh=1` force le recalcul.
+
+    The recount rewrites the portrait everyone is served: a write, so it needs a key and a
+    read-only key is refused it (403), as every other recomputation is
+    (`require_api_key_if_refresh`). The plain GET stays a read."""
     _get_user_scenario_or_404(scenario_id)
     if not refresh:
         hit = cached_evidence_brief(scenario_id)

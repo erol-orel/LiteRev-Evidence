@@ -34,7 +34,7 @@ from typing import Any
 from fastapi import HTTPException, Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger
+from .core import _norm_lang, app, engine, logger, say
 from .exports import article_ref
 from .search import _combined_query_text
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
@@ -632,9 +632,11 @@ def evidence_report(scenario_id: str, download: bool = Query(False),
     # dépenserait des jetons derrière un simple GET. Pas de brief en cache : on le dit.
     llm = _cached_brief(scenario_id)
     if llm is None:
-        _detail = ("Aucun Evidence Brief généré pour ce scénario. Générez-le "
-                   "d'abord : le rapport assemble un brief existant, il n'en "
-                   "produit pas.")
+        _detail = say("No Evidence Brief has been generated for this scenario. Generate it "
+                      "first: the report assembles an existing brief, it does not write one.",
+                      "Aucun Evidence Brief généré pour ce scénario. Générez-le "
+                      "d'abord : le rapport assemble un brief existant, il n'en "
+                      "produit pas.")
         if download:
             # Le navigateur suit un <a download> : renvoyer 200 avec un corps JSON
             # d'erreur lui faisait enregistrer un fichier de 166 octets PORTANT LE NOM

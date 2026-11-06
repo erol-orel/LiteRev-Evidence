@@ -39,7 +39,8 @@ from typing import Any
 
 from fastapi import Depends, HTTPException, Query
 
-from .core import _norm_lang, app, engine, logger, require_api_key, register_job_registry
+from .core import (_norm_lang, app, both, engine, logger, pick, require_api_key,
+                   register_job_registry, say)
 from .digest import _rows
 from .enrichment import pico_extractable_sql
 from .extraction import extraction_possible_sql
@@ -171,10 +172,13 @@ OUTPUTS: tuple[dict[str, Any], ...] = (
               "knowledge_graph", FREE,
               "Concept map", "Carte des concepts",
               "POST /user-scenarios/{id}/outputs/rebuild", "viz"),
+    # The predictive half, like the spec below: a literature review's pipeline skips them, and
+    # a switch to predictive starts them (`scenarios.start_predictive_steps`).
     _artefact("actions", "recommended_actions_json", "actions_generated_at",
               "actions", ONE_CALL,
               "Recommended actions", "Actions recommandées",
-              "POST /user-scenarios/{id}/outputs/rebuild", "review"),
+              "POST /user-scenarios/{id}/outputs/rebuild", "review",
+              needs=CAP_MODEL),
     _artefact("variables", "variables_json", SPEC_CURRENT_AT,
               "variables", ONE_CALL,
               "Variables and model spec", "Variables et spec du modèle",
@@ -633,7 +637,10 @@ def _run_rebuild(scenario_id: str, keys: list[str], lang: str) -> None:
                 job["steps"][key] = {"status": "done"}
             except Exception as e:                           # noqa: BLE001
                 logger.warning(f"rebuild {key} {scenario_id}: {e}")
-                job["steps"][key] = {"status": "error", "error": str(e)[:300]}
+                # Both languages kept: this thread has no request, and the status route
+                # serves the reason in the language of the screen that polls it.
+                job["steps"][key] = {"status": "error", "error": str(e)[:300],
+                                     "error_i18n": both(e, 300)}
     finally:
         # TOUJOURS : un travail qui reste « en cours » après la mort de son fil interdit
         # de refaire ce scénario, et rien ne dirait pourquoi.
@@ -665,7 +672,7 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
     asked = [k.strip() for k in keys.split(",") if k.strip()] if keys else list(state["todo"])
     unknown = [k for k in asked if k not in OUTPUT_KEYS]
     if unknown:
-        raise HTTPException(status_code=422, detail=f"Résultats inconnus : {unknown}")
+        raise HTTPException(status_code=422, detail=say(f"Unknown outputs: {unknown}", f"Résultats inconnus : {unknown}"))
 
     # Ce qui ne se refait PAS d'ici, chacun avec sa raison : la réponse le dit plutôt que
     # de laisser croire qu'un bouton a tout couvert.
@@ -696,7 +703,8 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
         if pipe.get("overall_status") in ("running", "starting"):
             return {"scenario_id": scenario_id, "status": "pipeline_running",
                     "current": pipe.get("current_step"),
-                    "message": "Un pipeline complet écrit les mêmes résultats : attendez qu'il finisse."}
+                    "message": say("A full pipeline writes the same outputs: wait for it to finish.",
+                                   "Un pipeline complet écrit les mêmes résultats : attendez qu'il finisse.")}
         if not run:
             return {"scenario_id": scenario_id, "status": "nothing_to_do",
                     "refused": refused, "spend": spend,
@@ -710,7 +718,8 @@ def rebuild_scenario_outputs(scenario_id: str, lang: str = Query("en", max_lengt
         # Le fil n'a pas démarré : le travail ne doit pas rester « en cours » pour autant.
         _REBUILD_JOBS[scenario_id]["status"] = "error"
         _REBUILD_JOBS[scenario_id]["error"] = str(e)[:300]
-        raise HTTPException(status_code=503, detail=f"Rebuild non démarré : {e}") from e
+        raise HTTPException(status_code=503, detail=say(f"The rebuild did not start: {e}",
+                                                        f"La reconstruction n'a pas démarré : {e}")) from e
     return {"scenario_id": scenario_id, "status": "started", "started": run,
             "refused": refused, "spend": spend, "n_relevant": state["n_relevant"]}
 
@@ -722,4 +731,10 @@ def get_rebuild_status(scenario_id: str) -> dict[str, Any]:
     job = _REBUILD_JOBS.get(scenario_id)
     if not job:
         return {"scenario_id": scenario_id, "status": "not_started", "steps": {}}
-    return {"scenario_id": scenario_id, **job}
+    steps = {}
+    for key, step in (job.get("steps") or {}).items():
+        if isinstance(step, dict) and "error_i18n" in step:
+            step = {**{k: v for k, v in step.items() if k != "error_i18n"},
+                    "error": pick(step["error_i18n"])}
+        steps[key] = step
+    return {"scenario_id": scenario_id, **job, "steps": steps}

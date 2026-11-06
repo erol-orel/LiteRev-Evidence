@@ -26,7 +26,7 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import text
 from starlette.background import BackgroundTask
 
-from .core import app, engine, logger
+from .core import app, engine, logger, say
 from .search import _combined_query_text
 from .scenario_store import (CORPUS_IDS_MAX, _get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevance_order_sql,
@@ -1052,15 +1052,18 @@ def export_scenario_cluster(
     cache = _load_viz_cache(scenario_id, "clustering")
     if not cache or not cache.get("clusters"):
         raise HTTPException(status_code=404,
-                            detail="Aucun clustering en cache pour ce scénario : ouvrez "
-                                   "l'onglet Clusters pour le calculer, puis réessayez.")
+                            detail=say("No clustering yet for this scenario: open the Clusters "
+                                       "tab to compute it, then try again.",
+                                       "Aucun clustering en cache pour ce scénario : ouvrez "
+                                       "l'onglet Clusters pour le calculer, puis réessayez."))
     match = next((c for c in cache["clusters"]
                   if isinstance(c, dict) and int(c.get("cluster_id", -99)) == int(cluster_id)), None)
     if match is None:
         _known = sorted(int(c.get("cluster_id")) for c in cache["clusters"]
                         if isinstance(c, dict) and c.get("cluster_id") is not None)
         raise HTTPException(status_code=404,
-                            detail=f"Cluster {cluster_id} inconnu (disponibles : {_known}).")
+                            detail=say(f"Unknown cluster {cluster_id} (available: {_known}).",
+                                       f"Cluster {cluster_id} inconnu (disponibles : {_known})."))
     ids = [int(p["id"]) for p in (match.get("points") or [])
            if isinstance(p, dict) and p.get("id") is not None]
     snap = open_rows_by_ids(scenario_id, ids, include_abstract)
@@ -1144,7 +1147,7 @@ def export_scenario_concept_subset(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not wanted and not composed:
-        raise HTTPException(status_code=400, detail="Aucun concept demandé.")
+        raise HTTPException(status_code=400, detail=say("No concept was asked for.", "Aucun concept demandé."))
 
     rows, n_total = _concept_rows(scenario_id)
     sel = select_concepts(rows, concepts=wanted or None, mode=mode,
@@ -1153,8 +1156,10 @@ def export_scenario_concept_subset(
     if sel["missing"]:
         raise HTTPException(
             status_code=404,
-            detail=f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
-                   f"Les libellés sont ceux de la carte (anglais canonique).")
+            detail=say(f"Concept(s) not found in the relevant articles: {', '.join(sel['missing'])}. "
+                       "The labels are the map's (canonical English).",
+                       f"Concept(s) absent(s) des articles pertinents : {', '.join(sel['missing'])}. "
+                       "Les libellés sont ceux de la carte (anglais canonique)."))
     snap = open_rows_by_ids(scenario_id, sorted(sel["ids"]), include_abstract)
     _basis = (f"Calculé sur l'index COMPLET des concepts des {sel['n_with_concepts']} articles "
               f"pertinents porteurs de concepts (sur {n_total}), sans les coupes d'affichage "
@@ -1206,7 +1211,8 @@ def export_scenario_article_ids(
     try:
         wanted = [int(x) for x in (ids or "").replace(" ", "").split(",") if x]
     except ValueError:
-        raise HTTPException(status_code=400, detail="`ids` doit être une liste d'entiers séparés par des virgules.") from None
+        raise HTTPException(status_code=400, detail=say("`ids` must be a list of integers separated by commas.",
+                                                        "`ids` doit être une liste d'entiers séparés par des virgules.")) from None
     return _article_ids_export(scenario_id, wanted, format, label, include_abstract)
 
 
@@ -1222,7 +1228,8 @@ def export_scenario_article_ids_post(scenario_id: str, payload: dict[str, Any]) 
     try:
         wanted = [int(x) for x in (raw or []) if str(x).strip()]
     except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="`ids` doit être une liste d'entiers.") from None
+        raise HTTPException(status_code=400, detail=say("`ids` must be a list of integers.",
+                                                        "`ids` doit être une liste d'entiers.")) from None
     return _article_ids_export(scenario_id, wanted, str(payload.get("format") or "csv"),
                                str(payload.get("label") or "selection"),
                                payload.get("include_abstract") is not False)
@@ -1232,9 +1239,10 @@ def _article_ids_export(scenario_id: str, wanted: list[int], format: str, label:
                         include_abstract: bool) -> Response:
     """Le coeur partagé des deux variantes de l'export par identifiants."""
     if not wanted:
-        raise HTTPException(status_code=400, detail="Aucun identifiant fourni.")
+        raise HTTPException(status_code=400, detail=say("No identifier was given.", "Aucun identifiant fourni."))
     if len(wanted) > CORPUS_IDS_MAX:
-        raise HTTPException(status_code=400, detail=f"Trop d'identifiants (maximum {CORPUS_IDS_MAX}).")
+        raise HTTPException(status_code=400, detail=say(f"Too many identifiers (at most {CORPUS_IDS_MAX}).",
+                                                        f"Trop d'identifiants (maximum {CORPUS_IDS_MAX})."))
     fmt = _normalize_format(format)
     _get_user_scenario_or_404(scenario_id)
     # Les identifiants trouvés, lus dans le même instantané que les lignes : la liste des

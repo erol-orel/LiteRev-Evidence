@@ -37,7 +37,7 @@ from typing import Any
 
 import requests
 
-from .core import app, logger
+from .core import app, logger, say
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 5 Endpoints: Terrain Data Integration (MeteoSwiss, OSM/OSRM, Sentinelles)
@@ -505,7 +505,8 @@ def get_terrain_climate(lat: float = 46.2044, lon: float = 6.1432) -> dict[str, 
 
     if not cds_key:
         climate_data["api_status"] = "not_configured"
-        climate_data["message"] = "Variable d'environnement CDS_API_KEY non définie. Configurez-la côté serveur pour activer Copernicus CDS."
+        climate_data["message"] = say("The CDS_API_KEY environment variable is not set. Set it on the server to turn Copernicus CDS on.",
+                                      "Variable d'environnement CDS_API_KEY non définie. Configurez-la côté serveur pour activer Copernicus CDS.")
         return climate_data
 
     try:
@@ -516,13 +517,17 @@ def get_terrain_climate(lat: float = 46.2044, lon: float = 6.1432) -> dict[str, 
         # n'est pas faite dans une requête web.
         cdsapi.Client(url=cds_url, key=cds_key, quiet=True)
         climate_data["api_status"] = "connection_verified_data_not_fetched"
-        climate_data["message"] = ("Connexion à Copernicus CDS vérifiée, mais AUCUN téléchargement ERA5 n'est effectué "
-                                    "ici (requête asynchrone lourde) : les valeurs climatiques ci-dessus restent illustratives.")
+        climate_data["message"] = say("Connection to Copernicus CDS checked, but NO ERA5 download is made "
+                                      "here (a heavy asynchronous request): the climate values above stay illustrative.",
+                                      "Connexion à Copernicus CDS vérifiée, mais AUCUN téléchargement ERA5 n'est effectué "
+                                      "ici (requête asynchrone lourde) : les valeurs climatiques ci-dessus restent illustratives.")
     except ImportError:
         climate_data["api_status"] = "cdsapi_package_missing"
-        climate_data["message"] = "Package Python 'cdsapi' manquant. Veuillez installer cdsapi (.venv/bin/pip install cdsapi) pour activer les requêtes réelles."
+        climate_data["message"] = say("Python package 'cdsapi' missing. Install cdsapi (.venv/bin/pip install cdsapi) to turn the real requests on.",
+                                      "Package Python 'cdsapi' manquant. Veuillez installer cdsapi (.venv/bin/pip install cdsapi) pour activer les requêtes réelles.")
     except Exception as e:                                    # noqa: BLE001
         climate_data["api_status"] = "connection_failed"
-        climate_data["message"] = f"Erreur de connexion à l'API Copernicus CDS: {type(e).__name__}"
+        climate_data["message"] = say(f"Connection error to the Copernicus CDS API: {type(e).__name__}",
+                                      f"Erreur de connexion à l'API Copernicus CDS: {type(e).__name__}")
 
     return climate_data

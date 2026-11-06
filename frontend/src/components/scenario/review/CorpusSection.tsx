@@ -15,7 +15,7 @@ import {
   type UploadPapersReport, getRerankStatus, exportRelevantArticles, type ScenarioCorpus,
   type CorpusCounts, fetchCorpusFacets, listBulkExclusions, NO_CORPUS_FILTER,
   type BulkExclusionAction, type CorpusFacets, type CorpusFilterState, screeningDecisionsExportUrl,
-  type CorpusConceptFilter, exportArticleIds, fetchCorpusIds, isUserScenario,
+  type CorpusConceptFilter, exportArticleIds, fetchCorpusIds,
 } from "../../../lib/api";
 import { pollJob } from "../../../lib/poll";
 import { relevantFormula } from "../../../lib/extractionProgress";
@@ -1109,19 +1109,18 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
             records they hold: the same conditions on the server for both. */}
         <CorpusFilterBar facets={facets} value={filters} onChange={setFilters} />
         {/* The concepts of the relevant papers, counted in SQL over all of them; the list,
-            the bulk exclusion and the export below follow the concepts picked. */}
-        {isUserScenario(scenarioId) && (
-          <div ref={conceptBar}>
-            <ConceptFilterBar scenarioId={scenarioId} threshold={threshold} value={conceptFilter}
-              onChange={setConceptFilter} pending={data.concepts_pending} />
-          </div>
-        )}
+            the bulk exclusion and the export below follow the concepts picked. Every scenario
+            has them, a built-in one included (its routes are the /user-scenarios ones). */}
+        <div ref={conceptBar}>
+          <ConceptFilterBar scenarioId={scenarioId} threshold={threshold} value={conceptFilter}
+            onChange={setConceptFilter} pending={data.concepts_pending} />
+        </div>
         {/* Exactly the records listed, every page of them: offered once the list is filtered. */}
         {data.filtered_total != null && Object.keys(search).length > 0 && (
           <ListedExportMenu scenarioId={scenarioId} n={data.filtered_total} search={search} threshold={threshold} />
         )}
-        {/* Offered once the counts are read: a scenario whose counts cannot be read (the
-            GESICA library's) has no bulk exclusion. */}
+        {/* Offered once the counts are read: a scenario whose counts cannot be read has no
+            bulk exclusion. */}
         {facets && <BulkExclusionBar
           scenarioId={scenarioId}
           facets={facets}
