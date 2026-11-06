@@ -58,7 +58,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import _env_int, actor_of, app, engine, logger, require_api_key
+from .core import _env_int, actor_of, app, engine, logger, register_job_registry, require_api_key
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, not_duplicate_sql,
                              relevance_order_sql, relevant_gate_sql, scenario_deleted,
                              scenario_row_exists, screening_status_sql)
@@ -164,9 +164,12 @@ def _graph_status(conn, scenario_id: str, scope: str, thr: float) -> tuple[bool,
 
 # ── The computation, in the background ───────────────────────────────────────────────
 #: (scenario, scope) -> the job computing that graph: its state ("running", "done",
-#: "error"), its progress (`done` of `total` articles), its error and when it ended.
+#: "error"), its progress (`done` of `total` articles), its error and when it ended
+#: (`finished_at`). A finished record is forgotten after JOB_RECORD_TTL_S, like every job
+#: registry of the API.
 _JOBS: dict[tuple[str, str], dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
+register_job_registry("neighbours", _JOBS, running=lambda job: job.get("state") == "running", lock=_JOBS_LOCK)
 #: One computation at a time per scenario (its two graphs one after the other).
 _SCENARIO_LOCKS: dict[str, threading.Lock] = {}
 
@@ -300,11 +303,11 @@ def _run_job(scenario_id: str, scope: str, job: dict) -> None:
     try:
         with _scenario_lock(scenario_id):
             compute_neighbours(scenario_id, scope, progress=job)
-        job.update(state="done", ended=time.time())
+        job.update(state="done", finished_at=time.time())
     except Exception as e:                                   # noqa: BLE001 - said by the next read
         logger.warning(f"Neighbours {scenario_id} ({scope}): {e}")
         job.update(state="error", error=str(e).splitlines()[0][:300] if str(e) else type(e).__name__,
-                   ended=time.time())
+                   finished_at=time.time())
 
 
 def _start_job(scenario_id: str, scope: str) -> dict:
@@ -315,7 +318,7 @@ def _start_job(scenario_id: str, scope: str) -> dict:
         job = _JOBS.get(key)
         if job and job["state"] == "running":
             return job
-        if job and job["state"] == "error" and time.time() - job.get("ended", 0) < _RETRY_AFTER_S:
+        if job and job["state"] == "error" and time.time() - job.get("finished_at", 0) < _RETRY_AFTER_S:
             return job
         job = {"state": "running", "done": 0, "total": None, "started": time.time()}
         _JOBS[key] = job
