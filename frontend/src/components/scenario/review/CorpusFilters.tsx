@@ -1,14 +1,16 @@
 // The corpus filters on a record's own properties (abstract, language, full text), the line
 // that says what "relevant" holds, and the bulk exclusion by a rule with its confirmation and
-// its undo (api/bulk_screening.py).
+// its undo (api/bulk_screening.py). With a concept filter on (ConceptFilter.tsx), the bulk
+// exclusion acts on the papers carrying those concepts only.
 import { useEffect, useState } from "react";
 import { Ban, Loader2, RotateCcw } from "lucide-react";
 import { useI18n } from "../../../i18n/LanguageProvider";
 import {
   applyBulkExclusion, errorText, previewBulkExclusion, undoBulkExclusion,
-  type BulkExclusionAction, type BulkExclusionPreview, type BulkExclusionResult, type CorpusFacets,
-  type CorpusFilterState, type CorpusLanguageFilter,
+  type BulkExclusionAction, type BulkExclusionPreview, type BulkExclusionResult, type CorpusConceptFilter,
+  type CorpusFacets, type CorpusFilterState, type CorpusLanguageFilter,
 } from "../../../lib/api";
+import { conceptDisplayLabel } from "../../../lib/corpusConcepts";
 import { formatDate } from "../../../lib/formatDate";
 import { actorLabel } from "../../../lib/actor";
 import { useEscape } from "../../../lib/useEscape";
@@ -21,6 +23,18 @@ import { Backdrop } from "../../Backdrop";
 function fill(text: string, values: Record<string, number | string>): string {
   return Object.entries(values).reduce(
     (out, [k, v]) => out.split(`{${k}}`).join(typeof v === "number" ? v.toLocaleString() : v), text);
+}
+
+/** The criteria of a rule in the interface's language; the concept criterion names its
+ *  concepts (`labels`, their English labels as the server recorded them). */
+function useCriteriaText(): (criteria: string[], labels?: string[], mode?: string) => string {
+  const { t } = useI18n();
+  return (criteria, labels, mode) => criteria.map((c) => {
+    const name = t(`scenarioDetail.corpus.bulkCriterion.${c}`);
+    if (c !== "concept" || !labels?.length) return name;
+    const join = t(`scenarioDetail.corpus.conceptFilter.${mode === "all" ? "joinAll" : "joinAny"}`);
+    return `${name}: ${labels.join(join)}`;
+  }).join("; ");
 }
 
 function Chip({ label, pressed, onClick }: { label: string; pressed: boolean; onClick: () => void }) {
@@ -115,14 +129,20 @@ export function RelevanceExplanation({ facets }: { facets: CorpusFacets | null }
  *  what it leaves alone and why, and the reason PRISMA records. The count confirmed is sent
  *  with the exclusion: if the corpus moved meanwhile, nothing is written and the dialog
  *  shows the new count. */
-export function BulkExcludeDialog({ scenarioId, filters, onClose, onDone }: {
+export function BulkExcludeDialog({ scenarioId, filters, concepts, onClose, onDone }: {
   scenarioId: string;
   filters: CorpusFilterState;
+  /** The concept filter of the list: only the papers carrying those concepts. */
+  concepts?: CorpusConceptFilter | null;
   onClose: () => void;
   onDone: (result: BulkExclusionResult) => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const k = (key: string) => t(`scenarioDetail.corpus.${key}`);
+  const criteriaText = useCriteriaText();
+  const scoped = (concepts?.concepts.length ?? 0) > 0;
+  const conceptNames = (concepts?.concepts ?? []).map(c => conceptDisplayLabel(c, lang))
+    .join(t(`scenarioDetail.corpus.conceptFilter.${concepts?.mode === "all" ? "joinAll" : "joinAny"}`));
   const [preview, setPreview] = useState<BulkExclusionPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -130,19 +150,18 @@ export function BulkExcludeDialog({ scenarioId, filters, onClose, onDone }: {
   useEscape(!busy, onClose);
   useEffect(() => {
     let alive = true;
-    previewBulkExclusion(scenarioId, filters)
+    previewBulkExclusion(scenarioId, filters, concepts)
       .then((p) => { if (alive) setPreview(p); })
       .catch((e) => { if (alive) setError(errorText(e)); });
     return () => { alive = false; };
-  }, [scenarioId, filters, reload]);
+  }, [scenarioId, filters, concepts, reload]);
 
   const n = preview?.excludable ?? 0;
-  const criterion = (c: string) => t(`scenarioDetail.corpus.bulkCriterion.${c}`);
   const confirm = () => {
     if (!preview) return;
     setBusy(true);
     setError(null);
-    applyBulkExclusion(scenarioId, filters, n)
+    applyBulkExclusion(scenarioId, filters, n, concepts)
       .then(onDone)
       .catch((e) => {
         // The count confirmed is no longer the corpus's: read it again, say why.
@@ -169,8 +188,13 @@ export function BulkExcludeDialog({ scenarioId, filters, onClose, onDone }: {
           <div className="space-y-2 text-xs text-white/70 leading-relaxed">
             {preview.criteria.length > 0 && (
               <p className="text-white/85">
-                {fill(k("bulkDialogReason"), { reason: preview.criteria.map(criterion).join("; ") })}
+                {fill(k("bulkDialogReason"), {
+                  reason: criteriaText(preview.criteria, preview.concept_labels, concepts?.mode),
+                })}
               </p>
+            )}
+            {scoped && !preview.criteria.includes("concept") && (
+              <p>{fill(k("bulkDialogConcepts"), { concepts: conceptNames })}</p>
             )}
             <p>{fill(k("bulkDialogMatching"), { n: preview.matching })}</p>
             {kept > 0 && (
@@ -206,11 +230,15 @@ export function BulkExcludeDialog({ scenarioId, filters, onClose, onDone }: {
 }
 
 /** The bulk exclusions offered for the corpus: no abstract, not English, and whatever the
- *  filters on screen make a rule of; then the last exclusion still in force, with its undo. */
-export function BulkExclusionBar({ scenarioId, facets, filters, last, onChanged }: {
+ *  filters on screen make a rule of; then the last exclusion still in force, with its undo.
+ *  With a concept filter on, only the exclusion of the records the list shows is offered:
+ *  "all without an abstract" would reach beyond the papers the reviewer is looking at. */
+export function BulkExclusionBar({ scenarioId, facets, filters, concepts, last, onChanged }: {
   scenarioId: string;
   facets: CorpusFacets | null;
   filters: CorpusFilterState;
+  /** The concept filter of the list: the exclusion acts on the papers carrying them. */
+  concepts?: CorpusConceptFilter | null;
   /** The latest bulk exclusion not undone, if any. */
   last: BulkExclusionAction | null;
   /** A bulk exclusion was applied or undone: the list, the counts and the history are read again. */
@@ -221,9 +249,11 @@ export function BulkExclusionBar({ scenarioId, facets, filters, last, onChanged 
   const [asking, setAsking] = useState<CorpusFilterState | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [undoing, setUndoing] = useState(false);
-  const criterion = (c: string) => t(`scenarioDetail.corpus.bulkCriterion.${c}`);
-  const offerMatching = makesExclusionRule(filters)
-    && !sameFilters(filters, RULE_NO_ABSTRACT) && !sameFilters(filters, RULE_NOT_ENGLISH);
+  const criteriaText = useCriteriaText();
+  const scoped = (concepts?.concepts.length ?? 0) > 0;
+  // The concepts alone are a rule (the server's `bulk_criteria`); beside one, they narrow it.
+  const offerMatching = scoped || (makesExclusionRule(filters)
+    && !sameFilters(filters, RULE_NO_ABSTRACT) && !sameFilters(filters, RULE_NOT_ENGLISH));
   const button = (rule: CorpusFilterState, key: string, disabled = false) => (
     <button type="button" onClick={() => { setMessage(null); setAsking(rule); }} disabled={disabled}
       className="flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-[10px] font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-40">
@@ -242,15 +272,15 @@ export function BulkExclusionBar({ scenarioId, facets, filters, last, onChanged 
   return (
     <div className="space-y-1.5" data-testid="bulk-exclusion">
       <div className="flex flex-wrap items-center gap-2">
-        {button(RULE_NO_ABSTRACT, "bulkExcludeNoAbstract", (facets?.abstract.no ?? 1) === 0)}
-        {button(RULE_NOT_ENGLISH, "bulkExcludeNotEnglish", (facets?.language.other ?? 1) === 0)}
-        {offerMatching && button(filters, "bulkExcludeMatching")}
+        {!scoped && button(RULE_NO_ABSTRACT, "bulkExcludeNoAbstract", (facets?.abstract.no ?? 1) === 0)}
+        {!scoped && button(RULE_NOT_ENGLISH, "bulkExcludeNotEnglish", (facets?.language.other ?? 1) === 0)}
+        {offerMatching && button(filters, scoped ? "bulkExcludeListed" : "bulkExcludeMatching")}
       </div>
       {last && (
         <p className="flex flex-wrap items-center gap-2 text-[11px] text-white/60">
           <span>
             {fill(k("bulkLast"), {
-              n: last.still_excluded, reason: last.criteria.map(criterion).join("; "),
+              n: last.still_excluded, reason: criteriaText(last.criteria, last.concept_labels),
               date: formatDate(last.created_at, lang), who: who ? ` ${who}` : "",
             })}
           </span>
@@ -266,10 +296,11 @@ export function BulkExclusionBar({ scenarioId, facets, filters, last, onChanged 
         <BulkExcludeDialog
           scenarioId={scenarioId}
           filters={asking}
+          concepts={scoped ? concepts : null}
           onClose={() => setAsking(null)}
           onDone={(r) => {
             setAsking(null);
-            setMessage(fill(k("bulkDone"), { n: r.excluded, reason: r.criteria.map(criterion).join("; ") }));
+            setMessage(fill(k("bulkDone"), { n: r.excluded, reason: criteriaText(r.criteria, concepts?.concepts.map(c => c.label.en), concepts?.mode) }));
             onChanged();
           }}
         />

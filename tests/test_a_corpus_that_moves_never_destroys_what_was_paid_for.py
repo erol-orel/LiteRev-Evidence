@@ -12,10 +12,12 @@ again three days later on the COVID exposure review, which lost its corpus portr
 The rule now picks by price, and these tests pin it:
 
   - what costs nothing is DROPPED (the portrait, the similarity graph, the SEIR
-    projection): their own tab recomputes them on finding them absent, so dropping them
-    is how they refresh;
-  - what was paid for is KEPT and DATED (the clustering's summaries, the concept map's
-    annotation pass, the recommended actions);
+    projection, the concept map): their own tab recomputes them on finding them absent,
+    so dropping them is how they refresh. The concept map is a count of the concepts
+    stored on each article (`concepts_json`, the paid annotation, never dropped), so
+    recounting them costs nothing (6 November 2026);
+  - what was paid for is KEPT and DATED (the clustering's summaries, the recommended
+    actions);
   - and the third thing, the one that makes keeping them honest, never happens: a kept
     artefact is served with its own date and with the date the corpus last moved, so no
     tab can present the previous corpus's answer as the current one's.
@@ -41,8 +43,8 @@ SID = "usr-corpus-moves"
 IDS = (9771, 9772)
 
 #: Ce que le clustering coûte à refaire, en une phrase : c'est tout l'enjeu.
-PAID = ("clustering_json", "concept_graph_json", "recommended_actions_json")
-FREE = ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json")
+PAID = ("clustering_json", "recommended_actions_json")
+FREE = ("knowledge_graph_json", "seir_projection_json", "evidence_brief_json", "concept_graph_json")
 
 
 @pytest.fixture()

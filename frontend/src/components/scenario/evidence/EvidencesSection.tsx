@@ -135,6 +135,10 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
     (data?.cells ?? []).forEach(c => m.set(`${c.row}\u0000${c.col}`, c.n));
     return m;
   }, [data]);
+  // The empty cells the one gap rule calls gaps (api/concept_gaps.py, `is_gap`): every empty
+  // cell was painted as one, a concept of a single paper making a row of them.
+  const gapCells = React.useMemo(
+    () => new Set((data?.gaps ?? []).map(g => `${g.row}\u0000${g.col}`)), [data]);
 
   if (loading && !data) return <p className="text-[11px] text-muted">{t("common.loadingEllipsis")}</p>;
   if (error) return <p className="text-[11px] text-rose-300/70">{error}</p>;
@@ -200,16 +204,18 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
                     </th>
                     {data.cols.map(c => {
                       const n = cells.get(`${r.label}\u0000${c.label}`) ?? 0;
+                      const gap = n === 0 && gapCells.has(`${r.label}\u0000${c.label}`);
                       return (
                         <td
                           key={c.label}
-                          title={n === 0
-                            ? t("scenarioDetail.evidences.gaps.cellGap")
-                            : t("scenarioDetail.evidences.gaps.cellCount").replace("{n}", String(n))}
+                          title={n > 0
+                            ? t("scenarioDetail.evidences.gaps.cellCount").replace("{n}", String(n))
+                            : gap ? t("scenarioDetail.evidences.gaps.cellGap")
+                              : t("scenarioDetail.evidences.gaps.cellEmpty")}
                           className={`px-1.5 py-1 text-center tabular-nums rounded ${
-                            n === 0
+                            gap
                               ? "bg-rose-500/10 text-rose-300/50"
-                              : "text-brand-200"}`}
+                              : n === 0 ? "text-faint" : "text-brand-200"}`}
                           style={n > 0 ? { backgroundColor: `rgb(var(--c-teal-400) / ${0.08 + 0.3 * (n / max)})` } : undefined}
                         >
                           {n === 0 ? "·" : n}
@@ -231,6 +237,11 @@ function EvidenceGapsPanel({ scenarioId }: { scenarioId: string }) {
                 .replace("{rowsTotal}", String(data.rows_total))
                 .replace("{cols}", String(data.cols.length))
                 .replace("{colsTotal}", String(data.cols_total))}`}
+          </p>
+          <p className="text-[10px] text-faint leading-relaxed">
+            {t("scenarioDetail.evidences.gaps.rule").replace("{min}", String(data.min_support ?? 3))}
+            {(data.index_artefacts?.length ?? 0) > 0 &&
+              ` ${t("scenarioDetail.evidences.gaps.artefacts").replace("{n}", String(data.index_artefacts?.length ?? 0))}`}
           </p>
           <p className="text-[10px] text-faint leading-relaxed">
             {t("scenarioDetail.evidences.gaps.coverage")

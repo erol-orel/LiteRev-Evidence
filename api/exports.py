@@ -28,7 +28,7 @@ from starlette.background import BackgroundTask
 
 from .core import app, engine, logger
 from .search import _combined_query_text
-from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
+from .scenario_store import (CORPUS_IDS_MAX, _get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, relevance_order_sql,
                              relevant_gate_sql, screening_status_sql, threshold_provenance)
 from .study_design import raw_design_sql
@@ -1133,6 +1133,7 @@ def export_scenario_concept_subset(
     dans le corpus). Les concepts sont désignés par `type:label` (le libellé canonique
     anglais, ou toute graphie qui s'y ramène) et non par leur identifiant de noeud, qui
     n'est qu'une position dans un calcul donné."""
+    from .concept_table import scenario_synonyms  # lazy, as the other concept readings
     from .knowledge_graph import _concept_rows, parse_concept_refs, select_concepts
 
     fmt = _normalize_format(format)
@@ -1148,7 +1149,7 @@ def export_scenario_concept_subset(
     rows, n_total = _concept_rows(scenario_id)
     sel = select_concepts(rows, concepts=wanted or None, mode=mode,
                           exclude_types=_csv_set(exclude_types), min_count=min_count,
-                          exclude=removed)
+                          exclude=removed, synonyms=scenario_synonyms(scenario_id))
     if sel["missing"]:
         raise HTTPException(
             status_code=404,
@@ -1232,8 +1233,8 @@ def _article_ids_export(scenario_id: str, wanted: list[int], format: str, label:
     """Le coeur partagé des deux variantes de l'export par identifiants."""
     if not wanted:
         raise HTTPException(status_code=400, detail="Aucun identifiant fourni.")
-    if len(wanted) > 20000:
-        raise HTTPException(status_code=400, detail="Trop d'identifiants (maximum 20000).")
+    if len(wanted) > CORPUS_IDS_MAX:
+        raise HTTPException(status_code=400, detail=f"Trop d'identifiants (maximum {CORPUS_IDS_MAX}).")
     fmt = _normalize_format(format)
     _get_user_scenario_or_404(scenario_id)
     # Les identifiants trouvés, lus dans le même instantané que les lignes : la liste des

@@ -121,8 +121,11 @@ def test_the_knowledge_graph_alias_is_bounded_and_served_from_the_cache(scenario
     c = _client()
     for bad in ("max_nodes=20000", "max_nodes=5", "min_similarity=2"):
         assert c.get(f"/gesica/scenarios/{SID}/knowledge-graph?{bad}").status_code == 422, bad
+    # A cache of the current version, with the neighbours every k is served from: an older
+    # one is recomputed on purpose (api/knowledge_graph.py, `_kg_cache_usable`).
+    cached = {"version": main.KG_VERSION, "_knn": {}, "nodes": [], "edges": [], "served": "cache"}
     patch_app(monkeypatch, "_load_viz_cache",
-              lambda sid, col, ttl=None: {"nodes": [], "edges": [], "served": "cache"} if col == "kg" else None)
+              lambda sid, col, ttl=None: dict(cached) if col == "kg" else None)
 
     def _never(*a, **k):
         raise AssertionError("the alias recomputed a cached graph")

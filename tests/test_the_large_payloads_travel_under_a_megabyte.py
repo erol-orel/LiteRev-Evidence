@@ -6,6 +6,10 @@ for a page of the PICO list. WP-15 compressed the answers; the plan asked to mea
 again and to change their format only if they stayed above 1 MB. They do not: the graph
 compresses about tenfold (its edges repeat the same keys and node ids), the PICO list about
 threefold. These tests pin the measurement, through the application's own middleware.
+
+Since 6 November 2026 a link is one of an article's k nearest neighbours, not every pair
+above a cosine: the densest graph the route can serve (k at its bound) holds at most
+400 x k links, and travels under a megabyte before any compression.
 """
 from __future__ import annotations
 
@@ -43,13 +47,17 @@ def test_the_densest_knowledge_graph_travels_under_a_megabyte(monkeypatch):
              "journal": _sentence(3), "design": "cohort", "quality_score": 0.5,
              "emb_str": "[" + ",".join(f"{x:.6f}" for x in 0.7 * base + 0.3 * RNG.normal(size=64)) + "]"}
             for _ in range(400)]
-    kg = KG._build_knowledge_graph("usr-kg", rows, 0.35, 41000)
-    assert kg["n_edges"] == 400 * 399 // 2, "every pair: the densest the default can be"
+    kg = KG._build_knowledge_graph("usr-kg", rows, 0.0, 41000)
     patch_app(monkeypatch, "_get_user_scenario_or_404", lambda sid: {"id": sid})
     patch_app(monkeypatch, "_load_viz_cache", lambda sid, col, ttl=None: kg)
-    r = TestClient(main.app).get("/user-scenarios/usr-kg/knowledge-graph", headers={"Accept-Encoding": "gzip"})
+    r = TestClient(main.app).get(f"/user-scenarios/usr-kg/knowledge-graph?k={KG.KG_MAX_K}",
+                                 headers={"Accept-Encoding": "gzip"})
     assert r.status_code == 200 and r.headers.get("content-encoding") == "gzip"
-    assert len(r.content) > 3_500_000, "as large as production's, uncompressed"
+    body = r.json()
+    assert body["k"] == KG.KG_MAX_K and "_knn" not in body
+    # Every pair of these 400 near-identical vectors used to be a link: 79,800, 3.97 MB.
+    assert 400 * KG.KG_MAX_K // 2 <= body["n_edges"] <= 400 * KG.KG_MAX_K < 400 * 399 // 2
+    assert len(r.content) < 1_000_000, f"{len(r.content)} bytes before compression"
     assert _wire(r) < 1_000_000, f"{_wire(r)} bytes on the wire"
 
 

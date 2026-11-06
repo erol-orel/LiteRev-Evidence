@@ -1337,6 +1337,39 @@ kind: `timeout`, `cut_off`, `unavailable`, `declined`, `cut_twice`, `unreadable`
 article list carries `error_kind` and `error`, and the panel says "X of Y relevant articles
 extracted, Z queued, W failed" with the reasons, and what the request waits for.
 
+**A concept annotation someone asked for is carried to its end the same way.** The map's paid
+pass (`POST /user-scenarios/{id}/concept-graph/annotate`) writes `scenario_settings.concept_request`
+(`stop`, `reason`, `remaining`, `resume_at`, `resumes`, `gave_up`) before it starts, and also when
+no call can start now (the answer's `request` says when it resumes). At the end of the pass
+`_settle_concept_request` clears it when nothing is left to annotate, else dates its resume with
+the extraction's rules (`_stop_of`, `_resume_at`); the worker's `resume_requested_concept_passes`
+(every 60 s) starts the due ones again. A paper is tried three times in all, then given up; five
+resumes in a row that annotated nothing make the request give up until the next click. Not
+carried under a positive `CONCEPT_MAX_ARTICLES`. The map page says when a request resumes.
+
+**The concept table (`document_concepts`) is kept by the database and read again for free.**
+Three triggers on `literature_document` keep one row per article in `document_concepts_state`:
+stale at insert and whenever `concepts_json`, `pico_json`, `metadata_json`, `keywords`, `country`,
+`study_design` or `is_duplicate` changes, whoever writes it; a delete takes its rows along. The
+worker's phase `concept_index` (every cycle, no key needed, about 8 s at most) reads the stale
+articles again, newest first. After a deploy that brings a new `CONCEPT_TABLE_VERSION`
+(api/concept_table.py), the same phase first walks the library once (5,000 ids per batch) and
+records `document_concepts_v<N>` in `schema_migration`; until then, every read for a scenario
+(`GET /user-scenarios/{id}/concepts`, the corpus list with `concepts=`, the bulk exclusion with
+concepts) indexes that scenario's relevant articles itself before it counts. To see where it
+stands: `SELECT COUNT(*) FROM document_concepts_state WHERE stale`; nothing to do by hand.
+
+**A review's synonyms, and what a gap is.** A reviewer merges concepts of one type for one
+scenario (`POST /user-scenarios/{id}/concept-synonyms`, `{type, source, target}`, with a key;
+undone by `DELETE .../concept-synonyms?type=&source=`). They live in
+`scenario_concept_synonyms`, are read by every read of that scenario's concepts (the concept
+list, the gap map, the Corpus tab's filter, the bulk exclusion, the concept map, its export and
+its narrowing), go with the decisions when a scenario is duplicated, and leave with the scenario.
+A merge drops the cached concept map, which the next read recounts for free. A gap is one rule
+(`api/concept_gaps.py`, `is_gap`): two concepts of at least three relevant papers each
+(`GAP_MIN_SUPPORT`), none carrying both, none naming both in its title or abstract. The alert
+digest signals a gap only when a new relevant paper fills one (`gaps_filled`).
+
 **A scoring question changed.** `PUT /user-scenarios/{id}/scoring-question` rescores nothing and
 dates no move: until a full score pass answers the new question, the relevant subset is still the
 old question's, and a run paid for all of it (the bill's articles that no scenario counted as

@@ -201,6 +201,9 @@ ABSTRACT_MIN_CHARS = 30
 #: qui demande tout doit apprendre à paginer, pas recevoir une autre page sans un mot.
 CORPUS_PAGE_DEFAULT = 200
 CORPUS_PAGE_MAX = 1000
+#: The most identifiers one export by ids takes (POST .../articles/export), and so the most a
+#: corpus view answers with `ids_only` (the export of exactly the records listed).
+CORPUS_IDS_MAX = 20000
 
 
 def not_duplicate_sql(doc: str = "d") -> str:
@@ -1237,13 +1240,21 @@ def corpus_search_terms(query: str, max_terms: int = 8) -> list[str]:
 FREE_CACHE_RESET = """
     knowledge_graph_json = NULL, kg_generated_at = NULL,
     seir_projection_json = NULL, seir_projection_generated_at = NULL,
-    evidence_brief_json = NULL, evidence_brief_at = NULL
+    evidence_brief_json = NULL, evidence_brief_at = NULL,
+    concept_graph_json = NULL, concept_graph_generated_at = NULL
 """
-# Ces trois-là ne coûtent rien à refaire (pgvector et du SQL), et leur onglet les
+# Ces quatre-là ne coûtent rien à refaire (pgvector et du SQL), et leur onglet les
 # recalcule tout seul en les trouvant absents : les effacer, c'est les rafraîchir.
 #
-# Le CLUSTERING (un résumé écrit par groupe), la CARTE DES CONCEPTS (une annotation par
-# article) et les ACTIONS RECOMMANDÉES (un appel) sont gardés et datés : `corpus_moved_at`
+# La CARTE DES CONCEPTS en fait partie depuis le 6 novembre 2026. Ce qu'elle coûte, une
+# annotation par article, est rangé SUR L'ARTICLE (`concepts_json`) et n'est jamais
+# effacé ; la carte n'est qu'un comptage de ces annotations, refait en SQL et en Python
+# sans appel au modèle (`_compute_concept_graph`). Gardée et datée comme un résultat
+# payé, elle était servie « périmée » après chaque mouvement du seuil, et son bouton de
+# reconstruction lançait la passe payante pour refaire un comptage gratuit.
+#
+# Le CLUSTERING (un résumé écrit par groupe) et les ACTIONS RECOMMANDÉES (un appel) sont
+# gardés et datés : `corpus_moved_at`
 # ci-dessous porte la date du dernier mouvement, le panneau de complétude les dit « plus
 # vieux que le corpus », et leur propre onglet le dit aussi, sans quoi on servirait
 # l'ancien corpus en le présentant comme l'actuel - ce qui serait pire que de l'effacer.
@@ -1542,6 +1553,8 @@ SCENARIO_CHILD_TABLES = (
     # The bulk exclusions by a rule, and what each link said before (api/bulk_screening.py).
     "screening_bulk_action",
     "screening_bulk_prior",
+    # The concepts a reviewer merged as synonyms for this scenario (api/concept_table.py).
+    "scenario_concept_synonyms",
     # The nearest neighbours of each article, the set each graph was built on, and the
     # reviewer's word on a pair of near-duplicates (api/neighbours.py).
     "article_neighbours",
@@ -1621,6 +1634,10 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "fulltext_screening": "decisions",
     "screening_bulk_action": "never",
     "screening_bulk_prior": "never",
+    # The synonyms a reviewer merged (dengue / DENV as one concept): a reviewer's editorial
+    # work on this review, like the double-blind reviewers and the learnt screening model,
+    # so a copy takes them with the decisions and starts without them otherwise.
+    "scenario_concept_synonyms": "decisions",
     # The nearest neighbours: free to compute again (SQL over the embeddings), and the copy
     # computes its own on its first read. A reviewer's word on a pair of near-duplicates is
     # a decision, and follows the decisions.
@@ -1679,6 +1696,8 @@ SCENARIO_SETTINGS_COPY: dict[str, str] = {
     "extraction_started_at": "never", "extraction_finished_at": "never",
     # A pending extraction request is the original reviewer's: the copy starts with none.
     "extraction_request": "never",
+    # Likewise for a pending concept annotation request.
+    "concept_request": "never",
 }
 
 

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any
 
 from fastapi import Depends, Query
@@ -25,40 +26,159 @@ from llm_usage import json_content as _json_content
 from llm_usage import model_for as _model
 
 # ─── KNOWLEDGE GRAPH (réseau de similarité sémantique) ───────────────────────
+#
+# The articles of the relevant set as nodes, each linked to its k nearest neighbours by
+# the cosine of their embeddings.
+#
+# A link used to join every pair of drawn articles at cosine >= 0.35. The drawn articles
+# are the most relevant ones of a single topic, so nearly every pair passed: 400 nodes and
+# about 80,000 links, one connected component, the same degree for every node, and "hub
+# articles" that were the first five by relevance. A nearest-neighbour graph says
+# something about each article whatever the corpus's overall cosine level: these are the
+# k articles it is most like. The positions come from a force layout of those links,
+# computed here once, seeded by the similarity itself, so the drawing is the same at every
+# opening and two articles side by side are linked or share neighbours.
 
 #: Plafond de nœuds du graphe. La similarité est calculée par une matrice n × n : 1 000
 #: nœuds font un million de paires, ce qui tient ; 20 000 en font quatre cents millions,
 #: ce qui ne tient pas. `max_nodes` était un paramètre de requête sans borne.
 _KG_MAX_NODES = int(os.getenv("KG_MAX_NODES", "1000") or 1000)
-
-# Mots vides (EN + FR + remplissage scientifique) pour étiqueter les communautés
-# thématiques à partir des titres d'articles.
-_KG_STOPWORDS: set[str] = {
-    # anglais courant
-    "the", "and", "for", "with", "from", "this", "that", "study", "studies",
-    "using", "based", "between", "among", "during", "after", "before", "into",
-    "their", "these", "those", "which", "while", "about", "versus", "over",
-    "analysis", "review", "systematic", "meta", "trial", "trials", "randomized",
-    "randomised", "controlled", "results", "methods", "patients", "patient",
-    "outcomes", "outcome", "associated", "association", "effect", "effects",
-    "evaluation", "assessment", "comparison", "clinical", "data", "report",
-    "case", "cases", "cohort", "prospective", "retrospective", "evidence",
-    # français courant
-    "les", "des", "une", "dans", "pour", "avec", "sur", "par", "aux", "leur",
-    "étude", "analyse", "revue", "résultats", "méthode", "méthodes",
-    "effet", "effets", "entre", "chez", "selon", "lors",
-}
+#: Articles drawn by default: the route's default and the graph the cache holds.
+KG_DEFAULT_NODES = 400
+#: Links per article (the `k` of the k nearest neighbours): the default, and the bound of
+#: the query parameter. The cache keeps every article's KG_MAX_K nearest neighbours, so
+#: any k up to it is served from the cache without reading a vector again.
+KG_DEFAULT_K = 5
+KG_MAX_K = 15
+#: The payload's version. A graph cached under another one (the all-pairs graph, without
+#: positions) is computed again rather than served.
+KG_VERSION = 2
+#: Hub articles listed: the most connected by weighted degree.
+KG_HUBS = 5
 
 
-def _kg_cluster_label(titles: list[str], top_k: int = 3) -> str:
-    """Étiquette thématique d'une communauté : termes les plus fréquents des titres."""
-    from collections import Counter
-    cnt: Counter = Counter()
-    for t in titles:
-        for tok in re.findall(r"[a-zàâäéèêëïîôöùûüç]{4,}", (t or "").lower()):
-            if tok not in _KG_STOPWORDS:
-                cnt[tok] += 1
-    return ", ".join(w for w, _ in cnt.most_common(top_k))
+def _kg_neighbours(sim: Any, k_max: int) -> tuple[Any, Any]:
+    """Each row's `k_max` nearest neighbours: (indices, cosines), both n × k, the nearest
+    first, ties broken by the lower index so the answer does not depend on the sort. The
+    diagonal (an article and itself) is never a neighbour. Fewer columns when n - 1 < k_max."""
+    import numpy as np
+    n = sim.shape[0]
+    k = max(0, min(int(k_max), n - 1))
+    if k == 0:
+        return np.zeros((n, 0), dtype=np.int64), np.zeros((n, 0), dtype=np.float32)
+    s = np.array(sim, dtype=np.float32, copy=True)
+    np.fill_diagonal(s, -np.inf)
+    if k < n - 1:
+        cand = np.argpartition(-s, k - 1, axis=1)[:, :k]
+    else:                                              # everyone else; the diagonal sorts last
+        cand = np.argsort(-s, axis=1, kind="stable")[:, :k]
+    cand = np.sort(cand, axis=1)                       # lower index first among equals
+    w = np.take_along_axis(s, cand, axis=1)
+    order = np.argsort(-w, axis=1, kind="stable")
+    return np.take_along_axis(cand, order, axis=1), np.take_along_axis(w, order, axis=1)
+
+
+def _kg_pairs(knn_idx: list[list[int]], knn_w: list[list[float]], k: int,
+              floor: float = 0.0) -> list[tuple[int, int, float]]:
+    """The links at `k`: i and j are linked when one is among the other's k nearest
+    neighbours (and their cosine reaches `floor`), each pair once, as (i, j, cosine) with
+    i < j, sorted. At most n × k links, whatever the corpus."""
+    seen: dict[tuple[int, int], float] = {}
+    for i, (row, ws) in enumerate(zip(knn_idx, knn_w, strict=True)):
+        for j, w in zip(row[:k], ws[:k], strict=True):
+            if w < floor or i == j:
+                continue
+            seen[(min(i, j), max(i, j))] = float(w)
+    return [(i, j, w) for (i, j), w in sorted(seen.items())]
+
+
+def _kg_layout_iterations(n: int) -> int:
+    """A few hundred passes up to 400 nodes; fewer above, where each pass costs n²."""
+    return int(max(100, min(300, 300 * 400 / max(n, 1))))
+
+
+def _kg_layout(sim: Any, pairs: list[tuple[int, int, float]], iterations: int | None = None) -> Any:
+    """Positions in the unit square, n × 2, by a force layout (Fruchterman-Reingold) of the
+    links: linked articles pull together, every pair pushes apart, a weak pull to the centre
+    keeps separate pieces in sight.
+
+    DETERMINISTIC: no random start. The start is the classical multidimensional scaling of
+    the cosine matrix (its two leading eigenvectors, signs fixed), so similar articles
+    already start side by side and the same corpus always gives the same drawing."""
+    import numpy as np
+    n = sim.shape[0]
+    if n == 0:
+        return np.zeros((0, 2))
+    if n == 1:
+        return np.array([[0.5, 0.5]])
+    g = np.asarray(sim, dtype=np.float64)
+    g = g - g.mean(axis=0, keepdims=True) - g.mean(axis=1, keepdims=True) + g.mean()
+    vals, vecs = np.linalg.eigh(g)
+    pos = vecs[:, -2:][:, ::-1] * np.sqrt(np.clip(vals[-2:][::-1], 1e-12, None))
+    for c in range(2):                                 # an eigenvector's sign is arbitrary
+        if pos[int(np.argmax(np.abs(pos[:, c]))), c] < 0:
+            pos[:, c] *= -1
+    span = pos.max(axis=0) - pos.min(axis=0)
+    span[span == 0] = 1.0
+    pos = (pos - pos.min(axis=0)) / span
+    # Identical vectors would start on one point and never part: a fixed tiny offset.
+    pos = pos + (np.arange(n)[:, None] * np.array([0.6180339887, 0.7548776662]) % 1.0) * 1e-3
+    pos = pos.astype(np.float32)
+
+    if pairs:
+        src = np.array([p[0] for p in pairs], dtype=np.int64)
+        dst = np.array([p[1] for p in pairs], dtype=np.int64)
+        wts = np.array([max(p[2], 0.05) for p in pairs], dtype=np.float32)[:, None]
+    ideal = np.float32(1.0 / np.sqrt(n))               # the ideal link length in a unit square
+    iters = _kg_layout_iterations(n) if iterations is None else max(1, int(iterations))
+    temp = 0.1
+    cool = temp / (iters + 1)
+    ideal2 = ideal * ideal
+    for _ in range(iters):
+        # Repulsion k²/d along each pair, summed for each node without an n × n × 2 array:
+        # sum_j (k²/d²)(x_i - x_j) = x_i · rowsum - (R @ x), d² by the expansion |x|² + |y|² - 2x·y.
+        sq = (pos * pos).sum(axis=1)
+        d2 = sq[:, None] + sq[None, :] - np.float32(2.0) * (pos @ pos.T)
+        np.maximum(d2, np.float32(1e-6), out=d2)
+        rep = ideal2 / d2
+        np.fill_diagonal(rep, 0.0)
+        disp = pos * rep.sum(axis=1)[:, None] - rep @ pos
+        if pairs:                                                                 # attraction d²/k
+            e = pos[src] - pos[dst]
+            f = e * (np.sqrt((e * e).sum(axis=1)) / ideal)[:, None] * wts
+            for c in range(2):
+                disp[:, c] += np.bincount(dst, f[:, c], n) - np.bincount(src, f[:, c], n)
+        disp -= (pos - np.float32(0.5)) * np.float32(2.0)                           # the centre
+        length = np.sqrt((disp * disp).sum(axis=-1))[:, None]
+        length[length == 0] = 1.0
+        pos = pos + disp / length * np.minimum(length, np.float32(temp))
+        temp -= cool
+    span = pos.max(axis=0) - pos.min(axis=0)
+    span[span == 0] = 1.0
+    return (pos - pos.min(axis=0)) / span
+
+
+def _kg_empty(scenario_id: str, min_similarity: float, n_total: int, k: int,
+              counts: dict | None, max_nodes: int | None) -> dict[str, Any]:
+    """The full payload's shape with nothing in it: the interface and the scripts read
+    n_nodes/n_edges/n_clusters without a special case."""
+    return _kg_select({"version": KG_VERSION, "scenario_id": scenario_id, "nodes": [],
+                       "_knn": {"k_max": KG_MAX_K, "idx": [], "w": []},
+                       **_kg_counts(n_total, 0, counts, max_nodes)}, k, min_similarity)
+
+
+def _kg_counts(n_total: int, n_drawn: int, counts: dict | None, max_nodes: int | None) -> dict[str, Any]:
+    """What the graph draws of what: `n_relevant` articles pass the gate, `n_total` of them
+    can be drawn (an abstract and an embedding), `n_not_drawable` cannot (and
+    `n_included_not_drawable` of those were included by hand), `n_capped` could be but the
+    `max_nodes` cap left them out."""
+    c = counts or {}
+    relevant = int(c.get("relevant", n_total) or 0)
+    return {"n_total": int(n_total), "n_relevant": relevant,
+            "n_not_drawable": max(0, relevant - int(n_total)),
+            "n_included_not_drawable": int(c.get("included_not_drawable", 0) or 0),
+            "n_capped": max(0, int(n_total) - int(n_drawn)),
+            "max_nodes": int(max_nodes) if max_nodes is not None else None}
 
 
 def _build_knowledge_graph(
@@ -66,149 +186,214 @@ def _build_knowledge_graph(
     rows: list,
     min_similarity: float,
     n_total: int,
+    *,
+    k: int = KG_DEFAULT_K,
+    counts: dict | None = None,
+    max_nodes: int | None = None,
 ) -> dict[str, Any]:
     """
-    Construit un graphe de connaissance à partir d'articles + embeddings.
+    Construit le graphe de similarité à partir d'articles + embeddings.
 
-    Nœuds = articles ; taille = centralité (degré) ; couleur = communauté thématique.
-    Arêtes = paires d'articles dont la similarité cosinus des embeddings ≥ min_similarity.
-    Communautés = détection greedy ; chacune reçoit une étiquette de mots-clés (titres).
-    `n_total` = nombre total d'articles éligibles (pour signaler un éventuel sous-ensemble).
+    Nœuds = articles, posés par une disposition de forces (`_kg_layout`) ; arêtes = les k
+    plus proches voisins de chaque article (cosinus), symétrisées et dédoublonnées ;
+    `min_similarity` est un plancher optionnel sur ces liens (0 : aucun). Le résultat porte
+    aussi les KG_MAX_K plus proches voisins de chaque article (`_knn`) : `_kg_select` en
+    tire le graphe d'un autre k sans relire un seul vecteur. Les groupes (couleurs) ne sont
+    PAS calculés ici : ils viennent de l'onglet Clusters, au moment de servir (`_kg_overlay`).
+    `n_total` = articles dessinables (résumé + embedding) ; `counts` détaille le reste.
     """
-    if not rows:
-        # Même forme que la charge utile pleine : l'interface et les scripts lisent
-        # n_nodes/n_edges/n_clusters sans avoir à traiter un cas particulier.
-        return {"scenario_id": scenario_id, "n_nodes": 0, "n_edges": 0, "n_clusters": 0,
-                "n_total": n_total, "min_similarity": min_similarity,
-                "nodes": [], "edges": [], "clusters": []}
-
     import numpy as np
 
     nodes_data = []
+    vectors = []
     for r in rows:
         try:
             # Le littéral pgvector, « [0.1,0.2,...] », lu par numpy en float32 (comme le
             # clustering) : la liste de flottants Python construite par expression régulière
             # coûtait le tiers du calcul. Les mêmes float32 (tests/test_the_heavy_reads_read_once.py).
             emb = np.fromstring(str(r["emb_str"]).strip().strip("[]"), sep=",", dtype=np.float32)
-            if len(emb) > 0:
-                nodes_data.append({
-                    "id": r["id"],
-                    "title": r["title"] or "",
-                    "year": r["year"],
-                    "journal": r["journal"],
-                    "design": r["design"],
-                    "quality": float(r["quality_score"] or 0),
-                    "emb": emb,
-                })
         except Exception:
             continue
+        if len(emb) == 0 or (vectors and len(emb) != len(vectors[0])):
+            continue
+        title = r["title"] or ""
+        get = r.get
+        nodes_data.append({
+            "id": r["id"],
+            "title": title[:80] + ("..." if len(title) > 80 else ""),
+            "year": r["year"],
+            "journal": r["journal"],
+            "design": r["design"],
+            "quality": float(r["quality_score"] or 0),
+            "doi": get("doi") or None,
+            "pmid": (str(get("pmid")).strip() or None) if get("pmid") is not None else None,
+            "screening_status": get("screening_status") or None,
+        })
+        vectors.append(emb)
 
     if not nodes_data:
-        return {"scenario_id": scenario_id, "n_nodes": 0, "n_edges": 0, "n_clusters": 0,
-                "n_total": n_total, "min_similarity": min_similarity,
-                "nodes": [], "edges": [], "clusters": []}
+        return _kg_empty(scenario_id, min_similarity, n_total, k, counts, max_nodes)
 
-    embeddings = np.array([n["emb"] for n in nodes_data])
+    embeddings = np.array(vectors)
     norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
     norms[norms == 0] = 1
     embeddings_norm = embeddings / norms
-    sim_matrix = embeddings_norm @ embeddings_norm.T
+    sim = embeddings_norm @ embeddings_norm.T
 
-    n = len(nodes_data)
-    # Arêtes (vectorisé : on ne garde que le triangle supérieur au-dessus du seuil)
+    knn_idx, knn_w = _kg_neighbours(sim, KG_MAX_K)
+    idx_rows = knn_idx.tolist()
+    w_rows = [[round(float(w), 3) for w in row] for row in knn_w]
+    # The positions are those of the default k, without a floor: the same drawing at every
+    # slider position, so an article does not jump when the number of links changes.
+    pos = _kg_layout(sim, _kg_pairs(idx_rows, w_rows, KG_DEFAULT_K))
+    for nd, (x, y) in zip(nodes_data, pos.tolist(), strict=True):
+        nd["x"] = round(float(x), 4)
+        nd["y"] = round(float(y), 4)
+
+    base = {"version": KG_VERSION, "scenario_id": scenario_id, "layout": "force",
+            "nodes": nodes_data, "_knn": {"k_max": KG_MAX_K, "idx": idx_rows, "w": w_rows},
+            **_kg_counts(n_total, len(nodes_data), counts, max_nodes)}
+    return _kg_select(base, k, min_similarity)
+
+
+def _kg_select(base: dict[str, Any], k: int = KG_DEFAULT_K, min_similarity: float = 0.0) -> dict[str, Any]:
+    """The graph at `k` links per article (and a cosine floor), from a payload carrying its
+    nearest neighbours (`_knn`): the links, each node's degree and weighted degree
+    (`strength`, the sum of its links' cosines), the hub articles by weighted degree. A new
+    dict; the nodes are copies, so the cached payload is never altered. No group yet: every
+    node is in none (-1) until `_kg_overlay` reads the Clusters tab's."""
+    knn = base.get("_knn") or {}
+    k_max = int(knn.get("k_max") or KG_MAX_K)
+    k = max(1, min(int(k), k_max))
+    floor = max(0.0, min(float(min_similarity), 1.0))
+    nodes = [{**nd, "cluster": -1, "degree": 0, "strength": 0.0} for nd in base.get("nodes") or []]
+    pairs = _kg_pairs(knn.get("idx") or [], knn.get("w") or [], k, floor) if nodes else []
+    strength = [0.0] * len(nodes)
     edges = []
-    iu, ju = np.triu_indices(n, k=1)
-    mask = sim_matrix[iu, ju] >= min_similarity
-    for i, j, w in zip(iu[mask], ju[mask], sim_matrix[iu, ju][mask], strict=True):
-        edges.append({
-            "source": nodes_data[int(i)]["id"],
-            "target": nodes_data[int(j)]["id"],
-            "weight": round(float(w), 3),
-        })
+    for i, j, w in pairs:
+        nodes[i]["degree"] += 1
+        nodes[j]["degree"] += 1
+        strength[i] += w
+        strength[j] += w
+        edges.append({"source": nodes[i]["id"], "target": nodes[j]["id"], "weight": round(w, 3)})
+    for nd, s in zip(nodes, strength, strict=True):
+        nd["strength"] = round(s, 3)
+    # Hub articles: the most connected by weighted degree; equal ones in relevance order.
+    hubs = [nodes[i]["id"] for i in sorted(range(len(nodes)), key=lambda i: (-strength[i], i))
+            if strength[i] > 0][:KG_HUBS]
+    out = {key: v for key, v in base.items() if key not in ("nodes", "edges", "clusters")}
+    out.update({"version": KG_VERSION, "k": k, "k_max": k_max, "min_similarity": floor,
+                "n_nodes": len(nodes), "n_edges": len(edges), "n_clusters": 0, "n_ungrouped": len(nodes),
+                "nodes": nodes, "edges": edges, "clusters": [], "hubs": hubs,
+                "groups": {"source": None, "stale": False, "built_at": None}})
+    return out
 
-    # ── Communautés = composantes CONNEXES du graphe affiché ─────────────────
-    # Elles étaient calculées sur un seuil de 0,5 codé en dur, quel que soit le
-    # `min_similarity` de la requête : le curseur du panneau changeait les arêtes
-    # dessinées et ne touchait PAS les communautés qu'il colore et dénombre. Pire, le
-    # parcours était un seul balayage en avant - un voisin déjà numéroté n'absorbait pas
-    # sa propre composante - donc deux articles reliés pouvaient porter deux couleurs.
-    # Une union-find sur les arêtes retenues : la légende décrit ce qui est à l'écran.
-    parent = list(range(n))
 
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+def _kg_apply_status(payload: dict[str, Any], status: dict[int, str | None]) -> None:
+    """Each node's screening status in this review as it is NOW, not when the graph was
+    cached: a decision taken from the graph's panel, or elsewhere, shows at the next read."""
+    for nd in payload.get("nodes") or []:
+        if nd["id"] in status:
+            nd["screening_status"] = status[nd["id"]]
 
-    def _union(a: int, b: int) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
 
-    for i, j in zip(iu[mask], ju[mask], strict=True):
-        _union(int(i), int(j))
-    _root_to_cluster: dict[int, int] = {}
-    cluster_ids = [-1] * n
-    for i in range(n):
-        r = _find(i)
-        if r not in _root_to_cluster:
-            _root_to_cluster[r] = len(_root_to_cluster)
-        cluster_ids[i] = _root_to_cluster[r]
+def _kg_apply_groups(payload: dict[str, Any], membership: list[dict], *,
+                     built_at: str | None = None, stale: bool = False) -> None:
+    """The colours of the graph are the groups of the Clusters tab, read from its cache.
 
-    # Degré (centralité) par nœud
-    degree: dict[int, int] = {nd["id"]: 0 for nd in nodes_data}
-    for e in edges:
-        degree[e["source"]] += 1
-        degree[e["target"]] += 1
-
-    nodes = []
-    for idx, nd in enumerate(nodes_data):
-        title = nd["title"]
-        nodes.append({
-            "id": nd["id"],
-            "title": title[:80] + ("..." if len(title) > 80 else ""),
-            "year": nd["year"],
-            "journal": nd["journal"],
-            "design": nd["design"],
-            "quality": nd["quality"],
-            "cluster": cluster_ids[idx],
-            "degree": degree[nd["id"]],
-        })
-
-    # Résumé des communautés + étiquette thématique
-    from collections import defaultdict
-    members_map: dict[int, list] = defaultdict(list)
-    titles_map: dict[int, list] = defaultdict(list)
-    for idx, nd in enumerate(nodes_data):
-        cid = cluster_ids[idx]
-        members_map[cid].append(nodes[idx])
-        titles_map[cid].append(nd["title"])
-
+    The groups used to be the connected components of the graph: one, on a topical corpus,
+    labelled by the three most frequent title words. Now a node takes the cluster the
+    Clusters tab put it in, under that tab's name and key words. A node the clustering left
+    unclustered (its noise group), did not reach (its cap), or that has no clustering at
+    all is in no group (-1); so is a node whose cluster has no other drawn member: a group
+    of one is not a group. `membership` rows carry `id`, `cid`, `noise`, `name`, `words`."""
+    from collections import Counter
+    nodes = payload.get("nodes") or []
+    drawn = {nd["id"] for nd in nodes}
+    of: dict[int, int] = {}
+    info: dict[int, dict] = {}
+    for m in membership:
+        if m.get("id") not in drawn or m.get("cid") is None or m.get("noise") or int(m["cid"]) < 0:
+            continue
+        cid = int(m["cid"])
+        of[m["id"]] = cid
+        info.setdefault(cid, {"name": m.get("name"), "words": list(m.get("words") or [])})
+    size = Counter(of.values())
+    members: dict[int, list[dict]] = {}
+    for nd in nodes:
+        cid = of.get(nd["id"], -1)
+        nd["cluster"] = cid if size.get(cid, 0) >= 2 else -1
+        if nd["cluster"] >= 0:
+            members.setdefault(cid, []).append(nd)
     clusters = []
-    for cid, members in sorted(members_map.items(), key=lambda x: -len(x[1])):
-        label = _kg_cluster_label(titles_map[cid])
+    for cid, ms in sorted(members.items(), key=lambda x: (-len(x[1]), x[0])):
+        words = [str(w) for w in info[cid]["words"] if w][:3]
         clusters.append({
             "id": cid,
-            "size": len(members),
-            "label": label,
-            "years": sorted(set(m["year"] for m in members if m["year"])),
-            "designs": list(set(m["design"] for m in members if m["design"] and m["design"] != "unknown")),
-            "top_articles": [m["title"] for m in sorted(members, key=lambda x: -x["quality"])[:3]],
+            "size": len(ms),
+            "name": info[cid]["name"] or None,
+            "label": ", ".join(words),
+            "years": sorted({m["year"] for m in ms if m["year"]}),
+            "designs": sorted({m["design"] for m in ms if m["design"] and m["design"] != "unknown"}),
+            "top_articles": [m["title"] for m in sorted(ms, key=lambda x: -x["quality"])[:3]],
         })
+    payload["clusters"] = clusters
+    payload["n_clusters"] = len(clusters)
+    payload["n_ungrouped"] = sum(1 for nd in nodes if nd["cluster"] < 0)
+    payload["groups"] = {"source": "clustering" if membership else None,
+                         "stale": bool(stale) if membership else False,
+                         "built_at": built_at if membership else None}
 
-    return {
-        "scenario_id": scenario_id,
-        "n_nodes": len(nodes),
-        "n_edges": len(edges),
-        "n_clusters": len(clusters),
-        "n_total": n_total,
-        "min_similarity": min_similarity,
-        "nodes": nodes,
-        "edges": edges,
-        "clusters": clusters,
-    }
+
+def _kg_overlay(scenario_id: str, payload: dict[str, Any]) -> None:
+    """What changes without the graph changing, read at every serving: the screening
+    status of the drawn articles and their groups in the Clusters tab's cache (only the
+    drawn ids are read out of it, not its megabytes of points). Never raises: without the
+    database the graph is served as it was computed."""
+    ids = [int(nd["id"]) for nd in payload.get("nodes") or []]
+    if not ids:
+        _kg_apply_groups(payload, [])
+        return
+    from .clustering import _VIZ_COLS, VIZ_CACHE_TTL_S
+    from .scenario_store import is_stale
+    _jc, _at = _VIZ_COLS["clustering"]
+    try:
+        with engine.connect() as conn:
+            status = {int(r[0]): r[1] for r in conn.execute(text(f"""
+                SELECT ars.document_id, {screening_status_sql('d', 'ars')}
+                FROM article_scenarios ars
+                WHERE ars.scenario_id = :sid AND ars.document_id = ANY(:ids)
+            """), {"sid": scenario_id, "ids": ids}).all()}
+            rows = conn.execute(text(f"""
+                SELECT pid AS id, (c->>'cluster_id')::int AS cid,
+                       COALESCE((c->>'is_noise')::boolean, FALSE) AS noise,
+                       c->>'cluster_name' AS name, c->'top_words' AS words,
+                       s.{_at} AS at, s.corpus_moved_at AS moved
+                FROM scenario_settings s
+                CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.{_jc}->'clusters') = 'array'
+                                                             THEN s.{_jc}->'clusters' ELSE '[]'::jsonb END) c
+                CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c->'points') = 'array'
+                                                             THEN c->'points' ELSE '[]'::jsonb END) p
+                CROSS JOIN LATERAL (SELECT CASE WHEN (p->>'id') ~ '^[0-9]+$'
+                                                THEN (p->>'id')::bigint END AS pid) q
+                WHERE s.scenario_id = :sid AND q.pid = ANY(:ids)
+            """), {"sid": scenario_id, "ids": ids}).mappings().all()
+    except Exception as _e:                               # noqa: BLE001 - the graph is still served
+        logger.warning(f"Graphe de similarité {scenario_id}: statut et groupes non lus: {_e}")
+        _kg_apply_groups(payload, [])
+        return
+    _kg_apply_status(payload, status)
+    at = rows[0]["at"] if rows else None
+    if at is not None:
+        from datetime import datetime as _dt, timezone as _tz
+        _ts = at if at.tzinfo else at.replace(tzinfo=_tz.utc)
+        if (_dt.now(_tz.utc) - _ts).total_seconds() >= VIZ_CACHE_TTL_S:
+            rows = []                                     # the Clusters tab would not show it either
+    membership = [{"id": int(r["id"]), "cid": r["cid"], "noise": bool(r["noise"]), "name": r["name"],
+                   "words": r["words"] if isinstance(r["words"], list) else []} for r in rows]
+    _kg_apply_groups(payload, membership,
+                     built_at=at.isoformat() if (rows and at is not None) else None,
+                     stale=bool(rows) and is_stale(at, rows[0]["moved"]))
 
 
 # SQL partagé : un embedding par article, les plus PERTINENTS d'abord. Le tri se faisait
@@ -235,12 +420,13 @@ def _kg_node_sql() -> str:
     # et converti en texte, que pour les `max_nodes` articles retenus : la requête joignait
     # CHAQUE passage de chaque article pertinent et convertissait chacun de leurs vecteurs
     # en texte avant le DISTINCT ON (audit A5-19), 0,62 s sur 12 000 passages en local.
+    # The DOI and the PMID travel with the node: the panel links to the article.
     return f"""
     SELECT top.*, ch.embedding::text AS emb_str
     FROM (
         SELECT * FROM (
             SELECT d.id, d.title, d.year, d.journal, d.study_design, d.quality_score,
-                   d.citation_count, pick.chunk_id,
+                   d.citation_count, d.doi, d.pmid::text AS pmid, pick.chunk_id,
                    {screening_status_sql('d', 'ars')} AS screening_status,
                    ars.rerank_score, ars.similarity_score,
                    COALESCE((d.pico_json->>'study_design'), d.study_design, 'unknown') AS design
@@ -265,7 +451,8 @@ def _kg_node_sql() -> str:
 """
 
 
-def _compute_user_kg(scenario_id: str, max_nodes: int = 400, min_similarity: float = 0.35) -> dict[str, Any]:
+def _compute_user_kg(scenario_id: str, max_nodes: int = KG_DEFAULT_NODES, min_similarity: float = 0.0,
+                     k: int = KG_DEFAULT_K) -> dict[str, Any]:
     """Calcul du knowledge graph d'un scénario utilisateur (un seul endroit, réutilisé
     par l'endpoint ET le précalcul).
 
@@ -276,66 +463,97 @@ def _compute_user_kg(scenario_id: str, max_nodes: int = 400, min_similarity: flo
     « ce corpus n'a pas de graphe », et CHAQUE affichage recalculait tout (5,2 s et
     3,9 Mo sur un scénario de 9 389 articles).
 
-    Les bornes de `max_nodes` et `min_similarity` sont aussi appliquées ICI : la matrice
-    est de taille n × n, et un appelant direct ne doit pas pouvoir la faire exploser."""
+    Les bornes de `max_nodes`, `k` et `min_similarity` sont aussi appliquées ICI : la
+    matrice est de taille n × n, et un appelant direct ne doit pas pouvoir la faire exploser.
+
+    Two statements besides the threshold: the drawn articles, and one count of what the
+    graph does not draw (relevant, drawable, included by hand but not drawable)."""
     max_nodes = max(10, min(int(max_nodes), _KG_MAX_NODES))
     min_similarity = max(0.0, min(float(min_similarity), 1.0))
-    # Le clustering porte sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique OU inclus
+    k = max(1, min(int(k), KG_MAX_K))
+    # Le graphe porte sur le SOUS-ENSEMBLE PERTINENT (≥ seuil sémantique OU inclus
     # manuellement ; jamais les exclus), PAS sur tout le corpus - même définition que
-    # corpus_above et l'Assistant RAG. Sinon les communautés étaient diluées par des
-    # centaines d'articles hors-sujet ramenés par la fédération.
+    # corpus_above et l'Assistant RAG.
     _thr = _get_scenario_threshold(scenario_id)
-    _relevant = " AND " + f"{relevant_gate_tail_sql('d', 'ars', ':thr')}"
+    _gate = relevant_gate_tail_sql('d', 'ars', ':thr')
     sql = _kg_node_sql().format(
         join="JOIN article_scenarios ars ON ars.document_id = d.id",
-        where="ars.scenario_id = :sid" + _relevant,
+        where="ars.scenario_id = :sid AND " + _gate,
     )
     with engine.connect() as conn:
         rows = conn.execute(text(sql), {"sid": scenario_id, "max_nodes": max_nodes, "thr": _thr}).mappings().all()
-        n_total = conn.execute(text(f"""
-            SELECT COUNT(*) FROM literature_document d
-            JOIN article_scenarios ars ON ars.document_id = d.id
-            WHERE ars.scenario_id = :sid
-              AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL
-              AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
-              AND EXISTS (SELECT 1 FROM document_chunk c
-                          WHERE c.document_id = d.id AND c.embedding IS NOT NULL)
-        """), {"sid": scenario_id, "thr": _thr}).scalar() or 0
-    return _build_knowledge_graph(scenario_id, rows, min_similarity, int(n_total))
+        c = conn.execute(text(f"""
+            SELECT COUNT(*) AS relevant,
+                   COUNT(*) FILTER (WHERE drawable) AS drawable,
+                   COUNT(*) FILTER (WHERE included AND NOT drawable) AS included_not_drawable
+            FROM (
+                SELECT (d.abstract IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM document_chunk c
+                            WHERE c.document_id = d.id AND c.embedding IS NOT NULL)) AS drawable,
+                       COALESCE({screening_status_sql('d', 'ars')} = 'included', FALSE) AS included
+                FROM literature_document d
+                JOIN article_scenarios ars ON ars.document_id = d.id
+                WHERE ars.scenario_id = :sid
+                  AND d.is_duplicate IS NOT TRUE
+                  AND {_gate}
+            ) x
+        """), {"sid": scenario_id, "thr": _thr}).mappings().first() or {}
+    counts = {"relevant": int(c.get("relevant") or 0),
+              "included_not_drawable": int(c.get("included_not_drawable") or 0)}
+    return _build_knowledge_graph(scenario_id, rows, min_similarity, int(c.get("drawable") or 0),
+                                  k=k, counts=counts, max_nodes=max_nodes)
 
 
-def _precompute_user_kg(scenario_id: str) -> None:
+def _precompute_user_kg(scenario_id: str, concepts: bool = True) -> None:
     """Précalcule + met en cache (DB) le knowledge graph aux paramètres par défaut, et la
     carte des concepts à partir de ce qui est déjà en base (l'annotation LLM des articles
-    sans concepts est faite par le pipeline complet, qui suit)."""
+    sans concepts est faite par le pipeline complet, qui suit). `concepts=False`: the caller
+    computes the concept map itself right after (the pipeline's step), which computed it
+    twice."""
     try:
         _save_viz_cache(scenario_id, "kg", _compute_user_kg(scenario_id))
     except Exception as _e:
         logger.warning(f"Précalcul KG {scenario_id}: {_e}")
-    _precompute_concept_graph(scenario_id, extract=False)
+    if concepts:
+        _precompute_concept_graph(scenario_id, extract=False)
+
+
+def _kg_cache_usable(cached: dict | None) -> bool:
+    """A cached graph serves every k when it is of this version, carries its neighbours,
+    and describes the current corpus (a graph costs seconds to recompute, never a model)."""
+    return (isinstance(cached, dict) and cached.get("version") == KG_VERSION
+            and isinstance(cached.get("_knn"), dict) and not cached.get("stale"))
 
 
 @app.get("/user-scenarios/{scenario_id}/knowledge-graph")
 def get_user_scenario_knowledge_graph(
     scenario_id: str,
-    # Bornés : `max_nodes` alimente une matrice n × n et une liste d'arêtes en
-    # np.triu_indices(n, 1). Un GET avec max_nodes=20000 allouait des gigaoctets dans
-    # le processus de l'API, et comme la route n'était pas celle qui cache, le travail
-    # était refait à chaque appel.
-    max_nodes: int = Query(400, ge=10, le=_KG_MAX_NODES),
-    min_similarity: float = Query(0.35, ge=0.0, le=1.0),
+    # Bornés : `max_nodes` alimente une matrice n × n. Un GET avec max_nodes=20000
+    # allouait des gigaoctets dans le processus de l'API, et comme la route n'était pas
+    # celle qui cache, le travail était refait à chaque appel.
+    max_nodes: int = Query(KG_DEFAULT_NODES, ge=10, le=_KG_MAX_NODES),
+    # A floor on the links, kept for the callers that sent the old cut-off: a link is one of
+    # an article's k nearest neighbours AND reaches this cosine. 0 by default: no floor.
+    min_similarity: float = Query(0.0, ge=0.0, le=1.0),
+    # Links per article: each article is linked to its k nearest neighbours.
+    k: int = Query(KG_DEFAULT_K, ge=1, le=KG_MAX_K),
 ) -> dict[str, Any]:
-    """Graphe de connaissance d'un scénario utilisateur (réseau de similarité sémantique)."""
+    """Graphe de similarité d'un scénario utilisateur : chaque article relié à ses k plus
+    proches voisins. Le cache (aux `max_nodes` par défaut) sert TOUS les k ; le statut de
+    screening et les groupes de l'onglet Clusters sont relus à chaque appel."""
     _get_user_scenario_or_404(scenario_id)
-    # Cache DB durable aux paramètres par défaut (précalculé par le pipeline/populate).
-    _default = (max_nodes == 400 and abs(min_similarity - 0.35) < 1e-6)
-    if _default:
-        _db = _load_viz_cache(scenario_id, "kg")
-        if _db:
-            return _db
-    kg = _compute_user_kg(scenario_id, max_nodes, min_similarity)
-    if _default:
-        _save_viz_cache(scenario_id, "kg", kg)
+    base = None
+    if max_nodes == KG_DEFAULT_NODES:
+        cached = _load_viz_cache(scenario_id, "kg")
+        if _kg_cache_usable(cached):
+            base = cached
+    if base is None:
+        base = _compute_user_kg(scenario_id, max_nodes)
+        if max_nodes == KG_DEFAULT_NODES:
+            _save_viz_cache(scenario_id, "kg", base)
+    kg = _kg_select(base, k, min_similarity)
+    kg.pop("_knn", None)                     # the neighbours behind every k stay in the cache
+    _kg_overlay(scenario_id, kg)
     return kg
 
 
@@ -504,13 +722,17 @@ def _concept_key(label: str) -> str:
     return " ".join(_singularise(w) for w in s.split(" ") if w)
 
 
-def _best_label(key, votes: dict, fallback: dict) -> dict:
+def _best_label(key, votes: dict, fallback: dict, merged_votes: dict | None = None) -> dict:
     """La graphie la PLUS EMPLOYÉE pour ce concept, à égalité la plus courte.
 
     Départage déterministe (fréquence, longueur, ordre alphabétique) : deux calculs du
     même corpus doivent donner exactement le même graphe, sinon les copies d'écran d'une
-    présentation ne correspondent plus à ce qui s'affiche."""
-    c = votes.get(key)
+    présentation ne correspondent plus à ce qui s'affiche.
+
+    `merged_votes`: the spellings of the keys a reviewer merged into this concept
+    (`apply_synonyms`), read only when no article names the concept itself, as the concept
+    table's reads do (`concept_table.BEST_LABEL_SQL`)."""
+    c = votes.get(key) or (merged_votes or {}).get(key)
     if not c:
         return fallback.get(key, {"en": key[1], "fr": key[1]})
     en, fr = sorted(c.items(), key=lambda kv: (-kv[1], len(kv[0][0]), kv[0][0]))[0][0]
@@ -522,19 +744,32 @@ def _iso2(code: Any) -> str | None:
     return s if re.fullmatch(r"[A-Z]{2}", s) and s not in ("NA", "XX", "ZZ") else None
 
 
+#: Where a concept of an article comes from: the AI annotation (`concepts_json`), the
+#: structured fields (country, study design, setting), or the author keywords. Stored with
+#: each row of the concept table (api/concept_table.py).
+CONCEPT_SOURCES = ("annotation", "fields", "keywords")
+
+
 def _article_concepts(row: dict) -> list[tuple[str, str, dict]]:
     """Concepts typés d'un article : (type, clé, libellés {en, fr}). Combine les concepts
     normalisés par le LLM (`concepts_json`), les champs structurés (pays, devis, cadre) et
     les mots-clés. Pur."""
-    out: dict[tuple[str, str], dict] = {}
+    return [(t, k, lab) for t, k, lab, _src in _article_concepts_sourced(row)]
 
-    def add(t: str, en: str | None, fr: str | None = None):
+
+def _article_concepts_sourced(row: dict) -> list[tuple[str, str, dict, str]]:
+    """`_article_concepts` with the source of each concept (CONCEPT_SOURCES): the one
+    reading of an article's concepts, for the map and for the concept table. The first
+    source to name a concept keeps it, the annotation first. Pure."""
+    out: dict[tuple[str, str], tuple[dict, str]] = {}
+
+    def add(t: str, en: str | None, fr: str | None = None, source: str = "annotation"):
         if t not in CONCEPT_TYPES:
             return
         key = (en or "").strip() if t == "place" else _concept_key(en or "")   # a place IS its ISO2 code
         if not key or len(key) < 2 or len(key) > 60:
             return
-        out.setdefault((t, key), {"en": (en or "").strip(), "fr": (fr or en or "").strip()})
+        out.setdefault((t, key), ({"en": (en or "").strip(), "fr": (fr or en or "").strip()}, source))
 
     cj = row.get("concepts_json")
     if isinstance(cj, str):
@@ -573,14 +808,14 @@ def _article_concepts(row: dict) -> list[tuple[str, str, dict]]:
     for code in (row.get("country"), mj.get("country")):
         c2 = _iso2(code)
         if c2:
-            add("place", c2, c2)
+            add("place", c2, c2, "fields")
     design = (_normalise_design(pj.get("study_design")) or _normalise_design(mj.get("study_type"))
               or _normalise_design(row.get("study_design")))
     if design:
-        add("design", _DESIGN_LABELS[design]["en"], _DESIGN_LABELS[design]["fr"])
+        add("design", _DESIGN_LABELS[design]["en"], _DESIGN_LABELS[design]["fr"], "fields")
     setting = str(mj.get("setting") or "").strip().lower().replace(" ", "_")
     if setting in _SETTING_LABELS:
-        add("setting", _SETTING_LABELS[setting]["en"], _SETTING_LABELS[setting]["fr"])
+        add("setting", _SETTING_LABELS[setting]["en"], _SETTING_LABELS[setting]["fr"], "fields")
 
     kw = row.get("keywords")
     if isinstance(kw, list):
@@ -592,16 +827,27 @@ def _article_concepts(row: dict) -> list[tuple[str, str, dict]]:
         term = re.sub(r"\s+", " ", p.strip().strip("*").lower())
         if not term or term in _TOPIC_STOP or len(term) < 3 or len(term.split()) > 4:
             continue
-        add("topic", term, term)
+        add("topic", term, term, "keywords")
         n_topics += 1
         if n_topics >= 8:
             break
-    return [(t, k, lab) for (t, k), lab in out.items()]
+    return [(t, k, lab, src) for (t, k), (lab, src) in out.items()]
+
+
+def apply_synonyms(concepts: list[tuple[str, str, dict]],
+                   synonyms: dict[tuple[str, str], str] | None) -> list[tuple[str, str, dict, bool]]:
+    """An article's concepts (`_article_concepts`) as a scenario reads them: each key a
+    reviewer merged is read as its target (api/concept_table.py, `scenario_synonyms`).
+    (type, key, labels, own): `own` is false for a merged key, whose spelling names the
+    target only when nothing else does. Pure."""
+    syn = synonyms or {}
+    return [(t, syn.get((t, k), k), lab, (t, k) not in syn) for t, k, lab in concepts]
 
 
 def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int | None = None,
                          n_total: int | None = None,
-                         full_articles: bool = False) -> dict[str, Any]:
+                         full_articles: bool = False,
+                         synonyms: dict[tuple[str, str], str] | None = None) -> dict[str, Any]:
     """Construit la carte des concepts à partir des lignes d'articles (pur, testé hors base).
 
     `rows` : dicts {id, title, year, quality, doi, pmid, country, study_design, pico_json,
@@ -612,8 +858,17 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     d'affichage. Réservé à l'EXPORT : la charge utile servie à l'interface reste plafonnée
     (elle ne sert qu'à peupler un panneau), mais un fichier exporté qui s'arrêterait à 40
     articles sur un concept qui en compte 1 200 serait un échantillon silencieux, ce que ce
-    projet n'autorise nulle part."""
+    projet n'autorise nulle part.
+
+    `synonyms`: the scenario's merges ({(type, from_key): to_key}, `apply_synonyms`): a
+    merged key is counted as its target, as in every read of the concept table.
+
+    The gaps are those of the one rule of the application (`concept_gaps.is_gap`), among
+    the subjects, exposures and interventions drawn against the outcomes drawn, checked
+    against the titles and abstracts read here."""
     from collections import Counter, defaultdict
+
+    from .concept_gaps import is_gap  # lazy: concept_gaps is loaded after this module
 
     n_articles = len(rows)
     n_total = n_articles if n_total is None else int(n_total)
@@ -628,6 +883,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     # celui du premier article rencontré : un nœud « arterial calcification » qui
     # s'afficherait « arterial calcifications » aurait l'air d'un bug.
     label_votes: dict[tuple[str, str], Counter] = {}
+    merged_votes: dict[tuple[str, str], Counter] = {}
     labels: dict[tuple[str, str], dict] = {}
     count: Counter = Counter()
     n_with_concepts = 0
@@ -638,10 +894,10 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
         if any(t in _LLM_CONCEPT_TYPES and t != "place" for t, _, _ in cs):
             n_with_concepts += 1
         keys = set()
-        for t, k, lab in cs:
+        for t, k, lab, own in apply_synonyms(cs, synonyms):
             keys.add((t, k))
             labels.setdefault((t, k), lab)
-            label_votes.setdefault((t, k), Counter())[
+            (label_votes if own else merged_votes).setdefault((t, k), Counter())[
                 (str(lab.get("en") or ""), str(lab.get("fr") or ""))] += 1
         per_article[int(r["id"])] = keys
         count.update(keys)
@@ -669,6 +925,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     edge_w: Counter = Counter()
     edge_articles: dict[tuple[int, int], list[int]] = defaultdict(list)
     triple_c: Counter = Counter()
+    triple_articles: dict[tuple[int, int, int], list[int]] = defaultdict(list)
     pair_c: Counter = Counter()      # co-occurrences toutes paires (pour les lacunes)
     subj_types = {"pathogen", "host", "population", "vector"}
     rel_types = {"exposure", "intervention", "vector"}
@@ -697,13 +954,14 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
                     continue
                 for o in obj:
                     triple_c[(s, x, o)] += 1
+                    triple_articles[(s, x, o)].append(aid)
 
     nodes = []
     for k in chosen:
         i = node_id[k]
         arts = node_articles.get(i, [])
         nodes.append({
-            "id": i, "type": k[0], "label": _best_label(k, label_votes, labels),
+            "id": i, "type": k[0], "label": _best_label(k, label_votes, labels, merged_votes),
             "count": len(arts), "new_count": int(node_new.get(i, 0)),
             "articles": list(arts) if full_articles else arts[:ARTICLES_PER_NODE],
             # Combien la charge utile en transporte réellement : « Tout afficher » sur un
@@ -723,11 +981,16 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
         if len(edges) >= 200:
             break
 
-    triples = [{"nodes": list(t), "count": int(c)} for t, c in triple_c.most_common(8)
-               if c >= (1 if small else 2)]
+    # A chain carries its papers, as a link does: "pathogen > exposure > outcome, 14" led
+    # nowhere (audit of 5 November 2026).
+    triples = [{"nodes": list(t), "count": int(c),
+                "articles": triple_articles[t][:ARTICLES_PER_EDGE],
+                "articles_listed": min(len(triple_articles[t]), ARTICLES_PER_EDGE)}
+               for t, c in triple_c.most_common(8) if c >= (1 if small else 2)]
 
     # Lacunes : sujets × issues et expositions/interventions × issues les plus documentés,
-    # sans aucun article commun - classées par « attente » (produit des tailles).
+    # sans aucun article commun - classées par « attente » (produit des tailles). The rule
+    # is the application's one (`is_gap`); the text check below is its `mentioned` clause.
     by_type: dict[str, list[dict]] = defaultdict(list)
     for n in nodes:
         by_type[n["type"]].append(n)
@@ -740,7 +1003,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     for a in lefts:
         for o in outcomes:
             i, j = sorted((a["id"], o["id"]))
-            if pair_c.get((i, j), 0) == 0 and a["count"] >= 2 and o["count"] >= 2:
+            if is_gap(a["count"], o["count"], pair_c.get((i, j), 0)):
                 gaps.append({"nodes": [a["id"], o["id"]], "expected": a["count"] * o["count"]})
     gaps.sort(key=lambda g: -g["expected"])
     # ── Une lacune VÉRIFIÉE contre le texte, pas contre l'index ──────────────
@@ -766,7 +1029,7 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
     _verified = []
     for g in gaps:
         _a, _o = g["nodes"]
-        if _mentions_both(_a, _o):
+        if not is_gap(_by_id[_a]["count"], _by_id[_o]["count"], 0, mentioned=int(_mentions_both(_a, _o))):
             continue                      # lacune de l'index, pas de la littérature
         # Ce sur quoi la lacune repose, dit avec elle : un index de N concepts par
         # article, plus une vérification sur les titres et résumés lus.
@@ -782,6 +1045,8 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
         referenced.update(n["articles"])
     for e in edges:
         referenced.update(e["articles"])
+    for tr in triples:
+        referenced.update(tr["articles"])
     articles = {}
     for r in rows:
         aid = int(r["id"])
@@ -833,24 +1098,30 @@ def _build_concept_graph(rows: list[dict], *, max_nodes: int = 60, min_edge: int
 # articles, lus dans les mêmes colonnes que la carte (concepts_json et champs
 # structurés), sans appel au modèle.
 
-def concept_index(rows: list[dict]) -> dict[tuple[str, str], dict[str, Any]]:
+def concept_index(rows: list[dict],
+                  synonyms: dict[tuple[str, str], str] | None = None) -> dict[tuple[str, str], dict[str, Any]]:
     """{(type, clé): {type, key, label, articles}} pour TOUS les concepts des lignes. Pur.
 
     Les articles suivent l'ordre des lignes (la pertinence) ; le libellé est la graphie
-    la plus employée, comme sur la carte, pour qu'un concept s'y lise de la même façon."""
+    la plus employée, comme sur la carte, pour qu'un concept s'y lise de la même façon.
+    `synonyms`: the scenario's merges, as on the map (`apply_synonyms`); an article
+    carrying two keys of one merged concept is listed once under it."""
     from collections import Counter
 
     votes: dict[tuple[str, str], Counter] = {}
+    merged_votes: dict[tuple[str, str], Counter] = {}
     labels: dict[tuple[str, str], dict] = {}
     arts: dict[tuple[str, str], list[int]] = {}
     for r in rows:
         aid = int(r["id"])
-        for t, k, lab in _article_concepts(r):
+        for t, k, lab, own in apply_synonyms(_article_concepts(r), synonyms):
             labels.setdefault((t, k), lab)
-            votes.setdefault((t, k), Counter())[
+            (votes if own else merged_votes).setdefault((t, k), Counter())[
                 (str(lab.get("en") or ""), str(lab.get("fr") or ""))] += 1
-            arts.setdefault((t, k), []).append(aid)
-    return {key: {"type": key[0], "key": key[1], "label": _best_label(key, votes, labels),
+            ids = arts.setdefault((t, k), [])
+            if not ids or ids[-1] != aid:
+                ids.append(aid)
+    return {key: {"type": key[0], "key": key[1], "label": _best_label(key, votes, labels, merged_votes),
                   "articles": ids}
             for key, ids in arts.items()}
 
@@ -883,7 +1154,8 @@ def parse_concept_refs(parts: list[str] | None) -> list[tuple[str, str]]:
 def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None = None,
                     mode: str = "any", exclude_types: set[str] | None = None,
                     min_count: int = 1,
-                    exclude: list[tuple[str, str]] | None = None) -> dict[str, Any]:
+                    exclude: list[tuple[str, str]] | None = None,
+                    synonyms: dict[tuple[str, str], str] | None = None) -> dict[str, Any]:
     """Les articles derrière une sélection de concepts, résolue sur l'index COMPLET. Pur.
 
     Deux façons de sélectionner :
@@ -896,8 +1168,16 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
         Ni le plafond de noeuds ni les quatorze par type n'y entrent : ce sont des
         coupes d'affichage, pas des choix.
 
+    `synonyms`: the scenario's merges: a concept named by a merged key is its target.
+
     Renvoie {ids, labels, missing, n_concepts, n_with_concepts, description}."""
-    index = concept_index(rows)
+    syn = synonyms or {}
+
+    def _key(t: str, lab: str) -> tuple[str, str]:
+        tk = concept_index_key(t, lab)
+        return tk[0], syn.get(tk, tk[1])
+
+    index = concept_index(rows, syn)
     n_with = sum(1 for r in rows
                  if any(t in _LLM_CONCEPT_TYPES and t != "place" for t, _, _ in _article_concepts(r)))
     if concepts:
@@ -905,7 +1185,7 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
         labels: list[str] = []
         missing: list[str] = []
         for t, lab in concepts:
-            entry = index.get(concept_index_key(t, lab))
+            entry = index.get(_key(t, lab))
             if entry is None:
                 missing.append(f"{t}:{lab}")
                 continue
@@ -919,7 +1199,7 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
                 "description": (" OU " if mode == "any" else " ET ").join(labels)}
 
     hidden = {str(t).strip().lower() for t in (exclude_types or set()) if str(t).strip()}
-    removed = {concept_index_key(t, lab) for t, lab in (exclude or [])}
+    removed = {_key(t, lab) for t, lab in (exclude or [])}
     floor = max(1, int(min_count or 1))
     kept = [e for key, e in index.items()
             if e["type"] not in hidden and len(e["articles"]) >= floor and key not in removed]
@@ -941,14 +1221,18 @@ def select_concepts(rows: list[dict], *, concepts: list[tuple[str, str]] | None 
 # Construit à l'appel : la porte lit l'interrupteur du cross-encoder, et une constante
 # de module l'aurait figée à l'import.
 def _concept_scope_sql() -> str:
-    """The articles the concept map reads: the relevant ones with an abstract. The FROM and
-    WHERE of `_concept_rows_sql`, written once for it, the to-do and the reset."""
+    """The articles the concept map reads: every relevant one. The FROM and WHERE of
+    `_concept_rows_sql`, written once for it, the to-do and the reset.
+
+    It required an abstract, so the papers a reviewer included by hand without one (the
+    relevant gate takes them, `relevant_gate_sql`) never appeared on the map, although
+    their structured fields and their PICO, when the extraction read their full text,
+    carry concepts. The gate already leaves out every other paper without an abstract."""
     return f"""
     FROM literature_document d
     JOIN article_scenarios ars ON ars.document_id = d.id
     WHERE ars.scenario_id = :sid
       AND d.is_duplicate IS NOT TRUE
-      AND d.abstract IS NOT NULL
       AND {relevant_gate_tail_sql('d', 'ars', ':thr')}
 """
 
@@ -994,29 +1278,9 @@ def _concept_rows(scenario_id: str) -> tuple[list[dict], int]:
         rows = [dict(r) for r in conn.execute(text(_concept_rows_sql()),
                                               {"sid": scenario_id, "thr": thr,
                                                "cap": _cap}).mappings().all()]
-        n_total = conn.execute(text(
-            "SELECT COUNT(*) FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id "
-            "WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE AND d.abstract IS NOT NULL "
-            "AND " + f"{relevant_gate_tail_sql('d', 'ars', ':thr')}"
-        ), {"sid": scenario_id, "thr": thr}).scalar() or 0
+        n_total = conn.execute(text(f"SELECT COUNT(*) {_concept_scope_sql()}"),
+                               {"sid": scenario_id, "thr": thr}).scalar() or 0
     return rows, int(n_total)
-
-
-def _concepts_textless_count(scenario_id: str) -> int:
-    """Articles pertinents sans aucun texte (ni résumé, donc ni PICO) et sans concepts : aucun
-    passage ne peut les annoter. Ils sortaient de la carte ET de son dénominateur, si bien que
-    « tout est annoté » pouvait se lire sur un corpus dont une partie n'avait jamais été lue."""
-    try:
-        thr = _get_scenario_threshold(scenario_id)
-        with engine.connect() as conn:
-            return int(conn.execute(text(
-                "SELECT COUNT(*) FROM literature_document d JOIN article_scenarios ars ON ars.document_id = d.id "
-                "WHERE ars.scenario_id = :sid AND d.is_duplicate IS NOT TRUE AND d.abstract IS NULL "
-                "AND d.concepts_json IS NULL AND " + f"{relevant_gate_tail_sql('d', 'ars', ':thr')}"
-            ), {"sid": scenario_id, "thr": thr}).scalar() or 0)
-    except Exception as e:                                       # noqa: BLE001 - a count never breaks the map
-        logger.warning(f"concepts textless count {scenario_id}: {e}")
-        return 0
 
 
 def _compute_concept_graph(scenario_id: str) -> dict[str, Any]:
@@ -1024,13 +1288,18 @@ def _compute_concept_graph(scenario_id: str) -> dict[str, Any]:
 
     Elle dit aussi où en est l'annotation : `n_missing_concepts` articles qu'un passage peut
     encore annoter, `n_unannotatable` qu'aucun ne peut (dont `n_concepts_given_up` après
-    CONCEPTS_MAX_ATTEMPTS échecs, que l'on peut rendre, et `n_without_text`, sans aucun texte)."""
+    CONCEPTS_MAX_ATTEMPTS échecs, que l'on peut rendre, et `n_without_text`, sans aucun texte).
+    The scenario's synonym merges apply (`concept_table.scenario_synonyms`)."""
+    from .concept_table import scenario_synonyms  # lazy: concept_table is loaded after this module
     rows, n_total = _concept_rows(scenario_id)
-    n_textless = _concepts_textless_count(scenario_id)
-    payload = _build_concept_graph(rows, n_total=n_total + n_textless)
+    # The papers without any text are in `rows` now (the scope takes the hand-included
+    # papers without an abstract), and `n_unannotatable` counts them already: adding the
+    # separate count again would count them twice.
+    n_textless = sum(1 for r in rows if not r.get("abstract") and not r.get("concepts_json")
+                     and not isinstance(r.get("pico_json"), dict))
+    payload = _build_concept_graph(rows, n_total=n_total, synonyms=scenario_synonyms(scenario_id))
     payload["scenario_id"] = scenario_id
     payload["n_without_text"] = n_textless
-    payload["n_unannotatable"] = int(payload.get("n_unannotatable") or 0) + n_textless
     payload["n_concepts_given_up"] = sum(1 for r in rows if not r.get("concepts_json")
                                          and int(r.get("concepts_attempts") or 0) >= CONCEPTS_MAX_ATTEMPTS)
     return payload
@@ -1193,7 +1462,30 @@ def _concepts_ask(client, batch: list[dict], watch: ProviderWatch, split: bool =
 _concept_pass_state: dict[str, dict[str, Any]] = {}
 
 
+#: The scenarios whose concept pass is running in this process. The pass was guarded only
+#: when started from the button (`_start_concept_enrichment`); the pipeline and the rebuild
+#: called it directly, so two passes could annotate the same papers and pay twice (audit of
+#: 5 November 2026). Every caller now goes through the guard below.
+_concept_pass_lock = threading.Lock()
+_concept_pass_running: set[str] = set()
+
+
 def _extract_concepts_for_scenario(scenario_id: str, max_articles: int | None = None) -> int:
+    """`_extract_concepts_unguarded`, at most once at a time per scenario: a second caller
+    returns 0 at once rather than paying for the same articles."""
+    with _concept_pass_lock:
+        if scenario_id in _concept_pass_running:
+            logger.info(f"Concepts {scenario_id}: a pass is already running, not started twice.")
+            return 0
+        _concept_pass_running.add(scenario_id)
+    try:
+        return _extract_concepts_unguarded(scenario_id, max_articles)
+    finally:
+        with _concept_pass_lock:
+            _concept_pass_running.discard(scenario_id)
+
+
+def _extract_concepts_unguarded(scenario_id: str, max_articles: int | None = None) -> int:
     """Normalise par le LLM les concepts des articles pertinents qui n'en ont pas encore
     (`concepts_json`), une fois pour toutes - les autres scénarios les réutilisent.
     Renvoie le nombre d'articles annotés. Sans clé OpenAI : 0, sans erreur. Ne lance aucun
@@ -1306,7 +1598,9 @@ def _precompute_concept_graph(scenario_id: str, extract: bool = True) -> dict[st
 
 def _start_concept_enrichment(scenario_id: str) -> bool:
     """Lance en arrière-plan (une fois par scénario à la fois) l'annotation LLM puis la
-    reconstruction du cache. Renvoie True si un job a démarré ou tourne déjà."""
+    reconstruction du cache. Renvoie True si un job a démarré ou tourne déjà. At its end,
+    while it still counts as running, the scenario's request is settled
+    (`_settle_concept_request`): cleared when nothing is left, otherwise dated for its resume."""
     if not os.getenv("OPENAI_API_KEY"):
         return False
     with _concept_jobs_lock:
@@ -1316,13 +1610,209 @@ def _start_concept_enrichment(scenario_id: str) -> bool:
 
     def _run():
         try:
+            before = _concept_pass_state.get(scenario_id)
             _precompute_concept_graph(scenario_id, extract=True)
+            after = _concept_pass_state.get(scenario_id)
+            # The state of THIS pass, or none when the guard gave way to a pass already
+            # running (the pipeline's): then nothing was annotated here.
+            _settle_concept_request(scenario_id, after if after is not before else None)
         finally:
             with _concept_jobs_lock:
                 _concept_jobs_running.discard(scenario_id)
 
     threading.Thread(target=_run, daemon=True, name=f"concepts-{scenario_id}").start()
     return True
+
+
+# ── The annotation someone asked for is carried to its end ───────────────────
+# The pass the button starts lived in memory only: a deploy, the daily cost ceiling or a
+# provider outage stopped it, and the rest waited for a second click (audit of 5 November
+# 2026, as the full extraction did before it). The request is now written on the scenario
+# (`scenario_settings.concept_request`) and the background worker starts it again once its
+# cause lifts (`resume_requested_concept_passes`), with the extraction's rules and their pure
+# helpers (`api/extraction.py`): after midnight in Geneva for the ceiling, at every look for
+# the brake, after a wait doubled at each resume that annotated nothing otherwise, and about a
+# minute after a restart. A resume pays only what is left: the articles without concepts that
+# can still be annotated (three failed attempts give an article up). The record goes when
+# nothing is left; it stays, `gave_up`, after EXTRACTION_MAX_RESUMES resumes in a row that
+# annotated nothing, until the next click. Not with an operational cap on the pass
+# (`CONCEPT_MAX_ARTICLES`): resuming it would lift the cap batch after batch.
+
+#: How often the background worker looks for requests to resume (its cycle is 30 s).
+CONCEPT_RESUME_EVERY_S = 60
+_concept_resume_last = [time.time()]
+
+
+def _concept_request_persistable() -> bool:
+    return int(CONCEPT_MAX_ARTICLES or 0) <= 0
+
+
+def _load_concept_request(scenario_id: str) -> dict | None:
+    """The scenario's unfinished annotation request, or None. Never raises."""
+    try:
+        with engine.connect() as conn:
+            rec = conn.execute(text("SELECT concept_request FROM scenario_settings WHERE scenario_id = :sid"),
+                               {"sid": scenario_id}).scalar()
+        return rec if isinstance(rec, dict) else None
+    except Exception as e:                                   # noqa: BLE001 - read as none
+        logger.warning(f"concept request {scenario_id}: unreadable ({e})")
+        return None
+
+
+def _store_concept_request(scenario_id: str, rec: dict | None) -> None:
+    """Write the record, or clear it (None). Never raises."""
+    try:
+        with engine.begin() as conn:
+            if rec is None:
+                conn.execute(text("UPDATE scenario_settings SET concept_request = NULL WHERE scenario_id = :sid"),
+                             {"sid": scenario_id})
+            else:
+                conn.execute(text(
+                    "INSERT INTO scenario_settings (scenario_id, concept_request) VALUES (:sid, CAST(:j AS jsonb)) "
+                    "ON CONFLICT (scenario_id) DO UPDATE SET concept_request = EXCLUDED.concept_request"),
+                    {"sid": scenario_id, "j": json.dumps(rec, ensure_ascii=False, default=str)})
+    except Exception as e:                                   # noqa: BLE001 - never blocking
+        logger.warning(f"concept request {scenario_id}: not written ({e})")
+
+
+def _record_concept_request(scenario_id: str, mode: str, stop: str | None = None,
+                            reason: str | None = None) -> dict | None:
+    """Write the request and the outcome of its start. `mode`: `new` (someone asked: a fresh
+    record, a request that had given up starts over) or `resume` (the worker started it
+    again: one more resume when a pass did start). `stop`: None for a pass started, else why
+    none could start. None, and nothing written, under an operational cap."""
+    if not _concept_request_persistable():
+        return None
+    from .extraction import _now_utc, _resume_at       # lazy: extraction is loaded after this module
+    rec = (_load_concept_request(scenario_id) if mode == "resume" else None) or {
+        "requested_at": _now_utc().isoformat()}
+    resumes = int(rec.get("resumes") or 0) if mode == "resume" else 0
+    if mode == "resume" and stop is None:
+        resumes += 1
+    rec.update({"resumes": resumes, "stop": stop, "reason": str(reason)[:300] if reason else None,
+                "gave_up": False, "resume_at": _resume_at(stop, resumes)})
+    _store_concept_request(scenario_id, rec)
+    return rec
+
+
+def _concepts_remaining(scenario_id: str) -> int:
+    """How many articles a pass would annotate now (`_concepts_todo`, counted in the
+    database). Raises on a database error."""
+    thr = _get_scenario_threshold(scenario_id)
+    todo_where = f"AND {_concepts_missing_sql('d')} AND {concepts_annotatable_sql('d')} {_within_graph_cap_sql()}"
+    with engine.connect() as conn:
+        return int(conn.execute(text(f"SELECT COUNT(*) FROM ({_concept_rows_sql(todo_where)}) q"),
+                                {"sid": scenario_id, "thr": thr, "cap": None,
+                                 "graph_cap": CONCEPT_GRAPH_MAX_ARTICLES}).scalar() or 0)
+
+
+def _settle_concept_request(scenario_id: str, state: dict | None) -> None:
+    """At the end of a pass started for the request, what becomes of it: cleared when nothing
+    is left to annotate; otherwise kept, with why the pass stopped (`stop`), what is left
+    (`remaining`) and when it resumes (`resume_at`). `state`: the pass's
+    `_concept_pass_state`, or None when no pass ran here (one was already running): then the
+    worker looks again at its next look, and no resume is counted. Never raises."""
+    try:
+        rec = _load_concept_request(scenario_id)
+        if rec is None:
+            return
+        remaining = _concepts_remaining(scenario_id)
+        if remaining <= 0:
+            _store_concept_request(scenario_id, None)
+            logger.info(f"concepts {scenario_id}: request complete, nothing left to annotate")
+            return
+        from .extraction import (_STOPS_THAT_LIFT, EXTRACTION_MAX_RESUMES, _now_utc,  # lazy, see above
+                                 _resume_at, _stop_of)
+        if state is None:
+            rec.update({"remaining": remaining, "resume_at": None})
+            _store_concept_request(scenario_id, rec)
+            return
+        done = int(state.get("annotated") or 0)
+        stop = _stop_of(state.get("reason"))
+        resumes = 0 if done > 0 else int(rec.get("resumes") or 0)
+        gave_up = done <= 0 and resumes >= EXTRACTION_MAX_RESUMES and stop not in _STOPS_THAT_LIFT
+        rec.update({"stop": stop, "reason": str(state.get("reason") or "")[:300] or None,
+                    "remaining": remaining, "resumes": resumes, "gave_up": gave_up,
+                    "resume_at": None if gave_up else _resume_at(stop, resumes),
+                    "stopped_at": _now_utc().isoformat()})
+        _store_concept_request(scenario_id, rec)
+        logger.info(f"concepts {scenario_id}: {remaining} articles left ({stop}); "
+                    + ("gave up resuming by itself" if gave_up else f"resumes at {rec['resume_at'] or 'the next look'}"))
+    except Exception as e:                                   # noqa: BLE001 - the pass is over
+        logger.warning(f"concepts {scenario_id}: request not settled ({e})")
+
+
+def concept_request_view(rec: dict | None) -> dict | None:
+    """What the page reads of a request: None when there is none. Pure."""
+    if not isinstance(rec, dict):
+        return None
+    return {"requested_at": rec.get("requested_at"), "stop": rec.get("stop"), "reason": rec.get("reason"),
+            "resume_at": rec.get("resume_at"), "remaining": rec.get("remaining"),
+            "resumes": int(rec.get("resumes") or 0), "gave_up": bool(rec.get("gave_up"))}
+
+
+def resume_requested_concept_passes(force: bool = False) -> dict[str, int]:
+    """Start again the annotation requests a pass left unfinished, once they are due
+    (`resume_at`, None being "now"): the background worker calls it every cycle, and it looks
+    at most once per CONCEPT_RESUME_EVERY_S (`force`: the tests). A request whose scenario is
+    gone is cleared; one that gave up waits for a click; one whose scenario runs a pass waits
+    for its end. A start that cannot call (the ceiling, the brake, an outage) writes when to
+    look again, and counts no resume. Never raises; returns the counts."""
+    out = {"requests": 0, "started": 0, "waiting": 0, "cleared": 0}
+    if not force and time.time() - _concept_resume_last[0] < CONCEPT_RESUME_EVERY_S:
+        return out
+    _concept_resume_last[0] = time.time()
+    if not os.getenv("OPENAI_API_KEY"):
+        return out
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT scenario_id, concept_request FROM scenario_settings "
+                                     "WHERE concept_request IS NOT NULL")).all()
+    except Exception as e:                                   # noqa: BLE001 - the next look
+        logger.warning(f"resume_requested_concept_passes: {e}")
+        return out
+    from fastapi import HTTPException
+    from .extraction import _now_utc, _request_when, _stop_of    # lazy, see above
+    now = _now_utc()
+    for sid, rec in rows:
+        sid = str(sid)
+        if not isinstance(rec, dict) or rec.get("gave_up"):
+            continue
+        out["requests"] += 1
+        if sid in _concept_jobs_running or sid in _concept_pass_running:
+            continue
+        due = _request_when(rec.get("resume_at"))
+        if due is not None and due > now:
+            out["waiting"] += 1
+            continue
+        try:
+            _get_user_scenario_or_404(sid)
+        except HTTPException:
+            _store_concept_request(sid, None)
+            out["cleared"] += 1
+            continue
+        except Exception as e:                               # noqa: BLE001 - the next look
+            logger.warning(f"resume_requested_concept_passes {sid}: {e}")
+            continue
+        try:
+            probe = ProviderWatch(cooldown=_openai_pause_reason)
+            if probe.preflight("concepts"):
+                rec.update({"stop": _stop_of(probe.reason), "reason": str(probe.reason)[:300]})
+                from .extraction import _resume_at        # lazy, see above
+                rec["resume_at"] = _resume_at(rec["stop"], int(rec.get("resumes") or 0))
+                _store_concept_request(sid, rec)
+                out["waiting"] += 1
+                continue
+            _record_concept_request(sid, "resume")
+            if _start_concept_enrichment(sid):
+                out["started"] += 1
+                logger.info(f"concepts {sid}: request resumed (last stop: {rec.get('stop') or 'cut by a restart'}, "
+                            f"{rec.get('remaining')} left)")
+            else:
+                out["waiting"] += 1
+        except Exception as e:                               # noqa: BLE001 - one scenario never stops the others
+            logger.warning(f"resume_requested_concept_passes {sid}: {e}")
+    return out
 
 
 def get_user_scenario_concept_graph_payload(scenario_id: str, refresh: bool = False) -> dict[str, Any]:
@@ -1339,11 +1829,13 @@ def get_user_scenario_concept_graph_payload(scenario_id: str, refresh: bool = Fa
         if cached and cached.get("kind") == "concepts" and cached.get("version") == CONCEPTS_VERSION:
             cached["enriching"] = scenario_id in _concept_jobs_running
             cached["annotation"] = _concept_pass_state.get(scenario_id)
+            cached["request"] = concept_request_view(_load_concept_request(scenario_id))
             return cached
     payload = _compute_concept_graph(scenario_id)
     _save_viz_cache(scenario_id, "concepts", payload)
     payload["enriching"] = scenario_id in _concept_jobs_running
     payload["annotation"] = _concept_pass_state.get(scenario_id)
+    payload["request"] = concept_request_view(_load_concept_request(scenario_id))
     return payload
 
 
@@ -1371,13 +1863,20 @@ def annotate_user_scenario_concepts(scenario_id: str, retry_given_up: bool = Fal
     if not os.getenv("OPENAI_API_KEY"):
         out: dict[str, Any] = {"status": "no_llm"}
     else:
+        # The request is written before the pass starts, and carried to its end even when no
+        # call can be made now: it resumes by itself once the ceiling, the brake or the
+        # outage lifts (`resume_requested_concept_passes`).
         probe = ProviderWatch(cooldown=_openai_pause_reason)
         if probe.preflight("concepts"):
+            from .extraction import _stop_of                 # lazy: extraction is loaded after this module
+            rec = _record_concept_request(scenario_id, "new", stop=_stop_of(probe.reason), reason=probe.reason)
             out = {"status": "paused", "reason": probe.reason}
         else:
+            rec = _record_concept_request(scenario_id, "new")
             running = scenario_id in _concept_jobs_running
             out = {"status": "running" if running else ("started" if _start_concept_enrichment(scenario_id)
                                                         else "no_llm")}
+        out["request"] = concept_request_view(rec)
     if retry_given_up:
         out["n_reset"] = n_reset
     return out

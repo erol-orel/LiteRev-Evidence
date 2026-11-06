@@ -2021,12 +2021,14 @@ def _new_cycle_record() -> dict:
 
 def _enrichment_cycle(_did: dict | None = None) -> dict:
     """UN cycle du worker d'enrichissement :
-      0. le backfill des résumés (Europe PMC, gratuit), AVEC ou SANS clé OpenAI ;
+      0. le backfill des résumés (Europe PMC, gratuit), AVEC ou SANS clé OpenAI, puis la
+         table des concepts (concept_index_step, gratuite : aucun modèle) ;
       puis, seulement avec la clé :
       1. relance, le lendemain, le pipeline d'un scénario neuf arrêté par le plafond
          quotidien de dépense (relaunch_budget_paused_pipelines), puis redemande les textes
          intégraux en attente sur une erreur (follow_up_fulltext_errors), puis reprend les
-         extractions demandées et pas finies (resume_requested_extractions) ;
+         extractions demandées et pas finies (resume_requested_extractions), et les
+         annotations de concepts demandées (resume_requested_concept_passes) ;
       2. embède les chunks title_abstract/fulltext_section sans embedding
          (background_embedding_sql) ;
       3. extrait le PICO des articles PERTINENTS d'un scénario (background_pico_sql).
@@ -2059,6 +2061,17 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["abstracts_filled"] = int((_backfill_abstracts_once(_ABS_BATCH) or {}).get("filled") or 0)
     except Exception as _abe:
         logger.warning(f"BG abstract backfill error: {_abe}")
+
+    # ── 0 bis. LA TABLE DES CONCEPTS (gratuite, sans modèle) ──────────────────
+    # One row per (article, concept), kept by the triggers of `document_concepts_ddl`: the
+    # articles marked stale are read again here, in batches, and the one-time backfill of
+    # the articles stored before the table walks the library once (api/concept_table.py).
+    _worker_note(phase="concept_index")
+    try:
+        from .concept_table import concept_index_step  # lazy: concept_table is loaded after this module
+        _did["concepts_indexed"] = int(concept_index_step().get("indexed") or 0)
+    except Exception as _cie:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG concept table: {_cie}")
 
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
@@ -2104,6 +2117,12 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
         _did["extractions_resumed"] = int(resume_requested_extractions().get("started") or 0)
     except Exception as _ree:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG reprise des extractions demandées: {_ree}")
+    # The concept annotation someone asked for, carried to its end the same way.
+    try:
+        from .knowledge_graph import resume_requested_concept_passes  # lazy, as above
+        _did["concept_passes_resumed"] = int(resume_requested_concept_passes().get("started") or 0)
+    except Exception as _rcp:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG reprise des annotations de concepts demandées: {_rcp}")
 
     # ── 2. EMBEDDING ──────────────────────────────────────────────────────────
     # On embède TOUS les chunks standard sans embedding - y compris le title_abstract des
@@ -3048,6 +3067,125 @@ def _ensure_extraction_columns() -> None:
     ], "_ensure_extraction_columns")
 
 
+# ── The concept table (api/concept_table.py) ─────────────────────────────────
+#: The columns of `literature_document` that `knowledge_graph._article_concepts` reads, plus
+#: `is_duplicate` (a duplicate keeps no row). A write that changes one of them marks the
+#: article's concepts stale, whoever writes it.
+CONCEPT_SOURCE_COLUMNS = ("concepts_json", "pico_json", "metadata_json", "keywords", "country",
+                          "study_design", "is_duplicate")
+
+
+def document_concepts_ddl() -> list[str]:
+    """The concept table, its state table, their functions and the three triggers on
+    `literature_document` that keep the state. Idempotent. No foreign key, as for
+    `document_param_terms`: the tables are created whatever exists yet (a fresh database of
+    the CI has no `literature_document` at this point, and its triggers then wait for the
+    next start), and a delete trigger removes the rows of a deleted article. Pure."""
+    changed = " OR ".join(f"OLD.{c} IS DISTINCT FROM NEW.{c}" for c in CONCEPT_SOURCE_COLUMNS)
+
+    def trigger(name: str, timing: str, fn: str) -> str:
+        return f"""
+        DO $$
+        BEGIN
+            IF to_regclass('literature_document') IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM pg_trigger t
+                               WHERE t.tgname = '{name}' AND t.tgrelid = to_regclass('literature_document')) THEN
+                CREATE TRIGGER {name} {timing}
+                    EXECUTE PROCEDURE {fn}();
+            END IF;
+        END
+        $$
+        """
+    return [
+        # One row per (article, concept): the key is `knowledge_graph.concept_index_key`'s,
+        # the labels the article's own spelling, the source one of CONCEPT_SOURCES.
+        """CREATE TABLE IF NOT EXISTS document_concepts (
+               document_id BIGINT NOT NULL,
+               type        VARCHAR NOT NULL,
+               concept_key VARCHAR NOT NULL,
+               label_en    TEXT,
+               label_fr    TEXT,
+               source      VARCHAR,
+               PRIMARY KEY (document_id, type, concept_key)
+           )""",
+        "CREATE INDEX IF NOT EXISTS ix_document_concepts_type_key ON document_concepts (type, concept_key)",
+        # One row per article: are its rows above still those of its columns (`stale`), and
+        # by which version of the reading (`concept_table.CONCEPT_TABLE_VERSION`).
+        """CREATE TABLE IF NOT EXISTS document_concepts_state (
+               document_id BIGINT PRIMARY KEY,
+               stale       BOOLEAN NOT NULL DEFAULT TRUE,
+               version     INTEGER NOT NULL DEFAULT 0,
+               indexed_at  TIMESTAMPTZ
+           )""",
+        "CREATE INDEX IF NOT EXISTS ix_document_concepts_stale ON document_concepts_state (document_id) WHERE stale",
+        # An insert, or a change of a column the reading reads: stale. The row is locked
+        # even when it is stale already, so that a pass indexing it meanwhile is waited for
+        # and its "indexed" is overwritten by this "stale".
+        """
+        CREATE OR REPLACE FUNCTION literev_concepts_mark() RETURNS TRIGGER
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO document_concepts_state (document_id, stale) VALUES (NEW.id, TRUE)
+            ON CONFLICT (document_id) DO UPDATE SET stale = TRUE
+                WHERE NOT document_concepts_state.stale;
+            RETURN NULL;
+        END
+        $$
+        """,
+        # The state first: a pass indexing the article holds its row, so the delete waits for
+        # it, then removes the rows that pass wrote (a new statement sees them).
+        """
+        CREATE OR REPLACE FUNCTION literev_concepts_forget() RETURNS TRIGGER
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            DELETE FROM document_concepts_state WHERE document_id = OLD.id;
+            DELETE FROM document_concepts WHERE document_id = OLD.id;
+            RETURN NULL;
+        END
+        $$
+        """,
+        trigger("trg_concepts_doc_ins", "AFTER INSERT ON literature_document FOR EACH ROW",
+                "literev_concepts_mark"),
+        trigger("trg_concepts_doc_upd",
+                f"AFTER UPDATE OF {', '.join(CONCEPT_SOURCE_COLUMNS)} ON literature_document FOR EACH ROW"
+                f" WHEN ({changed})",
+                "literev_concepts_mark"),
+        trigger("trg_concepts_doc_del", "AFTER DELETE ON literature_document FOR EACH ROW",
+                "literev_concepts_forget"),
+    ]
+
+
+def _ensure_document_concepts() -> None:
+    """The concept table and what keeps it (`document_concepts_ddl`), after every column its
+    triggers watch exists (`_ensure_dedup_columns`, `_ensure_bibliographic_columns`)."""
+    _exec_ddl_isolated(document_concepts_ddl(), "_ensure_document_concepts")
+
+
+def scenario_concept_synonyms_ddl() -> list[str]:
+    """The synonyms a reviewer merged for ONE scenario (api/concept_table.py): `from_key` of
+    `type` is read as `to_key` in every read of that scenario's concepts, nowhere else. Flat:
+    a `to_key` is never itself a `from_key` of the same scenario and type (the merge route
+    keeps it so), so a read resolves a key in one join, never a chain. No CHECK on
+    `from_key <> to_key`: the route refuses it, and the table stays writable by the generic
+    fixtures of the tests. Idempotent. Pure."""
+    return [
+        """CREATE TABLE IF NOT EXISTS scenario_concept_synonyms (
+               scenario_id VARCHAR NOT NULL,
+               type        VARCHAR NOT NULL,
+               from_key    VARCHAR NOT NULL,
+               to_key      VARCHAR NOT NULL,
+               created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+               created_by  VARCHAR,
+               PRIMARY KEY (scenario_id, type, from_key)
+           )""",
+    ]
+
+
+def _ensure_scenario_concept_synonyms() -> None:
+    """The per-scenario synonyms of the concepts (`scenario_concept_synonyms_ddl`)."""
+    _exec_ddl_isolated(scenario_concept_synonyms_ddl(), "_ensure_scenario_concept_synonyms")
+
+
 def _ensure_scenario_settings_table():
     """Table pour stocker les paramètres par scénario (seuil, etc.). Elle naissait à l'import
     d'api/relevance.py ; elle naît ici, AVANT les colonnes que d'autres modules lui ajoutent
@@ -3102,6 +3240,9 @@ def _ensure_scenario_settings_table():
         # `resume_requested_extractions`). The job lives in memory: without this, a restart,
         # the daily cost ceiling or a provider outage left the rest to a second click.
         "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS extraction_request JSONB",
+        # The same for the concept annotation someone asked for (api/knowledge_graph.py,
+        # `resume_requested_concept_passes`).
+        "ALTER TABLE scenario_settings ADD COLUMN IF NOT EXISTS concept_request JSONB",
         # La question de scoring changée sur un corpus déjà scoré : l'empreinte de la NOUVELLE
         # (celle qu'un balayage complet doit enregistrer) et l'heure du changement. Tant
         # qu'aucun balayage ne l'a enregistrée, les scores répondent à l'ancienne, et
@@ -3501,6 +3642,8 @@ STARTUP_SCHEMA = (
     _ensure_bibliographic_columns,
     _ensure_scoring_tables,
     _ensure_extraction_columns,
+    _ensure_document_concepts,
+    _ensure_scenario_concept_synonyms,
     _ensure_scenario_settings_table,
     _ensure_spec_proposal_columns,
     _ensure_codebook_column,

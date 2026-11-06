@@ -277,7 +277,7 @@ def _stub_the_pipeline(monkeypatch, refuse: bool):
     step stands for any paid step, and is refused by the ceiling when `refuse`."""
     from api import actions, evidence, knowledge_graph, seir, variables
 
-    def _kg(sid):
+    def _kg(sid, **_k):
         if refuse:
             llm_usage.check_allowed("concepts")
     monkeypatch.setenv("LLM_DAILY_COST_BUDGET_USD", "10")
@@ -379,7 +379,7 @@ def test_a_refusal_in_a_worker_of_this_run_pauses_it(scenarios, monkeypatch):
     monkeypatch.setattr(llm_usage, "spend_today_usd", lambda force=False: 10.5)
     sent = []
 
-    def _concept_pass(sid):
+    def _concept_pass(sid, **_k):
         create = lambda **kw: sent.append(kw)
         client = llm_usage.instrument(types.SimpleNamespace(
             chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)),
@@ -482,7 +482,7 @@ def test_a_pipeline_the_brake_refused_waits_for_its_release_not_for_midnight(sce
     as soon as the brake is released, the same day, once."""
     _a_corpus(scenarios, NEW)
     _stub_the_pipeline(monkeypatch, refuse=False)
-    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid: llm_usage.check_allowed("concepts"))
+    monkeypatch.setattr(P, "_precompute_user_kg", lambda sid, **_k: llm_usage.check_allowed("concepts"))
     _pull_the_brake(monkeypatch)
     P._run_user_scenario_full_pipeline(NEW, "avian influenza", {}, lang="en")
     status, done_at, paused_at, by = _row(
