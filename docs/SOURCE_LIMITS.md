@@ -198,6 +198,8 @@ the corpus count itself stays pure lexical.
 - The query: the positive strategy, phrases as words joined by AND (`core_source_query`), and an
   OR block of more than `CORE_OR_CHUNK` (6) word groups in chunks, at most `CORE_MAX_PARTS` (24)
   queries, read one after the other, a record returned twice counted once (`core_source_parts`).
+  The per-source cap holds for all the parts together, shared between those left: CORE searches
+  full text too, and one part can announce hundreds of thousands of records.
   Measured on 6 November 2026: a NOT block made CORE answer 0 (4,843 without it), and a 30-term
   block of phrases answered 1 record whole, and 615, 1, 20, 5 and 1 in chunks of six. Length is not the cause: 300
   single-word OR terms (3,523 characters) were read correctly.

@@ -2984,17 +2984,23 @@ def _fetch_core(run: FederationRun) -> tuple[str, int]:
         # d'avant, exclusions comprises) ne vaut rien pour celle-ci, la source repart du début.
         _skip = resume_within(run.part_resume(), _core_queries)
         _total = [run.resume_fetched() if _skip else 0]
-        for _cq in _core_queries:
+        for _i, _cq in enumerate(_core_queries):
             _core_offset, _429 = 0, 0
             if _skip:
                 if _skip.get("q") != _cq:
                     continue                  # morceau déjà lu lors d'un tour précédent
                 _core_offset = int(_skip.get("pos") or 0)
                 _skip = {}
-            while _core_offset < run.cap_strategy:
+            # Le plafond par source vaut pour TOUS les morceaux ensemble, partagé entre ceux
+            # qui restent : CORE cherche aussi le texte intégral, et un morceau en annonce
+            # des centaines de milliers (« workplace » ET « influenza », 478 986, mesuré le
+            # 6 novembre 2026). Ce qu'un petit morceau ne prend pas revient aux suivants.
+            _left = run.cap_strategy - _total[0]
+            _part_end = _core_offset + max(0, -(-_left // (len(_core_queries) - _i)))
+            while _core_offset < min(run.cap_strategy, _part_end):
                 if run.budget_exhausted():
                     break
-                _bulk = min(100, run.cap_strategy - _core_offset)
+                _bulk = min(100, min(run.cap_strategy, _part_end) - _core_offset)
                 # Dans le corps JSON d'un POST, qu'aucune limite d'URL ne concerne.
                 _r = run.with_retries(lambda _cq=_cq, _bulk=_bulk, _core_offset=_core_offset: _requests.post(
                     "https://api.core.ac.uk/v3/search/works",

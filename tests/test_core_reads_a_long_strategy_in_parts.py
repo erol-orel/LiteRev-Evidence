@@ -174,3 +174,22 @@ def test_an_offset_saved_for_the_query_before_starts_over(core):
     assert run.run_fetcher(P._fetch_core) == ("core", 250)
     assert [(s["q"], s["offset"]) for s in sent] == [("whole", 0), ("whole", 100), ("whole", 200)]
     assert run.source_totals["core"] == 250
+
+
+def test_the_per_source_cap_holds_for_all_the_parts_together(core):
+    """CORE searches full text too: one part announced 478,986 records. The cap of the source
+    is shared between the parts, and what a small part does not take goes to the next ones."""
+    sent, hits = core
+    hits.update({"small": list(range(1, 11)), "big1": list(range(1000, 9000)),
+                 "big2": list(range(10000, 19000))})
+    run = _run(core_q="whole", core_native=False, core_parts=["small", "big1", "big2"])
+    run.cap_strategy = 610
+
+    assert run.run_fetcher(P._fetch_core) == ("core", 610)
+    # small: its share is 204, it has 10; big1: ceil(600 / 2) = 300; big2: the 300 left.
+    per_part = {}
+    for s in sent:
+        per_part[s["q"]] = per_part.get(s["q"], 0) + s["limit"]
+    assert per_part == {"small": 100, "big1": 300, "big2": 300}, per_part
+    assert run.fetch_pos["_fetch_core"][1] == 610
+
