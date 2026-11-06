@@ -3267,6 +3267,7 @@ copyQuery: "Copy",
       note: "Compartmental model auto-selected and parameterized from this scenario's corpus; the shaded band is the uncertainty across the extracted parameters. Exposed population derived from the corpus's geographic scope.",
     },
     page: {
+      builtInReadOnly: "A built-in scenario: every key reads it, only the master key changes it.",
       sections: {
         reports: "Situation reports",
         review: "Corpus & Review",

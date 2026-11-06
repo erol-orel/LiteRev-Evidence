@@ -143,3 +143,28 @@ describe("a decision on an article and the notes about a missing button", () => 
     expect(screen.getByText(A.readOnlyNote)).toBeInTheDocument();
   });
 });
+
+describe("a built-in scenario's page", () => {
+  const article = {
+    id: 8, title: "A built-in's article", year: 2024, journal: null, doi: null, pmid: null, url: null,
+    status: "pending", reason: null, similarity_score: 0.5,
+  } as import("../lib/api").NeighbourArticle;
+  const N = en.scenarioDetail.neighbours;
+
+  it("shows a write to the master key only: every key reads a built-in, the master changes it", async () => {
+    const { ScreeningButtons } = await import("./scenario/NeighbourList");
+    const { ScenarioWritersContext } = await import("../lib/access");
+    const inBuiltIn = () => (
+      <ScenarioWritersContext.Provider value="master">
+        <ScreeningButtons scenarioId="HPAI_last" article={article} onScreened={() => undefined} />
+      </ScenarioWritersContext.Provider>
+    );
+    primeKeyAccess("user");
+    const first = wrap(inBuiltIn());
+    expect(screen.queryByRole("button", { name: N.include })).toBeNull();
+    first.unmount();
+    primeKeyAccess("master");
+    wrap(inBuiltIn());
+    expect(screen.getByRole("button", { name: N.include })).toBeInTheDocument();
+  });
+});

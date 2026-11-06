@@ -17,7 +17,7 @@ import {
   fetchScenarioDetail, errorText, patchUserScenario, type ScenarioCapability, type ScenarioKind,
   type ScenarioDetail, isUserScenario,
 } from "../lib/api";
-import { useCanWrite } from "../lib/access";
+import { ScenarioWritersContext, useCanWrite, useIsKnownNotMaster } from "../lib/access";
 import { predictiveStepsNote } from "../lib/predictiveSteps";
 import { ScenarioNameEditor } from "./ScenarioNameEditor";
 import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenarioDialog";
@@ -160,6 +160,9 @@ function CountsBanners({ justFinished, onDismiss, onRefreshAll }: {
 
 export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, onDuplicate }: ScenarioDetailPageProps) {
   const { t, lang } = useI18n();
+  // A built-in scenario is read by every key and changed by the master only: a key the server
+  // has named is told so, rather than shown a page whose writes are gone without a word.
+  const builtInNotMaster = useIsKnownNotMaster() && !isUserScenario(scenarioId);
   const [detail, setDetail] = useState<ScenarioDetail | null>(null);
   // The copy dialog, opened from the header.
   const [duplicateOpen, setDuplicateOpen] = useState(false);
@@ -368,6 +371,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     // L'interrupteur du cross-encoder, lu une fois dans le détail du scénario, pour toute la
     // page : éteint, aucune section ne montre rien du rerank (lib/crossEncoder.ts).
     <CrossEncoderContext.Provider value={crossEncoderOnIn(detail)}>
+    {/* A built-in scenario is changed by the master key only (api/core.py, scenario_refusal):
+        inside it, every button that writes asks for the master key (lib/access.ts). */}
+    <ScenarioWritersContext.Provider value={isUserScenario(scenarioId) ? "any" : "master"}>
     <ScenarioResourceContext.Provider value={resources}>
     <ScenarioCountsContext.Provider value={countsStore}>
     <CorpusNavContext.Provider value={corpusNav}>
@@ -445,6 +451,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
                   .replace("{chars}", (detail.combined_query || detail.query || "").length.toLocaleString())
               : detail.description}
           </p>
+          {builtInNotMaster && (
+            <p className="mt-1 text-xs text-muted">{t("scenarioDetail.page.builtInReadOnly")}</p>
+          )}
 
           {/* Mots-clés : sur un scénario utilisateur ils sont découpés dans le booléen et
               donnent des bribes comme « #((("Disease », qui n'aident personne. */}
@@ -547,6 +556,7 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
     </CorpusNavContext.Provider>
     </ScenarioCountsContext.Provider>
     </ScenarioResourceContext.Provider>
+    </ScenarioWritersContext.Provider>
     </CrossEncoderContext.Provider>
   );
 }

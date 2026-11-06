@@ -3268,6 +3268,7 @@ copyQuery: "Copier",
       note: "Modèle compartimental auto-sélectionné et paramétré par le corpus de ce scénario ; la bande grisée représente l'incertitude sur les paramètres extraits. Population exposée dérivée de la portée géographique du corpus.",
     },
     page: {
+      builtInReadOnly: "Un scénario intégré : toute clé le lit, seule la clé maîtresse le modifie.",
       sections: {
         reports: "Rapports de situation",
         review: "Corpus & Revue",
