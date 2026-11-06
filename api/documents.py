@@ -13,7 +13,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
-from .core import app, engine, logger, require_api_key
+from .core import app, engine, logger, require_api_key, say
 from llm_usage import is_transient_llm_error
 from llm_usage import model_for as _model
 
@@ -805,7 +805,7 @@ def get_document_detail(document_id: int) -> dict[str, Any]:
     with engine.connect() as conn:
         doc = conn.execute(sql_doc, {"document_id": document_id}).mappings().first()
         if not doc:
-            raise HTTPException(status_code=404, detail="Document not found")
+            raise HTTPException(status_code=404, detail=say("Document not found", "Document introuvable"))
         chunks = conn.execute(
             sql_chunks, {"document_id": document_id}
         ).mappings().all()
@@ -937,7 +937,7 @@ def get_evidence_summary(document_id: int) -> dict[str, Any]:
     with engine.connect() as conn:
         doc_row = conn.execute(sql_doc, {"document_id": document_id}).mappings().first()
         if not doc_row:
-            raise HTTPException(status_code=404, detail="Document not found")
+            raise HTTPException(status_code=404, detail=say("Document not found", "Document introuvable"))
         chunk_rows = conn.execute(
             sql_chunks, {"document_id": document_id}
         ).mappings().all()
@@ -990,7 +990,8 @@ def recompute_quality_scores(
     le déploiement recevait le nouveau. Un lot s'écrit en UNE transaction.
     """
     if designs not in (None, "", "synthesis"):
-        raise HTTPException(status_code=422, detail="designs : 'synthesis' ou rien.")
+        raise HTTPException(status_code=422, detail=say("designs: 'synthesis' or nothing.",
+                                                        "designs : 'synthesis' ou rien."))
     from .study_design import design_words_sql, synthesis_design_sql
     where_missing = "AND (quality_score IS NULL OR quality_score = 0)" if only_missing else ""
     where_scenario = ("AND id IN (SELECT document_id FROM article_scenarios WHERE scenario_id = :sid)"
@@ -1052,6 +1053,8 @@ def recompute_quality_scores(
         "designs": designs or None,
         "limit": limit,
         "next_after_id": int(rows[-1]["id"]) if rows else None,
-        "message": ("Relancez l'endpoint avec after_id=next_after_id tant que 'scanned' == "
-                    "'limit' pour traiter tout le corpus."),
+        "message": say("Call the endpoint again with after_id=next_after_id while 'scanned' == "
+                       "'limit' to go through the whole corpus.",
+                       "Relancez l'endpoint avec after_id=next_after_id tant que 'scanned' == "
+                       "'limit' pour traiter tout le corpus."),
     }

@@ -13,7 +13,8 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query
 from sqlalchemy import text
 
-from .core import _msg, app, coded, engine, logger, require_api_key, register_job_registry
+from .core import (TwoLanguageError, _msg, app, both, coded, engine, logger, pick, register_job_registry,
+                   require_api_key, say, asked_lang)
 from .variables import _TS_ALGO_FAMILIES
 from .model_data import (
     MODEL_DATA_DIR,
@@ -242,7 +243,8 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
     try:
         spec = _get_model_spec(scenario_id)
         if not spec:
-            raise ValueError("Aucun model_spec (générez/validez les Variables & Modèle).")
+            raise TwoLanguageError("No model specification (generate and validate the Variables & Model).",
+                                   "Aucun model_spec (générez/validez les Variables & Modèle).")
 
         with engine.connect() as conn:
             ds = conn.execute(text("""
@@ -251,7 +253,8 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
                 ORDER BY created_at DESC LIMIT 1
             """), {"sid": scenario_id}).mappings().first()
         if not ds or not ds["stored_path"]:
-            raise ValueError("Aucun dataset branché. Uploadez d'abord un CSV/XLSX.")
+            raise TwoLanguageError("No dataset connected. Upload a CSV or XLSX first.",
+                                   "Aucun dataset branché. Uploadez d'abord un CSV/XLSX.")
         run_id = _open_model_run(scenario_id, ds["id"])
 
         df = pd.read_csv(ds["stored_path"])
@@ -259,7 +262,8 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
             comparison = model_trainer.compare_models(df, spec, n_trials=n_trials)
             result = comparison.get("best")
             if not result:
-                raise ValueError("Aucun modèle n'a pu être entraîné lors de la comparaison.")
+                raise TwoLanguageError("No model could be trained in the comparison.",
+                                       "Aucun modèle n'a pu être entraîné lors de la comparaison.")
             # Classement complet joint au résumé (affiché dans l'onglet Modèle).
             result["leaderboard"] = comparison["leaderboard"]
             result["families_compared"] = comparison["families_tried"]
@@ -321,7 +325,11 @@ def _run_model_training(scenario_id: str, n_trials: int = 25, compare: bool = Fa
         logger.info(f"Modèle entraîné {scenario_id}: run {run_id}, {result['metrics']}")
     except Exception as e:
         logger.error(f"Entraînement modèle {scenario_id}: {e}", exc_info=True)
-        _MODEL_TRAIN_JOBS[scenario_id] = {"status": "error", "error": str(e)}
+        # Both languages kept: the thread has no request, and the status route serves the
+        # error in the language of the screen that polls it (`error_i18n`).
+        _MODEL_TRAIN_JOBS[scenario_id] = {"status": "error", "error": str(e), "error_i18n": both(e)}
+        # The run's `error` column, which no route serves, keeps the thread's text: French,
+        # outside any request (api/messages.py), as it was before the two languages.
         try:
             with engine.begin() as conn:
                 if run_id:
@@ -370,6 +378,10 @@ def get_model_train_status(scenario_id: str) -> dict[str, Any]:
     `scenario_model_run` dit si un redémarrage a coupé un entraînement (`interrupted`)."""
     job = _MODEL_TRAIN_JOBS.get(scenario_id)
     if job:
+        if "error_i18n" in job:
+            served = {k: v for k, v in job.items() if k != "error_i18n"}
+            served["error"] = pick(job["error_i18n"])
+            return served
         return job
     try:
         with engine.connect() as conn:
@@ -400,7 +412,9 @@ def get_model_run(scenario_id: str, _: None = Depends(require_api_key)) -> dict[
         """), {"sid": scenario_id}).mappings().first()
 
     if not row:
-        return {"status": "empty", "message": "Aucun modèle entraîné. Lancez l'entraînement après avoir branché des données."}
+        return {"status": "empty", "message": say(
+            "No trained model. Start the training once data is connected.",
+            "Aucun modèle entraîné. Lancez l'entraînement après avoir branché des données.")}
 
     # « Prêt » veut dire que le FICHIER est là, pas que la colonne porte un chemin. Le
     # dossier des modèles était sous la racine de déploiement, et `git clean -fd` de
@@ -422,12 +436,17 @@ def get_model_run(scenario_id: str, _: None = Depends(require_api_key)) -> dict[
                    else "artifact_missing" if row["has_artifact"] else "no_artifact"),
         "usable": _artifact_on_disk,
         "message": (None if _artifact_on_disk else
-                    "Le modèle entraîné n'est plus sur le disque (un déploiement a-t-il "
-                    "nettoyé le répertoire de données ?) : prédiction et monitoring "
-                    "indisponibles. Relancez l'entraînement."
+                    say("The trained model is no longer on disk (did a deployment clean the "
+                        "data directory?): prediction and monitoring are unavailable. Train "
+                        "the model again.",
+                        "Le modèle entraîné n'est plus sur le disque (un déploiement a-t-il "
+                        "nettoyé le répertoire de données ?) : prédiction et monitoring "
+                        "indisponibles. Relancez l'entraînement.")
                     if row["has_artifact"] else
-                    "Entraînement terminé mais le modèle n'a pas pu être enregistré : "
-                    "prédiction et monitoring indisponibles. Relancez l'entraînement."),
+                    say("The training finished but the model could not be saved: prediction "
+                        "and monitoring are unavailable. Train the model again.",
+                        "Entraînement terminé mais le modèle n'a pas pu être enregistré : "
+                        "prédiction et monitoring indisponibles. Relancez l'entraînement.")),
         "run_id": row["id"],
         "dataset_id": row["dataset_id"],
         "family": row["family"],
@@ -436,10 +455,27 @@ def get_model_run(scenario_id: str, _: None = Depends(require_api_key)) -> dict[
         "metrics": row["metrics_json"],
         "best_params": row["best_params_json"],
         "feature_importances": row["feature_importance_json"],
-        "summary": row["summary_json"],
+        "summary": _summary_in_reader_lang(row["summary_json"]),
         "has_artifact": row["has_artifact"],
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
     }
+
+
+def _summary_in_reader_lang(summary: Any) -> Any:
+    """A run's summary with the reason of each failed family of its comparison in the
+    language of the request (`pick`): the comparison ran in the training's thread, outside
+    any request, and kept both (`model_trainer.compare_models`, `error_i18n`)."""
+    board = summary.get("leaderboard") if isinstance(summary, dict) else None
+    if not isinstance(board, list) or not any(isinstance(e, dict) and "error_i18n" in e for e in board):
+        return summary
+    served = []
+    for entry in board:
+        if isinstance(entry, dict) and "error_i18n" in entry:
+            texts = entry["error_i18n"]
+            entry = {k: v for k, v in entry.items() if k != "error_i18n"}
+            entry["error"] = pick(texts)
+        served.append(entry)
+    return {**summary, "leaderboard": served}
 
 
 def _jsonable(v):
@@ -469,6 +505,14 @@ _DEFAULT_ALERT_LABELS_EN = {
     "green": "Normal", "orange": "Watch", "red": "Critical alert",
     "unavailable": "Insufficient data",
 }
+
+
+def _bands_in(alert_thresholds: dict, lang) -> dict:
+    """The monitor's bands with each label in the language asked (the route's `lang`, else the
+    request's): an outcome template's band carries its two labels (outcome_templates)."""
+    import outcome_templates
+    return outcome_templates.localize_bands({"alert_thresholds": alert_thresholds},
+                                            lang or asked_lang())["alert_thresholds"]
 
 
 def _alert_labels(lang) -> dict[str, str]:
@@ -691,7 +735,7 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
             vj = conn.execute(text(
                 "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
             ), {"sid": scenario_id}).scalar()
-        alert_thresholds = (dict(vj).get("alert_thresholds") if vj else None) or {}
+        alert_thresholds = _bands_in((dict(vj).get("alert_thresholds") if vj else None) or {}, lang)
         orange, red = model_trainer._alert_bounds(alert_thresholds)
         if orange is not None and red is not None:
             level = model_trainer._level_from_value(next_val, orange, red)
@@ -763,7 +807,7 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
         vj = conn.execute(text(
             "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
         ), {"sid": scenario_id}).scalar()
-    alert_thresholds = (dict(vj).get("alert_thresholds") if vj else None) or {}
+    alert_thresholds = _bands_in((dict(vj).get("alert_thresholds") if vj else None) or {}, lang)
 
     try:
         mon = model_trainer.compute_monitoring(

@@ -11,7 +11,7 @@ from fastapi import Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import actor_name_sql, actor_of, app, caller_of, caller_owns, engine, require_api_key
+from .core import actor_name_sql, actor_of, app, caller_of, caller_owns, engine, require_api_key, say
 from .scenario_store import (CORPUS_KEPT, _get_scenario_threshold, _get_user_scenario_or_404,
                              corpus_change, has_abstract_sql, in_gate_sql, mark_corpus_change,
                              relevance_order_sql, relevant_gate_sql, screening_status_sql)
@@ -97,7 +97,8 @@ def _normalise_reviewer_code(code: str | None) -> str:
     c = (code or "").strip().upper()
     if not c:
         raise HTTPException(status_code=422,
-                            detail="Code relecteur requis : le rôle (1 ou 2) en dépend.")
+                            detail=say("A reviewer code is required: the role (1 or 2) depends on it.",
+                                       "Code relecteur requis : le rôle (1 ou 2) en dépend."))
     if not c.startswith("R-"):
         c = f"R-{c}"
     return c[:32]
@@ -122,11 +123,13 @@ def _reviewer_index_for_code(conn, scenario_id: str, code: str) -> int:
         if row["reviewer_code"] == code:
             return int(row["reviewer_index"])
     if len(existing) >= 2:
+        codes = ", ".join(r["reviewer_code"] for r in existing)
         raise HTTPException(
             status_code=409,
-            detail=("Deux relecteurs sont déjà enregistrés sur ce scénario "
-                    f"({', '.join(r['reviewer_code'] for r in existing)}). "
-                    "Un double aveugle en compte deux."))
+            detail=say(f"Two reviewers are already registered on this scenario ({codes}). "
+                       "A double blind has two.",
+                       f"Deux relecteurs sont déjà enregistrés sur ce scénario ({codes}). "
+                       "Un double aveugle en compte deux."))
     index = 2 if existing else 1
     conn.execute(text("""
         INSERT INTO scenario_reviewer (scenario_id, reviewer_code, reviewer_index)
@@ -151,8 +154,10 @@ def _reviewer_index_lookup(conn, scenario_id: str, code: str) -> int:
     if row is None:
         raise HTTPException(
             status_code=404,
-            detail=(f"Le code {code} n'est pas enregistré sur ce scénario : enregistrez-le "
-                    "d'abord (POST .../double-blind/register, avec la clé)."))
+            detail=say(f"The code {code} is not registered on this scenario: register it "
+                       "first (POST .../double-blind/register, with the key).",
+                       f"Le code {code} n'est pas enregistré sur ce scénario : enregistrez-le "
+                       "d'abord (POST .../double-blind/register, avec la clé)."))
     return int(row[0])
 
 
@@ -383,7 +388,7 @@ def submit_double_blind_decision(
     Le vote garde la clé qui l'a rendu (`reviewer_N_by`, WP-39), derrière le code.
     """
     if payload.status not in ("included", "excluded", "pending"):
-        raise HTTPException(status_code=422, detail="status invalide")
+        raise HTTPException(status_code=422, detail=say("Invalid status", "status invalide"))
     code = _normalise_reviewer_code(payload.reviewer_code)
     by = actor_of(request)
 
@@ -395,7 +400,8 @@ def submit_double_blind_decision(
         """), {"article_id": payload.article_id, "scenario_id": scenario_id}).first()
 
         if not exists:
-            raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
+            raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                            "Article non trouvé dans ce scénario"))
 
         # Le rôle vient du REGISTRE du serveur, jamais du client. Un client qui se donne
         # son propre rôle finit par se le donner deux fois, et le deuxième relecteur
@@ -452,9 +458,12 @@ def submit_double_blind_decision(
             # mis à jour, c'est que ce relecteur avait déjà voté.
             raise HTTPException(
                 status_code=409,
-                detail=(f"Le relecteur {reviewer} ({code}) a déjà statué sur cet article. "
-                        "Un vote de double aveugle ne se réécrit pas ; un désaccord se "
-                        "tranche par l'arbitrage."))
+                detail=say(f"Reviewer {reviewer} ({code}) has already decided on this article. "
+                           "A double-blind vote is not rewritten; a disagreement is settled "
+                           "by the arbitration.",
+                           f"Le relecteur {reviewer} ({code}) a déjà statué sur cet article. "
+                           "Un vote de double aveugle ne se réécrit pas ; un désaccord se "
+                           "tranche par l'arbitrage."))
 
         r1 = ars_row["reviewer_1_status"]
         r2 = ars_row["reviewer_2_status"]
@@ -489,7 +498,8 @@ def resolve_conflict(
     """Résout un conflit entre reviewers (arbitrage par un tiers). L'arbitre est l'auteur du
     statut de la revue (`screened_by`, WP-39)."""
     if final_status not in ("included", "excluded"):
-        raise HTTPException(status_code=422, detail="final_status doit être 'included' ou 'excluded'")
+        raise HTTPException(status_code=422, detail=say("final_status must be 'included' or 'excluded'",
+                                                        "final_status doit être 'included' ou 'excluded'"))
 
     with engine.begin() as conn:
         # Résolution PAR SCÉNARIO (autoritative) - l'UPDATE scopé sert aussi de
@@ -507,7 +517,7 @@ def resolve_conflict(
             "article_id": article_id,
         }).first()
         if not row:
-            raise HTTPException(status_code=404, detail="Article non trouvé")
+            raise HTTPException(status_code=404, detail=say("Article not found", "Article non trouvé"))
         # Le dual-write global a été retiré ici aussi : un arbitrage rendu dans CETTE
         # revue décidait du sort de l'article dans toutes les autres.
         # Statut de screening de cette revue
@@ -865,7 +875,8 @@ def change_user_scenario_double_blind_decision(
     _get_user_scenario_or_404(scenario_id)
     if payload.status not in ("included", "excluded", "pending", "undecided"):
         raise HTTPException(status_code=422,
-                            detail="status must be included, excluded, pending or undecided")
+                            detail=say("status must be included, excluded, pending or undecided",
+                                       "status doit être included, excluded, pending ou undecided"))
     code = _normalise_reviewer_code(payload.reviewer_code or "")
     by = actor_of(request)
     with engine.begin() as conn:
@@ -877,17 +888,21 @@ def change_user_scenario_double_blind_decision(
             WHERE scenario_id = :sid AND document_id = :article_id
         """), {"sid": scenario_id, "article_id": payload.article_id}).mappings().first()
         if before is None:
-            raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
+            raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                            "Article non trouvé dans ce scénario"))
         if before["my_status"] is None:
             raise HTTPException(status_code=409,
-                                detail="Aucune décision de ce relecteur sur cet article : votez d'abord.")
+                                detail=say("No decision of this reviewer on this article: vote first.",
+                                           "Aucune décision de ce relecteur sur cet article : votez d'abord."))
         # Read in full since (api/fulltext_stage.py): the title-and-abstract pair it was
         # retained on can no longer be settled again, or it would write over the full-text
         # decision on the link.
         from .fulltext_stage import has_fulltext_votes
         if has_fulltext_votes(conn, scenario_id, payload.article_id):
-            raise HTTPException(status_code=409, detail=(
-                "This record has full-text votes: its title-and-abstract votes no longer change."))
+            raise HTTPException(status_code=409, detail=say(
+                "This record has full-text votes: its title-and-abstract votes no longer change.",
+                "Cet article a des votes en texte intégral : ses votes sur titre et résumé ne "
+                "changent plus."))
         # `undecided` efface le vote : l'article revient dans la file de ce relecteur.
         # `pending` est un vote à part entière (le « peut-être » d'un screening), qui sort
         # l'article de la file sans le trancher.
@@ -1016,6 +1031,7 @@ def submit_user_scenario_double_blind_decision(
             SELECT 1 FROM article_scenarios WHERE document_id = :doc_id AND scenario_id = :sid
         """), {"doc_id": payload.article_id, "sid": scenario_id}).first()
     if not exists:
-        raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario utilisateur")
+        raise HTTPException(status_code=404, detail=say("Article not found in this user scenario",
+                                                        "Article non trouvé dans ce scénario utilisateur"))
     # Déléguer à l'implémentation existante
     return submit_double_blind_decision(scenario_id, payload, request)

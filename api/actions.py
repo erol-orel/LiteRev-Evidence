@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import Query
 from sqlalchemy import text
 
-from .core import _norm_lang, app, engine, logger, may_spend, register_job_registry
+from .core import _norm_lang, app, engine, logger, may_spend, register_job_registry, _msg
 from .documents import _llm_lang_directive
 from .gesica import _get_scenario_name
 from .relevance import _evidence_fingerprint, _get_above_threshold_articles, _get_scenario_threshold
@@ -272,8 +272,11 @@ def _maybe_generate_actions(scenario_id: str, lang: str | None = None) -> bool:
                 # réponde « erreur » et que le prochain appel réessaie.
                 _ACTIONS_JOBS[_job_key] = {
                     "status": "error", "attempts": _attempts + 1,
-                    "error": "La génération n'a produit aucune action (appel au modèle "
-                             "en échec, ou corpus sans article pertinent).",
+                    # The job has no request: the language is the one it was asked in.
+                    "error": _msg(lang, "La génération n'a produit aucune action (appel au modèle "
+                                        "en échec, ou corpus sans article pertinent).",
+                                  "The generation produced no action (a failed call to the "
+                                  "model, or a corpus without a relevant article)."),
                 }
         except Exception as e:
             _ACTIONS_JOBS[_job_key] = {"status": "error", "error": str(e),

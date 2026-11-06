@@ -12,7 +12,7 @@ from sqlalchemy import text
 
 from gesica_i18n import localize_gesica as _localize_gesica
 
-from .core import _msg, app, engine, visible_scenarios_sql
+from .core import _msg, app, asked_lang, engine, say, visible_scenarios_sql
 from .scenario_store import (CORPUS_PAGE_DEFAULT, CORPUS_PAGE_MAX, capabilities_for, cross_encoder_enabled,
                              has_fulltext_chunk_sql, normalise_kind, screening_status_sql)
 
@@ -59,7 +59,8 @@ def _get_db_gesica_scenario_or_404(scenario_id: str, conn=None) -> dict[str, Any
     else:
         row = conn.execute(sql, params).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail=f"Scénario '{scenario_id}' non trouvé")
+        raise HTTPException(status_code=404, detail=say(f"Scenario '{scenario_id}' not found",
+                                                        f"Scénario '{scenario_id}' non trouvé"))
     return _without_creator_address(dict(row))
 
 
@@ -152,7 +153,7 @@ def get_gesica_scenarios(lang: str | None = Query(None), request: Request = None
         # les articles d'un scénario se lisent, paginés, sur /gesica/scenarios/{id}/corpus.
         result = []
         for meta in scenario_rows:
-            meta = _localize_gesica(meta, lang)
+            meta = _localize_gesica(meta, lang or asked_lang())
             scenario_id = str(meta["id"])
             title = _gesica_title(meta)
             article_count = int(db_counts.get(scenario_id, 0) or 0)
@@ -202,7 +203,8 @@ def get_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dic
     - Prompt d'extraction d'évidence spécifique au scénario
     - Informations sur le modèle IA (algorithme, variables, fréquence de mise à jour)
     - Seuils d'alerte vert/orange/rouge
-    `lang=en` rend le titre, la description et les actions du catalogue en anglais.
+    `lang=en` (ou l'en-tête X-LiteRev-Lang) rend le titre, la description, les actions, le
+    contexte clinique et les mots-clés du catalogue en anglais.
 
     The one detail of a built-in scenario, under either URL: `/user-scenarios/{id}/detail`
     serves it for a built-in (api/scenarios.py). It carries the scenario's `kind` and its
@@ -210,7 +212,7 @@ def get_scenario_detail(scenario_id: str, lang: str | None = Query(None)) -> dic
     the tabs the scenario has.
     """
     with engine.connect() as conn:
-        meta = _localize_gesica(_get_db_gesica_scenario_or_404(scenario_id, conn), lang)
+        meta = _localize_gesica(_get_db_gesica_scenario_or_404(scenario_id, conn), lang or asked_lang())
         # A full text held: the stored flag (`has_fulltext_chunk`), never a probe per row.
         stats = conn.execute(text(f"""
             SELECT

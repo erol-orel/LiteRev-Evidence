@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import Depends, HTTPException, Query
 
-from .core import _msg, app, engine, logger, require_api_key
+from .core import _msg, app, engine, logger, require_api_key, say
 from .scenario_store import _get_user_scenario_or_404
 from .gesica import _gesica_title, _get_db_gesica_scenario_or_404, _list_db_gesica_scenarios
 
@@ -159,7 +159,7 @@ def _launch_scheduler(args: list[str], *, scenario: str, days: int | None, dry_r
     script = Path(__file__).resolve().parent.parent / "living_review_scheduler.py"
     if not script.exists():
         return {"status": "error",
-                "error": f"Scheduler introuvable : {script}",
+                "error": say(f"Scheduler not found: {script}", f"Scheduler introuvable : {script}"),
                 "message": _msg(lang, "Le script de living review est introuvable sur le serveur.",
                                 "The living review script is missing on the server.")}
     with _RUN_LOCK:
@@ -298,6 +298,7 @@ def trigger_living_review(
         report["run"] = launched.get("run") or {k: launched.get(k) for k in ("pid", "scenario", "days")}
         report["message"] = launched.get("message") or launched.get("error") or ""
     else:
-        report["message"] = f"Dry run : {len(scenarios_to_update)} scénario(s) seraient mis à jour."
+        report["message"] = say(f"Dry run: {len(scenarios_to_update)} scenario(s) would be updated.",
+                                f"Dry run : {len(scenarios_to_update)} scénario(s) seraient mis à jour.")
 
     return report

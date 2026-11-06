@@ -41,7 +41,7 @@ from fastapi.responses import Response
 from sqlalchemy import text
 
 from .codebook import find_variable, get_codebook, get_index, normalise, sheet_key
-from .core import _norm_lang, app, engine, logger
+from .core import _norm_lang, app, engine, logger, say, TwoLanguageError
 from .digest import _rows
 from .extraction import COVERAGE_KEYS, _OBS_FROM
 from .geography import geography
@@ -787,7 +787,7 @@ def variable_membership(scenario_id: str, variable: str,
     # ── Une colonne ou un champ caché, par la MÊME expression que le comptage.
     expr = dict(_VALUE_SOURCES + _MEMBERSHIP_ONLY).get(variable)
     if expr is None:
-        raise ValueError(f"unknown variable {variable!r}")
+        raise TwoLanguageError(f"unknown variable {variable!r}", f"variable inconnue : {variable!r}")
     number = variable in _NUMBER_KEYS
     of_v: dict[int, Any] = {}
     with engine.connect() as conn:
@@ -959,14 +959,17 @@ def crosstab(scenario_id: str, rows: str, cols: str, lang: str = "en",
     out: dict[str, Any] = {"scenario_id": scenario_id, "rows_variable": rows,
                            "cols_variable": cols, "threshold": thr, "lang": lang}
     if rows == cols:
-        raise HTTPException(status_code=422, detail="Croisez deux variables différentes.")
+        raise HTTPException(status_code=422, detail=say("Cross two different variables.",
+                                                        "Croisez deux variables différentes."))
     crossable = {v["key"] for v in STANDARD if v["crossable"]}
     for key in (rows, cols):
         if "." not in key and key not in crossable:
             raise HTTPException(
                 status_code=404,
-                detail=f"La variable « {key} » ne se croise pas. Croisables : "
-                       f"{', '.join(sorted(crossable))}, ou un groupe du codebook (sheet.group).")
+                detail=say(f"The variable '{key}' cannot be crossed. Crossable: "
+                           f"{', '.join(sorted(crossable))}, or a codebook group (sheet.group).",
+                           f"La variable « {key} » ne se croise pas. Croisables : "
+                           f"{', '.join(sorted(crossable))}, ou un groupe du codebook (sheet.group)."))
     try:
         of_r, labels_r = membership_for_crossing(scenario_id, rows, thr, lang)
         of_c, labels_c = membership_for_crossing(scenario_id, cols, thr, lang)

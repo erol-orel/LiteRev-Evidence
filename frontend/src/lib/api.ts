@@ -166,23 +166,30 @@ function _isOwnApi(input: RequestInfo | URL): boolean {
   }
 }
 
-/** The stored key on every call to the API: reads need it too since 31 October 2026, and
- *  each user has its own (one key per user, scenarios not shared). A call that already sets
- *  the header keeps its own. */
+/** The header that tells the API the interface's language (api/messages.py): its refusals
+ *  and status messages come back in it. */
+const LANG_HEADER = "X-LiteRev-Lang";
+
+/** Two headers on every call to the API. The stored key: reads need it too since 31 October
+ *  2026, and each user has its own (one key per user, scenarios not shared). The interface's
+ *  language: the API wrote its refusals in French whatever the toggle said. A call that
+ *  already sets a header keeps its own. */
 function _withAccessKey(input: RequestInfo | URL, init?: RequestInit): RequestInit | undefined {
+  if (!_isOwnApi(input)) return init;
+  const added: Record<string, string> = { [LANG_HEADER]: currentLang() };
   const key = getApiKey();
-  if (!key || !_isOwnApi(input)) return init;
+  if (key) added["X-API-Key"] = key;
   const given = init?.headers ?? (input instanceof Request ? input.headers : undefined);
   // The headers keep the shape the caller gave them (a plain object stays one).
   if (given instanceof Headers) {
-    if (given.has("X-API-Key")) return init;
     const headers = new Headers(given);
-    headers.set("X-API-Key", key);
+    for (const [name, value] of Object.entries(added)) if (!headers.has(name)) headers.set(name, value);
     return { ...(init ?? {}), headers };
   }
-  const entries = Array.isArray(given) ? Object.fromEntries(given) : { ...(given ?? {}) };
-  if (Object.keys(entries).some((k) => k.toLowerCase() === "x-api-key")) return init;
-  return { ...(init ?? {}), headers: { ...entries, "X-API-Key": key } };
+  const entries: Record<string, string> = Array.isArray(given) ? Object.fromEntries(given) : { ...(given ?? {}) };
+  const present = new Set(Object.keys(entries).map((k) => k.toLowerCase()));
+  const missing = Object.fromEntries(Object.entries(added).filter(([name]) => !present.has(name.toLowerCase())));
+  return { ...(init ?? {}), headers: { ...entries, ...missing } };
 }
 
 /** A GET export, downloaded with the key: a plain link cannot send it, and the export routes

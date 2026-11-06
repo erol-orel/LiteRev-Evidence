@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy import text, bindparam
 
 from .core import (_openai_pause_reason, _pause_after_llm_error, app, engine, logger, redact_keys,
-                   require_api_key, visible_scenarios_sql)
+                   require_api_key, visible_scenarios_sql, say)
 from .documents import EmbeddingStopped, _embed_chunks_resilient
 from .scenario_store import has_fulltext_chunk_sql, pending_embedding_sql
 from .search import _DUP_ANY_IDS_SQL, _DUP_FLAG_UPDATE_SQL, _count_corpus_duplicates
@@ -338,10 +338,8 @@ def _compute_fulltext_stats() -> dict[str, Any]:
             "openai_key_present": bool(openai_key),
             "embeddings_available": chunks_with_embedding > 0,
             "mode": "hybrid" if hybrid_active else ("lexical_only" if not openai_key else "no_embeddings"),
-            "note": (
-                "Mode hybride actif (pgvector cosine + BM25)" if hybrid_active
-                else "Mode lexical uniquement : clé OpenAI absente ou embeddings non générés"
-            ),
+            # `note` is written per reader (`get_fulltext_stats`): this payload is cached and
+            # served to every language.
         },
         "by_source": ft_by_source,
         "computed_at": _computed_at(),
@@ -360,7 +358,14 @@ def get_fulltext_stats() -> dict[str, Any]:
     servie depuis la mémoire (DASHBOARD_TTL_S). « Texte intégral » suit la règle commune
     (`has_fulltext_chunk_sql` : un morceau de texte intégral rangé, l'ancien type
     `full_text` compris), et non plus le seul type `fulltext_section`."""
-    return DASHBOARD_CACHE.get("fulltext", _compute_fulltext_stats)
+    stats = DASHBOARD_CACHE.get("fulltext", _compute_fulltext_stats)
+    hybrid = dict(stats.get("hybrid_search") or {})
+    hybrid["note"] = (
+        say("Hybrid mode on (pgvector cosine + BM25)",
+            "Mode hybride actif (pgvector cosine + BM25)") if hybrid.get("active")
+        else say("Lexical mode only: no OpenAI key, or no embeddings generated",
+                 "Mode lexical uniquement : clé OpenAI absente ou embeddings non générés"))
+    return {**stats, "hybrid_search": hybrid}
 
 
 # ─── Les matrices du tableau de bord : par année, scénario x source, scénario x année ───
@@ -662,7 +667,8 @@ def embed_pending_chunks(limit: int = 200, _: None = Depends(require_api_key)) -
     garde sa cause dans `error`."""
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
     reason = _openai_pause_reason("embedding")
     if reason:
         return {"embedded": 0, "remaining": None, "cooldown": True, "reason": redact_keys(reason)}

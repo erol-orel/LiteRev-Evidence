@@ -12,7 +12,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from .core import RELIEFWEB_APPNAME, app, engine, logger, require_api_key
+from .core import RELIEFWEB_APPNAME, app, engine, logger, require_api_key, say
 
 # ═════════════════════════════════════════════════════════════════════════════
 # ReliefWeb - rapports de situation humanitaires, EN PARALLÈLE des articles
@@ -141,13 +141,18 @@ def reliefweb_ingest(payload: ReliefWebIngestIn,
     (`error`) ; seule une erreur avant toute page répond 502."""
     import reliefweb_source
     if not RELIEFWEB_APPNAME:
-        raise HTTPException(status_code=503, detail=(
+        raise HTTPException(status_code=503, detail=say(
+            "RELIEFWEB_APPNAME is not configured. Since 1 November 2025 the ReliefWeb API "
+            "requires a PRE-APPROVED appname (sign-up form on apidoc.reliefweb.int); "
+            "an arbitrary string is rejected.",
             "RELIEFWEB_APPNAME non configuré. Depuis le 1er novembre 2025 l'API ReliefWeb "
             "exige un appname PRÉ-APPROUVÉ (formulaire d'inscription sur apidoc.reliefweb.int) ; "
             "une chaîne arbitraire est rejetée."))
     budget = _rw_budget_remaining()
     if budget <= 0:
-        raise HTTPException(status_code=429, detail=(
+        raise HTTPException(status_code=429, detail=say(
+            f"The ReliefWeb quota is spent for today "
+            f"({reliefweb_source.QUOTA_CALLS_PER_DAY} calls a day).",
             f"Quota ReliefWeb épuisé pour aujourd'hui "
             f"({reliefweb_source.QUOTA_CALLS_PER_DAY} appels/jour)."))
 

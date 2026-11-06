@@ -106,6 +106,26 @@ describe("safeFetch", () => {
     expect((await safeFetch("/api/x")).status).toBe(404);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  // The API wrote its refusals in French whatever the toggle said: it now answers in the
+  // language each call names (api/messages.py).
+  it("names the interface's language on every call to the API, and to no other site", async () => {
+    const fetchMock = stubFetch(reply(200), reply(200), reply(200), reply(200));
+    localStorage.setItem("literev-lang", "fr");
+    await safeFetch("/api/user-scenarios");
+    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual({ "X-LiteRev-Lang": "fr" });
+    localStorage.setItem("literev-lang", "en");
+    await safeFetch("/api/user-scenarios", { headers: new Headers({ Accept: "text/csv" }) });
+    const sent = (fetchMock.mock.calls[1][1] as RequestInit).headers as Headers;
+    expect(sent.get("X-LiteRev-Lang")).toBe("en");
+    expect(sent.get("Accept")).toBe("text/csv");
+    // A call that names its own language keeps it; a third-party URL gets nothing added.
+    await safeFetch("/api/x", { headers: { "x-literev-lang": "fr" } });
+    expect((fetchMock.mock.calls[2][1] as RequestInit).headers).toEqual({ "x-literev-lang": "fr" });
+    await safeFetch("https://example.org/data.json");
+    expect((fetchMock.mock.calls[3][1] as RequestInit | undefined)?.headers).toBeUndefined();
+    localStorage.removeItem("literev-lang");
+  });
 });
 
 /** A streamed SSE response, delivered in the pieces given (so a line can straddle two). */
@@ -351,14 +371,17 @@ describe("scenario endpoints", () => {
     expect(url).toBe("/api/scenarios/usr-abc/settings");
     expect(init).toEqual({
       method: "PATCH",
-      headers: { "X-API-Key": "secret", "Content-Type": "application/json" },
+      headers: { "X-API-Key": "secret", "Content-Type": "application/json", "X-LiteRev-Lang": "en" },
       body: JSON.stringify({ similarity_threshold: 0.5 }),
     });
 
     clearApiKey();
     const denied = stubFetch(reply(401));
     await expect(patchScenarioSettings("usr-abc", { similarity_threshold: 0.5 })).rejects.toThrow(en.errors.unauthorized);
-    expect((denied.mock.calls[0][1] as RequestInit).headers).toEqual({ "Content-Type": "application/json" });
+    // Without a key the call still names the interface's language: the refusal comes back in it.
+    expect((denied.mock.calls[0][1] as RequestInit).headers).toEqual({
+      "Content-Type": "application/json", "X-LiteRev-Lang": "en",
+    });
   });
 
   it("asks for a threshold curve, with the target only when there is one", async () => {
@@ -391,7 +414,7 @@ describe("scenario endpoints", () => {
     // A preview writes nothing, but every route needs a key since 31 October 2026 (one per
     // user, its own scenarios only): it carries it like every call to the API.
     expect((previewInit as RequestInit).headers).toEqual({
-      "Content-Type": "application/json", "X-API-Key": "secret",
+      "Content-Type": "application/json", "X-API-Key": "secret", "X-LiteRev-Lang": "en",
     });
     expect((previewInit as RequestInit).body).toBe(JSON.stringify({ clusters: [0, 1] }));
 
@@ -399,7 +422,7 @@ describe("scenario endpoints", () => {
     const [applyUrl, applyInit] = fetchMock.mock.calls[1];
     expect(applyUrl).toBe("/api/user-scenarios/usr-abc/subset/apply");
     expect((applyInit as RequestInit).headers).toEqual({
-      "X-API-Key": "secret", "Content-Type": "application/json",
+      "X-API-Key": "secret", "Content-Type": "application/json", "X-LiteRev-Lang": "en",
     });
     clearApiKey();
   });

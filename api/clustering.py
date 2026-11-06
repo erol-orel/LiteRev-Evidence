@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import Depends, Query
 from sqlalchemy import text
 
-from .core import (_norm_lang, app, engine, logger, may_spend, require_api_key_if_forced,
+from .core import (_msg, _norm_lang, app, engine, logger, may_spend, require_api_key_if_forced,
                    register_job_registry)
 from .documents import _llm_lang_directive
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404,
@@ -932,19 +932,20 @@ def get_user_scenario_clustering_status(scenario_id: str, lang: str | None = Non
         if _db:
             return {**_localize_clusters_payload(_db, want), "status": "done"}
         return {"scenario_id": scenario_id, "status": "not_started",
-                "message": "Aucun calcul lancé." if want == "fr" else "No computation started."}
+                "message": _msg(want, "Aucun calcul lancé.", "No computation started.")}
     if job["status"] == "running":
         return {"scenario_id": scenario_id, "status": "running",
                 "message": _CLUSTER_MESSAGES["running"][want]}
     if job["status"] == "error":
-        return {"scenario_id": scenario_id, "status": "error", "error": job.get("error", "Erreur inconnue")}
+        return {"scenario_id": scenario_id, "status": "error",
+                "error": job.get("error") or _msg(want, "Erreur inconnue", "Unknown error")}
     if job.get("persisted"):
         # La base fait foi : vidée depuis, ce résultat décrit un corpus qui n'existe plus.
         _db = _load_viz_cache(scenario_id, "clustering")
         if _db:
             return {**_localize_clusters_payload(_db, want), "status": "done"}
         return {"scenario_id": scenario_id, "status": "not_started",
-                "message": "Aucun calcul lancé." if want == "fr" else "No computation started."}
+                "message": _msg(want, "Aucun calcul lancé.", "No computation started.")}
     return {**_localize_clusters_payload(job["result"], want), "status": "done"}
 
 

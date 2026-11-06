@@ -236,8 +236,12 @@ def test_an_unfilterable_variable_is_refused_with_the_list_of_those_that_are(see
     r = _client().post(f"/user-scenarios/{SID}/subset/preview",
                        json={"conditions": [{"variable": "above_threshold", "values": ["above"]}]})
     assert r.status_code == 404
-    assert "ne se filtre pas" in r.json()["detail"]
+    assert "cannot be filtered on" in r.json()["detail"]
     assert "language" in r.json()["detail"], "it says what can be filtered"
+    r = _client().post(f"/user-scenarios/{SID}/subset/preview",
+                       json={"conditions": [{"variable": "above_threshold", "values": ["above"]}]},
+                       headers={"X-LiteRev-Lang": "fr"})
+    assert r.status_code == 404 and "ne se filtre pas" in r.json()["detail"]
 
 
 def test_a_value_absent_from_the_corpus_is_refused_rather_than_emptying_it(seeded):

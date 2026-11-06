@@ -352,7 +352,7 @@ def test_the_gisco_file_is_parsed_and_the_country_rows_are_skipped():
     assert G.parse_nuts_csv("code,level,name\nITC4,2,Lombardia\n")[0][:4] == ("ITC4", 2, "IT", "Lombardia")
 
 
-def test_a_bad_file_says_what_is_wrong():
+def test_a_bad_file_says_what_is_wrong(as_a_script):
     with pytest.raises(ValueError, match="needs the columns"):
         G.parse_nuts_csv("a,b\n1,2\n")
     with pytest.raises(ValueError, match="no NUTS 1, 2 or 3 row"):

@@ -58,7 +58,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from .core import _env_int, actor_of, app, engine, logger, register_job_registry, require_api_key
+from .core import (_env_int, actor_of, app, engine, logger, register_job_registry, require_api_key, say)
 from .scenario_store import (_get_scenario_threshold, _get_user_scenario_or_404, not_duplicate_sql,
                              relevance_order_sql, relevant_gate_sql, scenario_deleted,
                              scenario_row_exists, screening_status_sql)
@@ -487,7 +487,8 @@ def decide_duplicate_pair(scenario_id: str, payload: DuplicateDecisionIn, reques
                                                     f"{', '.join(DUPLICATE_DECISIONS + (UNDECIDED,))}")
     a, b = sorted((int(payload.document_id), int(payload.other_id)))
     if a == b:
-        raise HTTPException(status_code=422, detail="a pair needs two different articles")
+        raise HTTPException(status_code=422, detail=say("a pair needs two different articles",
+                                                        "une paire demande deux articles différents"))
     keep = payload.keep_id
     if keep is not None and int(keep) not in (a, b):
         raise HTTPException(status_code=422, detail="keep_id must be one of the two articles")
@@ -496,7 +497,8 @@ def decide_duplicate_pair(scenario_id: str, payload: DuplicateDecisionIn, reques
     written = False
     with engine.begin() as conn:
         if len(_links(conn, scenario_id, (a, b))) < 2:
-            raise HTTPException(status_code=404, detail="Both articles must be in this scenario")
+            raise HTTPException(status_code=404, detail=say("Both articles must be in this scenario",
+                                                            "Les deux articles doivent être dans ce scénario"))
         prior = conn.execute(text("""
             SELECT * FROM duplicate_pair_decision
             WHERE scenario_id = :sid AND document_id = :a AND other_id = :b FOR UPDATE
@@ -731,7 +733,8 @@ def get_article_neighbours(scenario_id: str, document_id: int) -> dict[str, Any]
     with engine.connect() as conn:
         me = _articles(conn, scenario_id, [document_id], thr).get(int(document_id))
         if me is None:
-            raise HTTPException(status_code=404, detail="Article not found in this scenario")
+            raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                            "Article non trouvé dans ce scénario"))
         n_without = int(conn.execute(text(f"""
             SELECT COUNT(*) FROM article_scenarios ars
             JOIN literature_document d ON d.id = ars.document_id

@@ -363,8 +363,10 @@ def test_a_crosstab_refuses_a_variable_it_cannot_cross_and_says_which_it_can(see
     r = client.get(base, params={"rows": "language", "cols": "language"})
     assert r.status_code == 422, "crossing a variable with itself says nothing"
     r = client.get(base, params={"rows": "scope", "cols": "language"})
-    assert r.status_code == 404 and "ne se croise pas" in r.json()["detail"]
+    assert r.status_code == 404 and "cannot be crossed" in r.json()["detail"]
     assert "design" in r.json()["detail"]
+    r = client.get(base, params={"rows": "scope", "cols": "language"}, headers={"X-LiteRev-Lang": "fr"})
+    assert r.status_code == 404 and "ne se croise pas" in r.json()["detail"]
 
 
 def test_a_crosstab_whose_source_is_missing_is_empty_with_its_reason(seeded):

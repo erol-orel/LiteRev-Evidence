@@ -359,11 +359,18 @@ erDiagram
   type for one scenario (`scenario_concept_synonyms`, `.../concept-synonyms`, undoable);
   every read of that scenario's concepts applies them, the concept map included.
   The built-in (GESICA) catalogue is stored in French; `gesica_i18n.py` carries
-  its English titles, descriptions and recommended actions, applied by the list
-  and detail endpoints when `lang=en`. Status labels and messages that the
-  interface shows raw (model monitor, generators, living review) follow `lang`
-  too. PICO fields are extracted once per article in the article's language and
-  are not translated per toggle.
+  its English titles, descriptions, recommended actions, clinical rationales and
+  keywords, applied by the list and detail endpoints when `lang=en`. Status labels
+  and messages that the interface shows raw (model monitor, generators, living
+  review) follow `lang` too, and every refusal follows the `X-LiteRev-Lang` header
+  (`say(en, fr)`, `api/messages.py`; tests/test_messages_come_in_the_interface_language.py
+  fails on a refusal, a validator's message or a returned status message written in
+  French alone). A request that names no language (a script, curl) gets English; a
+  background job's thread, outside any request, gets French, as `_msg` and the
+  interface do, and an error it stores for a later request keeps both texts
+  (`both(e)`) and is served in the reader's language (`pick`): the training status,
+  the comparison's failed families, the rebuild's steps. PICO fields are extracted once
+  per article in the article's language and are not translated per toggle.
 - **Neighbours** (`neighbours.py`): pairwise similarity read per article, not drawn
   as one ball. For each article of a scenario, its 12 nearest articles of the same
   scenario by cosine of their embeddings, computed exactly (every other article, no
@@ -556,7 +563,7 @@ for the scripts, tools and tests.
 
 | Module | What it holds |
 |---|---|
-| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), the key gate of every route (`access_refusal`: the master key, a user key on its own scenarios), `require_api_key`, `require_admin_key`, `redact_keys`, OpenAI quota cooldown, `_msg`/`_norm_lang`, `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
+| `core` | env loading, `DB_URL`/`engine`, the FastAPI `app`, its middleware (gzip compression, rate limiting, CORS, the four security headers), the key gate of every route (`access_refusal`: the master key, a user key on its own scenarios), `require_api_key`, `require_admin_key`, `redact_keys`, OpenAI quota cooldown, `_msg`/`_norm_lang`, the request's language (`say`, from `api/messages.py`), `_job_is_active`, the expiry of finished job records (`register_job_registry`, `prune_finished_jobs`), `log_rss` |
 | `languages` | a record's language as ISO 639-1: the source's own word (`eng`, `fr`, `English`) normalised, else a deterministic stop-word detector on its title and abstract (seven languages, no model, no dependency), else unknown; pure, read by the ingestion and the corpus filters |
 | `study_design` | one controlled vocabulary of study designs and one GRADE scale for the whole app, the legacy free text still parsed |
 | `pico_map` | the per-article map of the house rule: what each article is asked for its PICO and main finding, what is kept, which text the model reads |
@@ -854,7 +861,8 @@ graph TD
   `localStorage["literev-lang"]`, then browser language, then `fr`) is importable
   outside React - `lib/api.ts` uses it to thread the language into every call
   (`?lang=` on GETs, `lang:` in POST bodies), so the backend's LLM answers come
-  back in the user's language. **Default language: French.**
+  back in the user's language, and `safeFetch` sends it as the `X-LiteRev-Lang`
+  header on every call to the API, so its refusals and status messages do too. **Default language: French.**
 
 ---
 

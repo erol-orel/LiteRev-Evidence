@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
-from .core import actor_of, app, engine, logger, require_api_key
+from .core import actor_of, app, engine, logger, require_api_key, say
 from .scenario_store import (_get_scenario_rerank_threshold, _get_scenario_threshold,
                              _get_user_scenario_or_404, has_abstract_sql, has_fulltext_chunk_sql,
                              relevant_gate_sql, relevant_gate_tail_sql, screening_status_sql)
@@ -572,7 +572,8 @@ def get_user_scenario_prisma(
             "with_fulltext": with_fulltext,
             "without_fulltext": max(0, evidence_total - with_fulltext),
             "pct": round(with_fulltext / evidence_total * 100, 1) if evidence_total > 0 else 0.0,
-            "note": "Texte intégral via PMC / EuropePMC / Unpaywall / Semantic Scholar",
+            "note": say("Full text through PMC / EuropePMC / Unpaywall / Semantic Scholar",
+                        "Texte intégral via PMC / EuropePMC / Unpaywall / Semantic Scholar"),
         },
         "manual_curation": {
             "included": man_included,
@@ -652,7 +653,8 @@ def get_user_scenario_prisma(
             "screened": screened,
             "to_screen": unique,
             "note": "" if screening_done
-                    else f"Screening manuel en cours : {screened} jugés sur {unique}.",
+                    else say(f"Manual screening under way: {screened} judged out of {unique}.",
+                             f"Screening manuel en cours : {screened} jugés sur {unique}."),
         },
     }
 
@@ -685,7 +687,8 @@ def get_user_scenario_pico_bulk(scenario_id: str, limit: int = 100000, offset: i
     scope = (scope or "relevant").strip().lower()
     if scope not in PICO_SCOPES:
         raise HTTPException(status_code=422,
-                            detail=f"scope doit valoir {' ou '.join(PICO_SCOPES)}, pas « {scope} ».")
+                            detail=say(f"scope must be {' or '.join(PICO_SCOPES)}, not '{scope}'.",
+                                       f"scope doit valoir {' ou '.join(PICO_SCOPES)}, pas « {scope} »."))
     _requested = max(1, int(limit))
     limit = min(_requested, PICO_BULK_MAX_PAGE)
     offset = max(0, int(offset))
@@ -784,13 +787,15 @@ def screen_user_scenario_article(
     qui l'a prise (`screened_by`, WP-39)."""
     _get_user_scenario_or_404(scenario_id)
     if status not in ("included", "excluded", "pending"):
-        raise HTTPException(status_code=422, detail="status doit être 'included', 'excluded' ou 'pending'")
+        raise HTTPException(status_code=422, detail=say("status must be 'included', 'excluded' or 'pending'",
+                                                        "status doit être 'included', 'excluded' ou 'pending'"))
     with engine.connect() as conn:
         exists = conn.execute(text("""
             SELECT 1 FROM article_scenarios WHERE document_id = :doc_id AND scenario_id = :sid
         """), {"doc_id": article_id, "sid": scenario_id}).first()
     if not exists:
-        raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario utilisateur")
+        raise HTTPException(status_code=404, detail=say("Article not found in this user scenario",
+                                                        "Article non trouvé dans ce scénario utilisateur"))
     # La décision est écrite SUR LA REVUE, et nulle part ailleurs.
     #
     # Elle était aussi écrite sur `literature_document.screening_status`, une ligne
@@ -826,7 +831,8 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
     _get_user_scenario_or_404(scenario_id)
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
     with engine.connect() as conn:
         row = conn.execute(text("""
             SELECT ld.id, ld.title, ld.abstract
@@ -836,13 +842,15 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
             LIMIT 1
         """), {"sid": scenario_id, "aid": article_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
+        raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                        "Article non trouvé dans ce scénario"))
     title = row["title"] or ""
     abstract = row["abstract"] or ""
     with engine.connect() as _ftc:
         chunks = pico_fulltext_chunks(_ftc, article_id)
     if len(abstract.strip()) < 30 and pico_source_text(title, abstract, chunks)[1] != "fulltext":
-        raise HTTPException(status_code=422, detail="Article sans texte exploitable pour l'extraction PICO")
+        raise HTTPException(status_code=422, detail=say("The article has no usable text for the PICO extraction",
+                                                        "Article sans texte exploitable pour l'extraction PICO"))
     try:
         from llm_usage import MeteredOpenAI as _OAI
         from datetime import datetime, timezone
@@ -850,9 +858,11 @@ def extract_user_scenario_article_pico(scenario_id: str, article_id: int, _: Non
         pico, pico_source = extract_pico(_client, title, abstract, chunks,
                                          label=f"PICO article {article_id}")
     except PicoUnreadable as e:
-        raise HTTPException(status_code=502, detail=f"Réponse PICO invalide: {str(e)[:200]}") from e
+        raise HTTPException(status_code=502, detail=say(f"Unreadable PICO answer: {str(e)[:200]}",
+                                                        f"Réponse PICO invalide : {str(e)[:200]}")) from e
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Échec de l'extraction PICO: {str(e)[:200]}") from e
+        raise HTTPException(status_code=502, detail=say(f"The PICO extraction failed: {str(e)[:200]}",
+                                                        f"Échec de l'extraction PICO : {str(e)[:200]}")) from e
     with engine.begin() as conn:
         conn.execute(text("""
             UPDATE literature_document
@@ -879,7 +889,8 @@ def get_user_scenario_article_pico(scenario_id: str, article_id: int) -> dict[st
             LIMIT 1
         """), {"sid": scenario_id, "aid": article_id}).mappings().first()
     if not row:
-        raise HTTPException(status_code=404, detail="Article non trouvé dans ce scénario")
+        raise HTTPException(status_code=404, detail=say("Article not found in this scenario",
+                                                        "Article non trouvé dans ce scénario"))
     pico = row["pico_json"] if isinstance(row["pico_json"], dict) else None
     return {
         "article_id": article_id,

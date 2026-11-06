@@ -17,7 +17,7 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import text
 
 from .core import (_env_int, _openai_pause_reason, _pause_after_llm_error, app, engine, logger,
-                   require_api_key, register_job_registry)
+                   require_api_key, register_job_registry, say)
 from .documents import METADATA_UPDATE_SQL, _llm_lang_directive, _metadata_update_params
 from .pico_map import (PicoUnreadable, extract_finding, extract_pico, fulltext_excerpt,
                        json_completion, pico_fulltext_chunks)
@@ -362,7 +362,8 @@ def _scope(scope: Optional[str]) -> str:
     if value not in SCOPES:
         raise HTTPException(
             status_code=400,
-            detail=f"Portée inconnue : {scope!r} (attendu : {', '.join(SCOPES)})")
+            detail=say(f"Unknown scope: {scope!r} (expected: {', '.join(SCOPES)})",
+                       f"Portée inconnue : {scope!r} (attendu : {', '.join(SCOPES)})"))
     return value
 
 
@@ -398,7 +399,8 @@ def extract_pico_batch(
     scope = _scope(scope)
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
 
     # Les articles que le lot prend : LA règle (`pico_todo_sql`), celle du panneau.
     with engine.connect() as conn:
@@ -429,13 +431,15 @@ def extract_pico_batch(
     watch = ProviderWatch(cooldown=_openai_pause_reason)
     if watch.preflight("pico batch"):
         return {"extracted": 0, "skipped": len(rows), "errors": 0, "transient": 0,
-                "paused": watch.reason, "message": f"aucun appel : {watch.reason}"}
+                "paused": watch.reason, "message": say(f"no call: {watch.reason}",
+                                                       f"aucun appel : {watch.reason}")}
     try:
         from llm_usage import MeteredOpenAI as _OAI
         _client = _OAI(api_key=openai_key, timeout=90.0, purpose="pico_batch")
         counts = run_pico_rows(rows, _client, label="PICO batch", watch=watch, progress=progress)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}") from e
+        raise HTTPException(status_code=500, detail=say(f"The batch call to the model failed: {e}",
+                                                        f"Erreur LLM batch : {e}")) from e
 
     extracted = counts["done"]
     skipped = counts["skipped"] + counts["busy"]
@@ -446,8 +450,10 @@ def extract_pico_batch(
         "errors": errors,
         "transient": counts["transient"],
         "paused": watch.reason,
-        "message": f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
-                   + (f" ; passe arrêtée : {watch.reason}" if watch.reason else ""),
+        "message": say(f"{extracted} articles enriched, {skipped} skipped, {errors} errors"
+                       + (f"; pass stopped: {watch.reason}" if watch.reason else ""),
+                       f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
+                       + (f" ; passe arrêtée : {watch.reason}" if watch.reason else "")),
     }
 
 
@@ -468,7 +474,8 @@ def extract_metadata_batch(
     scope = _scope(scope)
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
 
     # Ce que la ligne sait déjà entre dans le score : année, citations, accès ouvert, et
     # le devis ou l'effectif qu'une extraction précédente aurait laissés. Les articles pris :
@@ -509,7 +516,8 @@ def extract_metadata_batch(
     watch = ProviderWatch(cooldown=_openai_pause_reason)
     if watch.preflight("metadata batch"):
         return {"extracted": 0, "skipped": len(rows), "errors": 0, "transient": 0,
-                "paused": watch.reason, "message": f"aucun appel : {watch.reason}"}
+                "paused": watch.reason, "message": say(f"no call: {watch.reason}",
+                                                       f"aucun appel : {watch.reason}")}
     system_prompt = metadata_system_prompt()
     try:
         from llm_usage import MeteredOpenAI as _OAI
@@ -527,7 +535,8 @@ def extract_metadata_batch(
             else:
                 errors += 1
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur LLM batch: {str(e)}") from e
+        raise HTTPException(status_code=500, detail=say(f"The batch call to the model failed: {e}",
+                                                        f"Erreur LLM batch : {e}")) from e
 
     return {
         "extracted": extracted,
@@ -535,8 +544,10 @@ def extract_metadata_batch(
         "errors": errors,
         "transient": transient,
         "paused": watch.reason,
-        "message": f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
-                   + (f" ; passe arrêtée : {watch.reason}" if watch.reason else ""),
+        "message": say(f"{extracted} articles enriched, {skipped} skipped, {errors} errors"
+                       + (f"; pass stopped: {watch.reason}" if watch.reason else ""),
+                       f"{extracted} articles enrichis, {skipped} ignorés, {errors} erreurs"
+                       + (f" ; passe arrêtée : {watch.reason}" if watch.reason else "")),
     }
 
 
@@ -613,12 +624,18 @@ def fetch_fulltext_batch(
         "total": total,
         "retried_errors": int(_retried.get("total") or 0),
         "retried_fetched": int(_retried.get("fetched") or 0),
-        "message": f"{res['fetched']} textes intégraux téléchargés sur {total} articles sans texte, "
-                   f"{res['failed']} sans accès ouvert lisible"
-                   + (f", {_errors} en erreur" if _errors else "")
-                   + (f", {_skipped} cherchés récemment et non redemandés" if _skipped else "")
-                   + (f" ; {_retried['total']} articles pertinents en erreur redemandés, "
-                      f"{_retried['fetched']} textes trouvés" if _retried.get("total") else ""),
+        "message": say(f"{res['fetched']} full texts downloaded out of {total} articles without text, "
+                       f"{res['failed']} with no readable open access"
+                       + (f", {_errors} in error" if _errors else "")
+                       + (f", {_skipped} looked for recently and not asked again" if _skipped else "")
+                       + (f"; {_retried['total']} relevant articles in error asked again, "
+                          f"{_retried['fetched']} texts found" if _retried.get("total") else ""),
+                       f"{res['fetched']} textes intégraux téléchargés sur {total} articles sans texte, "
+                       f"{res['failed']} sans accès ouvert lisible"
+                       + (f", {_errors} en erreur" if _errors else "")
+                       + (f", {_skipped} cherchés récemment et non redemandés" if _skipped else "")
+                       + (f" ; {_retried['total']} articles pertinents en erreur redemandés, "
+                          f"{_retried['fetched']} textes trouvés" if _retried.get("total") else "")),
     }
 
 
@@ -893,7 +910,8 @@ def _fill_findings(scenario_id: str, max_articles: int = 0, lang_directive: str 
                     body = fulltext_excerpt(pico_fulltext_chunks(conn, aid))
                 label, source = "Full text, methods and results (excerpt)", "fulltext"
             if not body:
-                raise PicoUnreadable("ni résumé ni texte intégral à lire")
+                raise PicoUnreadable("neither an abstract nor a full text to read",
+                                     "ni résumé ni texte intégral à lire")
             key_finding, direction = extract_finding(
                 client, row.get("title"), body, body_label=label,
                 lang_directive=lang_directive, label=f"finding {aid}")
@@ -1052,11 +1070,12 @@ def start_enrichment_batch(kind: str, scenario_id: Optional[str], limit: Optiona
     `retry_recent` (texte intégral seulement) : redemander aussi les articles cherchés il
     y a moins de FULLTEXT_RECHECK_AFTER_S."""
     if kind not in ENRICHMENT_KINDS:
-        raise HTTPException(status_code=400, detail=f"Lot inconnu : {kind!r}")
+        raise HTTPException(status_code=400, detail=say(f"Unknown batch: {kind!r}", f"Lot inconnu : {kind!r}"))
     scope_v = _scope(scope)
     lim = int(limit) if limit and int(limit) > 0 else None
     if kind != "fulltext" and not os.getenv("OPENAI_API_KEY"):
-        raise HTTPException(status_code=503, detail="Clé OpenAI non configurée")
+        raise HTTPException(status_code=503, detail=say("No OpenAI key is configured on this server",
+                                                        "Clé OpenAI non configurée"))
     worker = _batch_worker(kind)
     # Passé au lot seulement quand on le demande : les autres lots ne le connaissent pas.
     opts: dict[str, Any] = {"retry_recent": True} if (kind == "fulltext" and retry_recent) else {}
