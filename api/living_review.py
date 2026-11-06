@@ -74,8 +74,16 @@ def _current_run() -> dict | None:
         return {k: v for k, v in _LAUNCHED.items() if k != "proc"} | {
             "state": "starting", "pid": proc.pid}
     if state and state.get("state") in ("running", "starting"):
-        alive = ((ours_alive and state.get("pid") == proc.pid)
-                 or lrs.scheduler_alive(state.get("pid")))
+        if state.get("triggered_by") == "worker":
+            # Run inside an API process by its background worker (api/scheduled_jobs.py): no
+            # scheduler command line to find, the process and, in this one, its thread.
+            from .scheduled_jobs import pid_alive, scheduled_thread_alive
+            import os as _os
+            alive = (scheduled_thread_alive() if state.get("pid") == _os.getpid()
+                     else pid_alive(state.get("pid")))
+        else:
+            alive = ((ours_alive and state.get("pid") == proc.pid)
+                     or lrs.scheduler_alive(state.get("pid")))
         if not alive:
             state = {**state, "state": "interrupted"}
     if state and proc is not None and state.get("pid") == proc.pid and not state.get("log"):
@@ -86,11 +94,16 @@ def _current_run() -> dict | None:
 @app.get("/living-review/status")
 def living_review_status(lang: str | None = Query(None)):
     """Retourne le statut de la dernière exécution de la living review, et sous `run`
-    l'état de l'exécution en cours ou de la dernière (running, done, error, interrupted)."""
+    l'état de l'exécution en cours ou de la dernière (running, done, error, interrupted).
+    Sous `schedule`, l'heure à laquelle le worker de l'API la lance chaque jour ; chaque
+    exécution, scénario par scénario, est inscrite dans `scheduled_job_run`, que lisent
+    GET /user-scenarios/{id}/living-review/status et le moniteur d'administration."""
+    from .scheduled_jobs import JOB_LIVING_REVIEW, job_schedule, living_review_days
+    schedule = {**job_schedule(JOB_LIVING_REVIEW), "days": living_review_days()}
     run = _current_run()
     report = _read_report()
     if report is not None:
-        return {**report, "run": run}
+        return {**report, "run": run, "schedule": schedule}
     running = bool(run and run.get("state") in ("starting", "running"))
     return {
         "status": "running" if running else "no_run_yet",
@@ -103,6 +116,7 @@ def living_review_status(lang: str | None = Query(None)):
         # leur source, et non une seconde liste tenue à la main.
         "scenarios_available": _scenarios_the_scheduler_can_run(),
         "run": run,
+        "schedule": schedule,
     }
 
 
@@ -174,6 +188,10 @@ def _launch_scheduler(args: list[str], *, scenario: str, days: int | None, dry_r
             cmd += ["--days", str(int(days))]
         if dry_run:
             cmd.append("--dry-run")
+        else:
+            # Asked for by hand: recorded in scheduled_job_run, and never held by (nor holding)
+            # the day's lock of the schedule, which the worker and the crontab take.
+            cmd += ["--trigger", "manual"]
         try:
             lrs = _scheduler()
             log_path = lrs.report_dir() / "living_review_last_run.log"

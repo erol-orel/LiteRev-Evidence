@@ -112,11 +112,12 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
     """Enregistre une alerte email pour un scénario.
 
     ATTENTION, ce que cet endpoint fait vraiment : il ENREGISTRE l'abonnement, il
-    n'envoie rien et ne programme rien. L'envoi est fait par `/alerts/run-digests`,
-    qu'il faut appeler depuis un cron (ou un timer systemd) : l'API n'a pas de
-    planificateur interne. Sans cron, ou sans `SMTP_HOST`, l'abonnement est bien
-    stocké mais aucun email ne partira jamais. La réponse porte donc `delivery`, qui
-    dit lequel des deux prérequis manque, plutôt que de promettre un envoi.
+    n'envoie rien. L'envoi est fait par le traitement de `/alerts/run-digests`, que le
+    worker de l'API lance chaque jour à ALERT_DIGESTS_SCHEDULE_AT (api/scheduled_jobs.py)
+    et qu'un cron peut encore appeler. Sans ce planning (worker éteint, heure « off »), ou
+    sans `SMTP_HOST`, l'abonnement est bien stocké mais aucun email ne partira jamais. La
+    réponse porte donc `delivery`, qui dit lequel des prérequis manque, plutôt que de
+    promettre un envoi.
     """
     # Une ancienne clé de préréglage s'enregistre sous l'identifiant d'aujourd'hui : aucune
     # ligne nouvelle ne nomme un scénario par un nom qu'il ne porte plus.
@@ -136,6 +137,8 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
             owner_set = (res.rowcount or 0) > 0
 
     smtp_ok = bool(os.getenv("SMTP_HOST", ""))
+    from .scheduled_jobs import JOB_ALERT_DIGESTS, job_schedule
+    schedule = job_schedule(JOB_ALERT_DIGESTS)
     return {
         "status": "subscribed",
         "email": email,
@@ -143,18 +146,21 @@ def subscribe_alerts(payload: AlertSubscriptionIn, request: Request = None,
         "frequency": payload.frequency,
         "owner_set": owner_set,
         # État RÉEL de la distribution, pas une promesse : l'abonnement est stocké dans
-        # tous les cas, mais l'email ne part que si SMTP est configuré ET si
-        # /alerts/run-digests est appelé par un cron (l'API ne planifie rien).
+        # tous les cas, mais l'email ne part que si SMTP est configuré ET si le traitement
+        # de /alerts/run-digests tourne chaque jour (le worker de l'API, ou un cron).
         "delivery": {
             "smtp_configured": smtp_ok,
             "requires_scheduled_runner": True,
             "runner_endpoint": "POST /alerts/run-digests",
+            "scheduled_by_api": schedule["enabled"],
+            "schedule": schedule,
         },
         "message": (
-            f"Abonnement {payload.frequency} enregistré pour le scénario "
-            f"'{scenario_id}'. L'envoi dépend de l'appel périodique de "
-            f"/alerts/run-digests"
-            + ("" if smtp_ok else " et de la configuration de SMTP_HOST, absente ici")
+            f"Abonnement {payload.frequency} enregistré pour le scénario '{scenario_id}'. "
+            + (f"Les digests partent chaque jour à {schedule['at']} (heure de Genève)"
+               if schedule["enabled"] else
+               "L'envoi dépend de l'appel périodique de /alerts/run-digests")
+            + ("" if smtp_ok else ", si SMTP_HOST est configuré, ce qui n'est pas le cas ici")
             + "."
         ),
     }
@@ -795,11 +801,36 @@ def send_alert_digest(scenario_id: str | None = None, dry_run: bool = True,
 
 
 @app.post("/alerts/run-digests")
-def run_due_alert_digests(dry_run: bool = False, _: None = Depends(require_api_key)) -> dict[str, Any]:
-    """Traite tous les abonnements DUS selon leur fréquence (daily/weekly/immediate).
-    Appelable par cron après la living review (ex. `curl -XPOST .../alerts/run-digests`)
-    pour notifier les utilisateurs des nouveaux articles de LEURS scénarios."""
-    return _process_alert_digests(None, dry_run=dry_run, respect_frequency=True)
+def run_due_alert_digests(dry_run: bool = False, force: bool = False,
+                          _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Traite tous les abonnements DUS selon leur fréquence (daily/weekly/immediate), pour
+    notifier les utilisateurs des nouveaux articles de LEURS scénarios.
+
+    Le worker de l'API le fait chaque jour à ALERT_DIGESTS_SCHEDULE_AT (07:10 à Genève,
+    api/scheduled_jobs.py). L'ancien cron (`/etc/cron.d/literev-alerts`) appelle encore cette
+    route tant qu'il n'est pas retiré : un appel qui n'est pas un essai à blanc prend le
+    verrou du jour (`scheduled_job_run`), si bien que les digests ne partent qu'une fois par
+    jour, quel que soit le premier des deux. `force=true` les relance quand même, inscrit
+    comme une exécution à la main ; `dry_run=true` n'écrit rien."""
+    if dry_run:
+        return _process_alert_digests(None, dry_run=True, respect_frequency=True)
+    from .scheduled_jobs import JOB_ALERT_DIGESTS, SERVER_WIDE, digest_outcome, run_recorded
+    status, result = run_recorded(
+        JOB_ALERT_DIGESTS, SERVER_WIDE,
+        lambda: _process_alert_digests(None, dry_run=False, respect_frequency=True),
+        triggered_by="manual" if force else "cron", outcome=digest_outcome)
+    if status == "skipped":
+        return {"status": "already_ran_today", "subscriptions": None, "processed": 0, "sent": 0,
+                "dry_run": False, "results": [],
+                "message": "The digests already went out today (the API's schedule or this route); "
+                           "force=true sends the due ones again."}
+    if status == "unlocked":
+        # The record cannot be read: the digests go as before, unrecorded (each subscription's
+        # `last_notified_at` still keeps a digest from carrying the same articles twice).
+        return _process_alert_digests(None, dry_run=False, respect_frequency=True)
+    if status == "failed":
+        return {"status": "error", "error": str(result), "processed": 0, "sent": 0}
+    return result
 
 
 # ─── The unsubscribe link of a digest, which needs no key (WP-33) ────────────────────

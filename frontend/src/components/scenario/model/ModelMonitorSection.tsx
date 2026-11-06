@@ -6,14 +6,15 @@ import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
 import { DATE_TIME, SHORT_DAY, formatDate, localeOf } from "../../../lib/formatDate";
 import {
   Brain, RefreshCw, RotateCcw, Shield, AlertTriangle, CheckCircle2, Loader2, Download, Table2,
-  Sparkles, TrendingUp, X, Activity,
+  Sparkles, TrendingUp, X, Activity, Play,
 } from "lucide-react";
 import {
   errorText, getModelRun, getScenarioModelSpec, trainModel, compareModels, generateSyntheticData,
-  getModelTrainStatus, getModelMonitor, datasetCut, type DatasetRows, exportModelBundle,
+  getModelTrainStatus, getModelMonitor, runModelMonitor, datasetCut, type DatasetRows, exportModelBundle,
   exportModelXlsx, proposeSpec, getSpecProposal, validateSpecProposal, hasApiKey, type ModelRun,
-  type ModelSpecResponse, type ModelMonitor, type SpecProposal,
+  type ModelSpecResponse, type ModelMonitor, type ModelMonitorPoint, type SpecProposal,
 } from "../../../lib/api";
+import { useKeyMayWrite } from "../../../lib/access";
 import { pollJob, type PollHandle } from "../../../lib/poll";
 import { useResourceCache } from "../../../lib/scenarioResource";
 import { MODEL_STATUS, type ModelStatus, modelStatus } from "../palettes";
@@ -106,13 +107,68 @@ function ForecastPanel({ run }: { run: ModelRun }) {
     </div>
   );
 }
-// The trained model's live status, while its tab is open.
+// The stored monitor, read again while the tab is open: the daily schedule or another reader's
+// "Run now" may have stored a newer one. A read never computes it again.
 const MODEL_MONITOR_POLL_MS = 30_000;
 
-function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string; run: ModelRun; monitor: ModelMonitor | null; spec: ModelSpecResponse | null }) {
+// The last stored monitors, oldest first, as a line: how the value moved day after day.
+function MonitorSparkline({ history, kind }: { history: ModelMonitorPoint[]; kind?: string }) {
+  const { t, lang } = useI18n();
+  const chart = chartColors(useResolvedTheme());
+  const pts = history.filter((h) => typeof h.value === "number" && Number.isFinite(h.value));
+  if (pts.length < 2) return null;
+  const W = 240, H = 40, pad = 4;
+  const vals = pts.map((p) => p.value as number);
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  const span = hi - lo || 1;
+  const x = (i: number) => pad + (i / (pts.length - 1)) * (W - 2 * pad);
+  const y = (v: number) => pad + (1 - (v - lo) / span) * (H - 2 * pad);
+  const d = pts.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.value as number).toFixed(1)}`).join(" ");
+  const fmt = (v: number) => (kind === "probability" ? `${(v * 100).toFixed(0)}%`
+    : v.toLocaleString(localeOf(lang), { maximumFractionDigits: 2 }));
+  const label = t("scenarioDetail.model.dashboard.history").replace("{n}", String(pts.length));
+  const lastIdx = pts.length - 1;
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="h-10 w-60 max-w-full" role="img" aria-label={label} data-testid="monitor-sparkline">
+      <path d={d} fill="none" stroke={chart.forecast} strokeWidth={1.5} />
+      {pts.map((p, i) => (
+        <circle key={p.id} cx={x(i)} cy={y(p.value as number)} r={i === lastIdx ? 2.6 : 1.4}
+          fill={i === lastIdx ? chart.highlight : chart.forecast}>
+          <title>{t("scenarioDetail.model.dashboard.historyPoint")
+            .replace("{date}", formatDate(p.computed_at, lang, DATE_TIME, "-")).replace("{value}", fmt(p.value as number))}</title>
+        </circle>
+      ))}
+    </svg>
+  );
+}
+
+function ModelDashboard({ scenarioId, run, monitor, spec, onMonitor }: {
+  scenarioId: string; run: ModelRun; monitor: ModelMonitor | null; spec: ModelSpecResponse | null;
+  onMonitor: (m: ModelMonitor) => void;
+}) {
   const { t, lang } = useI18n();
   const locale = localeOf(lang);
   const fmtDate = (d?: string | null) => formatDate(d, lang, DATE_TIME, "-");
+  // "Run now" for a key that may write: it computes the monitor and stores it.
+  const mayWrite = useKeyMayWrite() && hasApiKey();
+  const [runningNow, setRunningNow] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
+  const doRunNow = async () => {
+    setRunningNow(true);
+    setRunError(null);
+    try {
+      onMonitor(await runModelMonitor(scenarioId));
+    } catch (e) { setRunError(errorText(e)); }
+    finally { setRunningNow(false); }
+  };
+  const computedAt = monitor?.computed_at ?? monitor?.generated_at ?? null;
+  const computedBy = !computedAt ? t("scenarioDetail.model.dashboard.neverComputed")
+    : monitor?.stored === false ? t("scenarioDetail.model.dashboard.notStored")
+    : monitor?.triggered_by ? (() => {
+        const k = `scenarioDetail.model.dashboard.computedBy.${monitor.triggered_by}`;
+        const said = t(k);
+        return said === k ? "" : said;
+      })() : "";
   const [exporting, setExporting] = useState(false);
   const [exportingXlsx, setExportingXlsx] = useState(false);
   // Un export qui échoue doit le DIRE. Le catch vide avalait un message déjà traduit
@@ -235,7 +291,7 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
           {hasPrediction && unit && <span className="text-sm font-normal text-white/50">{unit}</span>}
         </div>
         {!hasPrediction && (
-          <p className="text-[11px] text-muted mt-1.5">{t("scenarioDetail.model.dashboard.awaitingData")}</p>
+          <p className="text-[11px] text-muted mt-1.5">{monitor?.message || t("scenarioDetail.model.dashboard.awaitingData")}</p>
         )}
         {typeof monitor?.n_scored === "number" && monitor.n_scored > 0 && (
           <p className="text-[10px] text-faint mt-1 font-mono">
@@ -279,11 +335,42 @@ function ModelDashboard({ scenarioId, run, monitor, spec }: { scenarioId: string
           <div className="text-muted">{t("scenarioDetail.model.dashboard.trainedOn")}</div>
           <div className="font-medium text-white/80 mt-0.5">{fmtDate(run.created_at)}</div>
         </div>
-        <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2">
+        <div className="rounded-xl border border-white/5 bg-white/2 px-3 py-2" data-testid="monitor-computed">
           <div className="text-muted">{t("scenarioDetail.model.dashboard.computedOn")}</div>
-          <div className="font-medium text-white/80 mt-0.5">{fmtDate(monitor?.generated_at)}</div>
+          <div className="font-medium text-white/80 mt-0.5">{fmtDate(computedAt)}</div>
+          {computedBy && <div className="text-[10px] text-faint mt-0.5">{computedBy}</div>}
         </div>
       </div>
+
+      {/* The stored monitors: how the value moved, when the next is computed, and "Run now". */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/5 bg-white/2 px-4 py-3">
+        <div className="min-w-0 space-y-1">
+          {(monitor?.history?.length ?? 0) > 0 && (
+            <p className="text-[10px] uppercase tracking-wider text-muted">
+              {t("scenarioDetail.model.dashboard.history").replace("{n}", String(monitor?.history?.length ?? 0))}
+            </p>
+          )}
+          <MonitorSparkline history={monitor?.history ?? []} kind={monitor?.kind} />
+          {monitor?.next_run_at && (
+            <p className="text-[10px] text-faint">
+              {t("scenarioDetail.model.dashboard.nextRun").replace("{time}", fmtDate(monitor.next_run_at))}
+            </p>
+          )}
+        </div>
+        {mayWrite && (
+          <button type="button" onClick={doRunNow} disabled={runningNow}
+            title={t("scenarioDetail.model.dashboard.runNowTip")} data-testid="monitor-run-now"
+            className="flex items-center gap-1.5 rounded-full border border-brand-500/30 bg-brand-500/10 text-brand-300 px-3 py-1 text-[11px] font-semibold hover:bg-brand-500/20 transition disabled:opacity-50">
+            {runningNow ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
+            {runningNow ? t("scenarioDetail.model.dashboard.runningNow") : t("scenarioDetail.model.dashboard.runNow")}
+          </button>
+        )}
+      </div>
+      {runError && (
+        <p className="flex items-start gap-2 rounded-xl border border-rose-400/25 bg-rose-400/5 px-3 py-2 text-[11px] text-rose-100/85">
+          <AlertTriangle size={13} className="mt-0.5 shrink-0 text-rose-300" />{runError}
+        </p>
+      )}
 
       {/* Facteurs clés (importances) */}
       {drivers.length > 0 && (
@@ -440,7 +527,6 @@ export function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
 
   if (loading && !loaded) return <LoadingSpinner text={t("scenarioDetail.model.loadingTrained")} />;
 
-  const mcolors = MODEL_STATUS[modelStatus(monitor?.status_color)];
   const diff = proposal?.diff;
 
   // Importances par VARIABLE (mêmes noms que l'onglet Variables), repliées et
@@ -467,47 +553,17 @@ export function ModelMonitorSection({ scenarioId }: { scenarioId: string }) {
         <p className="text-[11px] text-amber-300/80">{t("scenarioDetail.model.interrupted")}</p>
       )}
 
-      {/* Tableau de bord clinicien - dès qu'un modèle est entraîné : prédiction + bande
-          d'alerte (couleur), performance, dates d'entraînement/calcul, facteurs clés. */}
-      {run?.status === "ready" && <ModelDashboard scenarioId={scenarioId} run={run} monitor={monitor} spec={spec} />}
+      {/* LE statut du modèle, une seule carte dès qu'un modèle est entraîné : prédiction et
+          bande d'alerte (couleur), performance, date du calcul STOCKÉ (le planning quotidien,
+          « Calculer maintenant », ou la première ouverture d'un modèle neuf), son historique,
+          facteurs clés. Une seconde carte « statut live » répétait la même valeur. */}
+      {run?.status === "ready" && (
+        <ModelDashboard scenarioId={scenarioId} run={run} monitor={monitor} spec={spec} onMonitor={setMonitor} />
+      )}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        {/* Statut live piloté par le modèle entraîné */}
-        <div className={`rounded-3xl border ${mcolors.border} ${mcolors.bg} p-6 flex flex-col justify-between space-y-6`}>
-          <div>
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-white/50">{t("scenarioDetail.model.liveStatus")}</span>
-              <span className="flex h-2 w-2 rounded-full relative">
-                <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${mcolors.dot}`} />
-                <span className={`relative inline-flex rounded-full h-2 w-2 ${mcolors.dot}`} />
-              </span>
-            </div>
-            {monitor?.status === "ready" ? (
-              <>
-                <p className="mt-4 text-3xl font-extrabold text-white">{monitor.status_label}</p>
-                <div className="mt-4 rounded-2xl bg-white/5 p-4 border border-white/5">
-                  <p className="text-[10px] text-white/50 uppercase tracking-wider">
-                    {monitor.kind === "probability" ? `${t("scenarioDetail.model.riskPrefix")}${monitor.positive_class ?? t("scenarioDetail.model.riskPositiveClass")})` : t("scenarioDetail.model.predictedValue")}
-                  </p>
-                  <p className="text-3xl font-black text-brand-300 mt-1 font-mono">
-                    {monitor.kind === "probability" && typeof monitor.value === "number"
-                      ? `${(monitor.value * 100).toFixed(0)}%`
-                      : (typeof monitor.value === "number" ? monitor.value.toLocaleString() : monitor.value)}
-                    {monitor.unit && <span className="text-sm font-normal ml-1 text-white/50">{monitor.unit}</span>}
-                  </p>
-                  {monitor.generated_at && (
-                    <p className="text-[10px] text-faint mt-1.5 font-mono">{t("scenarioDetail.model.computedOn")} {formatDate(monitor.generated_at, lang, DATE_TIME)}</p>
-                  )}
-                </div>
-              </>
-            ) : (
-              <p className="mt-4 text-sm text-white/60">{monitor?.message ?? t("scenarioDetail.model.modelNotTrainedOrNoData")}</p>
-            )}
-          </div>
-        </div>
-
+      <div className="grid grid-cols-1 gap-6">
         {/* Modèle entraîné : métriques */}
-        <div className="lg:col-span-2 rounded-3xl border border-white/10 bg-white/3 p-5 space-y-4">
+        <div className="rounded-3xl border border-white/10 bg-white/3 p-5 space-y-4">
           <SectionHeader icon={<Brain size={14} className="text-brand-400" />} title={t("scenarioDetail.model.trainedModel")}
             subtitle={t("scenarioDetail.model.trainedModelSubtitle")} />
           {run?.status === "ready" && (run.summary as any)?.is_synthetic && (

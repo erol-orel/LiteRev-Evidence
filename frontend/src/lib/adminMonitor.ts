@@ -256,8 +256,52 @@ export interface WorkerState {
   pico_in_flight?: number | null;
 }
 
+/** One run of a daily job, as the server records it (`scheduled_job_run`). */
+export interface ScheduledRunRow {
+  id: number;
+  job: string;
+  scenario_id: string;
+  triggered_by: string;
+  state: string;
+  started_at: string | null;
+  finished_at: string | null;
+  new_papers: number | null;
+  error: string | null;
+}
+
+/** The jobs the API runs once a day by itself (api/scheduled_jobs.py). */
+export interface ScheduledOverview {
+  enabled: boolean;
+  timezone: string;
+  day: string;
+  jobs: Array<{
+    job: string;
+    at: string | null;
+    enabled: boolean;
+    /** Today's runs, counted by state. */
+    today: Record<string, number>;
+    new_papers_today: number;
+    last_run: ScheduledRunRow | null;
+    next_run_at: string | null;
+  }>;
+  failures: ScheduledRunRow[];
+  error?: string;
+}
+
+/** "3 done · 1 failed", from the counts of today's runs by state. */
+export function scheduledSummary(today: Record<string, number> | null | undefined,
+                                 stateLabel: (state: string) => string): string {
+  return Object.entries(today ?? {})
+    .filter(([, n]) => n > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([state, n]) => `${n} ${stateLabel(state)}`)
+    .join(" · ");
+}
+
 export interface MonitorPayload {
   generated_at: string;
+  /** Absent from a server before delivery 1. */
+  scheduled?: ScheduledOverview;
   spend: MonitorSpend;
   pauses: MonitorPauses;
   processes: {

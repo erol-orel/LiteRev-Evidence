@@ -314,24 +314,17 @@ curl -fsS -X POST -H "X-API-Key: $KEY" "http://localhost:8000/fulltext/fetch?sce
 Les anciens scripts d'ingestion (`scripts/ingest_pipeline.py`, `scripts/ingest_gesica.py`), qui visaient la route `POST /search`, retirée, et créaient des doublons, sont supprimés (audit A10-26) ; `fetch_fulltext_bulk.py` n'existe plus.
 
 ### Automatisation de la Living Review (Tâche Planifiée)
-Pour que la plateforme reçoive automatiquement les nouveaux articles scientifiques et mette à jour ses évidences chaque jour à minuit, ajoutez la tâche suivante dans le crontab du serveur :
+La plateforme reçoit chaque jour les nouveaux articles scientifiques sans aucune tâche à installer sur le serveur : le worker de fond de l'API lance la living review à minuit (heure de Genève, `LIVING_REVIEW_SCHEDULE_AT`), le moniteur des modèles entraînés à 06:00 et les digests d'alerte à 07:10 (`api/scheduled_jobs.py`). Chaque exécution est inscrite dans la table `scheduled_job_run` (début, fin, nouveaux articles, erreur) sous un verrou du jour : deux processus, un redémarrage ou un ancien crontab ne lancent jamais deux fois la même journée. L'onglet Alertes d'un scénario montre sa dernière exécution, la prochaine et les nouveaux articles trouvés ; le moniteur d'administration (`#admin`) montre celles de tout le serveur.
 
-```bash
-# Ouvrir le crontab en édition
-sudo crontab -e
-```
+Cette tâche quotidienne :
+1. Recherche les articles publiés les 7 derniers jours (`LIVING_REVIEW_SCHEDULE_DAYS`) pour les 10 scénarios préréglés et pour les scénarios utilisateur qui ont un propriétaire (abonner une adresse à leurs alertes le leur donne).
+2. Ingère les nouveaux résumés et métadonnées (auteurs, DOI, etc.) et les lie à leur scénario.
+3. Laisse l'embedding des nouveaux morceaux au worker de l'API, qui le fait toutes les 30 s.
 
-Ajouter la ligne suivante à la fin du fichier :
+Elle tournait jusqu'ici depuis le crontab de root, avec la ligne ci-dessous, qui est à **retirer** après le déploiement (`docs/ops-runbook.md`, section 30, qui donne aussi la ligne des digests d'alerte à retirer) ; tant qu'elle reste, elle prend les mêmes verrous et ne fait rien deux fois :
 ```cron
 0 0 * * * cd /opt/literev-api && /opt/literev-api/.venv/bin/python living_review_scheduler.py --all-scenarios --user-scenarios --days 7 >> /var/log/literev-living-review.log 2>&1 && /opt/literev-api/.venv/bin/python embed_corpus.py --project gesica >> /var/log/literev-living-review.log 2>&1
 ```
-
-Cette tâche planifiée :
-1. Recherche chaque nuit les articles publiés les 7 derniers jours pour les 10 scénarios préréglés et pour les scénarios utilisateur qui ont un propriétaire (`--user-scenarios`, sans quoi aucun abonné aux alertes ne reçoit d'article nouveau).
-2. Ingère les nouveaux résumés et métadonnées (auteurs, DOI, etc.) et les lie à leur scénario.
-3. Calcule l'embedding des morceaux encore sans vecteur (`embed_corpus.py` ; il ignore l'option `--project gesica` et traite toute la bibliothèque, ce que le worker de l'API fait aussi toutes les 30 s).
-
-L'interpréteur est celui du venv de l'API : avec le `python3` du système, la ligne échouait chaque nuit (`No module named 'fastapi'`, `docs/ops-runbook.md`, section 25). Une seule ligne de cron, sans retour à la ligne au milieu : cron ne connaît pas la continuation par barre oblique.
 
 ---
 

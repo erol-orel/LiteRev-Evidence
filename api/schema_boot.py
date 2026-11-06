@@ -2073,6 +2073,20 @@ def _enrichment_cycle(_did: dict | None = None) -> dict:
     except Exception as _cie:                     # noqa: BLE001 - jamais bloquant
         logger.warning(f"BG concept table: {_cie}")
 
+    # ── 0 ter. LES TÂCHES DU JOUR (living review, digests, moniteur des modèles) ──
+    # Sans modèle de langue, donc avec ou sans clé : chacune à son heure de Genève, une fois
+    # par jour, sous le verrou de son jour (scheduled_job_run), dans un fil à part pour que
+    # ce cycle continue d'embéder pendant qu'une veille lit PubMed (api/scheduled_jobs.py).
+    # Elles tournaient depuis le crontab de root, hors du dépôt, et s'y sont arrêtées sans
+    # bruit jusqu'en novembre 2026.
+    try:
+        from .scheduled_jobs import run_due_jobs  # lazy: scheduled_jobs is loaded after this module
+        _sj = run_due_jobs()
+        if _sj.get("started"):
+            _did["scheduled_started"] = list(_sj.get("due") or [])
+    except Exception as _sje:                     # noqa: BLE001 - jamais bloquant
+        logger.warning(f"BG tâches du jour: {_sje}")
+
     openai_key = os.getenv("OPENAI_API_KEY")
     if not openai_key:
         _did["pico"] = "no_openai_key"
@@ -3622,6 +3636,65 @@ def _ensure_neighbours_tables() -> None:
     ], "_ensure_neighbours_tables")
 
 
+def _ensure_scheduled_job_tables() -> None:
+    """The jobs the API runs once a day by itself, and the daily monitor of a trained model
+    (api/scheduled_jobs.py, api/model_training.py).
+
+    `scheduled_job_run`: one row per run of a daily job (the living review of one scenario,
+    the alert digests of the server, the monitor of one scenario's model): when it started and
+    ended, by whom (`triggered_by`: worker, cron, manual), what it found (`new_papers`, `linked`),
+    its error, and its state (running, done, partial, error, interrupted). A run of the
+    schedule (`scheduled`) is also the day's lock: the unique partial index lets one row per
+    (job, scenario, day in Geneva) exist, so two API processes, a restart or the old crontab
+    never run the same day twice. `scenario_id` is '*' for a job of the whole server.
+
+    `model_monitor_runs`: the stored monitor of a scenario's model, once a day by the worker
+    and on demand, with the run of the model it scored and the date it was computed."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS scheduled_job_run (
+                id           BIGSERIAL PRIMARY KEY,
+                job          VARCHAR(40) NOT NULL,
+                scenario_id  VARCHAR(80) NOT NULL DEFAULT '*',
+                run_day      DATE NOT NULL,
+                scheduled    BOOLEAN NOT NULL DEFAULT FALSE,
+                triggered_by VARCHAR(16) NOT NULL DEFAULT 'manual',
+                state        VARCHAR(16) NOT NULL DEFAULT 'running',
+                started_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                finished_at  TIMESTAMPTZ,
+                new_papers   INTEGER,
+                linked       INTEGER,
+                error        TEXT,
+                detail       JSONB,
+                host         TEXT,
+                pid          INTEGER,
+                attempts     INTEGER NOT NULL DEFAULT 1
+            )
+        """,
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_scheduled_job_run_day "
+        "ON scheduled_job_run (job, scenario_id, run_day) WHERE scheduled",
+        "CREATE INDEX IF NOT EXISTS ix_scheduled_job_run_scenario "
+        "ON scheduled_job_run (scenario_id, job, started_at DESC)",
+        "CREATE INDEX IF NOT EXISTS ix_scheduled_job_run_running "
+        "ON scheduled_job_run (state) WHERE state = 'running'",
+        """
+            CREATE TABLE IF NOT EXISTS model_monitor_runs (
+                id            BIGSERIAL PRIMARY KEY,
+                scenario_id   VARCHAR(80) NOT NULL,
+                model_run_id  BIGINT,
+                computed_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                status        VARCHAR(20) NOT NULL,
+                status_color  VARCHAR(20),
+                value         DOUBLE PRECISION,
+                metrics_json  JSONB,
+                triggered_by  VARCHAR(16) NOT NULL DEFAULT 'manual'
+            )
+        """,
+        "CREATE INDEX IF NOT EXISTS ix_model_monitor_runs_scenario "
+        "ON model_monitor_runs (scenario_id, computed_at DESC)",
+    ], "_ensure_scheduled_job_tables")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Le DDL de démarrage, dans l'ordre
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3657,6 +3730,7 @@ STARTUP_SCHEMA = (
     _ensure_model_dataset_table,
     _ensure_model_run_table,
     _ensure_neighbours_tables,
+    _ensure_scheduled_job_tables,
 )
 
 

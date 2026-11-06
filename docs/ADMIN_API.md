@@ -2,7 +2,7 @@
 
 Operational reference for driving LiteRev directly (build corpora, run maintenance,
 enrichment, scoring, digests). Frontend-only read endpoints are omitted: the API has
-285 routes (one per method and path), in the modules of the `api` package
+287 routes (one per method and path), in the modules of the `api` package
 (docs/ARCHITECTURE.md, section 5), and the full list with their parameters is the OpenAPI
 schema, `GET /openapi.json` with a key. Every route in the tables below exists, and its
 **Auth** column matches the route's own dependency:
@@ -162,9 +162,10 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 
 | Method | Path | Auth | Key params |
 |--------|------|------|-----------|
-| GET | `/living-review/status` | open | last report, and `run`: running · done · error · interrupted |
-| POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review (detached; `days` optional, applies to every scenario run, otherwise each preset keeps its own window) |
-| POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests |
+| GET | `/living-review/status` | open | last report, and `run`: running · done · error · interrupted; `schedule`: the hour the API's worker runs it every day |
+| GET | `/user-scenarios/{id}/living-review/status?lang=` | open | one scenario's daily watch, as its Alerts tab shows it: `covered` (or `reason`: `no_owner`, `no_query`), the schedule (hour in Geneva, window in days), `last_run` (start, end, `new_papers`, `linked`, `error`, `triggered_by`), `next_run_at`, the runs before, and the alert digests' last run |
+| POST | `/living-review/run?scenario_id=all&dry_run=false` | ✅ | run living review by hand (detached; `days` optional, applies to every scenario run, otherwise each preset keeps its own window); recorded in `scheduled_job_run`, never locked |
+| POST | `/alerts/run-digests?dry_run=false` | ✅ | send all due email digests, once a day: a call that is not a dry run takes the day's lock that the API's worker also takes (07:10 in Geneva), and answers `already_ran_today` after it; `force=true` sends the due ones again |
 | POST | `/alerts/send-digest` | ✅ | send one subscription's digest |
 | GET | `/alerts/subscriptions?email=` | ✅ | an address's active subscriptions, on the scenarios the key sees (the master key: all; a user key is refused it, 403) |
 | DELETE | `/alerts/unsubscribe?email=&scenario_id=` | ✅ | stop one address's alerts on one scenario (the scenario's Alerts tab) |
@@ -184,6 +185,7 @@ curl -s "${auth[@]}" -X POST "$BASE/fulltext/fetch?scenario_id=usr-XXXX&limit=10
 | PATCH | `/user-scenarios/{id}` | ✅ | rename / pin / move folder (an empty name is refused 422) |
 | POST | `/user-scenarios/{id}/duplicate?lang=` | ✅ | a copy of the scenario, the caller's own, with the same article set, scores, settings and codebook, nothing searched or paid again (body, optional: `{name, copy_decisions}`; the screening decisions, double-blind votes and extraction reviews only with `copy_decisions`; 409 while its search or pipeline runs) |
 | DELETE | `/user-scenarios/{id}` | ✅ | delete |
+| POST | `/scenarios/{id}/model/monitor/run?lang=` | ✅ | compute the monitor of the scenario's active model now and store it (`model_monitor_runs`; the worker does it once a day at `MODEL_MONITOR_SCHEDULE_AT`); the model tab's read serves the latest stored one with its `computed_at` and the last 30 as `history` |
 | GET | `/user-scenarios/{id}/detail` · `/user-scenarios/{id}/corpus?limit=…&offset=…` | open | detail / paginated corpus |
 
 ---
@@ -204,6 +206,8 @@ name the code reads, with its default, is in `.env.example`.
 | `OPENAI_API_KEY` | - | embeddings + LLM extraction |
 | `COHERE_RERANK_ENABLED` / `COHERE_API_KEY` | off / - | the cross-encoder rerank: both are needed for it to spend anything |
 | `RAG_MIN_SIMILARITY` | 0.18 | RAG passage-match floor |
+| `LIVING_REVIEW_SCHEDULE_AT` / `MODEL_MONITOR_SCHEDULE_AT` / `ALERT_DIGESTS_SCHEDULE_AT` | 00:00 / 06:00 / 07:10 | the hour, in Geneva, at which the API's worker runs each daily job ("off" stops one); `SCHEDULED_JOBS_ENABLED=0` stops all three |
+| `LIVING_REVIEW_SCHEDULE_DAYS` | 7 | the window, in days, of the scheduled living review |
 
 > The **Server command (manual)** GitHub Action (`Actions → Server command`) runs `diagnose`
 > (in its public mode: states and counts, no journal), `migrate`, `restart`, `deploy`, or a

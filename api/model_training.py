@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import Depends, HTTPException, Query
 from sqlalchemy import text
 
-from .core import _msg, app, coded, engine, logger, require_api_key, register_job_registry
+from .core import _msg, app, coded, engine, logger, may_spend, require_api_key, register_job_registry
 from .variables import _TS_ALGO_FAMILIES
 from .model_data import (
     MODEL_DATA_DIR,
@@ -635,25 +635,67 @@ def export_model_xlsx(scenario_id: str, lang: str | None = Query(None), _: None 
     )
 
 
+# ─── The stored monitor: once a day, on demand, and dated ────────────────────
+# GET .../model/monitor scored the last rows of the uploaded file each time the page opened,
+# stored nothing, and said `generated_at`: the moment of viewing, not of any computation. The
+# monitor is now a stored run (`model_monitor_runs`), computed once a day by the API's worker
+# (api/scheduled_jobs.py) and on demand (POST .../model/monitor/run), and served with the date
+# it was computed and the history of the last runs. A read computes one only when the active
+# model has none yet.
+
+#: Rows of the dataset a stored monitor scores.
+MONITOR_WINDOW = 7
+#: Runs of the history a read serves, oldest first: a month of the daily schedule.
+MONITOR_HISTORY = 30
+
+
 @app.get("/scenarios/{scenario_id}/model/monitor")
-def monitor_scenario_model(scenario_id: str, window: int = 7, lang: str | None = Query(None),
+def monitor_scenario_model(scenario_id: str, window: int = Query(MONITOR_WINDOW, ge=1, le=200),
+                           lang: str | None = Query(None),
                            _: None = Depends(require_api_key)) -> dict[str, Any]:
     """
-    Statut live du modèle entraîné : score les `window` dernières lignes du
-    dataset branché et renvoie un niveau d'alerte + la valeur courante.
+    Le moniteur du modèle entraîné, tel qu'il est STOCKÉ : le dernier calcul pour le modèle
+    actif, avec sa vraie date (`computed_at`), et l'historique des MONITOR_HISTORY derniers
+    calculs (`history`). Le worker de l'API le calcule une fois par jour
+    (MODEL_MONITOR_SCHEDULE_AT), et POST .../model/monitor/run sur demande ; cette lecture
+    n'en calcule un que lorsque le modèle actif n'en a encore aucun (sur `window` lignes), et
+    le stocke, sauf pour une clé en lecture seule.
 
     Authentifié, comme /model/data : la valeur courante est calculée sur les dernières
     lignes des données chargées, qui ne sont pas publiques.
     """
-    return _monitor_model(scenario_id, window, lang)
+    run = _active_model_run(scenario_id)
+    history = _monitor_history(scenario_id)
+    if run is None:
+        return _monitor_answer(None, _monitor_compute(scenario_id, run=None), lang, history)
+    row = _latest_monitor(scenario_id, run["id"])
+    if row is None:
+        payload = _monitor_compute(scenario_id, window, run=run)
+        if may_spend():
+            row = _store_monitor(scenario_id, payload, "first_read")
+            history = _monitor_history(scenario_id)
+        else:
+            return _monitor_answer(None, payload, lang, history)
+    return _monitor_answer(row, row["metrics"], lang, history)
 
 
-def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
-                   frame=None) -> dict[str, Any]:
-    """The monitor's answer. `frame`: the active dataset already read by the caller (the
-    export), so that the file is not read a second time."""
-    from datetime import datetime, timezone
+@app.post("/scenarios/{scenario_id}/model/monitor/run")
+def run_scenario_model_monitor(scenario_id: str, window: int = Query(MONITOR_WINDOW, ge=1, le=200),
+                               lang: str | None = Query(None),
+                               _: None = Depends(require_api_key)) -> dict[str, Any]:
+    """Calcule le moniteur du modèle actif MAINTENANT et le stocke (le bouton « Calculer
+    maintenant »), puis le sert comme GET .../model/monitor. Sans modèle actif, rien n'est
+    calculé ni stocké. Demande la clé d'écriture : une clé en lecture seule est refusée
+    avant le routeur."""
+    row = compute_and_store_monitor(scenario_id, window=window, triggered_by="manual")
+    history = _monitor_history(scenario_id)
+    if row is None:
+        return _monitor_answer(None, _monitor_compute(scenario_id, run=None), lang, history)
+    return _monitor_answer(row, row["metrics"], lang, history)
 
+
+def _active_model_run(scenario_id: str) -> dict | None:
+    """The scenario's active trained model (with its artifact), or None."""
     with engine.connect() as conn:
         run = conn.execute(text("""
             SELECT id, family, task_type, metric, metrics_json, summary_json, artifact_path
@@ -661,16 +703,211 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
             WHERE scenario_id = :sid AND is_active = TRUE AND artifact_path IS NOT NULL
             ORDER BY created_at DESC LIMIT 1
         """), {"sid": scenario_id}).mappings().first()
+    return dict(run) if run else None
+
+
+def scenarios_with_an_active_model() -> list[str]:
+    """The scenarios the daily monitor scores: those with an active trained model."""
+    with engine.connect() as conn:
+        return [str(r[0]) for r in conn.execute(text("""
+            SELECT DISTINCT r.scenario_id FROM scenario_model_run r
+              JOIN user_scenarios s ON s.id = r.scenario_id
+             WHERE r.is_active = TRUE AND r.artifact_path IS NOT NULL
+             ORDER BY 1
+        """)).all()]
+
+
+def _clean_for_json(v: Any) -> Any:
+    """A payload JSONB can hold: numpy scalars as Python ones, NaN and infinities as None."""
+    import math
+    v = _jsonable(v)
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, dict):
+        return {str(k): _clean_for_json(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_clean_for_json(x) for x in v]
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    return str(v)
+
+
+def _monitor_row(r: Any) -> dict[str, Any]:
+    m = dict(r._mapping if hasattr(r, "_mapping") else r)
+    return {"id": m["id"], "scenario_id": m["scenario_id"], "model_run_id": m["model_run_id"],
+            "computed_at": m["computed_at"], "status": m["status"], "status_color": m["status_color"],
+            "value": m["value"], "metrics": m["metrics_json"] if isinstance(m["metrics_json"], dict) else {},
+            "triggered_by": m["triggered_by"]}
+
+
+_MONITOR_COLUMNS = "id, scenario_id, model_run_id, computed_at, status, status_color, value, metrics_json, triggered_by"
+
+
+def _store_monitor(scenario_id: str, payload: dict, triggered_by: str) -> dict[str, Any]:
+    """Store one computed monitor; returns its row."""
+    payload = _clean_for_json(payload)
+    value = payload.get("value")
+    with engine.begin() as conn:
+        r = conn.execute(text(f"""
+            INSERT INTO model_monitor_runs
+                (scenario_id, model_run_id, status, status_color, value, metrics_json, triggered_by)
+            VALUES (:sid, :rid, :status, :color, :value, CAST(:m AS jsonb), :by)
+            RETURNING {_MONITOR_COLUMNS}
+        """), {"sid": scenario_id, "rid": (payload.get("model") or {}).get("run_id"),
+               "status": str(payload.get("status") or "error")[:20],
+               "color": payload.get("status_color"),
+               "value": float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None,
+               "m": json.dumps(payload, ensure_ascii=False), "by": triggered_by}).first()
+    return _monitor_row(r)
+
+
+def compute_and_store_monitor(scenario_id: str, *, window: int = MONITOR_WINDOW,
+                              triggered_by: str = "manual") -> dict[str, Any] | None:
+    """Compute the monitor of the scenario's active model and store it: its row, or None when
+    the scenario has no active model (nothing computed, nothing stored). The daily worker and
+    POST .../model/monitor/run call it."""
+    run = _active_model_run(scenario_id)
+    if run is None:
+        return None
+    return _store_monitor(scenario_id, _monitor_compute(scenario_id, window, run=run), triggered_by)
+
+
+def _latest_monitor(scenario_id: str, model_run_id: Any) -> dict[str, Any] | None:
+    """The last stored monitor of this model run, or None."""
+    with engine.connect() as conn:
+        r = conn.execute(text(f"""
+            SELECT {_MONITOR_COLUMNS} FROM model_monitor_runs
+             WHERE scenario_id = :sid AND model_run_id = :rid
+             ORDER BY computed_at DESC, id DESC LIMIT 1
+        """), {"sid": scenario_id, "rid": model_run_id}).first()
+    return _monitor_row(r) if r is not None else None
+
+
+def _monitor_history(scenario_id: str, limit: int = MONITOR_HISTORY) -> list[dict[str, Any]]:
+    """The last `limit` stored monitors of the scenario, oldest first: the sparkline."""
+    with engine.connect() as conn:
+        rows = conn.execute(text(f"""
+            SELECT {_MONITOR_COLUMNS} FROM model_monitor_runs WHERE scenario_id = :sid
+             ORDER BY computed_at DESC, id DESC LIMIT :n
+        """), {"sid": scenario_id, "n": int(limit)}).all()
+    out = []
+    for r in reversed(rows):
+        m = _monitor_row(r)
+        out.append({"id": m["id"], "computed_at": _iso_utc(m["computed_at"]), "status": m["status"],
+                    "status_color": m["status_color"], "value": m["value"],
+                    "model_run_id": m["model_run_id"], "triggered_by": m["triggered_by"]})
+    return out
+
+
+def _iso_utc(v: Any) -> str | None:
+    from datetime import datetime, timezone
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return (v if v.tzinfo else v.replace(tzinfo=timezone.utc)).isoformat()
+    return str(v)
+
+
+def _monitor_answer(row: dict | None, payload: dict, lang: str | None,
+                    history: list[dict]) -> dict[str, Any]:
+    """What the monitor routes serve: the payload labelled in `lang`, the date it was computed
+    (`computed_at`; `generated_at` repeats it for the readers of before), whether it is stored,
+    who computed it, the history, and when the schedule computes the next."""
+    from datetime import datetime, timezone
+    from .scheduled_jobs import JOB_MODEL_MONITOR, job_schedule, next_run_at, run_day
+    out = _monitor_labels(payload, lang)
+    when = _iso_utc(row["computed_at"]) if row else (
+        datetime.now(timezone.utc).isoformat() if payload.get("model") else None)
+    today = run_day()
+    ran_today = any(h["triggered_by"] == "worker" and h["computed_at"]
+                    and run_day(datetime.fromisoformat(h["computed_at"])) == today for h in history)
+    out.update({
+        "computed_at": when,
+        "generated_at": when,
+        "stored": row is not None,
+        "monitor_run_id": row["id"] if row else None,
+        "triggered_by": row["triggered_by"] if row else None,
+        "history": history,
+        "schedule": job_schedule(JOB_MODEL_MONITOR),
+        "next_run_at": _iso_utc(next_run_at(JOB_MODEL_MONITOR, ran_today=ran_today)) if payload.get("model") else None,
+    })
+    return out
+
+
+def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
+                   frame=None) -> dict[str, Any]:
+    """The monitor computed now, labelled in `lang`, not stored: the prediction of the export.
+    `frame`: the active dataset already read by the caller (the export), so that the file is
+    not read a second time."""
+    from datetime import datetime, timezone
+    payload = _monitor_compute(scenario_id, window, frame=frame)
+    out = _monitor_labels(payload, lang)
+    if payload.get("model"):
+        out["generated_at"] = datetime.now(timezone.utc).isoformat()
+    return out
+
+
+#: The words of a monitor that is not a value, by its code: (status label, message), each
+#: (French, English). Kept apart from the computation, so that a stored monitor is served in
+#: the language of whoever reads it, not of whoever computed it.
+_MONITOR_WORDS = {
+    "not_trained": (("Modèle non entraîné", "Model not trained"),
+                    ("Entraînez le modèle après avoir branché des données.",
+                     "Train the model once data is connected.")),
+    "forecast_unavailable": (None, ("Prévision indisponible ; ré-entraînez le modèle.",
+                                    "Forecast unavailable; retrain the model.")),
+    "no_dataset": (("Aucune donnée", "No data"), ("Aucun dataset branché.", "No dataset connected.")),
+    "load_error": (("Erreur de chargement", "Loading error"), None),
+    "score_error": (("Erreur de scoring", "Scoring error"), None),
+}
+
+
+def _monitor_labels(payload: dict, lang: str | None) -> dict[str, Any]:
+    """The payload with its `status_label` and `message` in `lang`. Pure but for the labels."""
+    out = {k: v for k, v in payload.items() if k not in ("code", "error")}
+    code = payload.get("code")
+    labels = _alert_labels(lang)
+    if payload.get("status") == "ready":
+        level = payload.get("status_color")
+        thresholds = payload.get("alert_thresholds") or {}
+        # 'unavailable' (NaN / pas de données / seuils non interprétables, ou une prévision
+        # sans bornes) ne doit jamais réutiliser le libellé « Normal » : jamais vert par défaut.
+        out["status_label"] = (labels["unavailable"] if level == "unavailable"
+                               else ((thresholds.get(level) or {}).get("label")
+                                     or labels.get(level) or _msg(lang, "Indisponible", "Unavailable")))
+        return out
+    label, message = _MONITOR_WORDS.get(code, (None, None))
+    out["status_label"] = _msg(lang, *label) if label else labels["unavailable"]
+    out["message"] = _msg(lang, *message) if message else str(payload.get("error") or "")
+    return out
+
+
+def _monitor_compute(scenario_id: str, window: int = MONITOR_WINDOW, frame=None,
+                     run: dict | None | bool = False) -> dict[str, Any]:
+    """The monitor of the scenario's active model, in no language: `status` (ready,
+    unavailable, error), `status_color`, the value and its bands, the model it scored, and for
+    a monitor that is not a value its `code` (and `error`), which `_monitor_labels` turns into
+    words. `run`: the active model already read by the caller (None: there is none).
+    `frame`: the active dataset already read by the caller (the export)."""
+    if run is False:
+        run = _active_model_run(scenario_id)
     if not run:
-        return {"status": "unavailable", "status_color": "unavailable",
-                "status_label": _msg(lang, "Modèle non entraîné", "Model not trained"),
-                "message": _msg(lang, "Entraînez le modèle après avoir branché des données.",
-                                "Train the model once data is connected.")}
+        return {"status": "unavailable", "status_color": "unavailable", "code": "not_trained"}
     # Imports lourds (pandas + pile d'entraînement, ~160 Mo de RSS au premier appel)
     # APRÈS le test « pas de modèle » : la page d'un scénario sans modèle les payait
     # à chaque ouverture de l'onglet Variables & Modèle.
     import pandas as pd
     import model_trainer
+
+    model = {"run_id": run["id"], "family": run["family"], "task_type": run["task_type"],
+             "metric": run["metric"], "metrics": run["metrics_json"]}
+    spec = _get_model_spec(scenario_id) or {}
+    outcome = spec.get("outcome") or {}
+    with engine.connect() as conn:
+        vj = conn.execute(text(
+            "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
+        ), {"sid": scenario_id}).scalar()
+    alert_thresholds = (dict(vj).get("alert_thresholds") if vj else None) or {}
 
     # ── Modèle de PRÉVISION (Prophet/SARIMAX) : pas de scoring ligne-à-ligne. La
     # valeur « courante » est le PROCHAIN point prévu, lu dans le résumé. Les bandes
@@ -679,43 +916,28 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
         summ = run["summary_json"] or {}
         fc = summ.get("forecast") or {}
         preds = fc.get("predicted") or []
-        spec = _get_model_spec(scenario_id) or {}
-        outcome = spec.get("outcome") or {}
         if not preds:
             return {"status": "unavailable", "status_color": "unavailable",
-                    "status_label": _alert_labels(lang)["unavailable"],
-                    "message": _msg(lang, "Prévision indisponible ; ré-entraînez le modèle.",
-                                    "Forecast unavailable; retrain the model.")}
+                    "code": "forecast_unavailable", "model": model}
         next_val = float(preds[0])
-        with engine.connect() as conn:
-            vj = conn.execute(text(
-                "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
-            ), {"sid": scenario_id}).scalar()
-        alert_thresholds = (dict(vj).get("alert_thresholds") if vj else None) or {}
         orange, red = model_trainer._alert_bounds(alert_thresholds)
-        if orange is not None and red is not None:
-            level = model_trainer._level_from_value(next_val, orange, red)
-            label = (alert_thresholds.get(level) or {}).get("label") or _alert_labels(lang).get(level, "-")
-        else:
-            # Sans bornes littérature, NE JAMAIS afficher "green/Normal" par défaut
-            # (règle "jamais vert par défaut", cf. compute_monitoring / _level_from_value
-            # qui renvoient 'unavailable'). Un point de prévision élevé ne doit pas
-            # apparaître "Normal" faute de seuils.
-            level = "unavailable"
-            # Dans la langue demandée : le libellé était toujours le français (audit A6-26).
-            label = _alert_labels(lang)["unavailable"]
+        # Sans bornes littérature, NE JAMAIS afficher "green/Normal" par défaut (règle
+        # "jamais vert par défaut", cf. compute_monitoring / _level_from_value qui renvoient
+        # 'unavailable'). Un point de prévision élevé ne doit pas apparaître "Normal" faute
+        # de seuils. Dans la langue de la lecture : le libellé était toujours le français
+        # (audit A6-26).
+        level = (model_trainer._level_from_value(next_val, orange, red)
+                 if orange is not None and red is not None else "unavailable")
         return {
             "status": "ready", "scenario_id": scenario_id,
-            "status_color": level, "status_label": label,
+            "status_color": level,
             "value": next_val, "kind": "forecast",
             "unit": outcome.get("unit"), "outcome": outcome.get("name"),
             "bands": {"orange": orange, "red": red},
             "forecast": {"dates": (fc.get("dates") or [])[:12], "predicted": [float(v) for v in preds[:12]]},
             "horizon": summ.get("horizon"), "n_scored": len(preds),
-            "model": {"run_id": run["id"], "family": run["family"], "task_type": run["task_type"],
-                      "metric": run["metric"], "metrics": run["metrics_json"]},
+            "model": model,
             "alert_thresholds": alert_thresholds,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
         }
 
     with engine.connect() as conn:
@@ -725,9 +947,7 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
             ORDER BY created_at DESC LIMIT 1
         """), {"sid": scenario_id}).mappings().first()
     if not ds or not ds["stored_path"]:
-        return {"status": "unavailable", "status_color": "unavailable",
-                "status_label": _msg(lang, "Aucune donnée", "No data"),
-                "message": _msg(lang, "Aucun dataset branché.", "No dataset connected.")}
+        return {"status": "unavailable", "status_color": "unavailable", "code": "no_dataset", "model": model}
 
     try:
         import joblib
@@ -735,17 +955,15 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
         df = frame if frame is not None else pd.read_csv(ds["stored_path"])
     except Exception as e:
         logger.error(f"Monitor load {scenario_id}: {e}", exc_info=True)
-        return {"status": "error", "status_color": "unavailable",
-                "status_label": _msg(lang, "Erreur de chargement", "Loading error"), "message": str(e)}
+        return {"status": "error", "status_color": "unavailable", "code": "load_error",
+                "error": str(e), "model": model}
 
     summary = run["summary_json"] or {}
     task_type = run["task_type"]
     classes = summary.get("classes")
     target = summary.get("target")
 
-    window = max(1, min(int(window or 7), 200))
-    # Récupérer la classe positive + libellés d'alerte depuis le spec.
-    spec = _get_model_spec(scenario_id) or {}
+    window = max(1, min(int(window or MONITOR_WINDOW), 200))
     # Le fichier tel que l'entraînement l'a lu : colonnes ramenées à leur machine_name et
     # restreintes aux variables du modèle (`frame_for_model`). Le CSV brut était scoré tel
     # quel, et un en-tête accentué ou ponctué faisait échouer le scoring (audit A6-04).
@@ -758,13 +976,7 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
     if task_type in ("regression", "count") and y_all is not None:
         target_values = pd.to_numeric(y_all, errors="coerce").tolist()
 
-    positive_class = (spec.get("outcome") or {}).get("positive_class")
-    with engine.connect() as conn:
-        vj = conn.execute(text(
-            "SELECT variables_json FROM scenario_settings WHERE scenario_id = :sid"
-        ), {"sid": scenario_id}).scalar()
-    alert_thresholds = (dict(vj).get("alert_thresholds") if vj else None) or {}
-
+    positive_class = outcome.get("positive_class")
     try:
         mon = model_trainer.compute_monitoring(
             pipeline, recent, task_type, classes=classes,
@@ -772,24 +984,13 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
             alert_thresholds=alert_thresholds)
     except Exception as e:
         logger.error(f"Monitor score {scenario_id}: {e}", exc_info=True)
-        return {"status": "error", "status_color": "unavailable",
-                "status_label": _msg(lang, "Erreur de scoring", "Scoring error"), "message": str(e)}
-
-    level = mon["level"]
-    # 'unavailable' (NaN / pas de données / seuils non interprétables) ne doit
-    # jamais réutiliser le libellé « Normal ».
-    label = (
-        _alert_labels(lang)["unavailable"] if level == "unavailable"
-        else ((alert_thresholds.get(level) or {}).get("label")
-              or _alert_labels(lang).get(level, _msg(lang, "Indisponible", "Unavailable")))
-    )
-    outcome = (spec.get("outcome") or {})
+        return {"status": "error", "status_color": "unavailable", "code": "score_error",
+                "error": str(e), "model": model}
 
     return {
         "status": "ready",
         "scenario_id": scenario_id,
-        "status_color": level,
-        "status_label": label,
+        "status_color": mon["level"],
         "value": _jsonable(mon["value"]),
         "kind": mon["kind"],
         "unit": outcome.get("unit"),
@@ -798,9 +999,6 @@ def _monitor_model(scenario_id: str, window: int = 7, lang: str | None = None,
         "bands": mon["bands"],
         "n_scored": mon["n_scored"],
         "window": window,
-        "model": {"run_id": run["id"], "family": run["family"],
-                  "task_type": task_type, "metric": run["metric"],
-                  "metrics": run["metrics_json"]},
+        "model": model,
         "alert_thresholds": alert_thresholds,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
     }
