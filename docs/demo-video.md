@@ -1,8 +1,10 @@
 # The demo video
 
 A guided tour of LiteRev, about five minutes long, in English and in French, filmed
-read-only on the live site (https://literev-scenario.com) on a real scenario, HPAI_last:
-avian influenza in people exposed at work.
+read-only on the live site (https://literev-scenario.com) on a real scenario of the HEADSTART
+project (`usr-dcee3a83fb30`): the early signals, lead times and models that forecast the
+demand influenza, RSV and COVID-19 put on emergency services. Until 5 November 2026 it filmed
+HPAI_last (`usr-b1e16a5d9c38`), avian influenza in people exposed at work.
 
 | | Video | Subtitles | Still |
 |---|---|---|---|
@@ -66,12 +68,12 @@ recorded. The scene ids are those of `frontend/demo/storyboard.json`.
 12. **Everything you can take away** (`takeaway`): every export, in one card.
 
 A scene whose content is not there is skipped and listed in the run's output, never
-computed for the occasion. On HPAI_last today: no answer is kept yet (`assistantAnswer`)
+computed for the occasion. On HPAI_last, the scenario filmed before: no answer is kept yet (`assistantAnswer`)
 and no model is trained (`model`); in French, the brief, its claims, the cluster
 summaries and the model variables have not been generated yet, so the French video skips
 `brief`, `claims`, `clusters` and `variables` and is shorter. Generating them is a write,
 for someone holding the key: in the app, or with
-`WRITE_API_KEY=... python3 scripts/preflight_demo.py --base https://literev-scenario.com/api --scenario usr-b1e16a5d9c38 --lang fr`;
+`WRITE_API_KEY=... python3 scripts/preflight_demo.py --base https://literev-scenario.com/api --scenario usr-dcee3a83fb30 --lang fr`;
 the next recording films them.
 
 ## Filmed read-only
@@ -112,11 +114,11 @@ plays the new one. Nobody has to run anything; the video follows the interface.
 - **What it needs**, two secrets of the GitHub environment "production": `DEMO_READ_ONLY_KEY`
   and `DEMO_TTS_API_KEY` (the narration, below). To make the first: open the app with
   `#admin`, section "Users and keys", name "Demo tour", tick **Read only**, "Issue a key",
-  copy it; in "Who sees each scenario", give HPAI_last (`usr-b1e16a5d9c38`) to "Demo tour";
+  copy it; in "Who sees each scenario", give the HEADSTART scenario (`usr-dcee3a83fb30`) to "Demo tour";
   then in GitHub, Settings, Environments, production, "Add environment secret", name
   `DEMO_READ_ONLY_KEY`, paste. Without either secret the run ends on a notice that says which
   is missing, and the site keeps the video it plays: no failure, no mail.
-- **What it films**: HPAI_last, or the scenario of the repository variable
+- **What it films**: the HEADSTART respiratory scenario (`usr-dcee3a83fb30`), or the scenario of the repository variable
   `DEMO_SCENARIO_ID`.
 - **What stops it**: a deploy that failed or was not a push to main films nothing; a newer
   deploy cancels the recording of the one before; a language that films fewer than 16 of
@@ -138,7 +140,7 @@ From the Actions tab, run the **Demo video** workflow with
 
 - `base_url`: `https://literev-scenario.com` (empty: the local demo on its synthetic
   corpus, below);
-- `scenario`: `usr-b1e16a5d9c38`;
+- `scenario`: `usr-dcee3a83fb30`;
 - `commit`: ticked to put the six files (`literev-demo-{en,fr}.{mp4,vtt,jpg}`) into
   `docs/demo/` on the branch the workflow was started on;
 - `publish`: ticked to put them on the site at once, as after a deploy (started from main).
@@ -155,7 +157,7 @@ By hand, with Node and `npm ci` done in `frontend/`, a Playwright Chromium
 
 ```bash
 DEMO_READ_ONLY_KEY=lrk_... python3 scripts/demo_video.py --base-url https://literev-scenario.com \
-    --scenario usr-b1e16a5d9c38 --lang en --lang fr
+    --scenario usr-dcee3a83fb30 --lang en --lang fr
 ```
 
 writes `docs/demo/literev-demo-<lang>.mp4` with its `.vtt` subtitles and its `.jpg`
