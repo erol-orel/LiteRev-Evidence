@@ -1694,6 +1694,13 @@ def _source_query_hash(query: str, filters: dict | None, max_results: int,
     # search never replays a PubMed answer to the widened query.
     if pubmed_as_written:
         _p["pw"] = 1
+    # How the strategy is READ: since 6 November 2026, AND, OR and NOT of one level left to
+    # right, as PubMed reads them (`_parse_boolean_ast`). Before, AND came first, and every
+    # query sent to the other databases could lose a condition (the ISS HANTA strategy lost
+    # its hantavirus block). The key changes with the reading, so no search replays an
+    # answer to a query built from the old reading, nor keeps its records as returned
+    # (`search_returned_docs`).
+    _p["rd"] = 2
     payload = json.dumps(_p, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:40]
 

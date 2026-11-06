@@ -437,9 +437,12 @@ def _tokenize_boolean(query: str) -> list[tuple[str, str | None]]:
 def _parse_boolean_ast(tokens: list[tuple[str, str | None]]):
     """Analyse récursive-descendante → AST qui RESPECTE le groupement :
     ('and'|'or', [enfants]) | ('not', enfant) | ('term', phrase) | None.
-    Précédence : OR délimite, AND (explicite OU implicite entre atomes adjacents) lie
-    plus fort, NOT préfixe un atome, les parenthèses regroupent - corrige l'ancien parseur
-    plat qui transformait « (A OU B) ET (C OU D) » en « A ET C ET (B OU D) ».
+    Les parenthèses regroupent ; à un même niveau, AND, OR et NOT se lisent de gauche à
+    droite, comme PubMed les lit : « A OR B AND C » est (A OR B) AND C, et « A OR B NOT C »
+    est (A OR B) NOT C. Seul le ET implicite entre atomes adjacents (des mots non cités côte
+    à côte) lie plus fort. Corrige l'ancien parseur plat qui transformait « (A OU B) ET
+    (C OU D) » en « A ET C ET (B OU D) », puis la précédence du ET sur le OU qui lisait
+    « A OR B AND C » comme A OR (B AND C) (`parse_seq`).
 
     Robuste aux parenthèses déséquilibrées SANS perdre un terme. Une fermante orpheline
     arrêtait la lecture, et tout ce qui la suivait était ignoré en silence : « (A OR B))
@@ -473,7 +476,7 @@ def _parse_boolean_ast(tokens: list[tuple[str, str | None]]):
         t, val = peek()
         if t == "(":
             pos += 1
-            node = parse_or()
+            node = parse_seq()
             if peek()[0] == ")":
                 pos += 1
             return node
@@ -486,43 +489,56 @@ def _parse_boolean_ast(tokens: list[tuple[str, str | None]]):
         pos += 1            # jeton parasite (AND/OR/NOT sans opérande) → ignoré
         return None
 
-    def parse_not():
+    def parse_unit():
+        # Atomes adjacents sans opérateur (des mots non cités côte à côte) : un ET implicite,
+        # qui lie le plus fort. Un NOT en tête de l'unité la nie (« NOT x » seul).
         nonlocal pos
         if peek()[0] == "NOT":
             pos += 1
-            child = parse_atom()
+            child = parse_unit()
             return ("not", child) if child is not None else None
-        return parse_atom()
-
-    def parse_and():
-        nonlocal pos
-        nodes = [parse_not()]
-        while True:
-            t = peek()[0]
-            if t == "AND":
-                pos += 1
-                nodes.append(parse_not())
-            elif t in ("TERM", "(", "NOT"):      # AND implicite entre atomes adjacents
-                nodes.append(parse_not())
-            else:
-                break
+        nodes = [parse_atom()]
+        while peek()[0] in ("TERM", "("):
+            nodes.append(parse_atom())
         nodes = [n for n in nodes if n is not None]
         if not nodes:
             return None
         return nodes[0] if len(nodes) == 1 else ("and", nodes)
 
-    def parse_or():
-        nonlocal pos
-        nodes = [parse_and()]
-        while peek()[0] == "OR":
-            pos += 1
-            nodes.append(parse_and())
-        nodes = [n for n in nodes if n is not None]
-        if not nodes:
-            return None
-        return nodes[0] if len(nodes) == 1 else ("or", nodes)
+    def join(op, left, right):
+        if left is None:
+            return right
+        if right is None:
+            return left
+        if isinstance(left, tuple) and left[0] == op:
+            return (op, list(left[1]) + [right])
+        return (op, [left, right])
 
-    return parse_or()
+    def parse_seq():
+        # AND, OR et NOT de même niveau, lus DE GAUCHE À DROITE, comme PubMed les lit
+        # (« PubMed processes searches in a left-to-right sequence ») : « A OR B AND C »
+        # est (A OR B) AND C. Une précédence du ET sur le OU lisait A OR (B AND C) : la
+        # stratégie HANTA de l'ISS, « (expositions) OR (perception du risque) AND
+        # (hantavirus) », trouve 361 notices dans PubMed telle qu'écrite et 1 366 463 lue
+        # avec le ET d'abord (comptes PubMed du 6 novembre 2026). Toutes les sources que
+        # LiteRev interroge à partir de cet arbre, et le ré-appariement local, perdaient
+        # ainsi le ET hantavirus.
+        nonlocal pos
+        node = parse_unit()
+        while True:
+            t = peek()[0]
+            if t in ("AND", "OR"):
+                pos += 1
+                node = join(t.lower(), node, parse_unit())
+            elif t == "NOT":
+                pos += 1
+                right = parse_unit()
+                node = join("and", node, ("not", right) if right is not None else None)
+            else:
+                break
+        return node
+
+    return parse_seq()
 
 
 # ── Ce qui a DÉJÀ été essayé pour accélérer ce chemin (ne pas refaire) ───────────
