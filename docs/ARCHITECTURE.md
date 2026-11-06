@@ -796,7 +796,7 @@ router**, **no charting library** (charts are hand-built SVG/Tailwind), and a
 `frontend/src/App.tsx` (about 1,800 lines), with the search page's results, progress and
 sub-queries in `frontend/src/components/search/`; the Scenarios and Library pages have a module
 each (the Library, `?tab=stats`, was called Corpus until 6 November 2026).
-The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 500
+The scenario page is a shell, `frontend/src/components/ScenarioDetailPage.tsx` (about 560
 lines), over one module per tab and section under `frontend/src/components/scenario/`, the
 largest `frontend/src/components/scenario/review/CorpusSection.tsx` (about 1,200 lines), with
 what the tabs share in `scenario/shared.tsx`, `scenario/palettes.ts` and
