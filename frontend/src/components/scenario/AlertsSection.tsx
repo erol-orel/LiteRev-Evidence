@@ -53,9 +53,15 @@ export function DailyWatchPanel({ scenarioId, version = 0 }: { scenarioId: strin
     let alive = true;
     setError(null);
     // Read again in the language of the interface: the reason a scenario is left out is the
-    // server's sentence.
+    // server's sentence. An answer without its schedule or runs (an older server, a stub)
+    // reads as an empty watch rather than throwing in the render.
     getLivingReviewStatus(scenarioId).then(
-      (s) => { if (alive) { setStatus(s); setReadAt(Date.now()); } },
+      (s) => {
+        if (!alive) return;
+        setStatus({ ...s, schedule: s?.schedule ?? { enabled: false, at: null, days: 0 },
+                    runs: Array.isArray(s?.runs) ? s.runs : [] } as LivingReviewStatus);
+        setReadAt(Date.now());
+      },
       (e) => { if (alive) setError(errorText(e)); });
     return () => { alive = false; };
   }, [scenarioId, lang, version]);
