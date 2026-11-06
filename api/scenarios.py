@@ -64,7 +64,7 @@ from .search import (
 )
 from .alerts import _clean_email, _ensure_alert_subscription
 from .concept_table import (check_concept_mode, concept_filter_sql, ensure_scenario_concepts,
-                            parse_concept_param)
+                            parse_concept_param, scenario_synonyms)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # USER SCENARIOS : Recherches sauvegardées persistées en base
@@ -1713,7 +1713,8 @@ def get_user_scenario_corpus(
     concepts_pending = None
     if concept_refs:
         concepts_pending = ensure_scenario_concepts(scenario_id, eff_threshold)["pending"]
-        _concept_sql, _concept_params = concept_filter_sql(concept_refs, concept_mode)
+        _concept_sql, _concept_params = concept_filter_sql(
+            concept_refs, concept_mode, synonyms=scenario_synonyms(scenario_id))
         conditions.append(_concept_sql)
         params.update(_concept_params)
     # Recherche DANS le corpus : tous les termes doivent apparaître. Les articles qui les

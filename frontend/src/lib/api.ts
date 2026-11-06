@@ -1567,6 +1567,10 @@ export interface CorpusConceptFilter {
 export interface ScenarioConcept extends ConceptRef {
   key: string;
   n: number;
+  /** The keys a reviewer merged into this concept, for this scenario (api/concept_table.py). */
+  merged?: string[];
+  /** Its relevant papers per year ({year: n}), when asked (`years`). */
+  years?: Record<string, number>;
 }
 
 export interface ScenarioConcepts {
@@ -1576,28 +1580,204 @@ export interface ScenarioConcepts {
   n_relevant: number;
   /** How many concepts match the search (the list stops at `limit`). */
   total: number;
+  /** The concepts before this page. */
+  offset?: number;
   concepts: ScenarioConcept[];
+  /** The relevant papers per year, the trend's denominator, when asked (`years`). */
+  relevant_by_year?: Record<string, number>;
   /** The corpus's other records the background worker has still to index. */
   pending: number;
   pending_relevant: number;
 }
 
 /** The concepts of the scenario's relevant papers, most frequent first, searched by `q`
- *  (a label, or a country's English name), of one `type` or all. */
+ *  (a label, or a country's English name), of one `type` or all; `offset` pages through
+ *  every concept, `years` adds each one's papers per year. */
 export async function fetchScenarioConcepts(
   scenarioId: string,
-  opts: { q?: string; type?: string; limit?: number; threshold?: number } = {},
+  opts: { q?: string; type?: string; limit?: number; threshold?: number; offset?: number; years?: boolean } = {},
 ): Promise<ScenarioConcepts> {
   const params = new URLSearchParams();
   if (opts.q && opts.q.trim()) params.set("q", opts.q.trim());
   if (opts.type) params.set("type", opts.type);
   if (opts.limit) params.set("limit", String(opts.limit));
+  if (opts.offset) params.set("offset", String(opts.offset));
+  if (opts.years) params.set("years", "true");
   if (opts.threshold != null) params.set("threshold", String(opts.threshold));
   const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concepts?${params}`);
   if (!r.ok) throw await fail(r);
   const body = await r.json();
   if (!Array.isArray(body?.concepts)) throw new ApiError(httpMessage(502), 502);
   return body as ScenarioConcepts;
+}
+
+// ─── The evidence gap map, the company of a concept, the synonyms (api/concept_gaps.py) ──
+
+/** A concept on an axis of the gap map: its key, labels, and the relevant papers carrying it. */
+export interface GapAxisConcept {
+  key: string;
+  label: { en: string; fr: string };
+  n: number;
+}
+
+/** A cell with papers: `r` and `c` index the axes; its study designs by design key ("" for
+ *  papers without a known design). */
+export interface GapCell {
+  r: number;
+  c: number;
+  n: number;
+  designs: { key: string; n: number }[];
+}
+
+export interface GapMapData {
+  scenario_id: string;
+  threshold: number;
+  n_relevant: number;
+  row_type: string;
+  col_type: string;
+  /** The concept types the relevant papers carry: the axes on offer. */
+  types: { type: string; concepts: number; papers: number }[];
+  /** The one gap rule: both concepts carried by `min_support` relevant papers at least, at
+   *  most `max_shared` carrying both, and no title or abstract naming both. */
+  rule: { min_support: number; max_shared: number };
+  rows: GapAxisConcept[];
+  cols: GapAxisConcept[];
+  rows_total: number;
+  cols_total: number;
+  rows_supported: number;
+  cols_supported: number;
+  /** The cells with papers; every other cell of the grid is empty. */
+  cells: GapCell[];
+  /** The gaps of the grid shown, the most surprising first (`expected`: the papers
+   *  independence would put in the cell). */
+  gaps: { r: number; c: number; expected: number | null }[];
+  /** Empty cells whose two concepts a relevant title or abstract names together. */
+  index_artefacts: { r: number; c: number; mentioned: number }[];
+  /** Gaps by the rule (before its text check) beyond the axes drawn. */
+  gaps_beyond: number;
+  text_checked: boolean;
+  /** The designs of the cells drawn, most papers first. */
+  designs: { key: string; label: { en: string; fr: string }; n: number }[];
+  pending: number;
+  pending_relevant: number;
+}
+
+/** The evidence gap map: `rows` x `cols` concept types (intervention x outcome by default),
+ *  `rowsLimit` / `colsLimit` concepts drawn per axis. */
+export async function fetchGapMap(
+  scenarioId: string,
+  opts: { rows?: string; cols?: string; rowsLimit?: number; colsLimit?: number; minSupport?: number } = {},
+): Promise<GapMapData> {
+  const params = new URLSearchParams();
+  if (opts.rows) params.set("rows", opts.rows);
+  if (opts.cols) params.set("cols", opts.cols);
+  if (opts.rowsLimit) params.set("rows_limit", String(opts.rowsLimit));
+  if (opts.colsLimit) params.set("cols_limit", String(opts.colsLimit));
+  if (opts.minSupport) params.set("min_support", String(opts.minSupport));
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/gap-map?${params}`);
+  if (!r.ok) throw await fail(r);
+  const body = await r.json();
+  if (!Array.isArray(body?.cells)) throw new ApiError(httpMessage(502), 502);
+  return body as GapMapData;
+}
+
+export interface GapCellPaper {
+  id: number;
+  title: string;
+  year: number | null;
+  doi: string | null;
+  pmid: string | null;
+  design: { en: string; fr: string } | null;
+}
+
+export interface GapCellPapers {
+  /** Every relevant paper carrying both concepts; `papers` is one page of them. */
+  n: number;
+  offset: number;
+  papers: GapCellPaper[];
+}
+
+/** The relevant papers behind a cell of the gap map. */
+export async function fetchGapCellPapers(
+  scenarioId: string, row: ConceptRef, col: ConceptRef, opts: { limit?: number; offset?: number } = {},
+): Promise<GapCellPapers> {
+  const params = new URLSearchParams({ row: `${row.type}:${row.label.en}`, col: `${col.type}:${col.label.en}` });
+  if (opts.limit) params.set("limit", String(opts.limit));
+  if (opts.offset) params.set("offset", String(opts.offset));
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/gap-map/papers?${params}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+export interface ConceptNeighbour {
+  type: string;
+  key: string;
+  label: { en: string; fr: string };
+  /** Relevant papers carrying the neighbour, and carrying both. */
+  n: number;
+  n_ab: number;
+  /** P(A and B) / (P(A) P(B)) over the relevant papers. */
+  lift: number | null;
+}
+
+export interface ConceptCooccurrence {
+  n_relevant: number;
+  concept: { type: string; key: string; n: number; label: { en: string; fr: string } };
+  min_support: number;
+  n_neighbours: number;
+  /** Neighbours left out because they share fewer than `min_support` papers. */
+  below_support: number;
+  neighbours: ConceptNeighbour[];
+}
+
+/** The concepts keeping company with one concept, by lift, with a minimum support. */
+export async function fetchConceptCooccurring(
+  scenarioId: string, concept: ConceptRef, opts: { minSupport?: number; limit?: number } = {},
+): Promise<ConceptCooccurrence> {
+  const params = new URLSearchParams({ concept: `${concept.type}:${concept.label.en}` });
+  if (opts.minSupport) params.set("min_support", String(opts.minSupport));
+  if (opts.limit) params.set("limit", String(opts.limit));
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concepts/cooccurring?${params}`);
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** A synonym merge of one scenario: `from_key` is read as `to_key`. */
+export interface ConceptSynonym {
+  type: string;
+  from_key: string;
+  to_key: string;
+  from_label: string;
+  to_label: string;
+  created_at: string | null;
+  created_by: string | null;
+}
+
+export interface ConceptSynonyms {
+  scenario_id: string;
+  synonyms: ConceptSynonym[];
+}
+
+/** Merges `source` into `target`, two concepts of `type`, for this scenario only (a key needed). */
+export async function mergeConcepts(
+  scenarioId: string, type: string, source: string, target: string,
+): Promise<ConceptSynonyms> {
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concept-synonyms`, {
+    method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ type, source, target }),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
+}
+
+/** Undoes the merge of `source`: it is read as itself again. */
+export async function unmergeConcept(scenarioId: string, type: string, source: string): Promise<ConceptSynonyms> {
+  const params = new URLSearchParams({ type, source });
+  const r = await safeFetch(`${API_BASE_URL}/user-scenarios/${scenarioId}/concept-synonyms?${params}`, {
+    method: "DELETE", headers: authHeaders(),
+  });
+  if (!r.ok) throw await fail(r);
+  return r.json();
 }
 
 /** The scenario's clustering, from the cache when there is one. `forceRefresh` computes it
@@ -4339,7 +4519,12 @@ export interface EvidenceGaps {
   rows_total: number;
   cols_total: number;
   cells: Array<{ row: string; col: string; n: number }>;
+  /** The empty cells of the grid that the one gap rule calls gaps (api/concept_gaps.py). */
   gaps: Array<{ row: string; col: string }>;
+  /** Empty cells whose two concepts a relevant title or abstract names together. */
+  index_artefacts?: Array<{ row: string; col: string; mentioned: number }>;
+  /** The rule's support: the relevant papers each concept needs for its empty cell to be a gap. */
+  min_support?: number;
   pairs_observed: number;
   cells_shown: number;
   complete: boolean;

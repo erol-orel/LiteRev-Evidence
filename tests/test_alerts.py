@@ -274,11 +274,12 @@ def test_the_signals_invite_a_review_and_never_claim_the_model_changed():
     _s, html, text = main._render_alert_digest(
         "s1", _articles(2), 10, n_relevant=10,
         signals=[{"code": "epidemic_parameters", "n": 3, "detail": "r0"},
-                 {"code": "new_concepts", "n": 2, "detail": "Wolbachia"},
+                 {"code": "gaps_filled", "n": 2, "detail": "Wolbachia × dengue incidence"},
                  {"code": "strong_designs", "n": 1, "detail": "Systematic review"}])
     for body in (html, text):
         assert "3 articles reporting an epidemiological parameter" in body
-        assert "2 concepts absent from the concept map" in body
+        assert "2 articles that study a pair the corpus had left as a gap" in body
+        assert "Wolbachia × dengue incidence" in body
         assert "1 study design that raises" in body   # singular agreement, no "(s)"
         assert "leads to review, not findings" in body
         assert "only regenerating" in body
@@ -289,11 +290,11 @@ def test_the_signals_invite_a_review_and_never_claim_the_model_changed():
 
 def test_signals_agree_in_the_plural_as_well_as_the_singular():
     _s, _h, one = main._render_alert_digest(
-        "s1", _articles(1), 1, signals=[{"code": "new_concepts", "n": 1, "detail": "x"}])
+        "s1", _articles(1), 1, signals=[{"code": "gaps_filled", "n": 1, "detail": "x"}])
     _s2, _h2, many = main._render_alert_digest(
-        "s1", _articles(1), 1, signals=[{"code": "new_concepts", "n": 4, "detail": "x"}])
-    assert "1 concept absent from the concept map" in one
-    assert "4 concepts absent from the concept map" in many
+        "s1", _articles(1), 1, signals=[{"code": "gaps_filled", "n": 4, "detail": "x"}])
+    assert "1 article that studies a pair" in one
+    assert "4 articles that study a pair" in many
     assert "(s)" not in one and "(s)" not in many
 
 

@@ -9,7 +9,6 @@ import base64 as _base64
 import hashlib as _hashlib
 import hmac as _hmac
 import html as _html_mod
-import json as _json
 import os
 import re
 from typing import Any
@@ -338,34 +337,6 @@ def _new_relevant_rows(conn, scenario_id: str, since, threshold: float) -> list[
     """), {"sid": scenario_id, "since": since, "thr": float(threshold)}).mappings().all()]
 
 
-def _known_concept_labels(scenario_id: str) -> set[str] | None:
-    """Les concepts DÉJÀ sur la carte en cache, en minuscules. None si aucune carte :
-    sans référence, « nouveau concept » ne veut rien dire et le signal se tait."""
-    try:
-        with engine.connect() as conn:
-            row = conn.execute(text(
-                "SELECT concept_graph_json FROM scenario_settings WHERE scenario_id = :sid"
-            ), {"sid": scenario_id}).mappings().first()
-    except Exception as _e:                                   # noqa: BLE001
-        logger.warning(f"alert signals, concept map {scenario_id}: {_e}")
-        return None
-    payload = (row or {}).get("concept_graph_json")
-    if isinstance(payload, str):
-        try:
-            payload = _json.loads(payload)
-        except Exception:
-            payload = None
-    if not isinstance(payload, dict) or not payload.get("nodes"):
-        return None
-    out: set[str] = set()
-    for n in payload["nodes"]:
-        lab = (n.get("label") or {}) if isinstance(n, dict) else {}
-        for v in (lab.get("en"), lab.get("fr")):
-            if v:
-                out.add(str(v).strip().lower())
-    return out or None
-
-
 def change_signals(scenario_id: str, since, threshold: float) -> dict[str, Any]:
     """Ce qui, parmi les nouveaux articles pertinents, mérite une relecture.
 
@@ -404,29 +375,22 @@ def change_signals(scenario_id: str, since, threshold: float) -> dict[str, Any]:
     except Exception as _e:                                   # noqa: BLE001
         logger.warning(f"alert signals, parameters {scenario_id}: {_e}")
 
-    # 2. Concepts absents de la carte en cache.
+    # 2. A gap the new papers fill: a pair of the gap map's default axes that was a gap by
+    #    the one rule of the application (concept_gaps.is_gap) among the relevant papers
+    #    before them, and that a new one now studies. It replaced "concepts absent from the
+    #    concept map", which compared the new papers with the sixty concepts the map drew,
+    #    so nearly every new paper carried one and the signal fired on nearly every run
+    #    (audit of 5 November 2026, defect 10).
     try:
-        known = _known_concept_labels(scenario_id)
-        if known is not None:
-            fresh: dict[str, int] = {}
-            for r in rows:
-                cj = r.get("concepts_json")
-                if isinstance(cj, str):
-                    try:
-                        cj = _json.loads(cj)
-                    except Exception:
-                        cj = None
-                for c in ((cj or {}).get("concepts") or []) if isinstance(cj, dict) else []:
-                    lab = str((c or {}).get("en") or "").strip()
-                    if lab and lab.lower() not in known:
-                        fresh[lab] = fresh.get(lab, 0) + 1
-            if fresh:
-                _top = ", ".join(k for k, _ in sorted(fresh.items(), key=lambda kv: -kv[1])[:4])
-                out["signals"].append({
-                    "code": "new_concepts", "n": len(fresh), "tab": "concepts", "detail": _top,
-                })
+        from .concept_gaps import gaps_filled            # lazy: concept_gaps charge après alerts
+        filled = gaps_filled(scenario_id, [int(r["id"]) for r in rows], threshold)
+        if filled["papers"]:
+            _top = ", ".join(f"{p['row']} × {p['col']}" for p in filled["pairs"][:3])
+            out["signals"].append({
+                "code": "gaps_filled", "n": filled["papers"], "tab": "concepts", "detail": _top,
+            })
     except Exception as _e:                                   # noqa: BLE001
-        logger.warning(f"alert signals, concepts {scenario_id}: {_e}")
+        logger.warning(f"alert signals, gaps {scenario_id}: {_e}")
 
     # 3. Devis qui relèvent le niveau de preuve.
     try:
@@ -480,7 +444,7 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
     seul ne dit pas si trois d'entre eux comptent ou aucun.
 
     `signals` : ce qui mérite une relecture (paramètres épidémiologiques rapportés,
-    concepts absents de la carte, devis qui relèvent le niveau de preuve). Formulés comme
+    lacunes que les nouveaux articles comblent, devis qui relèvent le niveau de preuve). Formulés comme
     des INVITATIONS À VÉRIFIER : l'email ne peut pas savoir si le modèle a changé, seule
     une régénération le peut, et il le dit.
 
@@ -537,9 +501,11 @@ def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,
             + _param_tail,
             "articles reporting an epidemiological parameter ({detail})"
             + _param_tail),
-        "new_concepts": (
-            "concept absent from the concept map ({detail})",
-            "concepts absent from the concept map ({detail})"),
+        "gaps_filled": (
+            "article that studies a pair the corpus had left as a gap ({detail})"
+            ": the evidence gap map is worth rereading",
+            "articles that study a pair the corpus had left as a gap ({detail})"
+            ": the evidence gap map is worth rereading"),
         "strong_designs": (
             "study design that raises the level of evidence ({detail})"
             ": the evidence brief is worth rereading",

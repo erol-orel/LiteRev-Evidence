@@ -22,7 +22,7 @@ import { DuplicateScenarioDialog, type DuplicateChoice } from "./DuplicateScenar
 import { GLOBAL_KEY, ResourceCache, ScenarioResourceContext } from "../lib/scenarioResource";
 import { ScenarioCountsContext, useCountsPoll, useScenarioCounts } from "../lib/scenarioCounts";
 import { CorpusNavContext, type CorpusConceptRequest, type CorpusNav } from "../lib/corpusConcepts";
-import type { ConceptRef } from "../lib/api";
+import type { ConceptMode, ConceptRef } from "../lib/api";
 import { ErrorBox, LoadingSpinner, MoreList } from "./scenario/shared";
 import { ReviewTab } from "./scenario/review/ReviewTab";
 import { EvidenceTab } from "./scenario/evidence/EvidenceTab";
@@ -191,9 +191,9 @@ export function ScenarioDetailPage({ scenarioId, onBack, initialTab, onRename, o
   const [corpusRequest, setCorpusRequest] = useState<CorpusConceptRequest | null>(null);
   const requestNonce = useRef(0);
   useEffect(() => { setCorpusRequest(null); }, [scenarioId]);
-  const filterCorpus = useCallback((concepts: ConceptRef[]) => {
+  const filterCorpus = useCallback((concepts: ConceptRef[], mode: ConceptMode = "any") => {
     requestNonce.current += 1;
-    setCorpusRequest({ concepts, nonce: requestNonce.current });
+    setCorpusRequest({ concepts, mode, nonce: requestNonce.current });
     setActiveSection("review");
   }, []);
   const consumeCorpusRequest = useCallback((nonce: number) => {

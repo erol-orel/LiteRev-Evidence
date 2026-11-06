@@ -27,14 +27,31 @@ def _pairs(*triples):
 
 
 def test_the_grid_is_every_combination_of_the_two_axes():
+    # A support of one paper makes every empty cell a candidate: the shape of the grid alone.
     got = build_matrix(_pairs(("vaccination", "severe dengue", 5),
-                              ("larviciding", "case fatality", 2)))
+                              ("larviciding", "case fatality", 2)), min_support=1)
     assert [r["label"] for r in got["rows"]] == ["vaccination", "larviciding"]
     assert [c["label"] for c in got["cols"]] == ["severe dengue", "case fatality"]
     # Two observed pairs out of four possible: the other two are the point of the figure.
     assert got["pairs_observed"] == 2 and got["cells_shown"] == 4
     assert sorted((g["row"], g["col"]) for g in got["gaps"]) == [
         ("larviciding", "severe dengue"), ("vaccination", "case fatality")]
+
+
+def test_an_empty_cell_is_a_gap_only_between_two_well_documented_concepts():
+    """The one rule (api/concept_gaps.py, `is_gap`): an empty cell between a concept of two
+    papers and anything says nothing, and the Evidence tab painted it as a gap."""
+    got = build_matrix(_pairs(("vaccination", "severe dengue", 5),
+                              ("larviciding", "case fatality", 2)))
+    assert got["gaps"] == [], "larviciding and case fatality have two papers each, below the support"
+    got = build_matrix(_pairs(("vaccination", "severe dengue", 5), ("larviciding", "case fatality", 4)))
+    assert {(g["row"], g["col"]) for g in got["gaps"]} == {
+        ("vaccination", "case fatality"), ("larviciding", "severe dengue")}
+    # A pair both concepts' labels name in a title or abstract is an artefact of the index.
+    got = build_matrix(_pairs(("vaccination", "severe dengue", 5), ("larviciding", "case fatality", 4)),
+                       mentioned={("vaccination", "case fatality"): 2})
+    assert [(g["row"], g["col"]) for g in got["gaps"]] == [("larviciding", "severe dengue")]
+    assert got["index_artefacts"] == [{"row": "vaccination", "col": "case fatality", "mentioned": 2}]
 
 
 def test_axes_are_ordered_by_how_much_of_the_corpus_carries_the_label():
@@ -64,7 +81,7 @@ def test_a_gap_is_only_claimed_inside_the_shown_grid():
     """Outside it, a zero may be a label that was cut rather than a pairing nobody
     studied, and reporting those as gaps would invent findings."""
     got = build_matrix(_pairs(("r1", "c1", 4), ("r2", "c2", 3), ("r3", "c3", 2)),
-                       max_labels=2)
+                       max_labels=2, min_support=1)
     shown = {(c["row"], c["col"]) for c in got["cells"]}
     assert all((g["row"], g["col"]) in shown for g in got["gaps"])
     assert "r3" not in [r["label"] for r in got["rows"]]
@@ -146,10 +163,15 @@ def test_the_matrix_counts_the_whole_relevant_subset(db_conn):
         assert cells[("vaccination", "severe dengue")] == 2
         assert cells[("larviciding", "case fatality")] == 1
         # The reviewer excluded the only article pairing vaccination with case fatality,
-        # so that cell is a gap. Screening decisions have to reach this figure.
+        # so that cell is empty. Screening decisions have to reach this figure.
         assert cells[("vaccination", "case fatality")] == 0
+        # Two papers on vaccination, one on larviciding: below the gap rule's support, no
+        # empty cell is a gap (api/concept_gaps.py, `is_gap`)...
+        assert m["gaps"] == [] and m["min_support"] == 3
+        # ...and at a support of one paper, the two empty cells are.
+        low = main.concept_matrix(SID, "intervention", "outcome", threshold=0.45, min_support=1)
         assert {("vaccination", "case fatality"), ("larviciding", "severe dengue")} == {
-            (g["row"], g["col"]) for g in m["gaps"]}
+            (g["row"], g["col"]) for g in low["gaps"]}
     finally:
         _cleanup(db_conn)
 

@@ -7,7 +7,7 @@ import { useI18n } from "../../../i18n/LanguageProvider";
 import { chartColors, useResolvedTheme } from "../../../theme/ThemeProvider";
 import { ExternalLink, Filter, Loader2, Network } from "lucide-react";
 import {
-  errorText, fetchConceptGraph, exportConceptArticles, type ConceptGraphData, type ConceptNode,
+  errorText, fetchConceptGraph, exportConceptArticles, isUserScenario, type ConceptGraphData, type ConceptNode,
   type ConceptType,
 } from "../../../lib/api";
 import { pollJob, type PollHandle } from "../../../lib/poll";
@@ -17,6 +17,8 @@ import {
 import { CONCEPT_TYPE_COLORS, CONCEPT_TYPE_HUE, themedHue } from "../palettes";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu, SubsetNarrowPanel } from "../shared";
 import { ArticleSimilarityGraph } from "./ArticleSimilarityGraph";
+import { ConceptBrowser } from "./ConceptBrowser";
+import { ConceptGapMap } from "./ConceptGapMap";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { conceptDisplayLabel, useCorpusNav } from "../../../lib/corpusConcepts";
 
@@ -41,24 +43,39 @@ function conceptLabel(n: ConceptNode, lang: string): string {
   return conceptDisplayLabel(n, lang);
 }
 
+/** The modes of the section: the evidence gap map (the default), the concept browser, the
+ *  concept map in columns, the article similarity network. The first two read the concept
+ *  table of a user scenario (api/concept_gaps.py, api/concept_table.py). */
+type KnowledgeMode = "gaps" | "browser" | "concepts" | "articles";
+const MODE_LABEL: Record<KnowledgeMode, string> = {
+  gaps: "scenarioDetail.knowledgeGraph.modeGaps",
+  browser: "scenarioDetail.knowledgeGraph.modeBrowser",
+  concepts: "scenarioDetail.knowledgeGraph.modeConcepts",
+  articles: "scenarioDetail.knowledgeGraph.modeArticles",
+};
+
 export function KnowledgeGraphSection({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
-  const [mode, setMode] = React.useState<"concepts" | "articles">("concepts");
+  const table = isUserScenario(scenarioId);
+  const modes: KnowledgeMode[] = table ? ["gaps", "browser", "concepts", "articles"] : ["concepts", "articles"];
+  const [mode, setMode] = React.useState<KnowledgeMode>(table ? "gaps" : "concepts");
+  const shown = modes.includes(mode) ? mode : modes[0];
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-2">
-        {(["concepts", "articles"] as const).map(m => (
-          <button key={m} type="button" onClick={() => setMode(m)} aria-pressed={mode === m}
-            className={`rounded-lg border px-3 py-1.5 text-xs transition ${mode === m
+        {modes.map(m => (
+          <button key={m} type="button" onClick={() => setMode(m)} aria-pressed={shown === m}
+            className={`rounded-lg border px-3 py-1.5 text-xs transition ${shown === m
               ? "border-brand-500/40 bg-brand-500/15 text-brand-200"
               : "border-white/10 bg-white/3 text-white/50 hover:text-white/80"}`}>
-            {t(m === "concepts" ? "scenarioDetail.knowledgeGraph.modeConcepts" : "scenarioDetail.knowledgeGraph.modeArticles")}
+            {t(MODE_LABEL[m])}
           </button>
         ))}
       </div>
-      {mode === "concepts"
-        ? <ConceptMapView scenarioId={scenarioId} />
-        : <ArticleSimilarityGraph scenarioId={scenarioId} />}
+      {shown === "gaps" && <ConceptGapMap scenarioId={scenarioId} />}
+      {shown === "browser" && <ConceptBrowser scenarioId={scenarioId} />}
+      {shown === "concepts" && <ConceptMapView scenarioId={scenarioId} />}
+      {shown === "articles" && <ArticleSimilarityGraph scenarioId={scenarioId} />}
     </div>
   );
 }

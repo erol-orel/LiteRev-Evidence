@@ -1553,6 +1553,8 @@ SCENARIO_CHILD_TABLES = (
     # The bulk exclusions by a rule, and what each link said before (api/bulk_screening.py).
     "screening_bulk_action",
     "screening_bulk_prior",
+    # The concepts a reviewer merged as synonyms for this scenario (api/concept_table.py).
+    "scenario_concept_synonyms",
 )
 
 
@@ -1627,6 +1629,10 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "fulltext_screening": "decisions",
     "screening_bulk_action": "never",
     "screening_bulk_prior": "never",
+    # The synonyms a reviewer merged (dengue / DENV as one concept): a reviewer's editorial
+    # work on this review, like the double-blind reviewers and the learnt screening model,
+    # so a copy takes them with the decisions and starts without them otherwise.
+    "scenario_concept_synonyms": "decisions",
 }
 
 #: The columns of a link (`article_scenarios`): "always" the article set and its scores,

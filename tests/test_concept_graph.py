@@ -49,8 +49,10 @@ def test_the_graph_links_concepts_cited_by_the_same_articles():
         _row(4, 2024, [chik, death]),
         _row(5, 2023, [chik, death]),
         _row(6, 2023, [aedes]),
+        # A third paper on mortality: the gap rule asks three papers of each concept.
+        _row(7, 2023, [death]),
     ]
-    g = main._build_concept_graph(rows, n_total=6)
+    g = main._build_concept_graph(rows, n_total=7)
     by = {(n["type"], n["label"]["en"]): n for n in g["nodes"]}
     assert by[("pathogen", "chikungunya virus")]["count"] == 5
     assert by[("pathogen", "chikungunya virus")]["label"]["fr"] == "virus du chikungunya"
