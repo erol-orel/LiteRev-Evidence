@@ -416,16 +416,25 @@ def change_signals(scenario_id: str, since, threshold: float) -> dict[str, Any]:
     return out
 
 
+#: How much sooner than its full period a digest is due again. The digests run at the same
+#: hour every day (ALERT_DIGESTS_SCHEDULE_AT), and `last_notified_at` is the moment the last
+#: email went: the next day's run comes a few seconds short of one full day after it, and a
+#: daily digest compared with exactly one day was not due, so it went every OTHER day (and a
+#: weekly one every eighth day). Due after 20 hours for a daily digest, 6 days 20 hours for a
+#: weekly one: still never twice in a day.
+DIGEST_DUE_SLACK_HOURS = 4
+
+
 def _digest_is_due(frequency: str | None, last_notified, now) -> bool:
     """Un abonnement est-il dû ? immediate = toujours ; daily/weekly selon le délai
-    depuis la dernière notification ; jamais notifié = dû."""
+    depuis la dernière notification, moins DIGEST_DUE_SLACK_HOURS ; jamais notifié = dû."""
     from datetime import timedelta
     if last_notified is None:
         return True
     if (frequency or "weekly") == "immediate":
         return True
-    delta = now - last_notified
-    return delta >= (timedelta(days=1) if frequency == "daily" else timedelta(days=7))
+    period = timedelta(days=1) if frequency == "daily" else timedelta(days=7)
+    return now - last_notified >= period - timedelta(hours=DIGEST_DUE_SLACK_HOURS)
 
 
 def _render_alert_digest(scenario_id: str, articles: list[dict], total_new: int,

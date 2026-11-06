@@ -32,6 +32,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -274,6 +275,18 @@ def report_dir() -> Path:
                 or os.path.dirname(os.path.abspath(__file__)))
 
 
+def _without_keys(value: Any) -> Any:
+    """`value` sans aucune valeur de clé dans ses textes (`api.core.redact_keys_in`) : l'état
+    et le rapport recopient l'erreur de chaque recherche, et l'erreur d'une requête cite son
+    URL, `api_key=` compris (NCBI). Servis par /living-review/status, ils ne doivent pas la
+    porter. Par `_api()`, qui pose DB_URL avant d'importer l'API ; sans l'API importable, tel quel."""
+    try:
+        core, _ = _api()
+    except Exception:                                        # noqa: BLE001 - jamais bloquant
+        return value
+    return core.redact_keys_in(json.loads(json.dumps(value, ensure_ascii=False, default=str)))
+
+
 def write_run_state(state: dict) -> None:
     """L'état de l'exécution, écrit d'un bloc (fichier temporaire puis renommage) : l'API
     le lit pendant que la veille tourne, et ne doit jamais tomber sur un fichier à moitié
@@ -281,7 +294,7 @@ def write_run_state(state: dict) -> None:
     path = report_dir() / RUN_STATE_FILE
     tmp = path.with_name(path.name + ".tmp")
     try:
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2, default=str))
+        tmp.write_text(json.dumps(_without_keys(state), ensure_ascii=False, indent=2, default=str))
         os.replace(tmp, path)
     except Exception as e:
         logger.warning(f"Impossible d'écrire l'état de la veille : {e}")
@@ -293,6 +306,33 @@ def read_run_state() -> Optional[dict]:
     except Exception:
         return None
     return data if isinstance(data, dict) else None
+
+
+#: The runs this process is carrying out now, by their token (`run_token` in the state): a
+#: state that names this process with a token not in here was left by a run that ended
+#: without writing its end (a full disk, a failed write), and no run of it is under way.
+_RUNS_IN_PROGRESS: set[str] = set()
+
+
+def run_in_progress_here(token) -> bool:
+    """Is the run of `token` under way in this process?"""
+    return bool(token) and token in _RUNS_IN_PROGRESS
+
+
+def process_start(pid) -> Optional[str]:
+    """When process `pid` started: this boot's id and its start time in clock ticks
+    (/proc/<pid>/stat, field 22). With its pid, it names one process for good, where a pid
+    alone is given again to another process once the first has ended. None without /proc."""
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+        ticks = stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot = ""
+    return f"{boot}:{ticks}"
 
 
 def scheduler_alive(pid) -> bool:
@@ -875,6 +915,10 @@ def run_living_review_for_scenario(
     return out
 
 
+#: The exit code of a run of the schedule that left a scenario out because its lock of the day
+#: could not be read (EX_TEMPFAIL): it was not reviewed, and the worker's next look takes it.
+RC_RETRY = 75
+
 #: Who may start a run (`--trigger`): the worker of the API and the crontab are the daily
 #: schedule, and take the day's lock of each scenario; a run asked for by hand is recorded
 #: and never locked. Without `--trigger`, a run of every preset or user scenario (the
@@ -1018,7 +1062,7 @@ def save_run_report(results: list[dict], output_dir: Optional[str] = None):
     path = Path(output_dir) if output_dir else report_dir()
     path = path / REPORT_FILE
     try:
-        path.write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        path.write_text(json.dumps(_without_keys(report), ensure_ascii=False, indent=2))
         logger.info(f"Rapport sauvegardé : {path}")
     except Exception as e:
         logger.warning(f"Impossible de sauvegarder le rapport : {e}")
@@ -1044,7 +1088,9 @@ def run_once(*, scenario: Optional[str] = None, all_scenarios: bool = False,
     `scheduled_job_run` (api/scheduled_jobs.py) ; une exécution du planning (le worker de
     l'API, le crontab) prend d'abord le verrou du jour de chaque scénario, et s'arrête ici,
     sans écrire d'état ni de rapport, quand le jour les a tous déjà lus. Sans lui (un appel
-    direct, les tests), rien n'est inscrit ni verrouillé. Un essai à blanc n'est jamais inscrit."""
+    direct, les tests), rien n'est inscrit ni verrouillé. Un essai à blanc n'est jamais inscrit.
+    Code RC_RETRY quand le verrou d'un scénario n'a pu être lu : il n'a pas été lu, et le
+    regard suivant du worker le reprend."""
     if triggered_by is not None and triggered_by not in TRIGGERS:
         raise ValueError(f"triggered_by: {triggered_by!r}")
     if dry_run:
@@ -1054,10 +1100,27 @@ def run_once(*, scenario: Optional[str] = None, all_scenarios: bool = False,
         logger.info(f"Living review ({triggered_by}) : chaque scénario a déjà été lu aujourd'hui")
         print("Living review : déjà faite aujourd'hui pour chaque scénario (verrous du jour)")
         return 0
-    base = {"pid": os.getpid(), "started_at": _now_iso(),
+    # `run_token` and `process_start` say whose run this is: a pid alone is given again to
+    # another process, and a state naming the API's own process, left by a run that could not
+    # write its end, made the next run wait for itself (api/living_review._current_run).
+    token = uuid.uuid4().hex
+    base = {"pid": os.getpid(), "process_start": process_start(os.getpid()), "run_token": token,
+            "started_at": _now_iso(),
             "scenario": scenario or ("all" if all_scenarios else None),
             "user_scenarios": bool(user_scenarios), "days": days, "dry_run": bool(dry_run),
             "triggered_by": triggered_by}
+    _RUNS_IN_PROGRESS.add(token)
+    try:
+        return _run_once(base, scenario=scenario, all_scenarios=all_scenarios,
+                         user_scenarios=user_scenarios, days=days, dry_run=dry_run,
+                         triggered_by=triggered_by)
+    finally:
+        _RUNS_IN_PROGRESS.discard(token)
+
+
+def _run_once(base: dict, *, scenario: Optional[str], all_scenarios: bool, user_scenarios: bool,
+              days: Optional[int], dry_run: bool, triggered_by: Optional[str]) -> int:
+    """The body of `run_once`, while its token says the run is under way in this process."""
     write_run_state({**base, "state": "running"})
     try:
         _db_ready()
@@ -1104,6 +1167,12 @@ def run_once(*, scenario: Optional[str] = None, all_scenarios: bool = False,
     if report["presets_without_scenario"]:
         print("  Sans scénario (ingérés, liés à rien) : "
               + ", ".join(report["presets_without_scenario"]))
+    unread = [r["scenario_id"] for r in results if r.get("skipped") == "lock_unreadable"]
+    if unread:
+        # Not reviewed: their lock could not be read. Code 0 would mark the day done and leave
+        # them unreviewed until tomorrow; the worker's next look takes them.
+        logger.warning(f"Verrou du jour illisible, non lus : {', '.join(map(str, unread))}")
+        return RC_RETRY
     return 0
 
 

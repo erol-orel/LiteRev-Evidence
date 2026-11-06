@@ -1,12 +1,12 @@
 // The daily jobs on screen (delivery 1): the Alerts tab shows the daily watch's last run, the
 // next, the new papers and any error; the model tab shows ONE status card, dated by the stored
 // computation, with its history and a "Run now" for a key that may write.
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n/LanguageProvider";
 import { en } from "../i18n/locales/en";
 import { clearApiKey, setApiKey } from "../lib/api";
-import { forgetKeyAccess } from "../lib/access";
+import { forgetKeyAccess, keyMayWrite } from "../lib/access";
 import { DailyWatchPanel } from "./scenario/AlertsSection";
 import { ModelMonitorSection } from "./scenario/model/ModelMonitorSection";
 
@@ -150,10 +150,19 @@ describe("the model's status card", () => {
     localStorage.setItem("literev-lang", "en");
     setApiKey("lrk_reader");
     const posted: string[] = [];
-    vi.stubGlobal("fetch", modelFetch(true, posted));
+    const fetchMock = modelFetch(true, posted);
+    vi.stubGlobal("fetch", fetchMock);
     render(<LanguageProvider><ModelMonitorSection scenarioId={SID} /></LanguageProvider>);
     await screen.findByTestId("monitor-computed");
-    await waitFor(() => expect(screen.queryByTestId("monitor-run-now")).toBeNull());
+    // The button is hidden until /access/me answers, for any key: its absence says nothing
+    // before the role is known. Wait for that answer (the promise the card itself awaits),
+    // and let the card render with it, then look.
+    await act(async () => {
+      expect(await keyMayWrite()).toBe(false);
+    });
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes("/access/me"))).toBe(true);
+    expect(screen.getByTestId("monitor-computed")).toBeTruthy();
+    expect(screen.queryByTestId("monitor-run-now")).toBeNull();
     expect(posted).toEqual([]);
   });
 });

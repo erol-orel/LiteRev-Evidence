@@ -325,7 +325,7 @@ chemin d'un fichier `.py` dans le dépôt = son chemin sur le serveur.
 
 Déplacer ces fichiers casserait une invocation *invisible depuis le code applicatif* :
 
-- **`living_review_scheduler.py`** - (1) importé par `api/living_review.py` (l'état de la revue vivante) et lancé par lui en processus détaché, au chemin `Path(__file__).resolve().parent.parent / "living_review_scheduler.py"` (la racine du dépôt) ; (2) importé et lancé chaque jour à minuit (heure de Genève) par le worker de l'API (`api/scheduled_jobs.py`) ; l'ancienne tâche **cron** de minuit est à retirer après le déploiement (`docs/ops-runbook.md`, section 30).
+- **`living_review_scheduler.py`** - (1) importé par `api/living_review.py` (l'état de la revue vivante) et lancé par lui en processus détaché, au chemin `Path(__file__).resolve().parent.parent / "living_review_scheduler.py"` (la racine du dépôt) ; (2) importé et lancé chaque jour à minuit (heure de Genève) par le worker de l'API (`api/scheduled_jobs.py`) ; l'ancienne tâche **cron** de minuit est à retirer juste après le déploiement : tant qu'elle reste, elle et le worker peuvent interroger PubMed la même nuit (`docs/ops-runbook.md`, section 30).
 - **`embed_corpus.py`** - la même ligne de cron, après la revue vivante, à retirer avec elle. Il calcule l'embedding de tous les morceaux qui n'ont pas encore de vecteur, quel que soit le projet : l'option `--project gesica` qu'il reçoit n'est pas lue. Le worker de l'API fait déjà ce travail toutes les 30 s (audit A7-41).
 
 > Pour déplacer l'un d'eux plus tard : mettre à jour **en même temps** le `crontab` du serveur et/ou le chemin dans `api/living_review.py`, sinon la fonction concernée échoue silencieusement.

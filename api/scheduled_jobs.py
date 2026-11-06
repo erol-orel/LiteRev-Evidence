@@ -19,7 +19,14 @@ process, a restart, the old crontab) finds it and skips. A run whose process die
 The hours: LIVING_REVIEW_SCHEDULE_AT, ALERT_DIGESTS_SCHEDULE_AT and MODEL_MONITOR_SCHEDULE_AT
 ("HH:MM" in Geneva, or "off"); SCHEDULED_JOBS_ENABLED=0 stops all three (the tests do). A job
 is due from its hour to the end of its day: an API that was down at that hour runs it at its
-first look afterwards.
+first look afterwards. Except on the first look ever at a job (no run of it recorded, the day
+of the deploy that brings the schedule, `first_look`): the living review the old crontab ran
+that night is recorded from its report instead of run again, and the model monitor or the
+alert digests, when their hour passed more than FIRST_LOOK_GRACE_H hours before, wait for their
+next hour.
+
+Every string of a run's record (its error, its detail) goes through `redact_keys`, on the way
+in and on the way out: the error of a search names its URL, and NCBI's carries `api_key=`.
 """
 from __future__ import annotations
 
@@ -36,7 +43,7 @@ from typing import Any, Callable
 from fastapi import HTTPException, Query
 from sqlalchemy import text
 
-from .core import _msg, app, engine, logger, redact_keys
+from .core import _msg, app, engine, logger, redact_keys, redact_keys_in
 
 JOB_LIVING_REVIEW = "living_review"
 JOB_ALERT_DIGESTS = "alert_digests"
@@ -60,6 +67,11 @@ SCHEDULED_MAX_ATTEMPTS = 3
 STALE_RUNNING_H = 12
 #: Days of runs kept: the history of a scenario's watch over a year and more.
 KEEP_DAYS = 400
+#: The first look ever at a job with no run recorded here (the deploy that brings the
+#: schedule, in the middle of a day): a job whose hour passed more than this many hours
+#: before waits for its next hour instead of running at once. Later restarts, once a job has
+#: runs, keep the catch-up: a job missed while the API was down runs at its first look.
+FIRST_LOOK_GRACE_H = 1
 ERROR_CHARS = 500
 #: The days a scheduled living review reads back, as the crontab line did (`--days 7`): run
 #: every day, a week of overlap absorbs a late indexing, and the ingest adds no duplicate.
@@ -265,6 +277,16 @@ def open_run(job: str, scenario_id: str, *, triggered_by: str = "manual",
     return int(rid) if rid is not None else None
 
 
+def _stored_detail(detail: Any) -> str | None:
+    """The detail of a run as it is stored: JSON, with no key in any of its strings. It copies
+    the error of each search, and the error of a request names its URL, with `api_key=` in
+    it (NCBI, OpenAlex): `redact_keys` on every string, as on the `error` column."""
+    if detail is None:
+        return None
+    return json.dumps(redact_keys_in(json.loads(json.dumps(detail, ensure_ascii=False, default=str))),
+                      ensure_ascii=False)
+
+
 def finish_run(run_id: int | None, *, state: str, new_papers: int | None = None,
                linked: int | None = None, error: str | None = None,
                detail: dict | None = None) -> None:
@@ -282,7 +304,7 @@ def finish_run(run_id: int | None, *, state: str, new_papers: int | None = None,
                    "new": None if new_papers is None else int(new_papers),
                    "linked": None if linked is None else int(linked),
                    "error": redact_keys(error)[:ERROR_CHARS] if error else None,
-                   "detail": json.dumps(detail, ensure_ascii=False, default=str) if detail is not None else None})
+                   "detail": _stored_detail(detail)})
     except Exception as e:                                   # noqa: BLE001 - never blocking
         logger.warning(f"scheduled run {run_id}: end not recorded ({e})")
 
@@ -474,7 +496,7 @@ def run_due_jobs(force: bool = False, now: datetime | None = None) -> dict[str, 
         with _thread_lock:
             if scheduled_thread_alive():
                 return out
-            th = threading.Thread(target=run_jobs, args=(due, day), daemon=True, name="scheduled-jobs")
+            th = threading.Thread(target=run_jobs, args=(due, day, now), daemon=True, name="scheduled-jobs")
             _thread[0] = th
             th.start()
         out["started"] = True
@@ -483,15 +505,22 @@ def run_due_jobs(force: bool = False, now: datetime | None = None) -> dict[str, 
     return out
 
 
-def run_jobs(jobs, day: date) -> dict[str, bool]:
+def run_jobs(jobs, day: date, now: datetime | None = None) -> dict[str, bool]:
     """Run `jobs` for `day`, one after the other, each target under its day's lock. A job
     carried to its end is not looked at again today by this process; one that could not start
-    (a living review already running, launched by hand) is, at the next look."""
+    (a living review already running, launched by hand, a lock that could not be read) is, at
+    the next look. A job the schedule has never run here is first read by `first_look`: the
+    day it was deployed, it may have run already, or its hour be long past."""
     done: dict[str, bool] = {}
     settle_dead_runs()
     for job in jobs:
         try:
-            done[job] = bool(_RUNNERS[job](day))
+            left = first_look(job, day, now)
+            if left:
+                logger.info(f"scheduled jobs: {job}: first look, {left}: not run today")
+                done[job] = True
+            else:
+                done[job] = bool(_RUNNERS[job](day))
         except Exception as e:                               # noqa: BLE001 - the next job runs
             logger.error(f"scheduled jobs: {job}: {e}", exc_info=True)
             done[job] = True
@@ -499,6 +528,102 @@ def run_jobs(jobs, day: date) -> dict[str, bool]:
             _done[job] = day
     prune_old_runs()
     return done
+
+
+def job_ever_recorded(job: str) -> bool:
+    """Has `job` any run recorded here, by the schedule or by hand? Raises on a database error."""
+    with engine.connect() as c:
+        return c.execute(text("SELECT 1 FROM scheduled_job_run WHERE job = :job LIMIT 1"),
+                         {"job": job}).first() is not None
+
+
+def first_look(job: str, day: date, now: datetime | None = None) -> str | None:
+    """Why the schedule leaves `job` alone today on its first look ever (no run of it recorded
+    here), or None to run it.
+
+    The deploy that brings the schedule restarts the API in the middle of a day. The old
+    crontab line had reviewed the night at midnight with the code before, which recorded
+    nothing: the worker, finding no lock, reviewed every scenario a second time. So the living
+    review is recorded from that run's report when the report is of today (`seeded`), and
+    not run. The model monitor and the alert digests wait for their next hour when theirs
+    passed more than FIRST_LOOK_GRACE_H hours before (`late`). Once a job has runs, a later
+    restart keeps the catch-up: a job missed while the API was down runs at its first look.
+    A record that cannot be read leaves the job to run: its lock decides."""
+    try:
+        if job_ever_recorded(job):
+            return None
+    except Exception as e:                                   # noqa: BLE001 - the lock decides
+        logger.warning(f"scheduled jobs: {job}: runs unreadable ({redact_keys(e)})")
+        return None
+    if job == JOB_LIVING_REVIEW:
+        try:
+            seeded = seed_living_review_from_report(day)
+        except Exception as e:                               # noqa: BLE001 - the lock decides
+            logger.warning(f"scheduled jobs: {job}: the night's report not recorded ({redact_keys(e)})")
+            return None
+        return f"seeded {seeded} runs from the crontab's report of today" if seeded is not None else None
+    slot = slot_at(job, day)
+    if slot is not None and geneva_now(now) - slot > timedelta(hours=FIRST_LOOK_GRACE_H):
+        return f"late: its hour ({slot:%H:%M}) passed more than {FIRST_LOOK_GRACE_H} h ago"
+    return None
+
+
+#: The file the old crontab's run is recorded from (`living_review_scheduler.REPORT_FILE`).
+SEEDED_FROM = "living_review_last_run.json"
+_SEED_SQL = """
+    INSERT INTO scheduled_job_run (job, scenario_id, run_day, scheduled, triggered_by, state,
+                                   started_at, finished_at, new_papers, linked, error, detail, host, pid)
+    VALUES (:job, :sid, :day, TRUE, 'cron', :state, COALESCE(CAST(:at AS timestamptz), NOW()),
+            COALESCE(CAST(:at AS timestamptz), NOW()), :new, :linked, :error, CAST(:detail AS jsonb), :host, NULL)
+    ON CONFLICT (job, scenario_id, run_day) WHERE scheduled DO NOTHING
+"""
+
+
+def _iso_or_none(value: Any) -> str | None:
+    """An ISO timestamp the database can read, or None."""
+    try:
+        return datetime.fromisoformat(str(value)).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def _report_day(report: dict) -> date | None:
+    """The day in Geneva of a living review's report (`generated_at`), or None."""
+    try:
+        return run_day(datetime.fromisoformat(str(report.get("generated_at"))))
+    except (TypeError, ValueError):
+        return None
+
+
+def seed_living_review_from_report(day: date) -> int | None:
+    """Record the day's living review from the last report, as `/living-review/status` reads it
+    (`api/living_review._read_report`), when that report is of `day` in Geneva: one run of the
+    crontab per scenario it reviewed (`triggered_by` cron, its state, new papers, links and
+    error read as a run's, its detail naming the report). Returns how many, or None when there
+    is no report of `day` with a scenario reviewed (a dry run is not one): then nothing ran
+    today, and the worker runs it. Raises on a database error."""
+    from .living_review import _read_report, _scheduler
+    report = _read_report()
+    if not isinstance(report, dict) or _report_day(report) != day:
+        return None
+    reviewed = [r for r in (report.get("scenarios") or [])
+                if isinstance(r, dict) and r.get("scenario_id") and not r.get("dry_run") and not r.get("skipped")]
+    if not reviewed:
+        return None
+    canonical = _scheduler().canonical_preset_id
+    at = report.get("generated_at")
+    host = _host()
+    with engine.begin() as c:
+        for r in reviewed:
+            rec = review_outcome(r)
+            detail = {**rec["detail"], "seeded_from": SEEDED_FROM, "report_generated_at": at,
+                      "note": "recorded from the report of the crontab's run, which recorded nothing"}
+            c.execute(text(_SEED_SQL), {
+                "job": JOB_LIVING_REVIEW, "sid": str(canonical(r["scenario_id"]))[:80], "day": day,
+                "state": rec["state"], "at": _iso_or_none(r.get("run_at") or at), "new": rec["new_papers"],
+                "linked": rec["linked"], "error": redact_keys(rec["error"])[:ERROR_CHARS] if rec["error"] else None,
+                "detail": _stored_detail(detail), "host": host})
+    return len(reviewed)
 
 
 def living_review_day(day: date) -> bool:
@@ -515,28 +640,42 @@ def living_review_day(day: date) -> bool:
     if current and current.get("state") in ("starting", "running"):
         logger.info("scheduled jobs: a living review is running; the day's waits for its end")
         return False
+    # Not 0 when the run failed, or when the lock of a scenario could not be read (RC_RETRY):
+    # that scenario was not reviewed, and the next look takes it.
     rc = _scheduler().run_once(all_scenarios=True, user_scenarios=True, days=living_review_days(),
                                triggered_by="worker")
     return rc == 0
 
 
 def alert_digests_day(day: date) -> bool:
-    """The day's alert digests, under the server's lock: each subscription that is due."""
+    """The day's alert digests, under the server's lock: each subscription that is due. False
+    when the lock could not be read (the database did not answer): nothing was sent, and the
+    next look tries again. Marking the day done then would have skipped a day of digests."""
     from .alerts import _process_alert_digests
-    run_recorded(JOB_ALERT_DIGESTS, SERVER_WIDE,
-                 lambda: _process_alert_digests(None, dry_run=False, respect_frequency=True),
-                 triggered_by="worker", outcome=digest_outcome, day=day)
-    return True
+    status, _ = run_recorded(JOB_ALERT_DIGESTS, SERVER_WIDE,
+                             lambda: _process_alert_digests(None, dry_run=False, respect_frequency=True),
+                             triggered_by="worker", outcome=digest_outcome, day=day)
+    return status != "unlocked"
 
 
 def model_monitor_day(day: date) -> bool:
-    """The day's monitor of every scenario with an active trained model, each under its lock."""
+    """The day's monitor of every scenario with an active trained model, each under its lock.
+    False when the list of models, or the lock of any scenario, could not be read: the next
+    look tries again, and takes only the scenarios the day has not done."""
     from .model_training import compute_and_store_monitor, scenarios_with_an_active_model
-    for sid in scenarios_with_an_active_model():
-        run_recorded(JOB_MODEL_MONITOR, sid,
-                     lambda sid=sid: compute_and_store_monitor(sid, triggered_by="worker"),
-                     triggered_by="worker", outcome=monitor_outcome, day=day)
-    return True
+    try:
+        scenarios = scenarios_with_an_active_model()
+    except Exception as e:                                   # noqa: BLE001 - the next look
+        logger.warning(f"scheduled jobs: model_monitor: the models cannot be listed ({redact_keys(e)})")
+        return False
+    complete = True
+    for sid in scenarios:
+        status, _ = run_recorded(JOB_MODEL_MONITOR, sid,
+                                 lambda sid=sid: compute_and_store_monitor(sid, triggered_by="worker"),
+                                 triggered_by="worker", outcome=monitor_outcome, day=day)
+        if status == "unlocked":
+            complete = False
+    return complete
 
 
 _RUNNERS: dict[str, Callable[[date], bool]] = {
@@ -563,14 +702,17 @@ def _iso(value: Any) -> str | None:
 
 
 def run_view(row: Any) -> dict[str, Any]:
-    """A run as the screens read it."""
+    """A run as the screens read it. Its error and detail are redacted again on the way out:
+    a row stored before the detail was redacted on the way in still carries its keys."""
     r = dict(row._mapping if hasattr(row, "_mapping") else row)
+    detail = r.get("detail")
     return {"id": r.get("id"), "job": r.get("job"), "scenario_id": r.get("scenario_id"),
             "run_day": _iso(r.get("run_day")), "scheduled": bool(r.get("scheduled")),
             "triggered_by": r.get("triggered_by"), "state": r.get("state"),
             "started_at": _iso(r.get("started_at")), "finished_at": _iso(r.get("finished_at")),
-            "new_papers": r.get("new_papers"), "linked": r.get("linked"), "error": r.get("error"),
-            "detail": r.get("detail") if isinstance(r.get("detail"), dict) else None,
+            "new_papers": r.get("new_papers"), "linked": r.get("linked"),
+            "error": redact_keys(r["error"]) if r.get("error") else None,
+            "detail": redact_keys_in(detail) if isinstance(detail, dict) else None,
             "attempts": r.get("attempts")}
 
 

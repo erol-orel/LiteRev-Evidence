@@ -406,10 +406,14 @@ One thing must be set up on the server, or a subscriber never receives an email:
    Without `SMTP_HOST` the digest run reports `smtp_not_configured` per subscriber,
    sends nothing, and its record says so (state `partial`).
 
-The cron that called the digest runner before is no longer needed, and section 30 says
-how to remove it. Until it is removed it does no harm: `POST /alerts/run-digests` takes the
-same lock of the day as the worker, so whichever comes first sends the digests and the other
-answers `already_ran_today`. How it was set up, for the record (do NOT set it up again):
+The cron that called the digest runner before is no longer needed: remove it right after the
+deploy, as section 30 says. Until then the digests still go once a day: `POST
+/alerts/run-digests` takes the same lock of the day as the worker, so whichever comes first
+sends them and the other answers `already_ran_today`. A daily subscription is due 20 hours
+after its last email, a weekly one 6 days 20 hours after (`DIGEST_DUE_SLACK_HOURS`): a run at
+the same hour every day finds it due every day (compared with a full day, the next run came a
+few seconds short and the digest went every other day). How it was set up, for the record (do
+NOT set it up again):
 
 ```bash
 # /usr/local/bin/literev-alerts sourced /etc/literev-api.env and POSTed
@@ -1857,7 +1861,7 @@ subscribed to user scenarios, so without it no subscriber could ever receive a n
 have an owner's address, links what is new to them with no score yet, and pays nothing itself:
 the worker embeds the new chunks and the next scoring scores them (WP-33). Since delivery 1 the
 API's own worker runs it every day and records each run, and that crontab line is to be
-removed after the deploy: section 30.
+removed right after the deploy: section 30.
 
 **Every preset of the living review is a scenario of the catalogue** (WP-33, audit A7-26).
 Three presets carried keys no scenario bears, so every night ingested their articles linked
@@ -2126,7 +2130,7 @@ free for WAL and temporary files). The full texts grow it most: plan the next st
 type after a limit increase, or a Hetzner volume for the data) before 200 GB. Hetzner's own
 daily backup of `literev-db-01` is still to be enabled (the server's Backups tab).
 
-## 30. The daily jobs run inside the API: remove the crontab lines after the deploy (delivery 1)
+## 30. The daily jobs run inside the API: remove the crontab lines right after the deploy (delivery 1)
 
 **What changed.** The living review ran from the root crontab, outside the repository, and
 stopped silently until November 2026 (section 25); the alert digests ran from
@@ -2141,7 +2145,8 @@ look a minute), together with a third job, the stored monitor of every trained m
 | `alert_digests` | 07:10 (`ALERT_DIGESTS_SCHEDULE_AT`) | every subscription due by its frequency |
 
 A job is due from its hour to the end of its day in Geneva: an API that was down at that hour
-(a deploy) runs it at its first look afterwards. "off" stops one job, `SCHEDULED_JOBS_ENABLED=0`
+(a deploy) runs it at its first look afterwards, once the job has runs recorded (the day of the
+deploy that brings the schedule is read otherwise, below). "off" stops one job, `SCHEDULED_JOBS_ENABLED=0`
 all three, and nothing runs where the worker is off (`ENRICHMENT_WORKER_ON_STARTUP=0`).
 
 **The lock of the day.** Every run is a row of `scheduled_job_run` (job, scenario or `*`, the day
@@ -2165,11 +2170,25 @@ SELECT job, scenario_id, triggered_by, state, started_at, finished_at, new_paper
   FROM scheduled_job_run WHERE run_day >= CURRENT_DATE - 1 ORDER BY started_at DESC;
 ```
 
-**After the deploy, the owner removes the two cron entries** (nothing in the repository can).
-Until then they do no harm: they run the new code and take the same locks, so whichever comes
-first does the day's work and the other skips. Check first that the worker took over (the
-morning after the deploy, or at once by looking at the table above for `triggered_by = 'worker'`),
-then:
+**The day of the deploy.** The deploy restarts the API in the day, after the old crontab line
+reviewed the night with the code before, which recorded nothing. On its first look ever at a
+job (no row of it in `scheduled_job_run`), the worker does not run that day again: the living
+review is recorded from the night's report (`living_review_last_run.json`, when it is dated
+today in Geneva) as the crontab's run of each scenario it reviewed (`triggered_by = 'cron'`,
+`detail.seeded_from`), and the model monitor and the alert digests, when their hour passed more
+than an hour before (`FIRST_LOOK_GRACE_H`), wait for their next hour. A report of an earlier
+day (the crontab failed that night) is not one: the worker reviews the day at once. Later
+restarts keep the catch-up: a job missed while the API was down runs at its first look.
+
+**Right after the deploy, the owner removes the two cron entries** (nothing in the repository
+can). Do not leave them: until they are removed, the crontab and the worker can both start a
+living review the same night. The day's locks keep any scenario from being reviewed twice,
+but the two processes then search PubMed at the same time, each with its own spacing of the
+requests (two NCBI throttles, so twice the rate the key allows, and 429 answers), and both
+write the run's state and report. The digests' line is safer (one lock for the whole server,
+so the digests go once), but it goes too. The worker takes over the same day (the table
+above shows its runs with `triggered_by = 'worker'` from the next hour of each job), so
+remove them at once:
 
 1. **The living review line of root's crontab.** Show it: `sudo crontab -l | grep -n living_review_scheduler`.
    The line to remove is this one (as `docs/GESICA_User_Guide.md` set it; the audit of 28 October

@@ -13,6 +13,11 @@ opened, stored nothing and dated the answer at the moment of viewing. The monito
 stored run (`model_monitor_runs`), computed once a day by the worker and on demand by POST
 .../model/monitor/run, and served with the date it was computed and its history.
 
+And what the review of the delivery found: a key in a search's error stored and served with a
+run's detail; the deploy's first look running again the night the old crontab had reviewed;
+a lock that could not be read marking the day done; a worker run judged alive by its pid
+alone (the daily digest sent every other day is in tests/test_alerts.py).
+
 HTTP is stubbed everywhere: nothing here leaves the machine.
 """
 from __future__ import annotations
@@ -320,15 +325,29 @@ def test_a_run_cut_by_a_restart_is_taken_again_the_same_day(watch, engine):
     assert len(watch.calls) == 2
 
 
-def test_a_running_run_of_another_live_process_is_left_alone(engine):
+@pytest.fixture
+def other_process():
+    """Another live process of this host (not this one, which `pid_alive` knows without
+    asking the system): a child that sleeps until the test ends."""
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        yield child
+    finally:
+        child.kill()
+        child.wait(10)
+
+
+def test_a_running_run_of_another_live_process_is_left_alone(engine, other_process):
     import os
+    assert other_process.pid != os.getpid()
     day = SJ.run_day()
     with engine.begin() as c:
         c.execute(text("INSERT INTO scheduled_job_run (job, scenario_id, run_day, scheduled, triggered_by, "
                        "state, host, pid) VALUES ('living_review', 'a', :d, TRUE, 'cron', 'running', :h, :p), "
                        "('living_review', 'b', :d, TRUE, 'cron', 'running', :h, :dead), "
                        "('living_review', 'c', :d, TRUE, 'cron', 'running', 'another-host', :dead)"),
-                  {"d": day, "h": SJ._host(), "p": os.getpid(), "dead": DEAD_PID})
+                  {"d": day, "h": SJ._host(), "p": other_process.pid, "dead": DEAD_PID})
     assert SJ.settle_dead_runs() == 1
     states = {r["scenario_id"]: r["state"] for r in _runs("living_review")}
     assert states == {"a": "running", "b": "interrupted", "c": "running"}
@@ -368,21 +387,239 @@ def test_a_living_review_already_running_makes_the_worker_wait(watch, monkeypatc
 def test_a_worker_run_in_this_process_reads_running_not_interrupted(watch, monkeypatch):
     """The status route found no scheduler command line for a run inside the API, and read
     every worker run "interrupted" while it ran."""
+    from api import living_review as LR
+    monkeypatch.setattr(LR, "_LAUNCHED", {})
+    inside, release = threading.Event(), threading.Event()
+
+    def slow_review(sid, **kw):
+        inside.set()
+        release.wait(10)
+        return _review_result(sid, kw.get("window"))
+
+    monkeypatch.setattr(L, "_review", slow_review)
+    rc: list = []
+    th = threading.Thread(target=lambda: rc.append(L.run_once(scenario=OWNED, triggered_by="worker")),
+                          name="scheduled-jobs")
+    monkeypatch.setattr(SJ, "_thread", [th])
+    th.start()
+    try:
+        assert inside.wait(10)
+        state = L.read_run_state()
+        assert state["run_token"] and state["process_start"] is not None
+        assert LR._current_run()["state"] == "running"
+    finally:
+        release.set()
+        th.join(10)
+    assert rc == [0] and LR._current_run()["state"] == "done"
+
+
+def test_a_state_of_this_process_left_by_a_run_that_ended_is_not_waited_for(watch, monkeypatch):
+    """A run of the worker whose last write failed left "running" under this process's pid.
+    Read by the pid and the scheduled thread, that state was alive whenever the scheduled
+    thread ran: its next living review, asked from that very thread, waited for itself."""
     import os
 
     from api import living_review as LR
     monkeypatch.setattr(LR, "_LAUNCHED", {})
-    L.write_run_state({"state": "running", "pid": os.getpid(), "triggered_by": "worker"})
-    release = threading.Event()
-    th = threading.Thread(target=release.wait, args=(10,), name="scheduled-jobs")
+    L.write_run_state({"state": "running", "pid": os.getpid(), "triggered_by": "worker",
+                       "process_start": L.process_start(os.getpid()), "run_token": "a-run-that-ended"})
+    out: list = []
+
+    def scheduled_thread():
+        out.append(LR._current_run()["state"])
+        out.append(SJ.living_review_day(SJ.run_day()))
+
+    th = threading.Thread(target=scheduled_thread, name="scheduled-jobs")
     monkeypatch.setattr(SJ, "_thread", [th])
     th.start()
-    try:
-        assert LR._current_run()["state"] == "running"
-    finally:
-        release.set()
-        th.join(5)
+    th.join(30)
+    assert out == ["interrupted", True], "the scheduled thread waited for a run of its own that had ended"
+    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+
+
+def test_a_pid_given_again_to_another_process_is_not_the_run(watch, monkeypatch, other_process):
+    """A run of the worker in another API process is alive while a process with its pid AND
+    its start time exists: its pid alone, once given again, kept a dead run alive for good."""
+    from api import living_review as LR
+    monkeypatch.setattr(LR, "_LAUNCHED", {})
+    started = L.process_start(other_process.pid)
+    if started is None:
+        pytest.skip("no /proc on this host: the pid alone is all there is")
+    base = {"state": "running", "pid": other_process.pid, "triggered_by": "worker", "run_token": "theirs"}
+    # Its pid, but another process: the run's process started at another moment.
+    L.write_run_state({**base, "process_start": started + "0"})
     assert LR._current_run()["state"] == "interrupted"
+    assert SJ.living_review_day(SJ.run_day()) is True and len(watch.calls) == 2
+    # Its pid and its start: the run is under way there, and the worker waits for it.
+    L.write_run_state({**base, "process_start": started})
+    assert LR._current_run()["state"] == "running"
+    other_process.kill()
+    other_process.wait(10)
+    assert LR._current_run()["state"] == "interrupted"
+
+
+# ── No key in a run's record ─────────────────────────────────────────────────
+
+SECRET = "SECRETVALUE0123456789"
+#: The error of a request, as requests words it: the URL it called, NCBI's key in it.
+KEYED_ERROR = ("esearch: HTTPError: 429 Client Error: Too Many Requests for url: https://eutils.ncbi.nlm.nih.gov"
+               f"/entrez/eutils/esearch.fcgi?db=pubmed&term=stroke&api_key={SECRET}&retmax=200")
+
+
+def test_a_key_in_a_search_error_is_neither_stored_nor_served(watch, monkeypatch, engine):
+    """The record copied each search's raw error into its detail, and the status route and the
+    owner's monitor served it: the error of a request names its URL, `api_key=` with it."""
+    def review(sid, **kw):
+        watch.calls.append((sid, kw.get("window")))
+        out = _review_result(sid, kw.get("window"))
+        out["searches"].append({"source": "pubmed", "total": None, "fetched": 0, "truncated": True,
+                                "error": KEYED_ERROR})
+        return out
+
+    monkeypatch.setattr(L, "_review", review)
+    assert SJ.living_review_day(SJ.run_day()) is True
+    with engine.connect() as c:
+        stored = c.execute(text("SELECT COALESCE(error, '') || detail::text FROM scheduled_job_run")).scalars().all()
+    assert len(stored) == 2 and "api_key=<redacted>" in stored[0]
+    assert not [x for x in stored if SECRET in x], "a key was stored in scheduled_job_run"
+    # Nor in the state and the report /living-review/status serves.
+    for name in (L.RUN_STATE_FILE, L.REPORT_FILE):
+        assert SECRET not in (watch.report_dir / name).read_text(), name
+
+    # A row stored before the detail was redacted on the way in: served without its key.
+    with engine.begin() as c:
+        c.execute(text("INSERT INTO scheduled_job_run (job, scenario_id, run_day, scheduled, triggered_by, state, "
+                       "error, detail) VALUES ('living_review', :s, :d, FALSE, 'manual', 'partial', :e, "
+                       "CAST(:detail AS jsonb))"),
+                  {"s": OWNED, "d": SJ.run_day(), "e": KEYED_ERROR,
+                   "detail": json.dumps({"searches": [{"source": "pubmed", "error": KEYED_ERROR}]})})
+    c = _client()
+    body = c.get(f"/user-scenarios/{OWNED}/living-review/status?lang=en")
+    assert body.status_code == 200 and len(body.json()["runs"]) == 2
+    assert SECRET not in body.text and "api_key=<redacted>" in body.text
+    from api import admin
+    monkeypatch.setattr(admin, "_monitor_cache", {"at": 0.0, "payload": None})
+    assert SECRET not in json.dumps(admin.monitor_payload()["scheduled"], default=str)
+
+
+# ── The first look ever at a job, the day of the deploy ──────────────────────
+
+def _crontab_report(report_dir, generated_at: datetime, *scenarios: str) -> None:
+    """The report the old crontab line wrote at night, with the code that recorded nothing."""
+    results = [{**_review_result(sid, 7), "run_at": generated_at.isoformat()} for sid in scenarios]
+    results[-1]["searches"].append({"source": "pubmed", "error": KEYED_ERROR, "truncated": True})
+    (report_dir / L.REPORT_FILE).write_text(json.dumps({
+        "generated_at": generated_at.isoformat(), "total_new_documents": 2 * len(results),
+        "scenarios": results}))
+
+
+def test_the_first_look_records_the_crontab_s_night_instead_of_running_it_again(watch):
+    """The deploy restarts the API in the day; the old crontab reviewed the night at midnight
+    and recorded nothing. Finding no lock, the worker reviewed every scenario again."""
+    day = SJ.run_day()
+    _crontab_report(watch.report_dir, datetime.now(timezone.utc), PRESET, OWNED)
+    assert SJ.run_jobs([SJ.JOB_LIVING_REVIEW], day) == {SJ.JOB_LIVING_REVIEW: True}
+    assert watch.calls == [], "the worker reviewed again a night the crontab had reviewed"
+    assert SJ._done[SJ.JOB_LIVING_REVIEW] == day
+    runs = {r["scenario_id"]: r for r in _runs("living_review")}
+    assert set(runs) == {PRESET, OWNED}
+    for r in runs.values():
+        assert (r["triggered_by"], r["scheduled"], r["run_day"], r["new_papers"]) == ("cron", True, day, 2)
+        assert r["detail"]["seeded_from"] == "living_review_last_run.json"
+    assert runs[PRESET]["state"] == "done" and runs[OWNED]["state"] == "partial"
+    assert SECRET not in json.dumps(runs[OWNED], default=str)
+    # A restart later the same day: the day has its runs, nothing runs again.
+    SJ._done.clear()
+    assert SJ.run_jobs([SJ.JOB_LIVING_REVIEW], day) == {SJ.JOB_LIVING_REVIEW: True}
+    assert watch.calls == []
+
+
+def test_the_first_look_runs_a_night_the_crontab_did_not_review(watch):
+    """The report is of yesterday (the crontab failed, as it did for days): the day is run."""
+    _crontab_report(watch.report_dir, datetime.now(timezone.utc) - timedelta(days=1, minutes=5), PRESET, OWNED)
+    assert SJ.run_jobs([SJ.JOB_LIVING_REVIEW], SJ.run_day()) == {SJ.JOB_LIVING_REVIEW: True}
+    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+    assert {r["triggered_by"] for r in _runs("living_review")} == {"worker"}
+
+
+def test_a_later_restart_keeps_the_catch_up(watch, engine):
+    """Once the schedule has runs, a report of today is not read: a review missed while the
+    API was down runs at its first look, under the day's locks."""
+    day = SJ.run_day()
+    with engine.begin() as c:
+        c.execute(text("INSERT INTO scheduled_job_run (job, scenario_id, run_day, scheduled, triggered_by, state) "
+                       "VALUES ('living_review', :s, :d, TRUE, 'worker', 'done')"),
+                  {"s": PRESET, "d": day - timedelta(days=1)})
+    _crontab_report(watch.report_dir, datetime.now(timezone.utc), PRESET, OWNED)
+    assert SJ.run_jobs([SJ.JOB_LIVING_REVIEW], day) == {SJ.JOB_LIVING_REVIEW: True}
+    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
+
+
+def test_the_first_look_at_the_monitor_and_the_digests_waits_for_their_next_hour(engine, monkeypatch):
+    monkeypatch.setenv("MODEL_MONITOR_SCHEDULE_AT", "06:00")
+    monkeypatch.setenv("ALERT_DIGESTS_SCHEDULE_AT", "07:10")
+    monkeypatch.setattr(SJ, "_done", {})
+    ran: list[str] = []
+    monkeypatch.setattr(SJ, "_RUNNERS", {job: (lambda d, job=job: ran.append(job) or True)
+                                         for job in (SJ.JOB_MODEL_MONITOR, SJ.JOB_ALERT_DIGESTS)})
+    day = date(2026, 11, 6)
+
+    def at(h: int, m: int) -> datetime:
+        return datetime(2026, 11, 6, h, m, tzinfo=SJ.geneva())
+
+    jobs = [SJ.JOB_MODEL_MONITOR, SJ.JOB_ALERT_DIGESTS]
+    # Deployed at 10:00: both hours passed hours ago, and nothing of them was ever recorded.
+    assert SJ.run_jobs(jobs, day, now=at(10, 0)) == {j: True for j in jobs}
+    assert ran == [] and SJ._done == {j: day for j in jobs}
+    # Deployed at 07:30: the digests' hour is 20 minutes old, the monitor's an hour and a half.
+    SJ._done.clear()
+    SJ.run_jobs(jobs, day, now=at(7, 30))
+    assert ran == [SJ.JOB_ALERT_DIGESTS]
+    # Once a job has a run, a restart at 10:00 catches up the day it missed.
+    with engine.begin() as c:
+        c.execute(text("INSERT INTO scheduled_job_run (job, scenario_id, run_day, scheduled, triggered_by, state) "
+                       "VALUES ('model_monitor', 'x', :d, TRUE, 'worker', 'done')"), {"d": day - timedelta(days=1)})
+    SJ._done.clear()
+    ran.clear()
+    SJ.run_jobs(jobs, day, now=at(10, 0))
+    assert ran == [SJ.JOB_MODEL_MONITOR]
+
+
+# ── A lock that cannot be read ───────────────────────────────────────────────
+
+def test_a_lock_that_cannot_be_read_leaves_the_day_to_the_next_look(watch, monkeypatch):
+    """The claim of a lock failed (the database did not answer): nothing ran, and the day was
+    marked done all the same, so the digests, the monitor or a scenario's review skipped it."""
+    real_claim = SJ.claim_day
+
+    def no_lock(*a, **k):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(SJ, "claim_day", no_lock)
+    sent: list = []
+    patch_app(monkeypatch, "_process_alert_digests", lambda *a, **k: sent.append(1) or {"status": "sent"})
+    monitored: list = []
+    monkeypatch.setattr(MT, "scenarios_with_an_active_model", lambda: [MON])
+    monkeypatch.setattr(MT, "compute_and_store_monitor", lambda sid, **k: monitored.append(sid) or {})
+    day = SJ.run_day()
+    assert SJ.living_review_day(day) is False
+    assert SJ.alert_digests_day(day) is False
+    assert SJ.model_monitor_day(day) is False
+    assert (watch.calls, sent, monitored) == ([], [], [])
+    # The crontab's run says so by its exit code; the worker's look leaves the three to the next.
+    assert L.run_once(all_scenarios=True, user_scenarios=True, triggered_by="cron") == L.RC_RETRY
+    jobs = [SJ.JOB_LIVING_REVIEW, SJ.JOB_MODEL_MONITOR, SJ.JOB_ALERT_DIGESTS]
+    assert SJ.run_jobs(jobs, day) == {j: False for j in jobs}
+    assert SJ._done == {}
+    # The list of models unreadable is the same: the next look.
+    def no_models():
+        raise RuntimeError("database gone")
+    monkeypatch.setattr(MT, "scenarios_with_an_active_model", no_models)
+    assert SJ.model_monitor_day(day) is False
+    # The database back, the next look does the day.
+    monkeypatch.setattr(SJ, "claim_day", real_claim)
+    assert SJ.living_review_day(day) is True
+    assert sorted(c[0] for c in watch.calls) == [PRESET, OWNED]
 
 
 # ── The status the Alerts tab reads ──────────────────────────────────────────

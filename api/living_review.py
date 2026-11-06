@@ -55,6 +55,30 @@ _RUN_LOCK = threading.Lock()
 _LAUNCHED: dict[str, Any] = {}
 
 
+def _worker_run_alive(lrs, state: dict) -> bool:
+    """Is a run of the API's background worker (api/scheduled_jobs.py) still under way? It has
+    no scheduler command line to find: it runs inside an API process.
+
+    Its pid alone said so, and lied twice. A state naming THIS process, left by a run that
+    could not write its end, read alive while the scheduled-jobs thread ran, and that thread's
+    next living review waited for itself, every day. And a pid is given again to another
+    process: a dead run's could read alive for good. So in this process, the run is alive
+    while its token (`run_token`) is held by the run under way; in another, while a process
+    with its pid AND its start time (`process_start`) exists."""
+    import os as _os
+    from .scheduled_jobs import pid_alive
+    pid = state.get("pid")
+    if pid == _os.getpid():
+        return lrs.run_in_progress_here(state.get("run_token"))
+    if not pid_alive(pid):
+        return False
+    started = state.get("process_start")
+    if not started:
+        return True                                          # written without /proc: the pid alone
+    now = lrs.process_start(pid)
+    return now is None or now == started
+
+
 def _current_run() -> dict | None:
     """L'exécution en cours, ou la dernière, telle que le planificateur l'a écrite.
 
@@ -75,12 +99,7 @@ def _current_run() -> dict | None:
             "state": "starting", "pid": proc.pid}
     if state and state.get("state") in ("running", "starting"):
         if state.get("triggered_by") == "worker":
-            # Run inside an API process by its background worker (api/scheduled_jobs.py): no
-            # scheduler command line to find, the process and, in this one, its thread.
-            from .scheduled_jobs import pid_alive, scheduled_thread_alive
-            import os as _os
-            alive = (scheduled_thread_alive() if state.get("pid") == _os.getpid()
-                     else pid_alive(state.get("pid")))
+            alive = _worker_run_alive(lrs, state)
         else:
             alive = ((ours_alive and state.get("pid") == proc.pid)
                      or lrs.scheduler_alive(state.get("pid")))

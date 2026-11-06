@@ -57,10 +57,10 @@ La plateforme **LiteRev-Evidence** unifie la recherche bibliographique et la sim
 ```
 
 ### Le Cycle Living Review
-Le script `living_review_scheduler.py` s'exécute chaque nuit par la tâche cron de la section 13 (ou à la demande, `POST /living-review/run`). Il traite les 10 scénarios préréglés qu'il connaît (`--all-scenarios` ; `--list-scenarios` les liste) et, avec `--user-scenarios`, les scénarios utilisateur qui ont l'adresse d'un propriétaire.
+Le worker de fond de l'API exécute la revue de `living_review_scheduler.py` chaque nuit à minuit, heure de Genève (`LIVING_REVIEW_SCHEDULE_AT`, `api/scheduled_jobs.py`, section 13), dans un fil à part du processus de l'API ; on la lance aussi à la demande (`POST /living-review/run`). Il traite les 10 scénarios préréglés qu'il connaît (`--all-scenarios` ; `--list-scenarios` les liste) et les scénarios utilisateur qui ont l'adresse d'un propriétaire (`--user-scenarios`), sur les 7 derniers jours (`LIVING_REVIEW_SCHEDULE_DAYS`). Aucune tâche cron n'est plus nécessaire.
 1. **Recherche** : les publications de la fenêtre du scénario (celle du préréglage, 30 jours, ou `--days`) sur PubMed (eutils) et, avec les mêmes requêtes, les préprints d'Europe PMC (`SRC:PPR`, qui couvre bioRxiv et medRxiv).
 2. **Ingestion** : les articles absents de la bibliothèque y entrent avec leurs métadonnées (auteurs, DOI, revue, année, lien), et chaque nouvel article est **lié** au scénario (`article_scenarios`), sans score encore.
-3. **Vectorisation** : le worker de fond de l'API calcule toutes les 30 s l'embedding des morceaux qui n'ont pas de vecteur (`text-embedding-3-small`, 1536 dimensions) ; `embed_corpus.py`, lancé après la revue par la même ligne de cron, fait le même travail en un passage.
+3. **Vectorisation** : le worker de fond de l'API calcule toutes les 30 s l'embedding des morceaux qui n'ont pas de vecteur (`text-embedding-3-small`, 1536 dimensions). `embed_corpus.py` fait le même travail en un passage, à la main seulement : la ligne de cron qui le lançait après la revue est à retirer (section 13).
 4. **Score** : le passage de score suivant du scénario calcule la similarité des nouveaux liens, et ceux qui franchissent le seuil entrent dans le sous-ensemble pertinent. La recherche lexicale est la recherche plein texte de PostgreSQL (`document_search`), pas BM25.
 
 ---
@@ -321,7 +321,7 @@ Cette tâche quotidienne :
 2. Ingère les nouveaux résumés et métadonnées (auteurs, DOI, etc.) et les lie à leur scénario.
 3. Laisse l'embedding des nouveaux morceaux au worker de l'API, qui le fait toutes les 30 s.
 
-Elle tournait jusqu'ici depuis le crontab de root, avec la ligne ci-dessous, qui est à **retirer** après le déploiement (`docs/ops-runbook.md`, section 30, qui donne aussi la ligne des digests d'alerte à retirer) ; tant qu'elle reste, elle prend les mêmes verrous et ne fait rien deux fois :
+Elle tournait jusqu'ici depuis le crontab de root, avec la ligne ci-dessous, qui est à **retirer juste après le déploiement** (`docs/ops-runbook.md`, section 30, qui donne aussi la ligne des digests d'alerte à retirer). Tant qu'elle reste, le crontab et le worker peuvent lancer chacun une revue la même nuit : les verrous du jour empêchent qu'un scénario soit lu deux fois, mais les deux processus interrogent PubMed en même temps, chacun avec son propre espacement des requêtes, et NCBI répond alors 429 :
 ```cron
 0 0 * * * cd /opt/literev-api && /opt/literev-api/.venv/bin/python living_review_scheduler.py --all-scenarios --user-scenarios --days 7 >> /var/log/literev-living-review.log 2>&1 && /opt/literev-api/.venv/bin/python embed_corpus.py --project gesica >> /var/log/literev-living-review.log 2>&1
 ```
