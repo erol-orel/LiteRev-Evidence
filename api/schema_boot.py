@@ -3421,6 +3421,66 @@ def _ensure_model_run_table():
     logger.info("Table scenario_model_run vérifiée/créée.")
 
 
+def _ensure_neighbours_tables() -> None:
+    """The nearest neighbours of the articles of a scenario, and the reviewer's word on a pair
+    of near-duplicates (api/neighbours.py).
+
+    `article_neighbours`: the `rank`-th nearest article of `document_id` among the articles of
+    its scenario, by cosine similarity of their embeddings, computed exactly (no index, no
+    sampling) and replaced whole when the article set it was computed on changes. Two graphs
+    per scenario (`scope`): over every article of the corpus, and over the relevant subset
+    alone (the outliers). `article_neighbours_state` says which set each graph was built on
+    (its fingerprint), when, and what it left out. `duplicate_pair_decision`: one row per pair
+    a reviewer judged (same record, companion report of the same study, distinct), the pair
+    ordered (`document_id` < `other_id`), with what the decision changed so it can be undone."""
+    _exec_ddl_isolated([
+        """
+            CREATE TABLE IF NOT EXISTS article_neighbours (
+                scenario_id  VARCHAR(80) NOT NULL,
+                scope        VARCHAR(16) NOT NULL,
+                document_id  BIGINT NOT NULL,
+                neighbour_id BIGINT NOT NULL,
+                similarity   DOUBLE PRECISION NOT NULL,
+                rank         SMALLINT NOT NULL,
+                PRIMARY KEY (scenario_id, scope, document_id, rank)
+            )
+        """,
+        # No second index (by `neighbour_id`): every read reaches a graph by its key, from an
+        # article to its neighbours. Offered one, the planner took it, before the statistics
+        # of a graph just written existed, for lookups by article, and filtered the whole graph
+        # at each one (12 s instead of 10 ms on 3,000 articles).
+        """
+            CREATE TABLE IF NOT EXISTS article_neighbours_state (
+                scenario_id  VARCHAR(80) NOT NULL,
+                scope        VARCHAR(16) NOT NULL,
+                fingerprint  TEXT NOT NULL,
+                k            INTEGER NOT NULL,
+                n_articles   INTEGER NOT NULL,
+                n_degenerate INTEGER NOT NULL DEFAULT 0,
+                built_at     TIMESTAMP NOT NULL DEFAULT NOW(),
+                duration_ms  INTEGER,
+                PRIMARY KEY (scenario_id, scope)
+            )
+        """,
+        """
+            CREATE TABLE IF NOT EXISTS duplicate_pair_decision (
+                scenario_id       VARCHAR(80) NOT NULL,
+                document_id       BIGINT NOT NULL,
+                other_id          BIGINT NOT NULL,
+                decision          VARCHAR(16) NOT NULL,
+                similarity        DOUBLE PRECISION,
+                kept_id           BIGINT,
+                prior_status      VARCHAR(20),
+                prior_reason      TEXT,
+                kept_prior_status VARCHAR(20),
+                decided_by        TEXT,
+                decided_at        TIMESTAMP NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (scenario_id, document_id, other_id)
+            )
+        """,
+    ], "_ensure_neighbours_tables")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Le DDL de démarrage, dans l'ordre
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3453,6 +3513,7 @@ STARTUP_SCHEMA = (
     _ensure_reliefweb_tables,
     _ensure_model_dataset_table,
     _ensure_model_run_table,
+    _ensure_neighbours_tables,
 )
 
 

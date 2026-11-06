@@ -1542,6 +1542,11 @@ SCENARIO_CHILD_TABLES = (
     # The bulk exclusions by a rule, and what each link said before (api/bulk_screening.py).
     "screening_bulk_action",
     "screening_bulk_prior",
+    # The nearest neighbours of each article, the set each graph was built on, and the
+    # reviewer's word on a pair of near-duplicates (api/neighbours.py).
+    "article_neighbours",
+    "article_neighbours_state",
+    "duplicate_pair_decision",
 )
 
 
@@ -1616,6 +1621,12 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     "fulltext_screening": "decisions",
     "screening_bulk_action": "never",
     "screening_bulk_prior": "never",
+    # The nearest neighbours: free to compute again (SQL over the embeddings), and the copy
+    # computes its own on its first read. A reviewer's word on a pair of near-duplicates is
+    # a decision, and follows the decisions.
+    "article_neighbours": "never",
+    "article_neighbours_state": "never",
+    "duplicate_pair_decision": "decisions",
 }
 
 #: The columns of a link (`article_scenarios`): "always" the article set and its scores,

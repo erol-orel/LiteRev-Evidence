@@ -64,8 +64,8 @@ graph TD
   prefix. (So `localhost:8000` has **no** `/api` - that prefix is nginx-only.
   This matters when you `curl` the backend directly on the server.)
 - **FastAPI (`api/` package, `main.py` entry point)** - the entire backend: about
-  60,000 lines of Python in the `api` package, 58 modules (`api.MODULES`, §5) plus
-  `api/umap_projection.py`, 272 routes (one per method and path of `main.app.routes`),
+  66,000 lines of Python in the `api` package, 59 modules (`api.MODULES`, §5) plus
+  `api/umap_projection.py`, 278 routes (one per method and path of `main.app.routes`),
   no ORM, no task queue. Runs under uvicorn as the `literev-api` systemd service on
   `127.0.0.1:8000`. These figures are counted from the code by
   `tests/test_the_docs_count_what_the_code_holds.py`, which fails when one drifts.
@@ -334,9 +334,20 @@ erDiagram
   interface shows raw (model monitor, generators, living review) follow `lang`
   too. PICO fields are extracted once per article in the article's language and
   are not translated per toggle.
+- **Neighbours** (`neighbours.py`): pairwise similarity read per article, not drawn
+  as one ball. For each article of a scenario, its 12 nearest articles of the same
+  scenario by cosine of their embeddings, computed exactly (every other article, no
+  index, no sampling) and stored; recomputed in the background when the set of
+  articles the graph was built on changes (its fingerprint, not `corpus_moved_at`,
+  which a decision moves without changing a neighbour). The Visualisation tab reads
+  it as near-duplicates and companion reports, possibly missed papers (undecided
+  articles near the included ones, never an excluded one), outliers (relevant
+  articles far from the other relevant ones), and the corpus rows open the
+  neighbours of one article. A graph covers at most `NEIGHBOURS_MAX_ARTICLES`
+  articles (10,000: n x n distances), and says how many it left out.
 
-> **Schema note (real, worth knowing):** the code creates 40 tables, and no single file
-> holds them all. A fresh database gets 35 of them from `schema.sql` plus the startup DDL;
+> **Schema note (real, worth knowing):** the code creates 43 tables, and no single file
+> holds them all. A fresh database gets 38 of them from `schema.sql` plus the startup DDL;
 > the three merge journals are created by the first duplicate merge (docs/ops-runbook.md,
 > sections 21 and 26). Every one of these runs before the first request: no
 > route writes DDL (WP-17). `article_scenarios` was long created by no file of the repo
@@ -350,6 +361,8 @@ erDiagram
 > | `alembic_version` | `schema.sql` |
 > | `alert_subscriptions` | `api/schema_boot.py` |
 > | `api_users` | `api/scenarios.py` |
+> | `article_neighbours` | `api/schema_boot.py` |
+> | `article_neighbours_state` | `api/schema_boot.py` |
 > | `article_scenarios` | `schema.sql`, `api/schema_boot.py` |
 > | `document_chunk` | `schema.sql` |
 > | `document_merge_link_log` | `api/schema_boot.py`, at the first merge |
@@ -359,6 +372,7 @@ erDiagram
 > | `document_search` | `schema.sql`, `lexical_search.py` |
 > | `double_blind_audit` | `api/double_blind.py` |
 > | `double_blind_suggested` | `api/double_blind.py` |
+> | `duplicate_pair_decision` | `api/schema_boot.py` |
 > | `extraction_review` | `api/extraction_review.py` |
 > | `fulltext_screening` | `api/fulltext_stage.py` |
 > | `geo_nuts` | `api/schema_boot.py` |
@@ -538,6 +552,7 @@ for the scripts, tools and tests.
 | `exports` | the relevant articles of a scenario, or a subset, as a file: csv, xlsx, ris, bibtex, json, md (`/relevant/export` and the subset exports; pure generator formatters, rows streamed from one snapshot, the workbook written to a spooled file) |
 | `screening_export` | each reviewer's screening decisions for one scenario, side by side, for a public deposit (`/screening-decisions/export`, csv or xlsx: every double-blind vote, the final decision and who made it, the kappa of `double_blind`), reviewers coded `Reviewer 1, 2...` unless the owner asks for names, never an abstract |
 | `review` | screening progress, PRISMA flow, PICO stats / bulk / per article, per-article screening |
+| `neighbours` | the nearest neighbours of each article of a scenario, computed exactly in SQL (pgvector, by batches, no index, no sampling) and stored per scenario (`article_neighbours`, one graph over the corpus and one over the relevant subset), recomputed in the background when the article set they were built on changes; read four ways (`/neighbours/duplicates`, `/neighbours/missed`, `/neighbours/outliers`, `/neighbours/article/{id}`), and a reviewer's word on a pair of near-duplicates (`duplicate_pair_decision`: same record, which excludes the other as a duplicate, companion report, distinct; exported as CSV) |
 | `learning` | the queue learns from the decisions: after them, a logistic regression on the scenario's decided articles (stored embeddings, read in binary, else TF-IDF) scores every article (`article_scenarios.learned_score`), `scenario_learning` keeps its state, `/learned-ranking` reports what it still expects and the below-threshold articles it would include. In the background a scenario retrains at most once per 30 s, not at all when nothing it reads changed, and its matrix is kept in memory between two retrainings |
 | `additions` | papers added by hand from uploaded files (PDF read with pdftotext and completed from Crossref; RIS, BibTeX, nbib, CSV, Excel parsed here): the same ingestion as a search result, a link to the scenario remembered in `scenario_additions` (a later search keeps it, `_set_scenario_corpus`; the PRISMA card counts it, `kept_added_links`), optional inclusion by hand, the cosine scoring started at once; the abstracts a title-only record lacks |
 | `review_import` | the decisions of a review screened elsewhere: a screening export read BY COLUMN NAME (a model is asked only which column is which, and its proposal is confirmed by a person before anything is applied), matched to the corpus by DOI, PMID then normalised title, applied with their reasons, never overwriting a decision made here unless asked, and undoable (`scenario_decision_import` keeps what each row was before) |

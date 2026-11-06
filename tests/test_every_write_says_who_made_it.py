@@ -233,7 +233,7 @@ def test_every_reviewer_write_records_its_author():
                main.reset_codebook, main.load_codebook_template, main.add_synonym,
                main.validate_scenario_spec_proposal, main.validate_scenario_variables,
                main.edit_scenario_model_spec, main.decide_proposal, main.apply_scenario_subset,
-               main.undo_scenario_subset):
+               main.undo_scenario_subset, main.decide_duplicate_pair):
         assert "actor_of(request)" in inspect.getsource(fn), fn.__name__
     for fn in (main.submit_user_scenario_double_blind_decision, main.resolve_user_scenario_conflict,
                main.screen_scenario_article):
