@@ -48,6 +48,9 @@ MODULES = (
     # votes and kappa and the exports' snapshot and workbook helpers.
     "screening_export",
     "review",
+    # The nearest neighbours of each article: near-duplicates, possibly missed papers,
+    # outliers, the neighbours of one article. Reads double_blind's writer and exports' IDs.
+    "neighbours",
     "learning",
     "additions",
     "review_import",

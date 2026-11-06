@@ -19,12 +19,13 @@ import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu, SubsetNarrow
 import { ArticleSimilarityGraph } from "./ArticleSimilarityGraph";
 import { ConceptBrowser } from "./ConceptBrowser";
 import { ConceptGapMap } from "./ConceptGapMap";
+import { NeighboursSection } from "./NeighboursSection";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { conceptDisplayLabel, useCorpusNav } from "../../../lib/corpusConcepts";
 
 // ─── Section: Knowledge Graph (co-citations) ─────────────────────────────────
 
-// ─── Knowledge graph: concept map (default) and article similarity network ────
+// ─── Knowledge graph: concept map (default), article similarity network, neighbours ────
 //
 // The concept map relates what the articles are ABOUT: typed concepts (pathogen, vector,
 // host, population, exposure, intervention, outcome, method, place, design, setting,
@@ -44,20 +45,23 @@ function conceptLabel(n: ConceptNode, lang: string): string {
 }
 
 /** The modes of the section: the evidence gap map (the default), the concept browser, the
- *  concept map in columns, the article similarity network. The first two read the concept
- *  table of a user scenario (api/concept_gaps.py, api/concept_table.py). */
-type KnowledgeMode = "gaps" | "browser" | "concepts" | "articles";
+ *  concept map in columns, the article similarity network, and the neighbours of each article
+ *  (pairwise similarity read per article). The gap map, the browser and the neighbours read
+ *  tables of a user scenario (api/concept_gaps.py, api/concept_table.py, api/neighbours.py). */
+type KnowledgeMode = "gaps" | "browser" | "concepts" | "articles" | "neighbours";
 const MODE_LABEL: Record<KnowledgeMode, string> = {
   gaps: "scenarioDetail.knowledgeGraph.modeGaps",
   browser: "scenarioDetail.knowledgeGraph.modeBrowser",
   concepts: "scenarioDetail.knowledgeGraph.modeConcepts",
   articles: "scenarioDetail.knowledgeGraph.modeArticles",
+  neighbours: "scenarioDetail.knowledgeGraph.modeNeighbours",
 };
 
 export function KnowledgeGraphSection({ scenarioId }: { scenarioId: string }) {
   const { t } = useI18n();
   const table = isUserScenario(scenarioId);
-  const modes: KnowledgeMode[] = table ? ["gaps", "browser", "concepts", "articles"] : ["concepts", "articles"];
+  const modes: KnowledgeMode[] = table
+    ? ["gaps", "browser", "concepts", "articles", "neighbours"] : ["concepts", "articles"];
   const [mode, setMode] = React.useState<KnowledgeMode>(table ? "gaps" : "concepts");
   const shown = modes.includes(mode) ? mode : modes[0];
   return (
@@ -76,6 +80,7 @@ export function KnowledgeGraphSection({ scenarioId }: { scenarioId: string }) {
       {shown === "browser" && <ConceptBrowser scenarioId={scenarioId} />}
       {shown === "concepts" && <ConceptMapView scenarioId={scenarioId} />}
       {shown === "articles" && <ArticleSimilarityGraph scenarioId={scenarioId} />}
+      {shown === "neighbours" && <NeighboursSection scenarioId={scenarioId} />}
     </div>
   );
 }

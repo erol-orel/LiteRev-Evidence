@@ -24,6 +24,7 @@ import { scoresWrittenMark } from "../../../lib/scoresWritten";
 import { ErrorBox, LoadingSpinner, SectionHeader, SubsetExportMenu } from "../shared";
 import { corpusKey, DEFAULT_SIMILARITY_THRESHOLD } from "../sharedValues";
 import { ArticleRow } from "./ArticleRow";
+import { ArticleNeighboursDrawer } from "../NeighbourList";
 import { ArticleIdChip } from "../../ArticleIdChip";
 import { BulkExclusionBar, CorpusFilterBar, RelevanceExplanation } from "./CorpusFilters";
 import { corpusFilterQuery, hasCorpusFilter } from "../../../lib/corpusFilters";
@@ -578,6 +579,8 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  // The article whose nearest neighbours are open in the drawer (api/neighbours.py).
+  const [neighboursOf, setNeighboursOf] = useState<number | null>(null);
   // The same functions at every render: the rows are memoized (ArticleRow), and a new
   // closure per render drew the 200 rows again on every keystroke and every count (A8-12).
   const onToggle = useCallback((id: number) => setExpandedId((cur) => (cur === id ? null : id)), []);
@@ -1153,6 +1156,7 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
               onToggle={onToggle}
               onUseAsThreshold={onUseAsThreshold}
               onScreeningChange={onScreened}
+              onShowNeighbours={setNeighboursOf}
             />
           )) : (
             <p className="text-xs text-faint italic">{t("scenarioDetail.corpus.noArticles")}</p>
@@ -1220,6 +1224,11 @@ export function CorpusSection({ scenarioId, threshold, counts, onUseAsThreshold,
         </div>
       </div>
     </div>
+    {/* The nearest neighbours of a row's article: a decision taken there reaches the list. */}
+    {neighboursOf !== null && (
+      <ArticleNeighboursDrawer scenarioId={scenarioId} articleId={neighboursOf}
+        onClose={() => setNeighboursOf(null)} onScreened={onScreened} />
+    )}
     </div>
   );
 }

@@ -1555,6 +1555,11 @@ SCENARIO_CHILD_TABLES = (
     "screening_bulk_prior",
     # The concepts a reviewer merged as synonyms for this scenario (api/concept_table.py).
     "scenario_concept_synonyms",
+    # The nearest neighbours of each article, the set each graph was built on, and the
+    # reviewer's word on a pair of near-duplicates (api/neighbours.py).
+    "article_neighbours",
+    "article_neighbours_state",
+    "duplicate_pair_decision",
 )
 
 
@@ -1633,6 +1638,12 @@ SCENARIO_COPY_PLAN: dict[str, str] = {
     # work on this review, like the double-blind reviewers and the learnt screening model,
     # so a copy takes them with the decisions and starts without them otherwise.
     "scenario_concept_synonyms": "decisions",
+    # The nearest neighbours: free to compute again (SQL over the embeddings), and the copy
+    # computes its own on its first read. A reviewer's word on a pair of near-duplicates is
+    # a decision, and follows the decisions.
+    "article_neighbours": "never",
+    "article_neighbours_state": "never",
+    "duplicate_pair_decision": "decisions",
 }
 
 #: The columns of a link (`article_scenarios`): "always" the article set and its scores,

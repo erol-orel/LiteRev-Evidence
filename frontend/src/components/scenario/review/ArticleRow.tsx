@@ -5,7 +5,7 @@ import { useCrossEncoderOn } from "../../../lib/crossEncoder";
 import { useAction } from "../../../lib/useAction";
 import { ActionError } from "../../ActionError";
 import {
-  ChevronDown, ChevronUp, ExternalLink, Globe, CheckCircle2, AlertCircle, Microscope, Loader2,
+  ChevronDown, ChevronUp, ExternalLink, Globe, CheckCircle2, AlertCircle, Microscope, Loader2, Network,
 } from "lucide-react";
 import {
   fetchDocumentDetail, screenArticle, fetchArticlePico, type CorpusArticle, type PicoData,
@@ -25,6 +25,7 @@ export const ArticleRow = React.memo(function ArticleRow({
   onToggle,
   onScreeningChange,
   onUseAsThreshold,
+  onShowNeighbours,
 }: {
   article: CorpusArticle;
   scenarioId: string;
@@ -40,6 +41,9 @@ export const ArticleRow = React.memo(function ArticleRow({
   onUseAsThreshold?: (kind: "similarity" | "rerank", value: number) => void;
   onToggle: (articleId: number) => void;
   onScreeningChange?: (id: number, status: string) => void;
+  /** "Neighbours": the nearest articles of this one in the scenario (api/neighbours.py),
+      in a drawer the corpus section opens. Receives the article's id. */
+  onShowNeighbours?: (articleId: number) => void;
 }) {
   const { t } = useI18n();
   const detailsId = React.useId();
@@ -193,6 +197,14 @@ export const ArticleRow = React.memo(function ArticleRow({
             <p className={`text-xs text-faint mt-1 ${isExpanded ? "" : "truncate"}`} title={article.authors}>{article.authors}</p>
           )}
         </div>
+        {onShowNeighbours && (
+          <button type="button" onClick={e => { e.stopPropagation(); onShowNeighbours(article.id); }}
+            className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-md border border-white/10 px-1.5 py-0.5 text-[10px] text-white/60 hover:bg-white/8 hover:text-white transition"
+            title={t("scenarioDetail.neighbours.showNeighboursOf").replace("{title}", article.title)}
+            aria-label={t("scenarioDetail.neighbours.showNeighboursOf").replace("{title}", article.title)}>
+            <Network size={11} aria-hidden="true" />{t("scenarioDetail.neighbours.showNeighbours")}
+          </button>
+        )}
         <button type="button" className="text-faint hover:text-white shrink-0 mt-1"
           aria-expanded={isExpanded} aria-controls={isExpanded ? detailsId : undefined}
           aria-label={t(isExpanded ? "a11y.collapseArticle" : "a11y.expandArticle").replace("{title}", article.title)}>
